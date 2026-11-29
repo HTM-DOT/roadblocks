@@ -441,19 +441,28 @@ export function applySnapshotPacket(
     world.pLungeTimer[slot] = lunge;
 
     if (slot === localSlot) {
-      // Smooth client reconciliation: snap if diverged > 3 studs, else blend gently
-      const err = Math.hypot(px - world.pPosX[slot], py - world.pPosY[slot], pz - world.pPosZ[slot]);
-      if (err > 3.2 || !world.pAlive[slot]) {
+      // Latency-compensated client reconciliation (handles 150-300ms internet RTT without rubber-banding):
+      // Compare predicted position against velocity-led host position; only hard-snap on real teleport/respawn (>12 studs).
+      const leadPx = px + vx * 0.16;
+      const leadPz = pz + vz * 0.16;
+      const errXZ = Math.hypot(leadPx - world.pPosX[slot], leadPz - world.pPosZ[slot]);
+      const errY = Math.abs(py - world.pPosY[slot]);
+      const err = Math.hypot(errXZ, errY);
+      if (err > 12.0 || !world.pAlive[slot]) {
         world.pPosX[slot] = px;
         world.pPosY[slot] = py;
         world.pPosZ[slot] = pz;
         world.pVelX[slot] = vx;
         world.pVelY[slot] = vy;
         world.pVelZ[slot] = vz;
-      } else if (err > 0.08) {
-        world.pPosX[slot] += (px - world.pPosX[slot]) * 0.28;
-        world.pPosY[slot] += (py - world.pPosY[slot]) * 0.28;
-        world.pPosZ[slot] += (pz - world.pPosZ[slot]) * 0.28;
+      } else {
+        if (errXZ > 0.45) {
+          world.pPosX[slot] += (leadPx - world.pPosX[slot]) * 0.08;
+          world.pPosZ[slot] += (leadPz - world.pPosZ[slot]) * 0.08;
+        }
+        if (errY > 0.5) {
+          world.pPosY[slot] += (py - world.pPosY[slot]) * 0.12;
+        }
       }
     } else {
       world.pPosX[slot] = px;
@@ -624,6 +633,7 @@ export class NetworkManager {
   private hostPendingPCs: Set<RTCPeerConnection> = new Set();
   private hostPendingDCs: Set<RTCDataChannel> = new Set();
   private clientWelcomed = false;
+  private lastSnapSimTime = -1;
   private clientJoinName = 'Player2';
   private clientJoinPreset = 1;
   private clientJoinAvatar: AvatarConfig = defaultAvatar();
@@ -1283,13 +1293,21 @@ export class NetworkManager {
         this.world.pAvatar.set(u8.subarray(o + 1, o + 1 + MAX_PLAYERS * AVATAR_BYTES), 0);
       }
       this.clientWelcomed = true;
+      this.lastSnapSimTime = -1;
       this.setStatus(`Connected (Slot #${this.localSlot + 1})`);
       this.cb.onRoundSync(mode, disaster, '');
     } else if (kind === PKT_SNAPSHOT) {
+      const snapSimTime = view.byteLength >= 5 ? view.getFloat32(1, true) : 0;
+      if (this.lastSnapSimTime >= 0 && snapSimTime < this.lastSnapSimTime && this.lastSnapSimTime - snapSimTime < 10) {
+        return; // Drop out-of-order snapshot so nothing teleports backward
+      }
+      this.lastSnapSimTime = snapSimTime;
       applySnapshotPacket(view, this.world, this.localSlot, (m, d) => {
         this.cb.onRoundSync(m, d, '');
       });
-      this.interp.pushSnapshot(performance.now(), this.world);
+      const now = performance.now();
+      this.interp.pushSnapshot(now, this.world);
+      this.interp.sampleRemotePlayers(now, this.localSlot, this.world);
     } else if (kind === PKT_CHAT) {
       const slot = view.getUint8(1);
       const len = view.getUint8(2);

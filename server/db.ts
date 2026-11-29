@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { Pool } from 'pg';
 import type {
   DbStateSnapshot,
   UserRecord,
@@ -147,13 +148,13 @@ class PostgresBackend implements PersistenceBackend {
 
   private async ensurePool() {
     if (this.pool) return this.pool;
-    const pgName = 'pg';
-    const mod = await (Function('m', 'return import(m)')(pgName) as Promise<any>);
-    const PoolCtor = mod.Pool || mod.default?.Pool;
-    this.pool = new PoolCtor({
+    const pool = new Pool({
       connectionString: this.url,
+      max: 5,
       ssl: this.url.includes('localhost') || this.url.includes('127.0.0.1') ? false : { rejectUnauthorized: false },
     });
+    pool.on('error', () => {});
+    this.pool = pool;
     await this.pool!.query(`
       CREATE TABLE IF NOT EXISTS roadblocks_state (
         id TEXT PRIMARY KEY,
@@ -254,6 +255,34 @@ export class RoadblocksRepository {
       this.saveTimer = null;
     }
     await this.backend.save(this.state);
+  }
+
+  public async reloadFromBackend(): Promise<void> {
+    if (this.backend.kind !== 'postgres') return;
+    try {
+      const loaded = await this.backend.load();
+      if (loaded) {
+        const initial = createInitialState();
+        this.state = {
+          ...initial,
+          ...loaded,
+          users: { ...(loaded.users || {}), ...initial.users },
+          sessions: loaded.sessions || {},
+          places: loaded.places || {},
+          customCatalog: loaded.customCatalog || {},
+          friendships: Array.isArray(loaded.friendships) ? loaded.friendships : [],
+          feed: Array.isArray(loaded.feed) ? loaded.feed : [],
+          notifications: Array.isArray(loaded.notifications) ? loaded.notifications : [],
+          highScores: loaded.highScores || {},
+          guestbook: loaded.guestbook || {},
+          itemComments: loaded.itemComments || {},
+          officialCounters: loaded.officialCounters || {},
+          catalogSales: loaded.catalogSales || {},
+        };
+      }
+    } catch (err) {
+      console.warn('[RoadblocksDB] reload failed:', (err as Error).message);
+    }
   }
 
   public findUserByUsername(username: string): UserRecord | undefined {

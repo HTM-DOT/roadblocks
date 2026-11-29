@@ -223,3 +223,78 @@ export function buildLinkedSwordMesh(): MeshData {
     indexCount: inds.length,
   };
 }
+
+/**
+ * Smooth lathe (surface of revolution) around +Y from a [radius, y] profile, unit-sized in [-0.5, 0.5].
+ * Normals are averaged along the profile so rims read as soft rounded plastic, not hard voxel edges.
+ */
+export function buildLatheMesh(rings: ReadonlyArray<readonly [number, number]>, segs = 24): MeshData {
+  const verts: number[] = [];
+  const inds: number[] = [];
+  for (let r = 0; r < rings.length; r++) {
+    const [rad, y] = rings[r];
+    const prev = rings[Math.max(0, r - 1)];
+    const next = rings[Math.min(rings.length - 1, r + 1)];
+    let nr = next[1] - prev[1];
+    let ny = -(next[0] - prev[0]);
+    const nLen = Math.hypot(nr, ny) || 1;
+    nr /= nLen; ny /= nLen;
+    if (r === 0) { nr = 0; ny = -1; }
+    if (r === rings.length - 1) { nr = 0; ny = 1; }
+    for (let s = 0; s <= segs; s++) {
+      const a = (s / segs) * Math.PI * 2;
+      const ca = Math.cos(a), sa = Math.sin(a);
+      verts.push(rad * sa, y, rad * ca, nr * sa, ny, nr * ca, s / segs, y + 0.5);
+    }
+  }
+  const stride = segs + 1;
+  for (let r = 0; r < rings.length - 1; r++) {
+    for (let s = 0; s < segs; s++) {
+      const i0 = r * stride + s, i1 = i0 + 1, i2 = i0 + stride, i3 = i2 + 1;
+      inds.push(i0, i1, i2, i1, i3, i2);
+    }
+  }
+  return { vertices: new Float32Array(verts), indices: new Uint16Array(inds), indexCount: inds.length };
+}
+
+/** Soft-edged cylinder, radius 0.5, height 1 (y in [-0.5, 0.5]). */
+export const buildCylinderMesh = () => buildLatheMesh([
+  [0, -0.5], [0.42, -0.5], [0.48, -0.48], [0.5, -0.42], [0.5, 0.42], [0.48, 0.48], [0.42, 0.5], [0, 0.5],
+]);
+
+/** Cone, base radius 0.5 at y=-0.5, rounded tip at y=+0.5. */
+export const buildConeMesh = () => buildLatheMesh([
+  [0, -0.5], [0.44, -0.5], [0.5, -0.46], [0.3, -0.06], [0.1, 0.36], [0.03, 0.48], [0, 0.5],
+]);
+
+/** Frustum (truncated cone), bottom radius 0.5, top radius 0.25: stack them for tapering bent spires/horns. */
+export const buildFrustumMesh = () => buildLatheMesh([
+  [0, -0.5], [0.44, -0.5], [0.5, -0.46], [0.375, 0], [0.25, 0.46], [0.22, 0.5], [0, 0.5],
+]);
+
+/** Torus lying in the XZ plane: outer radius 0.5, tube radius 0.08 (scale Y for flatter/rounder tubes). */
+export function buildTorusMesh(segs = 28, tubeSegs = 10): MeshData {
+  const R = 0.42, rt = 0.08;
+  const verts: number[] = [];
+  const inds: number[] = [];
+  for (let i = 0; i <= segs; i++) {
+    const a = (i / segs) * Math.PI * 2;
+    const ca = Math.cos(a), sa = Math.sin(a);
+    for (let j = 0; j <= tubeSegs; j++) {
+      const b = (j / tubeSegs) * Math.PI * 2;
+      const cb = Math.cos(b), sb = Math.sin(b);
+      verts.push((R + rt * cb) * sa, rt * sb, (R + rt * cb) * ca, cb * sa, sb, cb * ca, i / segs, j / tubeSegs);
+    }
+  }
+  const stride = tubeSegs + 1;
+  for (let i = 0; i < segs; i++) {
+    for (let j = 0; j < tubeSegs; j++) {
+      const i0 = i * stride + j, i1 = i0 + 1, i2 = i0 + stride, i3 = i2 + 1;
+      inds.push(i0, i2, i1, i1, i2, i3);
+    }
+  }
+  return { vertices: new Float32Array(verts), indices: new Uint16Array(inds), indexCount: inds.length };
+}
+
+/** Prop meshes in PROP_* slot order (instanceBuilder.ts): cylinder, cone, frustum, torus. */
+export const buildPropMeshes = (): MeshData[] => [buildCylinderMesh(), buildConeMesh(), buildFrustumMesh(), buildTorusMesh()];

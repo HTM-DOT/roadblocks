@@ -90,7 +90,10 @@ function toPublicSummary(user: UserRecord, repo: RoadblocksRepository, hub: WsRo
   };
 }
 
-export async function startServer(port = PORT) {
+export async function startServer(
+  port = PORT,
+  options?: { host?: string; attachWs?: boolean; inlineHtml?: string }
+) {
   const repo = await RoadblocksRepository.init();
   const app = express();
   app.use(express.json({ limit: '6mb' }));
@@ -105,18 +108,34 @@ export async function startServer(port = PORT) {
   });
 
   const httpServer = http.createServer(app);
-  const hub = new WsRoomHub(httpServer, repo);
+  const hub = new WsRoomHub(options?.attachWs === false ? null : httpServer, repo);
   const authUser = (req: Request): UserRecord | null => repo.getUserByToken(extractToken(req));
 
+  // Keep state synchronized across serverless isolates when backed by Postgres
+  app.use('/api', async (req, res, next) => {
+    if (repo.storageKind === 'postgres') {
+      await repo.reloadFromBackend();
+      if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
+        const origEnd = res.end.bind(res);
+        (res as any).end = (...args: any[]) => {
+          void repo.flushNow();
+          return origEnd(...args);
+        };
+      }
+    }
+    next();
+  });
+
   // --- Health ---
-  app.get('/api/health', (_req, res) => {
+  app.get('/api/health', async (_req, res) => {
+    const servers = await hub.getPublicServersAsync();
     res.json({
       ok: true,
       platform: 'Roadblocks',
       storage: repo.storageKind,
       users: Object.keys(repo.state.users).length,
       communityPlaces: Object.keys(repo.state.places).length,
-      liveServers: hub.getPublicServers().length,
+      liveServers: servers.length,
     });
   });
 
@@ -654,23 +673,35 @@ export async function startServer(port = PORT) {
   });
 
   // --- Live Servers ---
-  app.get('/api/servers', (_req, res) => res.json({ servers: hub.getPublicServers() }));
+  app.get('/api/servers', async (_req, res) => res.json({ servers: await hub.getPublicServersAsync() }));
 
   // --- Static Built Frontend (dist/) ---
-  const distDir = path.resolve(process.cwd(), 'dist');
-  if (fs.existsSync(distDir)) {
-    app.use(express.static(distDir, { index: 'index.html' }));
+  if (options?.inlineHtml) {
+    const html = options.inlineHtml;
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api/') || req.path === '/ws') { next(); return; }
-      const idx = path.join(distDir, 'index.html');
-      if (fs.existsSync(idx)) res.sendFile(idx);
-      else res.status(404).send('Run npm run build first.');
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.send(html);
     });
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    if (fs.existsSync(distDir)) {
+      app.use(express.static(distDir, { index: 'index.html' }));
+      app.get('*', (req, res, next) => {
+        if (req.path.startsWith('/api/') || req.path === '/ws') { next(); return; }
+        const idx = path.join(distDir, 'index.html');
+        if (fs.existsSync(idx)) res.sendFile(idx);
+        else res.status(404).send('Run npm run build first.');
+      });
+    }
   }
 
-  await new Promise<void>((resolve) => httpServer.listen(port, '0.0.0.0', resolve));
-  console.log(`[Roadblocks Server] Listening on http://0.0.0.0:${port} (storage=${repo.storageKind})`);
-  return { httpServer, hub, repo };
+  const host = options?.host || '0.0.0.0';
+  await new Promise<void>((resolve) => httpServer.listen(port, host, resolve));
+  const addr = httpServer.address();
+  const boundPort = typeof addr === 'object' && addr ? addr.port : port;
+  console.log(`[Roadblocks Server] Listening on http://${host}:${boundPort} (storage=${repo.storageKind})`);
+  return { httpServer, hub, repo, port: boundPort };
 }
 
 if (process.argv[1] && (process.argv[1].endsWith('index.ts') || process.argv[1].endsWith('index.mjs') || process.argv[1].endsWith('index.js'))) {

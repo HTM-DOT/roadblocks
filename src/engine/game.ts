@@ -182,6 +182,16 @@ export class BloxGameEngine {
   private smoothCamX = 0;
   private smoothCamY = 12;
   private smoothCamZ = 28;
+  private smoothWallDist = 14;
+
+  // Render-time interpolation buffers (eliminates 30 Hz physics stepping on 60/120/144+ Hz displays)
+  private readonly prevPosX = new Float32Array(MAX_PLAYERS);
+  private readonly prevPosY = new Float32Array(MAX_PLAYERS);
+  private readonly prevPosZ = new Float32Array(MAX_PLAYERS);
+  private readonly currPosX = new Float32Array(MAX_PLAYERS);
+  private readonly currPosY = new Float32Array(MAX_PLAYERS);
+  private readonly currPosZ = new Float32Array(MAX_PLAYERS);
+  private hasPrevPos = false;
 
   // Fixed camera override for visual critic pose verification
   private fixedCamActive = false;
@@ -821,15 +831,17 @@ export class BloxGameEngine {
         }
       }
 
-      const desiredX = tx + dirX * dist;
-      const desiredY = Math.max(ty - 3.5, ty + dirY * dist);
-      const desiredZ = tz + dirZ * dist;
+      const desiredDist = dist;
+      const distDamp = desiredDist < this.smoothWallDist ? 1 - Math.exp(-28 * dt) : 1 - Math.exp(-14 * dt);
+      this.smoothWallDist += (desiredDist - this.smoothWallDist) * distDamp;
+      const effDist = this.smoothWallDist;
 
-      // Exponential damping for silky camera follow
-      const damp = 1 - Math.exp(-18 * dt);
-      this.smoothCamX += (desiredX - this.smoothCamX) * damp;
-      this.smoothCamY += (desiredY - this.smoothCamY) * damp;
-      this.smoothCamZ += (desiredZ - this.smoothCamZ) * damp;
+      const desiredX = tx + dirX * effDist;
+      const desiredY = Math.max(ty - 3.5, ty + dirY * effDist);
+      const desiredZ = tz + dirZ * effDist;
+      this.smoothCamX = desiredX;
+      this.smoothCamY = desiredY;
+      this.smoothCamZ = desiredZ;
 
       // Trauma-squared impact shake
       const shake = this.world.cameraTrauma * this.world.cameraTrauma * 0.9;
@@ -845,9 +857,9 @@ export class BloxGameEngine {
         ty = ey - sinP * 10;
         tz = ez - cosY * cosP * 10;
       } else {
-        ex = this.smoothCamX + sx;
-        ey = this.smoothCamY + sy;
-        ez = this.smoothCamZ;
+        ex = desiredX + sx;
+        ey = desiredY + sy;
+        ez = desiredZ;
       }
     }
 
@@ -908,9 +920,34 @@ export class BloxGameEngine {
       this.simAccum += dt;
       let steps = 0;
       while (this.simAccum >= FIXED_DT && steps < 3) {
+        this.prevPosX.set(this.world.pPosX);
+        this.prevPosY.set(this.world.pPosY);
+        this.prevPosZ.set(this.world.pPosZ);
+        this.hasPrevPos = true;
         this.stepFixed(FIXED_DT, nowMs);
         this.simAccum -= FIXED_DT;
         steps++;
+      }
+    }
+
+    // Interpolate player render positions between previous and current fixed physics ticks
+    // so both camera and characters update smoothly at full monitor refresh rate (60/120/144+ Hz).
+    const interpActive = this.hasPrevPos && this.phase !== 'paused';
+    if (interpActive) {
+      const alpha = clamp(this.simAccum / FIXED_DT, 0, 1);
+      this.currPosX.set(this.world.pPosX);
+      this.currPosY.set(this.world.pPosY);
+      this.currPosZ.set(this.world.pPosZ);
+      for (let i = 0; i < MAX_PLAYERS; i++) {
+        if (!this.world.pConnected[i]) continue;
+        const dx = this.currPosX[i] - this.prevPosX[i];
+        const dy = this.currPosY[i] - this.prevPosY[i];
+        const dz = this.currPosZ[i] - this.prevPosZ[i];
+        if (dx * dx + dy * dy + dz * dz < 36) {
+          this.world.pPosX[i] = this.prevPosX[i] + dx * alpha;
+          this.world.pPosY[i] = this.prevPosY[i] + dy * alpha;
+          this.world.pPosZ[i] = this.prevPosZ[i] + dz * alpha;
+        }
       }
     }
 
@@ -946,6 +983,12 @@ export class BloxGameEngine {
       this.net.localSlot,
       firstPerson
     );
+
+    if (interpActive) {
+      this.world.pPosX.set(this.currPosX);
+      this.world.pPosY.set(this.currPosY);
+      this.world.pPosZ.set(this.currPosZ);
+    }
 
     // Throttle discrete HUD DOM text updates to ~8 Hz
     this.hudSyncAccum += dt;

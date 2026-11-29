@@ -12,6 +12,7 @@ import {
   buildR6HeadMesh,
   buildSphereMesh,
   buildLinkedSwordMesh,
+  buildPropMeshes,
   type MeshData,
 } from './meshes';
 import {
@@ -22,6 +23,7 @@ import {
   MAX_HEAD_INST,
   MAX_SPHERE_INST,
   MAX_SWORD_INST,
+  MAX_PROP_INST,
 } from './instanceBuilder';
 
 export type GraphicsTier = 'webgpu-hw' | 'webgpu-fallback' | 'webgl2-compat';
@@ -549,6 +551,10 @@ export class WebGPURenderer implements IRenderer {
   private instHeadBuf: GPUBuffer;
   private instSphereBuf: GPUBuffer;
   private instSwordBuf: GPUBuffer;
+  private instPropBufs: GPUBuffer[];
+  private meshProps: GPUMeshBuf[];
+  private shadowBG_Props: GPUBindGroup[];
+  private mainBG_Props: GPUBindGroup[];
 
   private meshBrick: GPUMeshBuf;
   private meshHead: GPUMeshBuf;
@@ -654,6 +660,8 @@ export class WebGPURenderer implements IRenderer {
     this.meshHead = this.uploadMesh(buildR6HeadMesh());
     this.meshSphere = this.uploadMesh(buildSphereMesh());
     this.meshSword = this.uploadMesh(buildLinkedSwordMesh());
+    this.meshProps = buildPropMeshes().map((m) => this.uploadMesh(m));
+    this.instPropBufs = this.meshProps.map(() => mkInst(MAX_PROP_INST));
 
     this.shadowTex = device.createTexture({
       size: [this.shadowRes, this.shadowRes],
@@ -696,6 +704,8 @@ export class WebGPURenderer implements IRenderer {
     this.mainBG_Head = mkMainBG(this.opaquePipe, this.instHeadBuf);
     this.mainBG_Sphere = mkMainBG(this.opaquePipe, this.instSphereBuf);
     this.mainBG_Sword = mkMainBG(this.opaquePipe, this.instSwordBuf);
+    this.shadowBG_Props = this.instPropBufs.map((b) => mkShadowBG(b));
+    this.mainBG_Props = this.instPropBufs.map((b) => mkMainBG(this.opaquePipe, b));
     this.skyBG = device.createBindGroup({
       layout: this.skyPipe.getBindGroupLayout(0),
       entries: [{ binding: 0, resource: { buffer: this.frameUniformBuf } }],
@@ -1054,6 +1064,11 @@ export class WebGPURenderer implements IRenderer {
       );
     }
 
+    for (let k = 0; k < this.meshProps.length; k++) {
+      const n = batches.propCount[k];
+      if (n > 0) this.device.queue.writeBuffer(this.instPropBufs[k], 0, batches.props[k].buffer, batches.props[k].byteOffset, n * INSTANCE_BYTES);
+    }
+
     const enc = this.device.createCommandEncoder();
     let draws = 0;
 
@@ -1086,6 +1101,15 @@ export class WebGPURenderer implements IRenderer {
       sp.setVertexBuffer(0, this.meshSword.vb);
       sp.setIndexBuffer(this.meshSword.ib, 'uint16');
       sp.drawIndexed(this.meshSword.indexCount, batches.swordCount);
+      draws++;
+    }
+    for (let k = 0; k < this.meshProps.length; k++) {
+      const n = batches.propCount[k];
+      if (n <= 0) continue;
+      sp.setBindGroup(0, this.shadowBG_Props[k]);
+      sp.setVertexBuffer(0, this.meshProps[k].vb);
+      sp.setIndexBuffer(this.meshProps[k].ib, 'uint16');
+      sp.drawIndexed(this.meshProps[k].indexCount, n);
       draws++;
     }
     sp.end();
@@ -1130,6 +1154,15 @@ export class WebGPURenderer implements IRenderer {
       rp.setVertexBuffer(0, this.meshSword.vb);
       rp.setIndexBuffer(this.meshSword.ib, 'uint16');
       rp.drawIndexed(this.meshSword.indexCount, batches.swordCount);
+      draws++;
+    }
+    for (let k = 0; k < this.meshProps.length; k++) {
+      const n = batches.propCount[k];
+      if (n <= 0) continue;
+      rp.setBindGroup(0, this.mainBG_Props[k]);
+      rp.setVertexBuffer(0, this.meshProps[k].vb);
+      rp.setIndexBuffer(this.meshProps[k].ib, 'uint16');
+      rp.drawIndexed(this.meshProps[k].indexCount, n);
       draws++;
     }
 
@@ -1184,7 +1217,8 @@ export class WebGPURenderer implements IRenderer {
       batches.brickTranspCount +
       batches.headCount +
       batches.sphereCount +
-      batches.swordCount;
+      batches.swordCount +
+      batches.propCount.reduce((a, b) => a + b, 0);
   }
 
   public getStats(): RendererStats {

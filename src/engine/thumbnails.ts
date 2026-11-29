@@ -294,8 +294,9 @@ export function renderAvatarPortrait(cfg: AvatarConfig, mode: 'bust' | 'full' = 
   scratchWorld.setPlayerAvatar(0, cfg);
   scratchWorld.setPlayerCustomTShirt(0, customPixels || null);
 
-  const eye: [number, number, number] = mode === 'bust' ? [1.2, 4.65, 4.2] : [2.2, 3.6, 8.2];
-  const target: [number, number, number] = mode === 'bust' ? [0, 4.35, 0] : [0, 2.75, 0];
+  // Bust framing leaves headroom so tall Klautthe accessories (top hat, wizard spire, wings) aren't cropped.
+  const eye: [number, number, number] = mode === 'bust' ? [1.3, 5.0, 4.5] : [2.2, 3.6, 8.2];
+  const target: [number, number, number] = mode === 'bust' ? [0, 4.72, 0] : [0, 2.75, 0];
   const dataUrl = renderSceneToDataUrl(PORTRAIT_SIZE, PORTRAIT_SIZE, eye, target, 40, 1.2);
   if (dataUrl) memPortraitCache.set(key, dataUrl);
   return dataUrl;

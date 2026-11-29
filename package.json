@@ -12,16 +12,20 @@
     "build:client": "vite build",
     "build:server": "esbuild server/index.ts --bundle --platform=node --format=esm --packages=external --outfile=dist-server/index.mjs",
     "start": "node dist-server/index.mjs",
-    "dev:server": "tsx server/index.ts"
+    "dev:server": "tsx server/index.ts",
+    "build:inline": "node scripts/deploy-neon.mjs --no-deploy",
+    "deploy:neon": "node scripts/deploy-neon.mjs"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
+    "@neon/functions": "^0.11.0",
     "@tailwindcss/vite": "4.0.17",
     "@vitejs/plugin-react": "4.3.4",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",
+    "pg": "^8.23.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "vite": "6.2.0",

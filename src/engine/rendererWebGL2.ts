@@ -7,6 +7,7 @@ import {
   buildR6HeadMesh,
   buildSphereMesh,
   buildLinkedSwordMesh,
+  buildPropMeshes,
   type MeshData,
 } from './meshes';
 import {
@@ -17,6 +18,7 @@ import {
   MAX_HEAD_INST,
   MAX_SPHERE_INST,
   MAX_SWORD_INST,
+  MAX_PROP_INST,
 } from './instanceBuilder';
 import type { IRenderer, RendererStats } from './rendererWebGPU';
 
@@ -426,6 +428,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
   private meshHead: GLMesh;
   private meshSphere: GLMesh;
   private meshSword: GLMesh;
+  private meshProps: GLMesh[];
 
   private lastGpuMs = 0;
   private lastDrawCalls = 0;
@@ -452,6 +455,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.meshHead = this.createMesh(buildR6HeadMesh(), MAX_HEAD_INST);
     this.meshSphere = this.createMesh(buildSphereMesh(), MAX_SPHERE_INST);
     this.meshSword = this.createMesh(buildLinkedSwordMesh(), MAX_SWORD_INST);
+    this.meshProps = buildPropMeshes().map((m) => this.createMesh(m, MAX_PROP_INST));
 
     gl.enable(gl.DEPTH_TEST);
     gl.enable(gl.CULL_FACE);
@@ -554,6 +558,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.drawBatch(this.meshHead, batches.heads, batches.headCount);
     this.drawBatch(this.meshSphere, batches.spheres, batches.sphereCount);
     this.drawBatch(this.meshSword, batches.swords, batches.swordCount);
+    for (let k = 0; k < this.meshProps.length; k++) this.drawBatch(this.meshProps[k], batches.props[k], batches.propCount[k]);
 
     // Skybox
     gl.depthFunc(gl.LEQUAL);
@@ -582,7 +587,8 @@ export class WebGL2FallbackRenderer implements IRenderer {
       batches.brickTranspCount +
       batches.headCount +
       batches.sphereCount +
-      batches.swordCount;
+      batches.swordCount +
+      batches.propCount.reduce((a, b) => a + b, 0);
     this.lastGpuMs = performance.now() - t0;
   }
 
