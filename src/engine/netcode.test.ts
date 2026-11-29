@@ -1,0 +1,84 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  encodeInputPacket,
+  decodeInputPacket,
+  encodeSnapshotPacket,
+  applySnapshotPacket,
+  SnapshotInterpolator,
+  INTERP_DELAY_MS,
+} from './netcode';
+import { WorldState, MODE_DOOMSPIRE, PROJ_ROCKET } from './physics';
+import { loadMap } from './maps';
+import { encodeQR } from './qrcode';
+
+test('binary input packet encodes and decodes with exact values and compact 24-byte size', () => {
+  const pkt = encodeInputPacket(42, 0.75, -0.5, 1.25, -0.35, 0b0101, 2);
+  assert.equal(pkt.byteLength, 24);
+  const view = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
+  const dec = decodeInputPacket(view);
+  assert.equal(dec.seq, 42);
+  assert.ok(Math.abs(dec.moveX - 0.75) < 1e-5);
+  assert.ok(Math.abs(dec.moveZ - -0.5) < 1e-5);
+  assert.ok(Math.abs(dec.yaw - 1.25) < 1e-5);
+  assert.ok(Math.abs(dec.pitch - -0.35) < 1e-5);
+  assert.equal(dec.buttons, 0b0101);
+  assert.equal(dec.toolSlot, 2);
+});
+
+test('binary snapshot packet syncs players, projectiles, debris, and destroyed bricks bitfield', () => {
+  const host = new WorldState();
+  host.pConnected[0] = 1;
+  host.pConnected[1] = 1;
+  loadMap(host, MODE_DOOMSPIRE);
+  host.pPosX[0] = 12.5;
+  host.pPosY[0] = 4.25;
+  host.pPosZ[0] = -8.75;
+  host.pKos[0] = 7;
+  host.pWins[0] = 3;
+  host.spawnProjectile(PROJ_ROCKET, 0, 5, 10, -4, 0, 0, -20, 2);
+  host.bActive[10] = 0; // simulate destroyed brick
+  host.spawnDebris(3, 6, -2, 1, 2, 3, 1, 1, 1, 0.8, 0.2, 0.1);
+
+  const pkt = encodeSnapshotPacket(host, 99);
+  assert.ok(pkt.byteLength > 40 && pkt.byteLength < 1600, `Unexpected snapshot size: ${pkt.byteLength}`);
+
+  const client = new WorldState();
+  loadMap(client, MODE_DOOMSPIRE);
+  const view = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
+  const ack = applySnapshotPacket(view, client, 1);
+
+  assert.equal(ack, 99);
+  assert.ok(Math.abs(client.pPosX[0] - 12.5) < 0.01);
+  assert.ok(Math.abs(client.pPosY[0] - 4.25) < 0.01);
+  assert.equal(client.pKos[0], 7);
+  assert.equal(client.pWins[0], 3);
+  assert.equal(client.bActive[10], 0, 'Destroyed brick bit must replicate to client');
+  assert.equal(client.prActive[0], 1, 'Projectile must replicate to client');
+  assert.equal(client.dActive[0], 1, 'Debris must replicate to client');
+});
+
+test('SnapshotInterpolator smoothly interpolates remote avatars across 100ms window', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  w.pConnected[1] = 1;
+  const interp = new SnapshotInterpolator();
+
+  w.pPosX[0] = 0;
+  interp.pushSnapshot(1000, w);
+  w.pPosX[0] = 10;
+  interp.pushSnapshot(1100, w);
+
+  // Sample at now = 1150 -> renderTime = 1150 - 100 = 1050 (midpoint = 5.0)
+  interp.sampleRemotePlayers(1050 + INTERP_DELAY_MS, 1, w);
+  assert.ok(Math.abs(w.pPosX[0] - 5.0) < 0.05, `Expected interpolated x ~5.0, got ${w.pPosX[0]}`);
+});
+
+test('procedural QR code encoder generates valid finder-patterned square matrix', () => {
+  const qr = encodeQR('Z_TEST_WEBRTC_SDP_INVITE_CODE_12345');
+  assert.ok(qr.size >= 21 && (qr.size - 17) % 4 === 0, `Invalid QR size: ${qr.size}`);
+  // Verify top-left finder pattern center (3,3) is dark and border (0,0) is dark
+  assert.equal(qr.modules[0], 1);
+  assert.equal(qr.modules[3 * qr.size + 3], 1);
+  assert.equal(qr.modules[1 * qr.size + 1], 0);
+});

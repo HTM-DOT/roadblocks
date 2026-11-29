@@ -1,0 +1,513 @@
+// Scratch-Style Visual Block Scripting Editor ("Roadblocks Blocks").
+// Zero-dependency drag-and-drop visual programming workspace integrated into Roadblocks Studio.
+
+import type { BlockNode, BlockScriptDoc } from '../../server/types';
+import {
+  BLOCK_CATEGORIES,
+  BLOCK_SPECS,
+  BLOCK_SPEC_MAP,
+  SCRIPT_TEMPLATES,
+  makeBlock,
+  type BlockCategory,
+  type BlockSpec,
+} from './blockScript';
+import { BRICK_PALETTE } from '../engine/avatar';
+
+export interface BlockEditorCallbacks {
+  getScripts: () => BlockScriptDoc[];
+  setScripts: (scripts: BlockScriptDoc[]) => void;
+  getBrickTags: () => string[];
+  getDebugLogs?: () => string[];
+}
+
+export class VisualBlockEditor {
+  private host: HTMLElement;
+  private cb: BlockEditorCallbacks;
+  private activeScriptIdx = 0;
+  private activeCategory: BlockCategory = 'events';
+  private activeStackIdx = 0;
+  private dragOp: string | null = null;
+
+  constructor(host: HTMLElement, cb: BlockEditorCallbacks) {
+    this.host = host;
+    this.cb = cb;
+    this.render();
+  }
+
+  private getScripts(): BlockScriptDoc[] {
+    return this.cb.getScripts();
+  }
+
+  private commit(scripts: BlockScriptDoc[]): void {
+    this.cb.setScripts(scripts);
+    this.render();
+  }
+
+  private getActiveScript(): BlockScriptDoc | null {
+    const list = this.getScripts();
+    if (list.length === 0) return null;
+    if (this.activeScriptIdx >= list.length) this.activeScriptIdx = list.length - 1;
+    if (this.activeScriptIdx < 0) this.activeScriptIdx = 0;
+    return list[this.activeScriptIdx];
+  }
+
+  private addBlockToCurrent(op: string, targetList?: BlockNode[]): void {
+    const spec = BLOCK_SPEC_MAP[op];
+    if (!spec) return;
+    const scripts = this.getScripts();
+    let sc = this.getActiveScript();
+    if (!sc) {
+      sc = { id: 'sc-' + Math.random().toString(36).slice(2, 7), name: 'Main Script', enabled: true, stacks: [] };
+      scripts.push(sc);
+      this.activeScriptIdx = scripts.length - 1;
+    }
+
+    const node = makeBlock(op);
+    if (spec.shape === 'hat') {
+      sc.stacks.push([node]);
+      this.activeStackIdx = sc.stacks.length - 1;
+    } else if (targetList) {
+      targetList.push(node);
+    } else {
+      if (sc.stacks.length === 0) {
+        sc.stacks.push([makeBlock('ev_game_start'), node]);
+        this.activeStackIdx = 0;
+      } else {
+        const idx = Math.max(0, Math.min(this.activeStackIdx, sc.stacks.length - 1));
+        sc.stacks[idx].push(node);
+      }
+    }
+    this.commit(scripts);
+  }
+
+  public render(): void {
+    this.host.innerHTML = '';
+    const scripts = this.getScripts();
+    const activeScript = this.getActiveScript();
+    const brickTags = this.cb.getBrickTags();
+
+    const shell = document.createElement('div');
+    shell.className = 'rb-blocks-ide';
+
+    // --- 1. Left Sidebar: Scripts & Templates ---
+    const scriptCol = document.createElement('div');
+    scriptCol.className = 'rb-blocks-sidebar';
+
+    const hdr = document.createElement('div');
+    hdr.className = 'rb-blocks-col-title';
+    hdr.textContent = 'Scripts';
+    scriptCol.appendChild(hdr);
+
+    const newBtn = document.createElement('button');
+    newBtn.className = 'rb-btn rb-btn-blue rb-btn-sm';
+    newBtn.textContent = '+ New Script';
+    newBtn.onclick = () => {
+      const next: BlockScriptDoc[] = [...scripts, {
+        id: 'sc-' + Math.random().toString(36).slice(2, 7),
+        name: `Script ${scripts.length + 1}`,
+        enabled: true,
+        stacks: [[makeBlock('ev_game_start')]],
+      }];
+      this.activeScriptIdx = next.length - 1;
+      this.activeStackIdx = 0;
+      this.commit(next);
+    };
+    scriptCol.appendChild(newBtn);
+
+    const tplWrap = document.createElement('div');
+    tplWrap.className = 'rb-blocks-tpl-wrap';
+    const tplSel = document.createElement('select');
+    tplSel.className = 'rb-input';
+    tplSel.style.fontSize = '11px';
+    tplSel.style.width = '100%';
+    tplSel.innerHTML = '<option value="">+ Add Template...</option>' +
+      SCRIPT_TEMPLATES.map((t) => `<option value="${t.id}">${t.name}</option>`).join('');
+    tplSel.onchange = () => {
+      const found = SCRIPT_TEMPLATES.find((t) => t.id === tplSel.value);
+      if (!found) return;
+      const doc = found.build();
+      const next = [...scripts, doc];
+      this.activeScriptIdx = next.length - 1;
+      this.activeStackIdx = 0;
+      this.commit(next);
+    };
+    tplWrap.appendChild(tplSel);
+    scriptCol.appendChild(tplWrap);
+
+    const scList = document.createElement('div');
+    scList.className = 'rb-blocks-script-list';
+    if (scripts.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'rb-muted';
+      empty.style.fontSize = '11px';
+      empty.style.padding = '6px';
+      empty.textContent = 'No scripts yet. Click + New Script or pick a template.';
+      scList.appendChild(empty);
+    }
+    scripts.forEach((sc, idx) => {
+      const row = document.createElement('div');
+      row.className = 'rb-blocks-script-item' + (idx === this.activeScriptIdx ? ' active' : '');
+      row.onclick = () => { this.activeScriptIdx = idx; this.activeStackIdx = 0; this.render(); };
+
+      const chk = document.createElement('input');
+      chk.type = 'checkbox';
+      chk.checked = sc.enabled;
+      chk.title = 'Enable / Disable Script';
+      chk.onclick = (e) => e.stopPropagation();
+      chk.onchange = () => { sc.enabled = chk.checked; this.commit(scripts); };
+
+      const nm = document.createElement('span');
+      nm.className = 'rb-blocks-script-name';
+      nm.textContent = sc.name;
+
+      const del = document.createElement('button');
+      del.className = 'rb-blocks-mini-x';
+      del.textContent = '×';
+      del.title = 'Delete Script';
+      del.onclick = (e) => {
+        e.stopPropagation();
+        const next = scripts.filter((_, i) => i !== idx);
+        this.activeScriptIdx = Math.max(0, idx - 1);
+        this.commit(next);
+      };
+
+      row.append(chk, nm, del);
+      scList.appendChild(row);
+    });
+    scriptCol.appendChild(scList);
+
+    // 8 Color-Coded Block Categories
+    const catHdr = document.createElement('div');
+    catHdr.className = 'rb-blocks-col-title';
+    catHdr.style.marginTop = '8px';
+    catHdr.textContent = 'Categories';
+    scriptCol.appendChild(catHdr);
+
+    const catList = document.createElement('div');
+    catList.className = 'rb-blocks-cats';
+    for (const cat of BLOCK_CATEGORIES) {
+      const btn = document.createElement('button');
+      btn.className = 'rb-blocks-cat-btn' + (this.activeCategory === cat.id ? ' active' : '');
+      btn.style.setProperty('--cat-col', cat.color);
+      btn.innerHTML = `<span class="rb-blocks-cat-dot" style="background:${cat.color}"></span><span>${cat.label}</span>`;
+      btn.onclick = () => { this.activeCategory = cat.id; this.render(); };
+      catList.appendChild(btn);
+    }
+    scriptCol.appendChild(catList);
+
+    // --- 2. Block Palette ---
+    const paletteCol = document.createElement('div');
+    paletteCol.className = 'rb-blocks-palette';
+    const activeCatMeta = BLOCK_CATEGORIES.find((c) => c.id === this.activeCategory)!;
+    const palHdr = document.createElement('div');
+    palHdr.className = 'rb-blocks-col-title';
+    palHdr.style.color = activeCatMeta.color;
+    palHdr.textContent = activeCatMeta.label;
+    paletteCol.appendChild(palHdr);
+
+    const palHint = document.createElement('div');
+    palHint.className = 'rb-muted';
+    palHint.style.fontSize = '10px';
+    palHint.style.marginBottom = '4px';
+    palHint.textContent = 'Click or drag blocks into workspace';
+    paletteCol.appendChild(palHint);
+
+    const specs = BLOCK_SPECS.filter((s) => s.category === this.activeCategory && (s.shape === 'hat' || s.shape === 'stack' || s.shape === 'c-block' || s.shape === 'c-else'));
+    for (const spec of specs) {
+      const chip = document.createElement('div');
+      chip.className = `rb-block-pill rb-shape-${spec.shape}`;
+      chip.style.background = activeCatMeta.color;
+      chip.draggable = true;
+      chip.textContent = spec.label;
+      chip.title = 'Click to add or drag into a script stack';
+      chip.ondragstart = (e) => {
+        this.dragOp = spec.op;
+        e.dataTransfer?.setData('text/plain', spec.op);
+      };
+      chip.onclick = () => this.addBlockToCurrent(spec.op);
+      paletteCol.appendChild(chip);
+    }
+
+    // --- 3. Center Script Workspace ---
+    const wsCol = document.createElement('div');
+    wsCol.className = 'rb-blocks-workspace';
+
+    wsCol.ondragover = (e) => { e.preventDefault(); wsCol.classList.add('drag-over'); };
+    wsCol.ondragleave = () => wsCol.classList.remove('drag-over');
+    wsCol.ondrop = (e) => {
+      e.preventDefault();
+      wsCol.classList.remove('drag-over');
+      const op = e.dataTransfer?.getData('text/plain') || this.dragOp;
+      this.dragOp = null;
+      if (op) this.addBlockToCurrent(op);
+    };
+
+    if (!activeScript) {
+      const emptyWs = document.createElement('div');
+      emptyWs.className = 'rb-blocks-empty';
+      emptyWs.innerHTML = '<strong>Roadblocks Visual Scripting</strong><p>Create a script or pick a 1-click template (Coin Collector, Button Opens Door, Rising Lava Survival) on the left to start snapping blocks together.</p>';
+      wsCol.appendChild(emptyWs);
+    } else {
+      const wsTop = document.createElement('div');
+      wsTop.className = 'rb-blocks-ws-header';
+      const nameInput = document.createElement('input');
+      nameInput.className = 'rb-input';
+      nameInput.style.maxWidth = '220px';
+      nameInput.value = activeScript.name;
+      nameInput.onchange = () => { activeScript.name = nameInput.value.trim() || 'Script'; this.commit(scripts); };
+
+      const tagHint = document.createElement('span');
+      tagHint.className = 'rb-muted';
+      tagHint.style.fontSize = '11px';
+      tagHint.textContent = brickTags.length > 0
+        ? `Scene Brick Tags: ${brickTags.slice(0, 8).join(', ')}`
+        : 'Tip: Select bricks in 3D View and assign a Brick Tag (e.g. "button", "door", "coin")';
+
+      wsTop.append(nameInput, tagHint);
+      wsCol.appendChild(wsTop);
+
+      const stacksWrap = document.createElement('div');
+      stacksWrap.className = 'rb-blocks-stacks';
+
+      activeScript.stacks.forEach((stack: BlockNode[], sIdx: number) => {
+        const stackCard = document.createElement('div');
+        stackCard.className = 'rb-block-stack' + (sIdx === this.activeStackIdx ? ' selected-stack' : '');
+        stackCard.onclick = () => { this.activeStackIdx = sIdx; };
+
+        stackCard.ondragover = (e) => { e.preventDefault(); e.stopPropagation(); stackCard.classList.add('drag-over'); };
+        stackCard.ondragleave = () => stackCard.classList.remove('drag-over');
+        stackCard.ondrop = (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          stackCard.classList.remove('drag-over');
+          const op = e.dataTransfer?.getData('text/plain') || this.dragOp;
+          this.dragOp = null;
+          if (op) this.addBlockToCurrent(op, stack);
+        };
+
+        stack.forEach((node: BlockNode, nIdx: number) => {
+          stackCard.appendChild(this.renderBlockNode(node, stack, nIdx, scripts, brickTags, sIdx, activeScript.stacks));
+        });
+
+        stacksWrap.appendChild(stackCard);
+      });
+
+      wsCol.appendChild(stacksWrap);
+    }
+
+    const logs = this.cb.getDebugLogs?.() || [];
+    if (logs.length > 0) {
+      const dbg = document.createElement('div');
+      dbg.className = 'rb-blocks-debug';
+      dbg.innerHTML = `<div class="rb-blocks-debug-title">Script Debug Console (${logs.length})</div>` +
+        logs.slice(-6).map((l) => `<div class="rb-blocks-debug-line">${this.esc(l)}</div>`).join('');
+      wsCol.appendChild(dbg);
+    }
+
+    shell.append(scriptCol, paletteCol, wsCol);
+    this.host.appendChild(shell);
+
+    if (!document.getElementById('rb-brick-tags-datalist')) {
+      const dl = document.createElement('datalist');
+      dl.id = 'rb-brick-tags-datalist';
+      document.body.appendChild(dl);
+    }
+    const dl = document.getElementById('rb-brick-tags-datalist')!;
+    dl.innerHTML = brickTags.map((t) => `<option value="${this.esc(t)}"></option>`).join('');
+  }
+
+  private renderBlockNode(
+    node: BlockNode,
+    parentList: BlockNode[],
+    idx: number,
+    allScripts: BlockScriptDoc[],
+    brickTags: string[],
+    stackIdx?: number,
+    allStacks?: BlockNode[][]
+  ): HTMLElement {
+    const spec: BlockSpec | undefined = BLOCK_SPEC_MAP[node.op];
+    const cat = BLOCK_CATEGORIES.find((c) => c.id === (spec?.category || 'events'))!;
+
+    const wrap = document.createElement('div');
+    wrap.className = `rb-block-node rb-shape-${spec?.shape || 'stack'}`;
+    wrap.style.setProperty('--blk-col', cat.color);
+
+    const header = document.createElement('div');
+    header.className = 'rb-block-header';
+    header.style.background = cat.color;
+
+    const lbl = document.createElement('span');
+    lbl.className = 'rb-block-label';
+    lbl.textContent = spec?.label || node.op;
+    header.appendChild(lbl);
+
+    if (spec) {
+      for (const f of spec.fields) {
+        if (!node.fields) node.fields = {};
+        const curVal = node.fields[f.name] ?? f.default;
+        if (f.kind === 'color') {
+          const sel = document.createElement('select');
+          sel.className = 'rb-block-input';
+          sel.title = f.label || f.name;
+          BRICK_PALETTE.forEach((p, ci) => {
+            const opt = document.createElement('option');
+            opt.value = String(ci);
+            opt.textContent = p.name;
+            if (Number(curVal) === ci) opt.selected = true;
+            sel.appendChild(opt);
+          });
+          sel.onchange = () => { node.fields[f.name] = Number(sel.value); this.commit(allScripts); };
+          header.appendChild(sel);
+        } else if (f.kind === 'select' && f.options) {
+          const sel = document.createElement('select');
+          sel.className = 'rb-block-input';
+          sel.title = f.label || f.name;
+          for (const optVal of f.options) {
+            const opt = document.createElement('option');
+            opt.value = optVal;
+            opt.textContent = optVal;
+            if (String(curVal) === optVal) opt.selected = true;
+            sel.appendChild(opt);
+          }
+          sel.onchange = () => { node.fields[f.name] = sel.value; this.commit(allScripts); };
+          header.appendChild(sel);
+        } else if (f.kind === 'bool') {
+          const sel = document.createElement('select');
+          sel.className = 'rb-block-input';
+          for (const bVal of ['true', 'false']) {
+            const opt = document.createElement('option');
+            opt.value = bVal;
+            opt.textContent = bVal === 'true' ? 'True' : 'False';
+            if (String(curVal) === bVal) opt.selected = true;
+            sel.appendChild(opt);
+          }
+          sel.onchange = () => { node.fields[f.name] = sel.value === 'true'; this.commit(allScripts); };
+          header.appendChild(sel);
+        } else {
+          const el = document.createElement('input');
+          el.className = 'rb-block-input';
+          el.type = f.kind === 'number' ? 'number' : 'text';
+          el.title = f.label || f.name;
+          el.placeholder = f.label || f.name;
+          el.value = String(curVal ?? '');
+          el.style.width = f.kind === 'number' ? '56px' : '96px';
+          if (f.name === 'tag' && brickTags.length > 0) {
+            el.setAttribute('list', 'rb-brick-tags-datalist');
+          }
+          el.onchange = () => {
+            node.fields[f.name] = f.kind === 'number' ? Number(el.value) : el.value;
+            this.commit(allScripts);
+          };
+          header.appendChild(el);
+        }
+      }
+    }
+
+    const actions = document.createElement('span');
+    actions.className = 'rb-block-actions';
+    if (idx > 0 && spec?.shape !== 'hat') {
+      const up = document.createElement('button');
+      up.className = 'rb-block-act';
+      up.textContent = '↑';
+      up.title = 'Move Up';
+      up.onclick = (e) => {
+        e.stopPropagation();
+        if (idx > 0 && BLOCK_SPEC_MAP[parentList[idx - 1].op]?.shape !== 'hat') {
+          [parentList[idx - 1], parentList[idx]] = [parentList[idx], parentList[idx - 1]];
+          this.commit(allScripts);
+        }
+      };
+      actions.appendChild(up);
+    }
+    if (idx < parentList.length - 1 && spec?.shape !== 'hat') {
+      const dn = document.createElement('button');
+      dn.className = 'rb-block-act';
+      dn.textContent = '↓';
+      dn.title = 'Move Down';
+      dn.onclick = (e) => {
+        e.stopPropagation();
+        [parentList[idx + 1], parentList[idx]] = [parentList[idx], parentList[idx + 1]];
+        this.commit(allScripts);
+      };
+      actions.appendChild(dn);
+    }
+    const del = document.createElement('button');
+    del.className = 'rb-block-act';
+    del.textContent = '×';
+    del.title = 'Remove Block';
+    del.onclick = (e) => {
+      e.stopPropagation();
+      if (spec?.shape === 'hat' && allStacks && stackIdx !== undefined) {
+        allStacks.splice(stackIdx, 1);
+      } else {
+        parentList.splice(idx, 1);
+      }
+      this.commit(allScripts);
+    };
+    actions.appendChild(del);
+    header.appendChild(actions);
+    wrap.appendChild(header);
+
+    if (spec && (spec.shape === 'c-block' || spec.shape === 'c-else')) {
+      if (!node.body) node.body = [];
+      const bodyWrap = document.createElement('div');
+      bodyWrap.className = 'rb-block-body';
+      bodyWrap.style.borderLeftColor = cat.color;
+
+      bodyWrap.ondragover = (e) => { e.preventDefault(); e.stopPropagation(); bodyWrap.classList.add('drag-over'); };
+      bodyWrap.ondragleave = () => bodyWrap.classList.remove('drag-over');
+      bodyWrap.ondrop = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        bodyWrap.classList.remove('drag-over');
+        const op = e.dataTransfer?.getData('text/plain') || this.dragOp;
+        this.dragOp = null;
+        if (op) this.addBlockToCurrent(op, node.body);
+      };
+
+      node.body.forEach((child, cIdx) => {
+        bodyWrap.appendChild(this.renderBlockNode(child, node.body!, cIdx, allScripts, brickTags));
+      });
+      if (node.body.length === 0) {
+        const dropHint = document.createElement('div');
+        dropHint.className = 'rb-block-drop-hint';
+        dropHint.textContent = 'Drop blocks here';
+        bodyWrap.appendChild(dropHint);
+      }
+      wrap.appendChild(bodyWrap);
+
+      if (spec.shape === 'c-else') {
+        if (!node.elseBody) node.elseBody = [];
+        const elseHdr = document.createElement('div');
+        elseHdr.className = 'rb-block-else-hdr';
+        elseHdr.style.background = cat.color;
+        elseHdr.textContent = 'Else';
+        wrap.appendChild(elseHdr);
+
+        const elseWrap = document.createElement('div');
+        elseWrap.className = 'rb-block-body';
+        elseWrap.style.borderLeftColor = cat.color;
+        elseWrap.ondragover = (e) => { e.preventDefault(); e.stopPropagation(); elseWrap.classList.add('drag-over'); };
+        elseWrap.ondragleave = () => elseWrap.classList.remove('drag-over');
+        elseWrap.ondrop = (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          elseWrap.classList.remove('drag-over');
+          const op = e.dataTransfer?.getData('text/plain') || this.dragOp;
+          this.dragOp = null;
+          if (op) this.addBlockToCurrent(op, node.elseBody);
+        };
+        node.elseBody.forEach((child, cIdx) => {
+          elseWrap.appendChild(this.renderBlockNode(child, node.elseBody!, cIdx, allScripts, brickTags));
+        });
+        wrap.appendChild(elseWrap);
+      }
+    }
+
+    return wrap;
+  }
+
+  private esc(s: string): string {
+    return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] || c));
+  }
+}

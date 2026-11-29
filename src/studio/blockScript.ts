@@ -1,0 +1,285 @@
+// Roadblocks Blocks — Scratch-Style Visual Block Scripting Catalog & Built-In Templates.
+// Zero external dependencies (no Blockly). Defines 8 color-coded block categories,
+// shapes (hat, stack, c-block, reporter, boolean), typed sockets, and 5 ready-to-use templates.
+
+import type { BlockNode, BlockScriptDoc } from '../../server/types';
+
+export type BlockCategory =
+  | 'events'
+  | 'control'
+  | 'world'
+  | 'player'
+  | 'sensing'
+  | 'operators'
+  | 'variables'
+  | 'ui';
+
+export type BlockShape = 'hat' | 'stack' | 'c-block' | 'c-else' | 'reporter' | 'boolean';
+
+export interface BlockFieldDef {
+  name: string;
+  label?: string;
+  kind: 'text' | 'number' | 'color' | 'select' | 'bool';
+  default: string | number | boolean;
+  options?: readonly string[];
+  socket?: boolean; // can accept a dropped reporter/boolean pill
+}
+
+export interface BlockSpec {
+  op: string;
+  category: BlockCategory;
+  shape: BlockShape;
+  label: string;
+  fields: readonly BlockFieldDef[];
+}
+
+export const BLOCK_CATEGORIES: ReadonlyArray<{ id: BlockCategory; label: string; color: string }> = [
+  { id: 'events',    label: 'Events',            color: '#d99b00' },
+  { id: 'control',   label: 'Control',           color: '#e07a14' },
+  { id: 'world',     label: 'World & Bricks',    color: '#2563eb' },
+  { id: 'player',    label: 'Player & Combat',   color: '#dc2626' },
+  { id: 'sensing',   label: 'Sensing',           color: '#0891b2' },
+  { id: 'operators', label: 'Operators',         color: '#16a34a' },
+  { id: 'variables', label: 'Variables',         color: '#c2410c' },
+  { id: 'ui',        label: 'UI, Audio & Rounds',color: '#7c3aed' },
+];
+
+export const CATEGORY_COLOR: Record<BlockCategory, string> = Object.fromEntries(
+  BLOCK_CATEGORIES.map((c) => [c.id, c.color])
+) as Record<BlockCategory, string>;
+
+const TOOLS_OPT = ['Any', 'Sword', 'Rocket', 'Slingshot', 'Bomb', 'Snowball'];
+const SOUNDS_OPT = ['Jump', 'Bounce', 'Slash', 'Lunge', 'Rocket', 'Explosion', 'Clatter', 'Oof', 'Chime', 'Checkpoint', 'TileDrop'];
+const DISASTERS_OPT = ['None', 'Meteor Shower', 'Rising Acid', 'Tornado', 'Earthquake'];
+const TEAMS_OPT = ['Red', 'Blue', 'Yellow', 'Green'];
+const BOOL_OPT = ['True', 'False'];
+
+export const BLOCK_SPECS: readonly BlockSpec[] = [
+  // --- EVENTS (Hat blocks) ---
+  { op: 'ev_game_start',      category: 'events', shape: 'hat', label: 'When Game Starts', fields: [] },
+  { op: 'ev_round_start',     category: 'events', shape: 'hat', label: 'When Round Starts', fields: [] },
+  { op: 'ev_brick_touched',   category: 'events', shape: 'hat', label: 'When Brick Touched', fields: [{ name: 'tag', label: 'tag', kind: 'text', default: 'button' }] },
+  { op: 'ev_brick_destroyed', category: 'events', shape: 'hat', label: 'When Brick Destroyed', fields: [{ name: 'tag', label: 'tag', kind: 'text', default: 'target' }] },
+  { op: 'ev_player_spawn',    category: 'events', shape: 'hat', label: 'When Player Spawns', fields: [] },
+  { op: 'ev_player_died',     category: 'events', shape: 'hat', label: 'When Player Dies', fields: [] },
+  { op: 'ev_tool_used',       category: 'events', shape: 'hat', label: 'When Tool Used', fields: [{ name: 'tool', kind: 'select', default: 'Any', options: TOOLS_OPT }] },
+  { op: 'ev_player_chat',     category: 'events', shape: 'hat', label: 'When Chat Contains', fields: [{ name: 'text', kind: 'text', default: '!open' }] },
+  { op: 'ev_every_sec',       category: 'events', shape: 'hat', label: 'Every', fields: [{ name: 'sec', label: 'sec', kind: 'number', default: 1 }] },
+  { op: 'ev_broadcast',       category: 'events', shape: 'hat', label: 'When Broadcast Received', fields: [{ name: 'msg', kind: 'text', default: 'go' }] },
+
+  // --- CONTROL ---
+  { op: 'ctrl_wait',          category: 'control', shape: 'stack',   label: 'Wait', fields: [{ name: 'sec', label: 'sec', kind: 'number', default: 1, socket: true }] },
+  { op: 'ctrl_repeat',        category: 'control', shape: 'c-block', label: 'Repeat', fields: [{ name: 'times', label: 'times', kind: 'number', default: 5, socket: true }] },
+  { op: 'ctrl_while',         category: 'control', shape: 'c-block', label: 'Repeat While', fields: [{ name: 'cond', kind: 'bool', default: true, socket: true }] },
+  { op: 'ctrl_if',            category: 'control', shape: 'c-block', label: 'If', fields: [{ name: 'cond', kind: 'bool', default: true, socket: true }] },
+  { op: 'ctrl_if_else',       category: 'control', shape: 'c-else',  label: 'If / Else', fields: [{ name: 'cond', kind: 'bool', default: true, socket: true }] },
+  { op: 'ctrl_for_players',   category: 'control', shape: 'c-block', label: 'For Each Player', fields: [] },
+  { op: 'ctrl_broadcast',     category: 'control', shape: 'stack',   label: 'Broadcast', fields: [{ name: 'msg', kind: 'text', default: 'go' }] },
+  { op: 'ctrl_stop',          category: 'control', shape: 'stack',   label: 'Stop This Script', fields: [] },
+
+  // --- WORLD & BRICKS ---
+  { op: 'w_move_bricks',      category: 'world', shape: 'stack', label: 'Move Bricks', fields: [{ name: 'tag', kind: 'text', default: 'door' }, { name: 'dx', label: 'X', kind: 'number', default: 0, socket: true }, { name: 'dy', label: 'Y', kind: 'number', default: 4, socket: true }, { name: 'dz', label: 'Z', kind: 'number', default: 0, socket: true }] },
+  { op: 'w_set_pos',          category: 'world', shape: 'stack', label: 'Set Bricks Pos', fields: [{ name: 'tag', kind: 'text', default: 'door' }, { name: 'x', label: 'X', kind: 'number', default: 0, socket: true }, { name: 'y', label: 'Y', kind: 'number', default: 4, socket: true }, { name: 'z', label: 'Z', kind: 'number', default: 0, socket: true }] },
+  { op: 'w_set_color',        category: 'world', shape: 'stack', label: 'Set Bricks Color', fields: [{ name: 'tag', kind: 'text', default: 'door' }, { name: 'colorIdx', kind: 'color', default: 2 }] },
+  { op: 'w_set_alpha',        category: 'world', shape: 'stack', label: 'Set Bricks Transparency', fields: [{ name: 'tag', kind: 'text', default: 'door' }, { name: 'alpha', label: '0..1', kind: 'number', default: 0.5, socket: true }] },
+  { op: 'w_set_active',       category: 'world', shape: 'stack', label: 'Set Bricks Active', fields: [{ name: 'tag', kind: 'text', default: 'door' }, { name: 'val', kind: 'select', default: 'False', options: BOOL_OPT }] },
+  { op: 'w_set_solid',        category: 'world', shape: 'stack', label: 'Set Bricks Solid', fields: [{ name: 'tag', kind: 'text', default: 'door' }, { name: 'val', kind: 'select', default: 'False', options: BOOL_OPT }] },
+  { op: 'w_set_kill',         category: 'world', shape: 'stack', label: 'Set Bricks Kill-Brick', fields: [{ name: 'tag', kind: 'text', default: 'lava' }, { name: 'val', kind: 'select', default: 'True', options: BOOL_OPT }] },
+  { op: 'w_spawn_brick',      category: 'world', shape: 'stack', label: 'Spawn Temp Brick', fields: [{ name: 'x', label: 'X', kind: 'number', default: 0, socket: true }, { name: 'y', label: 'Y', kind: 'number', default: 4, socket: true }, { name: 'z', label: 'Z', kind: 'number', default: 0, socket: true }, { name: 'colorIdx', kind: 'color', default: 0 }, { name: 'life', label: 'sec', kind: 'number', default: 5 }] },
+  { op: 'w_explosion',        category: 'world', shape: 'stack', label: 'Create Explosion', fields: [{ name: 'x', label: 'X', kind: 'number', default: 0, socket: true }, { name: 'y', label: 'Y', kind: 'number', default: 4, socket: true }, { name: 'z', label: 'Z', kind: 'number', default: 0, socket: true }, { name: 'r', label: 'rad', kind: 'number', default: 8 }] },
+  { op: 'w_gravity',          category: 'world', shape: 'stack', label: 'Set World Gravity', fields: [{ name: 'g', kind: 'number', default: 32, socket: true }] },
+  { op: 'w_fluid_level',      category: 'world', shape: 'stack', label: 'Set Hazard Fluid Y', fields: [{ name: 'y', kind: 'number', default: 2, socket: true }] },
+  { op: 'w_disaster',         category: 'world', shape: 'stack', label: 'Trigger Disaster', fields: [{ name: 'kind', kind: 'select', default: 'Meteor Shower', options: DISASTERS_OPT }] },
+
+  // --- PLAYER & COMBAT ---
+  { op: 'p_tp_pos',           category: 'player', shape: 'stack', label: 'Teleport Player To', fields: [{ name: 'x', label: 'X', kind: 'number', default: 0, socket: true }, { name: 'y', label: 'Y', kind: 'number', default: 5, socket: true }, { name: 'z', label: 'Z', kind: 'number', default: 0, socket: true }] },
+  { op: 'p_tp_tag',           category: 'player', shape: 'stack', label: 'Teleport Player To Brick', fields: [{ name: 'tag', kind: 'text', default: 'spawn_pad' }] },
+  { op: 'p_launch',           category: 'player', shape: 'stack', label: 'Launch Player Vel', fields: [{ name: 'vx', label: 'VX', kind: 'number', default: 0, socket: true }, { name: 'vy', label: 'VY', kind: 'number', default: 42, socket: true }, { name: 'vz', label: 'VZ', kind: 'number', default: 0, socket: true }] },
+  { op: 'p_damage',           category: 'player', shape: 'stack', label: 'Damage Player', fields: [{ name: 'amt', kind: 'number', default: 25, socket: true }] },
+  { op: 'p_heal',             category: 'player', shape: 'stack', label: 'Heal Player', fields: [{ name: 'amt', kind: 'number', default: 25, socket: true }] },
+  { op: 'p_max_hp',           category: 'player', shape: 'stack', label: 'Set Player Max HP', fields: [{ name: 'hp', kind: 'number', default: 150, socket: true }] },
+  { op: 'p_speed',            category: 'player', shape: 'stack', label: 'Set Player Walk Speed', fields: [{ name: 'spd', kind: 'number', default: 28, socket: true }] },
+  { op: 'p_jump',             category: 'player', shape: 'stack', label: 'Set Player Jump Power', fields: [{ name: 'jmp', kind: 'number', default: 38, socket: true }] },
+  { op: 'p_give_tool',        category: 'player', shape: 'stack', label: 'Give Player Tool', fields: [{ name: 'tool', kind: 'select', default: 'Sword', options: TOOLS_OPT.slice(1) }] },
+  { op: 'p_clear_tools',      category: 'player', shape: 'stack', label: 'Clear Player Tools', fields: [] },
+  { op: 'p_set_team',         category: 'player', shape: 'stack', label: 'Set Player Team', fields: [{ name: 'team', kind: 'select', default: 'Red', options: TEAMS_OPT }] },
+  { op: 'p_add_score',        category: 'player', shape: 'stack', label: 'Add Player Score', fields: [{ name: 'amt', kind: 'number', default: 1, socket: true }] },
+  { op: 'p_award_tix',        category: 'player', shape: 'stack', label: 'Award Player Tix', fields: [{ name: 'amt', kind: 'number', default: 5 }] },
+  { op: 'p_respawn',          category: 'player', shape: 'stack', label: 'Respawn Player', fields: [] },
+  { op: 'p_eliminate',        category: 'player', shape: 'stack', label: 'Eliminate Player', fields: [] },
+
+  // --- SENSING (Reporters & Booleans) ---
+  { op: 's_player_name',      category: 'sensing', shape: 'reporter', label: 'Player Name', fields: [] },
+  { op: 's_player_hp',        category: 'sensing', shape: 'reporter', label: 'Player HP', fields: [] },
+  { op: 's_player_score',     category: 'sensing', shape: 'reporter', label: 'Player Score', fields: [] },
+  { op: 's_player_alive',     category: 'sensing', shape: 'boolean',  label: 'Player Alive?', fields: [] },
+  { op: 's_player_touching',  category: 'sensing', shape: 'boolean',  label: 'Player Touching', fields: [{ name: 'tag', kind: 'text', default: 'hill' }] },
+  { op: 's_alive_count',      category: 'sensing', shape: 'reporter', label: 'Alive Players Count', fields: [] },
+  { op: 's_round_time',       category: 'sensing', shape: 'reporter', label: 'Round Time Left', fields: [] },
+  { op: 's_brick_active',     category: 'sensing', shape: 'boolean',  label: 'Brick Active?', fields: [{ name: 'tag', kind: 'text', default: 'door' }] },
+
+  // --- OPERATORS ---
+  { op: 'op_math',            category: 'operators', shape: 'reporter', label: 'Math', fields: [{ name: 'a', kind: 'number', default: 1, socket: true }, { name: 'fn', kind: 'select', default: '+', options: ['+', '-', '*', '/', 'mod'] }, { name: 'b', kind: 'number', default: 1, socket: true }] },
+  { op: 'op_random',          category: 'operators', shape: 'reporter', label: 'Random', fields: [{ name: 'min', kind: 'number', default: 1, socket: true }, { name: 'max', label: 'to', kind: 'number', default: 10, socket: true }] },
+  { op: 'op_cmp',             category: 'operators', shape: 'boolean',  label: 'Compare', fields: [{ name: 'a', kind: 'number', default: 0, socket: true }, { name: 'fn', kind: 'select', default: '>=', options: ['=', '!=', '<', '>', '<=', '>='] }, { name: 'b', kind: 'number', default: 10, socket: true }] },
+  { op: 'op_logic',           category: 'operators', shape: 'boolean',  label: 'Logic', fields: [{ name: 'a', kind: 'bool', default: true, socket: true }, { name: 'fn', kind: 'select', default: 'and', options: ['and', 'or'] }, { name: 'b', kind: 'bool', default: true, socket: true }] },
+  { op: 'op_not',             category: 'operators', shape: 'boolean',  label: 'Not', fields: [{ name: 'a', kind: 'bool', default: false, socket: true }] },
+  { op: 'op_join',            category: 'operators', shape: 'reporter', label: 'Join Text', fields: [{ name: 'a', kind: 'text', default: 'Score: ', socket: true }, { name: 'b', kind: 'text', default: '0', socket: true }] },
+
+  // --- VARIABLES ---
+  { op: 'var_set',            category: 'variables', shape: 'stack',    label: 'Set Var', fields: [{ name: 'name', kind: 'text', default: 'score' }, { name: 'val', label: 'to', kind: 'number', default: 0, socket: true }] },
+  { op: 'var_change',         category: 'variables', shape: 'stack',    label: 'Change Var', fields: [{ name: 'name', kind: 'text', default: 'score' }, { name: 'by', label: 'by', kind: 'number', default: 1, socket: true }] },
+  { op: 'var_get',            category: 'variables', shape: 'reporter', label: 'Var', fields: [{ name: 'name', kind: 'text', default: 'score' }] },
+
+  // --- UI, AUDIO & ROUNDS ---
+  { op: 'ui_banner',          category: 'ui', shape: 'stack', label: 'Show Banner', fields: [{ name: 'text', kind: 'text', default: 'Door Opened!', socket: true }] },
+  { op: 'ui_chat',            category: 'ui', shape: 'stack', label: 'Send System Chat', fields: [{ name: 'text', kind: 'text', default: 'Welcome!', socket: true }] },
+  { op: 'ui_sound',           category: 'ui', shape: 'stack', label: 'Play Sound', fields: [{ name: 'sound', kind: 'select', default: 'Chime', options: SOUNDS_OPT }] },
+  { op: 'ui_hud_stat',        category: 'ui', shape: 'stack', label: 'Set HUD Stat', fields: [{ name: 'label', kind: 'text', default: 'Score' }, { name: 'val', label: 'to', kind: 'text', default: '0', socket: true }] },
+  { op: 'ui_round_timer',     category: 'ui', shape: 'stack', label: 'Set Round Timer', fields: [{ name: 'sec', kind: 'number', default: 60, socket: true }] },
+  { op: 'ui_end_round',       category: 'ui', shape: 'stack', label: 'End Round Winner', fields: [{ name: 'text', kind: 'text', default: 'Round Complete!', socket: true }] },
+];
+
+export const BLOCK_SPEC_MAP: Record<string, BlockSpec> = Object.fromEntries(
+  BLOCK_SPECS.map((s) => [s.op, s])
+);
+
+let nextBlockSeq = 1;
+export function makeBlock(
+  op: string,
+  fields?: Record<string, string | number | boolean>,
+  inputs?: Record<string, BlockNode | null>,
+  body?: BlockNode[],
+  elseBody?: BlockNode[]
+): BlockNode {
+  const spec = BLOCK_SPEC_MAP[op];
+  const mergedFields: Record<string, string | number | boolean> = {};
+  if (spec) {
+    for (const f of spec.fields) mergedFields[f.name] = f.default;
+  }
+  if (fields) Object.assign(mergedFields, fields);
+  return {
+    id: 'blk-' + (nextBlockSeq++) + '-' + Math.random().toString(36).slice(2, 5),
+    op,
+    fields: mergedFields,
+    inputs: inputs ? { ...inputs } : {},
+    body: spec && (spec.shape === 'c-block' || spec.shape === 'c-else') ? (body || []) : undefined,
+    elseBody: spec && spec.shape === 'c-else' ? (elseBody || []) : undefined,
+  };
+}
+
+export interface ScriptTemplateDef {
+  id: string;
+  name: string;
+  desc: string;
+  build: () => BlockScriptDoc;
+}
+
+export const SCRIPT_TEMPLATES: readonly ScriptTemplateDef[] = [
+  {
+    id: 'tpl_button_door',
+    name: 'Button Opens Door',
+    desc: 'Touch "button" → hide "door", show banner, play Chime, +1 score, wait 3s, close "door".',
+    build: () => ({
+      id: 'scr-' + Math.random().toString(36).slice(2, 8),
+      name: 'Button Opens Door',
+      enabled: true,
+      targetTag: 'button',
+      stacks: [[
+        makeBlock('ev_brick_touched', { tag: 'button' }),
+        makeBlock('w_set_active', { tag: 'door', val: 'False' }),
+        makeBlock('ui_banner', { text: 'Door Opened!' }),
+        makeBlock('ui_sound', { sound: 'Chime' }),
+        makeBlock('p_add_score', { amt: 1 }),
+        makeBlock('var_change', { name: 'opens', by: 1 }),
+        makeBlock('ui_hud_stat', { label: 'Door Opens', val: '0' }, { val: makeBlock('var_get', { name: 'opens' }) }),
+        makeBlock('ctrl_wait', { sec: 3 }),
+        makeBlock('w_set_active', { tag: 'door', val: 'True' }),
+      ]],
+    }),
+  },
+  {
+    id: 'tpl_coin_collector',
+    name: 'Coin Collector',
+    desc: 'Touch "coin" → hide brick, play Chime, +1 score & HUD update, respawn after 5s.',
+    build: () => ({
+      id: 'scr-' + Math.random().toString(36).slice(2, 8),
+      name: 'Coin Collector',
+      enabled: true,
+      targetTag: 'coin',
+      stacks: [[
+        makeBlock('ev_brick_touched', { tag: 'coin' }),
+        makeBlock('w_set_active', { tag: 'coin', val: 'False' }),
+        makeBlock('ui_sound', { sound: 'Chime' }),
+        makeBlock('p_add_score', { amt: 1 }),
+        makeBlock('var_change', { name: 'coins', by: 1 }),
+        makeBlock('ui_hud_stat', { label: 'Coins', val: '0' }, { val: makeBlock('var_get', { name: 'coins' }) }),
+        makeBlock('ctrl_wait', { sec: 5 }),
+        makeBlock('w_set_active', { tag: 'coin', val: 'True' }),
+      ]],
+    }),
+  },
+  {
+    id: 'tpl_speed_zone',
+    name: 'Speed & Low-Gravity Zone',
+    desc: 'Touch "boost" → boost walk speed & jump power for 5 seconds, then reset.',
+    build: () => ({
+      id: 'scr-' + Math.random().toString(36).slice(2, 8),
+      name: 'Speed & Low-Gravity Zone',
+      enabled: true,
+      targetTag: 'boost',
+      stacks: [[
+        makeBlock('ev_brick_touched', { tag: 'boost' }),
+        makeBlock('p_speed', { spd: 32 }),
+        makeBlock('p_jump', { jmp: 42 }),
+        makeBlock('ui_banner', { text: 'Speed & Jump Boost Active!' }),
+        makeBlock('ui_sound', { sound: 'Bounce' }),
+        makeBlock('ctrl_wait', { sec: 5 }),
+        makeBlock('p_speed', { spd: 16.5 }),
+        makeBlock('p_jump', { jmp: 25.5 }),
+      ]],
+    }),
+  },
+  {
+    id: 'tpl_rising_lava',
+    name: 'Rising Lava Survival',
+    desc: 'On round start → announce warning and steadily raise the hazard fluid every 0.5s.',
+    build: () => ({
+      id: 'scr-' + Math.random().toString(36).slice(2, 8),
+      name: 'Rising Lava Survival',
+      enabled: true,
+      stacks: [[
+        makeBlock('ev_round_start'),
+        makeBlock('var_set', { name: 'lavaY', val: -4 }),
+        makeBlock('ui_banner', { text: 'Warning: Rising Lava!' }),
+        makeBlock('ctrl_repeat', { times: 40 }, {}, [
+          makeBlock('var_change', { name: 'lavaY', by: 0.5 }),
+          makeBlock('w_fluid_level', { y: 0 }, { y: makeBlock('var_get', { name: 'lavaY' }) }),
+          makeBlock('ctrl_wait', { sec: 0.5 }),
+        ]),
+      ]],
+    }),
+  },
+  {
+    id: 'tpl_koth',
+    name: 'King of the Hill',
+    desc: 'Every 1s → for each player touching "hill" → +1 score & HUD stat; win at 20 points.',
+    build: () => ({
+      id: 'scr-' + Math.random().toString(36).slice(2, 8),
+      name: 'King of the Hill',
+      enabled: true,
+      stacks: [[
+        makeBlock('ev_every_sec', { sec: 1 }),
+        makeBlock('ctrl_for_players', {}, {}, [
+          makeBlock('ctrl_if', {}, { cond: makeBlock('s_player_touching', { tag: 'hill' }) }, [
+            makeBlock('p_add_score', { amt: 1 }),
+            makeBlock('ui_hud_stat', { label: 'Hill Points', val: '0' }, { val: makeBlock('s_player_score') }),
+            makeBlock('ctrl_if', {}, { cond: makeBlock('op_cmp', { fn: '>=', b: 20 }, { a: makeBlock('s_player_score') }) }, [
+              makeBlock('ui_end_round', { text: 'King of the Hill Victor!' }),
+            ]),
+          ]),
+        ]),
+      ]],
+    }),
+  },
+];

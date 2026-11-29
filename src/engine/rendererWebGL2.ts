@@ -1,0 +1,615 @@
+// Compact Visual-Parity WebGL2 Fallback Renderer (zero external libraries).
+// Activated ONLY when navigator.gpu has no adapter (e.g., headless software SwiftShader
+// without Vulkan WebGPU). Uses identical preallocated instance buffers & procedural shaders!
+
+import {
+  buildBeveledBrickMesh,
+  buildR6HeadMesh,
+  buildSphereMesh,
+  buildLinkedSwordMesh,
+  type MeshData,
+} from './meshes';
+import {
+  RenderBatches,
+  INSTANCE_BYTES,
+  MAX_BRICK_INST,
+  MAX_TRANSP_INST,
+  MAX_HEAD_INST,
+  MAX_SPHERE_INST,
+  MAX_SWORD_INST,
+} from './instanceBuilder';
+import type { IRenderer, RendererStats } from './rendererWebGPU';
+
+const VS_MAIN = `#version 300 es
+precision highp float;
+layout(location=0) in vec3 aPos;
+layout(location=1) in vec3 aNorm;
+layout(location=2) in vec2 aUv;
+layout(location=3) in vec4 iM0;
+layout(location=4) in vec4 iM1;
+layout(location=5) in vec4 iM2;
+layout(location=6) in vec4 iM3;
+layout(location=7) in vec4 iColor;
+layout(location=8) in vec4 iParams;
+
+uniform mat4 uViewProj;
+uniform mat4 uLightVP;
+
+out vec3 vWorldPos;
+out vec3 vWorldNorm;
+out vec3 vLocalPos;
+out vec3 vLocalNorm;
+out vec4 vColor;
+out vec4 vParams;
+out vec4 vLightPos;
+
+void main() {
+  mat4 model = mat4(iM0, iM1, iM2, iM3);
+  vec4 wp = model * vec4(aPos, 1.0);
+  vec3 rx = normalize(iM0.xyz);
+  vec3 ry = normalize(iM1.xyz);
+  vec3 rz = normalize(iM2.xyz);
+  vec3 wn = normalize(rx * aNorm.x + ry * aNorm.y + rz * aNorm.z);
+
+  vWorldPos = wp.xyz;
+  vWorldNorm = wn;
+  vLocalPos = aPos;
+  vLocalNorm = aNorm;
+  vColor = iColor;
+  vParams = iParams;
+  vLightPos = uLightVP * vec4(wp.xyz + wn * 0.18, 1.0);
+  gl_Position = uViewProj * wp;
+}
+`;
+
+const FS_MAIN = `#version 300 es
+precision highp float;
+in vec3 vWorldPos;
+in vec3 vWorldNorm;
+in vec3 vLocalPos;
+in vec3 vLocalNorm;
+in vec4 vColor;
+in vec4 vParams;
+in vec4 vLightPos;
+
+uniform vec4 uCamPos;
+uniform vec4 uSunDir;
+
+out vec4 fragColor;
+
+float evalClassicFace(vec3 lp, float style) {
+  if (lp.z < 0.20) return 0.0;
+  float fx = lp.x;
+  float fy = lp.y;
+  int st = int(style + 0.5);
+  float ink = 0.0;
+
+  if (st == 5) {
+    // Robot visor + LED mouth grid
+    if (abs(fx) < 0.27 && abs(fy - 0.09) < 0.075) return 1.0;
+    if (abs(fx) < 0.18 && abs(fy + 0.13) < 0.035) {
+      float bars = step(0.35, fract((fx + 0.2) * 14.0));
+      return bars;
+    }
+    return 0.0;
+  }
+
+  // Left & right eyes
+  float ex = abs(fx) - 0.145;
+  float ey = fy - 0.095;
+  if (st == 3 && fx > 0.0) {
+    // Wink right eye curved arc
+    float wArc = fy - 0.09 + (ex * ex) * 4.5;
+    if (abs(ex) < 0.085) ink = max(ink, 1.0 - smoothstep(0.014, 0.024, abs(wArc)));
+  } else if (st == 1) {
+    // Chill half-lidded eyes
+    float eyeDist = length(vec2(ex * 1.35, (ey + 0.01) * 1.35));
+    if (fy < 0.115) ink = max(ink, 1.0 - smoothstep(0.048, 0.062, eyeDist));
+    if (abs(ex) < 0.075 && abs(fy - 0.125) < 0.016) ink = 1.0;
+  } else {
+    float eyeDist = length(vec2(ex * 1.45, ey * 0.92));
+    ink = max(ink, 1.0 - smoothstep(0.052, 0.068, eyeDist));
+  }
+
+  if (st == 2) {
+    // Determined angled eyebrows
+    float browY = fy - (0.19 - abs(fx) * 0.28);
+    if (abs(fx) > 0.05 && abs(fx) < 0.24 && abs(browY) < 0.024) ink = 1.0;
+  }
+
+  if (st == 9) {
+    // Cool Brows
+    if (abs(fx) > 0.06 && abs(fx) < 0.23 && abs(fy - 0.19) < 0.022) ink = 1.0;
+  }
+  if (st == 8) {
+    // Starry Eyes sparkle cross
+    float sx = abs(fx) - 0.145;
+    float sy = fy - 0.095;
+    if ((abs(sx) < 0.018 && abs(sy) < 0.09) || (abs(sy) < 0.018 && abs(sx) < 0.09)) ink = 1.0;
+  }
+  if (st == 6) {
+    // Surprised :O
+    float oDist = length(vec2(fx * 1.1, (fy + 0.12) * 0.9));
+    if (oDist < 0.09 && oDist > 0.05) ink = 1.0;
+  } else if (st == 7) {
+    // Cat Smirk :3
+    float w1 = abs(fy + 0.12 - (abs(fx) - 0.07) * (abs(fx) - 0.07) * 5.0);
+    if (abs(fx) < 0.16 && w1 < 0.022) ink = 1.0;
+  } else if (st == 4) {
+    // Epic Grin :D
+    float my = fy + 0.09;
+    float mDist = length(vec2(fx * 0.72, my * 1.1));
+    if (my < 0.03 && mDist < 0.14) ink = 1.0;
+  } else if (st == 1) {
+    // Chill smirk
+    float sm = fy + 0.11 - fx * 0.22;
+    if (fx > -0.10 && fx < 0.19) ink = max(ink, 1.0 - smoothstep(0.016, 0.026, abs(sm)));
+  } else {
+    float arcY = fy + 0.03 - (fx * fx) * 1.85;
+    if (abs(fx) < 0.21) ink = max(ink, 1.0 - smoothstep(0.018, 0.030, abs(arcY + 0.12)));
+  }
+  return ink;
+}
+
+vec3 evalTShirt(vec3 lp, vec3 ln, vec3 baseCol, int tid) {
+  if (ln.z < 0.7) return baseCol;
+  float u = lp.x; // -0.5..0.5
+  float v = lp.y; // -0.5..0.5
+  if (tid == 1) {
+    // Roadblocks "R" Emblem
+    if (abs(u) < 0.30 && abs(v) < 0.30) {
+      vec3 c = vec3(0.97, 0.97, 0.98);
+      if (abs(u) > 0.25 || abs(v) > 0.25) c = vec3(0.78, 0.16, 0.12);
+      // Geometric R inside
+      bool stem = (u > -0.16 && u < -0.07 && v > -0.20 && v < 0.20);
+      bool topBar = (u > -0.16 && u < 0.13 && v > 0.12 && v < 0.20);
+      bool midBar = (u > -0.16 && u < 0.13 && v > -0.02 && v < 0.05);
+      bool rightLoop = (u > 0.06 && u < 0.14 && v > 0.02 && v < 0.18);
+      bool leg = (u > -0.03 && u < 0.16 && v < 0.0 && v > -0.20 && abs((u - 0.06) + (v + 0.10) * 0.75) < 0.055);
+      if (stem || topBar || midBar || rightLoop || leg) c = vec3(0.82, 0.15, 0.11);
+      return c;
+    }
+  } else if (tid == 2) {
+    // Bloxy Cola emblem
+    if (abs(u) < 0.28 && abs(v) < 0.34) {
+      vec3 c = vec3(0.74, 0.12, 0.10);
+      if (abs(v) > 0.27) c = vec3(0.84, 0.86, 0.90);
+      if (abs(v + u * 0.45) < 0.07) c = vec3(0.98, 0.82, 0.20);
+      return c;
+    }
+  } else if (tid == 3) {
+    // Sword Crest
+    if (abs(u) < 0.26 && v > -0.30 && v < 0.28) {
+      vec3 c = vec3(0.12, 0.28, 0.58);
+      if (abs(u) > 0.22 || v > 0.24 || v < -0.26) c = vec3(0.96, 0.78, 0.18);
+      if (abs(u - v) < 0.045 || abs(u + v) < 0.045) c = vec3(0.92, 0.95, 0.98);
+      return c;
+    }
+  } else if (tid == 4) {
+    // Classic Checkerboard
+    if (abs(u) < 0.38 && abs(v) < 0.38) {
+      float cx = floor((u + 0.5) * 6.0);
+      float cy = floor((v + 0.5) * 6.0);
+      float chk = mod(cx + cy, 2.0);
+      return chk > 0.5 ? vec3(0.96, 0.96, 0.97) : vec3(0.08, 0.09, 0.11);
+    }
+  } else if (tid == 5) {
+    vec3 c = vec3(0.10, 0.11, 0.14);
+    if (abs(u) < (v + 0.26) * 0.48 && v > -0.22) c = vec3(0.97, 0.97, 0.98);
+    if (abs(u) < 0.11 && abs(v - 0.30) < 0.05) c = vec3(0.85, 0.14, 0.12);
+    if (length(vec2(u, v + 0.04)) < 0.032 || length(vec2(u, v + 0.18)) < 0.032) c = vec3(0.18, 0.20, 0.24);
+    return c;
+  } else if (tid == 6) {
+    // Gold Star
+    float a = atan(v, u);
+    float r = length(vec2(u, v));
+    float starR = 0.22 + 0.10 * cos(a * 5.0 - 1.57);
+    if (r < starR) return vec3(0.98, 0.80, 0.16);
+  } else if (tid == 7) {
+    // Brick Wall
+    if (abs(u) < 0.36 && abs(v) < 0.36) {
+      float row = floor((v + 0.5) * 6.0);
+      float xOff = mod(row, 2.0) * 0.5;
+      float bx = fract((u + 0.5) * 4.0 + xOff);
+      float by = fract((v + 0.5) * 6.0);
+      if (bx < 0.09 || by < 0.12) return vec3(0.82, 0.82, 0.80);
+      return vec3(0.76, 0.20, 0.14);
+    }
+  } else if (tid == 8) {
+    // Lightning Bolt
+    if (abs(u) < 0.28 && abs(v) < 0.34) {
+      bool top = (v > 0.0 && abs(u - v * 0.45 + 0.04) < 0.075);
+      bool bot = (v <= 0.0 && abs(u - v * 0.45 - 0.04) < 0.075);
+      if (top || bot) return vec3(0.99, 0.86, 0.15);
+    }
+  } else if (tid == 9) {
+    // Skull Cross
+    if (length(vec2(u, v - 0.06)) < 0.18) {
+      if (length(vec2(abs(u) - 0.06, v - 0.08)) < 0.04) return vec3(0.08, 0.09, 0.11);
+      return vec3(0.96, 0.96, 0.97);
+    }
+    if (abs(u) < 0.09 && v > -0.18 && v < -0.05) return vec3(0.96, 0.96, 0.97);
+  } else if (tid == 10) {
+    // Rainbow Stripes
+    if (abs(u) < 0.38 && abs(v) < 0.32) {
+      int band = int(floor((v + 0.32) / 0.128));
+      if (band == 0) return vec3(0.45, 0.20, 0.72);
+      if (band == 1) return vec3(0.10, 0.48, 0.88);
+      if (band == 2) return vec3(0.24, 0.76, 0.28);
+      if (band == 3) return vec3(0.98, 0.82, 0.18);
+      return vec3(0.90, 0.20, 0.16);
+    }
+  }
+  return baseCol;
+}
+
+void main() {
+  int matType = int(vParams.x + 0.5);
+  vec3 sc = vParams.yzw;
+  vec3 baseCol = vColor.rgb;
+  vec3 N = normalize(vWorldNorm);
+  float specPow = 48.0;
+  float specStr = 0.34;
+  float emissive = 0.0;
+
+  if (matType == 0) {
+    float lx = (vLocalPos.x + 0.5) * sc.x;
+    float ly = (vLocalPos.y + 0.5) * sc.y;
+    float lz = (vLocalPos.z + 0.5) * sc.z;
+    float studFw = max(fwidth(lx), fwidth(lz));
+    float studAA = 1.0 - smoothstep(0.18, 0.56, studFw);
+    if (vLocalNorm.y > 0.7) {
+      vec2 cell = fract(vec2(lx, lz)) - 0.5;
+      float d = length(cell);
+      float rim = smoothstep(0.24, 0.32, d) * (1.0 - smoothstep(0.32, 0.39, d)) * studAA;
+      float cap = (1.0 - smoothstep(0.27, 0.31, d)) * studAA;
+      float ao = 1.0 - 0.24 * smoothstep(0.31, 0.36, d) * (1.0 - smoothstep(0.38, 0.46, d)) * studAA;
+      baseCol *= ao;
+      baseCol += vec3(0.045) * cap;
+      vec2 dir2 = cell / max(d, 0.001);
+      N = normalize(N + vec3(dir2.x, 0.0, dir2.y) * rim * 0.52);
+    } else if (vLocalNorm.y < -0.7) {
+      vec2 cell = fract(vec2(lx, lz)) - 0.5;
+      float d = length(cell);
+      float recess = smoothstep(0.24, 0.30, d) * (1.0 - smoothstep(0.30, 0.36, d)) * studAA;
+      baseCol *= (1.0 - 0.22 * recess);
+    }
+    float edgeX = min(lx, sc.x - lx);
+    float edgeY = min(ly, sc.y - ly);
+    float edgeZ = min(lz, sc.z - lz);
+    float minEdge = abs(vLocalNorm.y) > 0.5 ? min(edgeX, edgeZ) : (abs(vLocalNorm.x) > 0.5 ? min(edgeY, edgeZ) : min(edgeX, edgeY));
+    float bevel = 1.0 - smoothstep(0.0, 0.11, minEdge);
+    baseCol = mix(baseCol, baseCol * 0.86 + vec3(0.06), bevel * 0.6);
+  } else if (matType == 2) {
+    emissive = 0.72;
+    specStr = 0.55;
+  } else if (matType == 3) {
+    float ink = evalClassicFace(vLocalPos, vParams.y);
+    baseCol = mix(baseCol, vec3(0.06, 0.06, 0.07), ink);
+    specStr = 0.40 * (1.0 - ink * 0.8);
+  } else if (matType == 4) {
+    float lx = (vLocalPos.x + 0.5) * sc.x;
+    float ly = (vLocalPos.y + 0.5) * sc.y;
+    float lz = (vLocalPos.z + 0.5) * sc.z;
+    float u = abs(vLocalNorm.x) > 0.5 ? lz : lx;
+    float fU = fract(u * 0.5);
+    float fY = fract(ly * 0.5);
+    float border = min(min(fU, 1.0 - fU), min(fY, 1.0 - fY));
+    float diag = min(abs(fU - fY), abs(fU + fY - 1.0));
+    float bar = 1.0 - smoothstep(0.08, 0.13, min(border, diag * 0.85));
+    baseCol = mix(baseCol * 0.35, baseCol * 1.45 + vec3(0.18), bar);
+    specPow = 64.0;
+    specStr = 0.48;
+  } else if (matType == 6) {
+    baseCol = evalTShirt(vLocalPos, vLocalNorm, baseCol, int(vParams.y + 0.5));
+  } else if (matType == 5) {
+    if (vLocalNorm.y > 0.7) {
+      vec2 p = vLocalPos.xz * 2.0;
+      float d = length(p);
+      float ring = smoothstep(0.55, 0.62, d) * (1.0 - smoothstep(0.75, 0.82, d));
+      float ang = atan(p.y, p.x);
+      float rays = pow(abs(cos(ang * 4.0)), 6.0) * (1.0 - smoothstep(0.15, 0.56, d));
+      float center = 1.0 - smoothstep(0.14, 0.20, d);
+      float decal = clamp(ring + rays * 0.85 + center, 0.0, 1.0);
+      baseCol = mix(baseCol, vec3(0.98, 0.99, 1.0), decal * 0.88);
+    }
+  }
+
+  vec3 L = normalize(uSunDir.xyz);
+  vec3 V = normalize(uCamPos.xyz - vWorldPos);
+  vec3 H = normalize(L + V);
+  float ndotl = max(dot(N, L), 0.0);
+  float hemi = N.y * 0.5 + 0.5;
+  vec3 ambient = mix(vec3(0.18, 0.22, 0.30), vec3(0.34, 0.43, 0.56), hemi);
+  vec3 sunCol = vec3(1.06, 0.99, 0.90);
+  float spec = pow(max(dot(N, H), 0.0), specPow) * specStr * step(0.01, ndotl);
+
+  vec3 lit = baseCol * (ambient + sunCol * ndotl * 0.88) + sunCol * spec;
+  lit = mix(lit, baseCol * 1.15, emissive);
+
+  float dist = length(uCamPos.xyz - vWorldPos);
+  float fogAmt = clamp((dist - 155.0) / 280.0, 0.0, 0.65);
+  lit = mix(lit, vec3(0.74, 0.88, 0.99), fogAmt);
+  vec3 finalRgb = clamp(pow(clamp(lit, 0.0, 1.35), vec3(0.96)), 0.0, 1.0);
+  fragColor = vec4(finalRgb, vColor.a);
+}
+`;
+
+const VS_SKY = `#version 300 es
+precision highp float;
+out vec2 vNdc;
+void main() {
+  vec2 pts[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+  vNdc = pts[gl_VertexID];
+  gl_Position = vec4(vNdc, 0.9999, 1.0);
+}
+`;
+
+const FS_SKY = `#version 300 es
+precision highp float;
+in vec2 vNdc;
+uniform mat4 uInvVP;
+uniform vec4 uCamPos;
+uniform vec4 uSunDir;
+out vec4 fragColor;
+
+float hash2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
+float noise2(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash2(i), hash2(i + vec2(1.0, 0.0)), u.x),
+             mix(hash2(i + vec2(0.0, 1.0)), hash2(i + vec2(1.0, 1.0)), u.x), u.y);
+}
+float fbm(vec2 p) {
+  float v = 0.0; float amp = 0.5;
+  for (int i = 0; i < 4; i++) {
+    v += amp * noise2(p);
+    p = p * 2.04 + vec2(17.3, 9.1);
+    amp *= 0.5;
+  }
+  return v;
+}
+
+void main() {
+  vec4 farClip = uInvVP * vec4(vNdc, 1.0, 1.0);
+  vec3 dir = normalize(farClip.xyz / farClip.w - uCamPos.xyz);
+  float h = clamp(dir.y, -0.2, 1.0);
+  vec3 zenith = vec3(0.21, 0.51, 0.89);
+  vec3 horizon = vec3(0.76, 0.90, 1.00);
+  vec3 below = vec3(0.58, 0.78, 0.96);
+  vec3 sky = h < 0.0 ? mix(horizon, below, clamp(-h * 4.0, 0.0, 1.0)) : mix(horizon, zenith, pow(max(h, 0.0), 0.58));
+
+  if (dir.y > 0.03) {
+    float t = uCamPos.w * 0.015;
+    vec2 uv = dir.xz / (dir.y + 0.18) * 1.45 + vec2(t, t * 0.4);
+    float c = fbm(uv);
+    float mask = smoothstep(0.50, 0.74, c) * smoothstep(0.03, 0.22, dir.y);
+    vec3 shade = mix(vec3(0.85, 0.91, 0.98), vec3(1.0, 1.0, 0.98), smoothstep(0.54, 0.78, c));
+    sky = mix(sky, shade, mask * 0.90);
+  }
+  vec3 sunD = normalize(uSunDir.xyz);
+  float sdot = max(dot(dir, sunD), 0.0);
+  sky += vec3(1.0, 0.95, 0.80) * pow(sdot, 22.0) * 0.28;
+  sky += vec3(1.0, 0.99, 0.92) * smoothstep(0.9972, 0.9990, sdot) * 1.1;
+  fragColor = vec4(clamp(sky, 0.0, 1.0), 1.0);
+}
+`;
+
+interface GLMesh {
+  vao: WebGLVertexArrayObject;
+  instBuf: WebGLBuffer;
+  indexCount: number;
+}
+
+export class WebGL2FallbackRenderer implements IRenderer {
+  public readonly backend = 'WebGL2' as const;
+  public readonly tier = 'webgl2-compat' as const;
+  public readonly zeroToOneDepth = false;
+
+  private gl: WebGL2RenderingContext;
+  private progMain: WebGLProgram;
+  private progSky: WebGLProgram;
+  private skyVao: WebGLVertexArrayObject;
+
+  private uViewProj: WebGLUniformLocation | null;
+  private uLightVP: WebGLUniformLocation | null;
+  private uCamPos: WebGLUniformLocation | null;
+  private uSunDir: WebGLUniformLocation | null;
+
+  private uSkyInvVP: WebGLUniformLocation | null;
+  private uSkyCam: WebGLUniformLocation | null;
+  private uSkySun: WebGLUniformLocation | null;
+
+  private meshBrickOpaque: GLMesh;
+  private meshBrickTransp: GLMesh;
+  private meshHead: GLMesh;
+  private meshSphere: GLMesh;
+  private meshSword: GLMesh;
+
+  private lastGpuMs = 0;
+  private lastDrawCalls = 0;
+  private lastInstances = 0;
+
+  private constructor(gl: WebGL2RenderingContext) {
+    this.gl = gl;
+    this.progMain = this.compile(VS_MAIN, FS_MAIN);
+    this.progSky = this.compile(VS_SKY, FS_SKY);
+    this.skyVao = gl.createVertexArray()!;
+
+    this.uViewProj = gl.getUniformLocation(this.progMain, 'uViewProj');
+    this.uLightVP = gl.getUniformLocation(this.progMain, 'uLightVP');
+    this.uCamPos = gl.getUniformLocation(this.progMain, 'uCamPos');
+    this.uSunDir = gl.getUniformLocation(this.progMain, 'uSunDir');
+
+    this.uSkyInvVP = gl.getUniformLocation(this.progSky, 'uInvVP');
+    this.uSkyCam = gl.getUniformLocation(this.progSky, 'uCamPos');
+    this.uSkySun = gl.getUniformLocation(this.progSky, 'uSunDir');
+
+    const brick = buildBeveledBrickMesh();
+    this.meshBrickOpaque = this.createMesh(brick, MAX_BRICK_INST);
+    this.meshBrickTransp = this.createMesh(brick, MAX_TRANSP_INST);
+    this.meshHead = this.createMesh(buildR6HeadMesh(), MAX_HEAD_INST);
+    this.meshSphere = this.createMesh(buildSphereMesh(), MAX_SPHERE_INST);
+    this.meshSword = this.createMesh(buildLinkedSwordMesh(), MAX_SWORD_INST);
+
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
+  }
+
+  public static create(canvas: HTMLCanvasElement, preserveDrawingBuffer = false): WebGL2FallbackRenderer | null {
+    const gl = canvas.getContext('webgl2', { antialias: true, alpha: false, preserveDrawingBuffer, powerPreference: 'high-performance' });
+    if (!gl) return null;
+    return new WebGL2FallbackRenderer(gl);
+  }
+
+  private compile(vsSrc: string, fsSrc: string): WebGLProgram {
+    const gl = this.gl;
+    const vs = gl.createShader(gl.VERTEX_SHADER)!;
+    gl.shaderSource(vs, vsSrc);
+    gl.compileShader(vs);
+    const fs = gl.createShader(gl.FRAGMENT_SHADER)!;
+    gl.shaderSource(fs, fsSrc);
+    gl.compileShader(fs);
+    const p = gl.createProgram()!;
+    gl.attachShader(p, vs);
+    gl.attachShader(p, fs);
+    gl.linkProgram(p);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return p;
+  }
+
+  private createMesh(m: MeshData, maxInst: number): GLMesh {
+    const gl = this.gl;
+    const vao = gl.createVertexArray()!;
+    gl.bindVertexArray(vao);
+
+    const vb = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, vb);
+    gl.bufferData(gl.ARRAY_BUFFER, m.vertices, gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 32, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 32, 12);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 32, 24);
+
+    const ib = gl.createBuffer()!;
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, m.indices, gl.STATIC_DRAW);
+
+    const instBuf = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, instBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, maxInst * INSTANCE_BYTES, gl.DYNAMIC_DRAW);
+    for (let k = 0; k < 6; k++) {
+      gl.enableVertexAttribArray(3 + k);
+      gl.vertexAttribPointer(3 + k, 4, gl.FLOAT, false, INSTANCE_BYTES, k * 16);
+      gl.vertexAttribDivisor(3 + k, 1);
+    }
+
+    gl.bindVertexArray(null);
+    return { vao, instBuf, indexCount: m.indexCount };
+  }
+
+  public resize(width: number, height: number): void {
+    this.gl.viewport(0, 0, Math.max(1, width), Math.max(1, height));
+  }
+
+  private drawBatch(m: GLMesh, data: Float32Array, count: number): void {
+    if (count <= 0) return;
+    const gl = this.gl;
+    gl.bindVertexArray(m.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, m.instBuf);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 0, count * 24);
+    gl.drawElementsInstanced(gl.TRIANGLES, m.indexCount, gl.UNSIGNED_SHORT, 0, count);
+    this.lastDrawCalls++;
+  }
+
+  public render(
+    viewProj: Float32Array,
+    invViewProj: Float32Array,
+    lightViewProj: Float32Array,
+    camX: number, camY: number, camZ: number,
+    simTime: number,
+    batches: RenderBatches
+  ): void {
+    const t0 = performance.now();
+    const gl = this.gl;
+    this.lastDrawCalls = 0;
+
+    gl.clearColor(0.45, 0.72, 0.96, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    gl.useProgram(this.progMain);
+    gl.uniformMatrix4fv(this.uViewProj, false, viewProj);
+    gl.uniformMatrix4fv(this.uLightVP, false, lightViewProj);
+    gl.uniform4f(this.uCamPos, camX, camY, camZ, simTime);
+    gl.uniform4f(this.uSunDir, 0.45, 0.78, 0.42, 0);
+
+    gl.depthMask(true);
+    gl.disable(gl.BLEND);
+    this.drawBatch(this.meshBrickOpaque, batches.brickOpaque, batches.brickOpaqueCount);
+    this.drawBatch(this.meshHead, batches.heads, batches.headCount);
+    this.drawBatch(this.meshSphere, batches.spheres, batches.sphereCount);
+    this.drawBatch(this.meshSword, batches.swords, batches.swordCount);
+
+    // Skybox
+    gl.depthFunc(gl.LEQUAL);
+    gl.depthMask(false);
+    gl.useProgram(this.progSky);
+    gl.uniformMatrix4fv(this.uSkyInvVP, false, invViewProj);
+    gl.uniform4f(this.uSkyCam, camX, camY, camZ, simTime);
+    gl.uniform4f(this.uSkySun, 0.45, 0.78, 0.42, 0);
+    gl.bindVertexArray(this.skyVao);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    this.lastDrawCalls++;
+    gl.depthFunc(gl.LESS);
+
+    // Translucent bricks & particles
+    if (batches.brickTranspCount > 0) {
+      gl.useProgram(this.progMain);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      this.drawBatch(this.meshBrickTransp, batches.brickTransp, batches.brickTranspCount);
+      gl.disable(gl.BLEND);
+    }
+    gl.depthMask(true);
+
+    this.lastInstances =
+      batches.brickOpaqueCount +
+      batches.brickTranspCount +
+      batches.headCount +
+      batches.sphereCount +
+      batches.swordCount;
+    this.lastGpuMs = performance.now() - t0;
+  }
+
+  public getStats(): RendererStats {
+    return {
+      backend: 'WebGL2',
+      tier: this.tier,
+      gpuTimeMs: this.lastGpuMs,
+      hasTimestampQueries: false,
+      msaaSamples: 1,
+      shadowRes: 0,
+      drawCalls: this.lastDrawCalls,
+      instances: this.lastInstances,
+    };
+  }
+
+  public dispose(): void {
+    const gl = this.gl;
+    try {
+      gl.deleteProgram(this.progMain);
+      gl.deleteProgram(this.progSky);
+      gl.deleteVertexArray(this.skyVao);
+      for (const m of [this.meshBrickOpaque, this.meshBrickTransp, this.meshHead, this.meshSphere, this.meshSword]) {
+        gl.deleteVertexArray(m.vao);
+        gl.deleteBuffer(m.instBuf);
+      }
+      gl.getExtension('WEBGL_lose_context')?.loseContext();
+    } catch { /* ignore */ }
+  }
+}

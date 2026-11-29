@@ -1,0 +1,654 @@
+// Deterministic, Sandboxed Scratch-Style Visual Block Script Runtime for Roadblocks.
+// Zero eval() / new Function(). Runs inside the authoritative 30 Hz tick with strict
+// safety budgets (max 500 ops/thread/tick, max 128 concurrent threads, runaway loop guard).
+
+import type { BlockNode, BlockScriptDoc } from '../../server/types';
+import {
+  WorldState,
+  MAX_PLAYERS,
+  BF_SOLID,
+  BF_KILL,
+  MAT_STUDDED,
+  SFX_JUMP,
+  SFX_BOUNCE,
+  SFX_SLASH,
+  SFX_LUNGE,
+  SFX_ROCKET,
+  SFX_EXPLOSION,
+  SFX_CLATTER,
+  SFX_OOF,
+  SFX_CHIME,
+  SFX_CHECKPOINT,
+  SFX_TILE_DROP,
+  TOOL_SWORD,
+  TOOL_ROCKET,
+  TOOL_SLINGSHOT,
+  TOOL_BOMB,
+  TOOL_SNOWBALL,
+  DISASTER_NONE,
+  DISASTER_METEOR,
+  DISASTER_ACID,
+  DISASTER_TORNADO,
+  DISASTER_EARTHQUAKE,
+  type SimCallbacks,
+} from './physics';
+import { getBrickRGB } from './avatar';
+
+const MAX_OPS_PER_THREAD_TICK = 500;
+const MAX_THREADS = 128;
+
+interface ExecFrame {
+  nodes: BlockNode[];
+  ip: number;
+  loopKind?: 'repeat' | 'while' | 'players';
+  loopNode?: BlockNode;
+  loopRemaining?: number;
+  playerCursor?: number;
+}
+
+interface ScriptThread {
+  scriptName: string;
+  frames: ExecFrame[];
+  waitSec: number;
+  playerSlot: number;
+  brickIdx: number;
+  stopped: boolean;
+}
+
+export interface ScriptRuntimeHooks {
+  onAnnouncement: (text: string) => void;
+  onSystemChat: (text: string) => void;
+  onHudStat: (label: string, value: string) => void;
+  onAwardTix: (playerSlot: number, amount: number) => void;
+  onLog?: (entry: string) => void;
+}
+
+const SOUND_MAP: Record<string, number> = {
+  Jump: SFX_JUMP, Bounce: SFX_BOUNCE, Slash: SFX_SLASH, Lunge: SFX_LUNGE,
+  Rocket: SFX_ROCKET, Explosion: SFX_EXPLOSION, Clatter: SFX_CLATTER,
+  Oof: SFX_OOF, Chime: SFX_CHIME, Checkpoint: SFX_CHECKPOINT, TileDrop: SFX_TILE_DROP,
+};
+
+const TOOL_MAP: Record<string, number> = {
+  Sword: TOOL_SWORD, Rocket: TOOL_ROCKET, Slingshot: TOOL_SLINGSHOT,
+  Bomb: TOOL_BOMB, Snowball: TOOL_SNOWBALL,
+};
+
+const DISASTER_MAP: Record<string, number> = {
+  None: DISASTER_NONE, 'Meteor Shower': DISASTER_METEOR, 'Rising Acid': DISASTER_ACID,
+  Tornado: DISASTER_TORNADO, Earthquake: DISASTER_EARTHQUAKE,
+};
+
+const TEAM_MAP: Record<string, number> = { Red: 0, Blue: 1, Yellow: 2, Green: 3 };
+
+export class BlockScriptRuntime {
+  private scripts: BlockScriptDoc[] = [];
+  private threads: ScriptThread[] = [];
+  private globals = new Map<string, number | string>();
+  private everyTimers = new Map<string, number>();
+  private touchCooldowns = new Map<string, number>();
+  private tempBricks: Array<{ idx: number; life: number }> = [];
+  private tixAwardedThisRound = 0;
+
+  public readonly debugLogs: string[] = [];
+  public throttledLoopCount = 0;
+
+  private hooks: ScriptRuntimeHooks;
+
+  constructor(hooks: ScriptRuntimeHooks) {
+    this.hooks = hooks;
+  }
+
+  public loadScripts(docs: readonly BlockScriptDoc[]): void {
+    this.scripts = docs.filter((d) => d && d.enabled);
+    this.threads = [];
+    this.globals.clear();
+    this.everyTimers.clear();
+    this.touchCooldowns.clear();
+    this.tempBricks = [];
+    this.tixAwardedThisRound = 0;
+    this.throttledLoopCount = 0;
+    this.debugLogs.length = 0;
+  }
+
+  public log(msg: string): void {
+    this.debugLogs.push(msg);
+    if (this.debugLogs.length > 60) this.debugLogs.shift();
+    this.hooks.onLog?.(msg);
+  }
+
+  public getVariablesSnapshot(): Record<string, number | string> {
+    return Object.fromEntries(this.globals.entries());
+  }
+
+  private spawnThread(scriptName: string, nodes: BlockNode[], playerSlot = 0, brickIdx = -1): void {
+    if (nodes.length === 0 || this.threads.length >= MAX_THREADS) return;
+    this.threads.push({
+      scriptName,
+      frames: [{ nodes, ip: 0 }],
+      waitSec: 0,
+      playerSlot,
+      brickIdx,
+      stopped: false,
+    });
+  }
+
+  public triggerGameStart(): void {
+    this.triggerHat('ev_game_start', () => true, 0, -1);
+  }
+
+  public triggerRoundStart(): void {
+    this.tixAwardedThisRound = 0;
+    this.triggerHat('ev_round_start', () => true, 0, -1);
+  }
+
+  public triggerBrickTouched(world: WorldState, playerSlot: number, brickIdx: number): void {
+    const tag = world.getBrickTag(brickIdx);
+    if (!tag) return;
+    const key = `${playerSlot}:${tag}`;
+    const cd = this.touchCooldowns.get(key) || 0;
+    if (cd > 0) return;
+    this.touchCooldowns.set(key, 0.45);
+    this.triggerHat('ev_brick_touched', (hat) => String(hat.fields.tag || '').trim() === tag, playerSlot, brickIdx);
+  }
+
+  public triggerBrickDestroyed(world: WorldState, brickIdx: number): void {
+    const tag = world.getBrickTag(brickIdx);
+    if (!tag) return;
+    this.triggerHat('ev_brick_destroyed', (hat) => String(hat.fields.tag || '').trim() === tag, 0, brickIdx);
+  }
+
+  public triggerPlayerSpawn(slot: number): void {
+    this.triggerHat('ev_player_spawn', () => true, slot, -1);
+  }
+
+  public triggerPlayerDied(slot: number): void {
+    this.triggerHat('ev_player_died', () => true, slot, -1);
+  }
+
+  public triggerToolUsed(slot: number, toolId: number): void {
+    this.triggerHat('ev_tool_used', (hat) => {
+      const req = String(hat.fields.tool || 'Any');
+      return req === 'Any' || TOOL_MAP[req] === toolId;
+    }, slot, -1);
+  }
+
+  public triggerChat(slot: number, text: string): void {
+    const low = text.toLowerCase();
+    this.triggerHat('ev_player_chat', (hat) => {
+      const needle = String(hat.fields.text || '').toLowerCase();
+      return needle.length > 0 && low.includes(needle);
+    }, slot, -1);
+  }
+
+  private triggerBroadcast(msg: string, playerSlot: number): void {
+    this.triggerHat('ev_broadcast', (hat) => String(hat.fields.msg || '') === msg, playerSlot, -1);
+  }
+
+  private triggerHat(
+    op: string,
+    match: (hat: BlockNode) => boolean,
+    playerSlot: number,
+    brickIdx: number
+  ): void {
+    for (const doc of this.scripts) {
+      for (const stack of doc.stacks) {
+        if (!stack || stack.length < 2) continue;
+        const hat = stack[0];
+        if (hat.op === op && match(hat)) {
+          this.spawnThread(doc.name, stack.slice(1), playerSlot, brickIdx);
+        }
+      }
+    }
+  }
+
+  public tick(world: WorldState, dt: number, simCb?: SimCallbacks): void {
+    if (this.scripts.length === 0) return;
+
+    // Cooldowns
+    for (const [k, v] of this.touchCooldowns) {
+      if (v <= dt) this.touchCooldowns.delete(k);
+      else this.touchCooldowns.set(k, v - dt);
+    }
+
+    // Temp spawned bricks expiry
+    for (let i = this.tempBricks.length - 1; i >= 0; i--) {
+      this.tempBricks[i].life -= dt;
+      if (this.tempBricks[i].life <= 0) {
+        world.setBrickActive(this.tempBricks[i].idx, 0);
+        this.tempBricks.splice(i, 1);
+      }
+    }
+
+    // Periodic Every [N] Seconds hat blocks
+    for (const doc of this.scripts) {
+      for (let si = 0; si < doc.stacks.length; si++) {
+        const stack = doc.stacks[si];
+        if (!stack || stack.length < 2 || stack[0].op !== 'ev_every_sec') continue;
+        const period = Math.max(0.1, Number(stack[0].fields.sec) || 1);
+        const key = `${doc.id}:${si}`;
+        const acc = (this.everyTimers.get(key) || 0) + dt;
+        if (acc >= period) {
+          this.everyTimers.set(key, acc - period);
+          this.spawnThread(doc.name, stack.slice(1), 0, -1);
+        } else {
+          this.everyTimers.set(key, acc);
+        }
+      }
+    }
+
+    // Advance active coroutine threads under strict 500-op/tick safety budget
+    for (let ti = this.threads.length - 1; ti >= 0; ti--) {
+      const th = this.threads[ti];
+      if (th.waitSec > 0) {
+        th.waitSec = Math.max(0, th.waitSec - dt);
+        continue;
+      }
+      let ops = 0;
+      while (!th.stopped && th.waitSec <= 0 && th.frames.length > 0) {
+        if (++ops > MAX_OPS_PER_THREAD_TICK) {
+          this.throttledLoopCount++;
+          this.log(`[Guard] "${th.scriptName}" hit ${MAX_OPS_PER_THREAD_TICK} ops/tick limit — yielding safely.`);
+          break;
+        }
+        const top = th.frames[th.frames.length - 1];
+        if (top.ip >= top.nodes.length) {
+          // Handle loop continuation
+          if (top.loopKind === 'repeat' && top.loopRemaining && top.loopRemaining > 1) {
+            top.loopRemaining--;
+            top.ip = 0;
+            continue;
+          }
+          if (top.loopKind === 'while' && top.loopNode && this.evalBool(top.loopNode, 'cond', world, th)) {
+            top.ip = 0;
+            continue;
+          }
+          if (top.loopKind === 'players' && top.playerCursor !== undefined) {
+            let nextP = top.playerCursor + 1;
+            while (nextP < MAX_PLAYERS && !world.pConnected[nextP]) nextP++;
+            if (nextP < MAX_PLAYERS) {
+              top.playerCursor = nextP;
+              th.playerSlot = nextP;
+              top.ip = 0;
+              continue;
+            }
+          }
+          th.frames.pop();
+          continue;
+        }
+        const node = top.nodes[top.ip++];
+        this.execStatement(node, world, th, simCb);
+      }
+      if (th.stopped || th.frames.length === 0) {
+        this.threads.splice(ti, 1);
+      }
+    }
+  }
+
+  private evalValue(node: BlockNode, fieldName: string, world: WorldState, th: ScriptThread): number | string | boolean {
+    const plugged = node.inputs?.[fieldName];
+    if (plugged) return this.evalReporter(plugged, world, th);
+    return node.fields[fieldName] ?? '';
+  }
+
+  private evalNum(node: BlockNode, fieldName: string, world: WorldState, th: ScriptThread): number {
+    const v = this.evalValue(node, fieldName, world, th);
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  private evalStr(node: BlockNode, fieldName: string, world: WorldState, th: ScriptThread): string {
+    return String(this.evalValue(node, fieldName, world, th));
+  }
+
+  private evalBool(node: BlockNode, fieldName: string, world: WorldState, th: ScriptThread): boolean {
+    const v = this.evalValue(node, fieldName, world, th);
+    if (typeof v === 'boolean') return v;
+    if (typeof v === 'number') return v !== 0;
+    const s = String(v).toLowerCase();
+    return s === 'true' || s === '1';
+  }
+
+  private evalReporter(node: BlockNode, world: WorldState, th: ScriptThread): number | string | boolean {
+    const s = Math.max(0, Math.min(MAX_PLAYERS - 1, th.playerSlot));
+    switch (node.op) {
+      case 's_player_name': return world.pNames[s] || '';
+      case 's_player_hp': return Math.round(world.pHp[s]);
+      case 's_player_score': return world.pCustomScore[s];
+      case 's_player_alive': return !!world.pAlive[s];
+      case 's_player_touching': {
+        const tag = String(node.fields.tag || '').trim();
+        const standing = world.pStandingBrick[s];
+        return standing >= 0 && world.getBrickTag(standing) === tag;
+      }
+      case 's_alive_count': {
+        let c = 0;
+        for (let i = 0; i < MAX_PLAYERS; i++) if (world.pConnected[i] && world.pAlive[i]) c++;
+        return c;
+      }
+      case 's_round_time': return Math.max(0, Math.ceil(world.roundTimer));
+      case 's_brick_active': {
+        const tag = String(node.fields.tag || '').trim();
+        for (let i = 0; i < world.brickCount; i++) {
+          if (world.getBrickTag(i) === tag && world.bActive[i]) return true;
+        }
+        return false;
+      }
+      case 'var_get': {
+        const k = String(node.fields.name || '');
+        return this.globals.get(k) ?? 0;
+      }
+      case 'op_math': {
+        const a = this.evalNum(node, 'a', world, th);
+        const b = this.evalNum(node, 'b', world, th);
+        const fn = String(node.fields.fn || '+');
+        if (fn === '+') return a + b;
+        if (fn === '-') return a - b;
+        if (fn === '*') return a * b;
+        if (fn === '/') return b !== 0 ? a / b : 0;
+        if (fn === 'mod') return b !== 0 ? a % b : 0;
+        return 0;
+      }
+      case 'op_random': {
+        const mn = this.evalNum(node, 'min', world, th);
+        const mx = this.evalNum(node, 'max', world, th);
+        return Math.floor(mn + world.rand() * (mx - mn + 1));
+      }
+      case 'op_cmp': {
+        const a = this.evalNum(node, 'a', world, th);
+        const b = this.evalNum(node, 'b', world, th);
+        const fn = String(node.fields.fn || '=');
+        if (fn === '=') return a === b;
+        if (fn === '!=') return a !== b;
+        if (fn === '<') return a < b;
+        if (fn === '>') return a > b;
+        if (fn === '<=') return a <= b;
+        if (fn === '>=') return a >= b;
+        return false;
+      }
+      case 'op_logic': {
+        const a = this.evalBool(node, 'a', world, th);
+        const b = this.evalBool(node, 'b', world, th);
+        return node.fields.fn === 'or' ? (a || b) : (a && b);
+      }
+      case 'op_not': return !this.evalBool(node, 'a', world, th);
+      case 'op_join': return this.evalStr(node, 'a', world, th) + this.evalStr(node, 'b', world, th);
+      default: return 0;
+    }
+  }
+
+  private execStatement(node: BlockNode, world: WorldState, th: ScriptThread, simCb?: SimCallbacks): void {
+    const s = Math.max(0, Math.min(MAX_PLAYERS - 1, th.playerSlot));
+    const forTagBricks = (tag: string, fn: (idx: number) => void) => {
+      const clean = tag.trim();
+      if (!clean) return;
+      for (let i = 0; i < world.brickCount; i++) {
+        if (world.getBrickTag(i) === clean) fn(i);
+      }
+    };
+
+    switch (node.op) {
+      case 'ctrl_wait':
+        th.waitSec = Math.max(0.03, this.evalNum(node, 'sec', world, th));
+        return;
+      case 'ctrl_repeat': {
+        const times = Math.min(200, Math.max(0, Math.floor(this.evalNum(node, 'times', world, th))));
+        if (times > 0 && node.body && node.body.length > 0) {
+          th.frames.push({ nodes: node.body, ip: 0, loopKind: 'repeat', loopRemaining: times });
+        }
+        return;
+      }
+      case 'ctrl_while': {
+        if (node.body && node.body.length > 0 && this.evalBool(node, 'cond', world, th)) {
+          th.frames.push({ nodes: node.body, ip: 0, loopKind: 'while', loopNode: node });
+        }
+        return;
+      }
+      case 'ctrl_if': {
+        if (node.body && node.body.length > 0 && this.evalBool(node, 'cond', world, th)) {
+          th.frames.push({ nodes: node.body, ip: 0 });
+        }
+        return;
+      }
+      case 'ctrl_if_else': {
+        const branch = this.evalBool(node, 'cond', world, th) ? node.body : node.elseBody;
+        if (branch && branch.length > 0) th.frames.push({ nodes: branch, ip: 0 });
+        return;
+      }
+      case 'ctrl_for_players': {
+        if (!node.body || node.body.length === 0) return;
+        let first = 0;
+        while (first < MAX_PLAYERS && !world.pConnected[first]) first++;
+        if (first < MAX_PLAYERS) {
+          th.playerSlot = first;
+          th.frames.push({ nodes: node.body, ip: 0, loopKind: 'players', playerCursor: first });
+        }
+        return;
+      }
+      case 'ctrl_broadcast':
+        this.triggerBroadcast(String(node.fields.msg || ''), th.playerSlot);
+        return;
+      case 'ctrl_stop':
+        th.stopped = true;
+        return;
+
+      // World & Bricks
+      case 'w_move_bricks': {
+        const dx = this.evalNum(node, 'dx', world, th);
+        const dy = this.evalNum(node, 'dy', world, th);
+        const dz = this.evalNum(node, 'dz', world, th);
+        forTagBricks(String(node.fields.tag || ''), (i) => {
+          world.bPosX[i] += dx; world.bPosY[i] += dy; world.bPosZ[i] += dz;
+          world.markBrickChanged(i);
+        });
+        world.rebuildSpatialGrid();
+        return;
+      }
+      case 'w_set_pos': {
+        const x = this.evalNum(node, 'x', world, th);
+        const y = this.evalNum(node, 'y', world, th);
+        const z = this.evalNum(node, 'z', world, th);
+        forTagBricks(String(node.fields.tag || ''), (i) => {
+          world.bPosX[i] = x; world.bPosY[i] = y; world.bPosZ[i] = z;
+          world.markBrickChanged(i);
+        });
+        world.rebuildSpatialGrid();
+        return;
+      }
+      case 'w_set_color': {
+        const rgb = getBrickRGB(Number(node.fields.colorIdx) || 0);
+        forTagBricks(String(node.fields.tag || ''), (i) => {
+          world.bColR[i] = rgb[0]; world.bColG[i] = rgb[1]; world.bColB[i] = rgb[2];
+        });
+        return;
+      }
+      case 'w_set_alpha': {
+        const a = Math.max(0.05, Math.min(1, 1 - this.evalNum(node, 'alpha', world, th)));
+        forTagBricks(String(node.fields.tag || ''), (i) => { world.bAlpha[i] = a; });
+        return;
+      }
+      case 'w_set_active': {
+        const on = String(node.fields.val) === 'True' ? 1 : 0;
+        forTagBricks(String(node.fields.tag || ''), (i) => world.setBrickActive(i, on));
+        return;
+      }
+      case 'w_set_solid': {
+        const on = String(node.fields.val) === 'True';
+        forTagBricks(String(node.fields.tag || ''), (i) => {
+          if (on) world.bFlags[i] |= BF_SOLID;
+          else world.bFlags[i] &= ~BF_SOLID;
+        });
+        return;
+      }
+      case 'w_set_kill': {
+        const on = String(node.fields.val) === 'True';
+        forTagBricks(String(node.fields.tag || ''), (i) => {
+          if (on) world.bFlags[i] |= BF_KILL;
+          else world.bFlags[i] &= ~BF_KILL;
+        });
+        return;
+      }
+      case 'w_spawn_brick': {
+        const x = this.evalNum(node, 'x', world, th);
+        const y = this.evalNum(node, 'y', world, th);
+        const z = this.evalNum(node, 'z', world, th);
+        const rgb = getBrickRGB(Number(node.fields.colorIdx) || 0);
+        const life = Math.max(0.5, Number(node.fields.life) || 5);
+        const idx = world.addBrick(x, y, z, 4, 2, 4, rgb[0], rgb[1], rgb[2], MAT_STUDDED, BF_SOLID);
+        if (idx >= 0) {
+          world.insertBrickIntoGrid(idx);
+          this.tempBricks.push({ idx, life });
+        }
+        return;
+      }
+      case 'w_explosion': {
+        const x = this.evalNum(node, 'x', world, th);
+        const y = this.evalNum(node, 'y', world, th);
+        const z = this.evalNum(node, 'z', world, th);
+        const r = Math.min(24, Math.max(2, Number(node.fields.r) || 8));
+        world.triggerExplosion(x, y, z, r, -1, simCb);
+        return;
+      }
+      case 'w_gravity':
+        world.gravity = Math.max(5, Math.min(180, this.evalNum(node, 'g', world, th)));
+        return;
+      case 'w_fluid_level':
+        world.hazardFluidActive = true;
+        world.acidLevel = this.evalNum(node, 'y', world, th);
+        return;
+      case 'w_disaster':
+        world.disasterType = DISASTER_MAP[String(node.fields.kind || 'None')] ?? DISASTER_NONE;
+        return;
+
+      // Player & Combat
+      case 'p_tp_pos':
+        world.pPosX[s] = this.evalNum(node, 'x', world, th);
+        world.pPosY[s] = this.evalNum(node, 'y', world, th);
+        world.pPosZ[s] = this.evalNum(node, 'z', world, th);
+        world.pVelX[s] = 0; world.pVelY[s] = 0; world.pVelZ[s] = 0;
+        return;
+      case 'p_tp_tag': {
+        const tag = String(node.fields.tag || '').trim();
+        for (let i = 0; i < world.brickCount; i++) {
+          if (world.getBrickTag(i) === tag && world.bActive[i]) {
+            world.pPosX[s] = world.bPosX[i];
+            world.pPosY[s] = world.bPosY[i] + world.bHalfY[i] + 0.6;
+            world.pPosZ[s] = world.bPosZ[i];
+            world.pVelX[s] = 0; world.pVelY[s] = 0; world.pVelZ[s] = 0;
+            break;
+          }
+        }
+        return;
+      }
+      case 'p_launch':
+        world.pVelX[s] = this.evalNum(node, 'vx', world, th);
+        world.pVelY[s] = this.evalNum(node, 'vy', world, th);
+        world.pVelZ[s] = this.evalNum(node, 'vz', world, th);
+        world.pGrounded[s] = 0;
+        return;
+      case 'p_damage': {
+        const amt = Math.max(0, this.evalNum(node, 'amt', world, th));
+        world.pHp[s] = Math.max(0, world.pHp[s] - amt);
+        world.pHitFlash[s] = 0.25;
+        if (world.pHp[s] <= 0 && world.pAlive[s]) {
+          world.pAlive[s] = 0;
+          world.pRespawn[s] = 3.0;
+          simCb?.onSfx?.(SFX_OOF, world.pPosX[s], world.pPosY[s], world.pPosZ[s]);
+        }
+        return;
+      }
+      case 'p_heal':
+        world.pHp[s] = Math.min(world.pMaxHp[s], world.pHp[s] + Math.max(0, this.evalNum(node, 'amt', world, th)));
+        return;
+      case 'p_max_hp':
+        world.pMaxHp[s] = Math.max(10, Math.min(500, this.evalNum(node, 'hp', world, th)));
+        world.pHp[s] = Math.min(world.pHp[s], world.pMaxHp[s]);
+        return;
+      case 'p_speed':
+        world.pWalkSpeed[s] = Math.max(4, Math.min(60, this.evalNum(node, 'spd', world, th)));
+        return;
+      case 'p_jump':
+        world.pJumpPower[s] = Math.max(8, Math.min(80, this.evalNum(node, 'jmp', world, th)));
+        return;
+      case 'p_give_tool': {
+        const tid = TOOL_MAP[String(node.fields.tool || 'Sword')] || TOOL_SWORD;
+        if (!world.customTools) world.customTools = [];
+        if (!world.customTools.includes(tid) && world.customTools.length < 3) world.customTools.push(tid);
+        world.pToolSlot[s] = world.customTools.indexOf(tid) + 1;
+        return;
+      }
+      case 'p_clear_tools':
+        world.pToolSlot[s] = 0;
+        return;
+      case 'p_set_team':
+        world.pTeam[s] = TEAM_MAP[String(node.fields.team || 'Red')] ?? 0;
+        return;
+      case 'p_add_score':
+        world.pCustomScore[s] += Math.round(this.evalNum(node, 'amt', world, th));
+        return;
+      case 'p_award_tix': {
+        const amt = Math.max(1, Math.min(10, Math.round(Number(node.fields.amt) || 5)));
+        if (this.tixAwardedThisRound + amt <= 25) {
+          this.tixAwardedThisRound += amt;
+          this.hooks.onAwardTix(s, amt);
+        }
+        return;
+      }
+      case 'p_respawn':
+        world.spawnPlayerAtMapSpawn(s);
+        return;
+      case 'p_eliminate':
+        world.pAlive[s] = 0;
+        world.pEliminated[s] = 1;
+        return;
+
+      // Variables
+      case 'var_set': {
+        const k = String(node.fields.name || 'x');
+        const v = this.evalValue(node, 'val', world, th);
+        this.globals.set(k, typeof v === 'boolean' ? (v ? 1 : 0) : v);
+        return;
+      }
+      case 'var_change': {
+        const k = String(node.fields.name || 'x');
+        const cur = Number(this.globals.get(k) ?? 0) || 0;
+        this.globals.set(k, cur + this.evalNum(node, 'by', world, th));
+        return;
+      }
+
+      // UI, Audio & Rounds
+      case 'ui_banner':
+        this.hooks.onAnnouncement(this.evalStr(node, 'text', world, th));
+        return;
+      case 'ui_chat':
+        this.hooks.onSystemChat(this.evalStr(node, 'text', world, th));
+        return;
+      case 'ui_sound': {
+        const sid = SOUND_MAP[String(node.fields.sound || 'Chime')] || SFX_CHIME;
+        simCb?.onSfx?.(sid, world.pPosX[s], world.pPosY[s], world.pPosZ[s]);
+        return;
+      }
+      case 'ui_hud_stat': {
+        const lbl = String(node.fields.label || 'Stat').slice(0, 24);
+        const val = this.evalStr(node, 'val', world, th).slice(0, 32);
+        world.customHudLabel = lbl;
+        world.customHudValue = val;
+        this.hooks.onHudStat(lbl, val);
+        return;
+      }
+      case 'ui_round_timer':
+        world.roundTimer = Math.max(1, this.evalNum(node, 'sec', world, th));
+        return;
+      case 'ui_end_round': {
+        const txt = this.evalStr(node, 'text', world, th);
+        world.roundPhase = 'ended';
+        world.roundTimer = 5.0;
+        world.winnerText = txt;
+        world.winnerSlot = s;
+        world.pWins[s]++;
+        simCb?.onRoundEnd?.(world.pNames[s] || 'Player', world.mode);
+        return;
+      }
+    }
+  }
+}

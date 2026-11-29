@@ -1,0 +1,307 @@
+// Shared full-stack domain types for Roadblocks Game Platform.
+// Supports 12,000-brick compact packed serialization, Scratch-style visual block scripts,
+// official accounts (Roadblocks, Klautthe, Jemni), and zero fake seeded data.
+
+import type { AvatarConfig } from '../src/engine/avatar';
+
+export interface SerializedBrick {
+  x: number;
+  y: number;
+  z: number;
+  sx: number;
+  sy: number;
+  sz: number;
+  colorIdx: number;
+  mat: number;
+  flags: number;
+  alpha?: number;
+  param?: number;
+  moveAxis?: number;
+  moveAmp?: number;
+  moveFreq?: number;
+  movePhase?: number;
+  tag?: string;
+}
+
+// Compact packed tuple format for fast storage & transmission of up to 12,000 bricks:
+// Tuple: [x, y, z, sx, sy, sz, colorIdx, mat, flags, alpha, param, moveAxis, moveAmp, moveFreq, movePhase, tagIdx]
+export type PackedBrickTuple = [
+  number, number, number,
+  number, number, number,
+  number, number, number,
+  number, number,
+  number, number, number, number,
+  number
+];
+
+export interface PackedPlaceBricks {
+  v: 1;
+  tags: string[];
+  rows: PackedBrickTuple[];
+}
+
+export interface StudioCameraPose {
+  eye: [number, number, number];
+  target: [number, number, number];
+}
+
+// Scratch-style visual block script AST node
+export interface BlockNode {
+  id: string;
+  op: string;
+  fields: Record<string, string | number | boolean>;
+  inputs?: Record<string, BlockNode | null>;
+  body?: BlockNode[];
+  elseBody?: BlockNode[];
+}
+
+export interface BlockScriptDoc {
+  id: string;
+  name: string;
+  enabled: boolean;
+  targetTag?: string; // optional brick tag filter or empty for global
+  stacks: BlockNode[][];
+}
+
+export interface PublishedPlaceSummary {
+  id: string;
+  creatorId: string;
+  creatorName: string;
+  title: string;
+  description: string;
+  genre: 'Social' | 'Obby' | 'Fighting' | 'Destruction' | 'Survival';
+  maxPlayers: number;
+  tools: number[];
+  brickCount: number;
+  scriptCount: number;
+  thumbDataUrl: string;
+  visits: number;
+  likes: number;
+  dislikes: number;
+  favorites: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PublishedPlaceRecord {
+  id: string;
+  creatorId: string;
+  creatorName: string;
+  title: string;
+  description: string;
+  genre: 'Social' | 'Obby' | 'Fighting' | 'Destruction' | 'Survival';
+  maxPlayers: number;
+  tools: number[];
+  brickCount: number;
+  packedBricks?: PackedPlaceBricks;
+  bricks?: SerializedBrick[]; // legacy compatibility when small
+  scripts?: BlockScriptDoc[];
+  killPlaneY?: number;
+  thumbCamera: StudioCameraPose;
+  thumbDataUrl: string;
+  visits: number;
+  likes: number;
+  dislikes: number;
+  favorites: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CustomCatalogItem {
+  id: string;
+  kind: 'tshirt';
+  creatorId: string;
+  creatorName: string;
+  name: string;
+  description: string;
+  priceTix: number;
+  pixels16: number[]; // 256 ints: 0 = transparent, 1..24 = BRICK_PALETTE[idx - 1]
+  sales: number;
+  createdAt: number;
+}
+
+export interface UserStats {
+  totalWins: number;
+  totalKos: number;
+  roundsPlayed: number;
+  obbyBestSec: number | null;
+  visitsByPlace: Record<string, number>;
+  recentlyPlayed: string[];
+}
+
+export interface UserRecord {
+  id: string;
+  username: string;
+  usernameLower: string;
+  isOfficial?: boolean;
+  passwordHash: string;
+  salt: string;
+  createdAt: number;
+  lastLoginDate: string; // YYYY-MM-DD UTC
+  tix: number;
+  roadbux: number;
+  bio: string;
+  statusBlurb: string;
+  avatar: AvatarConfig;
+  customTShirtId: string | null;
+  ownedHats: number[];
+  ownedFaces: number[];
+  ownedTShirts: number[];
+  ownedCustomTShirts: string[];
+  badges: Record<string, boolean>;
+  favorites: string[];
+  votes: Record<string, 'up' | 'down'>;
+  stats: UserStats;
+}
+
+export interface UserPublicSummary {
+  id: string;
+  username: string;
+  isOfficial?: boolean;
+  createdAt: number;
+  bio: string;
+  statusBlurb: string;
+  avatar: AvatarConfig;
+  customTShirtId: string | null;
+  customTShirtPixels?: number[] | null;
+  badges: Record<string, boolean>;
+  stats: UserStats;
+  presence: {
+    status: 'offline' | 'online' | 'playing';
+    placeId?: string;
+    placeTitle?: string;
+    roomId?: string;
+  };
+}
+
+export interface FriendshipRecord {
+  id: string;
+  fromUserId: string;
+  toUserId: string;
+  status: 'pending' | 'accepted';
+  createdAt: number;
+}
+
+export interface FeedPostRecord {
+  id: string;
+  userId: string;
+  username: string;
+  avatar: AvatarConfig;
+  text: string;
+  createdAt: number;
+}
+
+export interface NotificationRecord {
+  id: string;
+  userId: string;
+  type: 'friend_request' | 'friend_accept' | 'sale' | 'badge' | 'stipend';
+  text: string;
+  read: boolean;
+  createdAt: number;
+}
+
+export interface HighScoreRecord {
+  name: string;
+  scoreLabel: string;
+  value: number;
+  date: string;
+}
+
+export interface GuestbookRecord {
+  id: string;
+  author: string;
+  avatar: AvatarConfig;
+  text: string;
+  ts: number;
+}
+
+export interface ItemCommentRecord {
+  id: string;
+  itemId: string;
+  author: string;
+  avatar: AvatarConfig;
+  text: string;
+  ts: number;
+}
+
+export interface LiveWsServerInfo {
+  serverId: string;
+  placeId: string;
+  serverName: string;
+  hostName: string;
+  maxPlayers: number;
+  isPrivate: boolean;
+  players: Array<{ name: string; avatar: AvatarConfig; customTShirtPixels?: number[] | null; isBot?: boolean }>;
+  state: string;
+}
+
+export interface DbStateSnapshot {
+  users: Record<string, UserRecord>;
+  sessions: Record<string, { token: string; userId: string; createdAt: number; expiresAt: number }>;
+  places: Record<string, PublishedPlaceRecord>;
+  customCatalog: Record<string, CustomCatalogItem>;
+  friendships: FriendshipRecord[];
+  feed: FeedPostRecord[];
+  notifications: NotificationRecord[];
+  highScores: Record<string, HighScoreRecord[]>;
+  guestbook: Record<string, GuestbookRecord[]>;
+  itemComments: Record<string, ItemCommentRecord[]>;
+  officialCounters: Record<string, { visits: number; likes: number; dislikes: number; favorites: number }>;
+  catalogSales: Record<string, number>;
+}
+
+export function packBricks(bricks: readonly SerializedBrick[]): PackedPlaceBricks {
+  const tagMap = new Map<string, number>();
+  const tags: string[] = [];
+  const rows: PackedBrickTuple[] = new Array(bricks.length);
+  for (let i = 0; i < bricks.length; i++) {
+    const b = bricks[i];
+    let tagIdx = -1;
+    if (b.tag && b.tag.trim()) {
+      const clean = b.tag.trim().slice(0, 32);
+      const existing = tagMap.get(clean);
+      if (existing !== undefined) tagIdx = existing;
+      else {
+        tagIdx = tags.length;
+        tags.push(clean);
+        tagMap.set(clean, tagIdx);
+      }
+    }
+    rows[i] = [
+      +b.x.toFixed(2), +b.y.toFixed(2), +b.z.toFixed(2),
+      +b.sx.toFixed(2), +b.sy.toFixed(2), +b.sz.toFixed(2),
+      b.colorIdx | 0, b.mat | 0, b.flags | 0,
+      b.alpha !== undefined ? +b.alpha.toFixed(2) : 1,
+      (b.param ?? 0) | 0,
+      (b.moveAxis ?? 0) | 0,
+      b.moveAmp ? +b.moveAmp.toFixed(2) : 0,
+      b.moveFreq ? +b.moveFreq.toFixed(2) : 0,
+      b.movePhase ? +b.movePhase.toFixed(2) : 0,
+      tagIdx,
+    ];
+  }
+  return { v: 1, tags, rows };
+}
+
+export function unpackBricks(packed: PackedPlaceBricks | undefined, fallback?: SerializedBrick[]): SerializedBrick[] {
+  if (!packed || !Array.isArray(packed.rows)) {
+    return Array.isArray(fallback) ? fallback : [];
+  }
+  const tags = Array.isArray(packed.tags) ? packed.tags : [];
+  const out: SerializedBrick[] = new Array(packed.rows.length);
+  for (let i = 0; i < packed.rows.length; i++) {
+    const r = packed.rows[i];
+    out[i] = {
+      x: r[0], y: r[1], z: r[2],
+      sx: r[3], sy: r[4], sz: r[5],
+      colorIdx: r[6], mat: r[7], flags: r[8],
+      alpha: r[9], param: r[10],
+      moveAxis: r[11] || undefined,
+      moveAmp: r[12] || undefined,
+      moveFreq: r[13] || undefined,
+      movePhase: r[14] || undefined,
+      tag: r[15] >= 0 && r[15] < tags.length ? tags[r[15]] : undefined,
+    };
+  }
+  return out;
+}

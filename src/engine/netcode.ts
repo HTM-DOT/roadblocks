@@ -1,0 +1,1445 @@
+// Zero-allocation binary multiplayer netcode (30 Hz Host-Authoritative Star Topology).
+// Transports:
+//   1. WebRTC DataChannel (Serverless offline LAN via compact compressed SDP + optional STUN)
+//   2. Same-Machine BroadcastChannel (1-click instant tab-to-tab test)
+//   3. Optional local LAN signaling helper (lan-signal.mjs, 4-letter room codes)
+// Features: Binary ArrayBuffer/DataView packets (no JSON per tick), client-side prediction
+// + host reconciliation, 100ms snapshot interpolation ring buffer, bandwidth telemetry.
+
+import {
+  WorldState,
+  MAX_PLAYERS,
+  MAX_PROJECTILES,
+  MAX_DEBRIS,
+} from './physics';
+import { lerpAngle } from './math';
+import { AVATAR_BYTES, type AvatarConfig, defaultAvatar, packAvatarBytes, unpackAvatarBytes } from './avatar';
+
+export const PKT_INPUT = 1;
+export const PKT_SNAPSHOT = 2;
+export const PKT_CHAT = 3;
+export const PKT_JOIN = 4;
+export const PKT_WELCOME = 5;
+export const PKT_ROUND = 6;
+export const PKT_SFX = 7;
+export const PKT_LEAVE = 8;
+export const PKT_AVATAR = 9;
+export const PKT_CUSTOM_TSHIRT = 10;
+export const PKT_SCRIPT_HUD = 11;
+
+export const INTERP_DELAY_MS = 100;
+const SNAP_RING_SIZE = 16;
+const MAX_SNAP_PROJ = 24;
+const MAX_SNAP_DEBRIS = 48;
+const MAX_BRICK_DELTAS = 160; // scalable delta list for up to 12,000 bricks!
+
+// Preallocated reusable wire buffers (zero per-tick allocations!)
+const TX_INPUT_BUF = new ArrayBuffer(28);
+const TX_INPUT_VIEW = new DataView(TX_INPUT_BUF);
+const TX_INPUT_U8 = new Uint8Array(TX_INPUT_BUF);
+
+const TX_SNAP_BUF = new ArrayBuffer(2048);
+const TX_SNAP_VIEW = new DataView(TX_SNAP_BUF);
+const TX_SNAP_U8 = new Uint8Array(TX_SNAP_BUF);
+
+const TX_EVENT_BUF = new ArrayBuffer(512);
+const TX_EVENT_VIEW = new DataView(TX_EVENT_BUF);
+const TX_EVENT_U8 = new Uint8Array(TX_EVENT_BUF);
+
+const TEXT_ENC = new TextEncoder();
+const TEXT_DEC = new TextDecoder();
+
+export function encodeInputPacket(
+  seq: number,
+  moveX: number,
+  moveZ: number,
+  yaw: number,
+  pitch: number,
+  buttons: number,
+  toolSlot: number
+): Uint8Array<ArrayBuffer> {
+  TX_INPUT_VIEW.setUint8(0, PKT_INPUT);
+  TX_INPUT_VIEW.setUint8(1, buttons);
+  TX_INPUT_VIEW.setUint8(2, toolSlot);
+  TX_INPUT_VIEW.setUint8(3, 0);
+  TX_INPUT_VIEW.setUint32(4, seq, true);
+  TX_INPUT_VIEW.setFloat32(8, moveX, true);
+  TX_INPUT_VIEW.setFloat32(12, moveZ, true);
+  TX_INPUT_VIEW.setFloat32(16, yaw, true);
+  TX_INPUT_VIEW.setFloat32(20, pitch, true);
+  return TX_INPUT_U8.subarray(0, 24);
+}
+
+export interface DecodedInput {
+  seq: number;
+  moveX: number;
+  moveZ: number;
+  yaw: number;
+  pitch: number;
+  buttons: number;
+  toolSlot: number;
+}
+
+const DECODED_INPUT_SCRATCH: DecodedInput = {
+  seq: 0, moveX: 0, moveZ: 0, yaw: 0, pitch: 0, buttons: 0, toolSlot: 0,
+};
+
+export function decodeInputPacket(view: DataView): DecodedInput {
+  DECODED_INPUT_SCRATCH.buttons = view.getUint8(1);
+  DECODED_INPUT_SCRATCH.toolSlot = view.getUint8(2);
+  DECODED_INPUT_SCRATCH.seq = view.getUint32(4, true);
+  DECODED_INPUT_SCRATCH.moveX = view.getFloat32(8, true);
+  DECODED_INPUT_SCRATCH.moveZ = view.getFloat32(12, true);
+  DECODED_INPUT_SCRATCH.yaw = view.getFloat32(16, true);
+  DECODED_INPUT_SCRATCH.pitch = view.getFloat32(20, true);
+  return DECODED_INPUT_SCRATCH;
+}
+
+/**
+ * Encodes an authoritative WorldState snapshot into preallocated TX_SNAP_BUF.
+ * Returns a zero-copy Uint8Array subarray ready for DataChannel/BroadcastChannel send.
+ */
+export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Array<ArrayBuffer> {
+  const v = TX_SNAP_VIEW;
+  let o = 0;
+
+  // Header (24 bytes)
+  v.setUint8(o++, PKT_SNAPSHOT);
+  v.setUint8(o++, world.mode);
+  v.setUint8(o++, world.roundPhase === 'intermission' ? 0 : world.roundPhase === 'active' ? 1 : 2);
+  v.setUint8(o++, world.disasterType);
+  v.setUint32(o, world.tick, true); o += 4;
+  v.setUint32(o, ackSeq, true); o += 4;
+  v.setFloat32(o, world.roundTimer, true); o += 4;
+  v.setFloat32(o, world.acidLevel, true); o += 4;
+  v.setFloat32(o, world.tornadoX, true); o += 4;
+  v.setFloat32(o, world.tornadoZ, true); o += 4;
+
+  // Count active players
+  let pCount = 0;
+  for (let i = 0; i < MAX_PLAYERS; i++) if (world.pConnected[i]) pCount++;
+  v.setUint8(o++, pCount);
+
+  // Players (28 bytes each)
+  for (let i = 0; i < MAX_PLAYERS; i++) {
+    if (!world.pConnected[i]) continue;
+    v.setUint8(o++, i);
+    const flags =
+      (world.pAlive[i] ? 1 : 0) |
+      (world.pIsBot[i] ? 2 : 0) |
+      (world.pEliminated[i] ? 4 : 0) |
+      ((world.pToolSlot[i] & 3) << 3) |
+      ((world.pTeam[i] & 3) << 5);
+    v.setUint8(o++, flags);
+    v.setUint8(o++, world.pPreset[i]);
+    v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.pHp[i]))));
+    v.setFloat32(o, world.pPosX[i], true); o += 4;
+    v.setFloat32(o, world.pPosY[i], true); o += 4;
+    v.setFloat32(o, world.pPosZ[i], true); o += 4;
+    v.setInt16(o, Math.round(world.pYaw[i] * 1000), true); o += 2;
+    v.setInt16(o, Math.round(world.pVelX[i] * 100), true); o += 2;
+    v.setInt16(o, Math.round(world.pVelY[i] * 100), true); o += 2;
+    v.setInt16(o, Math.round(world.pVelZ[i] * 100), true); o += 2;
+    v.setUint16(o, world.pKos[i], true); o += 2;
+    v.setUint16(o, world.pWins[i], true); o += 2;
+    v.setUint8(o++, Math.min(255, Math.round(world.pSwingTimer[i] * 200)));
+    v.setUint8(o++, Math.min(255, Math.round(world.pLungeTimer[i] * 200)));
+  }
+
+  // Active projectiles (up to MAX_SNAP_PROJ, 14 bytes each)
+  const projCountOffset = o++;
+  let prCount = 0;
+  for (let i = 0; i < MAX_PROJECTILES && prCount < MAX_SNAP_PROJ; i++) {
+    if (!world.prActive[i]) continue;
+    v.setUint8(o++, i);
+    v.setUint8(o++, world.prType[i]);
+    v.setFloat32(o, world.prPosX[i], true); o += 4;
+    v.setFloat32(o, world.prPosY[i], true); o += 4;
+    v.setFloat32(o, world.prPosZ[i], true); o += 4;
+    prCount++;
+  }
+  v.setUint8(projCountOffset, prCount);
+
+  // Active debris (up to MAX_SNAP_DEBRIS, 16 bytes each)
+  const debCountOffset = o++;
+  let dCount = 0;
+  for (let i = 0; i < MAX_DEBRIS && dCount < MAX_SNAP_DEBRIS; i++) {
+    if (!world.dActive[i]) continue;
+    v.setUint8(o++, i & 255);
+    v.setUint8(o++, (i >>> 8) & 3);
+    v.setInt16(o, Math.round(world.dPosX[i] * 32), true); o += 2;
+    v.setInt16(o, Math.round(world.dPosY[i] * 32), true); o += 2;
+    v.setInt16(o, Math.round(world.dPosZ[i] * 32), true); o += 2;
+    v.setUint8(o++, Math.min(255, Math.round(world.dHalfX[i] * 24)));
+    v.setUint8(o++, Math.min(255, Math.round(world.dHalfY[i] * 24)));
+    v.setUint8(o++, Math.min(255, Math.round(world.dHalfZ[i] * 24)));
+    v.setUint8(o++, Math.min(255, Math.round(world.dColR[i] * 255)));
+    v.setUint8(o++, Math.min(255, Math.round(world.dColG[i] * 255)));
+    v.setUint8(o++, Math.min(255, Math.round(world.dColB[i] * 255)));
+    dCount++;
+  }
+  v.setUint8(debCountOffset, dCount);
+
+  // Scalable changed/destroyed brick delta sync (works for up to 12,000 bricks!)
+  const deltaCountOffset = o;
+  o += 2;
+  let dSent = 0;
+  if (world.bChangedCount > 0) {
+    const cap = Math.min(world.bChangedCount, MAX_BRICK_DELTAS);
+    for (let k = 0; k < cap && o + 4 <= TX_SNAP_BUF.byteLength; k++) {
+      const idx = world.bChangedList[k];
+      v.setUint16(o, idx, true); o += 2;
+      v.setUint8(o++, world.bActive[idx]);
+      v.setUint8(o++, world.bFlags[idx] & 0xff);
+      dSent++;
+    }
+  } else {
+    const scanCap = Math.min(world.brickCount, 1024);
+    for (let idx = 0; idx < scanCap && dSent < MAX_BRICK_DELTAS && o + 4 <= TX_SNAP_BUF.byteLength; idx++) {
+      if (!world.bActive[idx]) {
+        v.setUint16(o, idx, true); o += 2;
+        v.setUint8(o++, 0);
+        v.setUint8(o++, world.bFlags[idx] & 0xff);
+        dSent++;
+      }
+    }
+  }
+  v.setUint16(deltaCountOffset, dSent, true);
+
+  return TX_SNAP_U8.subarray(0, o);
+}
+
+export function encodeChatPacket(slot: number, text: string): Uint8Array<ArrayBuffer> {
+  const bytes = TEXT_ENC.encode(text.slice(0, 180));
+  TX_EVENT_VIEW.setUint8(0, PKT_CHAT);
+  TX_EVENT_VIEW.setUint8(1, slot);
+  TX_EVENT_VIEW.setUint8(2, bytes.length);
+  TX_EVENT_U8.set(bytes, 3);
+  return TX_EVENT_U8.subarray(0, 3 + bytes.length);
+}
+
+export function encodeJoinPacket(name: string, preset: number, avatar?: AvatarConfig): Uint8Array<ArrayBuffer> {
+  const bytes = TEXT_ENC.encode(name.slice(0, 20));
+  TX_EVENT_VIEW.setUint8(0, PKT_JOIN);
+  TX_EVENT_VIEW.setUint8(1, preset);
+  TX_EVENT_VIEW.setUint8(2, bytes.length);
+  TX_EVENT_U8.set(bytes, 3);
+  let o = 3 + bytes.length;
+  if (avatar) {
+    TX_EVENT_VIEW.setUint8(o++, 1);
+    packAvatarBytes(avatar, TX_EVENT_U8, o);
+    o += AVATAR_BYTES;
+  } else {
+    TX_EVENT_VIEW.setUint8(o++, 0);
+  }
+  return TX_EVENT_U8.subarray(0, o);
+}
+
+const TX_TSHIRT_BUF = new ArrayBuffer(264);
+const TX_TSHIRT_U8 = new Uint8Array(TX_TSHIRT_BUF);
+const TX_WS_UNICAST_BUF = new ArrayBuffer(520);
+const TX_WS_UNICAST_U8 = new Uint8Array(TX_WS_UNICAST_BUF);
+
+export function encodeCustomTShirtPacket(slot: number, pixels: ArrayLike<number> | null): Uint8Array<ArrayBuffer> {
+  TX_TSHIRT_U8[0] = PKT_CUSTOM_TSHIRT;
+  TX_TSHIRT_U8[1] = slot;
+  if (pixels && pixels.length >= 256) {
+    for (let i = 0; i < 256; i++) TX_TSHIRT_U8[2 + i] = pixels[i] | 0;
+  } else {
+    TX_TSHIRT_U8.fill(0, 2, 258);
+  }
+  return TX_TSHIRT_U8.subarray(0, 258);
+}
+
+export function encodeAvatarPacket(slot: number, avatar: AvatarConfig): Uint8Array<ArrayBuffer> {
+  TX_EVENT_VIEW.setUint8(0, PKT_AVATAR);
+  TX_EVENT_VIEW.setUint8(1, slot);
+  packAvatarBytes(avatar, TX_EVENT_U8, 2);
+  return TX_EVENT_U8.subarray(0, 2 + AVATAR_BYTES);
+}
+
+export function encodeWelcomePacket(assignedSlot: number, mode: number, disaster: number, names: string[], avatars?: Uint8Array): Uint8Array<ArrayBuffer> {
+  let o = 0;
+  TX_EVENT_VIEW.setUint8(o++, PKT_WELCOME);
+  TX_EVENT_VIEW.setUint8(o++, assignedSlot);
+  TX_EVENT_VIEW.setUint8(o++, mode);
+  TX_EVENT_VIEW.setUint8(o++, disaster);
+  for (let i = 0; i < MAX_PLAYERS; i++) {
+    const nb = TEXT_ENC.encode((names[i] || `P${i + 1}`).slice(0, 16));
+    TX_EVENT_VIEW.setUint8(o++, nb.length);
+    TX_EVENT_U8.set(nb, o);
+    o += nb.length;
+  }
+  if (avatars && avatars.length >= MAX_PLAYERS * AVATAR_BYTES) {
+    TX_EVENT_VIEW.setUint8(o++, 1);
+    TX_EVENT_U8.set(avatars.subarray(0, MAX_PLAYERS * AVATAR_BYTES), o);
+    o += MAX_PLAYERS * AVATAR_BYTES;
+  }
+  return TX_EVENT_U8.subarray(0, o);
+}
+
+export function encodeRoundPacket(mode: number, disaster: number, winnerText: string): Uint8Array<ArrayBuffer> {
+  const bytes = TEXT_ENC.encode(winnerText.slice(0, 96));
+  TX_EVENT_VIEW.setUint8(0, PKT_ROUND);
+  TX_EVENT_VIEW.setUint8(1, mode);
+  TX_EVENT_VIEW.setUint8(2, disaster);
+  TX_EVENT_VIEW.setUint8(3, bytes.length);
+  TX_EVENT_U8.set(bytes, 4);
+  return TX_EVENT_U8.subarray(0, 4 + bytes.length);
+}
+
+export function encodeLeavePacket(): Uint8Array<ArrayBuffer> {
+  TX_EVENT_VIEW.setUint8(0, PKT_LEAVE);
+  return TX_EVENT_U8.subarray(0, 1);
+}
+
+export function encodeScriptHudPacket(kind: number, textA: string, textB = ''): Uint8Array<ArrayBuffer> {
+  const bA = TEXT_ENC.encode(textA.slice(0, 120));
+  const bB = TEXT_ENC.encode(textB.slice(0, 64));
+  let o = 0;
+  TX_EVENT_VIEW.setUint8(o++, PKT_SCRIPT_HUD);
+  TX_EVENT_VIEW.setUint8(o++, kind);
+  TX_EVENT_VIEW.setUint8(o++, bA.length);
+  TX_EVENT_U8.set(bA, o); o += bA.length;
+  TX_EVENT_VIEW.setUint8(o++, bB.length);
+  TX_EVENT_U8.set(bB, o); o += bB.length;
+  return TX_EVENT_U8.subarray(0, o);
+}
+
+/**
+ * Preallocated Snapshot Interpolation Ring Buffer (100 ms interpolation window).
+ */
+export class SnapshotInterpolator {
+  private readonly times = new Float64Array(SNAP_RING_SIZE);
+  private readonly pX = new Float32Array(SNAP_RING_SIZE * MAX_PLAYERS);
+  private readonly pY = new Float32Array(SNAP_RING_SIZE * MAX_PLAYERS);
+  private readonly pZ = new Float32Array(SNAP_RING_SIZE * MAX_PLAYERS);
+  private readonly pYaw = new Float32Array(SNAP_RING_SIZE * MAX_PLAYERS);
+  private readonly pPresent = new Uint8Array(SNAP_RING_SIZE * MAX_PLAYERS);
+  private head = 0;
+  private count = 0;
+
+  public clear(): void {
+    this.head = 0;
+    this.count = 0;
+    this.pPresent.fill(0);
+  }
+
+  public pushSnapshot(nowMs: number, world: WorldState): void {
+    const slot = this.head;
+    this.head = (this.head + 1) % SNAP_RING_SIZE;
+    if (this.count < SNAP_RING_SIZE) this.count++;
+    this.times[slot] = nowMs;
+    const base = slot * MAX_PLAYERS;
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      this.pPresent[base + i] = world.pConnected[i];
+      this.pX[base + i] = world.pPosX[i];
+      this.pY[base + i] = world.pPosY[i];
+      this.pZ[base + i] = world.pPosZ[i];
+      this.pYaw[base + i] = world.pYaw[i];
+    }
+  }
+
+  /**
+   * Smoothly interpolates remote players at (nowMs - INTERP_DELAY_MS) in-place.
+   */
+  public sampleRemotePlayers(nowMs: number, localSlot: number, world: WorldState): void {
+    if (this.count < 2) return;
+    const renderTime = nowMs - INTERP_DELAY_MS;
+
+    // Find newest snapshot <= renderTime and oldest > renderTime
+    let idxA = -1;
+    let idxB = -1;
+    let tA = -1;
+    let tB = 1e18;
+    for (let k = 0; k < this.count; k++) {
+      const s = (this.head - 1 - k + SNAP_RING_SIZE) % SNAP_RING_SIZE;
+      const t = this.times[s];
+      if (t <= renderTime && t > tA) {
+        tA = t;
+        idxA = s;
+      }
+      if (t > renderTime && t < tB) {
+        tB = t;
+        idxB = s;
+      }
+    }
+    if (idxA < 0 || idxB < 0 || idxA === idxB) return;
+    const span = Math.max(1, tB - tA);
+    const alpha = Math.max(0, Math.min(1, (renderTime - tA) / span));
+    const baseA = idxA * MAX_PLAYERS;
+    const baseB = idxB * MAX_PLAYERS;
+
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      if (i === localSlot || !this.pPresent[baseA + i] || !this.pPresent[baseB + i]) continue;
+      world.pPosX[i] = this.pX[baseA + i] + (this.pX[baseB + i] - this.pX[baseA + i]) * alpha;
+      world.pPosY[i] = this.pY[baseA + i] + (this.pY[baseB + i] - this.pY[baseA + i]) * alpha;
+      world.pPosZ[i] = this.pZ[baseA + i] + (this.pZ[baseB + i] - this.pZ[baseA + i]) * alpha;
+      world.pYaw[i] = lerpAngle(this.pYaw[baseA + i], this.pYaw[baseB + i], alpha);
+    }
+  }
+}
+
+/**
+ * Applies a received binary snapshot to a client WorldState (zero allocations).
+ */
+export function applySnapshotPacket(
+  view: DataView,
+  world: WorldState,
+  localSlot: number,
+  onModeChange?: (newMode: number, disaster: number) => void
+): number {
+  let o = 1;
+  const mode = view.getUint8(o++);
+  const phaseCode = view.getUint8(o++);
+  const disaster = view.getUint8(o++);
+  const tick = view.getUint32(o, true); o += 4;
+  const ackSeq = view.getUint32(o, true); o += 4;
+  world.roundTimer = view.getFloat32(o, true); o += 4;
+  world.acidLevel = view.getFloat32(o, true); o += 4;
+  world.tornadoX = view.getFloat32(o, true); o += 4;
+  world.tornadoZ = view.getFloat32(o, true); o += 4;
+  world.tick = tick;
+  world.roundPhase = phaseCode === 0 ? 'intermission' : phaseCode === 1 ? 'active' : 'ended';
+  world.disasterType = disaster;
+
+  if (mode !== world.mode && onModeChange) {
+    onModeChange(mode, disaster);
+  }
+
+  const pCount = view.getUint8(o++);
+  world.pConnected.fill(0);
+  for (let k = 0; k < pCount; k++) {
+    const slot = view.getUint8(o++);
+    const flags = view.getUint8(o++);
+    const preset = view.getUint8(o++);
+    const hp = view.getUint8(o++);
+    const px = view.getFloat32(o, true); o += 4;
+    const py = view.getFloat32(o, true); o += 4;
+    const pz = view.getFloat32(o, true); o += 4;
+    const yaw = view.getInt16(o, true) / 1000; o += 2;
+    const vx = view.getInt16(o, true) / 100; o += 2;
+    const vy = view.getInt16(o, true) / 100; o += 2;
+    const vz = view.getInt16(o, true) / 100; o += 2;
+    const kos = view.getUint16(o, true); o += 2;
+    const wins = view.getUint16(o, true); o += 2;
+    const swing = view.getUint8(o++) / 200;
+    const lunge = view.getUint8(o++) / 200;
+
+    if (slot >= MAX_PLAYERS) continue;
+    world.pConnected[slot] = 1;
+    world.pAlive[slot] = (flags & 1) ? 1 : 0;
+    world.pIsBot[slot] = (flags & 2) ? 1 : 0;
+    world.pEliminated[slot] = (flags & 4) ? 1 : 0;
+    world.pToolSlot[slot] = (flags >>> 3) & 3;
+    world.pTeam[slot] = (flags >>> 5) & 3;
+    world.pPreset[slot] = preset;
+    world.pHp[slot] = hp;
+    world.pKos[slot] = kos;
+    world.pWins[slot] = wins;
+    world.pSwingTimer[slot] = swing;
+    world.pLungeTimer[slot] = lunge;
+
+    if (slot === localSlot) {
+      // Smooth client reconciliation: snap if diverged > 3 studs, else blend gently
+      const err = Math.hypot(px - world.pPosX[slot], py - world.pPosY[slot], pz - world.pPosZ[slot]);
+      if (err > 3.2 || !world.pAlive[slot]) {
+        world.pPosX[slot] = px;
+        world.pPosY[slot] = py;
+        world.pPosZ[slot] = pz;
+        world.pVelX[slot] = vx;
+        world.pVelY[slot] = vy;
+        world.pVelZ[slot] = vz;
+      } else if (err > 0.08) {
+        world.pPosX[slot] += (px - world.pPosX[slot]) * 0.28;
+        world.pPosY[slot] += (py - world.pPosY[slot]) * 0.28;
+        world.pPosZ[slot] += (pz - world.pPosZ[slot]) * 0.28;
+      }
+    } else {
+      world.pPosX[slot] = px;
+      world.pPosY[slot] = py;
+      world.pPosZ[slot] = pz;
+      world.pYaw[slot] = yaw;
+      world.pVelX[slot] = vx;
+      world.pVelY[slot] = vy;
+      world.pVelZ[slot] = vz;
+    }
+  }
+
+  // Projectiles
+  const prCount = view.getUint8(o++);
+  world.prActive.fill(0);
+  for (let k = 0; k < prCount; k++) {
+    const id = view.getUint8(o++);
+    const type = view.getUint8(o++);
+    const x = view.getFloat32(o, true); o += 4;
+    const y = view.getFloat32(o, true); o += 4;
+    const z = view.getFloat32(o, true); o += 4;
+    if (id < MAX_PROJECTILES) {
+      world.prActive[id] = 1;
+      world.prType[id] = type;
+      world.prPosX[id] = x;
+      world.prPosY[id] = y;
+      world.prPosZ[id] = z;
+    }
+  }
+
+  // Debris
+  const dCount = view.getUint8(o++);
+  world.dActive.fill(0);
+  world.debrisActiveCount = dCount;
+  for (let k = 0; k < dCount; k++) {
+    const lo = view.getUint8(o++);
+    const hi = view.getUint8(o++);
+    const id = lo | (hi << 8);
+    const x = view.getInt16(o, true) / 32; o += 2;
+    const y = view.getInt16(o, true) / 32; o += 2;
+    const z = view.getInt16(o, true) / 32; o += 2;
+    const hx = view.getUint8(o++) / 24;
+    const hy = view.getUint8(o++) / 24;
+    const hz = view.getUint8(o++) / 24;
+    const r = view.getUint8(o++) / 255;
+    const g = view.getUint8(o++) / 255;
+    const b = view.getUint8(o++) / 255;
+    if (id < MAX_DEBRIS) {
+      world.dActive[id] = 1;
+      world.dPosX[id] = x;
+      world.dPosY[id] = y;
+      world.dPosZ[id] = z;
+      world.dHalfX[id] = hx;
+      world.dHalfY[id] = hy;
+      world.dHalfZ[id] = hz;
+      world.dColR[id] = r;
+      world.dColG[id] = g;
+      world.dColB[id] = b;
+      const qo = id * 4;
+      world.dQuat[qo + 3] = 1;
+    }
+  }
+
+  // Scalable changed/destroyed brick delta sync
+  if (o + 2 <= view.byteLength) {
+    const dCount = view.getUint16(o, true); o += 2;
+    for (let k = 0; k < dCount && o + 4 <= view.byteLength; k++) {
+      const idx = view.getUint16(o, true); o += 2;
+      const active = view.getUint8(o++);
+      const flagsLow = view.getUint8(o++);
+      if (idx < world.brickCount) {
+        world.bActive[idx] = active;
+        world.bFlags[idx] = (world.bFlags[idx] & 0xff00) | flagsLow;
+      }
+    }
+  }
+
+  return ackSeq;
+}
+
+// Compact base64-url deflate helper for WebRTC SDP Invite / Answer strings
+export async function compressSDP(desc: RTCSessionDescriptionInit): Promise<string> {
+  const raw = JSON.stringify({ t: desc.type === 'offer' ? 'o' : 'a', s: desc.sdp || '' });
+  const bytes = TEXT_ENC.encode(raw);
+  if (typeof CompressionStream !== 'undefined') {
+    const cs = new CompressionStream('deflate-raw');
+    const w = cs.writable.getWriter();
+    w.write(bytes);
+    w.close();
+    const out = new Uint8Array(await new Response(cs.readable).arrayBuffer());
+    return 'Z' + toBase64Url(out);
+  }
+  return 'R' + toBase64Url(bytes);
+}
+
+export async function decompressSDP(code: string): Promise<RTCSessionDescriptionInit> {
+  const clean = code.trim();
+  const mode = clean[0];
+  const bytes = fromBase64Url(clean.slice(1));
+  let jsonStr: string;
+  if (mode === 'Z' && typeof DecompressionStream !== 'undefined') {
+    const ds = new DecompressionStream('deflate-raw');
+    const w = ds.writable.getWriter();
+    w.write(bytes as Uint8Array<ArrayBuffer>);
+    w.close();
+    const out = new Uint8Array(await new Response(ds.readable).arrayBuffer());
+    jsonStr = TEXT_DEC.decode(out);
+  } else {
+    jsonStr = TEXT_DEC.decode(bytes);
+  }
+  const obj = JSON.parse(jsonStr) as { t: string; s: string };
+  return { type: obj.t === 'o' ? 'offer' : 'answer', sdp: obj.s };
+}
+
+function toBase64Url(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64Url(str: string): Uint8Array<ArrayBuffer> {
+  const b64 = str.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((str.length + 3) % 4);
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+export type NetRole = 'solo' | 'host' | 'client';
+export type TransportKind = 'none' | 'broadcast' | 'webrtc' | 'lan' | 'ws';
+
+interface PeerConn {
+  id: string;
+  slot: number;
+  pc?: RTCPeerConnection;
+  dc?: RTCDataChannel;
+  lastSeq: number;
+  lastSeenMs: number;
+}
+
+export interface NetCallbacks {
+  onChat: (slot: number, text: string) => void;
+  onRoundSync: (mode: number, disaster: number, winnerText: string) => void;
+  onStatusChange: (status: string) => void;
+  onPeerCountChange: (count: number) => void;
+  onScriptHud?: (kind: number, textA: string, textB: string) => void;
+}
+
+export class NetworkManager {
+  public role: NetRole = 'solo';
+  public transport: TransportKind = 'none';
+  public localSlot = 0;
+  public roomCode = 'RBLK';
+  public useStun = false;
+  public statusText = 'Offline / Solo';
+  public txBytesPerSec = 0;
+  public rxBytesPerSec = 0;
+  public peakKBpsPerPeer = 0;
+  public inputSeq = 0;
+
+  private peers: PeerConn[] = [];
+  private bc: BroadcastChannel | null = null;
+  private wsRoom: WebSocket | null = null;
+  private clientCustomPixels: number[] | null = null;
+  private clientPC: RTCPeerConnection | null = null;
+  private clientDC: RTCDataChannel | null = null;
+  private pendingHostPC: RTCPeerConnection | null = null;
+  private hostPendingPCs: Set<RTCPeerConnection> = new Set();
+  private hostPendingDCs: Set<RTCDataChannel> = new Set();
+  private clientWelcomed = false;
+  private clientJoinName = 'Player2';
+  private clientJoinPreset = 1;
+  private clientJoinAvatar: AvatarConfig = defaultAvatar();
+  private lanDirTimer = 0;
+  private lanDirServerId = '';
+  private lanPendingClients = new Map<string, RTCPeerConnection>();
+  private lastJoinSendMs = 0;
+  private lanPollTimer = 0;
+  private lanUrl = 'http://localhost:3001';
+
+  private txBytesWindow = 0;
+  private rxBytesWindow = 0;
+  private lastStatTime = performance.now();
+
+  public readonly interp = new SnapshotInterpolator();
+  private cb: NetCallbacks;
+  private world: WorldState;
+
+  constructor(world: WorldState, cb: NetCallbacks) {
+    this.world = world;
+    this.cb = cb;
+  }
+
+  public getPeerCount(): number {
+    return this.peers.length;
+  }
+
+  public setStatus(msg: string): void {
+    this.statusText = msg;
+    this.cb.onStatusChange(msg);
+  }
+
+  public disconnectAll(): void {
+    if (this.lanPollTimer) {
+      window.clearInterval(this.lanPollTimer);
+      this.lanPollTimer = 0;
+    }
+    if (this.lanDirTimer) {
+      window.clearInterval(this.lanDirTimer);
+      this.lanDirTimer = 0;
+    }
+    this.lanDirServerId = '';
+    for (const pc of this.lanPendingClients.values()) {
+      try { pc.close(); } catch { /* ignore */ }
+    }
+    this.lanPendingClients.clear();
+    // Notify host immediately on clean client disconnect
+    if (this.role === 'client') {
+      const leavePkt = encodeLeavePacket();
+      if (this.transport === 'broadcast' && this.bc && this.peers[0]) {
+        try {
+          this.bc.postMessage({ from: this.peers[0].id, to: 'host', data: leavePkt.slice() });
+        } catch { /* ignore */ }
+      } else if (this.clientDC && this.clientDC.readyState === 'open') {
+        try {
+          this.clientDC.send(leavePkt);
+        } catch { /* ignore */ }
+      }
+    }
+    if (this.wsRoom) {
+      if (this.role === 'client' && this.wsRoom.readyState === WebSocket.OPEN) {
+        try { this.wsRoom.send(encodeLeavePacket()); } catch { /* ignore */ }
+      }
+      this.wsRoom = null;
+    }
+    if (this.bc) {
+      this.bc.close();
+      this.bc = null;
+    }
+    for (const p of this.peers) {
+      try { p.dc?.close(); } catch { /* ignore */ }
+      try { p.pc?.close(); } catch { /* ignore */ }
+      if (p.slot > 0 && p.slot < MAX_PLAYERS) {
+        this.world.pConnected[p.slot] = 0;
+      }
+    }
+    this.peers = [];
+    for (const dc of this.hostPendingDCs) {
+      try { dc.close(); } catch { /* ignore */ }
+    }
+    this.hostPendingDCs.clear();
+    for (const pc of this.hostPendingPCs) {
+      try { pc.close(); } catch { /* ignore */ }
+    }
+    this.hostPendingPCs.clear();
+    if (this.pendingHostPC) {
+      try { this.pendingHostPC.close(); } catch { /* ignore */ }
+      this.pendingHostPC = null;
+    }
+    if (this.clientDC) {
+      try { this.clientDC.close(); } catch { /* ignore */ }
+      this.clientDC = null;
+    }
+    if (this.clientPC) {
+      try { this.clientPC.close(); } catch { /* ignore */ }
+      this.clientPC = null;
+    }
+    this.role = 'solo';
+    this.transport = 'none';
+    this.localSlot = 0;
+    this.clientWelcomed = false;
+    this.interp.clear();
+    this.cb.onPeerCountChange(0);
+    this.setStatus('Offline / Solo');
+  }
+
+  // --- 1. Same-Machine BroadcastChannel (1-click instant tab-to-tab multiplayer) ---
+  public startBroadcastHost(room = 'RBLK'): void {
+    this.disconnectAll();
+    this.role = 'host';
+    this.transport = 'broadcast';
+    this.roomCode = room.toUpperCase();
+    this.localSlot = 0;
+    const ch = new BroadcastChannel(`roadblocks-${this.roomCode}`);
+    this.bc = ch;
+    ch.onmessage = (ev) => {
+      const msg = ev.data as { from: string; to: string; data: Uint8Array };
+      if (!msg || msg.to !== 'host') return;
+      this.rxBytesWindow += msg.data.byteLength;
+      this.handleHostPacket(msg.from, msg.data, (reply) => {
+        this.txBytesWindow += reply.byteLength;
+        ch.postMessage({ from: 'host', to: msg.from, data: reply.slice() });
+      });
+    };
+    this.setStatus(`Hosting Tab Room "${this.roomCode}"`);
+  }
+
+  public joinBroadcastRoom(room = 'RBLK', playerName = 'Player2', preset = 1, avatar?: AvatarConfig): void {
+    this.disconnectAll();
+    this.role = 'client';
+    this.transport = 'broadcast';
+    this.roomCode = room.toUpperCase();
+    this.clientWelcomed = false;
+    this.clientJoinName = playerName;
+    this.clientJoinPreset = preset;
+    this.clientJoinAvatar = avatar ? { ...avatar } : this.world.getPlayerAvatar(0);
+    this.lastJoinSendMs = performance.now();
+    const myId = 'tab-' + Math.random().toString(36).slice(2, 8);
+    const ch = new BroadcastChannel(`roadblocks-${this.roomCode}`);
+    this.bc = ch;
+    ch.onmessage = (ev) => {
+      const msg = ev.data as { from: string; to: string; data: Uint8Array };
+      if (!msg || (msg.to !== myId && msg.to !== 'all')) return;
+      this.rxBytesWindow += msg.data.byteLength;
+      this.handleClientPacket(msg.data);
+    };
+    const joinPkt = encodeJoinPacket(playerName, preset, this.clientJoinAvatar);
+    this.txBytesWindow += joinPkt.byteLength;
+    ch.postMessage({ from: myId, to: 'host', data: joinPkt.slice() });
+    // Store virtual peer handle for sending inputs
+    this.peers = [{ id: myId, slot: 0, lastSeq: 0, lastSeenMs: performance.now() }];
+    this.setStatus(`Joining Tab Room "${this.roomCode}"...`);
+  }
+
+  // --- 2. Serverless WebRTC DataChannel (Manual Invite / QR Code) ---
+  private makeRtcConfig(): RTCConfiguration {
+    return {
+      iceServers: this.useStun ? [{ urls: 'stun:stun.l.google.com:19302' }] : [],
+    };
+  }
+
+  private waitIceComplete(pc: RTCPeerConnection, timeoutMs = 2500): Promise<void> {
+    if (pc.iceGatheringState === 'complete') return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        window.clearTimeout(timer);
+        pc.removeEventListener('icegatheringstatechange', onState);
+        pc.removeEventListener('icecandidate', onCand);
+        resolve();
+      };
+      const timer = window.setTimeout(finish, timeoutMs);
+      const onState = () => {
+        if (pc.iceGatheringState === 'complete') finish();
+      };
+      const onCand = (ev: RTCPeerConnectionIceEvent) => {
+        if (!ev.candidate) finish();
+      };
+      pc.addEventListener('icegatheringstatechange', onState);
+      pc.addEventListener('icecandidate', onCand);
+    });
+  }
+
+  public async createWebRTCHostOffer(): Promise<string> {
+    if (this.role !== 'host' || this.transport !== 'webrtc') {
+      this.disconnectAll();
+      this.role = 'host';
+      this.transport = 'webrtc';
+      this.localSlot = 0;
+    }
+    const pc = new RTCPeerConnection(this.makeRtcConfig());
+    const dc = pc.createDataChannel('roadblocks', { ordered: false, maxRetransmits: 0 });
+    dc.binaryType = 'arraybuffer';
+    this.pendingHostPC = pc;
+    this.hostPendingPCs.add(pc);
+    this.hostPendingDCs.add(dc);
+
+    const peerId = 'rtc-' + Math.random().toString(36).slice(2, 8);
+    dc.onopen = () => {
+      this.setStatus(`WebRTC Host (${this.peers.length + 1} peers)`);
+    };
+    dc.onmessage = (ev) => {
+      if (!(ev.data instanceof ArrayBuffer)) return;
+      const u8 = new Uint8Array(ev.data);
+      this.rxBytesWindow += u8.byteLength;
+      this.handleHostPacket(peerId, u8, (reply) => {
+        if (dc.readyState === 'open') {
+          this.txBytesWindow += reply.byteLength;
+          dc.send(reply as Uint8Array<ArrayBuffer>);
+        }
+      }, pc, dc);
+    };
+    dc.onclose = () => {
+      this.hostPendingDCs.delete(dc);
+      this.hostPendingPCs.delete(pc);
+      this.removePeer(peerId);
+    };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        this.hostPendingDCs.delete(dc);
+        this.hostPendingPCs.delete(pc);
+        this.removePeer(peerId);
+      }
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await this.waitIceComplete(pc);
+    this.setStatus('Offer Ready — Share Invite / QR');
+    return compressSDP(pc.localDescription!);
+  }
+
+  public async acceptWebRTCAnswer(answerCode: string): Promise<void> {
+    if (!this.pendingHostPC) throw new Error('Create a Host Offer first.');
+    const pc = this.pendingHostPC;
+    const desc = await decompressSDP(answerCode);
+    await pc.setRemoteDescription(desc);
+    this.pendingHostPC = null;
+    this.setStatus('WebRTC Handshake Accepted');
+  }
+
+  public async joinWebRTCOffer(offerCode: string, playerName: string, preset: number, avatar?: AvatarConfig): Promise<string> {
+    this.disconnectAll();
+    this.role = 'client';
+    this.transport = 'webrtc';
+    this.clientWelcomed = false;
+    this.clientJoinName = playerName;
+    this.clientJoinPreset = preset;
+    this.clientJoinAvatar = avatar ? { ...avatar } : this.world.getPlayerAvatar(0);
+    this.lastJoinSendMs = 0;
+    const pc = new RTCPeerConnection(this.makeRtcConfig());
+    this.clientPC = pc;
+
+    const attachChannel = (dc: RTCDataChannel) => {
+      dc.binaryType = 'arraybuffer';
+      this.clientDC = dc;
+      const sendJoinNow = () => {
+        if (dc.readyState !== 'open') return;
+        const pkt = encodeJoinPacket(this.clientJoinName, this.clientJoinPreset, this.clientJoinAvatar);
+        this.txBytesWindow += pkt.byteLength;
+        this.lastJoinSendMs = performance.now();
+        dc.send(pkt);
+        this.setStatus('Connected via WebRTC P2P');
+      };
+      dc.onmessage = (msg) => {
+        if (!(msg.data instanceof ArrayBuffer)) return;
+        const u8 = new Uint8Array(msg.data);
+        this.rxBytesWindow += u8.byteLength;
+        this.handleClientPacket(u8);
+      };
+      dc.onclose = () => {
+        if (this.role === 'client') {
+          this.setStatus('Disconnected from Host');
+          this.disconnectAll();
+        }
+      };
+      if (dc.readyState === 'open') {
+        sendJoinNow();
+      } else {
+        dc.onopen = sendJoinNow;
+      }
+    };
+
+    pc.ondatachannel = (ev) => attachChannel(ev.channel);
+
+    const remoteDesc = await decompressSDP(offerCode);
+    await pc.setRemoteDescription(remoteDesc);
+    const answer = await pc.createAnswer();
+    await pc.setLocalDescription(answer);
+    await this.waitIceComplete(pc);
+    this.setStatus('Answer Ready — Send to Host');
+    return compressSDP(pc.localDescription!);
+  }
+
+  // --- 3. Optional LAN Signaling Helper (lan-signal.mjs, automatic 4-letter room codes) ---
+  public async hostLanRoom(roomCode: string, signalUrl = 'http://localhost:3001'): Promise<void> {
+    this.lanUrl = signalUrl.replace(/\/$/, '');
+    this.roomCode = roomCode.toUpperCase().slice(0, 4);
+    const offerCode = await this.createWebRTCHostOffer();
+    this.transport = 'lan';
+    await fetch(`${this.lanUrl}/room/${this.roomCode}/offer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: offerCode,
+    });
+    this.setStatus(`LAN Room ${this.roomCode} Ready`);
+    this.lanPollTimer = window.setInterval(async () => {
+      if (!this.pendingHostPC) return;
+      try {
+        const res = await fetch(`${this.lanUrl}/room/${this.roomCode}/answer`);
+        if (res.status === 200) {
+          const ans = await res.text();
+          if (ans.length > 10) {
+            await this.acceptWebRTCAnswer(ans);
+            window.clearInterval(this.lanPollTimer);
+            this.lanPollTimer = 0;
+          }
+        }
+      } catch { /* ignore poll errors */ }
+    }, 1000);
+  }
+
+  public async joinLanRoom(roomCode: string, playerName: string, preset: number, signalUrl = 'http://localhost:3001', avatar?: AvatarConfig): Promise<void> {
+    this.lanUrl = signalUrl.replace(/\/$/, '');
+    this.roomCode = roomCode.toUpperCase().slice(0, 4);
+    const res = await fetch(`${this.lanUrl}/room/${this.roomCode}/offer`);
+    if (!res.ok) throw new Error(`LAN room ${this.roomCode} not found`);
+    const offerCode = await res.text();
+    const answerCode = await this.joinWebRTCOffer(offerCode, playerName, preset, avatar);
+    this.transport = 'lan';
+    await fetch(`${this.lanUrl}/room/${this.roomCode}/answer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: answerCode,
+    });
+    this.setStatus(`Joined LAN Room ${this.roomCode}`);
+  }
+
+
+  // --- 4. Multi-Client LAN Directory Auto-Signaling (via lan-signal.mjs /signal/:serverId) ---
+  public startLanDirectorySignaling(serverId: string, signalUrl: string): void {
+    this.lanUrl = signalUrl.replace(/\/$/, '');
+    this.lanDirServerId = serverId;
+    if (this.lanDirTimer) window.clearInterval(this.lanDirTimer);
+    const handled = new Set<string>();
+    const answered = new Set<string>();
+    this.lanDirTimer = window.setInterval(async () => {
+      if (this.role !== 'host' || !this.lanDirServerId) return;
+      try {
+        const res = await fetch(`${this.lanUrl}/signal/${encodeURIComponent(this.lanDirServerId)}/joins`);
+        if (!res.ok) return;
+        const data = (await res.json()) as { pending?: Array<{ clientId: string; hasOffer: boolean; hasAnswer: boolean; answer: string }> };
+        for (const item of data.pending || []) {
+          if (!item.hasOffer && !handled.has(item.clientId)) {
+            handled.add(item.clientId);
+            const offer = await this.createLanClientOffer(item.clientId);
+            await fetch(`${this.lanUrl}/signal/${encodeURIComponent(this.lanDirServerId)}/${encodeURIComponent(item.clientId)}/offer`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'text/plain' },
+              body: offer,
+            });
+          } else if (item.hasAnswer && !answered.has(item.clientId)) {
+            const pc = this.lanPendingClients.get(item.clientId);
+            if (pc) {
+              answered.add(item.clientId);
+              const desc = await decompressSDP(item.answer);
+              await pc.setRemoteDescription(desc);
+              this.lanPendingClients.delete(item.clientId);
+            }
+          }
+        }
+      } catch { /* ignore transient poll errors */ }
+    }, 450);
+  }
+
+  private async createLanClientOffer(clientId: string): Promise<string> {
+    const pc = new RTCPeerConnection(this.makeRtcConfig());
+    const dc = pc.createDataChannel('roadblocks', { ordered: false, maxRetransmits: 0 });
+    dc.binaryType = 'arraybuffer';
+    this.lanPendingClients.set(clientId, pc);
+    this.hostPendingPCs.add(pc);
+    this.hostPendingDCs.add(dc);
+    const peerId = 'lan-' + clientId;
+    dc.onmessage = (ev) => {
+      if (!(ev.data instanceof ArrayBuffer)) return;
+      const u8 = new Uint8Array(ev.data);
+      this.rxBytesWindow += u8.byteLength;
+      this.handleHostPacket(peerId, u8, (reply) => {
+        if (dc.readyState === 'open') {
+          this.txBytesWindow += reply.byteLength;
+          dc.send(reply as Uint8Array<ArrayBuffer>);
+        }
+      }, pc, dc);
+    };
+    dc.onclose = () => {
+      this.hostPendingDCs.delete(dc);
+      this.hostPendingPCs.delete(pc);
+      this.removePeer(peerId);
+    };
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        this.hostPendingDCs.delete(dc);
+        this.hostPendingPCs.delete(pc);
+        this.removePeer(peerId);
+      }
+    };
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    await this.waitIceComplete(pc, 2000);
+    return compressSDP(pc.localDescription!);
+  }
+
+  public async joinLanDirectoryServer(
+    serverId: string,
+    signalUrl: string,
+    playerName: string,
+    avatar: AvatarConfig
+  ): Promise<void> {
+    this.lanUrl = signalUrl.replace(/\/$/, '');
+    const clientId = 'c-' + Math.random().toString(36).slice(2, 9);
+    await fetch(`${this.lanUrl}/signal/${encodeURIComponent(serverId)}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId }),
+    });
+    // Poll for host's offer (up to 6s)
+    let offerCode = '';
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline) {
+      const res = await fetch(`${this.lanUrl}/signal/${encodeURIComponent(serverId)}/${encodeURIComponent(clientId)}/offer`);
+      if (res.status === 200) {
+        offerCode = await res.text();
+        if (offerCode.length > 10) break;
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (!offerCode) throw new Error('Timed out waiting for LAN host offer');
+    const answerCode = await this.joinWebRTCOffer(offerCode, playerName, 0, avatar);
+    this.transport = 'lan';
+    await fetch(`${this.lanUrl}/signal/${encodeURIComponent(serverId)}/${encodeURIComponent(clientId)}/answer`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: answerCode,
+    });
+    this.setStatus('Connected via LAN WebRTC');
+  }
+
+
+  // --- 5. Server-Centered Binary WebSocket Room Transport (with Host Migration) ---
+  public attachWebSocketRoom(
+    ws: WebSocket,
+    isHost: boolean,
+    slot: number,
+    playerName: string,
+    avatar: AvatarConfig,
+    customPixels?: number[] | null
+  ): void {
+    this.disconnectAll();
+    this.wsRoom = ws;
+    this.transport = 'ws';
+    this.role = isHost ? 'host' : 'client';
+    this.localSlot = slot;
+    this.clientJoinName = playerName;
+    this.clientJoinAvatar = { ...avatar };
+    this.clientCustomPixels = customPixels ? [...customPixels] : null;
+    this.clientWelcomed = isHost;
+    this.world.pNames[slot] = playerName;
+    this.world.setPlayerAvatar(slot, avatar);
+    this.world.setPlayerCustomTShirt(slot, this.clientCustomPixels);
+    this.setStatus(isHost ? 'Online Server (Host)' : 'Online Server (Joining...)');
+
+    if (!isHost && ws.readyState === WebSocket.OPEN) {
+      const joinPkt = encodeJoinPacket(playerName, 0, this.clientJoinAvatar);
+      this.txBytesWindow += joinPkt.byteLength;
+      ws.send(joinPkt);
+      if (this.clientCustomPixels) {
+        const tp = encodeCustomTShirtPacket(slot, this.clientCustomPixels);
+        this.txBytesWindow += tp.byteLength;
+        ws.send(tp);
+      }
+      this.lastJoinSendMs = performance.now();
+    }
+  }
+
+  public promoteToWebSocketHost(): void {
+    if (this.transport !== 'ws') return;
+    this.role = 'host';
+    this.clientWelcomed = true;
+    this.setStatus('Online Server (Host Migrated)');
+  }
+
+  public handleWebSocketBinary(ab: ArrayBuffer): void {
+    if (this.transport !== 'ws') return;
+    const u8 = new Uint8Array(ab);
+    this.rxBytesWindow += u8.byteLength;
+    if (this.role === 'host') {
+      // Server wraps client->host packets as [0xFE, senderSlot, ...payload]
+      if (u8.length < 3 || u8[0] !== 0xfe) return;
+      const senderSlot = u8[1];
+      const inner = u8.subarray(2);
+      const peerId = `ws-slot-${senderSlot}`;
+      this.handleHostPacket(peerId, inner, (reply) => {
+        if (this.wsRoom && this.wsRoom.readyState === WebSocket.OPEN) {
+          // Prefix [0xFD, senderSlot, ...reply] for server unicast
+          TX_WS_UNICAST_U8[0] = 0xfd;
+          TX_WS_UNICAST_U8[1] = senderSlot;
+          TX_WS_UNICAST_U8.set(reply, 2);
+          const out = TX_WS_UNICAST_U8.subarray(0, 2 + reply.byteLength);
+          this.txBytesWindow += out.byteLength;
+          this.wsRoom.send(out);
+        }
+      });
+    } else {
+      this.handleClientPacket(u8);
+    }
+  }
+
+  // --- Packet Handling & 30 Hz Tick ---
+  private allocateSlot(peerId: string, name: string, preset: number, pc?: RTCPeerConnection, dc?: RTCDataChannel): PeerConn | null {
+    const existing = this.peers.find((p) => p.id === peerId);
+    if (existing) return existing;
+
+    // Prefer empty slot first, else replace a bot slot (never slot 0 host)
+    let slot = -1;
+    for (let i = 1; i < MAX_PLAYERS; i++) {
+      if (!this.world.pConnected[i]) { slot = i; break; }
+    }
+    if (slot < 0) {
+      for (let i = MAX_PLAYERS - 1; i >= 1; i--) {
+        if (this.world.pIsBot[i]) { slot = i; break; }
+      }
+    }
+    if (slot < 0) return null;
+
+    this.world.pConnected[slot] = 1;
+    this.world.pIsBot[slot] = 0;
+    this.world.pNames[slot] = name || `Player${slot + 1}`;
+    this.world.pPreset[slot] = preset % 8;
+    this.world.pKos[slot] = 0;
+    this.world.pWins[slot] = 0;
+    this.world.spawnPlayerAtMapSpawn(slot);
+
+    const peer: PeerConn = { id: peerId, slot, pc, dc, lastSeq: 0, lastSeenMs: performance.now() };
+    this.peers.push(peer);
+    this.cb.onPeerCountChange(this.peers.length);
+    return peer;
+  }
+
+  public removePeer(peerId: string): void {
+    const idx = this.peers.findIndex((p) => p.id === peerId);
+    if (idx < 0) return;
+    const [p] = this.peers.splice(idx, 1);
+    if (p.slot > 0 && p.slot < MAX_PLAYERS) {
+      this.world.pConnected[p.slot] = 0;
+      this.world.pAlive[p.slot] = 0;
+      this.cb.onChat(p.slot, `${this.world.pNames[p.slot]} left the server.`);
+    }
+    this.cb.onPeerCountChange(this.peers.length);
+    if (this.role === 'host') {
+      this.setStatus(`Host (${this.peers.length} peer${this.peers.length === 1 ? '' : 's'})`);
+    }
+  }
+
+  private handleHostPacket(
+    peerId: string,
+    u8: Uint8Array,
+    reply: (pkt: Uint8Array) => void,
+    pc?: RTCPeerConnection,
+    dc?: RTCDataChannel
+  ): void {
+    const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const kind = view.getUint8(0);
+    if (kind === PKT_JOIN) {
+      const preset = view.getUint8(1);
+      const len = view.getUint8(2);
+      const name = TEXT_DEC.decode(u8.subarray(3, 3 + len));
+      const avOff = 3 + len;
+      const hasAv = avOff < u8.length && u8[avOff] === 1 && avOff + 1 + AVATAR_BYTES <= u8.length;
+      const joinAvatar = hasAv ? unpackAvatarBytes(u8, avOff + 1) : null;
+      const already = this.peers.some((p) => p.id === peerId);
+      const peer = this.allocateSlot(peerId, name, preset, pc, dc);
+      if (peer) {
+        if (joinAvatar) {
+          this.world.setPlayerAvatar(peer.slot, joinAvatar);
+        }
+        reply(encodeWelcomePacket(peer.slot, this.world.mode, this.world.disasterType, this.world.pNames, this.world.pAvatar));
+        for (let i = 0; i < MAX_PLAYERS; i++) {
+          if (this.world.pConnected[i] && this.world.pHasCustomTShirt[i]) {
+            reply(encodeCustomTShirtPacket(i, this.world.pCustomTShirt.subarray(i * 256, (i + 1) * 256)));
+          }
+        }
+        if (!already) {
+          if (joinAvatar) {
+            this.broadcastRaw(encodeAvatarPacket(peer.slot, joinAvatar));
+          }
+          this.broadcastRaw(encodeChatPacket(peer.slot, `${name} joined the game!`));
+          this.cb.onChat(peer.slot, `${name} joined the game!`);
+        }
+      }
+    } else if (kind === PKT_AVATAR) {
+      const peer = this.peers.find((p) => p.id === peerId);
+      const slot = peer ? peer.slot : view.getUint8(1);
+      if (slot >= 0 && slot < MAX_PLAYERS && u8.length >= 2 + AVATAR_BYTES) {
+        const av = unpackAvatarBytes(u8, 2);
+        this.world.setPlayerAvatar(slot, av);
+        this.broadcastRaw(encodeAvatarPacket(slot, av));
+      }
+    } else if (kind === PKT_CUSTOM_TSHIRT) {
+      const peer = this.peers.find((p) => p.id === peerId);
+      const slot = peer ? peer.slot : view.getUint8(1);
+      if (slot >= 0 && slot < MAX_PLAYERS && u8.length >= 258) {
+        const px = u8.subarray(2, 258);
+        this.world.setPlayerCustomTShirt(slot, px);
+        this.broadcastRaw(encodeCustomTShirtPacket(slot, px));
+      }
+    } else if (kind === PKT_LEAVE) {
+      this.removePeer(peerId);
+    } else if (kind === PKT_INPUT) {
+      const peer = this.peers.find((p) => p.id === peerId);
+      if (!peer) return;
+      peer.lastSeenMs = performance.now();
+      const inp = decodeInputPacket(view);
+      peer.lastSeq = inp.seq;
+      const s = peer.slot;
+      this.world.inMoveX[s] = inp.moveX;
+      this.world.inMoveZ[s] = inp.moveZ;
+      this.world.inYaw[s] = inp.yaw;
+      this.world.inPitch[s] = inp.pitch;
+      this.world.inButtons[s] = inp.buttons;
+      this.world.pToolSlot[s] = inp.toolSlot;
+    } else if (kind === PKT_CHAT) {
+      const peer = this.peers.find((p) => p.id === peerId);
+      const slot = peer ? peer.slot : view.getUint8(1);
+      const len = view.getUint8(2);
+      const txt = TEXT_DEC.decode(u8.subarray(3, 3 + len));
+      this.cb.onChat(slot, txt);
+      this.broadcastRaw(encodeChatPacket(slot, txt));
+    }
+  }
+
+  private handleClientPacket(u8: Uint8Array): void {
+    const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+    const kind = view.getUint8(0);
+    if (kind === PKT_WELCOME) {
+      let o = 1;
+      this.localSlot = view.getUint8(o++);
+      const mode = view.getUint8(o++);
+      const disaster = view.getUint8(o++);
+      for (let i = 0; i < MAX_PLAYERS && o < u8.length; i++) {
+        const len = view.getUint8(o++);
+        this.world.pNames[i] = TEXT_DEC.decode(u8.subarray(o, o + len));
+        o += len;
+      }
+      if (o < u8.length && u8[o] === 1 && o + 1 + MAX_PLAYERS * AVATAR_BYTES <= u8.length) {
+        this.world.pAvatar.set(u8.subarray(o + 1, o + 1 + MAX_PLAYERS * AVATAR_BYTES), 0);
+      }
+      this.clientWelcomed = true;
+      this.setStatus(`Connected (Slot #${this.localSlot + 1})`);
+      this.cb.onRoundSync(mode, disaster, '');
+    } else if (kind === PKT_SNAPSHOT) {
+      applySnapshotPacket(view, this.world, this.localSlot, (m, d) => {
+        this.cb.onRoundSync(m, d, '');
+      });
+      this.interp.pushSnapshot(performance.now(), this.world);
+    } else if (kind === PKT_CHAT) {
+      const slot = view.getUint8(1);
+      const len = view.getUint8(2);
+      const txt = TEXT_DEC.decode(u8.subarray(3, 3 + len));
+      this.cb.onChat(slot, txt);
+    } else if (kind === PKT_AVATAR) {
+      const slot = view.getUint8(1);
+      if (slot >= 0 && slot < MAX_PLAYERS && u8.length >= 2 + AVATAR_BYTES) {
+        this.world.setPlayerAvatar(slot, unpackAvatarBytes(u8, 2));
+      }
+    } else if (kind === PKT_CUSTOM_TSHIRT) {
+      const slot = view.getUint8(1);
+      if (slot >= 0 && slot < MAX_PLAYERS && u8.length >= 258) {
+        this.world.setPlayerCustomTShirt(slot, u8.subarray(2, 258));
+      }
+    } else if (kind === PKT_ROUND) {
+      const mode = view.getUint8(1);
+      const disaster = view.getUint8(2);
+      const len = view.getUint8(3);
+      const txt = TEXT_DEC.decode(u8.subarray(4, 4 + len));
+      this.cb.onRoundSync(mode, disaster, txt);
+    } else if (kind === PKT_SCRIPT_HUD) {
+      let o = 1;
+      const hudKind = view.getUint8(o++);
+      const lenA = view.getUint8(o++);
+      const textA = TEXT_DEC.decode(u8.subarray(o, o + lenA)); o += lenA;
+      const lenB = o < u8.length ? view.getUint8(o++) : 0;
+      const textB = lenB > 0 ? TEXT_DEC.decode(u8.subarray(o, o + lenB)) : '';
+      this.cb.onScriptHud?.(hudKind, textA, textB);
+    }
+  }
+
+  public broadcastRaw(pkt: Uint8Array<ArrayBuffer>): void {
+    if (this.role !== 'host') return;
+    if (this.transport === 'ws' && this.wsRoom && this.wsRoom.readyState === WebSocket.OPEN) {
+      this.txBytesWindow += pkt.byteLength;
+      this.wsRoom.send(pkt);
+      return;
+    }
+    if (this.bc) {
+      this.txBytesWindow += pkt.byteLength;
+      this.bc.postMessage({ from: 'host', to: 'all', data: pkt.slice() });
+    }
+    for (let i = 0; i < this.peers.length; i++) {
+      const dc = this.peers[i].dc;
+      if (dc && dc.readyState === 'open') {
+        this.txBytesWindow += pkt.byteLength;
+        dc.send(pkt);
+      }
+    }
+  }
+
+  public sendChat(text: string): void {
+    if (this.role === 'solo') return;
+    const pkt = encodeChatPacket(this.localSlot, text);
+    if (this.role === 'host') {
+      this.broadcastRaw(pkt);
+    } else if (this.transport === 'broadcast' && this.bc && this.peers[0]) {
+      this.txBytesWindow += pkt.byteLength;
+      this.bc.postMessage({ from: this.peers[0].id, to: 'host', data: pkt.slice() });
+    } else if (this.transport === 'ws' && this.wsRoom && this.wsRoom.readyState === WebSocket.OPEN) {
+      this.txBytesWindow += pkt.byteLength;
+      this.wsRoom.send(pkt);
+    } else if (this.clientDC && this.clientDC.readyState === 'open') {
+      this.txBytesWindow += pkt.byteLength;
+      this.clientDC.send(pkt);
+    }
+  }
+
+  public broadcastRoundChange(mode: number, disaster: number, winnerText: string): void {
+    if (this.role !== 'host') return;
+    this.broadcastRaw(encodeRoundPacket(mode, disaster, winnerText));
+  }
+
+  /**
+   * Called at 30 Hz from the simulation loop (zero allocations on WebRTC path).
+   */
+  public tickNetwork(nowMs: number): void {
+    if (this.role === 'host') {
+      // Timeout stale BroadcastChannel peers after 8 seconds
+      if (this.transport === 'broadcast') {
+        for (let i = this.peers.length - 1; i >= 0; i--) {
+          if (nowMs - this.peers[i].lastSeenMs > 8000) {
+            this.removePeer(this.peers[i].id);
+          }
+        }
+      }
+      if (this.peers.length > 0) {
+        const snap = encodeSnapshotPacket(this.world, this.peers[0].lastSeq);
+        this.broadcastRaw(snap);
+      }
+    } else if (this.role === 'client') {
+      // Retry PKT_JOIN until host sends PKT_WELCOME (prevents lost handshake on UDP DataChannel)
+      if (!this.clientWelcomed && nowMs - this.lastJoinSendMs >= 250) {
+        if (this.transport === 'broadcast' && this.bc && this.peers[0]) {
+          const joinPkt = encodeJoinPacket(this.clientJoinName, this.clientJoinPreset, this.clientJoinAvatar);
+          this.txBytesWindow += joinPkt.byteLength;
+          this.bc.postMessage({ from: this.peers[0].id, to: 'host', data: joinPkt.slice() });
+          this.lastJoinSendMs = nowMs;
+        } else if (this.transport === 'ws' && this.wsRoom && this.wsRoom.readyState === WebSocket.OPEN) {
+          const joinPkt = encodeJoinPacket(this.clientJoinName, this.clientJoinPreset, this.clientJoinAvatar);
+          this.txBytesWindow += joinPkt.byteLength;
+          this.wsRoom.send(joinPkt);
+          if (this.clientCustomPixels) {
+            const tp = encodeCustomTShirtPacket(this.localSlot, this.clientCustomPixels);
+            this.txBytesWindow += tp.byteLength;
+            this.wsRoom.send(tp);
+          }
+          this.lastJoinSendMs = nowMs;
+        } else if (this.clientDC && this.clientDC.readyState === 'open') {
+          const joinPkt = encodeJoinPacket(this.clientJoinName, this.clientJoinPreset, this.clientJoinAvatar);
+          this.txBytesWindow += joinPkt.byteLength;
+          this.clientDC.send(joinPkt);
+          this.lastJoinSendMs = nowMs;
+        }
+      }
+      const s = this.localSlot;
+      const pkt = encodeInputPacket(
+        ++this.inputSeq,
+        this.world.inMoveX[s],
+        this.world.inMoveZ[s],
+        this.world.inYaw[s],
+        this.world.inPitch[s],
+        this.world.inButtons[s],
+        this.world.pToolSlot[s]
+      );
+      if (this.transport === 'broadcast' && this.bc && this.peers[0]) {
+        this.txBytesWindow += pkt.byteLength;
+        this.bc.postMessage({ from: this.peers[0].id, to: 'host', data: pkt.slice() });
+      } else if (this.transport === 'ws' && this.wsRoom && this.wsRoom.readyState === WebSocket.OPEN) {
+        this.txBytesWindow += pkt.byteLength;
+        this.wsRoom.send(pkt);
+      } else if (this.clientDC && this.clientDC.readyState === 'open') {
+        this.txBytesWindow += pkt.byteLength;
+        this.clientDC.send(pkt);
+      }
+    }
+
+    // Update bandwidth telemetry every 0.5s
+    const elapsed = nowMs - this.lastStatTime;
+    if (elapsed >= 500) {
+      const sec = elapsed / 1000;
+      this.txBytesPerSec = this.txBytesWindow / sec;
+      this.rxBytesPerSec = this.rxBytesWindow / sec;
+      const peers = Math.max(1, this.peers.length);
+      const kbps = (this.txBytesPerSec + this.rxBytesPerSec) / 1024 / peers;
+      if (kbps > this.peakKBpsPerPeer) this.peakKBpsPerPeer = kbps;
+      this.txBytesWindow = 0;
+      this.rxBytesWindow = 0;
+      this.lastStatTime = nowMs;
+    }
+  }
+}

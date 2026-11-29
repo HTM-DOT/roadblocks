@@ -1,0 +1,1132 @@
+// Main Roadblocks Game Engine controller.
+// Ties together WebGPU/WebGL2 renderer, zero-alloc physics, maps, bots, audio,
+// binary netcode, camera rig, input handling, and perf telemetry.
+
+import {
+  mat4Perspective,
+  mat4LookAt,
+  mat4Ortho,
+  mat4Multiply,
+  mat4Invert,
+  projectWorldToScreen,
+  clamp,
+} from './math';
+import { SoundEngine } from './audio';
+import {
+  WorldState,
+  stepWorld,
+  stepRoundLogic,
+  MODE_HUB,
+  MODE_OBBY,
+  MODE_SFOTH,
+  MODE_DOOMSPIRE,
+  MODE_DISASTER,
+  MODE_SPLEEF,
+  MODE_NAMES,
+  MODE_TOOLS,
+  DISASTER_NAMES,
+  BTN_JUMP,
+  BTN_USE,
+  BTN_LUNGE,
+  BTN_RESET,
+  BTN_SHIFTLOCK,
+  SFX_JUMP,
+  SFX_BOUNCE,
+  SFX_SLASH,
+  SFX_LUNGE,
+  SFX_ROCKET,
+  SFX_SLINGSHOT,
+  SFX_EXPLOSION,
+  SFX_CLATTER,
+  SFX_OOF,
+  SFX_CHIME,
+  SFX_CHECKPOINT,
+  SFX_TILE_DROP,
+  MAX_PLAYERS,
+  BF_SOLID,
+} from './physics';
+import { loadMap, loadCustomPlace } from './maps';
+import type { SerializedBrick, BlockScriptDoc } from '../../server/types';
+import { BlockScriptRuntime } from './scriptRuntime';
+import { BotController } from './bots';
+import { NetworkManager, encodeChatPacket, encodeAvatarPacket, encodeScriptHudPacket } from './netcode';
+import { type AvatarConfig, CLASSIC_AVATAR_PRESETS, defaultAvatar, sanitizeAvatar } from './avatar';
+import { RenderBatches } from './instanceBuilder';
+import { type IRenderer, type GraphicsTier } from './rendererWebGPU';
+import { GraphicsLayer, type RendererPreference } from './rendererLayer';
+import { BOT_NAMES } from './colors';
+
+export type AppPhase = 'title' | 'playing' | 'paused' | 'gameover';
+
+export interface SessionEvent {
+  type: 'ko' | 'win' | 'round' | 'chat';
+  obbySec?: number;
+}
+
+export interface EngineOptions {
+  initialMode?: number;
+  botCount?: number;
+  localName?: string;
+  localAvatar?: AvatarConfig;
+  localCustomTShirt?: number[] | null;
+  customPlace?: { title: string; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; killPlaneY?: number };
+  onScriptLog?: (line: string) => void;
+  onAwardTix?: (amount: number) => void;
+  qualityScale?: number;
+  volume?: number;
+  shiftLock?: boolean;
+  onPortalPrompt?: (targetMode: number) => void;
+  onSessionEvent?: (ev: SessionEvent) => void;
+  onPlayersChanged?: () => void;
+}
+
+export interface ChatMessage {
+  id: number;
+  sender: string;
+  text: string;
+  system?: boolean;
+}
+
+export interface PerfReport {
+  backend: 'WebGPU' | 'WebGL2';
+  tier: GraphicsTier;
+  msaaSamples: number;
+  shadowRes: number;
+  hasGpuTimestamps: boolean;
+  sampleCount: number;
+  avgFrameMs: number;
+  p99FrameMs: number;
+  maxFrameMs: number;
+  avgGpuMs: number;
+  p99GpuMs: number;
+  maxGpuMs: number;
+  peakNetKBpsPerPeer: number;
+  heapStartMB: number;
+  heapEndMB: number;
+  heapDeltaMB: number;
+  debrisActive: number;
+  brickCount: number;
+}
+
+export interface HudBridge {
+  onPhaseChange(phase: AppPhase): void;
+  onChat(msg: ChatMessage): void;
+  onAnnouncement(text: string): void;
+  onSyncHud(world: WorldState, localSlot: number, shiftLock: boolean, netStatus: string, peerCount: number): void;
+  onProjectLabels(
+    world: WorldState,
+    vp: Float32Array,
+    width: number,
+    height: number,
+    localSlot: number,
+    firstPerson: boolean
+  ): void;
+}
+
+const FIXED_DT = 1 / 30;
+const PERF_CAP = 4096;
+
+export class BloxGameEngine {
+  public readonly world = new WorldState();
+  public readonly sound = new SoundEngine();
+  public readonly bots = new BotController();
+  public readonly batches = new RenderBatches();
+  public readonly net: NetworkManager;
+  public readonly scriptRuntime: BlockScriptRuntime;
+
+  public phase: AppPhase = 'title';
+  public shiftLock = false;
+  public camYaw = Math.PI; // facing North toward the 5 Hub Portals & Central Tower!
+  public camPitch = 0.24;
+  public camDist = 14.5;
+  public targetCamDist = 14.5;
+  public localName = 'Player 10001';
+  public localPreset = 0;
+  public localAvatar: AvatarConfig = defaultAvatar();
+  public qualityScale = 1.0;
+  private opts: EngineOptions = {};
+  private roundStartMs = performance.now();
+
+  private canvas: HTMLCanvasElement;
+  private renderer: IRenderer | null = null;
+  private hud: HudBridge;
+  private rafId = 0;
+  private disposed = false;
+
+  // Input state
+  private readonly keys = new Set<string>();
+  private rightDragging = false;
+  private lastPointerX = 0;
+  private lastPointerY = 0;
+  private mouseLeftDown = false;
+  private lastClickMs = 0;
+  private pendingLunge = false;
+  private pendingReset = false;
+  private chatFocused = false;
+  private chatMsgId = 1;
+  private portalCooldown = 0;
+
+  // Camera & matrix scratch buffers (zero per-frame allocations!)
+  private readonly projMat = new Float32Array(16);
+  private readonly viewMat = new Float32Array(16);
+  private readonly viewProjMat = new Float32Array(16);
+  private readonly invViewProjMat = new Float32Array(16);
+  private readonly lightViewMat = new Float32Array(16);
+  private readonly lightProjMat = new Float32Array(16);
+  private readonly lightViewProjMat = new Float32Array(16);
+  private readonly projScratch = new Float32Array(3);
+
+  private camPosX = 0;
+  private camPosY = 12;
+  private camPosZ = 28;
+  private smoothCamX = 0;
+  private smoothCamY = 12;
+  private smoothCamZ = 28;
+
+  // Fixed camera override for visual critic pose verification
+  private fixedCamActive = false;
+  private fixedCam = new Float32Array(6); // ex, ey, ez, tx, ty, tz
+
+  // Simulation timing & perf ring buffers
+  private lastFrameMs = 0;
+  private simAccum = 0;
+  private hudSyncAccum = 0;
+  private readonly frameTimes = new Float32Array(PERF_CAP);
+  private readonly gpuTimes = new Float32Array(PERF_CAP);
+  private perfCursor = 0;
+  private perfSamples = 0;
+  private heapStartBytes = 0;
+
+  constructor(canvas: HTMLCanvasElement, hud: HudBridge, opts: EngineOptions = {}) {
+    this.canvas = canvas;
+    this.hud = hud;
+    this.opts = opts;
+    if (opts.localName) this.localName = opts.localName.trim().slice(0, 16) || 'Player 10001';
+    if (opts.localAvatar) this.localAvatar = sanitizeAvatar(opts.localAvatar);
+    if (typeof opts.qualityScale === 'number') this.qualityScale = clamp(opts.qualityScale, 0.5, 2.0);
+    if (typeof opts.shiftLock === 'boolean') this.shiftLock = opts.shiftLock;
+    if (typeof opts.volume === 'number') this.sound.setVolume(opts.volume);
+    if (typeof opts.botCount === 'number') this.world.botCount = clamp(Math.round(opts.botCount), 0, MAX_PLAYERS - 1);
+
+    this.scriptRuntime = new BlockScriptRuntime({
+      onAnnouncement: (text) => {
+        this.hud.onAnnouncement(text);
+        if (this.net.role === 'host') this.net.broadcastRaw(encodeScriptHudPacket(1, text));
+      },
+      onSystemChat: (text) => {
+        this.hud.onChat({ id: this.chatMsgId++, sender: 'Script', text, system: true });
+        if (this.net.role === 'host') this.net.broadcastRaw(encodeScriptHudPacket(2, text));
+      },
+      onHudStat: (label, value) => {
+        this.world.customHudLabel = label;
+        this.world.customHudValue = value;
+        if (this.net.role === 'host') this.net.broadcastRaw(encodeScriptHudPacket(3, label, value));
+        this.syncHudNow();
+      },
+      onAwardTix: (playerSlot, amount) => {
+        if (playerSlot === this.net.localSlot) {
+          this.opts.onAwardTix?.(amount);
+        }
+      },
+      onLog: (line) => this.opts.onScriptLog?.(line),
+    });
+
+    this.net = new NetworkManager(this.world, {
+      onChat: (slot, text) => {
+        const name = this.world.pNames[slot] || `Player ${10000 + slot}`;
+        this.world.pSpeech[slot] = text;
+        this.world.pSpeechTimer[slot] = 5.0;
+        this.hud.onChat({ id: this.chatMsgId++, sender: name, text });
+        if (this.net.role !== 'client') this.scriptRuntime.triggerChat(slot, text);
+      },
+      onScriptHud: (kind, textA, textB) => {
+        if (kind === 1) this.hud.onAnnouncement(textA);
+        else if (kind === 2) this.hud.onChat({ id: this.chatMsgId++, sender: 'Script', text: textA, system: true });
+        else if (kind === 3) {
+          this.world.customHudLabel = textA;
+          this.world.customHudValue = textB;
+          this.syncHudNow();
+        }
+      },
+      onRoundSync: (mode, disaster, winnerText) => {
+        if (winnerText) {
+          this.world.winnerText = winnerText;
+          this.hud.onAnnouncement(winnerText);
+        }
+        if (mode !== this.world.mode) {
+          loadMap(this.world, mode, disaster);
+          this.sound.playRoundChime();
+          this.hud.onAnnouncement(`Loaded ${MODE_NAMES[mode]}`);
+        }
+        this.syncHudNow();
+      },
+      onStatusChange: () => this.syncHudNow(),
+      onPeerCountChange: () => { this.syncHudNow(); this.opts.onPlayersChanged?.(); },
+    });
+
+    this.initPlayersAndHub();
+    this.bindEvents();
+    this.exposeAutomationAPI();
+  }
+
+  private initPlayersAndHub(): void {
+    this.world.pConnected.fill(0);
+    this.world.pConnected[0] = 1;
+    this.world.pIsBot[0] = 0;
+    this.world.pNames[0] = this.localName;
+    this.world.pPreset[0] = this.localPreset;
+    this.world.setPlayerAvatar(0, this.localAvatar);
+    this.world.setPlayerCustomTShirt(0, this.opts.localCustomTShirt || null);
+
+    this.setBotCount(this.world.botCount);
+    const startMode = typeof this.opts.initialMode === 'number' ? this.opts.initialMode : MODE_HUB;
+    if (this.opts.customPlace) {
+      loadCustomPlace(
+        this.world,
+        this.opts.customPlace.bricks,
+        this.opts.customPlace.tools,
+        this.opts.customPlace.killPlaneY ?? -28
+      );
+      this.scriptRuntime.loadScripts(this.opts.customPlace.scripts || []);
+      this.scriptRuntime.triggerGameStart();
+      this.scriptRuntime.triggerRoundStart();
+    } else {
+      loadMap(this.world, startMode);
+      this.scriptRuntime.loadScripts([]);
+    }
+    this.roundStartMs = performance.now();
+    this.hud.onChat({
+      id: this.chatMsgId++,
+      sender: 'System',
+      text: `Loaded ${this.opts.customPlace ? this.opts.customPlace.title : MODE_NAMES[startMode]}! Press / to chat, Tab for players, Esc for menu.`,
+      system: true,
+    });
+  }
+
+  public setBotCount(count: number): void {
+    const clamped = clamp(Math.round(count), 0, MAX_PLAYERS - 1);
+    this.world.botCount = clamped;
+    // Only manage bots when solo or host
+    if (this.net.role === 'client') return;
+    let activeBots = 0;
+    for (let i = 1; i < MAX_PLAYERS; i++) {
+      if (this.world.pConnected[i] && !this.world.pIsBot[i]) continue; // real peer
+      if (activeBots < clamped) {
+        this.world.pConnected[i] = 1;
+        this.world.pIsBot[i] = 1;
+        this.world.pNames[i] = BOT_NAMES[i] || `Bot_${i}`;
+        this.world.pPreset[i] = i % 8;
+        this.world.setPlayerAvatar(i, CLASSIC_AVATAR_PRESETS[i % CLASSIC_AVATAR_PRESETS.length].config);
+        if (!this.world.pAlive[i]) this.world.spawnPlayerAtMapSpawn(i);
+        activeBots++;
+      } else {
+        this.world.pConnected[i] = 0;
+        this.world.pIsBot[i] = 0;
+        this.world.pAlive[i] = 0;
+      }
+    }
+    this.syncHudNow();
+  }
+
+  public setLocalAvatar(name: string, preset: number): void {
+    const clean = name.trim().slice(0, 16) || 'Player 10001';
+    this.localName = clean;
+    this.localPreset = preset % 8;
+    const cfg = CLASSIC_AVATAR_PRESETS[this.localPreset % CLASSIC_AVATAR_PRESETS.length].config;
+    this.setLocalCustomAvatar(clean, cfg);
+  }
+
+  public setLocalCustomAvatar(name: string, avatar: AvatarConfig): void {
+    const clean = name.trim().slice(0, 16) || 'Player 10001';
+    this.localName = clean;
+    this.localAvatar = sanitizeAvatar(avatar);
+    const s = this.net.localSlot;
+    this.world.pNames[s] = clean;
+    this.world.setPlayerAvatar(s, this.localAvatar);
+    if (this.net.role === 'host') {
+      this.net.broadcastRaw(encodeAvatarPacket(s, this.localAvatar));
+    }
+    this.opts.onPlayersChanged?.();
+    this.syncHudNow();
+  }
+
+  public setQualityScale(scale: number): void {
+    this.qualityScale = clamp(scale, 0.5, 2.0);
+    this.resizeCanvas();
+  }
+
+  public getRosterPlayers(): Array<{ name: string; avatar: AvatarConfig; isBot: boolean }> {
+    const list: Array<{ name: string; avatar: AvatarConfig; isBot: boolean }> = [];
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      if (!this.world.pConnected[i]) continue;
+      list.push({
+        name: this.world.pNames[i] || `Player${i + 1}`,
+        avatar: this.world.getPlayerAvatar(i),
+        isBot: !!this.world.pIsBot[i],
+      });
+    }
+    return list;
+  }
+
+  public async initRenderer(): Promise<void> {
+    this.resizeCanvas();
+    const params = new URLSearchParams(window.location.search);
+    const req = params.get('renderer');
+    const pref: RendererPreference = req === 'webgpu' || req === 'webgl2' ? req : 'auto';
+    this.renderer = await GraphicsLayer.create(this.canvas, pref, (nextCanvas) => {
+      this.canvas.removeEventListener('mousedown', this.onMouseDown);
+      this.canvas.removeEventListener('wheel', this.onWheel);
+      this.canvas.removeEventListener('contextmenu', this.onContextMenu);
+      this.canvas = nextCanvas;
+      this.canvas.addEventListener('mousedown', this.onMouseDown);
+      this.canvas.addEventListener('wheel', this.onWheel, { passive: false });
+      this.canvas.addEventListener('contextmenu', this.onContextMenu);
+      this.resizeCanvas();
+    });
+    this.resizeCanvas();
+
+    const perfMem = (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory;
+    this.heapStartBytes = perfMem ? perfMem.usedJSHeapSize : 0;
+
+    // Check ?autostart=1
+    if (params.get('autostart') === '1') {
+      this.startGame();
+    } else {
+      this.setPhase('title');
+    }
+
+    this.lastFrameMs = performance.now();
+    this.rafId = requestAnimationFrame(this.loop);
+  }
+
+  public setPhase(p: AppPhase): void {
+    this.phase = p;
+    document.body.dataset.state = p;
+    if (p !== 'playing') {
+      this.keys.clear();
+      this.mouseLeftDown = false;
+      this.rightDragging = false;
+      if (document.pointerLockElement) {
+        document.exitPointerLock?.();
+      }
+    } else {
+      (document.activeElement as HTMLElement | null)?.blur?.();
+      this.canvas.focus?.();
+    }
+    this.hud.onPhaseChange(p);
+    this.syncHudNow();
+  }
+
+  public startGame(): void {
+    this.sound.unlock();
+    this.sound.playRoundChime();
+    this.setPhase('playing');
+  }
+
+  public selectMinigame(mode: number, disasterOverride?: number): void {
+    if (this.net.role === 'client') return;
+    loadMap(this.world, mode, disasterOverride);
+    this.roundStartMs = performance.now();
+    this.sound.playRoundChime();
+    const label = mode === MODE_DISASTER
+      ? `${MODE_NAMES[mode]} — ${DISASTER_NAMES[this.world.disasterType]}!`
+      : MODE_NAMES[mode];
+    this.hud.onAnnouncement(label);
+    this.hud.onChat({
+      id: this.chatMsgId++,
+      sender: 'System',
+      text: `Now playing: ${label}`,
+      system: true,
+    });
+    this.net.broadcastRoundChange(mode, this.world.disasterType, '');
+    this.syncHudNow();
+  }
+
+  public sendChat(raw: string): void {
+    const text = raw.trim().slice(0, 140);
+    if (!text) return;
+    const s = this.net.localSlot;
+    this.world.pSpeech[s] = text;
+    this.world.pSpeechTimer[s] = 5.0;
+    this.hud.onChat({ id: this.chatMsgId++, sender: this.world.pNames[s], text });
+    this.net.sendChat(text);
+    if (this.net.role !== 'client') this.scriptRuntime.triggerChat(s, text);
+    this.opts.onSessionEvent?.({ type: 'chat' });
+  }
+
+  public equipToolSlot(slotNum: number): void {
+    const s = this.net.localSlot;
+    const tools = this.world.customTools ? this.world.customTools.map((id, i) => ({ id, name: 'Tool', key: i + 1, role: '' })) : MODE_TOOLS[this.world.mode];
+    if (!tools || slotNum < 1 || slotNum > tools.length) {
+      this.world.pToolSlot[s] = 0;
+    } else if (this.world.pToolSlot[s] === slotNum) {
+      this.world.pToolSlot[s] = 0;
+    } else {
+      this.world.pToolSlot[s] = slotNum;
+    }
+    this.syncHudNow();
+  }
+
+  public toggleShiftLock(): void {
+    this.shiftLock = !this.shiftLock;
+    if (!this.shiftLock && document.pointerLockElement) {
+      document.exitPointerLock?.();
+    }
+    this.syncHudNow();
+  }
+
+  public triggerResetCharacter(): void {
+    this.pendingReset = true;
+  }
+
+  public setChatFocused(f: boolean): void {
+    this.chatFocused = f;
+    if (f) this.keys.clear();
+  }
+
+  public resizeCanvas(): void {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2) * this.qualityScale;
+    const rect = this.canvas.getBoundingClientRect();
+    const w = Math.max(1, Math.round((rect.width || window.innerWidth) * dpr));
+    const h = Math.max(1, Math.round((rect.height || window.innerHeight) * dpr));
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+    }
+    this.renderer?.resize(w, h);
+  }
+
+  private bindEvents(): void {
+    window.addEventListener('resize', this.onResize);
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('blur', this.onWindowBlur);
+    document.addEventListener('visibilitychange', this.onVisChange);
+    this.canvas.addEventListener('mousedown', this.onMouseDown);
+    window.addEventListener('mouseup', this.onMouseUp);
+    window.addEventListener('mousemove', this.onMouseMove);
+    this.canvas.addEventListener('wheel', this.onWheel, { passive: false });
+    this.canvas.addEventListener('contextmenu', this.onContextMenu);
+  }
+
+  private onResize = (): void => this.resizeCanvas();
+  private onContextMenu = (e: MouseEvent): void => e.preventDefault();
+
+  private onWindowBlur = (): void => {
+    this.keys.clear();
+    this.mouseLeftDown = false;
+    this.rightDragging = false;
+  };
+
+  private onVisChange = (): void => {
+    if (document.hidden) this.onWindowBlur();
+  };
+
+  private onKeyDown = (e: KeyboardEvent): void => {
+    if (this.chatFocused) return;
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+
+    this.sound.unlock();
+
+    if (this.phase === 'title') {
+      if (e.code === 'Enter' || e.code === 'Space') {
+        e.preventDefault();
+        this.startGame();
+      }
+      return;
+    }
+
+    if (e.code === 'Escape' || e.code === 'KeyP') {
+      e.preventDefault();
+      if (this.phase === 'playing') this.setPhase('paused');
+      else if (this.phase === 'paused') this.setPhase('playing');
+      return;
+    }
+
+    if (this.phase !== 'playing') return;
+
+    if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'ArrowDown' || e.code === 'ArrowLeft' || e.code === 'ArrowRight') {
+      e.preventDefault();
+    }
+    if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+      if (!e.repeat) this.toggleShiftLock();
+      return;
+    }
+    if (e.code === 'Digit1') { this.equipToolSlot(1); return; }
+    if (e.code === 'Digit2') { this.equipToolSlot(2); return; }
+    if (e.code === 'Digit3') { this.equipToolSlot(3); return; }
+    if (e.code === 'KeyR' && !e.repeat) { this.triggerResetCharacter(); return; }
+    if (e.code === 'KeyM' && !e.repeat) {
+      this.sound.setMuted(!this.sound.isMuted());
+      this.syncHudNow();
+      return;
+    }
+
+    this.keys.add(e.code);
+  };
+
+  private onKeyUp = (e: KeyboardEvent): void => {
+    this.keys.delete(e.code);
+  };
+
+  private onMouseDown = (e: MouseEvent): void => {
+    this.sound.unlock();
+    if (this.phase !== 'playing') return;
+    if (e.button === 2) {
+      this.rightDragging = true;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+    } else if (e.button === 0) {
+      if (this.shiftLock && document.pointerLockElement !== this.canvas) {
+        this.canvas.requestPointerLock?.();
+      }
+      const now = performance.now();
+      if (now - this.lastClickMs < 340) {
+        this.pendingLunge = true;
+      }
+      this.lastClickMs = now;
+      this.mouseLeftDown = true;
+    }
+  };
+
+  private onMouseUp = (e: MouseEvent): void => {
+    if (e.button === 2) this.rightDragging = false;
+    if (e.button === 0) this.mouseLeftDown = false;
+  };
+
+  private onMouseMove = (e: MouseEvent): void => {
+    if (this.phase !== 'playing') return;
+    const locked = document.pointerLockElement === this.canvas;
+    if (locked || this.rightDragging) {
+      const dx = locked ? e.movementX : e.clientX - this.lastPointerX;
+      const dy = locked ? e.movementY : e.clientY - this.lastPointerY;
+      this.lastPointerX = e.clientX;
+      this.lastPointerY = e.clientY;
+      this.camYaw -= dx * 0.0055;
+      this.camPitch = clamp(this.camPitch + dy * 0.0045, -1.15, 1.25);
+    }
+  };
+
+  private onWheel = (e: WheelEvent): void => {
+    if (this.phase !== 'playing') return;
+    e.preventDefault();
+    this.targetCamDist = clamp(this.targetCamDist + e.deltaY * 0.012, 0.4, 28.0);
+  };
+
+  private gatherLocalInput(): void {
+    const s = this.net.localSlot;
+    if (this.phase !== 'playing') {
+      this.world.inMoveX[s] = 0;
+      this.world.inMoveZ[s] = 0;
+      this.world.inButtons[s] = 0;
+      return;
+    }
+
+    let fwd = 0;
+    let right = 0;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) fwd += 1;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) fwd -= 1;
+    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) right += 1;
+    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) right -= 1;
+
+    // Camera forward vector in XZ plane: camera looks along (-sin(camYaw), -cos(camYaw))
+    const sinY = Math.sin(this.camYaw);
+    const cosY = Math.cos(this.camYaw);
+    const fX = -sinY;
+    const fZ = -cosY;
+    const rX = cosY;
+    const rZ = -sinY;
+
+    let mx = fX * fwd + rX * right;
+    let mz = fZ * fwd + rZ * right;
+    const len = Math.hypot(mx, mz);
+    if (len > 1) { mx /= len; mz /= len; }
+
+    let btns = 0;
+    if (this.keys.has('Space')) btns |= BTN_JUMP;
+    if (this.mouseLeftDown) btns |= BTN_USE;
+    if (this.pendingLunge) {
+      btns |= BTN_LUNGE;
+      this.pendingLunge = false;
+    }
+    if (this.pendingReset) {
+      btns |= BTN_RESET;
+      this.pendingReset = false;
+    }
+    if (this.shiftLock || this.camDist < 1.2) btns |= BTN_SHIFTLOCK;
+
+    this.world.inMoveX[s] = mx;
+    this.world.inMoveZ[s] = mz;
+    // Character aim yaw faces away from camera (along camera look vector)
+    this.world.inYaw[s] = Math.atan2(fX, fZ);
+    this.world.inPitch[s] = -this.camPitch;
+    this.world.inButtons[s] = btns;
+  }
+
+  private simCallbacks = {
+    onSfx: (id: number) => {
+      switch (id) {
+        case SFX_JUMP: this.sound.playJump(); break;
+        case SFX_BOUNCE: this.sound.playBounce(); break;
+        case SFX_SLASH: this.sound.playSwordSlash(); break;
+        case SFX_LUNGE: this.sound.playSwordLunge(); break;
+        case SFX_ROCKET: this.sound.playRocketLaunch(); break;
+        case SFX_SLINGSHOT: this.sound.playSlingshot(); break;
+        case SFX_EXPLOSION: this.sound.playExplosion(); break;
+        case SFX_CLATTER: this.sound.playBrickClatter(); break;
+        case SFX_OOF: this.sound.playOof(); break;
+        case SFX_CHIME: this.sound.playRoundChime(); break;
+        case SFX_CHECKPOINT: this.sound.playCheckpoint(); break;
+        case SFX_TILE_DROP: this.sound.playTileDrop(); break;
+      }
+    },
+    onAnnouncement: (text: string) => this.hud.onAnnouncement(text),
+    onRoundEnd: (winnerName: string, mode: number) => {
+      const msg = this.world.winnerText || `${winnerName} wins ${MODE_NAMES[mode]}!`;
+      this.hud.onAnnouncement(msg);
+      this.hud.onChat({ id: this.chatMsgId++, sender: 'System', text: msg, system: true });
+      this.net.broadcastRoundChange(mode, this.world.disasterType, msg);
+      const localSlot = this.net.localSlot;
+      if (this.world.winnerSlot === localSlot) {
+        const obbySec = mode === MODE_OBBY ? (performance.now() - this.roundStartMs) / 1000 : undefined;
+        this.opts.onSessionEvent?.({ type: 'win', obbySec });
+      } else {
+        this.opts.onSessionEvent?.({ type: 'round' });
+      }
+      this.syncHudNow();
+    },
+    onPortalEnter: (targetMode: number) => {
+      if (this.portalCooldown > 0) return;
+      this.portalCooldown = 2.8;
+      if (this.opts.onPortalPrompt) {
+        this.opts.onPortalPrompt(targetMode);
+      } else if (this.net.role !== 'client') {
+        this.selectMinigame(targetMode);
+      }
+    },
+    onKillFeed: (victimIdx: number, attackerIdx: number) => {
+      this.hud.onChat({
+        id: this.chatMsgId++,
+        sender: 'KO',
+        text: `${this.world.pNames[attackerIdx]} KO'd ${this.world.pNames[victimIdx]}!`,
+        system: true,
+      });
+      if (attackerIdx === this.net.localSlot) {
+        this.opts.onSessionEvent?.({ type: 'ko' });
+      }
+    },
+    onBrickTouch: (playerSlot: number, brickIdx: number) => {
+      if (this.net.role !== 'client') this.scriptRuntime.triggerBrickTouched(this.world, playerSlot, brickIdx);
+    },
+    onBrickDestroyed: (brickIdx: number, attackerSlot: number) => {
+      if (this.net.role !== 'client') this.scriptRuntime.triggerBrickDestroyed(this.world, brickIdx);
+    },
+    onPlayerSpawn: (playerSlot: number) => {
+      if (this.net.role !== 'client') this.scriptRuntime.triggerPlayerSpawn(playerSlot);
+    },
+    onPlayerDied: (playerSlot: number, _attackerSlot: number) => {
+      if (this.net.role !== 'client') this.scriptRuntime.triggerPlayerDied(playerSlot);
+    },
+    onPlayerToolUse: (playerSlot: number, _toolId: number) => {
+      if (this.net.role !== 'client') this.scriptRuntime.triggerToolUsed(playerSlot, _toolId);
+    },
+  };
+
+  private stepFixed(dt: number, nowMs: number): void {
+    if (this.portalCooldown > 0) this.portalCooldown = Math.max(0, this.portalCooldown - dt);
+    this.gatherLocalInput();
+
+    if (this.net.role !== 'client') {
+      // Authoritative Solo or Host simulation
+      this.bots.update(this.world, dt, (slot, txt) => {
+        this.world.pSpeech[slot] = txt;
+        this.world.pSpeechTimer[slot] = 4.5;
+        this.hud.onChat({ id: this.chatMsgId++, sender: this.world.pNames[slot], text: txt });
+        this.net.broadcastRaw(encodeChatPacket(slot, txt));
+      });
+      stepWorld(this.world, dt, this.simCallbacks);
+      this.scriptRuntime.tick(this.world, dt, this.simCallbacks);
+
+      if (this.phase === 'playing') {
+        const next = stepRoundLogic(this.world, dt, this.simCallbacks);
+        if (next >= 0) {
+          this.selectMinigame(next);
+        }
+      }
+    } else {
+      // Client-side prediction for local slot + 100ms snapshot interpolation for remote peers
+      stepWorld(this.world, dt, this.simCallbacks);
+      this.scriptRuntime.tick(this.world, dt, this.simCallbacks);
+      this.net.interp.sampleRemotePlayers(nowMs, this.net.localSlot, this.world);
+    }
+
+    this.net.tickNetwork(nowMs);
+  }
+
+  private updateCamera(dt: number): void {
+    const aspect = (this.canvas.width || 1280) / Math.max(1, this.canvas.height || 720);
+    const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
+    mat4Perspective(this.projMat, (65 * Math.PI) / 180, aspect, 0.35, 520.0, z01);
+
+    let ex = 0, ey = 16, ez = 36;
+    let tx = 0, ty = 6, tz = 0;
+
+    if (this.fixedCamActive) {
+      ex = this.fixedCam[0]; ey = this.fixedCam[1]; ez = this.fixedCam[2];
+      tx = this.fixedCam[3]; ty = this.fixedCam[4]; tz = this.fixedCam[5];
+    } else if (this.phase === 'title') {
+      // Live World Camera Tour orbiting Crossroads Hub Lobby!
+      const a = this.world.simTime * 0.16;
+      ex = Math.sin(a) * 44;
+      ey = 21 + Math.sin(a * 1.5) * 3.0;
+      ez = Math.cos(a) * 44;
+      tx = 0;
+      ty = 7.5;
+      tz = -6;
+    } else {
+      const s = this.net.localSlot;
+      const px = this.world.pPosX[s];
+      const py = this.world.pPosY[s];
+      const pz = this.world.pPosZ[s];
+
+      this.camDist += (this.targetCamDist - this.camDist) * Math.min(1, dt * 14);
+      const shoulderOff = this.shiftLock && this.camDist >= 1.2 ? 1.5 : 0;
+      const cosY = Math.cos(this.camYaw);
+      const sinY = Math.sin(this.camYaw);
+      const cosP = Math.cos(this.camPitch);
+      const sinP = Math.sin(this.camPitch);
+
+      tx = px + cosY * shoulderOff;
+      ty = py + 4.0;
+      tz = pz - sinY * shoulderOff;
+
+      // Desired third-person offset with basic brick pull-in so camera never clips inside walls
+      let dist = this.camDist;
+      const dirX = sinY * cosP;
+      const dirY = sinP;
+      const dirZ = cosY * cosP;
+
+      if (dist > 1.5) {
+        const steps = 6;
+        for (let k = 1; k <= steps; k++) {
+          const d = (dist * k) / steps;
+          const cx = tx + dirX * d;
+          const cy = ty + dirY * d;
+          const cz = tz + dirZ * d;
+          if (this.pointHitsSolidBrick(cx, cy, cz)) {
+            dist = Math.max(1.4, (dist * (k - 1)) / steps);
+            break;
+          }
+        }
+      }
+
+      const desiredX = tx + dirX * dist;
+      const desiredY = Math.max(ty - 3.5, ty + dirY * dist);
+      const desiredZ = tz + dirZ * dist;
+
+      // Exponential damping for silky camera follow
+      const damp = 1 - Math.exp(-18 * dt);
+      this.smoothCamX += (desiredX - this.smoothCamX) * damp;
+      this.smoothCamY += (desiredY - this.smoothCamY) * damp;
+      this.smoothCamZ += (desiredZ - this.smoothCamZ) * damp;
+
+      // Trauma-squared impact shake
+      const shake = this.world.cameraTrauma * this.world.cameraTrauma * 0.9;
+      const sx = shake > 0.002 ? Math.sin(this.world.simTime * 57) * shake : 0;
+      const sy = shake > 0.002 ? Math.cos(this.world.simTime * 63) * shake : 0;
+
+      if (dist < 1.2) {
+        // First-person view
+        ex = px;
+        ey = py + 4.45 + sy;
+        ez = pz;
+        tx = ex - sinY * cosP * 10;
+        ty = ey - sinP * 10;
+        tz = ez - cosY * cosP * 10;
+      } else {
+        ex = this.smoothCamX + sx;
+        ey = this.smoothCamY + sy;
+        ez = this.smoothCamZ;
+      }
+    }
+
+    this.camPosX = ex;
+    this.camPosY = ey;
+    this.camPosZ = ez;
+
+    mat4LookAt(this.viewMat, ex, ey, ez, tx, ty, tz, 0, 1, 0);
+    mat4Multiply(this.viewProjMat, this.projMat, this.viewMat);
+    mat4Invert(this.invViewProjMat, this.viewProjMat);
+
+    // Directional Sun Shadow Matrix centered tightly around active play area
+    const focusX = this.world.mode === MODE_OBBY ? 0 : tx * 0.4;
+    const focusZ = this.world.mode === MODE_OBBY ? clamp(tz, -160, 0) : tz * 0.4;
+    const sunX = focusX + 55;
+    const sunY = 95;
+    const sunZ = focusZ + 50;
+    mat4LookAt(this.lightViewMat, sunX, sunY, sunZ, focusX, 4, focusZ, 0, 1, 0);
+    const orthoSpan = 72;
+    mat4Ortho(this.lightProjMat, -orthoSpan, orthoSpan, -orthoSpan, orthoSpan, 5, 210, z01);
+    mat4Multiply(this.lightViewProjMat, this.lightProjMat, this.lightViewMat);
+  }
+
+  private pointHitsSolidBrick(x: number, y: number, z: number): boolean {
+    const w = this.world;
+    const count = w.querySpatialAABB(x - 0.5, y - 0.5, z - 0.5, x + 0.5, y + 0.5, z + 0.5);
+    for (let c = 0; c < count; c++) {
+      const i = w.queryOut[c];
+      if (!w.bActive[i] || !(w.bFlags[i] & BF_SOLID)) continue;
+      if (
+        Math.abs(x - w.bPosX[i]) < w.bHalfX[i] + 0.35 &&
+        Math.abs(y - w.bPosY[i]) < w.bHalfY[i] + 0.35 &&
+        Math.abs(z - w.bPosZ[i]) < w.bHalfZ[i] + 0.35
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private syncHudNow(): void {
+    this.hud.onSyncHud(
+      this.world,
+      this.net.localSlot,
+      this.shiftLock,
+      this.net.statusText,
+      this.net.getPeerCount()
+    );
+  }
+
+  private loop = (nowMs: number): void => {
+    if (this.disposed) return;
+    const rawDtMs = nowMs - this.lastFrameMs;
+    this.lastFrameMs = nowMs;
+    const dt = Math.min(rawDtMs / 1000, 0.05);
+
+    if (this.phase !== 'paused') {
+      this.simAccum += dt;
+      let steps = 0;
+      while (this.simAccum >= FIXED_DT && steps < 3) {
+        this.stepFixed(FIXED_DT, nowMs);
+        this.simAccum -= FIXED_DT;
+        steps++;
+      }
+    }
+
+    this.updateCamera(dt);
+
+    const firstPerson = this.phase === 'playing' && !this.fixedCamActive && this.camDist < 1.2;
+    this.batches.buildFromWorld(this.world, firstPerson ? this.net.localSlot : -1, this.viewProjMat);
+
+    if (this.renderer) {
+      this.renderer.render(
+        this.viewProjMat,
+        this.invViewProjMat,
+        this.lightViewProjMat,
+        this.camPosX, this.camPosY, this.camPosZ,
+        this.world.simTime,
+        this.batches
+      );
+      // Record perf sample into preallocated ring buffer (zero allocations!)
+      const stats = this.renderer.getStats();
+      this.frameTimes[this.perfCursor] = rawDtMs;
+      this.gpuTimes[this.perfCursor] = stats.gpuTimeMs;
+      this.perfCursor = (this.perfCursor + 1) % PERF_CAP;
+      if (this.perfSamples < PERF_CAP) this.perfSamples++;
+    }
+
+    // Update 3D projected floating nametags & overhead speech bubbles
+    const rect = this.canvas.getBoundingClientRect();
+    this.hud.onProjectLabels(
+      this.world,
+      this.viewProjMat,
+      rect.width || window.innerWidth,
+      rect.height || window.innerHeight,
+      this.net.localSlot,
+      firstPerson
+    );
+
+    // Throttle discrete HUD DOM text updates to ~8 Hz
+    this.hudSyncAccum += dt;
+    if (this.hudSyncAccum >= 0.125) {
+      this.hudSyncAccum = 0;
+      this.syncHudNow();
+    }
+
+    this.rafId = requestAnimationFrame(this.loop);
+  };
+
+  public getPerfReport(): PerfReport {
+    const n = this.perfSamples;
+    const fArr = new Float32Array(n);
+    const gArr = new Float32Array(n);
+    let fSum = 0, gSum = 0, fMax = 0, gMax = 0;
+    for (let i = 0; i < n; i++) {
+      const f = this.frameTimes[i];
+      const g = this.gpuTimes[i];
+      fArr[i] = f;
+      gArr[i] = g;
+      fSum += f;
+      gSum += g;
+      if (f > fMax) fMax = f;
+      if (g > gMax) gMax = g;
+    }
+    fArr.sort();
+    gArr.sort();
+    const p99Idx = Math.min(n - 1, Math.floor(n * 0.99));
+    const stats = this.renderer?.getStats();
+    const perfMem = (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory;
+    const heapNow = perfMem ? perfMem.usedJSHeapSize : 0;
+
+    return {
+      backend: stats?.backend || 'WebGL2',
+      tier: stats?.tier || 'webgl2-compat',
+      msaaSamples: stats?.msaaSamples || 1,
+      shadowRes: stats?.shadowRes || 0,
+      hasGpuTimestamps: stats?.hasTimestampQueries || false,
+      sampleCount: n,
+      avgFrameMs: n > 0 ? +(fSum / n).toFixed(2) : 0,
+      p99FrameMs: n > 0 ? +fArr[p99Idx].toFixed(2) : 0,
+      maxFrameMs: +fMax.toFixed(2),
+      avgGpuMs: n > 0 ? +(gSum / n).toFixed(2) : 0,
+      p99GpuMs: n > 0 ? +gArr[p99Idx].toFixed(2) : 0,
+      maxGpuMs: +gMax.toFixed(2),
+      peakNetKBpsPerPeer: +this.net.peakKBpsPerPeer.toFixed(2),
+      heapStartMB: +(this.heapStartBytes / 1048576).toFixed(2),
+      heapEndMB: +(heapNow / 1048576).toFixed(2),
+      heapDeltaMB: +((heapNow - this.heapStartBytes) / 1048576).toFixed(2),
+      debrisActive: this.world.debrisActiveCount,
+      brickCount: this.world.brickCount,
+    };
+  }
+
+  public resetPerfCounters(): void {
+    this.perfCursor = 0;
+    this.perfSamples = 0;
+    this.net.peakKBpsPerPeer = 0;
+    const perfMem = (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory;
+    this.heapStartBytes = perfMem ? perfMem.usedJSHeapSize : 0;
+  }
+
+  /**
+   * Exposes headless verification API on window.__BLOX__ (never visible in DOM UI).
+   */
+  private exposeAutomationAPI(): void {
+    const api = {
+      startGame: () => this.startGame(),
+      setPhase: (p: AppPhase) => this.setPhase(p),
+      loadMode: (mode: number, disaster?: number) => this.selectMinigame(mode, disaster),
+      setBotCount: (n: number) => this.setBotCount(n),
+      setCameraPose: (ex: number, ey: number, ez: number, tx: number, ty: number, tz: number) => {
+        this.fixedCamActive = true;
+        this.fixedCam[0] = ex; this.fixedCam[1] = ey; this.fixedCam[2] = ez;
+        this.fixedCam[3] = tx; this.fixedCam[4] = ty; this.fixedCam[5] = tz;
+      },
+      clearCameraPose: () => { this.fixedCamActive = false; },
+      stepSim: (steps: number) => {
+        for (let i = 0; i < steps; i++) this.stepFixed(FIXED_DT, performance.now());
+      },
+      triggerExplosion: (x: number, y: number, z: number, r = 9) =>
+        this.world.triggerExplosion(x, y, z, r, 0, this.simCallbacks),
+      hostBroadcast: (room = 'TEST') => this.net.startBroadcastHost(room),
+      joinBroadcast: (room = 'TEST', name = 'Peer2') => this.net.joinBroadcastRoom(room, name, 2),
+      disconnectNet: () => this.net.disconnectAll(),
+      sendChat: (txt: string) => this.sendChat(txt),
+      equipTool: (slot: number) => this.equipToolSlot(slot),
+      createOffer: () => this.net.createWebRTCHostOffer(),
+      joinOffer: (offer: string, name = 'RtcPeer') => this.net.joinWebRTCOffer(offer, name, 3),
+      acceptAnswer: (ans: string) => this.net.acceptWebRTCAnswer(ans),
+      resetPerf: () => this.resetPerfCounters(),
+      getPerf: () => this.getPerfReport(),
+      getState: () => {
+        const players = [];
+        for (let i = 0; i < MAX_PLAYERS; i++) {
+          if (!this.world.pConnected[i]) continue;
+          players.push({
+            slot: i,
+            name: this.world.pNames[i],
+            isBot: !!this.world.pIsBot[i],
+            alive: !!this.world.pAlive[i],
+            x: +this.world.pPosX[i].toFixed(2),
+            y: +this.world.pPosY[i].toFixed(2),
+            z: +this.world.pPosZ[i].toFixed(2),
+            hp: Math.round(this.world.pHp[i]),
+            kos: this.world.pKos[i],
+            wins: this.world.pWins[i],
+            speech: this.world.pSpeechTimer[i] > 0 ? this.world.pSpeech[i] : '',
+          });
+        }
+        return {
+          phase: this.phase,
+          mode: this.world.mode,
+          modeName: MODE_NAMES[this.world.mode],
+          roundPhase: this.world.roundPhase,
+          roundTimer: +this.world.roundTimer.toFixed(1),
+          disaster: DISASTER_NAMES[this.world.disasterType],
+          role: this.net.role,
+          transport: this.net.transport,
+          localSlot: this.net.localSlot,
+          peerCount: this.net.getPeerCount(),
+          brickCount: this.world.brickCount,
+          debrisActive: this.world.debrisActiveCount,
+          players,
+          backend: this.renderer?.backend || 'none',
+        };
+      },
+      projectPoint: (x: number, y: number, z: number) => {
+        const ok = projectWorldToScreen(this.projScratch, this.viewProjMat, x, y, z, window.innerWidth, window.innerHeight);
+        return ok ? [this.projScratch[0], this.projScratch[1]] : null;
+      },
+      getScriptDebug: () => ({
+        logs: [...this.scriptRuntime.debugLogs],
+        vars: this.scriptRuntime.getVariablesSnapshot(),
+        throttledLoops: this.scriptRuntime.throttledLoopCount,
+        hudLabel: this.world.customHudLabel,
+        hudValue: this.world.customHudValue,
+      }),
+      getCulledCount: () => this.batches.lastCulledCount,
+      teleportLocal: (x: number, y: number, z: number) => {
+        const s = this.net.localSlot;
+        this.world.pPosX[s] = x;
+        this.world.pPosY[s] = y;
+        this.world.pPosZ[s] = z;
+        this.world.pVelX[s] = 0;
+        this.world.pVelY[s] = 0;
+        this.world.pVelZ[s] = 0;
+      },
+      benchmarkPhysicsTick: (iterations = 60) => {
+        const t0 = performance.now();
+        for (let i = 0; i < iterations; i++) {
+          stepWorld(this.world, FIXED_DT, this.simCallbacks);
+        }
+        return +((performance.now() - t0) / Math.max(1, iterations)).toFixed(3);
+      },
+    };
+    (window as unknown as { __ROADBLOCKS__: typeof api; __BLOX__: typeof api }).__ROADBLOCKS__ = api;
+    (window as unknown as { __BLOX__: typeof api }).__BLOX__ = api;
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    cancelAnimationFrame(this.rafId);
+    if (document.pointerLockElement === this.canvas) {
+      document.exitPointerLock?.();
+    }
+    this.keys.clear();
+    this.net.disconnectAll();
+    this.renderer?.dispose();
+    this.renderer = null;
+    this.sound.dispose();
+    window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('blur', this.onWindowBlur);
+    document.removeEventListener('visibilitychange', this.onVisChange);
+    this.canvas.removeEventListener('mousedown', this.onMouseDown);
+    window.removeEventListener('mouseup', this.onMouseUp);
+    window.removeEventListener('mousemove', this.onMouseMove);
+    this.canvas.removeEventListener('wheel', this.onWheel);
+    this.canvas.removeEventListener('contextmenu', this.onContextMenu);
+  }
+}

@@ -1,0 +1,294 @@
+// Roadblocks BrickColor Swatch Palette, Procedural R6 Avatar Catalog, and Official Account Specs.
+// Official creators:
+//   - Klautthe: owns all built-in Hats, T-Shirts, and Bundles
+//   - Jemni: owns all built-in Faces
+//   - Roadblocks: owns all 6 built-in Places & Badges
+
+import type { RGB } from './colors';
+
+export interface BrickSwatch {
+  id: number;
+  name: string;
+  rgb: RGB;
+  hex: string;
+}
+
+export const BRICK_PALETTE: readonly BrickSwatch[] = [
+  { id: 0,  name: 'Bright Yellow',       rgb: [0.96, 0.80, 0.19], hex: '#f5cd30' },
+  { id: 1,  name: 'Bright Blue',         rgb: [0.05, 0.41, 0.67], hex: '#0d69ac' },
+  { id: 2,  name: 'Bright Green',        rgb: [0.29, 0.59, 0.29], hex: '#4b974b' },
+  { id: 3,  name: 'Bright Red',          rgb: [0.77, 0.16, 0.11], hex: '#c4281c' },
+  { id: 4,  name: 'Bright Orange',       rgb: [0.85, 0.52, 0.25], hex: '#da8541' },
+  { id: 5,  name: 'Bright Violet',       rgb: [0.42, 0.20, 0.49], hex: '#6b327c' },
+  { id: 6,  name: 'Teal',                rgb: [0.07, 0.68, 0.78], hex: '#12adc7' },
+  { id: 7,  name: 'Dark Green',          rgb: [0.16, 0.49, 0.23], hex: '#287f3b' },
+  { id: 8,  name: 'Institutional White', rgb: [0.97, 0.97, 0.97], hex: '#f8f8f8' },
+  { id: 9,  name: 'Light Stone Grey',    rgb: [0.89, 0.89, 0.88], hex: '#e5e4df' },
+  { id: 10, name: 'Medium Stone Grey',   rgb: [0.64, 0.64, 0.65], hex: '#a3a2a5' },
+  { id: 11, name: 'Dark Stone Grey',     rgb: [0.39, 0.37, 0.38], hex: '#635f62' },
+  { id: 12, name: 'Black',               rgb: [0.11, 0.16, 0.21], hex: '#1b2a35' },
+  { id: 13, name: 'Really Black',        rgb: [0.07, 0.07, 0.08], hex: '#111114' },
+  { id: 14, name: 'Nougat',              rgb: [0.80, 0.56, 0.42], hex: '#cc8e69' },
+  { id: 15, name: 'Light Orange',        rgb: [0.92, 0.72, 0.56], hex: '#eab892' },
+  { id: 16, name: 'Reddish Brown',       rgb: [0.41, 0.25, 0.16], hex: '#694028' },
+  { id: 17, name: 'Sand Yellow',         rgb: [0.85, 0.78, 0.56], hex: '#d9c78f' },
+  { id: 18, name: 'Earth Green',         rgb: [0.15, 0.28, 0.18], hex: '#27462d' },
+  { id: 19, name: 'Deep Blue',           rgb: [0.13, 0.23, 0.47], hex: '#213b78' },
+  { id: 20, name: 'Hot Pink',            rgb: [0.95, 0.28, 0.65], hex: '#f247a6' },
+  { id: 21, name: 'Lime Green',          rgb: [0.30, 0.85, 0.25], hex: '#4cd940' },
+  { id: 22, name: 'Gold',                rgb: [0.94, 0.74, 0.25], hex: '#efbc3f' },
+  { id: 23, name: 'Crimson',             rgb: [0.59, 0.09, 0.09], hex: '#971717' },
+];
+
+export interface FaceDef {
+  id: number;
+  name: string;
+  costTix: number;
+  costBux?: number;
+  creator: 'Jemni';
+  desc: string;
+  featured?: boolean;
+}
+
+export const FACE_DEFS: readonly FaceDef[] = [
+  { id: 0, name: 'Friendly Smile', costTix: 0,  creator: 'Jemni', desc: 'A cheerful everyday smile.' },
+  { id: 1, name: 'Chill',          costTix: 0,  creator: 'Jemni', desc: 'Laid-back cool expression.' },
+  { id: 2, name: 'Determined',     costTix: 0,  creator: 'Jemni', desc: 'Focused and ready for Brickbattle.' },
+  { id: 3, name: 'Wink',           costTix: 0,  creator: 'Jemni', desc: 'Friendly wink.' },
+  { id: 4, name: 'Epic Grin',      costTix: 0,  creator: 'Jemni', desc: 'Wide :D excitement.', featured: true },
+  { id: 5, name: 'Robot',          costTix: 0,  creator: 'Jemni', desc: 'Glowing visor display face.' },
+  { id: 6, name: 'Surprised :O',   costTix: 15, creator: 'Jemni', desc: 'Watch out for that rocket!' },
+  { id: 7, name: 'Cat Smirk :3',   costTix: 20, creator: 'Jemni', desc: 'Playful :3 smirk.' },
+  { id: 8, name: 'Starry Eyes',    costTix: 30, costBux: 4, creator: 'Jemni', desc: 'Bright starry expression.', featured: true },
+  { id: 9, name: 'Cool Brows',     costTix: 25, creator: 'Jemni', desc: 'Confident raised brow look.' },
+];
+
+export interface HatDef {
+  id: number;
+  name: string;
+  costTix: number;
+  costBux?: number;
+  badgeReq?: string;
+  creator: 'Klautthe';
+  desc: string;
+  previewHex: string;
+  featured?: boolean;
+}
+
+export const HAT_DEFS: readonly HatDef[] = [
+  { id: 0,  name: 'No Hat',             costTix: 0,   creator: 'Klautthe', desc: 'Bare head with no headwear.',                  previewHex: '#cccccc' },
+  { id: 1,  name: 'Red Cap',            costTix: 0,   creator: 'Klautthe', desc: 'Sturdy red baseball cap.',                     previewHex: '#c4281c' },
+  { id: 2,  name: "Builder's Hard Hat", costTix: 0,   creator: 'Klautthe', desc: 'Bright yellow safety hard hat.',               previewHex: '#f5cd30', featured: true },
+  { id: 3,  name: 'Top Hat',            costTix: 25,  creator: 'Klautthe', desc: 'Distinguished black and crimson silk hat.',    previewHex: '#1b2a35' },
+  { id: 4,  name: 'Shades',             costTix: 30,  creator: 'Klautthe', desc: 'Sleek dark blocky sunglasses.',                previewHex: '#111114' },
+  { id: 5,  name: 'Viking Helm',        costTix: 45,  creator: 'Klautthe', desc: 'Horned steel helm forged for the Heights.',    previewHex: '#8d9299', featured: true },
+  { id: 6,  name: 'Golden Crown',       costTix: 60,  costBux: 8,  badgeReq: 'sfoth_champion', creator: 'Klautthe', desc: 'Royal crown for arena champions.', previewHex: '#f5c52b', featured: true },
+  { id: 7,  name: 'Domino Crown',       costTix: 120, costBux: 15, creator: 'Klautthe', desc: 'Obsidian crown adorned with glowing domino pips.', previewHex: '#12151c', featured: true },
+  { id: 8,  name: 'Wizard Hat',         costTix: 55,  creator: 'Klautthe', desc: 'Deep-blue pointed spire hat with gold trim.',  previewHex: '#1d3c85', featured: true },
+  { id: 9,  name: 'Valkyrie Helm',      costTix: 95,  costBux: 12, creator: 'Klautthe', desc: 'Winged gold and cyan warrior helm.',           previewHex: '#d4af37', featured: true },
+  { id: 10, name: 'Pirate Tricorne',    costTix: 40,  creator: 'Klautthe', desc: 'Three-cornered captain hat with gold buckle.', previewHex: '#4f311d' },
+  { id: 11, name: 'Propeller Beanie',   costTix: 35,  creator: 'Klautthe', desc: 'Colorful cap with a spinning top propeller.',  previewHex: '#e13a2d' },
+  { id: 12, name: 'Charcoal Fedora',    costTix: 50,  creator: 'Klautthe', desc: 'Sharp detective fedora with a white band.',    previewHex: '#2e3440' },
+  { id: 13, name: 'Studio Headphones',  costTix: 45,  creator: 'Klautthe', desc: 'Chunky red studio headphones.',                previewHex: '#cc2419' },
+  { id: 14, name: 'Neon Visor',         costTix: 65,  costBux: 8,  creator: 'Klautthe', desc: 'Glowing cyan cybernetic wrap-around visor.',   previewHex: '#10d8f5', featured: true },
+];
+
+export interface TShirtDef {
+  id: number;
+  name: string;
+  costTix: number;
+  costBux?: number;
+  creator: 'Klautthe';
+  desc: string;
+  previewHex: string;
+  featured?: boolean;
+}
+
+export const TSHIRT_DEFS: readonly TShirtDef[] = [
+  { id: 0,  name: 'None',            costTix: 0,  creator: 'Klautthe', desc: 'Plain torso BrickColor.',        previewHex: '#9aa4b2' },
+  { id: 1,  name: 'Roadblocks "R"',  costTix: 0,  creator: 'Klautthe', desc: 'Official red Roadblocks crest.', previewHex: '#c4281c', featured: true },
+  { id: 2,  name: 'Roady Cola',      costTix: 0,  creator: 'Klautthe', desc: 'Fizzy red-and-gold soda badge.', previewHex: '#a82218' },
+  { id: 3,  name: 'Sword Crest',     costTix: 0,  creator: 'Klautthe', desc: 'Crossed blades shield emblem.',  previewHex: '#2563eb' },
+  { id: 4,  name: 'Checkerboard',    costTix: 0,  creator: 'Klautthe', desc: 'Crisp black and white checks.',  previewHex: '#222222' },
+  { id: 5,  name: 'Tuxedo',          costTix: 0,  creator: 'Klautthe', desc: 'Formal jacket and red bowtie.',  previewHex: '#15181e', featured: true },
+  { id: 6,  name: 'Gold Star',       costTix: 15, creator: 'Klautthe', desc: 'Bright golden 5-point star.',    previewHex: '#eab308' },
+  { id: 7,  name: 'Brick Wall',      costTix: 15, creator: 'Klautthe', desc: 'Red masonry brick pattern.',     previewHex: '#b91c1c' },
+  { id: 8,  name: 'Lightning Bolt',  costTix: 20, creator: 'Klautthe', desc: 'High-voltage yellow bolt.',      previewHex: '#f59e0b', featured: true },
+  { id: 9,  name: 'Skull Cross',     costTix: 25, creator: 'Klautthe', desc: 'Pirate skull emblem.',           previewHex: '#1f2937' },
+  { id: 10, name: 'Rainbow Stripes', costTix: 30, creator: 'Klautthe', desc: 'Vibrant 5-band color stripes.',  previewHex: '#ec4899' },
+];
+
+export interface BundleDef {
+  id: string;
+  name: string;
+  costTix: number;
+  costBux?: number;
+  creator: 'Klautthe';
+  desc: string;
+  hatId: number;
+  faceId: number;
+  tshirtId: number;
+  colors: Pick<AvatarConfig, 'head' | 'torso' | 'leftArm' | 'rightArm' | 'leftLeg' | 'rightLeg'>;
+}
+
+export const BUNDLE_DEFS: readonly BundleDef[] = [
+  {
+    id: 'bundle-knight',
+    name: 'Knight of the Heights',
+    costTix: 65,
+    creator: 'Klautthe',
+    desc: 'Includes Viking Helm, Sword Crest T-Shirt, Determined face, and steel armor colors.',
+    hatId: 5, faceId: 2, tshirtId: 3,
+    colors: { head: 9, torso: 10, leftArm: 11, rightArm: 11, leftLeg: 11, rightLeg: 11 },
+  },
+  {
+    id: 'bundle-wizard',
+    name: 'Master Wizard Pack',
+    costTix: 75,
+    creator: 'Klautthe',
+    desc: 'Includes Wizard Hat, Starry Eyes face, Gold Star T-Shirt, and mystic violet robes.',
+    hatId: 8, faceId: 8, tshirtId: 6,
+    colors: { head: 0, torso: 5, leftArm: 19, rightArm: 19, leftLeg: 12, rightLeg: 12 },
+  },
+  {
+    id: 'bundle-domino',
+    name: 'Domino Champion Bundle',
+    costTix: 140,
+    costBux: 18,
+    creator: 'Klautthe',
+    desc: 'Includes Domino Crown, Tuxedo T-Shirt, Epic Grin, and obsidian tones.',
+    hatId: 7, faceId: 4, tshirtId: 5,
+    colors: { head: 0, torso: 13, leftArm: 13, rightArm: 13, leftLeg: 12, rightLeg: 12 },
+  },
+  {
+    id: 'bundle-cyber',
+    name: 'Cyber Runner Bundle',
+    costTix: 80,
+    costBux: 10,
+    creator: 'Klautthe',
+    desc: 'Includes Neon Visor, Robot face, Lightning Bolt T-Shirt, and teal cyber chassis.',
+    hatId: 14, faceId: 5, tshirtId: 8,
+    colors: { head: 10, torso: 6, leftArm: 11, rightArm: 11, leftLeg: 12, rightLeg: 12 },
+  },
+];
+
+export interface AvatarConfig {
+  head: number;
+  torso: number;
+  leftArm: number;
+  rightArm: number;
+  leftLeg: number;
+  rightLeg: number;
+  face: number;
+  hat: number;
+  tshirt: number;
+}
+
+export const AVATAR_BYTES = 9;
+
+export interface OfficialAccountSpec {
+  id: string;
+  username: 'Roadblocks' | 'Klautthe' | 'Jemni';
+  bio: string;
+  statusBlurb: string;
+  avatar: AvatarConfig;
+}
+
+export const OFFICIAL_ACCOUNTS: readonly OfficialAccountSpec[] = [
+  {
+    id: 'usr-official-roadblocks',
+    username: 'Roadblocks',
+    bio: 'Official Roadblocks platform account. Home of the core brickworld games and community tools.',
+    statusBlurb: 'Building worlds in Roadblocks Studio.',
+    avatar: { head: 0, torso: 3, leftArm: 0, rightArm: 0, leftLeg: 11, rightLeg: 11, face: 0, hat: 2, tshirt: 1 },
+  },
+  {
+    id: 'usr-official-klautthe',
+    username: 'Klautthe',
+    bio: 'Carefully crafted headwear, apparel, and bundles for every Roadblocks adventurer. Thoughtful by design.',
+    statusBlurb: 'Curating hats, apparel, and bundles in the Catalog.',
+    avatar: { head: 14, torso: 4, leftArm: 15, rightArm: 15, leftLeg: 12, rightLeg: 12, face: 1, hat: 3, tshirt: 5 },
+  },
+  {
+    id: 'usr-official-jemni',
+    username: 'Jemni',
+    bio: 'Expressions in stereo. Official designer of all Roadblocks avatar faces.',
+    statusBlurb: 'Designing expressive faces in stereo.',
+    avatar: { head: 8, torso: 8, leftArm: 6, rightArm: 5, leftLeg: 1, rightLeg: 20, face: 4, hat: 4, tshirt: 6 },
+  },
+];
+
+export interface StarterAvatarPreset {
+  name: string;
+  config: AvatarConfig;
+}
+
+export const CLASSIC_AVATAR_PRESETS: readonly StarterAvatarPreset[] = [
+  { name: 'Starter',    config: { head: 0,  torso: 1,  leftArm: 0,  rightArm: 0,  leftLeg: 2,  rightLeg: 2,  face: 0, hat: 0, tshirt: 0 } },
+  { name: 'Shadow',     config: { head: 8,  torso: 13, leftArm: 13, rightArm: 13, leftLeg: 11, rightLeg: 11, face: 2, hat: 1, tshirt: 1 } },
+  { name: 'Red Striker',config: { head: 0,  torso: 3,  leftArm: 3,  rightArm: 3,  leftLeg: 11, rightLeg: 11, face: 2, hat: 1, tshirt: 3 } },
+  { name: 'Builder',    config: { head: 0,  torso: 4,  leftArm: 0,  rightArm: 0,  leftLeg: 1,  rightLeg: 1,  face: 4, hat: 2, tshirt: 1 } },
+  { name: 'Knight',     config: { head: 9,  torso: 10, leftArm: 11, rightArm: 11, leftLeg: 11, rightLeg: 11, face: 2, hat: 5, tshirt: 3 } },
+  { name: 'Gentleman',  config: { head: 14, torso: 12, leftArm: 12, rightArm: 12, leftLeg: 13, rightLeg: 13, face: 1, hat: 3, tshirt: 5 } },
+  { name: 'Robo',       config: { head: 10, torso: 6,  leftArm: 10, rightArm: 10, leftLeg: 11, rightLeg: 11, face: 5, hat: 4, tshirt: 4 } },
+  { name: 'Wizard',     config: { head: 0,  torso: 5,  leftArm: 19, rightArm: 19, leftLeg: 12, rightLeg: 12, face: 8, hat: 8, tshirt: 6 } },
+];
+
+export function defaultAvatar(): AvatarConfig {
+  return { ...CLASSIC_AVATAR_PRESETS[0].config };
+}
+
+export function sanitizeAvatar(raw: Partial<AvatarConfig> | null | undefined): AvatarConfig {
+  const def = defaultAvatar();
+  if (!raw || typeof raw !== 'object') return def;
+  const maxC = BRICK_PALETTE.length;
+  const clampIdx = (v: unknown, max: number, fb: number) =>
+    typeof v === 'number' && Number.isFinite(v) ? ((Math.floor(v) % max) + max) % max : fb;
+  return {
+    head: clampIdx(raw.head, maxC, def.head),
+    torso: clampIdx(raw.torso, maxC, def.torso),
+    leftArm: clampIdx(raw.leftArm, maxC, def.leftArm),
+    rightArm: clampIdx(raw.rightArm, maxC, def.rightArm),
+    leftLeg: clampIdx(raw.leftLeg, maxC, def.leftLeg),
+    rightLeg: clampIdx(raw.rightLeg, maxC, def.rightLeg),
+    face: clampIdx(raw.face, FACE_DEFS.length, def.face),
+    hat: clampIdx(raw.hat, HAT_DEFS.length, def.hat),
+    tshirt: clampIdx(raw.tshirt, TSHIRT_DEFS.length, def.tshirt),
+  };
+}
+
+export function packAvatarBytes(cfg: AvatarConfig, dst: Uint8Array, offset: number): void {
+  dst[offset + 0] = cfg.head;
+  dst[offset + 1] = cfg.torso;
+  dst[offset + 2] = cfg.leftArm;
+  dst[offset + 3] = cfg.rightArm;
+  dst[offset + 4] = cfg.leftLeg;
+  dst[offset + 5] = cfg.rightLeg;
+  dst[offset + 6] = cfg.face;
+  dst[offset + 7] = cfg.hat;
+  dst[offset + 8] = cfg.tshirt;
+}
+
+export function unpackAvatarBytes(src: Uint8Array, offset: number): AvatarConfig {
+  return sanitizeAvatar({
+    head: src[offset + 0],
+    torso: src[offset + 1],
+    leftArm: src[offset + 2],
+    rightArm: src[offset + 3],
+    leftLeg: src[offset + 4],
+    rightLeg: src[offset + 5],
+    face: src[offset + 6],
+    hat: src[offset + 7],
+    tshirt: src[offset + 8],
+  });
+}
+
+export function avatarKey(cfg: AvatarConfig, customTShirtKey = ''): string {
+  const base = `${cfg.head}-${cfg.torso}-${cfg.leftArm}-${cfg.rightArm}-${cfg.leftLeg}-${cfg.rightLeg}-${cfg.face}-${cfg.hat}-${cfg.tshirt}`;
+  return customTShirtKey ? `${base}:${customTShirtKey}` : base;
+}
+
+export function getBrickRGB(idx: number): RGB {
+  const safe = ((idx % BRICK_PALETTE.length) + BRICK_PALETTE.length) % BRICK_PALETTE.length;
+  return BRICK_PALETTE[safe].rgb;
+}

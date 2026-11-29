@@ -1,0 +1,772 @@
+// Create / Roadblocks Studio (12,000-Brick 3D Editor + Scratch-Style Visual Block Scripting)
+// & 16x16 Pixel-Art T-Shirt Publisher Views.
+
+import { BRICK_PALETTE } from '../engine/avatar';
+import {
+  TOOL_SWORD,
+  TOOL_ROCKET,
+  TOOL_SLINGSHOT,
+  TOOL_BOMB,
+  TOOL_SNOWBALL,
+  BF_SOLID,
+} from '../engine/physics';
+import {
+  RoadblocksStudioEngine,
+  MAX_STUDIO_BRICKS,
+  STUDIO_PARTS,
+  type StudioTool,
+  type StudioPartKind,
+  type StudioTemplate,
+} from '../studio/studio';
+import { VisualBlockEditor } from '../studio/blockEditor';
+import { AvatarViewport } from './avatarViewport';
+import { platformApi } from '../platform/api';
+import type { PublishedPlaceRecord } from '../../server/types';
+
+function esc(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+export interface StudioHostCallbacks {
+  onOpenStudio: (place?: PublishedPlaceRecord) => void;
+  onOpenTShirtMaker: () => void;
+  onOpenPlaceDetail: (placeId: string) => void;
+  onOpenCatalogItem: (itemId: string) => void;
+  onTestPlay: (place: PublishedPlaceRecord) => void;
+  onToast: (msg: string) => void;
+  onRequireAuth: () => void;
+}
+
+export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallbacks): void {
+  const isOffline = platformApi.isOfflineMode();
+  const user = platformApi.currentUser;
+  const uname = platformApi.getActiveUsername();
+  const visiblePlaces = platformApi.getVisibleCommunityPlaces();
+  const myPlaces = visiblePlaces.filter((p) => (isOffline ? p.creatorId === 'offline-local' : (user ? p.creatorId === user.id : false)));
+  const myTShirts = platformApi.getVisibleCustomCatalog().filter((t) => (isOffline ? t.creatorId === 'offline-local' : (user ? t.creatorId === user.id : false)));
+  const offlineDrafts = !isOffline ? platformApi.offlinePlaces : [];
+
+  container.innerHTML = `
+    <div class="space-y-5">
+      <section class="rbx-panel p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 class="text-xl font-extrabold text-[#16202c]">Create on Roadblocks ${isOffline ? '<span class="text-xs font-bold px-2 py-0.5 rounded bg-[#fef3c7] text-[#92400e] border border-[#f59e0b] ml-1">Offline Sandbox</span>' : ''}</h1>
+          <p class="text-xs text-[#556375]">Build up to 12,000-brick 3D Places with visual block scripting in Roadblocks Studio, or design 16×16 pixel-art T-Shirts.</p>
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <button id="cr-new-place" type="button" class="rbx-btn-play px-4 py-2 rounded text-xs">+ Open Roadblocks Studio</button>
+          <button id="cr-new-tshirt" type="button" class="rbx-btn-blue px-4 py-2 rounded text-xs">+ Create 16×16 T-Shirt</button>
+        </div>
+      </section>
+
+      <!-- My Places -->
+      <section class="rbx-panel overflow-hidden">
+        <div class="rbx-panel-header px-4 py-2 text-sm flex items-center justify-between">
+          <span>${isOffline ? 'My Offline Places' : 'My Online Places'} (${myPlaces.length})</span>
+          <span class="text-[11px] font-normal text-[#556375]">${isOffline ? 'Saved locally in Offline Sandbox' : (user ? `Signed in as ${esc(uname)}` : 'Sign in to publish online')}</span>
+        </div>
+        <div class="p-4">
+          ${myPlaces.length === 0
+            ? `<div class="rbx-subpanel p-5 text-center text-xs text-[#556375]">
+                <div class="font-bold text-[#243040] mb-1">No Places created here yet</div>
+                <p class="mb-3">Launch Roadblocks Studio to build 3D worlds up to 12,000 bricks and add Scratch-style visual block scripts.</p>
+                <button id="cr-empty-studio" type="button" class="rbx-btn-play px-4 py-1.5 rounded text-xs">Create Your First Place</button>
+              </div>`
+            : `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                ${myPlaces.map((p) => `
+                  <div class="rbx-subpanel overflow-hidden flex flex-col">
+                    <div class="aspect-video bg-[#cdd6e0] border-b border-[#c3cbd6] overflow-hidden">
+                      ${p.thumbDataUrl ? `<img src="${p.thumbDataUrl}" alt="${esc(p.title)}" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-xs text-[#556375]">3D Place (${p.brickCount} bricks)</div>`}
+                    </div>
+                    <div class="p-3 space-y-2">
+                      <div class="font-extrabold text-sm text-[#143d70] truncate">${esc(p.title)}</div>
+                      <div class="text-[11px] text-[#556375]">${p.genre} · ${p.brickCount} bricks · ${p.scriptCount} scripts · ${p.visits} visits</div>
+                      <div class="flex gap-2">
+                        <button data-edit-place="${esc(p.id)}" type="button" class="rbx-btn-blue flex-1 py-1 rounded text-xs">Edit in Studio</button>
+                        <button data-view-place="${esc(p.id)}" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs">Page</button>
+                      </div>
+                    </div>
+                  </div>
+                `).join('')}
+              </div>`
+          }
+        </div>
+      </section>
+
+      ${!isOffline && offlineDrafts.length > 0 ? `
+        <!-- Explicit Offline-to-Online Bridge -->
+        <section class="rbx-panel overflow-hidden border-[#f59e0b]">
+          <div class="rbx-panel-header px-4 py-2 text-sm flex items-center justify-between bg-[#fffbeb]">
+            <span class="text-[#92400e]">Offline Studio Drafts (${offlineDrafts.length})</span>
+            <span class="text-[11px] text-[#92400e]">Import & publish local Offline Sandbox builds to your Online account</span>
+          </div>
+          <div class="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            ${offlineDrafts.map((d) => `
+              <div class="rbx-subpanel p-3 flex flex-col justify-between gap-2">
+                <div>
+                  <div class="font-extrabold text-xs text-[#16202c] truncate">${esc(d.title)}</div>
+                  <div class="text-[11px] text-[#556375]">${(d.bricks || []).length} bricks · ${d.scripts?.length || 0} scripts</div>
+                </div>
+                <button data-import-draft="${esc(d.id)}" type="button" class="rbx-btn-play w-full py-1.5 rounded text-xs">Import & Publish Online</button>
+              </div>
+            `).join('')}
+          </div>
+        </section>
+      ` : ''}
+
+      <!-- My Custom 16x16 T-Shirts -->
+      <section class="rbx-panel overflow-hidden">
+        <div class="rbx-panel-header px-4 py-2 text-sm">${isOffline ? 'My Local T-Shirts' : 'My Published T-Shirts'} (${myTShirts.length})</div>
+        <div class="p-4">
+          ${myTShirts.length === 0
+            ? `<div class="rbx-subpanel p-4 text-center text-xs text-[#556375]">No custom T-Shirts yet. Click <strong>+ Create 16×16 T-Shirt</strong> above to design one.</div>`
+            : `<div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                ${myTShirts.map((t) => `
+                  <div class="rbx-subpanel p-3 flex flex-col items-center gap-2 cursor-pointer hover:border-[#196ec7]" data-open-tsh="${esc(t.id)}">
+                    <canvas data-px-preview="${esc(t.id)}" width="64" height="64" class="w-16 h-16 border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas>
+                    <div class="text-xs font-extrabold text-[#16202c] truncate w-full text-center">${esc(t.name)}</div>
+                    <div class="text-[11px] font-bold text-[#9a6700]">${t.priceTix} Tix · ${t.sales} sales</div>
+                  </div>
+                `).join('')}
+              </div>`
+          }
+        </div>
+      </section>
+    </div>
+  `;
+
+  container.querySelector('#cr-new-place')?.addEventListener('click', () => cb.onOpenStudio());
+  container.querySelector('#cr-empty-studio')?.addEventListener('click', () => cb.onOpenStudio());
+  container.querySelector('#cr-new-tshirt')?.addEventListener('click', () => cb.onOpenTShirtMaker());
+  container.querySelectorAll<HTMLButtonElement>('[data-edit-place]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const full = await platformApi.fetchPlaceFull(b.dataset.editPlace!);
+      if (full) cb.onOpenStudio(full);
+    });
+  });
+  container.querySelectorAll<HTMLButtonElement>('[data-view-place]').forEach((b) => {
+    b.addEventListener('click', () => cb.onOpenPlaceDetail(b.dataset.viewPlace!));
+  });
+  container.querySelectorAll<HTMLButtonElement>('[data-import-draft]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
+      try {
+        const saved = await platformApi.importOfflinePlaceToOnline(b.dataset.importDraft!);
+        cb.onToast(`Imported & published "${saved.title}" online!`);
+        renderCreateHubView(container, cb);
+      } catch (err) {
+        cb.onToast((err as Error).message);
+      }
+    });
+  });
+  container.querySelectorAll<HTMLElement>('[data-open-tsh]').forEach((el) => {
+    el.addEventListener('click', () => cb.onOpenCatalogItem(`custom-tshirt:${el.dataset.openTsh}`));
+  });
+  container.querySelectorAll<HTMLCanvasElement>('canvas[data-px-preview]').forEach((c) => {
+    const item = myTShirts.find((x) => x.id === c.dataset.pxPreview);
+    if (item) drawPixels16(c, item.pixels16);
+  });
+}
+
+export function drawPixels16(canvas: HTMLCanvasElement, pixels: number[]): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  const cw = w / 16;
+  const ch = h / 16;
+  for (let r = 0; r < 16; r++) {
+    for (let c = 0; c < 16; c++) {
+      const v = pixels[r * 16 + c] || 0;
+      if (v > 0 && v <= BRICK_PALETTE.length) {
+        ctx.fillStyle = BRICK_PALETTE[v - 1].hex;
+        ctx.fillRect(Math.floor(c * cw), Math.floor(r * ch), Math.ceil(cw), Math.ceil(ch));
+      }
+    }
+  }
+}
+
+export interface StudioMountHandle {
+  studio: RoadblocksStudioEngine;
+  dispose: () => void;
+  getDraftPlace: () => PublishedPlaceRecord;
+  setViewMode: (mode: '3d' | 'scripts' | 'split') => void;
+}
+
+export function mountBloxStudioView(
+  container: HTMLElement,
+  existingPlace: PublishedPlaceRecord | undefined,
+  cb: StudioHostCallbacks
+): StudioMountHandle {
+  const isOffline = platformApi.isOfflineMode();
+  let title = existingPlace?.title || `${platformApi.getActiveUsername()}'s Place`;
+  let description = existingPlace?.description || 'Built in Roadblocks Studio.';
+  let genre: PublishedPlaceRecord['genre'] = existingPlace?.genre || 'Social';
+  let maxPlayers = existingPlace?.maxPlayers || 8;
+  let tools: number[] = existingPlace?.tools ? [...existingPlace.tools] : [TOOL_SWORD, TOOL_ROCKET];
+  let thumbDataUrl = existingPlace?.thumbDataUrl || '';
+  let viewMode: '3d' | 'scripts' | 'split' = '3d';
+
+  container.innerHTML = `
+    <div class="space-y-3">
+      <!-- Studio Top Toolbar -->
+      <div class="rbx-panel p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <span class="font-black text-[#134a8a] mr-1">ROADBLOCKS STUDIO</span>
+          <div class="inline-flex rounded border border-[#aeb7c4] overflow-hidden mr-1">
+            <button data-vmode="3d" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-[#196ec7] text-white">3D World</button>
+            <button data-vmode="scripts" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Scripts</button>
+            <button data-vmode="split" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Split View</button>
+          </div>
+          ${(['select', 'place', 'paint', 'resize', 'boxfill', 'delete'] as StudioTool[]).map((t) => `
+            <button data-stool="${t}" type="button" class="px-2 py-1 rounded border font-bold cursor-pointer capitalize ${
+              t === 'place' ? 'bg-[#196ec7] text-white border-[#0e4682]' : 'bg-white text-[#243040] border-[#aeb7c4]'
+            }">${t === 'boxfill' ? 'Box Fill' : t}</button>
+          `).join('')}
+          <button id="st-focus" type="button" class="rbx-btn-grey px-2 py-1 rounded" title="Focus Camera on Selection (F)">Focus</button>
+          <button id="st-dup" type="button" class="rbx-btn-grey px-2 py-1 rounded">Clone</button>
+          <button id="st-undo" type="button" class="rbx-btn-grey px-2 py-1 rounded">Undo</button>
+          <button id="st-redo" type="button" class="rbx-btn-grey px-2 py-1 rounded">Redo</button>
+          <select id="st-snap" class="bg-white border border-[#aeb7c4] rounded px-1.5 py-1 text-xs font-bold">
+            <option value="0.5">0.5 Stud</option>
+            <option value="1" selected>1 Stud</option>
+            <option value="2">2 Studs</option>
+            <option value="4">4 Studs</option>
+          </select>
+          <select id="st-tpl" class="bg-white border border-[#aeb7c4] rounded px-1.5 py-1 text-xs font-bold">
+            <option value="">Template...</option>
+            <option value="baseplate">Green Baseplate</option>
+            <option value="island">Island Starter</option>
+            <option value="obby">Obby Starter</option>
+            <option value="arena">Arena Platform</option>
+          </select>
+        </div>
+
+        <div class="flex items-center gap-1.5">
+          <button id="st-thumb" type="button" class="rbx-btn-grey px-2.5 py-1 rounded">Thumbnail Cam</button>
+          <button id="st-test" type="button" class="rbx-btn-blue px-3 py-1 rounded">Test Play</button>
+          <button id="st-publish" type="button" class="rbx-btn-play px-3.5 py-1 rounded">${isOffline ? 'Save Offline Place' : 'Publish Online'}</button>
+        </div>
+      </div>
+
+      <!-- Main Studio Body -->
+      <div id="st-main-grid" class="grid grid-cols-1 lg:grid-cols-12 gap-3">
+        <!-- Left 2 Cols: Part Palette & BrickColor -->
+        <aside id="st-left-pane" class="lg:col-span-2 rbx-panel p-2.5 space-y-3 text-xs">
+          <div>
+            <div class="font-extrabold text-[#16202c] mb-1.5">Part Palette</div>
+            <div class="grid grid-cols-2 lg:grid-cols-1 gap-1 max-h-[260px] overflow-y-auto">
+              ${STUDIO_PARTS.map((p) => `
+                <button data-spart="${p.id}" type="button" class="px-2 py-1.5 rounded border text-left font-bold truncate cursor-pointer ${
+                  p.id === 'brick' ? 'bg-[#196ec7] text-white border-[#0e4682]' : 'bg-[#f4f6f9] text-[#243040] border-[#c4ccd6] hover:bg-white'
+                }">${esc(p.label)}</button>
+              `).join('')}
+            </div>
+          </div>
+          <div>
+            <div class="font-extrabold text-[#16202c] mb-1.5">BrickColor</div>
+            <div class="grid grid-cols-6 lg:grid-cols-4 gap-1">
+              ${BRICK_PALETTE.map((sw) => `
+                <button data-scol="${sw.id}" type="button" title="${esc(sw.name)}" style="background:${sw.hex}"
+                  class="h-6 rounded-xs border cursor-pointer ${sw.id === 3 ? 'border-2 border-black ring-1 ring-[#196ec7]' : 'border-black/30'}"></button>
+              `).join('')}
+            </div>
+          </div>
+        </aside>
+
+        <!-- Center 3D Viewport -->
+        <section id="st-3d-pane" class="lg:col-span-7 rbx-panel overflow-hidden flex flex-col">
+          <div class="bg-[#232a35] text-white px-3 py-1.5 text-[11px] flex items-center justify-between gap-2">
+            <span class="truncate">WASD + Q/E Fly · Right-Drag Look · Shift+Click Multi-Select · F Focus</span>
+            <span id="st-count" class="font-mono font-bold text-[#ffdf33] whitespace-nowrap">0 / 12,000 bricks</span>
+          </div>
+          <div class="relative flex-1 min-h-[500px] bg-[#6eb2ee]">
+            <canvas id="studio-3d-canvas" class="block w-full h-full cursor-crosshair"></canvas>
+          </div>
+        </section>
+
+        <!-- Visual Block Scripting Pane -->
+        <section id="st-scripts-pane" class="hidden lg:col-span-12 rbx-panel overflow-hidden">
+          <div id="st-blocks-host" class="min-h-[520px]"></div>
+        </section>
+
+        <!-- Right 3 Cols: Selected Brick Inspector + Place Config -->
+        <aside id="st-right-pane" class="lg:col-span-3 rbx-panel p-3 space-y-3 text-xs">
+          <div id="st-inspector" class="rbx-subpanel p-2.5 space-y-2">
+            <div class="font-extrabold text-[#134a8a]">Selected Part</div>
+            <div class="text-[11px] text-[#556375]">Click any brick to inspect, tag, or resize.</div>
+          </div>
+
+          <!-- Box Fill / Wall Extrude -->
+          <div class="rbx-subpanel p-2.5 space-y-1.5">
+            <div class="font-extrabold text-[#134a8a]">Box Fill / Wall Extrude</div>
+            <div class="grid grid-cols-3 gap-1">
+              <input id="st-bf-x" type="number" min="1" max="40" value="4" title="Count X" class="bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5 text-xs" />
+              <input id="st-bf-y" type="number" min="1" max="40" value="3" title="Count Y" class="bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5 text-xs" />
+              <input id="st-bf-z" type="number" min="1" max="40" value="1" title="Count Z" class="bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5 text-xs" />
+            </div>
+            <button id="st-bf-run" type="button" class="rbx-btn-blue w-full py-1 rounded text-[11px]">Generate Grid / Wall</button>
+          </div>
+
+          <div class="space-y-2 pt-2 border-t border-[#d0d7e0]">
+            <div class="font-extrabold text-[#16202c]">Place Settings</div>
+            <div>
+              <label class="block font-bold text-[#354354] mb-0.5">Place Title</label>
+              <input id="st-title" type="text" maxlength="48" value="${esc(title)}" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1" />
+            </div>
+            <div>
+              <label class="block font-bold text-[#354354] mb-0.5">Description</label>
+              <textarea id="st-desc" rows="2" maxlength="300" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1">${esc(description)}</textarea>
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <div>
+                <label class="block font-bold text-[#354354] mb-0.5">Genre</label>
+                <select id="st-genre" class="w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-1">
+                  ${(['Social', 'Obby', 'Fighting', 'Destruction', 'Survival'] as const).map((g) => `<option value="${g}" ${g === genre ? 'selected' : ''}>${g}</option>`).join('')}
+                </select>
+              </div>
+              <div>
+                <label class="block font-bold text-[#354354] mb-0.5">Max Players</label>
+                <input id="st-maxp" type="number" min="2" max="8" value="${maxPlayers}" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1" />
+              </div>
+            </div>
+            <div>
+              <div class="font-bold text-[#354354] mb-1">Default Tools (up to 3)</div>
+              <div class="flex flex-wrap gap-1.5">
+                ${[
+                  [TOOL_SWORD, 'Sword'],
+                  [TOOL_ROCKET, 'Rocket'],
+                  [TOOL_SLINGSHOT, 'Sling'],
+                  [TOOL_BOMB, 'Bomb'],
+                  [TOOL_SNOWBALL, 'Snowball'],
+                ].map(([tid, lbl]) => `
+                  <label class="flex items-center gap-1 bg-[#f4f6f9] border border-[#c4ccd6] rounded px-1.5 py-0.5 cursor-pointer">
+                    <input type="checkbox" data-sttool="${tid}" ${tools.includes(Number(tid)) ? 'checked' : ''} />
+                    <span>${lbl}</span>
+                  </label>
+                `).join('')}
+              </div>
+            </div>
+            <div id="st-thumb-preview" class="${thumbDataUrl ? '' : 'hidden'}">
+              <div class="text-[11px] font-bold text-[#1c822f] mb-1">Captured 3D Thumbnail:</div>
+              <img id="st-thumb-img" src="${thumbDataUrl}" class="w-full aspect-video object-cover rounded-xs border border-[#aeb7c4]" />
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  `;
+
+  const canvas = container.querySelector('#studio-3d-canvas') as HTMLCanvasElement;
+  const countEl = container.querySelector('#st-count') as HTMLElement;
+  const inspectorEl = container.querySelector('#st-inspector') as HTMLElement;
+  const leftPane = container.querySelector('#st-left-pane') as HTMLElement;
+  const pane3d = container.querySelector('#st-3d-pane') as HTMLElement;
+  const paneScripts = container.querySelector('#st-scripts-pane') as HTMLElement;
+  const rightPane = container.querySelector('#st-right-pane') as HTMLElement;
+  const blocksHost = container.querySelector('#st-blocks-host') as HTMLElement;
+
+  let blockEditor: VisualBlockEditor | null = null;
+
+  const updateInspector = () => {
+    countEl.textContent = `${studio.bricks.length.toLocaleString()} / ${MAX_STUDIO_BRICKS.toLocaleString()} bricks · ${studio.scripts.length} script${studio.scripts.length === 1 ? '' : 's'}`;
+    const selCount = studio.selectedIndices.size;
+    const b = studio.selectedIdx >= 0 ? studio.bricks[studio.selectedIdx] : null;
+    if (!b || selCount === 0) {
+      inspectorEl.innerHTML = `<div class="font-extrabold text-[#134a8a]">Selected Part</div><div class="text-[11px] text-[#556375]">No part selected. Click any brick (Shift+Click for multi-select).</div>`;
+      return;
+    }
+    const isSolid = !!(b.flags & BF_SOLID);
+    const alpha = b.alpha ?? 1.0;
+    inspectorEl.innerHTML = `
+      <div class="font-extrabold text-[#134a8a]">${selCount > 1 ? `${selCount} Parts Selected` : `Part #${studio.selectedIdx + 1}`}</div>
+      <div class="text-[11px] font-mono text-[#243040]">Pos: (${b.x}, ${b.y}, ${b.z}) · Size: (${b.sx}×${b.sy}×${b.sz})</div>
+      <div>
+        <label class="block text-[11px] font-bold text-[#354354] mb-0.5">Brick Tag (for Scripts)</label>
+        <input id="st-prop-tag" type="text" maxlength="32" value="${esc(b.tag || '')}" placeholder="e.g. button, door, coin" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-0.5 text-xs" />
+      </div>
+      <div class="flex items-center justify-between gap-2">
+        <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer">
+          <input id="st-prop-solid" type="checkbox" ${isSolid ? 'checked' : ''} /> Solid
+        </label>
+        <label class="flex items-center gap-1 font-bold text-[#354354]">
+          Alpha: <input id="st-prop-alpha" type="range" min="0.2" max="1" step="0.1" value="${alpha}" class="w-16" />
+        </label>
+      </div>
+      <div class="grid grid-cols-3 gap-1">
+        <button data-nudge="-1,0,0" type="button" class="rbx-btn-grey py-0.5 rounded">-X</button>
+        <button data-nudge="0,1,0" type="button" class="rbx-btn-grey py-0.5 rounded">+Y</button>
+        <button data-nudge="1,0,0" type="button" class="rbx-btn-grey py-0.5 rounded">+X</button>
+        <button data-nudge="0,0,-1" type="button" class="rbx-btn-grey py-0.5 rounded">-Z</button>
+        <button data-nudge="0,-1,0" type="button" class="rbx-btn-grey py-0.5 rounded">-Y</button>
+        <button data-nudge="0,0,1" type="button" class="rbx-btn-grey py-0.5 rounded">+Z</button>
+      </div>
+      <div class="grid grid-cols-3 gap-1 pt-1">
+        <button data-rsize="1,0,0" type="button" class="rbx-btn-grey py-0.5 rounded">+W</button>
+        <button data-rsize="0,1,0" type="button" class="rbx-btn-grey py-0.5 rounded">+H</button>
+        <button data-rsize="0,0,1" type="button" class="rbx-btn-grey py-0.5 rounded">+D</button>
+        <button data-rsize="-1,0,0" type="button" class="rbx-btn-grey py-0.5 rounded">-W</button>
+        <button data-rsize="0,-1,0" type="button" class="rbx-btn-grey py-0.5 rounded">-H</button>
+        <button data-rsize="0,0,-1" type="button" class="rbx-btn-grey py-0.5 rounded">-D</button>
+      </div>
+    `;
+    inspectorEl.querySelector('#st-prop-tag')?.addEventListener('change', (e) => {
+      studio.setSelectedTag((e.target as HTMLInputElement).value);
+      blockEditor?.render();
+    });
+    inspectorEl.querySelector('#st-prop-solid')?.addEventListener('change', (e) => {
+      studio.setSelectedSolid((e.target as HTMLInputElement).checked);
+    });
+    inspectorEl.querySelector('#st-prop-alpha')?.addEventListener('change', (e) => {
+      studio.setSelectedAlpha(Number((e.target as HTMLInputElement).value));
+    });
+    inspectorEl.querySelectorAll<HTMLButtonElement>('[data-nudge]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const [x, y, z] = btn.dataset.nudge!.split(',').map(Number);
+        studio.nudgeSelected(x, y, z);
+      });
+    });
+    inspectorEl.querySelectorAll<HTMLButtonElement>('[data-rsize]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const [x, y, z] = btn.dataset.rsize!.split(',').map(Number);
+        studio.resizeSelected(x, y, z);
+      });
+    });
+  };
+
+  const studio = new RoadblocksStudioEngine(
+    canvas,
+    existingPlace?.bricks || [],
+    updateInspector,
+    existingPlace?.scripts || []
+  );
+  if (typeof existingPlace?.killPlaneY === 'number') studio.killPlaneY = existingPlace.killPlaneY;
+  updateInspector();
+
+  blockEditor = new VisualBlockEditor(blocksHost, {
+    getScripts: () => studio.scripts,
+    setScripts: (next) => {
+      studio.scripts = next;
+      updateInspector();
+    },
+    getBrickTags: () => studio.getNamedTags(),
+  });
+
+  const setViewMode = (mode: '3d' | 'scripts' | 'split') => {
+    viewMode = mode;
+    container.querySelectorAll<HTMLButtonElement>('[data-vmode]').forEach((b) => {
+      const active = b.dataset.vmode === viewMode;
+      b.className = `px-2.5 py-1 font-bold cursor-pointer ${b.dataset.vmode !== '3d' ? 'border-l border-[#aeb7c4]' : ''} ${
+        active ? 'bg-[#196ec7] text-white' : 'bg-white text-[#243040]'
+      }`;
+    });
+    if (viewMode === '3d') {
+      leftPane.classList.remove('hidden');
+      pane3d.classList.remove('hidden');
+      pane3d.className = 'lg:col-span-7 rbx-panel overflow-hidden flex flex-col';
+      rightPane.classList.remove('hidden');
+      paneScripts.classList.add('hidden');
+    } else if (viewMode === 'scripts') {
+      leftPane.classList.add('hidden');
+      pane3d.classList.add('hidden');
+      rightPane.classList.add('hidden');
+      paneScripts.classList.remove('hidden');
+      paneScripts.className = 'lg:col-span-12 rbx-panel overflow-hidden';
+      blockEditor?.render();
+    } else {
+      leftPane.classList.add('hidden');
+      rightPane.classList.add('hidden');
+      pane3d.classList.remove('hidden');
+      pane3d.className = 'lg:col-span-6 rbx-panel overflow-hidden flex flex-col';
+      paneScripts.classList.remove('hidden');
+      paneScripts.className = 'lg:col-span-6 rbx-panel overflow-hidden';
+      blockEditor?.render();
+    }
+    window.dispatchEvent(new Event('resize'));
+  };
+
+  container.querySelectorAll<HTMLButtonElement>('[data-vmode]').forEach((b) => {
+    b.addEventListener('click', () => setViewMode(b.dataset.vmode as '3d' | 'scripts' | 'split'));
+  });
+
+  const readConfig = () => {
+    title = (container.querySelector('#st-title') as HTMLInputElement).value.trim() || 'Untitled Place';
+    description = (container.querySelector('#st-desc') as HTMLTextAreaElement).value.trim();
+    genre = (container.querySelector('#st-genre') as HTMLSelectElement).value as PublishedPlaceRecord['genre'];
+    maxPlayers = Math.min(8, Math.max(2, Number((container.querySelector('#st-maxp') as HTMLInputElement).value) || 8));
+    tools = Array.from(container.querySelectorAll<HTMLInputElement>('input[data-sttool]:checked'))
+      .map((el) => Number(el.dataset.sttool))
+      .slice(0, 3);
+    if (tools.length === 0) tools = [TOOL_SWORD];
+  };
+
+  const getDraftPlace = (): PublishedPlaceRecord => {
+    readConfig();
+    if (!thumbDataUrl) {
+      thumbDataUrl = studio.captureThumbnail().dataUrl;
+    }
+    return {
+      id: existingPlace?.id || 'draft-studio',
+      creatorId: platformApi.currentUser?.id || 'offline-local',
+      creatorName: platformApi.getActiveUsername(),
+      title,
+      description,
+      genre,
+      maxPlayers,
+      tools,
+      bricks: studio.bricks.map((b) => ({ ...b })),
+      brickCount: studio.bricks.length,
+      scripts: JSON.parse(JSON.stringify(studio.scripts)),
+      killPlaneY: studio.killPlaneY,
+      thumbCamera: studio.thumbCamera,
+      thumbDataUrl,
+      visits: existingPlace?.visits || 0,
+      likes: existingPlace?.likes || 0,
+      dislikes: existingPlace?.dislikes || 0,
+      favorites: existingPlace?.favorites || 0,
+      createdAt: existingPlace?.createdAt || Date.now(),
+      updatedAt: Date.now(),
+    };
+  };
+
+  container.querySelectorAll<HTMLButtonElement>('[data-stool]').forEach((b) => {
+    b.addEventListener('click', () => {
+      studio.tool = b.dataset.stool as StudioTool;
+      container.querySelectorAll<HTMLButtonElement>('[data-stool]').forEach((x) => {
+        x.className = `px-2 py-1 rounded border font-bold cursor-pointer capitalize ${
+          x.dataset.stool === studio.tool ? 'bg-[#196ec7] text-white border-[#0e4682]' : 'bg-white text-[#243040] border-[#aeb7c4]'
+        }`;
+      });
+    });
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-spart]').forEach((b) => {
+    b.addEventListener('click', () => {
+      studio.partKind = b.dataset.spart as StudioPartKind;
+      studio.tool = 'place';
+      container.querySelectorAll<HTMLButtonElement>('[data-spart]').forEach((x) => {
+        x.className = `px-2 py-1.5 rounded border text-left font-bold truncate cursor-pointer ${
+          x.dataset.spart === studio.partKind ? 'bg-[#196ec7] text-white border-[#0e4682]' : 'bg-[#f4f6f9] text-[#243040] border-[#c4ccd6] hover:bg-white'
+        }`;
+      });
+    });
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-scol]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const cid = Number(b.dataset.scol);
+      studio.paintSelected(cid);
+      container.querySelectorAll<HTMLButtonElement>('[data-scol]').forEach((x) => {
+        x.className = `h-6 rounded-xs border cursor-pointer ${Number(x.dataset.scol) === cid ? 'border-2 border-black ring-1 ring-[#196ec7]' : 'border-black/30'}`;
+      });
+    });
+  });
+
+  container.querySelector('#st-focus')?.addEventListener('click', () => studio.focusSelected());
+  container.querySelector('#st-dup')?.addEventListener('click', () => studio.duplicateSelected());
+  container.querySelector('#st-undo')?.addEventListener('click', () => studio.undo());
+  container.querySelector('#st-redo')?.addEventListener('click', () => studio.redo());
+  container.querySelector('#st-bf-run')?.addEventListener('click', () => {
+    const nx = Number((container.querySelector('#st-bf-x') as HTMLInputElement).value) || 1;
+    const ny = Number((container.querySelector('#st-bf-y') as HTMLInputElement).value) || 1;
+    const nz = Number((container.querySelector('#st-bf-z') as HTMLInputElement).value) || 1;
+    const n = studio.boxFillGrid(nx, ny, nz);
+    cb.onToast(`Added ${n} bricks (${studio.bricks.length.toLocaleString()} / ${MAX_STUDIO_BRICKS.toLocaleString()}).`);
+  });
+  container.querySelector('#st-snap')?.addEventListener('change', (e) => {
+    studio.snapGrid = Number((e.target as HTMLSelectElement).value) || 1;
+  });
+  container.querySelector('#st-tpl')?.addEventListener('change', (e) => {
+    const sel = e.target as HTMLSelectElement;
+    if (sel.value) {
+      studio.loadTemplate(sel.value as StudioTemplate);
+      sel.value = '';
+    }
+  });
+  container.querySelector('#st-thumb')?.addEventListener('click', () => {
+    const cap = studio.captureThumbnail();
+    thumbDataUrl = cap.dataUrl;
+    const prev = container.querySelector('#st-thumb-preview') as HTMLElement;
+    const img = container.querySelector('#st-thumb-img') as HTMLImageElement;
+    prev.classList.remove('hidden');
+    img.src = thumbDataUrl;
+    cb.onToast('Thumbnail camera captured!');
+  });
+  container.querySelector('#st-test')?.addEventListener('click', () => {
+    cb.onTestPlay(getDraftPlace());
+  });
+  container.querySelector('#st-publish')?.addEventListener('click', async () => {
+    if (platformApi.isOnlineMode() && !platformApi.currentUser) {
+      cb.onRequireAuth();
+      return;
+    }
+    const draft = getDraftPlace();
+    try {
+      const saved = await platformApi.publishPlace({
+        id: existingPlace?.id,
+        title: draft.title,
+        description: draft.description,
+        genre: draft.genre,
+        maxPlayers: draft.maxPlayers,
+        tools: draft.tools,
+        bricks: draft.bricks || [],
+        scripts: draft.scripts,
+        killPlaneY: draft.killPlaneY,
+        thumbCamera: draft.thumbCamera,
+        thumbDataUrl: draft.thumbDataUrl,
+      });
+      cb.onToast(isOffline ? `Saved "${saved.title}" locally in Offline Sandbox!` : `Published "${saved.title}" online!`);
+      cb.onOpenPlaceDetail(saved.id);
+    } catch (err) {
+      cb.onToast((err as Error).message);
+    }
+  });
+
+  return {
+    studio,
+    dispose: () => studio.dispose(),
+    getDraftPlace,
+    setViewMode,
+  };
+}
+
+export function mountTShirtMakerView(
+  container: HTMLElement,
+  cb: StudioHostCallbacks
+): { dispose: () => void; setPixels: (px: number[]) => void } {
+  const pixels = new Array<number>(256).fill(0);
+  for (let i = 2; i < 14; i++) {
+    pixels[2 * 16 + i] = 4;
+    pixels[13 * 16 + i] = 4;
+    pixels[i * 16 + 2] = 4;
+    pixels[i * 16 + 13] = 4;
+  }
+  for (let r = 4; r < 12; r++) {
+    for (let c = 4; c < 12; c++) {
+      if (r === c || r + c === 15) pixels[r * 16 + c] = 1;
+    }
+  }
+
+  let activeColor = 4;
+  let painting = false;
+  const isOffline = platformApi.isOfflineMode();
+
+  container.innerHTML = `
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+      <section class="lg:col-span-7 rbx-panel p-4 space-y-3">
+        <div class="flex items-center justify-between">
+          <div>
+            <h1 class="text-lg font-extrabold text-[#16202c]">16×16 T-Shirt Designer</h1>
+            <p class="text-xs text-[#556375]">Paint your own pixel-art chest decal and ${isOffline ? 'save it to your Offline Sandbox wardrobe.' : 'publish it to the Roadblocks Catalog (70% Tix creator share).'}</p>
+          </div>
+          <button id="tm-clear" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs">Clear</button>
+        </div>
+
+        <div class="flex flex-col sm:flex-row gap-4 items-start">
+          <canvas id="tm-grid" width="320" height="320" class="w-[320px] h-[320px] border-2 border-[#134a8a] bg-white cursor-crosshair shrink-0" style="image-rendering:pixelated"></canvas>
+          <div class="space-y-2.5 flex-1">
+            <div class="text-xs font-extrabold text-[#16202c]">Palette (Click to Paint)</div>
+            <div class="grid grid-cols-6 gap-1.5">
+              <button data-tcol="0" type="button" title="Eraser (Transparent)" class="h-8 rounded-xs border-2 border-black/40 bg-white text-[10px] font-bold text-[#c4281c] cursor-pointer">CLR</button>
+              ${BRICK_PALETTE.map((sw) => `
+                <button data-tcol="${sw.id + 1}" type="button" title="${esc(sw.name)}" style="background:${sw.hex}"
+                  class="h-8 rounded-xs border cursor-pointer ${sw.id + 1 === activeColor ? 'border-2 border-black ring-2 ring-[#196ec7]' : 'border-black/25'}"></button>
+              `).join('')}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="lg:col-span-5 rbx-panel p-4 space-y-3 text-xs">
+        <div class="font-extrabold text-sm text-[#16202c]">Live 3D R6 Preview & Publish</div>
+        <div class="w-full aspect-square max-w-[260px] mx-auto rounded border border-[#aeb7c4] overflow-hidden bg-[#7eb8ee]">
+          <canvas id="tm-3d" class="block w-full h-full"></canvas>
+        </div>
+        <div>
+          <label class="block font-bold text-[#243040] mb-1">T-Shirt Name</label>
+          <input id="tm-name" type="text" maxlength="36" value="${esc(`${platformApi.getActiveUsername()}'s Pixel Tee`)}" class="w-full bg-white border border-[#aeb7c4] rounded px-2.5 py-1.5" />
+        </div>
+        <div>
+          <label class="block font-bold text-[#243040] mb-1">Price in Tix (0–100 Tix)</label>
+          <input id="tm-price" type="number" min="0" max="100" value="20" class="w-full bg-white border border-[#aeb7c4] rounded px-2.5 py-1.5" />
+        </div>
+        <button id="tm-publish" type="button" class="rbx-btn-play w-full py-2.5 rounded text-sm">${isOffline ? 'Save Local T-Shirt' : 'Publish to Catalog'}</button>
+      </section>
+    </div>
+  `;
+
+  const grid = container.querySelector('#tm-grid') as HTMLCanvasElement;
+  const gctx = grid.getContext('2d')!;
+  const avCanvas = container.querySelector('#tm-3d') as HTMLCanvasElement;
+  const previewAv = { ...platformApi.getActiveAvatar(), tshirt: 0 };
+  const vp = new AvatarViewport(avCanvas, previewAv, pixels);
+
+  const redrawGrid = () => {
+    gctx.fillStyle = '#f1f5f9';
+    gctx.fillRect(0, 0, 320, 320);
+    for (let r = 0; r < 16; r++) {
+      for (let c = 0; c < 16; c++) {
+        const v = pixels[r * 16 + c];
+        if (v > 0) {
+          gctx.fillStyle = BRICK_PALETTE[v - 1].hex;
+          gctx.fillRect(c * 20, r * 20, 20, 20);
+        }
+        gctx.strokeStyle = 'rgba(0,0,0,0.10)';
+        gctx.strokeRect(c * 20, r * 20, 20, 20);
+      }
+    }
+    vp.setAvatar(previewAv, pixels);
+  };
+  redrawGrid();
+
+  const paintAt = (e: MouseEvent) => {
+    const rect = grid.getBoundingClientRect();
+    const c = Math.floor(((e.clientX - rect.left) / rect.width) * 16);
+    const r = Math.floor(((e.clientY - rect.top) / rect.height) * 16);
+    if (c >= 0 && c < 16 && r >= 0 && r < 16) {
+      pixels[r * 16 + c] = activeColor;
+      redrawGrid();
+    }
+  };
+  grid.addEventListener('mousedown', (e) => { painting = true; paintAt(e); });
+  grid.addEventListener('mousemove', (e) => { if (painting) paintAt(e); });
+  window.addEventListener('mouseup', () => { painting = false; });
+
+  container.querySelectorAll<HTMLButtonElement>('[data-tcol]').forEach((b) => {
+    b.addEventListener('click', () => {
+      activeColor = Number(b.dataset.tcol);
+      container.querySelectorAll<HTMLButtonElement>('[data-tcol]').forEach((x) => {
+        x.classList.toggle('ring-2', Number(x.dataset.tcol) === activeColor);
+        x.classList.toggle('ring-[#196ec7]', Number(x.dataset.tcol) === activeColor);
+      });
+    });
+  });
+  container.querySelector('#tm-clear')?.addEventListener('click', () => {
+    pixels.fill(0);
+    redrawGrid();
+  });
+  container.querySelector('#tm-publish')?.addEventListener('click', async () => {
+    if (platformApi.isOnlineMode() && !platformApi.currentUser) {
+      cb.onRequireAuth();
+      return;
+    }
+    const name = (container.querySelector('#tm-name') as HTMLInputElement).value.trim() || 'Custom Pixel Tee';
+    const price = Math.max(0, Math.min(100, Number((container.querySelector('#tm-price') as HTMLInputElement).value) || 0));
+    try {
+      const item = await platformApi.publishCustomTShirt(name, 'Custom 16×16 pixel-art T-Shirt.', price, [...pixels]);
+      cb.onToast(`Saved "${item.name}"!`);
+      cb.onOpenCatalogItem(`custom-tshirt:${item.id}`);
+    } catch (err) {
+      cb.onToast((err as Error).message);
+    }
+  });
+
+  return {
+    dispose: () => vp.dispose(),
+    setPixels: (px: number[]) => {
+      for (let i = 0; i < 256; i++) pixels[i] = px[i] || 0;
+      redrawGrid();
+    },
+  };
+}

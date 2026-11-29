@@ -1,0 +1,1953 @@
+// Zero-allocation SoA physics, entity pools, combat, disasters, and round state machine.
+// Every array is preallocated once at startup; tickWorld() performs zero heap allocations.
+
+import { clamp, quatIntegrate } from './math';
+import { BRICK_COLOR, BOT_NAMES } from './colors';
+import { AVATAR_BYTES, CLASSIC_AVATAR_PRESETS, packAvatarBytes, unpackAvatarBytes, type AvatarConfig } from './avatar';
+
+export const MAX_BRICKS = 12288;
+export const MAX_SPAWNS = 64;
+export const MAX_CHECKPOINTS = 64;
+export const MAX_DEBRIS = 512;
+export const MAX_PROJECTILES = 128;
+export const MAX_PARTICLES = 512;
+export const MAX_PLAYERS = 8;
+
+// Game Modes
+export const MODE_HUB = 0;
+export const MODE_OBBY = 1;
+export const MODE_SFOTH = 2;
+export const MODE_DOOMSPIRE = 3;
+export const MODE_DISASTER = 4;
+export const MODE_SPLEEF = 5;
+
+export const MODE_NAMES: readonly string[] = [
+  'Crossroads',
+  'Mega Fun Obby',
+  'Sword Fights on the Heights',
+  'Doomspire Brickbattle',
+  'Natural Disaster Island',
+  'Spleef Arena',
+];
+
+export const MODE_SHORT_NAMES: readonly string[] = [
+  'Hub',
+  'Obby Race',
+  'SFOTH',
+  'Doomspire',
+  'Disaster Island',
+  'Spleef',
+];
+
+// Material types rendered by WGSL/GLSL shaders
+export const MAT_STUDDED = 0;
+export const MAT_SMOOTH = 1;
+export const MAT_NEON = 2;
+export const MAT_HEAD = 3;
+export const MAT_TRUSS = 4;
+export const MAT_SPAWN = 5;
+export const MAT_TSHIRT = 6;
+
+// Brick flags (bitmask)
+export const BF_SOLID = 1 << 0;
+export const BF_KILL = 1 << 1;
+export const BF_BOUNCE = 1 << 2;
+export const BF_TRUSS = 1 << 3;
+export const BF_DESTRUCTIBLE = 1 << 4;
+export const BF_MOVING = 1 << 5;
+export const BF_VANISHING = 1 << 6;
+export const BF_SPLEEF = 1 << 7;
+export const BF_PORTAL = 1 << 8;
+export const BF_CHECKPOINT = 1 << 9;
+export const BF_FINISH = 1 << 10;
+export const BF_TEAM_SPAWN = 1 << 11;
+
+// Projectile types
+export const PROJ_ROCKET = 1;
+export const PROJ_PELLET = 2;
+export const PROJ_BOMB = 3;
+export const PROJ_SNOWBALL = 4;
+export const PROJ_METEOR = 5;
+
+// Disasters
+export const DISASTER_NONE = 0;
+export const DISASTER_METEOR = 1;
+export const DISASTER_ACID = 2;
+export const DISASTER_TORNADO = 3;
+export const DISASTER_EARTHQUAKE = 4;
+
+export const DISASTER_NAMES: readonly string[] = [
+  'Calm Skies',
+  'Meteor Shower',
+  'Rising Acid Flood',
+  'Tornado Vortex',
+  'Earthquake',
+];
+
+// Player input button bitmask
+export const BTN_JUMP = 1 << 0;
+export const BTN_USE = 1 << 1;
+export const BTN_LUNGE = 1 << 2;
+export const BTN_RESET = 1 << 3;
+export const BTN_SHIFTLOCK = 1 << 4;
+
+// Sound / VFX callback events emitted without allocating event objects
+export const SFX_JUMP = 1;
+export const SFX_BOUNCE = 2;
+export const SFX_SLASH = 3;
+export const SFX_LUNGE = 4;
+export const SFX_ROCKET = 5;
+export const SFX_SLINGSHOT = 6;
+export const SFX_EXPLOSION = 7;
+export const SFX_CLATTER = 8;
+export const SFX_OOF = 9;
+export const SFX_CHIME = 10;
+export const SFX_CHECKPOINT = 11;
+export const SFX_TILE_DROP = 12;
+
+export interface ToolDef {
+  id: number;
+  name: string;
+  key: number;
+  role: string;
+}
+
+export const TOOL_NONE = 0;
+export const TOOL_SWORD = 1;
+export const TOOL_ROCKET = 2;
+export const TOOL_SLINGSHOT = 3;
+export const TOOL_BOMB = 4;
+export const TOOL_SNOWBALL = 5;
+
+export const MODE_TOOLS: readonly (readonly ToolDef[])[] = [
+  // Hub
+  [
+    { id: TOOL_SWORD, name: 'Linked Sword', key: 1, role: 'Slash / Dbl-Click Lunge' },
+    { id: TOOL_ROCKET, name: 'Rocket Launcher', key: 2, role: 'Blast Brick Debris' },
+    { id: TOOL_SLINGSHOT, name: 'Slingshot', key: 3, role: 'Rapid Pellet Shot' },
+  ],
+  // Obby Race
+  [
+    { id: TOOL_SWORD, name: 'Linked Sword', key: 1, role: 'Speed Lunge' },
+  ],
+  // SFOTH
+  [
+    { id: TOOL_SWORD, name: 'Linked Sword', key: 1, role: 'Slash / Dbl-Click Lunge' },
+  ],
+  // Doomspire
+  [
+    { id: TOOL_ROCKET, name: 'Rocket Launcher', key: 1, role: 'Demolish Towers' },
+    { id: TOOL_SLINGSHOT, name: 'Slingshot', key: 2, role: 'Fast Pellets' },
+    { id: TOOL_BOMB, name: 'Timebomb', key: 3, role: 'Heavy Blast' },
+  ],
+  // Disaster Island
+  [
+    { id: TOOL_SWORD, name: 'Linked Sword', key: 1, role: 'Parkour Lunge' },
+  ],
+  // Spleef
+  [
+    { id: TOOL_SNOWBALL, name: 'Snowball Blaster', key: 1, role: 'Break Tiles' },
+  ],
+];
+
+// Player AABB dimensions (classic R6 is ~2x5x1 studs; collision box 1.5 wide x 4.8 tall)
+export const PLAYER_HALF_W = 0.72;
+export const PLAYER_HEIGHT = 4.8;
+export const GRAVITY = 56.0;
+export const MOVE_SPEED = 16.5;
+export const JUMP_VEL = 25.5;
+export const BOUNCE_VEL = 44.0;
+export const VOID_Y = -28.0;
+
+export interface SimCallbacks {
+  onSfx?: (sfxId: number, x: number, y: number, z: number) => void;
+  onAnnouncement?: (text: string) => void;
+  onRoundEnd?: (winnerName: string, mode: number) => void;
+  onPortalEnter?: (targetMode: number, playerId: number) => void;
+  onKillFeed?: (victimIdx: number, attackerIdx: number) => void;
+  onBrickTouch?: (playerSlot: number, brickIdx: number) => void;
+  onBrickDestroyed?: (brickIdx: number, attackerSlot: number) => void;
+  onPlayerSpawn?: (playerSlot: number) => void;
+  onPlayerDied?: (playerSlot: number, attackerSlot: number) => void;
+  onPlayerToolUse?: (playerSlot: number, toolId: number) => void;
+}
+
+const GRID_CELL = 8.0;
+const GRID_INV_CELL = 1.0 / GRID_CELL;
+const GRID_BUCKETS = 4096;
+const GRID_MASK = GRID_BUCKETS - 1;
+const GRID_MAX_NODES = 65536;
+const LARGE_BRICK_CAP = 512;
+
+export class WorldState {
+  public mode = MODE_HUB;
+  public simTime = 0;
+  public tick = 0;
+  public roundTimer = 20;
+  public roundPhase: 'intermission' | 'active' | 'ended' = 'intermission';
+  public nextMode = MODE_OBBY;
+  public winnerSlot = -1;
+  public winnerText = '';
+  public disasterType = DISASTER_NONE;
+  public disasterTimer = 0;
+  public acidLevel = -18;
+  public tornadoX = 0;
+  public tornadoZ = 0;
+  public quakeIntensity = 0;
+  public cameraTrauma = 0;
+  public hitstopTimer = 0;
+  public roundCycleIndex = 0;
+  public botCount = 5;
+  public standalonePlace = true;
+  public customTools: number[] | null = null;
+  public gravity = GRAVITY;
+  public killPlaneY = VOID_Y;
+  public hazardFluidActive = false;
+  public customHudLabel = '';
+  public customHudValue = '';
+
+  // Bricks SoA (static/kinematic/destructible world blocks)
+  public brickCount = 0;
+  public bPosX = new Float32Array(MAX_BRICKS);
+  public bPosY = new Float32Array(MAX_BRICKS);
+  public bPosZ = new Float32Array(MAX_BRICKS);
+  public bInitX = new Float32Array(MAX_BRICKS);
+  public bInitY = new Float32Array(MAX_BRICKS);
+  public bInitZ = new Float32Array(MAX_BRICKS);
+  public bHalfX = new Float32Array(MAX_BRICKS);
+  public bHalfY = new Float32Array(MAX_BRICKS);
+  public bHalfZ = new Float32Array(MAX_BRICKS);
+  public bVelX = new Float32Array(MAX_BRICKS);
+  public bVelY = new Float32Array(MAX_BRICKS);
+  public bVelZ = new Float32Array(MAX_BRICKS);
+  public bColR = new Float32Array(MAX_BRICKS);
+  public bColG = new Float32Array(MAX_BRICKS);
+  public bColB = new Float32Array(MAX_BRICKS);
+  public bAlpha = new Float32Array(MAX_BRICKS);
+  public bMat = new Uint8Array(MAX_BRICKS);
+  public bFlags = new Uint16Array(MAX_BRICKS);
+  public bActive = new Uint8Array(MAX_BRICKS);
+  public bParam = new Int16Array(MAX_BRICKS); // portal target, checkpoint id, team id (0..3)
+  public bMoveAxis = new Uint8Array(MAX_BRICKS); // 0=none, 1=X, 2=Y, 3=Z
+  public bMoveAmp = new Float32Array(MAX_BRICKS);
+  public bMoveFreq = new Float32Array(MAX_BRICKS);
+  public bMovePhase = new Float32Array(MAX_BRICKS);
+  public bTimer = new Float32Array(MAX_BRICKS); // vanish / spleef countdown
+  public bTagIdx = new Uint16Array(MAX_BRICKS);
+  public bTags: string[] = [''];
+  private bTagMap = new Map<string, number>();
+
+  // Scalable changed-brick delta tracking for netcode (zero allocations)
+  public bChangedFlag = new Uint8Array(MAX_BRICKS);
+  public bChangedList = new Uint16Array(MAX_BRICKS);
+  public bChangedCount = 0;
+
+  // Zero-allocation 3D Spatial Hash Grid broadphase (cell size = 8 studs)
+  private gridHead = new Int32Array(GRID_BUCKETS);
+  private gridNext = new Int32Array(GRID_MAX_NODES);
+  private gridBrick = new Uint16Array(GRID_MAX_NODES);
+  private gridNodeCount = 0;
+  private largeBricks = new Uint16Array(LARGE_BRICK_CAP);
+  private largeBrickCount = 0;
+  private queryStamp = new Uint32Array(MAX_BRICKS);
+  private queryToken = 0;
+  public readonly queryOut = new Uint16Array(1024);
+
+  // Dynamic rigid-body debris pool (ring buffer)
+  public debrisCursor = 0;
+  public debrisActiveCount = 0;
+  public dActive = new Uint8Array(MAX_DEBRIS);
+  public dPosX = new Float32Array(MAX_DEBRIS);
+  public dPosY = new Float32Array(MAX_DEBRIS);
+  public dPosZ = new Float32Array(MAX_DEBRIS);
+  public dVelX = new Float32Array(MAX_DEBRIS);
+  public dVelY = new Float32Array(MAX_DEBRIS);
+  public dVelZ = new Float32Array(MAX_DEBRIS);
+  public dQuat = new Float32Array(MAX_DEBRIS * 4);
+  public dAngX = new Float32Array(MAX_DEBRIS);
+  public dAngY = new Float32Array(MAX_DEBRIS);
+  public dAngZ = new Float32Array(MAX_DEBRIS);
+  public dHalfX = new Float32Array(MAX_DEBRIS);
+  public dHalfY = new Float32Array(MAX_DEBRIS);
+  public dHalfZ = new Float32Array(MAX_DEBRIS);
+  public dColR = new Float32Array(MAX_DEBRIS);
+  public dColG = new Float32Array(MAX_DEBRIS);
+  public dColB = new Float32Array(MAX_DEBRIS);
+  public dMat = new Uint8Array(MAX_DEBRIS);
+  public dLife = new Float32Array(MAX_DEBRIS);
+
+  // Projectiles pool
+  public projCursor = 0;
+  public prActive = new Uint8Array(MAX_PROJECTILES);
+  public prType = new Uint8Array(MAX_PROJECTILES);
+  public prOwner = new Int8Array(MAX_PROJECTILES);
+  public prPosX = new Float32Array(MAX_PROJECTILES);
+  public prPosY = new Float32Array(MAX_PROJECTILES);
+  public prPosZ = new Float32Array(MAX_PROJECTILES);
+  public prVelX = new Float32Array(MAX_PROJECTILES);
+  public prVelY = new Float32Array(MAX_PROJECTILES);
+  public prVelZ = new Float32Array(MAX_PROJECTILES);
+  public prTimer = new Float32Array(MAX_PROJECTILES);
+
+  // Particles ring buffer
+  public partCursor = 0;
+  public ptActive = new Uint8Array(MAX_PARTICLES);
+  public ptPosX = new Float32Array(MAX_PARTICLES);
+  public ptPosY = new Float32Array(MAX_PARTICLES);
+  public ptPosZ = new Float32Array(MAX_PARTICLES);
+  public ptVelX = new Float32Array(MAX_PARTICLES);
+  public ptVelY = new Float32Array(MAX_PARTICLES);
+  public ptVelZ = new Float32Array(MAX_PARTICLES);
+  public ptColR = new Float32Array(MAX_PARTICLES);
+  public ptColG = new Float32Array(MAX_PARTICLES);
+  public ptColB = new Float32Array(MAX_PARTICLES);
+  public ptSize = new Float32Array(MAX_PARTICLES);
+  public ptLife = new Float32Array(MAX_PARTICLES);
+  public ptMaxLife = new Float32Array(MAX_PARTICLES);
+
+  // Players SoA (slots 0..7)
+  public pConnected = new Uint8Array(MAX_PLAYERS);
+  public pIsBot = new Uint8Array(MAX_PLAYERS);
+  public pAlive = new Uint8Array(MAX_PLAYERS);
+  public pPosX = new Float32Array(MAX_PLAYERS);
+  public pPosY = new Float32Array(MAX_PLAYERS);
+  public pPosZ = new Float32Array(MAX_PLAYERS);
+  public pVelX = new Float32Array(MAX_PLAYERS);
+  public pVelY = new Float32Array(MAX_PLAYERS);
+  public pVelZ = new Float32Array(MAX_PLAYERS);
+  public pYaw = new Float32Array(MAX_PLAYERS);
+  public pPitch = new Float32Array(MAX_PLAYERS);
+  public pHp = new Float32Array(MAX_PLAYERS);
+  public pMaxHp = new Float32Array(MAX_PLAYERS);
+  public pGrounded = new Uint8Array(MAX_PLAYERS);
+  public pClimbing = new Uint8Array(MAX_PLAYERS);
+  public pCoyote = new Float32Array(MAX_PLAYERS);
+  public pJumpBuf = new Float32Array(MAX_PLAYERS);
+  public pRespawn = new Float32Array(MAX_PLAYERS);
+  public pAnimPhase = new Float32Array(MAX_PLAYERS);
+  public pSwingTimer = new Float32Array(MAX_PLAYERS);
+  public pLungeTimer = new Float32Array(MAX_PLAYERS);
+  public pCooldown = new Float32Array(MAX_PLAYERS);
+  public pToolSlot = new Uint8Array(MAX_PLAYERS); // 0=none, 1..3=hotbar slot
+  public pCheckpoint = new Int8Array(MAX_PLAYERS);
+  public pTeam = new Int8Array(MAX_PLAYERS);
+  public pKos = new Uint16Array(MAX_PLAYERS);
+  public pRoundKos = new Uint16Array(MAX_PLAYERS);
+  public pWins = new Uint16Array(MAX_PLAYERS);
+  public pPreset = new Uint8Array(MAX_PLAYERS);
+  public pAvatar = new Uint8Array(MAX_PLAYERS * AVATAR_BYTES);
+  public pHasCustomTShirt = new Uint8Array(MAX_PLAYERS);
+  public pCustomTShirt = new Uint8Array(MAX_PLAYERS * 256);
+  public pHitFlash = new Float32Array(MAX_PLAYERS);
+  public pSquashY = new Float32Array(MAX_PLAYERS);
+  public pLastAttacker = new Int8Array(MAX_PLAYERS);
+  public pLastHitTime = new Float32Array(MAX_PLAYERS);
+  public pEliminated = new Uint8Array(MAX_PLAYERS); // for last-player-standing rounds
+  public pStandingBrick = new Int16Array(MAX_PLAYERS); // brick index stood on last tick (-1 if airborne)
+  public pWalkSpeed = new Float32Array(MAX_PLAYERS);
+  public pJumpPower = new Float32Array(MAX_PLAYERS);
+  public pCustomScore = new Int32Array(MAX_PLAYERS);
+
+  // Per-player latest input state (filled by local controls, bots, or netcode)
+  public inMoveX = new Float32Array(MAX_PLAYERS);
+  public inMoveZ = new Float32Array(MAX_PLAYERS);
+  public inYaw = new Float32Array(MAX_PLAYERS);
+  public inPitch = new Float32Array(MAX_PLAYERS);
+  public inButtons = new Uint8Array(MAX_PLAYERS);
+  public inPrevButtons = new Uint8Array(MAX_PLAYERS);
+  public inSeq = new Uint32Array(MAX_PLAYERS);
+
+  // Names & overhead speech bubbles (allocated once per slot)
+  public pNames: string[] = [];
+  public pSpeech: string[] = [];
+  public pSpeechTimer = new Float32Array(MAX_PLAYERS);
+
+  // Spawn points for current map (up to 64)
+  public spawnCount = 0;
+  public spawnX = new Float32Array(MAX_SPAWNS);
+  public spawnY = new Float32Array(MAX_SPAWNS);
+  public spawnZ = new Float32Array(MAX_SPAWNS);
+  public spawnTeam = new Int8Array(MAX_SPAWNS);
+
+  // Checkpoints for Obby / Studio Places (up to 64)
+  public cpCount = 0;
+  public cpX = new Float32Array(MAX_CHECKPOINTS);
+  public cpY = new Float32Array(MAX_CHECKPOINTS);
+  public cpZ = new Float32Array(MAX_CHECKPOINTS);
+
+  // Doomspire team spawn intact flags (4 teams)
+  public teamSpawnAlive = new Uint8Array(4);
+
+  // Deterministic PRNG state for zero-allocation randomness
+  private rng = 0x12345678;
+
+  constructor() {
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      this.pNames.push(BOT_NAMES[i] || `Player${i + 1}`);
+      this.pSpeech.push('');
+      this.pMaxHp[i] = 100;
+      this.pHp[i] = 100;
+      this.pSquashY[i] = 1;
+      this.pPreset[i] = i % 8;
+      packAvatarBytes(CLASSIC_AVATAR_PRESETS[i % CLASSIC_AVATAR_PRESETS.length].config, this.pAvatar, i * AVATAR_BYTES);
+      this.pLastAttacker[i] = -1;
+      this.pStandingBrick[i] = -1;
+      this.pWalkSpeed[i] = MOVE_SPEED;
+      this.pJumpPower[i] = JUMP_VEL;
+      this.pCustomScore[i] = 0;
+    }
+    this.resetPools();
+  }
+
+  public setPlayerAvatar(slot: number, cfg: AvatarConfig): void {
+    if (slot < 0 || slot >= MAX_PLAYERS) return;
+    packAvatarBytes(cfg, this.pAvatar, slot * AVATAR_BYTES);
+  }
+
+  public setPlayerCustomTShirt(slot: number, pixels: ArrayLike<number> | null): void {
+    if (slot < 0 || slot >= MAX_PLAYERS) return;
+    if (!pixels || pixels.length < 256) {
+      this.pHasCustomTShirt[slot] = 0;
+      return;
+    }
+    const base = slot * 256;
+    let hasAny = 0;
+    for (let i = 0; i < 256; i++) {
+      const v = pixels[i] | 0;
+      this.pCustomTShirt[base + i] = v;
+      if (v > 0) hasAny = 1;
+    }
+    this.pHasCustomTShirt[slot] = hasAny;
+  }
+
+  public getPlayerAvatar(slot: number): AvatarConfig {
+    const safe = Math.max(0, Math.min(MAX_PLAYERS - 1, slot));
+    return unpackAvatarBytes(this.pAvatar, safe * AVATAR_BYTES);
+  }
+
+  public rand(): number {
+    let x = this.rng;
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    this.rng = x >>> 0;
+    return (this.rng & 0x7fffffff) / 0x7fffffff;
+  }
+
+  public resetPools(): void {
+    this.brickCount = 0;
+    this.bActive.fill(0);
+    this.bTimer.fill(0);
+    this.bMoveAxis.fill(0);
+    this.bTagIdx.fill(0);
+    this.bTags = [''];
+    this.bTagMap.clear();
+    this.bChangedFlag.fill(0);
+    this.bChangedCount = 0;
+    this.gridHead.fill(-1);
+    this.gridNodeCount = 0;
+    this.largeBrickCount = 0;
+    this.gravity = GRAVITY;
+    this.killPlaneY = VOID_Y;
+    this.hazardFluidActive = false;
+    this.customHudLabel = '';
+    this.customHudValue = '';
+    this.pWalkSpeed.fill(MOVE_SPEED);
+    this.pJumpPower.fill(JUMP_VEL);
+    this.pCustomScore.fill(0);
+
+    this.debrisCursor = 0;
+    this.debrisActiveCount = 0;
+    this.dActive.fill(0);
+
+    this.projCursor = 0;
+    this.prActive.fill(0);
+
+    this.partCursor = 0;
+    this.ptActive.fill(0);
+
+    this.spawnCount = 0;
+    this.cpCount = 0;
+    this.teamSpawnAlive.fill(1);
+    this.disasterType = DISASTER_NONE;
+    this.disasterTimer = 0;
+    this.acidLevel = -18;
+    this.tornadoX = 0;
+    this.tornadoZ = 0;
+    this.quakeIntensity = 0;
+    this.pStandingBrick.fill(-1);
+  }
+
+  public addBrick(
+    x: number, y: number, z: number,
+    sx: number, sy: number, sz: number,
+    r: number, g: number, b: number,
+    mat: number = MAT_STUDDED,
+    flags: number = BF_SOLID,
+    alpha = 1.0,
+    param = 0
+  ): number {
+    const idx = this.brickCount;
+    if (idx >= MAX_BRICKS) return -1;
+    this.brickCount = idx + 1;
+    this.bPosX[idx] = x;
+    this.bPosY[idx] = y;
+    this.bPosZ[idx] = z;
+    this.bInitX[idx] = x;
+    this.bInitY[idx] = y;
+    this.bInitZ[idx] = z;
+    this.bHalfX[idx] = sx * 0.5;
+    this.bHalfY[idx] = sy * 0.5;
+    this.bHalfZ[idx] = sz * 0.5;
+    this.bVelX[idx] = 0;
+    this.bVelY[idx] = 0;
+    this.bVelZ[idx] = 0;
+    this.bColR[idx] = r;
+    this.bColG[idx] = g;
+    this.bColB[idx] = b;
+    this.bAlpha[idx] = alpha;
+    this.bMat[idx] = mat;
+    this.bFlags[idx] = flags;
+    this.bActive[idx] = 1;
+    this.bParam[idx] = param;
+    this.bMoveAxis[idx] = 0;
+    this.bMoveAmp[idx] = 0;
+    this.bMoveFreq[idx] = 0;
+    this.bMovePhase[idx] = 0;
+    this.bTimer[idx] = 0;
+    this.bTagIdx[idx] = 0;
+    return idx;
+  }
+
+  public setBrickTag(idx: number, tag: string): void {
+    if (idx < 0 || idx >= this.brickCount) return;
+    const clean = tag.trim().slice(0, 32);
+    if (!clean) {
+      this.bTagIdx[idx] = 0;
+      return;
+    }
+    let id = this.bTagMap.get(clean);
+    if (id === undefined) {
+      id = this.bTags.length;
+      this.bTags.push(clean);
+      this.bTagMap.set(clean, id);
+    }
+    this.bTagIdx[idx] = id;
+  }
+
+  public getBrickTag(idx: number): string {
+    if (idx < 0 || idx >= this.brickCount) return '';
+    return this.bTags[this.bTagIdx[idx]] || '';
+  }
+
+  public markBrickChanged(idx: number): void {
+    if (idx < 0 || idx >= this.brickCount) return;
+    if (!this.bChangedFlag[idx]) {
+      this.bChangedFlag[idx] = 1;
+      if (this.bChangedCount < MAX_BRICKS) {
+        this.bChangedList[this.bChangedCount++] = idx;
+      }
+    }
+  }
+
+  public setBrickActive(idx: number, active: number): void {
+    if (idx < 0 || idx >= this.brickCount) return;
+    const v = active ? 1 : 0;
+    if (this.bActive[idx] !== v) {
+      this.bActive[idx] = v;
+      this.markBrickChanged(idx);
+    }
+  }
+
+  private hashCell(cx: number, cy: number, cz: number): number {
+    return ((Math.imul(cx, 73856093) ^ Math.imul(cy, 19349663) ^ Math.imul(cz, 83492791)) >>> 0) & GRID_MASK;
+  }
+
+  public insertBrickIntoGrid(b: number): void {
+    if (b < 0 || b >= this.brickCount) return;
+    if (this.bFlags[b] & BF_MOVING) {
+      if (this.largeBrickCount < LARGE_BRICK_CAP) {
+        this.largeBricks[this.largeBrickCount++] = b;
+      }
+      return;
+    }
+    const minX = Math.floor((this.bPosX[b] - this.bHalfX[b]) * GRID_INV_CELL);
+    const maxX = Math.floor((this.bPosX[b] + this.bHalfX[b]) * GRID_INV_CELL);
+    const minY = Math.floor((this.bPosY[b] - this.bHalfY[b]) * GRID_INV_CELL);
+    const maxY = Math.floor((this.bPosY[b] + this.bHalfY[b]) * GRID_INV_CELL);
+    const minZ = Math.floor((this.bPosZ[b] - this.bHalfZ[b]) * GRID_INV_CELL);
+    const maxZ = Math.floor((this.bPosZ[b] + this.bHalfZ[b]) * GRID_INV_CELL);
+    const cellCount = (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
+    if (cellCount > 24 || this.gridNodeCount + cellCount >= GRID_MAX_NODES) {
+      if (this.largeBrickCount < LARGE_BRICK_CAP) {
+        this.largeBricks[this.largeBrickCount++] = b;
+      }
+      return;
+    }
+    for (let cx = minX; cx <= maxX; cx++) {
+      for (let cy = minY; cy <= maxY; cy++) {
+        for (let cz = minZ; cz <= maxZ; cz++) {
+          const h = this.hashCell(cx, cy, cz);
+          const node = this.gridNodeCount++;
+          this.gridBrick[node] = b;
+          this.gridNext[node] = this.gridHead[h];
+          this.gridHead[h] = node;
+        }
+      }
+    }
+  }
+
+  public rebuildSpatialGrid(): void {
+    this.gridHead.fill(-1);
+    this.gridNodeCount = 0;
+    this.largeBrickCount = 0;
+    for (let b = 0; b < this.brickCount; b++) {
+      this.insertBrickIntoGrid(b);
+    }
+  }
+
+  public querySpatialAABB(
+    minX: number, minY: number, minZ: number,
+    maxX: number, maxY: number, maxZ: number
+  ): number {
+    // Fallback if grid was not built yet (e.g. direct unit tests calling addBrick without rebuildSpatialGrid)
+    if (this.gridNodeCount === 0 && this.largeBrickCount === 0 && this.brickCount > 0) {
+      this.rebuildSpatialGrid();
+    }
+    let token = ++this.queryToken;
+    if (token >= 0x7ffffff0) {
+      this.queryStamp.fill(0);
+      this.queryToken = 1;
+      token = 1;
+    }
+    let outCount = 0;
+    const maxOut = this.queryOut.length;
+
+    // Always include large / moving bricks
+    for (let i = 0; i < this.largeBrickCount; i++) {
+      const b = this.largeBricks[i];
+      if (!this.bActive[b]) continue;
+      if (this.queryStamp[b] !== token) {
+        this.queryStamp[b] = token;
+        if (outCount < maxOut) this.queryOut[outCount++] = b;
+      }
+    }
+
+    const cMinX = Math.floor(minX * GRID_INV_CELL);
+    const cMaxX = Math.floor(maxX * GRID_INV_CELL);
+    const cMinY = Math.floor(minY * GRID_INV_CELL);
+    const cMaxY = Math.floor(maxY * GRID_INV_CELL);
+    const cMinZ = Math.floor(minZ * GRID_INV_CELL);
+    const cMaxZ = Math.floor(maxZ * GRID_INV_CELL);
+
+    for (let cx = cMinX; cx <= cMaxX; cx++) {
+      for (let cy = cMinY; cy <= cMaxY; cy++) {
+        for (let cz = cMinZ; cz <= cMaxZ; cz++) {
+          let node = this.gridHead[this.hashCell(cx, cy, cz)];
+          while (node !== -1) {
+            const b = this.gridBrick[node];
+            if (this.bActive[b] && this.queryStamp[b] !== token) {
+              this.queryStamp[b] = token;
+              if (outCount < maxOut) this.queryOut[outCount++] = b;
+            }
+            node = this.gridNext[node];
+          }
+        }
+      }
+    }
+    return outCount;
+  }
+
+  public setBrickMotion(idx: number, axis: number, amp: number, freq: number, phase = 0): void {
+    if (idx < 0 || idx >= this.brickCount) return;
+    this.bFlags[idx] |= BF_MOVING;
+    this.bMoveAxis[idx] = axis;
+    this.bMoveAmp[idx] = amp;
+    this.bMoveFreq[idx] = freq;
+    this.bMovePhase[idx] = phase;
+  }
+
+  public addSpawn(x: number, y: number, z: number, team = -1): void {
+    if (this.spawnCount >= MAX_SPAWNS) return;
+    const i = this.spawnCount++;
+    this.spawnX[i] = x;
+    this.spawnY[i] = y;
+    this.spawnZ[i] = z;
+    this.spawnTeam[i] = team;
+  }
+
+  public addCheckpoint(x: number, y: number, z: number): number {
+    if (this.cpCount >= MAX_CHECKPOINTS) return -1;
+    const i = this.cpCount++;
+    this.cpX[i] = x;
+    this.cpY[i] = y;
+    this.cpZ[i] = z;
+    return i;
+  }
+
+  public spawnDebris(
+    x: number, y: number, z: number,
+    vx: number, vy: number, vz: number,
+    hx: number, hy: number, hz: number,
+    r: number, g: number, b: number,
+    mat: number = MAT_STUDDED,
+    life = 7.5
+  ): number {
+    const i = this.debrisCursor;
+    this.debrisCursor = (i + 1) % MAX_DEBRIS;
+    if (!this.dActive[i]) this.debrisActiveCount++;
+    this.dActive[i] = 1;
+    this.dPosX[i] = x;
+    this.dPosY[i] = y;
+    this.dPosZ[i] = z;
+    this.dVelX[i] = vx;
+    this.dVelY[i] = vy;
+    this.dVelZ[i] = vz;
+    const qo = i * 4;
+    this.dQuat[qo] = 0;
+    this.dQuat[qo + 1] = 0;
+    this.dQuat[qo + 2] = 0;
+    this.dQuat[qo + 3] = 1;
+    this.dAngX[i] = (this.rand() - 0.5) * 10;
+    this.dAngY[i] = (this.rand() - 0.5) * 10;
+    this.dAngZ[i] = (this.rand() - 0.5) * 10;
+    this.dHalfX[i] = hx;
+    this.dHalfY[i] = hy;
+    this.dHalfZ[i] = hz;
+    this.dColR[i] = r;
+    this.dColG[i] = g;
+    this.dColB[i] = b;
+    this.dMat[i] = mat;
+    this.dLife[i] = life;
+    return i;
+  }
+
+  public spawnParticle(
+    x: number, y: number, z: number,
+    vx: number, vy: number, vz: number,
+    r: number, g: number, b: number,
+    size: number, life: number
+  ): void {
+    const i = this.partCursor;
+    this.partCursor = (i + 1) % MAX_PARTICLES;
+    this.ptActive[i] = 1;
+    this.ptPosX[i] = x;
+    this.ptPosY[i] = y;
+    this.ptPosZ[i] = z;
+    this.ptVelX[i] = vx;
+    this.ptVelY[i] = vy;
+    this.ptVelZ[i] = vz;
+    this.ptColR[i] = r;
+    this.ptColG[i] = g;
+    this.ptColB[i] = b;
+    this.ptSize[i] = size;
+    this.ptLife[i] = life;
+    this.ptMaxLife[i] = life;
+  }
+
+  public spawnProjectile(
+    type: number,
+    owner: number,
+    x: number, y: number, z: number,
+    vx: number, vy: number, vz: number,
+    timer: number
+  ): number {
+    const i = this.projCursor;
+    this.projCursor = (i + 1) % MAX_PROJECTILES;
+    this.prActive[i] = 1;
+    this.prType[i] = type;
+    this.prOwner[i] = owner;
+    this.prPosX[i] = x;
+    this.prPosY[i] = y;
+    this.prPosZ[i] = z;
+    this.prVelX[i] = vx;
+    this.prVelY[i] = vy;
+    this.prVelZ[i] = vz;
+    this.prTimer[i] = timer;
+    return i;
+  }
+
+  public getEquippedToolId(slotIdx: number): number {
+    const tSlot = this.pToolSlot[slotIdx];
+    if (tSlot <= 0) return TOOL_NONE;
+    if (this.customTools) {
+      return tSlot - 1 < this.customTools.length ? this.customTools[tSlot - 1] : TOOL_NONE;
+    }
+    const tools = MODE_TOOLS[this.mode];
+    if (!tools || tSlot - 1 >= tools.length) return TOOL_NONE;
+    return tools[tSlot - 1].id;
+  }
+
+  public spawnPlayerAtMapSpawn(slot: number, cb?: SimCallbacks): void {
+    let sx = 0, sy = 4, sz = 0;
+    if (this.mode === MODE_OBBY && this.pCheckpoint[slot] >= 0 && this.pCheckpoint[slot] < this.cpCount) {
+      const cp = this.pCheckpoint[slot];
+      sx = this.cpX[cp];
+      sy = this.cpY[cp] + 1.5;
+      sz = this.cpZ[cp];
+    } else if (this.spawnCount > 0) {
+      // If Doomspire, match player team to spawnTeam
+      let pick = slot % this.spawnCount;
+      if (this.mode === MODE_DOOMSPIRE) {
+        const tm = this.pTeam[slot];
+        for (let k = 0; k < this.spawnCount; k++) {
+          if (this.spawnTeam[k] === tm) {
+            pick = k;
+            break;
+          }
+        }
+      }
+      sx = this.spawnX[pick] + (slot % 3 - 1) * 1.6;
+      sy = this.spawnY[pick] + 1.2;
+      sz = this.spawnZ[pick] + (Math.floor(slot / 3) - 0.5) * 1.6;
+    }
+    this.pPosX[slot] = sx;
+    this.pPosY[slot] = sy;
+    this.pPosZ[slot] = sz;
+    this.pVelX[slot] = 0;
+    this.pVelY[slot] = 0;
+    this.pVelZ[slot] = 0;
+    this.pHp[slot] = this.pMaxHp[slot];
+    this.pAlive[slot] = 1;
+    this.pGrounded[slot] = 0;
+    this.pClimbing[slot] = 0;
+    this.pCoyote[slot] = 0;
+    this.pJumpBuf[slot] = 0;
+    this.pRespawn[slot] = 0;
+    this.pHitFlash[slot] = 0;
+    this.pSquashY[slot] = 1;
+    this.pSwingTimer[slot] = 0;
+    this.pLungeTimer[slot] = 0;
+    this.pLastAttacker[slot] = -1;
+    this.pStandingBrick[slot] = -1;
+    // Auto-equip slot 1 in combat/spleef modes
+    if (this.mode === MODE_SFOTH || this.mode === MODE_DOOMSPIRE || this.mode === MODE_SPLEEF) {
+      this.pToolSlot[slot] = 1;
+    }
+    cb?.onPlayerSpawn?.(slot);
+  }
+
+  public killPlayer(slot: number, attacker: number, cb?: SimCallbacks): void {
+    if (!this.pAlive[slot]) return;
+    this.pAlive[slot] = 0;
+    this.pHp[slot] = 0;
+    this.pRespawn[slot] = 3.0;
+    this.pStandingBrick[slot] = -1;
+
+    // Credit KO if recent attacker
+    const killer = attacker >= 0 ? attacker : (this.simTime - this.pLastHitTime[slot] < 5.0 ? this.pLastAttacker[slot] : -1);
+    if (killer >= 0 && killer !== slot && killer < MAX_PLAYERS) {
+      this.pKos[killer]++;
+      this.pRoundKos[killer]++;
+      cb?.onKillFeed?.(slot, killer);
+    }
+
+    // Elimination rules for survival modes
+    if (this.mode === MODE_DISASTER || this.mode === MODE_SPLEEF) {
+      this.pEliminated[slot] = 1;
+    } else if (this.mode === MODE_DOOMSPIRE) {
+      const tm = this.pTeam[slot];
+      if (tm >= 0 && tm < 4 && !this.teamSpawnAlive[tm]) {
+        this.pEliminated[slot] = 1;
+      }
+    }
+
+    // 6-part R6 brick-scatter death burst
+    const px = this.pPosX[slot];
+    const py = this.pPosY[slot];
+    const pz = this.pPosZ[slot];
+    const parts: Array<[number, number, number, number, number, number]> = [
+      [0, 4.2, 0, 0.55, 0.55, 0.55], // head
+      [0, 2.7, 0, 0.95, 0.95, 0.48], // torso
+      [-1.3, 2.7, 0, 0.45, 0.95, 0.45], // L arm
+      [1.3, 2.7, 0, 0.45, 0.95, 0.45], // R arm
+      [-0.48, 0.95, 0, 0.45, 0.95, 0.45], // L leg
+      [0.48, 0.95, 0, 0.45, 0.95, 0.45], // R leg
+    ];
+    for (let k = 0; k < 6; k++) {
+      const p = parts[k];
+      const ang = this.rand() * Math.PI * 2;
+      const spd = 6 + this.rand() * 10;
+      const col = k === 0 || k === 2 || k === 3 ? BRICK_COLOR.BRIGHT_YELLOW : k === 1 ? BRICK_COLOR.BRIGHT_BLUE : BRICK_COLOR.BRIGHT_GREEN;
+      this.spawnDebris(
+        px + p[0], py + p[1], pz + p[2],
+        Math.cos(ang) * spd, 8 + this.rand() * 10, Math.sin(ang) * spd,
+        p[3], p[4], p[5],
+        col[0], col[1], col[2],
+        MAT_SMOOTH, 5.5
+      );
+    }
+    for (let p = 0; p < 14; p++) {
+      const ang = this.rand() * Math.PI * 2;
+      const spd = 4 + this.rand() * 12;
+      this.spawnParticle(
+        px, py + 2.5, pz,
+        Math.cos(ang) * spd, 4 + this.rand() * 10, Math.sin(ang) * spd,
+        1.0, 0.35, 0.15, 0.45, 0.65
+      );
+    }
+    cb?.onSfx?.(SFX_OOF, px, py, pz);
+    cb?.onPlayerDied?.(slot, killer);
+  }
+
+  public triggerExplosion(
+    ex: number, ey: number, ez: number,
+    radius: number,
+    owner: number,
+    cb?: SimCallbacks
+  ): number {
+    let detached = 0;
+    const r2 = radius * radius;
+    this.cameraTrauma = Math.min(1.0, this.cameraTrauma + 0.45);
+    cb?.onSfx?.(SFX_EXPLOSION, ex, ey, ez);
+
+    // Bright orange/yellow classic explosion burst particles
+    for (let i = 0; i < 24; i++) {
+      const a1 = this.rand() * Math.PI * 2;
+      const a2 = (this.rand() - 0.3) * Math.PI;
+      const spd = 8 + this.rand() * 20;
+      const isCore = i < 10;
+      this.spawnParticle(
+        ex, ey, ez,
+        Math.cos(a1) * Math.cos(a2) * spd,
+        Math.abs(Math.sin(a2)) * spd + 5,
+        Math.sin(a1) * Math.cos(a2) * spd,
+        1.0, isCore ? 0.85 : 0.35, isCore ? 0.2 : 0.08,
+        isCore ? 1.15 : 0.75, 0.55 + this.rand() * 0.35
+      );
+    }
+
+    // Blast destructible bricks loose into rigid-body debris (spatial-hash accelerated)
+    const pad = radius + 6.0;
+    const hitCount = this.querySpatialAABB(ex - pad, ey - pad, ez - pad, ex + pad, ey + pad, ez + pad);
+    for (let q = 0; q < hitCount; q++) {
+      const i = this.queryOut[q];
+      if (!this.bActive[i]) continue;
+      const flags = this.bFlags[i];
+      if (!(flags & (BF_DESTRUCTIBLE | BF_SPLEEF))) continue;
+      const dx = this.bPosX[i] - ex;
+      const dy = this.bPosY[i] - ey;
+      const dz = this.bPosZ[i] - ez;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      const reach = radius + Math.max(this.bHalfX[i], this.bHalfY[i], this.bHalfZ[i]);
+      if (d2 <= reach * reach) {
+        this.setBrickActive(i, 0);
+        cb?.onBrickDestroyed?.(i, owner);
+        detached++;
+        const dist = Math.sqrt(d2) || 0.5;
+        const imp = (1 - Math.min(1, dist / (reach + 1))) * 32 + 9;
+        this.spawnDebris(
+          this.bPosX[i], this.bPosY[i], this.bPosZ[i],
+          (dx / dist) * imp + (this.rand() - 0.5) * 6,
+          Math.max(5, (dy / dist) * imp + 12),
+          (dz / dist) * imp + (this.rand() - 0.5) * 6,
+          this.bHalfX[i], this.bHalfY[i], this.bHalfZ[i],
+          this.bColR[i], this.bColG[i], this.bColB[i],
+          this.bMat[i], 8.0
+        );
+        // Check Doomspire team spawn destruction!
+        if (flags & BF_TEAM_SPAWN) {
+          const tm = this.bParam[i];
+          if (tm >= 0 && tm < 4 && this.teamSpawnAlive[tm]) {
+            this.teamSpawnAlive[tm] = 0;
+            const teamNames = ['Red', 'Blue', 'Yellow', 'Green'];
+            cb?.onAnnouncement?.(`${teamNames[tm]} Tower Spawn Destroyed!`);
+          }
+        }
+      }
+    }
+
+    // Blast nearby players
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      if (!this.pConnected[i] || !this.pAlive[i]) continue;
+      const dx = this.pPosX[i] - ex;
+      const dy = (this.pPosY[i] + 2.2) - ey;
+      const dz = this.pPosZ[i] - ez;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < r2 * 1.15) {
+        const dist = Math.sqrt(d2) || 0.5;
+        const falloff = 1 - Math.min(1, dist / (radius * 1.1));
+        const dmg = i === owner ? falloff * 24 : falloff * 78;
+        this.pVelX[i] += (dx / dist) * falloff * 28;
+        this.pVelY[i] += Math.max(10, falloff * 24);
+        this.pVelZ[i] += (dz / dist) * falloff * 28;
+        this.pHitFlash[i] = 0.2;
+        if (i !== owner && owner >= 0) {
+          this.pLastAttacker[i] = owner;
+          this.pLastHitTime[i] = this.simTime;
+        }
+        if (this.mode !== MODE_HUB) {
+          this.pHp[i] -= dmg;
+          if (this.pHp[i] <= 0) {
+            this.killPlayer(i, owner, cb);
+          }
+        }
+      }
+    }
+    return detached;
+  }
+
+  public usePlayerTool(slot: number, isLunge: boolean, cb?: SimCallbacks): void {
+    if (!this.pAlive[slot] || this.pCooldown[slot] > 0) return;
+    const tool = this.getEquippedToolId(slot);
+    if (tool === TOOL_NONE) return;
+    cb?.onPlayerToolUse?.(slot, tool);
+
+    const px = this.pPosX[slot];
+    const py = this.pPosY[slot];
+    const pz = this.pPosZ[slot];
+    const yaw = this.pYaw[slot];
+    const pitch = clamp(this.pPitch[slot], -1.1, 1.1);
+    const fx = Math.sin(yaw) * Math.cos(pitch);
+    const fy = Math.sin(pitch);
+    const fz = Math.cos(yaw) * Math.cos(pitch);
+
+    if (tool === TOOL_SWORD) {
+      this.pSwingTimer[slot] = 0.28;
+      if (isLunge && this.pLungeTimer[slot] <= 0) {
+        this.pLungeTimer[slot] = 0.55;
+        this.pCooldown[slot] = 0.42;
+        // Classic Linked Sword upward+forward lunge boost!
+        this.pVelX[slot] += Math.sin(yaw) * 20;
+        this.pVelZ[slot] += Math.cos(yaw) * 20;
+        if (!this.pGrounded[slot]) {
+          this.pVelY[slot] = Math.max(this.pVelY[slot], 11);
+        }
+        cb?.onSfx?.(SFX_LUNGE, px, py + 2.5, pz);
+      } else {
+        this.pCooldown[slot] = 0.24;
+        cb?.onSfx?.(SFX_SLASH, px, py + 2.5, pz);
+      }
+      // Melee hitbox check in front of player
+      const reach = isLunge ? 5.6 : 4.4;
+      const dmg = isLunge ? 48 : 26;
+      const hx = px + Math.sin(yaw) * 2.1;
+      const hy = py + 2.4;
+      const hz = pz + Math.cos(yaw) * 2.1;
+      for (let j = 0; j < MAX_PLAYERS; j++) {
+        if (j === slot || !this.pConnected[j] || !this.pAlive[j]) continue;
+        if (this.mode === MODE_DOOMSPIRE && this.pTeam[j] === this.pTeam[slot]) continue;
+        const dx = this.pPosX[j] - hx;
+        const dy = (this.pPosY[j] + 2.2) - hy;
+        const dz = this.pPosZ[j] - hz;
+        if (dx * dx + dy * dy + dz * dz <= reach * reach) {
+          this.pHitFlash[j] = 0.18;
+          this.pLastAttacker[j] = slot;
+          this.pLastHitTime[j] = this.simTime;
+          this.pVelX[j] += Math.sin(yaw) * (isLunge ? 18 : 11);
+          this.pVelY[j] += isLunge ? 11 : 6;
+          this.pVelZ[j] += Math.cos(yaw) * (isLunge ? 18 : 11);
+          this.hitstopTimer = Math.max(this.hitstopTimer, isLunge ? 0.045 : 0.025);
+          for (let k = 0; k < 6; k++) {
+            this.spawnParticle(
+              this.pPosX[j], this.pPosY[j] + 2.6, this.pPosZ[j],
+              (this.rand() - 0.5) * 14, 4 + this.rand() * 8, (this.rand() - 0.5) * 14,
+              1.0, 0.92, 0.35, 0.32, 0.32
+            );
+          }
+          if (this.mode !== MODE_HUB) {
+            this.pHp[j] -= dmg;
+            if (this.pHp[j] <= 0) {
+              this.killPlayer(j, slot, cb);
+            }
+          }
+        }
+      }
+    } else if (tool === TOOL_ROCKET) {
+      this.pCooldown[slot] = 1.15;
+      this.pSwingTimer[slot] = 0.2;
+      const spd = 56;
+      this.spawnProjectile(
+        PROJ_ROCKET, slot,
+        px + fx * 2.2, py + 3.0 + fy * 1.2, pz + fz * 2.2,
+        fx * spd, fy * spd, fz * spd,
+        4.0
+      );
+      cb?.onSfx?.(SFX_ROCKET, px, py + 2.8, pz);
+    } else if (tool === TOOL_SLINGSHOT) {
+      this.pCooldown[slot] = 0.28;
+      this.pSwingTimer[slot] = 0.15;
+      const spd = 62;
+      this.spawnProjectile(
+        PROJ_PELLET, slot,
+        px + fx * 1.8, py + 3.0 + fy * 1.0, pz + fz * 1.8,
+        fx * spd, fy * spd + 6.5, fz * spd,
+        3.0
+      );
+      cb?.onSfx?.(SFX_SLINGSHOT, px, py + 2.8, pz);
+    } else if (tool === TOOL_BOMB) {
+      this.pCooldown[slot] = 2.0;
+      this.pSwingTimer[slot] = 0.2;
+      this.spawnProjectile(
+        PROJ_BOMB, slot,
+        px + fx * 1.8, py + 2.4, pz + fz * 1.8,
+        fx * 16, 11, fz * 16,
+        2.1
+      );
+      cb?.onSfx?.(SFX_SLINGSHOT, px, py + 2.4, pz);
+    } else if (tool === TOOL_SNOWBALL) {
+      this.pCooldown[slot] = 0.25;
+      this.pSwingTimer[slot] = 0.16;
+      const spd = 68;
+      this.spawnProjectile(
+        PROJ_SNOWBALL, slot,
+        px + fx * 1.8, py + 3.0 + fy * 1.0, pz + fz * 1.8,
+        fx * spd, fy * spd + 4.0, fz * spd,
+        2.6
+      );
+      cb?.onSfx?.(SFX_SLINGSHOT, px, py + 2.8, pz);
+    }
+  }
+}
+
+/**
+ * Advances the entire authoritative simulation by fixed dt (e.g., 1/30s).
+ * Strictly zero heap allocations inside this function.
+ */
+export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks): void {
+  world.simTime += dt;
+  world.tick++;
+  world.cameraTrauma = Math.max(0, world.cameraTrauma - dt * 1.8);
+
+  if (world.hitstopTimer > 0) {
+    world.hitstopTimer = Math.max(0, world.hitstopTimer - dt);
+    return;
+  }
+
+  // 1. Update kinematic/moving, vanishing, and spleef bricks
+  const t = world.simTime;
+  for (let i = 0; i < world.brickCount; i++) {
+    if (!world.bActive[i]) {
+      // Vanishing platforms respawn after 2.6s
+      if (world.bFlags[i] & BF_VANISHING) {
+        world.bTimer[i] -= dt;
+        if (world.bTimer[i] <= 0) {
+          world.setBrickActive(i, 1);
+          world.bTimer[i] = 0;
+        }
+      }
+      continue;
+    }
+
+    const flags = world.bFlags[i];
+    if (flags & BF_MOVING) {
+      const oldX = world.bPosX[i];
+      const oldY = world.bPosY[i];
+      const oldZ = world.bPosZ[i];
+      const off = Math.sin(t * world.bMoveFreq[i] + world.bMovePhase[i]) * world.bMoveAmp[i];
+      const axis = world.bMoveAxis[i];
+      if (axis === 1) world.bPosX[i] = world.bInitX[i] + off;
+      else if (axis === 2) world.bPosY[i] = world.bInitY[i] + off;
+      else if (axis === 3) world.bPosZ[i] = world.bInitZ[i] + off;
+      world.bVelX[i] = (world.bPosX[i] - oldX) / dt;
+      world.bVelY[i] = (world.bPosY[i] - oldY) / dt;
+      world.bVelZ[i] = (world.bPosZ[i] - oldZ) / dt;
+    }
+
+    if ((flags & (BF_VANISHING | BF_SPLEEF)) && world.bTimer[i] > 0) {
+      world.bTimer[i] -= dt;
+      if (world.bTimer[i] <= 0) {
+        world.setBrickActive(i, 0);
+        if (flags & BF_VANISHING) {
+          world.bTimer[i] = 2.6; // respawn timer
+        }
+        if (flags & BF_SPLEEF) {
+          // Drop falling Spleef tile into rigid-body debris!
+          world.spawnDebris(
+            world.bPosX[i], world.bPosY[i] - 0.1, world.bPosZ[i],
+            (world.rand() - 0.5) * 2.5, -2.5, (world.rand() - 0.5) * 2.5,
+            world.bHalfX[i], world.bHalfY[i], world.bHalfZ[i],
+            world.bColR[i], world.bColG[i], world.bColB[i],
+            MAT_STUDDED, 2.5
+          );
+          cb?.onSfx?.(SFX_TILE_DROP, world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
+        }
+      }
+    }
+  }
+
+  // 2. Natural Disaster Island active disaster physics
+  if (world.mode === MODE_DISASTER && world.roundPhase === 'active') {
+    stepDisasters(world, dt, cb);
+  }
+
+  // 3. Step all connected players
+  for (let i = 0; i < MAX_PLAYERS; i++) {
+    if (!world.pConnected[i]) continue;
+    if (world.pSpeechTimer[i] > 0) {
+      world.pSpeechTimer[i] = Math.max(0, world.pSpeechTimer[i] - dt);
+    }
+    if (world.pHitFlash[i] > 0) world.pHitFlash[i] = Math.max(0, world.pHitFlash[i] - dt);
+    if (world.pCooldown[i] > 0) world.pCooldown[i] = Math.max(0, world.pCooldown[i] - dt);
+    if (world.pSwingTimer[i] > 0) world.pSwingTimer[i] = Math.max(0, world.pSwingTimer[i] - dt);
+    if (world.pLungeTimer[i] > 0) world.pLungeTimer[i] = Math.max(0, world.pLungeTimer[i] - dt);
+    world.pSquashY[i] += (1.0 - world.pSquashY[i]) * Math.min(1, dt * 14);
+
+    if (!world.pAlive[i]) {
+      if (!world.pEliminated[i]) {
+        world.pRespawn[i] -= dt;
+        if (world.pRespawn[i] <= 0) {
+          world.spawnPlayerAtMapSpawn(i, cb);
+        }
+      }
+      continue;
+    }
+
+    // Regenerate HP slowly in Hub/SFOTH
+    if (world.pHp[i] < world.pMaxHp[i] && world.mode !== MODE_DISASTER) {
+      world.pHp[i] = Math.min(world.pMaxHp[i], world.pHp[i] + dt * 2.5);
+    }
+
+    stepSinglePlayer(world, i, dt, cb);
+  }
+
+  // 4. Step projectiles
+  stepProjectiles(world, dt, cb);
+
+  // 5. Step rigid-body debris pool
+  stepDebris(world, dt, cb);
+
+  // 6. Step particle ring buffer
+  stepParticles(world, dt);
+}
+
+export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: SimCallbacks): void {
+  const btns = world.inButtons[i];
+  const prevBtns = world.inPrevButtons[i];
+  world.inPrevButtons[i] = btns;
+
+  // Reset character (R)
+  if ((btns & BTN_RESET) && !(prevBtns & BTN_RESET)) {
+    world.killPlayer(i, -1, cb);
+    return;
+  }
+
+  // Tool use / lunge
+  if (btns & BTN_LUNGE) {
+    world.usePlayerTool(i, true, cb);
+  } else if (btns & BTN_USE) {
+    world.usePlayerTool(i, false, cb);
+  }
+
+  const mx = world.inMoveX[i];
+  const mz = world.inMoveZ[i];
+  const inputLen = Math.hypot(mx, mz);
+  const normX = inputLen > 1 ? mx / inputLen : mx;
+  const normZ = inputLen > 1 ? mz / inputLen : mz;
+
+  // Update player facing yaw
+  if (btns & BTN_SHIFTLOCK) {
+    world.pYaw[i] = world.inYaw[i];
+  } else if (inputLen > 0.08) {
+    const targetYaw = Math.atan2(normX, normZ);
+    let diff = ((targetYaw - world.pYaw[i] + Math.PI) % (Math.PI * 2)) - Math.PI;
+    if (diff < -Math.PI) diff += Math.PI * 2;
+    world.pYaw[i] += diff * Math.min(1, dt * 16);
+  }
+  world.pPitch[i] = world.inPitch[i];
+
+  // Horizontal acceleration
+  const speed = world.pWalkSpeed[i] > 0 ? world.pWalkSpeed[i] : MOVE_SPEED;
+  const targetVx = normX * speed;
+  const targetVz = normZ * speed;
+  const accel = world.pGrounded[i] ? 22.0 : 10.5;
+  const blend = Math.min(1, dt * accel);
+  world.pVelX[i] += (targetVx - world.pVelX[i]) * blend;
+  world.pVelZ[i] += (targetVz - world.pVelZ[i]) * blend;
+
+  // Coyote time & Jump buffer + Hold Space auto-hop
+  if (world.pGrounded[i] || world.pClimbing[i]) {
+    world.pCoyote[i] = 0.11;
+  } else if (world.pCoyote[i] > 0) {
+    world.pCoyote[i] = Math.max(0, world.pCoyote[i] - dt);
+  }
+
+  if (btns & BTN_JUMP) {
+    world.pJumpBuf[i] = 0.12;
+  } else if (world.pJumpBuf[i] > 0) {
+    world.pJumpBuf[i] = Math.max(0, world.pJumpBuf[i] - dt);
+  }
+
+  if (world.pJumpBuf[i] > 0 && world.pCoyote[i] > 0) {
+    world.pVelY[i] = world.pJumpPower[i] > 0 ? world.pJumpPower[i] : JUMP_VEL;
+    world.pGrounded[i] = 0;
+    world.pClimbing[i] = 0;
+    world.pCoyote[i] = 0;
+    world.pJumpBuf[i] = 0;
+    world.pSquashY[i] = 1.18;
+    cb?.onSfx?.(SFX_JUMP, world.pPosX[i], world.pPosY[i], world.pPosZ[i]);
+  }
+
+  // Gravity (suspended while climbing truss)
+  if (world.pClimbing[i]) {
+    world.pVelY[i] = inputLen > 0.1 ? 13.0 : 0.0;
+  } else {
+    world.pVelY[i] -= world.gravity * dt;
+    if (world.pVelY[i] < -80) world.pVelY[i] = -80;
+  }
+
+  // Integrate & resolve axis-separated AABB collisions
+  let px = world.pPosX[i];
+  let py = world.pPosY[i];
+  let pz = world.pPosZ[i];
+  const wasGrounded = world.pGrounded[i] !== 0;
+
+  // Carry by moving platform BEFORE horizontal/vertical collision (using brick stood on last tick)
+  const prevStand = world.pStandingBrick[i];
+  if (prevStand >= 0 && prevStand < world.brickCount && world.bActive[prevStand] && (world.bFlags[prevStand] & BF_MOVING)) {
+    px += world.bVelX[prevStand] * dt;
+    py += world.bVelY[prevStand] * dt;
+    pz += world.bVelZ[prevStand] * dt;
+  }
+
+  world.pGrounded[i] = 0;
+  world.pClimbing[i] = 0;
+  world.pStandingBrick[i] = -1;
+
+  // Query spatial hash broadphase once for swept player AABB (zero allocations!)
+  const dxStep = world.pVelX[i] * dt;
+  const dyStep = world.pVelY[i] * dt;
+  const dzStep = world.pVelZ[i] * dt;
+  const qMinX = Math.min(px, px + dxStep) - PLAYER_HALF_W - 0.5;
+  const qMaxX = Math.max(px, px + dxStep) + PLAYER_HALF_W + 0.5;
+  const qMinY = Math.min(py, py + dyStep) - 0.5;
+  const qMaxY = Math.max(py, py + dyStep) + PLAYER_HEIGHT + 1.5;
+  const qMinZ = Math.min(pz, pz + dzStep) - PLAYER_HALF_W - 0.5;
+  const qMaxZ = Math.max(pz, pz + dzStep) + PLAYER_HALF_W + 0.5;
+  const candCount = world.querySpatialAABB(qMinX, qMinY, qMinZ, qMaxX, qMaxY, qMaxZ);
+  const cands = world.queryOut;
+
+  // X Axis
+  px += dxStep;
+  for (let c = 0; c < candCount; c++) {
+    const b = cands[c];
+    if (!world.bActive[b]) continue;
+    const flags = world.bFlags[b];
+    if (!(flags & (BF_SOLID | BF_TRUSS))) continue;
+    if (!overlapPlayerBrick(px, py, pz, world, b)) continue;
+    if (flags & BF_TRUSS) {
+      world.pClimbing[i] = 1;
+      continue;
+    }
+    const topY = world.bPosY[b] + world.bHalfY[b];
+    if (topY <= py + 0.04) continue;
+    if (topY - py <= 1.15 && world.pVelY[i] <= 2) {
+      py = topY + 0.002;
+      continue;
+    }
+    const penLeft = (px + PLAYER_HALF_W) - (world.bPosX[b] - world.bHalfX[b]);
+    const penRight = (world.bPosX[b] + world.bHalfX[b]) - (px - PLAYER_HALF_W);
+    if (penLeft < penRight) {
+      px = world.bPosX[b] - world.bHalfX[b] - PLAYER_HALF_W - 0.002;
+      if (world.pVelX[i] > 0) world.pVelX[i] = 0;
+    } else {
+      px = world.bPosX[b] + world.bHalfX[b] + PLAYER_HALF_W + 0.002;
+      if (world.pVelX[i] < 0) world.pVelX[i] = 0;
+    }
+  }
+
+  // Z Axis
+  pz += dzStep;
+  for (let c = 0; c < candCount; c++) {
+    const b = cands[c];
+    if (!world.bActive[b]) continue;
+    const flags = world.bFlags[b];
+    if (!(flags & (BF_SOLID | BF_TRUSS))) continue;
+    if (!overlapPlayerBrick(px, py, pz, world, b)) continue;
+    if (flags & BF_TRUSS) {
+      world.pClimbing[i] = 1;
+      continue;
+    }
+    const topY = world.bPosY[b] + world.bHalfY[b];
+    if (topY <= py + 0.04) continue;
+    if (topY - py <= 1.15 && world.pVelY[i] <= 2) {
+      py = topY + 0.002;
+      continue;
+    }
+    const penBack = (pz + PLAYER_HALF_W) - (world.bPosZ[b] - world.bHalfZ[b]);
+    const penFront = (world.bPosZ[b] + world.bHalfZ[b]) - (pz - PLAYER_HALF_W);
+    if (penBack < penFront) {
+      pz = world.bPosZ[b] - world.bHalfZ[b] - PLAYER_HALF_W - 0.002;
+      if (world.pVelZ[i] > 0) world.pVelZ[i] = 0;
+    } else {
+      pz = world.bPosZ[b] + world.bHalfZ[b] + PLAYER_HALF_W + 0.002;
+      if (world.pVelZ[i] < 0) world.pVelZ[i] = 0;
+    }
+  }
+
+  // Y Axis
+  py += dyStep;
+  let stoodBrick = -1;
+  for (let c = 0; c < candCount; c++) {
+    const b = cands[c];
+    if (!world.bActive[b]) continue;
+    const flags = world.bFlags[b];
+    if (!(flags & BF_SOLID)) continue;
+    if (!overlapPlayerBrick(px, py, pz, world, b)) continue;
+    if (world.pVelY[i] <= 0) {
+      py = world.bPosY[b] + world.bHalfY[b] + 0.002;
+      if (!wasGrounded && world.pVelY[i] < -14) {
+        world.pSquashY[i] = 0.80;
+      }
+      world.pVelY[i] = 0;
+      world.pGrounded[i] = 1;
+      stoodBrick = b;
+    } else {
+      py = world.bPosY[b] - world.bHalfY[b] - PLAYER_HEIGHT - 0.002;
+      world.pVelY[i] = 0;
+    }
+  }
+
+  // Record stood brick & trigger special brick interactions
+  world.pStandingBrick[i] = stoodBrick;
+  if (stoodBrick >= 0) {
+    const sf = world.bFlags[stoodBrick];
+    if (sf & BF_BOUNCE) {
+      world.pVelY[i] = BOUNCE_VEL;
+      world.pGrounded[i] = 0;
+      world.pStandingBrick[i] = -1;
+      world.pSquashY[i] = 1.28;
+      cb?.onSfx?.(SFX_BOUNCE, px, py, pz);
+    }
+    if ((sf & BF_VANISHING) && world.bTimer[stoodBrick] <= 0) {
+      world.bTimer[stoodBrick] = 0.65;
+    }
+    if ((sf & BF_SPLEEF) && world.bTimer[stoodBrick] <= 0 && world.roundPhase === 'active') {
+      world.bTimer[stoodBrick] = 0.36;
+    }
+    if (sf & BF_CHECKPOINT) {
+      const cp = world.bParam[stoodBrick];
+      if (cp > world.pCheckpoint[i]) {
+        world.pCheckpoint[i] = cp;
+        cb?.onSfx?.(SFX_CHECKPOINT, px, py, pz);
+      }
+    }
+    if ((sf & BF_FINISH) && world.mode === MODE_OBBY && world.roundPhase === 'active') {
+      world.winnerSlot = i;
+      world.pWins[i]++;
+      world.roundPhase = 'ended';
+      world.roundTimer = 5.5;
+      world.winnerText = `${world.pNames[i]} finished the Obby first!`;
+      cb?.onSfx?.(SFX_CHIME, px, py, pz);
+      cb?.onRoundEnd?.(world.pNames[i], world.mode);
+    }
+  }
+
+  // Check trigger volumes (kill bricks, portals, truss proximity, and scripted tagged brick touches)
+  for (let c = 0; c < candCount; c++) {
+    const b = cands[c];
+    if (!world.bActive[b]) continue;
+    const flags = world.bFlags[b];
+    const hasTag = world.bTagIdx[b] !== 0;
+    if (!(flags & (BF_KILL | BF_PORTAL | BF_TRUSS)) && !hasTag) continue;
+    if (!overlapPlayerBrickExpanded(px, py, pz, world, b, 0.22)) continue;
+    if (hasTag) {
+      cb?.onBrickTouch?.(i, b);
+    }
+    if (flags & BF_TRUSS) {
+      world.pClimbing[i] = 1;
+    }
+    if (flags & BF_KILL) {
+      world.pPosX[i] = px; world.pPosY[i] = py; world.pPosZ[i] = pz;
+      world.killPlayer(i, -1, cb);
+      return;
+    }
+    if ((flags & BF_PORTAL) && world.mode === MODE_HUB && !world.pIsBot[i]) {
+      const target = world.bParam[b];
+      if (target >= 1 && target <= 5) {
+        cb?.onPortalEnter?.(target, i);
+      }
+    }
+  }
+
+  // Acid flood / scripted hazard fluid
+  if ((world.hazardFluidActive || (world.mode === MODE_DISASTER && world.disasterType === DISASTER_ACID)) && py < world.acidLevel - 0.3) {
+    world.pHp[i] -= dt * 55;
+    world.pHitFlash[i] = 0.15;
+    if (world.pHp[i] <= 0) {
+      world.pPosX[i] = px; world.pPosY[i] = py; world.pPosZ[i] = pz;
+      world.killPlayer(i, -1, cb);
+      return;
+    }
+  }
+
+  // Void fall death
+  if (py < world.killPlaneY) {
+    world.pPosX[i] = px; world.pPosY[i] = py; world.pPosZ[i] = pz;
+    world.killPlayer(i, -1, cb);
+    return;
+  }
+
+  // Gait-synced walk cycle animation phase
+  const horizSpd = Math.hypot(world.pVelX[i], world.pVelZ[i]);
+  if (world.pGrounded[i] && horizSpd > 0.6) {
+    world.pAnimPhase[i] += horizSpd * dt * 0.58;
+  } else if (world.pClimbing[i] && Math.abs(world.pVelY[i]) > 0.5) {
+    world.pAnimPhase[i] += Math.abs(world.pVelY[i]) * dt * 0.75;
+  }
+
+  world.pPosX[i] = px;
+  world.pPosY[i] = py;
+  world.pPosZ[i] = pz;
+}
+
+function overlapPlayerBrick(px: number, py: number, pz: number, w: WorldState, b: number): boolean {
+  const bx = w.bPosX[b], by = w.bPosY[b], bz = w.bPosZ[b];
+  const hx = w.bHalfX[b], hy = w.bHalfY[b], hz = w.bHalfZ[b];
+  return (
+    px + PLAYER_HALF_W > bx - hx &&
+    px - PLAYER_HALF_W < bx + hx &&
+    pz + PLAYER_HALF_W > bz - hz &&
+    pz - PLAYER_HALF_W < bz + hz &&
+    py + PLAYER_HEIGHT > by - hy &&
+    py < by + hy
+  );
+}
+
+function overlapPlayerBrickExpanded(
+  px: number, py: number, pz: number,
+  w: WorldState, b: number, pad: number
+): boolean {
+  const bx = w.bPosX[b], by = w.bPosY[b], bz = w.bPosZ[b];
+  const hx = w.bHalfX[b] + pad, hy = w.bHalfY[b] + pad, hz = w.bHalfZ[b] + pad;
+  return (
+    px + PLAYER_HALF_W > bx - hx &&
+    px - PLAYER_HALF_W < bx + hx &&
+    pz + PLAYER_HALF_W > bz - hz &&
+    pz - PLAYER_HALF_W < bz + hz &&
+    py + PLAYER_HEIGHT > by - hy &&
+    py < by + hy
+  );
+}
+
+function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void {
+  for (let i = 0; i < MAX_PROJECTILES; i++) {
+    if (!world.prActive[i]) continue;
+    const type = world.prType[i];
+    world.prTimer[i] -= dt;
+    if (world.prTimer[i] <= 0) {
+      if (type === PROJ_BOMB || type === PROJ_ROCKET) {
+        world.triggerExplosion(
+          world.prPosX[i], world.prPosY[i], world.prPosZ[i],
+          type === PROJ_BOMB ? 10.5 : 7.5,
+          world.prOwner[i], cb
+        );
+      }
+      world.prActive[i] = 0;
+      continue;
+    }
+
+    // Gravity for ballistic projectiles
+    if (type === PROJ_PELLET || type === PROJ_BOMB || type === PROJ_SNOWBALL) {
+      world.prVelY[i] -= GRAVITY * (type === PROJ_BOMB ? 0.7 : 0.45) * dt;
+    } else if (type === PROJ_METEOR) {
+      world.prVelY[i] -= 18 * dt;
+    }
+
+    const nx = world.prPosX[i] + world.prVelX[i] * dt;
+    const ny = world.prPosY[i] + world.prVelY[i] * dt;
+    const nz = world.prPosZ[i] + world.prVelZ[i] * dt;
+
+    // Rocket & meteor smoke trail
+    if ((type === PROJ_ROCKET || type === PROJ_METEOR) && (world.tick & 1) === 0) {
+      world.spawnParticle(
+        nx, ny, nz,
+        (world.rand() - 0.5) * 2, 1.5, (world.rand() - 0.5) * 2,
+        type === PROJ_METEOR ? 1.0 : 0.85,
+        type === PROJ_METEOR ? 0.45 : 0.85,
+        type === PROJ_METEOR ? 0.1 : 0.85,
+        type === PROJ_METEOR ? 0.9 : 0.42, 0.35
+      );
+    }
+
+    // Brick hit check (spatial-hash accelerated)
+    let hitBrick = -1;
+    const pCands = world.querySpatialAABB(nx - 0.8, ny - 0.8, nz - 0.8, nx + 0.8, ny + 0.8, nz + 0.8);
+    for (let c = 0; c < pCands; c++) {
+      const b = world.queryOut[c];
+      if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID)) continue;
+      if (
+        Math.abs(nx - world.bPosX[b]) <= world.bHalfX[b] + 0.55 &&
+        Math.abs(ny - world.bPosY[b]) <= world.bHalfY[b] + 0.55 &&
+        Math.abs(nz - world.bPosZ[b]) <= world.bHalfZ[b] + 0.55
+      ) {
+        hitBrick = b;
+        break;
+      }
+    }
+
+    // Player hit check
+    let hitPlayer = -1;
+    const owner = world.prOwner[i];
+    for (let p = 0; p < MAX_PLAYERS; p++) {
+      if (p === owner || !world.pConnected[p] || !world.pAlive[p]) continue;
+      if (
+        Math.abs(nx - world.pPosX[p]) <= 1.25 &&
+        ny >= world.pPosY[p] && ny <= world.pPosY[p] + PLAYER_HEIGHT &&
+        Math.abs(nz - world.pPosZ[p]) <= 1.25
+      ) {
+        hitPlayer = p;
+        break;
+      }
+    }
+
+    if (hitBrick >= 0 || hitPlayer >= 0) {
+      if (type === PROJ_BOMB) {
+        // Timebomb bounces & stays ticking
+        world.prVelY[i] = Math.abs(world.prVelY[i]) * 0.45;
+        world.prVelX[i] *= 0.6;
+        world.prVelZ[i] *= 0.6;
+        continue;
+      }
+      if (type === PROJ_ROCKET || type === PROJ_METEOR) {
+        world.triggerExplosion(nx, ny, nz, type === PROJ_METEOR ? 9.0 : 8.0, owner, cb);
+      } else if (type === PROJ_SNOWBALL) {
+        if (hitBrick >= 0 && (world.bFlags[hitBrick] & BF_SPLEEF)) {
+          world.bTimer[hitBrick] = 0.05; // break tile almost immediately!
+        }
+        if (hitPlayer >= 0) {
+          world.pVelX[hitPlayer] += world.prVelX[i] * 0.25;
+          world.pVelY[hitPlayer] += 6.0;
+          world.pVelZ[hitPlayer] += world.prVelZ[i] * 0.25;
+          world.pHitFlash[hitPlayer] = 0.14;
+        }
+      } else if (type === PROJ_PELLET) {
+        if (hitPlayer >= 0) {
+          world.pHitFlash[hitPlayer] = 0.14;
+          world.pLastAttacker[hitPlayer] = owner;
+          world.pLastHitTime[hitPlayer] = world.simTime;
+          if (world.mode !== MODE_HUB) {
+            world.pHp[hitPlayer] -= 18;
+            if (world.pHp[hitPlayer] <= 0) world.killPlayer(hitPlayer, owner, cb);
+          }
+        } else if (hitBrick >= 0 && (world.bFlags[hitBrick] & BF_DESTRUCTIBLE)) {
+          // Slingshot chips single destructible brick loose
+          world.setBrickActive(hitBrick, 0);
+          cb?.onBrickDestroyed?.(hitBrick, owner);
+          world.spawnDebris(
+            world.bPosX[hitBrick], world.bPosY[hitBrick], world.bPosZ[hitBrick],
+            world.prVelX[i] * 0.2, 6, world.prVelZ[i] * 0.2,
+            world.bHalfX[hitBrick], world.bHalfY[hitBrick], world.bHalfZ[hitBrick],
+            world.bColR[hitBrick], world.bColG[hitBrick], world.bColB[hitBrick],
+            world.bMat[hitBrick], 6.0
+          );
+        }
+      }
+      world.prActive[i] = 0;
+      continue;
+    }
+
+    world.prPosX[i] = nx;
+    world.prPosY[i] = ny;
+    world.prPosZ[i] = nz;
+    if (ny < VOID_Y - 10) world.prActive[i] = 0;
+  }
+}
+
+function stepDebris(world: WorldState, dt: number, cb?: SimCallbacks): void {
+  let active = 0;
+  for (let i = 0; i < MAX_DEBRIS; i++) {
+    if (!world.dActive[i]) continue;
+    world.dLife[i] -= dt;
+    if (world.dLife[i] <= 0 || world.dPosY[i] < VOID_Y - 12) {
+      world.dActive[i] = 0;
+      continue;
+    }
+    active++;
+
+    world.dVelY[i] -= GRAVITY * 0.92 * dt;
+    const nx = world.dPosX[i] + world.dVelX[i] * dt;
+    let ny = world.dPosY[i] + world.dVelY[i] * dt;
+    const nz = world.dPosZ[i] + world.dVelZ[i] * dt;
+
+    // Fast ground plane / major platform bounce check (first 16 base bricks or y=0 in Hub/Island)
+    const minExtent = world.dHalfY[i];
+    if (world.mode === MODE_HUB && ny - minExtent < 0 && Math.abs(nx) < 70 && Math.abs(nz) < 70) {
+      ny = minExtent;
+      if (world.dVelY[i] < -5) {
+        cb?.onSfx?.(SFX_CLATTER, nx, ny, nz);
+      }
+      world.dVelY[i] = -world.dVelY[i] * 0.36;
+      world.dVelX[i] *= 0.78;
+      world.dVelZ[i] *= 0.78;
+      world.dAngX[i] *= 0.75;
+      world.dAngY[i] *= 0.75;
+      world.dAngZ[i] *= 0.75;
+    } else if (world.mode === MODE_DISASTER && ny - minExtent < 0 && Math.hypot(nx, nz) < 34) {
+      ny = minExtent;
+      if (world.dVelY[i] < -6) cb?.onSfx?.(SFX_CLATTER, nx, ny, nz);
+      world.dVelY[i] = -world.dVelY[i] * 0.34;
+      world.dVelX[i] *= 0.76;
+      world.dVelZ[i] *= 0.76;
+    } else if (world.mode === MODE_DOOMSPIRE && ny - minExtent < 0 && Math.abs(nx) < 12 && Math.abs(nz) < 12) {
+      ny = minExtent;
+      world.dVelY[i] = -world.dVelY[i] * 0.35;
+      world.dVelX[i] *= 0.78;
+      world.dVelZ[i] *= 0.78;
+    }
+
+    world.dPosX[i] = nx;
+    world.dPosY[i] = ny;
+    world.dPosZ[i] = nz;
+    quatIntegrate(world.dQuat, i * 4, world.dAngX[i], world.dAngY[i], world.dAngZ[i], dt);
+  }
+  world.debrisActiveCount = active;
+}
+
+function stepParticles(world: WorldState, dt: number): void {
+  for (let i = 0; i < MAX_PARTICLES; i++) {
+    if (!world.ptActive[i]) continue;
+    world.ptLife[i] -= dt;
+    if (world.ptLife[i] <= 0) {
+      world.ptActive[i] = 0;
+      continue;
+    }
+    world.ptVelY[i] -= 12 * dt;
+    world.ptPosX[i] += world.ptVelX[i] * dt;
+    world.ptPosY[i] += world.ptVelY[i] * dt;
+    world.ptPosZ[i] += world.ptVelZ[i] * dt;
+  }
+}
+
+function stepDisasters(world: WorldState, dt: number, cb?: SimCallbacks): void {
+  world.disasterTimer += dt;
+  const d = world.disasterType;
+  world.quakeIntensity = 0;
+
+  if (d === DISASTER_METEOR) {
+    if (world.disasterTimer >= 0.75) {
+      world.disasterTimer = 0;
+      const tx = (world.rand() - 0.5) * 44;
+      const tz = (world.rand() - 0.5) * 44;
+      world.spawnProjectile(
+        PROJ_METEOR, -1,
+        tx + 18, 56, tz - 12,
+        -12, -32, 8,
+        5.0
+      );
+    }
+  } else if (d === DISASTER_ACID) {
+    world.acidLevel = Math.min(11.5, world.acidLevel + dt * 0.65);
+  } else if (d === DISASTER_TORNADO) {
+    const a = world.simTime * 0.65;
+    const rad = 14 + Math.sin(world.simTime * 0.4) * 9;
+    world.tornadoX = Math.cos(a) * rad;
+    world.tornadoZ = Math.sin(a) * rad;
+    // Tornado funnel particles
+    for (let k = 0; k < 2; k++) {
+      const h = world.rand() * 28;
+      const r = 2.0 + h * 0.25;
+      const pa = world.simTime * 8 + h * 0.6 + k * 3.14;
+      world.spawnParticle(
+        world.tornadoX + Math.cos(pa) * r,
+        h + 0.5,
+        world.tornadoZ + Math.sin(pa) * r,
+        -Math.sin(pa) * 8, 6, Math.cos(pa) * 8,
+        0.58, 0.64, 0.70, 0.9 + h * 0.04, 0.45
+      );
+    }
+    // Pull players & rip nearby destructible bricks!
+    for (let p = 0; p < MAX_PLAYERS; p++) {
+      if (!world.pConnected[p] || !world.pAlive[p]) continue;
+      const dx = world.tornadoX - world.pPosX[p];
+      const dz = world.tornadoZ - world.pPosZ[p];
+      const dist = Math.hypot(dx, dz);
+      if (dist < 15) {
+        const str = (1 - dist / 15) * 32;
+        world.pVelX[p] += ((dx / (dist || 1)) * str - (dz / (dist || 1)) * str * 0.7) * dt;
+        world.pVelZ[p] += ((dz / (dist || 1)) * str + (dx / (dist || 1)) * str * 0.7) * dt;
+        world.pVelY[p] += str * 0.95 * dt;
+      }
+    }
+    if (world.disasterTimer > 0.35) {
+      world.disasterTimer = 0;
+      for (let b = 0; b < world.brickCount; b++) {
+        if (!world.bActive[b] || !(world.bFlags[b] & BF_DESTRUCTIBLE)) continue;
+        const dist = Math.hypot(world.bPosX[b] - world.tornadoX, world.bPosZ[b] - world.tornadoZ);
+        if (dist < 9.5) {
+          world.setBrickActive(b, 0);
+          world.spawnDebris(
+            world.bPosX[b], world.bPosY[b], world.bPosZ[b],
+            (world.rand() - 0.5) * 14, 18 + world.rand() * 14, (world.rand() - 0.5) * 14,
+            world.bHalfX[b], world.bHalfY[b], world.bHalfZ[b],
+            world.bColR[b], world.bColG[b], world.bColB[b],
+            world.bMat[b], 6.5
+          );
+          break;
+        }
+      }
+    }
+  } else if (d === DISASTER_EARTHQUAKE) {
+    world.quakeIntensity = 0.35;
+    world.cameraTrauma = Math.max(world.cameraTrauma, 0.25);
+    if (world.disasterTimer > 0.45) {
+      world.disasterTimer = 0;
+      // Shake players slightly & detach random building brick
+      for (let p = 0; p < MAX_PLAYERS; p++) {
+        if (!world.pConnected[p] || !world.pAlive[p] || !world.pGrounded[p]) continue;
+        world.pVelX[p] += (world.rand() - 0.5) * 10;
+        world.pVelZ[p] += (world.rand() - 0.5) * 10;
+      }
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const b = Math.floor(world.rand() * world.brickCount);
+        if (world.bActive[b] && (world.bFlags[b] & BF_DESTRUCTIBLE)) {
+          world.setBrickActive(b, 0);
+          world.spawnDebris(
+            world.bPosX[b], world.bPosY[b], world.bPosZ[b],
+            (world.rand() - 0.5) * 8, 4, (world.rand() - 0.5) * 8,
+            world.bHalfX[b], world.bHalfY[b], world.bHalfZ[b],
+            world.bColR[b], world.bColG[b], world.bColB[b],
+            world.bMat[b], 6.0
+          );
+          cb?.onSfx?.(SFX_CLATTER, world.bPosX[b], world.bPosY[b], world.bPosZ[b]);
+          break;
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Evaluates win conditions and round timers (Host-authoritative).
+ * Returns next mode ID (> -1) when a transition should occur, or -1 otherwise.
+ */
+export function stepRoundLogic(world: WorldState, dt: number, cb?: SimCallbacks): number {
+  world.roundTimer -= dt;
+
+  if (world.mode === MODE_HUB) {
+    if (world.standalonePlace) {
+      if (world.roundTimer <= 0) world.roundTimer = 60;
+      return -1;
+    }
+    if (world.roundTimer <= 0) {
+      const m = world.nextMode;
+      world.roundCycleIndex = (world.roundCycleIndex + 1) % 5;
+      world.nextMode = 1 + world.roundCycleIndex;
+      return m;
+    }
+    return -1;
+  }
+
+  if (world.roundPhase === 'ended') {
+    if (world.roundTimer <= 0) {
+      return world.standalonePlace ? world.mode : MODE_HUB;
+    }
+    return -1;
+  }
+
+  // Active minigame checks
+  let aliveCount = 0;
+  let lastAlive = -1;
+  let totalConnected = 0;
+  for (let i = 0; i < MAX_PLAYERS; i++) {
+    if (!world.pConnected[i]) continue;
+    totalConnected++;
+    if (!world.pEliminated[i]) {
+      aliveCount++;
+      lastAlive = i;
+    }
+  }
+
+  // Last-player-standing checks for Spleef & Natural Disaster
+  if ((world.mode === MODE_SPLEEF || world.mode === MODE_DISASTER) && totalConnected > 1 && aliveCount <= 1) {
+    world.roundPhase = 'ended';
+    world.roundTimer = 5.0;
+    if (lastAlive >= 0) {
+      world.winnerSlot = lastAlive;
+      world.pWins[lastAlive]++;
+      world.winnerText = `${world.pNames[lastAlive]} survived and won!`;
+      cb?.onRoundEnd?.(world.pNames[lastAlive], world.mode);
+    } else {
+      world.winnerSlot = -1;
+      world.winnerText = 'No survivors this round!';
+      cb?.onRoundEnd?.('Nobody', world.mode);
+    }
+    cb?.onSfx?.(SFX_CHIME, 0, 10, 0);
+    return -1;
+  }
+
+  // Doomspire: check if <= 1 team spawn remains alive
+  if (world.mode === MODE_DOOMSPIRE) {
+    let aliveTeams = 0;
+    let winningTeam = -1;
+    for (let t = 0; t < 4; t++) {
+      if (world.teamSpawnAlive[t]) {
+        aliveTeams++;
+        winningTeam = t;
+      }
+    }
+    if (aliveTeams <= 1) {
+      const tNames = ['Red', 'Blue', 'Yellow', 'Green'];
+      world.roundPhase = 'ended';
+      world.roundTimer = 5.5;
+      if (winningTeam >= 0) {
+        for (let i = 0; i < MAX_PLAYERS; i++) {
+          if (world.pConnected[i] && world.pTeam[i] === winningTeam) {
+            world.pWins[i]++;
+            world.winnerSlot = i;
+          }
+        }
+        world.winnerText = `${tNames[winningTeam]} Team conquered Doomspire!`;
+        cb?.onRoundEnd?.(`${tNames[winningTeam]} Team`, world.mode);
+      } else {
+        world.winnerText = 'All towers collapsed!';
+        cb?.onRoundEnd?.('Draw', world.mode);
+      }
+      cb?.onSfx?.(SFX_CHIME, 0, 10, 0);
+      return -1;
+    }
+  }
+
+  // Timer expiry resolution
+  if (world.roundTimer <= 0) {
+    world.roundPhase = 'ended';
+    world.roundTimer = 5.0;
+    if (world.mode === MODE_SFOTH) {
+      let best = 0;
+      let bestK = -1;
+      for (let i = 0; i < MAX_PLAYERS; i++) {
+        if (!world.pConnected[i]) continue;
+        if (world.pRoundKos[i] > bestK) {
+          bestK = world.pRoundKos[i];
+          best = i;
+        }
+      }
+      world.winnerSlot = best;
+      world.pWins[best]++;
+      world.winnerText = `${world.pNames[best]} rules SFOTH (${bestK} KOs)!`;
+      cb?.onRoundEnd?.(world.pNames[best], world.mode);
+    } else if (world.mode === MODE_DISASTER) {
+      let winners = 0;
+      let firstWin = -1;
+      for (let i = 0; i < MAX_PLAYERS; i++) {
+        if (world.pConnected[i] && !world.pEliminated[i]) {
+          world.pWins[i]++;
+          winners++;
+          if (firstWin < 0) firstWin = i;
+        }
+      }
+      world.winnerSlot = firstWin;
+      world.winnerText = winners > 0 ? `${winners} Survivor${winners > 1 ? 's' : ''} beat the disaster!` : 'Island wiped out!';
+      cb?.onRoundEnd?.(firstWin >= 0 ? world.pNames[firstWin] : 'Nobody', world.mode);
+    } else {
+      // Top scorer fallback for Obby / Doomspire / Spleef timeout
+      let best = lastAlive >= 0 ? lastAlive : 0;
+      if (world.mode === MODE_OBBY) {
+        let bestCp = -2;
+        for (let i = 0; i < MAX_PLAYERS; i++) {
+          if (world.pConnected[i] && world.pCheckpoint[i] > bestCp) {
+            bestCp = world.pCheckpoint[i];
+            best = i;
+          }
+        }
+      }
+      world.winnerSlot = best;
+      world.pWins[best]++;
+      world.winnerText = `${world.pNames[best]} wins the round!`;
+      cb?.onRoundEnd?.(world.pNames[best], world.mode);
+    }
+    cb?.onSfx?.(SFX_CHIME, 0, 10, 0);
+  }
+
+  return -1;
+}

@@ -1,0 +1,926 @@
+// Unified Online Platform / Offline Sandbox Client for Roadblocks.
+// Enforces crystal-clear Online vs. Offline mode separation, isolated storage namespaces,
+// packed 12,000-brick Place publishing, and 1-click Offline-to-Online Studio draft import.
+
+import {
+  packBricks,
+  unpackBricks,
+  type PublishedPlaceRecord,
+  type PublishedPlaceSummary,
+  type CustomCatalogItem,
+  type UserPublicSummary,
+  type FeedPostRecord,
+  type NotificationRecord,
+  type GuestbookRecord,
+  type HighScoreRecord,
+  type ItemCommentRecord,
+  type LiveWsServerInfo,
+  type SerializedBrick,
+  type BlockScriptDoc,
+  type StudioCameraPose,
+} from '../../server/types';
+import {
+  type AvatarConfig,
+  HAT_DEFS,
+  FACE_DEFS,
+  TSHIRT_DEFS,
+  BUNDLE_DEFS,
+} from '../engine/avatar';
+import { store, getOrCreateDefaultPlayerName } from './store';
+
+export type AppMode = 'unset' | 'online' | 'offline';
+export type ConnectionMode = 'connecting' | 'online' | 'offline';
+
+export interface OnlineUserSelf {
+  id: string;
+  username: string;
+  isOfficial?: boolean;
+  createdAt: number;
+  tix: number;
+  roadbux: number;
+  bio: string;
+  statusBlurb: string;
+  avatar: AvatarConfig;
+  customTShirtId: string | null;
+  customTShirtPixels: number[] | null;
+  ownedHats: number[];
+  ownedFaces: number[];
+  ownedTShirts: number[];
+  ownedCustomTShirts: string[];
+  badges: Record<string, boolean>;
+  favorites: string[];
+  votes: Record<string, 'up' | 'down'>;
+  stats: {
+    totalWins: number;
+    totalKos: number;
+    roundsPlayed: number;
+    obbyBestSec: number | null;
+    visitsByPlace: Record<string, number>;
+    recentlyPlayed: string[];
+  };
+}
+
+export interface FriendsData {
+  friends: UserPublicSummary[];
+  incoming: Array<{ requestId: string; user: UserPublicSummary }>;
+  outgoing: Array<{ requestId: string; user: UserPublicSummary }>;
+}
+
+const APP_MODE_KEY = 'roadblocks_app_mode_v1';
+const ONLINE_TOKEN_KEY = 'roadblocks_online_token_v1';
+const ONLINE_SERVER_URL_KEY = 'roadblocks_online_server_url_v1';
+const OFFLINE_PLACES_KEY = 'roadblocks_offline_places_v1';
+const OFFLINE_TSHIRTS_KEY = 'roadblocks_offline_tshirts_v1';
+
+type Listener = () => void;
+type BinaryHandler = (ab: ArrayBuffer) => void;
+type RoomEventHandler = (ev: Record<string, unknown>) => void;
+
+export class PlatformClient {
+  public appMode: AppMode = 'unset';
+  public mode: ConnectionMode = 'offline';
+  public serverUrl = '';
+  public token: string | null = null;
+  public currentUser: OnlineUserSelf | null = null;
+  public guestName: string;
+  public dailyStipendBanner = false;
+  public lastConnectError = '';
+
+  // Online-only synced state
+  public wsServers: LiveWsServerInfo[] = [];
+  public communityPlaces: PublishedPlaceSummary[] = [];
+  public officialCounters: Record<string, { visits: number; likes: number; dislikes: number; favorites: number }> = {};
+  public customCatalog: CustomCatalogItem[] = [];
+  public catalogSales: Record<string, number> = {};
+  public feed: FeedPostRecord[] = [];
+  public friendsData: FriendsData = { friends: [], incoming: [], outgoing: [] };
+  public notifications: NotificationRecord[] = [];
+  public unreadNotifications = 0;
+
+  // Offline-only isolated state (never mixed into Online state unless explicitly imported!)
+  public offlinePlaces: PublishedPlaceRecord[] = [];
+  public offlineTShirts: CustomCatalogItem[] = [];
+
+  // Cache of full unpacked online places
+  private fullPlaceCache = new Map<string, PublishedPlaceRecord>();
+
+  private ws: WebSocket | null = null;
+  private reconnectTimer = 0;
+  private listeners = new Set<Listener>();
+  private binaryHandler: BinaryHandler | null = null;
+  private roomEventHandler: RoomEventHandler | null = null;
+
+  constructor() {
+    this.token = localStorage.getItem(ONLINE_TOKEN_KEY);
+    this.guestName = getOrCreateDefaultPlayerName();
+
+    const savedUrl = localStorage.getItem(ONLINE_SERVER_URL_KEY);
+    if (savedUrl) {
+      this.serverUrl = savedUrl.replace(/\/$/, '');
+    } else if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+      this.serverUrl = window.location.origin;
+    } else {
+      this.serverUrl = '';
+    }
+
+    const params = new URLSearchParams(window.location.search);
+    const qpMode = params.get('mode');
+    if (qpMode === 'online' || qpMode === 'offline') {
+      this.appMode = qpMode;
+      try { localStorage.setItem(APP_MODE_KEY, qpMode); } catch { /* ignore */ }
+    } else {
+      const savedMode = localStorage.getItem(APP_MODE_KEY);
+      if (savedMode === 'online' || savedMode === 'offline') {
+        this.appMode = savedMode;
+      } else {
+        this.appMode = 'unset';
+      }
+    }
+
+    this.loadOfflineStorage();
+  }
+
+  private loadOfflineStorage(): void {
+    try {
+      const lp = localStorage.getItem(OFFLINE_PLACES_KEY);
+      if (lp) {
+        const parsed = JSON.parse(lp) as PublishedPlaceRecord[];
+        if (Array.isArray(parsed)) this.offlinePlaces = parsed;
+      }
+    } catch { /* ignore */ }
+    try {
+      const lt = localStorage.getItem(OFFLINE_TSHIRTS_KEY);
+      if (lt) {
+        const parsed = JSON.parse(lt) as CustomCatalogItem[];
+        if (Array.isArray(parsed)) this.offlineTShirts = parsed;
+      }
+    } catch { /* ignore */ }
+  }
+
+  private saveOfflinePlaces(): void {
+    try { localStorage.setItem(OFFLINE_PLACES_KEY, JSON.stringify(this.offlinePlaces)); } catch { /* ignore */ }
+  }
+
+  private saveOfflineTShirts(): void {
+    try { localStorage.setItem(OFFLINE_TSHIRTS_KEY, JSON.stringify(this.offlineTShirts)); } catch { /* ignore */ }
+  }
+
+  public subscribe(fn: Listener): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  private emit(): void {
+    for (const fn of this.listeners) fn();
+  }
+
+  public isOnlineMode(): boolean {
+    return this.appMode === 'online';
+  }
+
+  public isOfflineMode(): boolean {
+    return this.appMode === 'offline';
+  }
+
+  public isOnline(): boolean {
+    return this.appMode === 'online' && this.mode === 'online';
+  }
+
+  public async chooseMode(target: 'online' | 'offline'): Promise<boolean> {
+    this.appMode = target;
+    try { localStorage.setItem(APP_MODE_KEY, target); } catch { /* ignore */ }
+    if (target === 'offline') {
+      this.mode = 'offline';
+      this.lastConnectError = '';
+      this.closeWebSocket();
+      this.emit();
+      return true;
+    }
+    return this.connect();
+  }
+
+  public openModeChooser(): void {
+    this.appMode = 'unset';
+    this.emit();
+  }
+
+  public getActiveUsername(): string {
+    if (this.isOnlineMode()) {
+      return this.currentUser ? this.currentUser.username : this.guestName;
+    }
+    return store.get().username || this.guestName;
+  }
+
+  public getActiveAvatar(): AvatarConfig {
+    if (this.isOnlineMode() && this.currentUser) return this.currentUser.avatar;
+    return store.get().avatar;
+  }
+
+  public getActiveCustomTShirtPixels(): number[] | null {
+    if (this.isOnlineMode() && this.currentUser) return this.currentUser.customTShirtPixels;
+    return store.get().customTShirtPixels || null;
+  }
+
+  public getActiveTix(): number {
+    if (this.isOnlineMode()) return this.currentUser ? this.currentUser.tix : 0;
+    return store.get().tix;
+  }
+
+  public getActiveRoadbux(): number {
+    if (this.isOnlineMode()) return this.currentUser ? this.currentUser.roadbux : 0;
+    return store.get().roadbux;
+  }
+
+  public getVisibleCommunityPlaces(): PublishedPlaceSummary[] {
+    if (this.isOfflineMode()) {
+      return this.offlinePlaces.map((p) => ({
+        id: p.id,
+        creatorId: p.creatorId,
+        creatorName: p.creatorName,
+        title: p.title,
+        description: p.description,
+        genre: p.genre,
+        maxPlayers: p.maxPlayers,
+        tools: p.tools,
+        brickCount: p.brickCount ?? p.bricks?.length ?? 0,
+        scriptCount: p.scripts?.length ?? 0,
+        thumbDataUrl: p.thumbDataUrl,
+        visits: p.visits,
+        likes: p.likes,
+        dislikes: p.dislikes,
+        favorites: p.favorites,
+        createdAt: p.createdAt,
+        updatedAt: p.updatedAt,
+      }));
+    }
+    return this.communityPlaces;
+  }
+
+  public getVisibleCustomCatalog(): CustomCatalogItem[] {
+    return this.isOfflineMode() ? this.offlineTShirts : this.customCatalog;
+  }
+
+  public setServerUrl(url: string): void {
+    this.serverUrl = url.trim().replace(/\/$/, '');
+    try { localStorage.setItem(ONLINE_SERVER_URL_KEY, this.serverUrl); } catch { /* ignore */ }
+    if (this.appMode === 'online') {
+      this.connect();
+    }
+  }
+
+  public switchToOfflineMode(): void {
+    this.chooseMode('offline');
+  }
+
+  public async connect(): Promise<boolean> {
+    if (this.appMode !== 'online' || !this.serverUrl) {
+      this.mode = 'offline';
+      this.emit();
+      return false;
+    }
+    this.mode = 'connecting';
+    this.lastConnectError = '';
+    this.emit();
+
+    try {
+      const ctrl = new AbortController();
+      const timeout = window.setTimeout(() => ctrl.abort(), 3500);
+      const res = await fetch(`${this.serverUrl}/api/health`, { signal: ctrl.signal });
+      window.clearTimeout(timeout);
+      if (!res.ok) throw new Error('Server unavailable');
+      const data = (await res.json()) as { ok?: boolean };
+      if (!data.ok) throw new Error('Invalid health payload');
+
+      this.mode = 'online';
+      await this.hydrateOnlineState();
+      this.openWebSocket();
+      this.emit();
+      return true;
+    } catch {
+      this.mode = 'offline';
+      this.lastConnectError = 'Could not reach Roadblocks Online server. Switch to Offline Sandbox or retry.';
+      this.closeWebSocket();
+      this.emit();
+      return false;
+    }
+  }
+
+  private async apiFetch<T>(path: string, opts: RequestInit = {}): Promise<T> {
+    if (!this.serverUrl) throw new Error('Offline mode');
+    const headers: Record<string, string> = {
+      ...(opts.headers as Record<string, string> | undefined),
+    };
+    if (opts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
+    const res = await fetch(`${this.serverUrl}${path}`, {
+      ...opts,
+      headers,
+      credentials: 'include',
+    });
+    const text = await res.text();
+    let json: Record<string, unknown> = {};
+    try { json = text ? JSON.parse(text) : {}; } catch { /* ignore */ }
+    if (!res.ok) {
+      throw new Error(String(json.error || `Request failed (${res.status})`));
+    }
+    return json as T;
+  }
+
+  public async hydrateOnlineState(): Promise<void> {
+    if (!this.isOnline()) return;
+    try {
+      const [meRes, placesRes, catRes, feedRes, srvRes] = await Promise.all([
+        this.apiFetch<{ user: OnlineUserSelf | null; dailyStipendAwarded: boolean }>('/api/auth/me'),
+        this.apiFetch<{ communityPlaces: PublishedPlaceSummary[]; officialCounters: Record<string, { visits: number; likes: number; dislikes: number; favorites: number }> }>('/api/places'),
+        this.apiFetch<{ customItems: CustomCatalogItem[]; sales: Record<string, number> }>('/api/catalog'),
+        this.apiFetch<{ feed: FeedPostRecord[] }>('/api/feed'),
+        this.apiFetch<{ servers: LiveWsServerInfo[] }>('/api/servers'),
+      ]);
+
+      this.currentUser = meRes.user;
+      if (meRes.dailyStipendAwarded) this.dailyStipendBanner = true;
+      if (this.currentUser) {
+        await this.refreshSocial();
+      }
+      this.communityPlaces = placesRes.communityPlaces || [];
+      this.officialCounters = placesRes.officialCounters || {};
+      this.customCatalog = catRes.customItems || [];
+      this.catalogSales = catRes.sales || {};
+      this.feed = feedRes.feed || [];
+      this.wsServers = srvRes.servers || [];
+      this.emit();
+    } catch {
+      this.mode = 'offline';
+      this.lastConnectError = 'Lost connection to Roadblocks Online server.';
+      this.closeWebSocket();
+      this.emit();
+    }
+  }
+
+  public async refreshSocial(): Promise<void> {
+    if (!this.isOnline() || !this.currentUser) return;
+    try {
+      const [fr, ntf] = await Promise.all([
+        this.apiFetch<FriendsData>('/api/friends'),
+        this.apiFetch<{ notifications: NotificationRecord[]; unread: number }>('/api/notifications'),
+      ]);
+      this.friendsData = fr;
+      this.notifications = ntf.notifications || [];
+      this.unreadNotifications = ntf.unread || 0;
+      this.emit();
+    } catch { /* ignore */ }
+  }
+
+  // --- Persistent WebSocket (/ws) ---
+  private openWebSocket(): void {
+    this.closeWebSocket();
+    if (!this.isOnline() || !this.serverUrl) return;
+    const wsUrl = this.serverUrl.replace(/^http/i, 'ws') + '/ws';
+    try {
+      const ws = new WebSocket(wsUrl);
+      ws.binaryType = 'arraybuffer';
+      this.ws = ws;
+      ws.onopen = () => {
+        this.sendWsJson({
+          type: 'auth',
+          token: this.token,
+          username: this.getActiveUsername(),
+          avatar: this.getActiveAvatar(),
+        });
+      };
+      ws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          this.binaryHandler?.(ev.data);
+          return;
+        }
+        try {
+          const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+          if (msg.type === 'hello' || msg.type === 'rooms_update') {
+            if (Array.isArray(msg.servers)) {
+              this.wsServers = msg.servers as LiveWsServerInfo[];
+              this.emit();
+            }
+          } else if (msg.type === 'notification' && msg.data) {
+            this.notifications.unshift(msg.data as NotificationRecord);
+            this.unreadNotifications++;
+            this.refreshSocial();
+            this.emit();
+          } else if (msg.type === 'presence_list') {
+            if (this.currentUser) this.refreshSocial();
+          } else if (msg.type === 'room_joined' || msg.type === 'room_error' || msg.type === 'host_migrated') {
+            this.roomEventHandler?.(msg);
+          }
+        } catch { /* ignore */ }
+      };
+      ws.onclose = () => {
+        this.ws = null;
+        if (this.appMode === 'online' && this.mode === 'online') {
+          window.clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = window.setTimeout(() => {
+            this.connect();
+          }, 1500);
+        }
+      };
+    } catch {
+      this.ws = null;
+    }
+  }
+
+  private closeWebSocket(): void {
+    window.clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = 0;
+    if (this.ws) {
+      try { this.ws.onclose = null; this.ws.close(); } catch { /* ignore */ }
+      this.ws = null;
+    }
+  }
+
+  public getWebSocket(): WebSocket | null {
+    return this.ws && this.ws.readyState === WebSocket.OPEN ? this.ws : null;
+  }
+
+  public sendWsJson(obj: Record<string, unknown>): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(obj));
+    }
+  }
+
+  public setRoomHandlers(onBinary: BinaryHandler | null, onEvent: RoomEventHandler | null): void {
+    this.binaryHandler = onBinary;
+    this.roomEventHandler = onEvent;
+  }
+
+  public createOrJoinWsRoom(
+    action: 'create_room' | 'join_room',
+    params: Record<string, unknown>
+  ): Promise<{ serverId: string; placeId: string; isHost: boolean; slot: number; serverName: string }> {
+    return new Promise((resolve, reject) => {
+      const ws = this.getWebSocket();
+      if (!ws) { reject(new Error('WebSocket not connected')); return; }
+      const timer = window.setTimeout(() => {
+        this.roomEventHandler = null;
+        reject(new Error('Timed out joining Online Server'));
+      }, 5000);
+      const prevHandler = this.roomEventHandler;
+      this.roomEventHandler = (ev) => {
+        if (ev.type === 'room_joined') {
+          window.clearTimeout(timer);
+          this.roomEventHandler = prevHandler;
+          resolve(ev as unknown as { serverId: string; placeId: string; isHost: boolean; slot: number; serverName: string });
+        } else if (ev.type === 'room_error') {
+          window.clearTimeout(timer);
+          this.roomEventHandler = prevHandler;
+          reject(new Error(String(ev.error || 'Failed to join room')));
+        } else {
+          prevHandler?.(ev);
+        }
+      };
+      this.sendWsJson({ type: action, ...params });
+    });
+  }
+
+  // --- Auth API (Online Mode only) ---
+  public async signup(username: string, password: string, starterPreset = 0): Promise<OnlineUserSelf> {
+    const res = await this.apiFetch<{ token: string; user: OnlineUserSelf; dailyStipendAwarded: boolean }>('/api/auth/signup', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, starterPreset }),
+    });
+    this.token = res.token;
+    localStorage.setItem(ONLINE_TOKEN_KEY, res.token);
+    this.currentUser = res.user;
+    this.dailyStipendBanner = res.dailyStipendAwarded;
+    this.sendWsJson({ type: 'auth', token: this.token });
+    await this.refreshSocial();
+    this.emit();
+    return res.user;
+  }
+
+  public async login(username: string, password: string): Promise<{ user: OnlineUserSelf; dailyStipendAwarded: boolean }> {
+    const res = await this.apiFetch<{ token: string; user: OnlineUserSelf; dailyStipendAwarded: boolean }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    });
+    this.token = res.token;
+    localStorage.setItem(ONLINE_TOKEN_KEY, res.token);
+    this.currentUser = res.user;
+    this.dailyStipendBanner = res.dailyStipendAwarded;
+    this.sendWsJson({ type: 'auth', token: this.token });
+    await this.refreshSocial();
+    this.emit();
+    return { user: res.user, dailyStipendAwarded: res.dailyStipendAwarded };
+  }
+
+  public async logout(): Promise<void> {
+    if (this.isOnline()) {
+      try { await this.apiFetch('/api/auth/logout', { method: 'POST' }); } catch { /* ignore */ }
+    }
+    this.token = null;
+    this.currentUser = null;
+    localStorage.removeItem(ONLINE_TOKEN_KEY);
+    this.friendsData = { friends: [], incoming: [], outgoing: [] };
+    this.notifications = [];
+    this.unreadNotifications = 0;
+    this.sendWsJson({ type: 'auth', token: null, username: this.guestName, avatar: store.get().avatar });
+    this.emit();
+  }
+
+  // --- Profile, Friends, Feed, Notifications ---
+  public async updateProfile(patch: { bio?: string; statusBlurb?: string; avatar?: AvatarConfig; customTShirtId?: string | null; customTShirtPixels?: number[] | null }): Promise<void> {
+    if (this.isOfflineMode()) {
+      if (patch.avatar) store.setAvatar(patch.avatar);
+      if (patch.customTShirtId !== undefined) store.setCustomTShirt(patch.customTShirtId, patch.customTShirtPixels ?? null);
+      this.emit();
+      return;
+    }
+    if (!this.isOnline() || !this.currentUser) return;
+    const res = await this.apiFetch<{ user: OnlineUserSelf }>('/api/me/profile', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    this.currentUser = res.user;
+    this.sendWsJson({
+      type: 'avatar_update',
+      avatar: res.user.avatar,
+      customTShirtPixels: res.user.customTShirtPixels,
+    });
+    this.emit();
+  }
+
+  public async recordSessionResult(
+    placeId: string,
+    deltaKos: number,
+    deltaWins: number,
+    roundsPlayed: number,
+    sentChat: boolean,
+    obbySec?: number
+  ): Promise<{ earnedTix: number; earnedBux: number; newBadges: string[] }> {
+    if (this.isOnlineMode()) {
+      if (this.isOnline() && this.currentUser) {
+        try {
+          const res = await this.apiFetch<{ user: OnlineUserSelf; earnedTix: number; earnedBux: number; newBadges: string[] }>('/api/me/session-result', {
+            method: 'POST',
+            body: JSON.stringify({ placeId, deltaKos, deltaWins, roundsPlayed, sentChat, obbySec }),
+          });
+          this.currentUser = res.user;
+          this.emit();
+          return { earnedTix: res.earnedTix, earnedBux: res.earnedBux, newBadges: res.newBadges };
+        } catch { /* ignore */ }
+      }
+      return { earnedTix: 0, earnedBux: 0, newBadges: [] };
+    }
+    return store.recordSessionResult(placeId as 'crossroads', deltaKos, deltaWins, roundsPlayed, sentChat, obbySec);
+  }
+
+  public async fetchUsers(q = ''): Promise<UserPublicSummary[]> {
+    if (!this.isOnline()) return [];
+    const res = await this.apiFetch<{ users: UserPublicSummary[] }>(`/api/users?q=${encodeURIComponent(q)}`);
+    return res.users || [];
+  }
+
+  public async fetchUserProfile(username: string): Promise<{
+    user: UserPublicSummary;
+    createdPlaces: PublishedPlaceSummary[];
+    createdItems: CustomCatalogItem[];
+    friends: UserPublicSummary[];
+  } | null> {
+    if (!this.isOnline()) return null;
+    try {
+      return await this.apiFetch(`/api/users/${encodeURIComponent(username)}`);
+    } catch {
+      return null;
+    }
+  }
+
+  public async sendFriendRequest(username: string): Promise<void> {
+    await this.apiFetch('/api/friends/request', { method: 'POST', body: JSON.stringify({ username }) });
+    await this.refreshSocial();
+  }
+
+  public async respondFriendRequest(requestId: string, action: 'accept' | 'decline'): Promise<void> {
+    await this.apiFetch('/api/friends/respond', { method: 'POST', body: JSON.stringify({ requestId, action }) });
+    await this.refreshSocial();
+  }
+
+  public async postFeed(text: string): Promise<void> {
+    const res = await this.apiFetch<{ post: FeedPostRecord }>('/api/feed', {
+      method: 'POST',
+      body: JSON.stringify({ text }),
+    });
+    this.feed.unshift(res.post);
+    if (this.currentUser) this.currentUser.statusBlurb = text.slice(0, 140);
+    this.emit();
+  }
+
+  public async markNotificationsRead(): Promise<void> {
+    if (!this.isOnline() || !this.currentUser) return;
+    await this.apiFetch('/api/notifications/read', { method: 'POST' });
+    this.unreadNotifications = 0;
+    for (const n of this.notifications) n.read = true;
+    this.emit();
+  }
+
+  // --- Places & Studio Publishing (up to 12,000 bricks + Scratch scripts) ---
+  public async fetchPlaceFull(placeId: string): Promise<PublishedPlaceRecord | null> {
+    if (this.isOfflineMode()) {
+      return this.offlinePlaces.find((p) => p.id === placeId) || null;
+    }
+    const cached = this.fullPlaceCache.get(placeId);
+    if (cached) return cached;
+    if (!this.isOnline()) return null;
+    try {
+      const res = await this.apiFetch<{ place: PublishedPlaceRecord }>(`/api/places/${encodeURIComponent(placeId)}`);
+      if (res.place) {
+        const bricks = res.place.packedBricks ? unpackBricks(res.place.packedBricks) : (res.place.bricks || []);
+        const full: PublishedPlaceRecord = { ...res.place, bricks };
+        this.fullPlaceCache.set(placeId, full);
+        return full;
+      }
+    } catch { /* ignore */ }
+    return null;
+  }
+
+  public async publishPlace(payload: {
+    id?: string;
+    title: string;
+    description: string;
+    genre: PublishedPlaceRecord['genre'];
+    maxPlayers: number;
+    tools: number[];
+    bricks: SerializedBrick[];
+    scripts?: BlockScriptDoc[];
+    killPlaneY?: number;
+    thumbCamera: StudioCameraPose;
+    thumbDataUrl: string;
+  }): Promise<PublishedPlaceRecord> {
+    const cleanBricks = payload.bricks.slice(0, 12000);
+    const cleanScripts = payload.scripts || [];
+
+    if (this.isOnlineMode()) {
+      if (!this.isOnline() || !this.currentUser) {
+        throw new Error('Sign in to Roadblocks Online to publish places.');
+      }
+      const packedBricks = packBricks(cleanBricks);
+      const res = await this.apiFetch<{ place: PublishedPlaceRecord }>('/api/places', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: payload.id,
+          title: payload.title,
+          description: payload.description,
+          genre: payload.genre,
+          maxPlayers: payload.maxPlayers,
+          tools: payload.tools,
+          packedBricks,
+          scripts: cleanScripts,
+          killPlaneY: payload.killPlaneY ?? -28,
+          thumbCamera: payload.thumbCamera,
+          thumbDataUrl: payload.thumbDataUrl,
+        }),
+      });
+      const full: PublishedPlaceRecord = { ...res.place, bricks: cleanBricks, scripts: cleanScripts };
+      this.fullPlaceCache.set(full.id, full);
+      const summary: PublishedPlaceSummary = {
+        id: full.id,
+        creatorId: full.creatorId,
+        creatorName: full.creatorName,
+        title: full.title,
+        description: full.description,
+        genre: full.genre,
+        maxPlayers: full.maxPlayers,
+        tools: full.tools,
+        brickCount: cleanBricks.length,
+        scriptCount: cleanScripts.length,
+        thumbDataUrl: full.thumbDataUrl,
+        visits: full.visits,
+        likes: full.likes,
+        dislikes: full.dislikes,
+        favorites: full.favorites,
+        createdAt: full.createdAt,
+        updatedAt: full.updatedAt,
+      };
+      const idx = this.communityPlaces.findIndex((p) => p.id === summary.id);
+      if (idx >= 0) this.communityPlaces[idx] = summary;
+      else this.communityPlaces.unshift(summary);
+      this.emit();
+      return full;
+    }
+
+    // Offline Sandbox isolated local save
+    const now = Date.now();
+    const rec: PublishedPlaceRecord = {
+      id: payload.id || 'offline-' + Math.random().toString(36).slice(2, 9),
+      creatorId: 'offline-local',
+      creatorName: this.getActiveUsername(),
+      title: payload.title,
+      description: payload.description,
+      genre: payload.genre,
+      maxPlayers: payload.maxPlayers,
+      tools: payload.tools,
+      bricks: cleanBricks,
+      brickCount: cleanBricks.length,
+      scripts: cleanScripts,
+      killPlaneY: payload.killPlaneY ?? -28,
+      thumbCamera: payload.thumbCamera,
+      thumbDataUrl: payload.thumbDataUrl,
+      visits: 0,
+      likes: 0,
+      dislikes: 0,
+      favorites: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const idx = this.offlinePlaces.findIndex((p) => p.id === rec.id);
+    if (idx >= 0) this.offlinePlaces[idx] = rec;
+    else this.offlinePlaces.unshift(rec);
+    this.saveOfflinePlaces();
+    this.emit();
+    return rec;
+  }
+
+  /**
+   * Explicit Offline-to-Online bridge: imports a locally saved Offline Studio draft
+   * and publishes it to the authenticated Online account.
+   */
+  public async importOfflinePlaceToOnline(offlinePlaceId: string): Promise<PublishedPlaceRecord> {
+    if (!this.isOnline() || !this.currentUser) {
+      throw new Error('Sign in to Roadblocks Online to import and publish offline drafts.');
+    }
+    const draft = this.offlinePlaces.find((p) => p.id === offlinePlaceId);
+    if (!draft) throw new Error('Offline draft not found');
+    return this.publishPlace({
+      title: draft.title,
+      description: draft.description,
+      genre: draft.genre,
+      maxPlayers: draft.maxPlayers,
+      tools: draft.tools,
+      bricks: draft.bricks || [],
+      scripts: draft.scripts || [],
+      killPlaneY: draft.killPlaneY ?? -28,
+      thumbCamera: draft.thumbCamera,
+      thumbDataUrl: draft.thumbDataUrl,
+    });
+  }
+
+  public async visitPlace(placeId: string): Promise<void> {
+    if (this.isOnline()) {
+      this.apiFetch(`/api/places/${encodeURIComponent(placeId)}/visit`, { method: 'POST' }).catch(() => {});
+    }
+  }
+
+  public async votePlace(placeId: string, vote: 'up' | 'down'): Promise<void> {
+    if (this.isOnline() && this.currentUser) {
+      const res = await this.apiFetch<{ vote: 'up' | 'down' | null; likes: number; dislikes: number }>(
+        `/api/places/${encodeURIComponent(placeId)}/vote`,
+        { method: 'POST', body: JSON.stringify({ vote }) }
+      );
+      if (res.vote) this.currentUser.votes[placeId] = res.vote;
+      else delete this.currentUser.votes[placeId];
+      const comm = this.communityPlaces.find((p) => p.id === placeId);
+      if (comm) { comm.likes = res.likes; comm.dislikes = res.dislikes; }
+      else this.officialCounters[placeId] = { ...(this.officialCounters[placeId] || { visits: 0, favorites: 0 }), likes: res.likes, dislikes: res.dislikes };
+      this.emit();
+    }
+  }
+
+  public async favoritePlace(placeId: string): Promise<boolean> {
+    if (this.isOnline() && this.currentUser) {
+      const res = await this.apiFetch<{ favorited: boolean; favorites: number }>(
+        `/api/places/${encodeURIComponent(placeId)}/favorite`,
+        { method: 'POST' }
+      );
+      if (res.favorited && !this.currentUser.favorites.includes(placeId)) this.currentUser.favorites.push(placeId);
+      if (!res.favorited) this.currentUser.favorites = this.currentUser.favorites.filter((x) => x !== placeId);
+      const comm = this.communityPlaces.find((p) => p.id === placeId);
+      if (comm) comm.favorites = res.favorites;
+      this.emit();
+      return res.favorited;
+    }
+    return false;
+  }
+
+  public async fetchPlaceGuestbook(placeId: string): Promise<{ comments: GuestbookRecord[]; scores: HighScoreRecord[] }> {
+    if (!this.isOnline()) return { comments: [], scores: [] };
+    try {
+      return await this.apiFetch(`/api/places/${encodeURIComponent(placeId)}/guestbook`);
+    } catch {
+      return { comments: [], scores: [] };
+    }
+  }
+
+  public async postPlaceGuestbook(placeId: string, text: string): Promise<GuestbookRecord> {
+    const res = await this.apiFetch<{ comment: GuestbookRecord }>(`/api/places/${encodeURIComponent(placeId)}/guestbook`, {
+      method: 'POST',
+      body: JSON.stringify({ text }),
+    });
+    return res.comment;
+  }
+
+  // --- Marketplace / Catalog ---
+  public async publishCustomTShirt(name: string, description: string, priceTix: number, pixels16: number[]): Promise<CustomCatalogItem> {
+    if (this.isOnlineMode()) {
+      if (!this.isOnline() || !this.currentUser) throw new Error('Sign in to publish T-Shirts online.');
+      const res = await this.apiFetch<{ item: CustomCatalogItem; user: OnlineUserSelf }>('/api/catalog/tshirt', {
+        method: 'POST',
+        body: JSON.stringify({ name, description, priceTix, pixels16 }),
+      });
+      this.currentUser = res.user;
+      this.customCatalog.unshift(res.item);
+      this.emit();
+      return res.item;
+    }
+    const localItem: CustomCatalogItem = {
+      id: 'offline-tsh-' + Math.random().toString(36).slice(2, 8),
+      kind: 'tshirt',
+      creatorId: 'offline-local',
+      creatorName: this.getActiveUsername(),
+      name,
+      description,
+      priceTix,
+      pixels16,
+      sales: 0,
+      createdAt: Date.now(),
+    };
+    this.offlineTShirts.unshift(localItem);
+    this.saveOfflineTShirts();
+    store.grantOwnedItem('custom-tshirt', localItem.id);
+    store.setCustomTShirt(localItem.id, pixels16);
+    this.emit();
+    return localItem;
+  }
+
+  public async buyCatalogItem(
+    kind: 'hat' | 'face' | 'tshirt' | 'bundle' | 'custom-tshirt',
+    itemId: number | string,
+    currency: 'tix' | 'bux' = 'tix'
+  ): Promise<OnlineUserSelf | null> {
+    if (this.isOfflineMode()) {
+      // Purely local offline purchase using Offline Sandbox Tix/R$
+      let costTix = 0;
+      let costBux = 0;
+      if (kind === 'hat') {
+        const d = HAT_DEFS.find((x) => x.id === Number(itemId));
+        if (!d) throw new Error('Item not found');
+        costTix = d.costTix; costBux = (d.costBux ?? 0);
+      } else if (kind === 'face') {
+        const d = FACE_DEFS.find((x) => x.id === Number(itemId));
+        if (!d) throw new Error('Item not found');
+        costTix = d.costTix; costBux = (d.costBux ?? 0);
+      } else if (kind === 'tshirt') {
+        const d = TSHIRT_DEFS.find((x) => x.id === Number(itemId));
+        if (!d) throw new Error('Item not found');
+        costTix = d.costTix; costBux = (d.costBux ?? 0);
+      } else if (kind === 'bundle') {
+        const d = BUNDLE_DEFS.find((x) => x.id === String(itemId));
+        if (!d) throw new Error('Bundle not found');
+        costTix = d.costTix; costBux = (d.costBux ?? 0);
+      }
+      const ok = currency === 'bux' && costBux > 0
+        ? store.spendCurrency(0, costBux)
+        : store.spendCurrency(costTix, 0);
+      if (!ok) throw new Error(currency === 'bux' ? 'Not enough R$ (Roadbux)' : 'Not enough Tix');
+      if (kind === 'bundle') {
+        const d = BUNDLE_DEFS.find((x) => x.id === String(itemId))!;
+        store.grantOwnedItem('hat', d.hatId);
+        store.grantOwnedItem('face', d.faceId);
+        store.grantOwnedItem('tshirt', d.tshirtId);
+      } else {
+        store.grantOwnedItem(kind, itemId);
+      }
+      this.emit();
+      return null;
+    }
+
+    const res = await this.apiFetch<{ user: OnlineUserSelf }>('/api/catalog/buy', {
+      method: 'POST',
+      body: JSON.stringify({ kind, itemId, currency }),
+    });
+    this.currentUser = res.user;
+    this.sendWsJson({
+      type: 'avatar_update',
+      avatar: res.user.avatar,
+      customTShirtPixels: res.user.customTShirtPixels,
+    });
+    this.apiFetch<{ customItems: CustomCatalogItem[]; sales: Record<string, number> }>('/api/catalog')
+      .then((c) => { this.customCatalog = c.customItems; this.catalogSales = c.sales; this.emit(); })
+      .catch(() => {});
+    this.emit();
+    return res.user;
+  }
+
+  public async fetchItemComments(itemId: string): Promise<ItemCommentRecord[]> {
+    if (!this.isOnline()) return [];
+    try {
+      const res = await this.apiFetch<{ comments: ItemCommentRecord[] }>(`/api/catalog/${encodeURIComponent(itemId)}/comments`);
+      return res.comments || [];
+    } catch { return []; }
+  }
+
+  public async postItemComment(itemId: string, text: string): Promise<ItemCommentRecord> {
+    const res = await this.apiFetch<{ comment: ItemCommentRecord }>(`/api/catalog/${encodeURIComponent(itemId)}/comments`, {
+      method: 'POST',
+      body: JSON.stringify({ text }),
+    });
+    return res.comment;
+  }
+}
+
+export const platformApi = new PlatformClient();

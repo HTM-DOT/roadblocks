@@ -1,0 +1,836 @@
+// Roadblocks Studio — In-Browser 3D Game Creator built directly on the custom WebGL2/WebGPU engine.
+// Supports up to 12,000 bricks, 100-step delta undo/redo, [-512,+512] build bounds, multi-select,
+// box-fill / wall extrude, brick naming/tagging, solid/transparency toggles, camera focus (F),
+// and integrated Scratch-style visual block scripts.
+
+import { WebGL2FallbackRenderer } from '../engine/rendererWebGL2';
+import { RenderBatches } from '../engine/instanceBuilder';
+import {
+  WorldState,
+  MAT_STUDDED,
+  MAT_SMOOTH,
+  MAT_NEON,
+  MAT_TRUSS,
+  MAT_SPAWN,
+  BF_SOLID,
+  BF_KILL,
+  BF_BOUNCE,
+  BF_TRUSS,
+  BF_DESTRUCTIBLE,
+  BF_CHECKPOINT,
+  BF_FINISH,
+} from '../engine/physics';
+import { mat4Perspective, mat4LookAt, mat4Ortho, mat4Multiply, mat4Invert, clamp } from '../engine/math';
+import { getBrickRGB } from '../engine/avatar';
+import { renderCustomPlaceThumb } from '../engine/thumbnails';
+import type { SerializedBrick, StudioCameraPose, BlockScriptDoc } from '../../server/types';
+
+export const MAX_STUDIO_BRICKS = 12000;
+export const STUDIO_MIN_XZ = -512;
+export const STUDIO_MAX_XZ = 512;
+export const STUDIO_MIN_Y = -64;
+export const STUDIO_MAX_Y = 512;
+
+export type StudioTool = 'select' | 'place' | 'paint' | 'resize' | 'delete' | 'boxfill';
+export type StudioPartKind =
+  | 'brick' | 'smooth' | 'neon' | 'spawn' | 'kill' | 'bounce'
+  | 'truss' | 'destructible' | 'moving' | 'checkpoint' | 'finish'
+  | 'prefab_tree' | 'prefab_tower';
+export type StudioTemplate = 'baseplate' | 'island' | 'obby' | 'arena';
+
+export interface StudioPartDef {
+  id: StudioPartKind;
+  label: string;
+  size: [number, number, number];
+  defaultColor: number;
+  mat: number;
+  flags: number;
+  moveAxis?: number;
+}
+
+export const STUDIO_PARTS: readonly StudioPartDef[] = [
+  { id: 'brick',        label: 'Plastic Brick',  size: [4, 2, 4],    defaultColor: 3,  mat: MAT_STUDDED, flags: BF_SOLID },
+  { id: 'smooth',       label: 'Smooth Block',   size: [4, 2, 4],    defaultColor: 10, mat: MAT_SMOOTH,  flags: BF_SOLID },
+  { id: 'neon',         label: 'Neon Brick',     size: [4, 1, 4],    defaultColor: 6,  mat: MAT_NEON,    flags: BF_SOLID },
+  { id: 'spawn',        label: 'Spawn Pad',      size: [6, 1, 6],    defaultColor: 9,  mat: MAT_SPAWN,   flags: BF_SOLID },
+  { id: 'kill',         label: 'Kill-Brick',     size: [4, 1, 4],    defaultColor: 3,  mat: MAT_NEON,    flags: BF_KILL },
+  { id: 'bounce',       label: 'Bounce Pad',     size: [5, 1, 5],    defaultColor: 6,  mat: MAT_NEON,    flags: BF_SOLID | BF_BOUNCE },
+  { id: 'truss',        label: 'Truss Ladder',   size: [2, 10, 2],   defaultColor: 12, mat: MAT_TRUSS,   flags: BF_TRUSS },
+  { id: 'destructible', label: 'Destructible',   size: [4, 4, 2],    defaultColor: 4,  mat: MAT_STUDDED, flags: BF_SOLID | BF_DESTRUCTIBLE },
+  { id: 'moving',       label: 'Moving Plat.',   size: [6, 1, 6],    defaultColor: 6,  mat: MAT_STUDDED, flags: BF_SOLID, moveAxis: 1 },
+  { id: 'checkpoint',   label: 'Checkpoint',     size: [5, 1, 5],    defaultColor: 21, mat: MAT_SPAWN,   flags: BF_SOLID | BF_CHECKPOINT },
+  { id: 'finish',       label: 'Finish Trophy',  size: [8, 1, 8],    defaultColor: 22, mat: MAT_NEON,    flags: BF_SOLID | BF_FINISH },
+  { id: 'prefab_tree',  label: 'Blocky Tree',    size: [6, 10, 6],   defaultColor: 7,  mat: MAT_STUDDED, flags: BF_SOLID },
+  { id: 'prefab_tower', label: 'Brick Tower',    size: [10, 14, 10], defaultColor: 1,  mat: MAT_STUDDED, flags: BF_SOLID | BF_DESTRUCTIBLE },
+];
+
+export function makeTemplateBricks(tpl: StudioTemplate): SerializedBrick[] {
+  if (tpl === 'island') {
+    return [
+      { x: 0, y: -1, z: 0, sx: 54, sy: 2, sz: 54, colorIdx: 17, mat: MAT_STUDDED, flags: BF_SOLID, tag: 'beach' },
+      { x: 0, y: 0.5, z: 0, sx: 44, sy: 1, sz: 44, colorIdx: 2, mat: MAT_STUDDED, flags: BF_SOLID, tag: 'grass' },
+      { x: 0, y: 1.5, z: 12, sx: 6, sy: 1, sz: 6, colorIdx: 9, mat: MAT_SPAWN, flags: BF_SOLID, tag: 'spawn' },
+      { x: -12, y: 4, z: -10, sx: 2, sy: 6, sz: 2, colorIdx: 16, mat: MAT_STUDDED, flags: BF_SOLID },
+      { x: -12, y: 8, z: -10, sx: 6, sy: 3, sz: 6, colorIdx: 7, mat: MAT_STUDDED, flags: BF_SOLID },
+    ];
+  }
+  if (tpl === 'obby') {
+    return [
+      { x: 0, y: 0, z: 0, sx: 14, sy: 2, sz: 14, colorIdx: 9, mat: MAT_STUDDED, flags: BF_SOLID },
+      { x: 0, y: 1.5, z: 0, sx: 6, sy: 1, sz: 6, colorIdx: 1, mat: MAT_SPAWN, flags: BF_SOLID, tag: 'spawn' },
+      { x: 0, y: 1, z: -12, sx: 6, sy: 1, sz: 6, colorIdx: 3, mat: MAT_STUDDED, flags: BF_SOLID },
+      { x: 0, y: 2, z: -12, sx: 6, sy: 0.8, sz: 1, colorIdx: 3, mat: MAT_NEON, flags: BF_KILL },
+      { x: 0, y: 2, z: -22, sx: 6, sy: 1, sz: 6, colorIdx: 0, mat: MAT_STUDDED, flags: BF_SOLID },
+      { x: 0, y: 3, z: -34, sx: 6, sy: 1, sz: 6, colorIdx: 6, mat: MAT_STUDDED, flags: BF_SOLID, moveAxis: 1, moveAmp: 6, moveFreq: 1.6 },
+      { x: 0, y: 4, z: -46, sx: 10, sy: 1.5, sz: 10, colorIdx: 8, mat: MAT_STUDDED, flags: BF_SOLID },
+      { x: 0, y: 5.2, z: -46, sx: 6, sy: 1, sz: 6, colorIdx: 22, mat: MAT_NEON, flags: BF_SOLID | BF_FINISH, tag: 'finish' },
+    ];
+  }
+  if (tpl === 'arena') {
+    return [
+      { x: 0, y: 0, z: 0, sx: 36, sy: 2, sz: 36, colorIdx: 10, mat: MAT_STUDDED, flags: BF_SOLID },
+      { x: 0, y: 1.2, z: 0, sx: 14, sy: 0.4, sz: 14, colorIdx: 11, mat: MAT_STUDDED, flags: BF_SOLID, tag: 'hill' },
+      { x: -12, y: 1.5, z: 12, sx: 6, sy: 1, sz: 6, colorIdx: 1, mat: MAT_SPAWN, flags: BF_SOLID },
+      { x: 12, y: 1.5, z: -12, sx: 6, sy: 1, sz: 6, colorIdx: 3, mat: MAT_SPAWN, flags: BF_SOLID },
+      { x: -12, y: 1.5, z: -12, sx: 5, sy: 1, sz: 5, colorIdx: 6, mat: MAT_NEON, flags: BF_SOLID | BF_BOUNCE },
+      { x: 12, y: 1.5, z: 12, sx: 5, sy: 1, sz: 5, colorIdx: 6, mat: MAT_NEON, flags: BF_SOLID | BF_BOUNCE },
+    ];
+  }
+  return [
+    { x: 0, y: -1, z: 0, sx: 80, sy: 2, sz: 80, colorIdx: 2, mat: MAT_STUDDED, flags: BF_SOLID, tag: 'baseplate' },
+    { x: 0, y: 0.5, z: 8, sx: 6, sy: 1, sz: 6, colorIdx: 9, mat: MAT_SPAWN, flags: BF_SOLID, tag: 'spawn' },
+  ];
+}
+
+type UndoDelta =
+  | { kind: 'add'; startIdx: number; bricks: SerializedBrick[] }
+  | { kind: 'remove'; entries: Array<{ idx: number; brick: SerializedBrick }> }
+  | { kind: 'modify'; entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> }
+  | { kind: 'replace'; before: SerializedBrick[]; after: SerializedBrick[] };
+
+const MAX_UNDO_STEPS = 100;
+
+export class RoadblocksStudioEngine {
+  private canvas: HTMLCanvasElement;
+  private renderer: WebGL2FallbackRenderer | null = null;
+  private readonly world = new WorldState();
+  private readonly batches = new RenderBatches();
+
+  public bricks: SerializedBrick[] = [];
+  public scripts: BlockScriptDoc[] = [];
+  public killPlaneY = -28;
+  public selectedIndices = new Set<number>();
+  public tool: StudioTool = 'place';
+  public partKind: StudioPartKind = 'brick';
+  public colorIdx = 3;
+  public snapGrid = 1;
+
+  // Free-fly camera
+  public camX = 24;
+  public camY = 18;
+  public camZ = 28;
+  public camYaw = 0.68;
+  public camPitch = -0.45;
+  public flySpeed = 26;
+  public thumbCamera: StudioCameraPose = { eye: [24, 18, 28], target: [0, 3, 0] };
+
+  // 100-step compact delta Undo/Redo stack
+  private undoStack: UndoDelta[] = [];
+  private redoStack: UndoDelta[] = [];
+  private worldDirty = true;
+
+  // Input state
+  private keys = new Set<string>();
+  private rightDrag = false;
+  private lastX = 0;
+  private lastY = 0;
+  private ghostPos: [number, number, number] | null = null;
+
+  private readonly projMat = new Float32Array(16);
+  private readonly viewMat = new Float32Array(16);
+  private readonly viewProjMat = new Float32Array(16);
+  private readonly invViewProjMat = new Float32Array(16);
+  private readonly lightViewMat = new Float32Array(16);
+  private readonly lightProjMat = new Float32Array(16);
+  private readonly lightViewProjMat = new Float32Array(16);
+
+  private rafId = 0;
+  private lastMs = performance.now();
+  private disposed = false;
+  private onChange: () => void;
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    initialBricks: SerializedBrick[],
+    onChange: () => void,
+    initialScripts: BlockScriptDoc[] = []
+  ) {
+    this.canvas = canvas;
+    this.onChange = onChange;
+    this.bricks = initialBricks.length > 0 ? initialBricks.slice(0, MAX_STUDIO_BRICKS).map((b) => ({ ...b })) : makeTemplateBricks('baseplate');
+    this.scripts = initialScripts.map((s) => JSON.parse(JSON.stringify(s)) as BlockScriptDoc);
+    this.initRenderer();
+    this.bindEvents();
+    this.rafId = requestAnimationFrame(this.loop);
+  }
+
+  public get selectedIdx(): number {
+    for (const idx of this.selectedIndices) return idx;
+    return -1;
+  }
+
+  public set selectedIdx(val: number) {
+    this.selectedIndices.clear();
+    if (val >= 0 && val < this.bricks.length) this.selectedIndices.add(val);
+  }
+
+  public getNamedTags(): string[] {
+    const tags = new Set<string>();
+    for (let i = 0; i < this.bricks.length; i++) {
+      const t = this.bricks[i].tag?.trim();
+      if (t) tags.add(t);
+    }
+    return Array.from(tags).sort();
+  }
+
+  private initRenderer(): void {
+    const rect = this.canvas.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(320, Math.round((rect.width || 900) * dpr));
+    const h = Math.max(240, Math.round((rect.height || 540) * dpr));
+    this.canvas.width = w;
+    this.canvas.height = h;
+    this.renderer = WebGL2FallbackRenderer.create(this.canvas, false);
+    this.renderer?.resize(w, h);
+  }
+
+  private markDirty(): void {
+    this.worldDirty = true;
+    this.onChange();
+  }
+
+  private pushDelta(delta: UndoDelta): void {
+    this.undoStack.push(delta);
+    if (this.undoStack.length > MAX_UNDO_STEPS) this.undoStack.shift();
+    this.redoStack.length = 0;
+  }
+
+  public undo(): void {
+    const d = this.undoStack.pop();
+    if (!d) return;
+    this.redoStack.push(d);
+    if (d.kind === 'add') {
+      this.bricks.splice(d.startIdx, d.bricks.length);
+    } else if (d.kind === 'remove') {
+      for (const e of d.entries) {
+        this.bricks.splice(e.idx, 0, { ...e.brick });
+      }
+    } else if (d.kind === 'modify') {
+      for (const e of d.entries) {
+        if (e.idx >= 0 && e.idx < this.bricks.length) this.bricks[e.idx] = { ...e.before };
+      }
+    } else if (d.kind === 'replace') {
+      this.bricks = d.before.map((b) => ({ ...b }));
+    }
+    this.selectedIndices.clear();
+    this.markDirty();
+  }
+
+  public redo(): void {
+    const d = this.redoStack.pop();
+    if (!d) return;
+    this.undoStack.push(d);
+    if (d.kind === 'add') {
+      this.bricks.splice(d.startIdx, 0, ...d.bricks.map((b) => ({ ...b })));
+    } else if (d.kind === 'remove') {
+      for (let i = d.entries.length - 1; i >= 0; i--) {
+        this.bricks.splice(d.entries[i].idx, 1);
+      }
+    } else if (d.kind === 'modify') {
+      for (const e of d.entries) {
+        if (e.idx >= 0 && e.idx < this.bricks.length) this.bricks[e.idx] = { ...e.after };
+      }
+    } else if (d.kind === 'replace') {
+      this.bricks = d.after.map((b) => ({ ...b }));
+    }
+    this.selectedIndices.clear();
+    this.markDirty();
+  }
+
+  public loadTemplate(tpl: StudioTemplate): void {
+    const before = this.bricks.map((b) => ({ ...b }));
+    const after = makeTemplateBricks(tpl);
+    this.pushDelta({ kind: 'replace', before, after });
+    this.bricks = after.map((b) => ({ ...b }));
+    this.selectedIndices.clear();
+    this.markDirty();
+  }
+
+  public replaceAllBricks(newBricks: SerializedBrick[]): void {
+    const clamped = newBricks.slice(0, MAX_STUDIO_BRICKS).map((b) => ({ ...b }));
+    this.pushDelta({ kind: 'replace', before: this.bricks.map((b) => ({ ...b })), after: clamped });
+    this.bricks = clamped.map((b) => ({ ...b }));
+    this.selectedIndices.clear();
+    this.markDirty();
+  }
+
+  public addBrickDirect(b: SerializedBrick): number {
+    if (this.bricks.length >= MAX_STUDIO_BRICKS) return -1;
+    const clamped: SerializedBrick = {
+      ...b,
+      x: clamp(b.x, STUDIO_MIN_XZ, STUDIO_MAX_XZ),
+      y: clamp(b.y, STUDIO_MIN_Y, STUDIO_MAX_Y),
+      z: clamp(b.z, STUDIO_MIN_XZ, STUDIO_MAX_XZ),
+    };
+    const startIdx = this.bricks.length;
+    this.bricks.push(clamped);
+    this.pushDelta({ kind: 'add', startIdx, bricks: [{ ...clamped }] });
+    this.selectedIdx = startIdx;
+    this.markDirty();
+    return startIdx;
+  }
+
+  public boxFillGrid(nx: number, ny: number, nz: number, gap = 0): number {
+    const cx = Math.max(1, Math.min(40, Math.round(nx)));
+    const cy = Math.max(1, Math.min(40, Math.round(ny)));
+    const cz = Math.max(1, Math.min(40, Math.round(nz)));
+    const total = cx * cy * cz;
+    const avail = MAX_STUDIO_BRICKS - this.bricks.length;
+    if (avail <= 0) return 0;
+
+    const base = this.selectedIdx >= 0 ? this.bricks[this.selectedIdx] : null;
+    const def = STUDIO_PARTS.find((p) => p.id === this.partKind) || STUDIO_PARTS[0];
+    const sx = base ? base.sx : def.size[0];
+    const sy = base ? base.sy : def.size[1];
+    const sz = base ? base.sz : def.size[2];
+    const ox = base ? base.x : 0;
+    const oy = base ? base.y : sy * 0.5;
+    const oz = base ? base.z : 0;
+    const col = base ? base.colorIdx : this.colorIdx;
+    const mat = base ? base.mat : def.mat;
+    const flags = base ? base.flags : def.flags;
+
+    const added: SerializedBrick[] = [];
+    const startIdx = this.bricks.length;
+    for (let ix = 0; ix < cx && added.length < avail && added.length < total; ix++) {
+      for (let iy = 0; iy < cy && added.length < avail; iy++) {
+        for (let iz = 0; iz < cz && added.length < avail; iz++) {
+          if (base && ix === 0 && iy === 0 && iz === 0) continue;
+          const nb: SerializedBrick = {
+            x: clamp(ox + ix * (sx + gap), STUDIO_MIN_XZ, STUDIO_MAX_XZ),
+            y: clamp(oy + iy * (sy + gap), STUDIO_MIN_Y, STUDIO_MAX_Y),
+            z: clamp(oz + iz * (sz + gap), STUDIO_MIN_XZ, STUDIO_MAX_XZ),
+            sx, sy, sz,
+            colorIdx: col,
+            mat,
+            flags,
+          };
+          this.bricks.push(nb);
+          added.push({ ...nb });
+        }
+      }
+    }
+    if (added.length > 0) {
+      this.pushDelta({ kind: 'add', startIdx, bricks: added });
+      this.selectedIndices.clear();
+      for (let i = startIdx; i < startIdx + added.length; i++) this.selectedIndices.add(i);
+      this.markDirty();
+    }
+    return added.length;
+  }
+
+  public nudgeSelected(dx: number, dy: number, dz: number): void {
+    if (this.selectedIndices.size === 0) return;
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length) continue;
+      const before = { ...this.bricks[idx] };
+      const b = this.bricks[idx];
+      b.x = clamp(this.snap(b.x + dx * this.snapGrid), STUDIO_MIN_XZ, STUDIO_MAX_XZ);
+      b.y = clamp(this.snap(b.y + dy * this.snapGrid), STUDIO_MIN_Y, STUDIO_MAX_Y);
+      b.z = clamp(this.snap(b.z + dz * this.snapGrid), STUDIO_MIN_XZ, STUDIO_MAX_XZ);
+      entries.push({ idx, before, after: { ...b } });
+    }
+    if (entries.length > 0) {
+      this.pushDelta({ kind: 'modify', entries });
+      this.markDirty();
+    }
+  }
+
+  public resizeSelected(dsx: number, dsy: number, dsz: number): void {
+    if (this.selectedIndices.size === 0) return;
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length) continue;
+      const before = { ...this.bricks[idx] };
+      const b = this.bricks[idx];
+      b.sx = Math.max(0.5, this.snap(b.sx + dsx * this.snapGrid));
+      b.sy = Math.max(0.5, this.snap(b.sy + dsy * this.snapGrid));
+      b.sz = Math.max(0.5, this.snap(b.sz + dsz * this.snapGrid));
+      entries.push({ idx, before, after: { ...b } });
+    }
+    if (entries.length > 0) {
+      this.pushDelta({ kind: 'modify', entries });
+      this.markDirty();
+    }
+  }
+
+  public paintSelected(colorIdx: number): void {
+    this.colorIdx = colorIdx;
+    if (this.selectedIndices.size === 0) return;
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length) continue;
+      const before = { ...this.bricks[idx] };
+      this.bricks[idx].colorIdx = colorIdx;
+      entries.push({ idx, before, after: { ...this.bricks[idx] } });
+    }
+    if (entries.length > 0) {
+      this.pushDelta({ kind: 'modify', entries });
+      this.markDirty();
+    }
+  }
+
+  public setSelectedTag(tag: string): void {
+    if (this.selectedIndices.size === 0) return;
+    const clean = tag.trim().slice(0, 32);
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length) continue;
+      const before = { ...this.bricks[idx] };
+      if (clean) this.bricks[idx].tag = clean;
+      else delete this.bricks[idx].tag;
+      entries.push({ idx, before, after: { ...this.bricks[idx] } });
+    }
+    if (entries.length > 0) {
+      this.pushDelta({ kind: 'modify', entries });
+      this.markDirty();
+    }
+  }
+
+  public setSelectedSolid(solid: boolean): void {
+    if (this.selectedIndices.size === 0) return;
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length) continue;
+      const before = { ...this.bricks[idx] };
+      if (solid) this.bricks[idx].flags |= BF_SOLID;
+      else this.bricks[idx].flags &= ~BF_SOLID;
+      entries.push({ idx, before, after: { ...this.bricks[idx] } });
+    }
+    if (entries.length > 0) {
+      this.pushDelta({ kind: 'modify', entries });
+      this.markDirty();
+    }
+  }
+
+  public setSelectedAlpha(alpha: number): void {
+    if (this.selectedIndices.size === 0) return;
+    const a = clamp(alpha, 0.1, 1.0);
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length) continue;
+      const before = { ...this.bricks[idx] };
+      this.bricks[idx].alpha = a;
+      entries.push({ idx, before, after: { ...this.bricks[idx] } });
+    }
+    if (entries.length > 0) {
+      this.pushDelta({ kind: 'modify', entries });
+      this.markDirty();
+    }
+  }
+
+  public duplicateSelected(): void {
+    if (this.selectedIndices.size === 0) return;
+    const avail = MAX_STUDIO_BRICKS - this.bricks.length;
+    if (avail <= 0) return;
+    const startIdx = this.bricks.length;
+    const added: SerializedBrick[] = [];
+    const nextSel = new Set<number>();
+    for (const idx of this.selectedIndices) {
+      if (added.length >= avail || idx < 0 || idx >= this.bricks.length) continue;
+      const orig = this.bricks[idx];
+      const copy: SerializedBrick = { ...orig, x: clamp(orig.x + this.snapGrid * 2, STUDIO_MIN_XZ, STUDIO_MAX_XZ) };
+      const ni = this.bricks.length;
+      this.bricks.push(copy);
+      added.push({ ...copy });
+      nextSel.add(ni);
+    }
+    if (added.length > 0) {
+      this.pushDelta({ kind: 'add', startIdx, bricks: added });
+      this.selectedIndices = nextSel;
+      this.markDirty();
+    }
+  }
+
+  public deleteSelected(): void {
+    if (this.selectedIndices.size === 0) return;
+    const sorted = Array.from(this.selectedIndices).filter((i) => i >= 0 && i < this.bricks.length).sort((a, b) => a - b);
+    if (sorted.length === 0) return;
+    const entries = sorted.map((idx) => ({ idx, brick: { ...this.bricks[idx] } }));
+    this.pushDelta({ kind: 'remove', entries });
+    for (let i = sorted.length - 1; i >= 0; i--) {
+      this.bricks.splice(sorted[i], 1);
+    }
+    this.selectedIndices.clear();
+    this.markDirty();
+  }
+
+  public focusSelected(): void {
+    if (this.selectedIndices.size === 0) return;
+    let cx = 0, cy = 0, cz = 0, n = 0;
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length) continue;
+      cx += this.bricks[idx].x;
+      cy += this.bricks[idx].y;
+      cz += this.bricks[idx].z;
+      n++;
+    }
+    if (n === 0) return;
+    cx /= n; cy /= n; cz /= n;
+    this.camX = cx + 16;
+    this.camY = cy + 12;
+    this.camZ = cz + 18;
+    this.camYaw = Math.atan2(this.camX - cx, this.camZ - cz);
+    this.camPitch = -0.45;
+  }
+
+  public captureThumbnail(): { camera: StudioCameraPose; dataUrl: string } {
+    const dirX = -Math.sin(this.camYaw) * Math.cos(this.camPitch);
+    const dirY = Math.sin(this.camPitch);
+    const dirZ = -Math.cos(this.camYaw) * Math.cos(this.camPitch);
+    const cam: StudioCameraPose = {
+      eye: [+this.camX.toFixed(2), +this.camY.toFixed(2), +this.camZ.toFixed(2)],
+      target: [+(this.camX + dirX * 20).toFixed(2), +(this.camY + dirY * 20).toFixed(2), +(this.camZ + dirZ * 20).toFixed(2)],
+    };
+    this.thumbCamera = cam;
+    const dataUrl = renderCustomPlaceThumb(this.bricks, cam.eye, cam.target);
+    return { camera: cam, dataUrl };
+  }
+
+  private snap(v: number): number {
+    return Math.round(v / this.snapGrid) * this.snapGrid;
+  }
+
+  private screenRay(clientX: number, clientY: number): { ox: number; oy: number; oz: number; dx: number; dy: number; dz: number } {
+    const rect = this.canvas.getBoundingClientRect();
+    const nx = ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+    const ny = 1 - ((clientY - rect.top) / Math.max(1, rect.height)) * 2;
+    const inv = this.invViewProjMat;
+    const tx = inv[0] * nx + inv[4] * ny + inv[8] * 1 + inv[12];
+    const ty = inv[1] * nx + inv[5] * ny + inv[9] * 1 + inv[13];
+    const tz = inv[2] * nx + inv[6] * ny + inv[10] * 1 + inv[14];
+    const tw = inv[3] * nx + inv[7] * ny + inv[11] * 1 + inv[15] || 1;
+    const fx = tx / tw - this.camX;
+    const fy = ty / tw - this.camY;
+    const fz = tz / tw - this.camZ;
+    const len = Math.hypot(fx, fy, fz) || 1;
+    return { ox: this.camX, oy: this.camY, oz: this.camZ, dx: fx / len, dy: fy / len, dz: fz / len };
+  }
+
+  private raycastBricks(ray: { ox: number; oy: number; oz: number; dx: number; dy: number; dz: number }): { idx: number; t: number; nx: number; ny: number; nz: number } | null {
+    let bestT = 1e9;
+    let bestIdx = -1;
+    let bnx = 0, bny = 1, bnz = 0;
+
+    for (let i = 0; i < this.bricks.length; i++) {
+      const b = this.bricks[i];
+      const minX = b.x - b.sx * 0.5, maxX = b.x + b.sx * 0.5;
+      const minY = b.y - b.sy * 0.5, maxY = b.y + b.sy * 0.5;
+      const minZ = b.z - b.sz * 0.5, maxZ = b.z + b.sz * 0.5;
+
+      const invX = ray.dx !== 0 ? 1 / ray.dx : 1e9;
+      const invY = ray.dy !== 0 ? 1 / ray.dy : 1e9;
+      const invZ = ray.dz !== 0 ? 1 / ray.dz : 1e9;
+
+      const t1 = (minX - ray.ox) * invX, t2 = (maxX - ray.ox) * invX;
+      const t3 = (minY - ray.oy) * invY, t4 = (maxY - ray.oy) * invY;
+      const t5 = (minZ - ray.oz) * invZ, t6 = (maxZ - ray.oz) * invZ;
+
+      const tmin = Math.max(Math.min(t1, t2), Math.min(t3, t4), Math.min(t5, t6));
+      const tmax = Math.min(Math.max(t1, t2), Math.max(t3, t4), Math.max(t5, t6));
+
+      if (tmax >= 0 && tmin <= tmax && tmin > 0 && tmin < bestT) {
+        bestT = tmin;
+        bestIdx = i;
+        const hx = ray.ox + ray.dx * tmin;
+        const hy = ray.oy + ray.dy * tmin;
+        const hz = ray.oz + ray.dz * tmin;
+        const ex = Math.abs((hx - b.x) / (b.sx * 0.5));
+        const ey = Math.abs((hy - b.y) / (b.sy * 0.5));
+        const ez = Math.abs((hz - b.z) / (b.sz * 0.5));
+        if (ey >= ex && ey >= ez) { bnx = 0; bny = hy > b.y ? 1 : -1; bnz = 0; }
+        else if (ex >= ez) { bnx = hx > b.x ? 1 : -1; bny = 0; bnz = 0; }
+        else { bnx = 0; bny = 0; bnz = hz > b.z ? 1 : -1; }
+      }
+    }
+    return bestIdx >= 0 ? { idx: bestIdx, t: bestT, nx: bnx, ny: bny, nz: bnz } : null;
+  }
+
+  private placePartAt(x: number, y: number, z: number): void {
+    const def = STUDIO_PARTS.find((p) => p.id === this.partKind) || STUDIO_PARTS[0];
+    if (this.bricks.length >= MAX_STUDIO_BRICKS - 8) return;
+    const cx = clamp(x, STUDIO_MIN_XZ, STUDIO_MAX_XZ);
+    const cy = clamp(y, STUDIO_MIN_Y, STUDIO_MAX_Y);
+    const cz = clamp(z, STUDIO_MIN_XZ, STUDIO_MAX_XZ);
+    const startIdx = this.bricks.length;
+    const added: SerializedBrick[] = [];
+    const push = (b: SerializedBrick) => { this.bricks.push(b); added.push({ ...b }); };
+
+    if (def.id === 'prefab_tree') {
+      push({ x: cx, y: cy + 3, z: cz, sx: 2, sy: 6, sz: 2, colorIdx: 16, mat: MAT_STUDDED, flags: BF_SOLID });
+      push({ x: cx, y: cy + 7.5, z: cz, sx: 7, sy: 3, sz: 7, colorIdx: 7, mat: MAT_STUDDED, flags: BF_SOLID });
+      push({ x: cx, y: cy + 10, z: cz, sx: 4.5, sy: 2.5, sz: 4.5, colorIdx: 2, mat: MAT_STUDDED, flags: BF_SOLID });
+    } else if (def.id === 'prefab_tower') {
+      push({ x: cx, y: cy + 0.5, z: cz, sx: 10, sy: 1, sz: 10, colorIdx: 10, mat: MAT_STUDDED, flags: BF_SOLID | BF_DESTRUCTIBLE });
+      for (const ox of [-4, 4]) for (const oz of [-4, 4]) {
+        push({ x: cx + ox, y: cy + 5, z: cz + oz, sx: 2, sy: 8, sz: 2, colorIdx: this.colorIdx, mat: MAT_STUDDED, flags: BF_SOLID | BF_DESTRUCTIBLE });
+      }
+      push({ x: cx, y: cy + 9.5, z: cz, sx: 11, sy: 1, sz: 11, colorIdx: this.colorIdx, mat: MAT_STUDDED, flags: BF_SOLID | BF_DESTRUCTIBLE });
+      push({ x: cx, y: cy + 5, z: cz + 5.2, sx: 2, sy: 9, sz: 1, colorIdx: 12, mat: MAT_TRUSS, flags: BF_TRUSS });
+    } else {
+      const col = (def.id === 'brick' || def.id === 'smooth' || def.id === 'neon' || def.id === 'destructible') ? this.colorIdx : def.defaultColor;
+      push({
+        x: cx, y: cy + def.size[1] * 0.5, z: cz,
+        sx: def.size[0], sy: def.size[1], sz: def.size[2],
+        colorIdx: col,
+        mat: def.mat,
+        flags: def.flags,
+        moveAxis: def.moveAxis,
+        moveAmp: def.moveAxis ? 6 : undefined,
+        moveFreq: def.moveAxis ? 1.6 : undefined,
+      });
+    }
+    this.pushDelta({ kind: 'add', startIdx, bricks: added });
+    this.selectedIdx = this.bricks.length - 1;
+    this.markDirty();
+  }
+
+  private bindEvents(): void {
+    this.canvas.addEventListener('mousedown', this.onDown);
+    this.canvas.addEventListener('contextmenu', this.onCtx);
+    this.canvas.addEventListener('wheel', this.onWheel, { passive: false });
+    window.addEventListener('mousemove', this.onMove);
+    window.addEventListener('mouseup', this.onUp);
+    window.addEventListener('keydown', this.onKeyDown);
+    window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('resize', this.onResize);
+  }
+
+  private onCtx = (e: MouseEvent) => e.preventDefault();
+  private onWheel = (e: WheelEvent) => {
+    e.preventDefault();
+    this.flySpeed = clamp(this.flySpeed - e.deltaY * 0.02, 6, 90);
+  };
+
+  private onDown = (e: MouseEvent) => {
+    if (e.button === 2) {
+      this.rightDrag = true;
+      this.lastX = e.clientX;
+      this.lastY = e.clientY;
+      return;
+    }
+    if (e.button !== 0) return;
+    const ray = this.screenRay(e.clientX, e.clientY);
+    const hit = this.raycastBricks(ray);
+
+    if (this.tool === 'place') {
+      if (hit) {
+        const hx = ray.ox + ray.dx * hit.t;
+        const hy = ray.oy + ray.dy * hit.t;
+        const hz = ray.oz + ray.dz * hit.t;
+        this.placePartAt(this.snap(hx), this.snap(hy), this.snap(hz));
+      } else if (ray.dy < -0.02) {
+        const t = -ray.oy / ray.dy;
+        this.placePartAt(this.snap(ray.ox + ray.dx * t), 0, this.snap(ray.oz + ray.dz * t));
+      }
+    } else if (this.tool === 'select' || this.tool === 'resize' || this.tool === 'boxfill') {
+      if (hit) {
+        if (e.shiftKey) {
+          if (this.selectedIndices.has(hit.idx)) this.selectedIndices.delete(hit.idx);
+          else this.selectedIndices.add(hit.idx);
+        } else {
+          this.selectedIdx = hit.idx;
+        }
+      } else if (!e.shiftKey) {
+        this.selectedIndices.clear();
+      }
+      this.onChange();
+    } else if (this.tool === 'paint' && hit) {
+      this.selectedIdx = hit.idx;
+      this.paintSelected(this.colorIdx);
+    } else if (this.tool === 'delete' && hit) {
+      this.selectedIdx = hit.idx;
+      this.deleteSelected();
+    }
+  };
+
+  private onMove = (e: MouseEvent) => {
+    if (this.rightDrag) {
+      const dx = e.clientX - this.lastX;
+      const dy = e.clientY - this.lastY;
+      this.lastX = e.clientX;
+      this.lastY = e.clientY;
+      this.camYaw -= dx * 0.0055;
+      this.camPitch = clamp(this.camPitch - dy * 0.0045, -1.4, 1.4);
+      return;
+    }
+    if (this.tool === 'place') {
+      const rect = this.canvas.getBoundingClientRect();
+      if (e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
+        const ray = this.screenRay(e.clientX, e.clientY);
+        const hit = this.raycastBricks(ray);
+        if (hit) {
+          this.ghostPos = [this.snap(ray.ox + ray.dx * hit.t), this.snap(ray.oy + ray.dy * hit.t), this.snap(ray.oz + ray.dz * hit.t)];
+        } else {
+          this.ghostPos = null;
+        }
+      } else {
+        this.ghostPos = null;
+      }
+    } else {
+      this.ghostPos = null;
+    }
+  };
+
+  private onUp = (e: MouseEvent) => {
+    if (e.button === 2) this.rightDrag = false;
+  };
+
+  private onKeyDown = (e: KeyboardEvent) => {
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') { e.preventDefault(); this.undo(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.code === 'KeyY') { e.preventDefault(); this.redo(); return; }
+    if (e.code === 'KeyF') { e.preventDefault(); this.focusSelected(); return; }
+    if (e.code === 'Delete' || e.code === 'Backspace') { this.deleteSelected(); return; }
+    this.keys.add(e.code);
+  };
+
+  private onKeyUp = (e: KeyboardEvent) => this.keys.delete(e.code);
+
+  private onResize = () => {
+    if (this.disposed || !this.renderer) return;
+    const rect = this.canvas.getBoundingClientRect();
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(320, Math.round((rect.width || 900) * dpr));
+    const h = Math.max(240, Math.round((rect.height || 540) * dpr));
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+      this.renderer.resize(w, h);
+    }
+  };
+
+  private syncWorldFromBricks(): void {
+    this.world.resetPools();
+    for (let i = 0; i < this.bricks.length; i++) {
+      const b = this.bricks[i];
+      const rgb = getBrickRGB(b.colorIdx);
+      this.world.addBrick(b.x, b.y, b.z, b.sx, b.sy, b.sz, rgb[0], rgb[1], rgb[2], b.mat, b.flags, b.alpha ?? 1, b.param ?? 0);
+    }
+    this.worldDirty = false;
+  }
+
+  private loop = (nowMs: number) => {
+    if (this.disposed) return;
+    const dt = Math.min((nowMs - this.lastMs) / 1000, 0.05);
+    this.lastMs = nowMs;
+
+    const fX = -Math.sin(this.camYaw) * Math.cos(this.camPitch);
+    const fY = Math.sin(this.camPitch);
+    const fZ = -Math.cos(this.camYaw) * Math.cos(this.camPitch);
+    const rX = Math.cos(this.camYaw);
+    const rZ = -Math.sin(this.camYaw);
+
+    let fwd = 0, right = 0, up = 0;
+    if (this.keys.has('KeyW')) fwd += 1;
+    if (this.keys.has('KeyS')) fwd -= 1;
+    if (this.keys.has('KeyD')) right += 1;
+    if (this.keys.has('KeyA')) right -= 1;
+    if (this.keys.has('KeyE')) up += 1;
+    if (this.keys.has('KeyQ')) up -= 1;
+
+    const spd = this.flySpeed * dt;
+    this.camX += (fX * fwd + rX * right) * spd;
+    this.camY += (fY * fwd + up) * spd;
+    this.camZ += (fZ * fwd + rZ * right) * spd;
+
+    if (this.renderer) {
+      if (this.worldDirty) this.syncWorldFromBricks();
+      this.world.simTime = nowMs / 1000;
+
+      const aspect = (this.canvas.width || 900) / Math.max(1, this.canvas.height || 540);
+      mat4Perspective(this.projMat, (60 * Math.PI) / 180, aspect, 0.3, 640, this.renderer.zeroToOneDepth);
+      mat4LookAt(this.viewMat, this.camX, this.camY, this.camZ, this.camX + fX * 10, this.camY + fY * 10, this.camZ + fZ * 10, 0, 1, 0);
+      mat4Multiply(this.viewProjMat, this.projMat, this.viewMat);
+      mat4Invert(this.invViewProjMat, this.viewProjMat);
+
+      this.batches.buildFromWorld(this.world, -1, this.viewProjMat);
+
+      // SelectionBox wireframe around selected brick(s) (cap wireframe overlays at 24 for speed)
+      let shownSel = 0;
+      for (const idx of this.selectedIndices) {
+        if (shownSel >= 24) break;
+        if (idx < 0 || idx >= this.bricks.length) continue;
+        shownSel++;
+        const s = this.bricks[idx];
+        const hx = s.sx * 0.5 + 0.14;
+        const hy = s.sy * 0.5 + 0.14;
+        const hz = s.sz * 0.5 + 0.14;
+        const t = 0.20;
+        const r = 0.10, g = 0.92, b = 1.0;
+        for (const sxSign of [-1, 1]) {
+          for (const szSign of [-1, 1]) {
+            this.batches.pushBrick(true, s.x + sxSign * hx, s.y, s.z + szSign * hz, 0, 0, 0, t, hy * 2 + t, t, r, g, b, 1.0, MAT_NEON);
+          }
+        }
+        for (const sySign of [-1, 1]) {
+          for (const szSign of [-1, 1]) {
+            this.batches.pushBrick(true, s.x, s.y + sySign * hy, s.z + szSign * hz, 0, 0, 0, hx * 2 + t, t, t, r, g, b, 1.0, MAT_NEON);
+          }
+        }
+        for (const sySign of [-1, 1]) {
+          for (const sxSign of [-1, 1]) {
+            this.batches.pushBrick(true, s.x + sxSign * hx, s.y + sySign * hy, s.z, 0, 0, 0, t, t, hz * 2 + t, r, g, b, 1.0, MAT_NEON);
+          }
+        }
+      }
+
+      if (this.ghostPos && this.tool === 'place') {
+        const def = STUDIO_PARTS.find((p) => p.id === this.partKind) || STUDIO_PARTS[0];
+        this.batches.pushBrick(
+          false,
+          this.ghostPos[0], this.ghostPos[1] + def.size[1] * 0.5, this.ghostPos[2],
+          0, 0, 0, def.size[0], def.size[1], def.size[2],
+          0.25, 0.95, 0.45, 0.42, MAT_NEON
+        );
+      }
+
+      mat4LookAt(this.lightViewMat, 55, 95, 50, 0, 4, 0, 0, 1, 0);
+      mat4Ortho(this.lightProjMat, -90, 90, -90, 90, 5, 240, this.renderer.zeroToOneDepth);
+      mat4Multiply(this.lightViewProjMat, this.lightProjMat, this.lightViewMat);
+
+      this.renderer.render(this.viewProjMat, this.invViewProjMat, this.lightViewProjMat, this.camX, this.camY, this.camZ, this.world.simTime, this.batches);
+    }
+
+    this.rafId = requestAnimationFrame(this.loop);
+  };
+
+  public dispose(): void {
+    this.disposed = true;
+    cancelAnimationFrame(this.rafId);
+    this.canvas.removeEventListener('mousedown', this.onDown);
+    this.canvas.removeEventListener('contextmenu', this.onCtx);
+    this.canvas.removeEventListener('wheel', this.onWheel);
+    window.removeEventListener('mousemove', this.onMove);
+    window.removeEventListener('mouseup', this.onUp);
+    window.removeEventListener('keydown', this.onKeyDown);
+    window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('resize', this.onResize);
+    this.renderer?.dispose();
+    this.renderer = null;
+  }
+}
+
+export const BloxStudioEngine = RoadblocksStudioEngine;

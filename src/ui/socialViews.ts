@@ -1,0 +1,427 @@
+// People Directory, Friends System & User Profile Pages (#/user/<username>).
+// Supports official verified accounts: Roadblocks (Places), Klautthe (Catalog Hats/T-Shirts/Bundles), Jemni (Catalog Faces).
+
+import { renderAvatarPortrait, generateBadgeIcon, getCachedPlaceThumb } from '../engine/thumbnails';
+import { OFFICIAL_ACCOUNTS, HAT_DEFS, FACE_DEFS, TSHIRT_DEFS, BUNDLE_DEFS, defaultAvatar } from '../engine/avatar';
+import { ALL_BADGES, PLACES } from '../platform/places';
+import { platformApi } from '../platform/api';
+import { drawPixels16 } from './studioViews';
+import type { UserPublicSummary, PublishedPlaceSummary, CustomCatalogItem } from '../../server/types';
+
+function esc(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+export interface SocialCallbacks {
+  onOpenUser: (username: string) => void;
+  onOpenPlace: (placeId: string) => void;
+  onOpenCatalogItem: (itemKey: string) => void;
+  onJoinWsRoom: (placeId: string, roomId: string) => void;
+  onToast: (msg: string) => void;
+  onRequireAuth: () => void;
+}
+
+export async function renderPeopleDirectoryView(
+  container: HTMLElement,
+  initialQuery: string,
+  cb: SocialCallbacks
+): Promise<void> {
+  if (!platformApi.isOnline()) {
+    container.innerHTML = `
+      <div class="rbx-panel p-8 text-center space-y-2">
+        <h1 class="text-lg font-extrabold text-[#16202c]">People &amp; Friends Directory</h1>
+        <p class="text-xs text-[#556375]">Switch to Roadblocks Online to search players, manage Friend Requests, and join friends in-game.</p>
+      </div>
+    `;
+    return;
+  }
+
+  let query = initialQuery;
+  const load = async () => {
+    const users = await platformApi.fetchUsers(query);
+    const { friends, incoming } = platformApi.friendsData;
+    const friendIds = new Set(friends.map((f) => f.id));
+    const selfId = platformApi.currentUser?.id;
+
+    container.innerHTML = `
+      <div class="space-y-4">
+        <div class="rbx-panel p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h1 class="text-xl font-extrabold text-[#16202c]">People &amp; Friends</h1>
+            <p class="text-xs text-[#556375]">Find Roadblocks players, manage Friend Requests, and join friends in live servers.</p>
+          </div>
+          <form id="ppl-search-form" class="flex gap-2">
+            <input id="ppl-search-in" type="search" value="${esc(query)}" placeholder="Search username..."
+              class="bg-white border border-[#aeb7c4] rounded px-3 py-1.5 text-xs w-52" />
+            <button type="submit" class="rbx-btn-blue px-3.5 py-1.5 rounded text-xs">Search</button>
+          </form>
+        </div>
+
+        ${incoming.length > 0 ? `
+          <section class="rbx-panel overflow-hidden border-[#196ec7]">
+            <div class="rbx-panel-header px-4 py-2 text-sm text-[#134a8a]">Incoming Friend Requests (${incoming.length})</div>
+            <div class="p-3.5 space-y-2">
+              ${incoming.map((req) => `
+                <div class="rbx-subpanel p-2.5 flex items-center justify-between gap-3">
+                  <div class="flex items-center gap-2.5 cursor-pointer" data-open-user="${esc(req.user.username)}">
+                    <img src="${renderAvatarPortrait(req.user.avatar, 'bust', req.user.customTShirtPixels)}" class="w-10 h-10 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb]" />
+                    <div>
+                      <div class="text-xs font-extrabold text-[#196ec7]">${esc(req.user.username)}</div>
+                      <div class="text-[11px] text-[#556375]">${esc(req.user.statusBlurb)}</div>
+                    </div>
+                  </div>
+                  <div class="flex gap-1.5">
+                    <button data-fr-acc="${esc(req.requestId)}" type="button" class="rbx-btn-play px-3 py-1 rounded text-xs">Accept</button>
+                    <button data-fr-dec="${esc(req.requestId)}" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs">Decline</button>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          </section>
+        ` : ''}
+
+        <section class="rbx-panel p-4">
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+            ${users.map((u) => renderPersonCard(u, selfId, friendIds.has(u.id))).join('')}
+          </div>
+        </section>
+      </div>
+    `;
+
+    container.querySelector('#ppl-search-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      query = (container.querySelector('#ppl-search-in') as HTMLInputElement).value.trim();
+      load();
+    });
+    container.querySelectorAll<HTMLElement>('[data-open-user]').forEach((el) => {
+      el.addEventListener('click', () => cb.onOpenUser(el.dataset.openUser!));
+    });
+    container.querySelectorAll<HTMLButtonElement>('[data-add-friend]').forEach((b) => {
+      b.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
+        await platformApi.sendFriendRequest(b.dataset.addFriend!);
+        cb.onToast(`Friend Request sent to ${b.dataset.addFriend}!`);
+        load();
+      });
+    });
+    container.querySelectorAll<HTMLButtonElement>('[data-join-friend]').forEach((b) => {
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        cb.onJoinWsRoom(b.dataset.joinPlace!, b.dataset.joinFriend!);
+      });
+    });
+    container.querySelectorAll<HTMLButtonElement>('[data-fr-acc]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        await platformApi.respondFriendRequest(b.dataset.frAcc!, 'accept');
+        cb.onToast('Friend Request accepted!');
+        load();
+      });
+    });
+    container.querySelectorAll<HTMLButtonElement>('[data-fr-dec]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        await platformApi.respondFriendRequest(b.dataset.frDec!, 'decline');
+        load();
+      });
+    });
+  };
+  await load();
+}
+
+function renderPersonCard(u: UserPublicSummary, selfId: string | undefined, isFriend: boolean): string {
+  const img = renderAvatarPortrait(u.avatar, 'bust', u.customTShirtPixels);
+  const badge = u.isOfficial
+    ? `<span class="text-[10px] font-bold text-[#134a8a]">Official Account</span>`
+    : u.presence.status === 'playing'
+      ? `<span class="text-[10px] font-bold text-[#15803d]">&#9679; Playing ${esc(u.presence.placeTitle || u.presence.placeId || 'Place')}</span>`
+      : u.presence.status === 'online'
+        ? `<span class="text-[10px] font-bold text-[#196ec7]">&#9679; Online</span>`
+        : `<span class="text-[10px] font-bold text-[#64748b]">&#9675; Offline</span>`;
+
+  return `
+    <div class="rbx-subpanel p-3 flex items-center justify-between gap-2.5 cursor-pointer hover:border-[#196ec7]" data-open-user="${esc(u.username)}">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <img src="${img}" alt="" class="w-12 h-12 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
+        <div class="min-w-0">
+          <div class="text-xs font-extrabold text-[#143d70] truncate flex items-center gap-1">
+            <span>${esc(u.username)}</span>
+            ${u.isOfficial ? '<span class="rb-official-pill">OFFICIAL</span>' : ''}
+          </div>
+          <div>${badge}</div>
+          <div class="text-[11px] text-[#556375] truncate">${u.isOfficial ? esc(u.statusBlurb) : `${u.stats.totalWins} Wins · ${u.stats.totalKos} KOs`}</div>
+        </div>
+      </div>
+      <div class="flex flex-col gap-1 shrink-0">
+        ${u.presence.status === 'playing' && u.presence.roomId
+          ? `<button data-join-friend="${esc(u.presence.roomId)}" data-join-place="${esc(u.presence.placeId || 'crossroads')}" type="button" class="rbx-btn-play px-2.5 py-1 rounded text-[11px]">Join</button>`
+          : ''
+        }
+        ${!u.isOfficial && selfId !== u.id && !isFriend
+          ? `<button data-add-friend="${esc(u.username)}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-[11px]">+ Friend</button>`
+          : isFriend ? `<span class="text-[10px] font-bold text-[#1d8a34] text-center">Friends &#10003;</span>` : ''
+        }
+      </div>
+    </div>
+  `;
+}
+
+export async function renderUserProfileView(
+  container: HTMLElement,
+  username: string,
+  cb: SocialCallbacks
+): Promise<void> {
+  let user: UserPublicSummary | null = null;
+  let createdPlaces: PublishedPlaceSummary[] = [];
+  let createdItems: CustomCatalogItem[] = [];
+  let friends: UserPublicSummary[] = [];
+
+  if (platformApi.isOnline()) {
+    const data = await platformApi.fetchUserProfile(username);
+    if (data) {
+      user = data.user;
+      createdPlaces = data.createdPlaces;
+      createdItems = data.createdItems;
+      friends = data.friends;
+    }
+  }
+
+  // Fallback for official accounts (Roadblocks, Klautthe, Jemni) so their profiles work in Offline Sandbox too!
+  if (!user) {
+    const off = OFFICIAL_ACCOUNTS.find((a) => a.username.toLowerCase() === username.toLowerCase());
+    if (off) {
+      user = {
+        id: off.id,
+        username: off.username,
+        isOfficial: true,
+        createdAt: Date.now(),
+        bio: off.bio,
+        statusBlurb: off.statusBlurb,
+        avatar: off.avatar,
+        customTShirtId: null,
+        customTShirtPixels: null,
+        badges: {},
+        stats: { totalWins: 0, totalKos: 0, roundsPlayed: 0, obbyBestSec: null, visitsByPlace: {}, recentlyPlayed: [] },
+        presence: { status: 'offline' },
+      };
+    }
+  }
+
+  if (!user) {
+    container.innerHTML = `<div class="rbx-panel p-6 text-center text-sm font-bold text-[#556375]">Player "${esc(username)}" not found.</div>`;
+    return;
+  }
+
+  const isSelf = platformApi.currentUser?.id === user.id;
+  const isFriend = platformApi.friendsData.friends.some((f) => f.id === user!.id);
+  const fullPortrait = renderAvatarPortrait(user.avatar, 'full', user.customTShirtPixels);
+  const totalVisits = Object.values(user.stats.visitsByPlace || {}).reduce((a, b) => a + b, 0);
+  const unlockedBadges = ALL_BADGES.filter((b) => user!.badges[b.id]);
+
+  // Official owned catalogs for Roadblocks / Klautthe / Jemni
+  const lower = user.username.toLowerCase();
+  const officialOwnedPlaces = lower === 'roadblocks' ? PLACES : [];
+  const officialCatalogCards: Array<{ key: string; name: string; priceLabel: string; avatar: typeof user.avatar; mode: 'bust' | 'full' }> = [];
+  const mannequin = defaultAvatar();
+  if (lower === 'klautthe') {
+    for (const h of HAT_DEFS) if (h.id > 0) officialCatalogCards.push({ key: `hat:${h.id}`, name: h.name, priceLabel: h.costTix === 0 ? 'Free' : `${h.costTix} Tix`, avatar: { ...mannequin, hat: h.id }, mode: 'bust' });
+    for (const t of TSHIRT_DEFS) if (t.id > 0) officialCatalogCards.push({ key: `tshirt:${t.id}`, name: t.name, priceLabel: t.costTix === 0 ? 'Free' : `${t.costTix} Tix`, avatar: { ...mannequin, tshirt: t.id }, mode: 'full' });
+    for (const b of BUNDLE_DEFS) officialCatalogCards.push({ key: `bundle:${b.id}`, name: b.name, priceLabel: `${b.costTix} Tix`, avatar: { ...b.colors, hat: b.hatId, face: b.faceId, tshirt: b.tshirtId }, mode: 'full' });
+  } else if (lower === 'jemni') {
+    for (const f of FACE_DEFS) if (f.id > 0) officialCatalogCards.push({ key: `face:${f.id}`, name: f.name, priceLabel: f.costTix === 0 ? 'Free' : `${f.costTix} Tix`, avatar: { ...mannequin, face: f.id }, mode: 'bust' });
+  }
+
+  const statusHtml = user.isOfficial
+    ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#dbeafe] border border-[#2563eb] text-[#1e40af] text-xs font-extrabold">OFFICIAL ROADBLOCKS ACCOUNT</span>`
+    : user.presence.status === 'playing'
+      ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#dcfce7] border border-[#22c55e] text-[#15803d] text-xs font-extrabold">
+           &#9679; Playing ${esc(user.presence.placeTitle || user.presence.placeId || 'Place')}
+         </span>
+         ${user.presence.roomId ? `<button id="up-join-game" type="button" class="rbx-btn-play px-4 py-1 rounded text-xs">Join Game</button>` : ''}`
+      : user.presence.status === 'online'
+        ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#dbeafe] border border-[#3b82f6] text-[#1d4ed8] text-xs font-bold">&#9679; Online</span>`
+        : `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#e2e8f0] text-[#475569] text-xs font-bold">&#9675; Offline</span>`;
+
+  container.innerHTML = `
+    <div class="space-y-4">
+      <section class="rbx-panel p-5 grid grid-cols-1 md:grid-cols-12 gap-5">
+        <div class="md:col-span-4 flex flex-col items-center gap-3">
+          <div class="w-56 h-56 rounded border border-[#aeb7c4] bg-gradient-to-b from-[#98c8f2] to-[#d9ebfa] overflow-hidden">
+            <img src="${fullPortrait}" alt="${esc(user.username)}" class="w-full h-full object-cover" />
+          </div>
+          <div class="text-xs italic text-[#475569] text-center">"${esc(user.statusBlurb)}"</div>
+        </div>
+
+        <div class="md:col-span-8 flex flex-col justify-between gap-4">
+          <div class="space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <h1 class="text-2xl font-extrabold text-[#16202c]">${esc(user.username)}</h1>
+                ${user.isOfficial ? '<span class="rb-official-pill">OFFICIAL</span>' : ''}
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                ${statusHtml}
+                ${!user.isOfficial && !isSelf && !isFriend && platformApi.isOnline() ? `<button id="up-add-fr" type="button" class="rbx-btn-blue px-3.5 py-1 rounded text-xs">+ Add Friend</button>` : ''}
+                ${isFriend ? `<span class="text-xs font-bold text-[#1d8a34] px-2">Friends &#10003;</span>` : ''}
+              </div>
+            </div>
+
+            <div class="rbx-subpanel p-3 text-xs space-y-2">
+              <div class="font-extrabold text-[#134a8a]">About ${esc(user.username)}</div>
+              ${isSelf
+                ? `<form id="up-bio-form" class="space-y-2">
+                     <input id="up-status-in" type="text" maxlength="140" value="${esc(user.statusBlurb)}" placeholder="Status Blurb..." class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1" />
+                     <textarea id="up-bio-in" rows="2" maxlength="300" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1">${esc(user.bio)}</textarea>
+                     <button type="submit" class="rbx-btn-blue px-3 py-1 rounded text-xs">Save Profile</button>
+                   </form>`
+                : `<p class="text-[#354354] leading-relaxed">${esc(user.bio)}</p>`
+              }
+            </div>
+          </div>
+
+          <div class="grid grid-cols-4 border-t border-[#cfd6e0] pt-3 text-center">
+            <div><div class="text-[10px] font-bold uppercase text-[#5c6a7c]">Joined</div><div class="text-xs font-extrabold">${new Date(user.createdAt).toLocaleDateString()}</div></div>
+            <div><div class="text-[10px] font-bold uppercase text-[#5c6a7c]">Place Visits</div><div class="text-xs font-extrabold">${totalVisits}</div></div>
+            <div><div class="text-[10px] font-bold uppercase text-[#5c6a7c]">Total Wins</div><div class="text-xs font-extrabold text-[#134a8a]">${user.stats.totalWins}</div></div>
+            <div><div class="text-[10px] font-bold uppercase text-[#5c6a7c]">Total KOs</div><div class="text-xs font-extrabold text-[#c4281c]">${user.stats.totalKos}</div></div>
+          </div>
+        </div>
+      </section>
+
+      ${officialOwnedPlaces.length > 0 ? `
+        <section class="rbx-panel overflow-hidden">
+          <div class="rbx-panel-header px-4 py-2 text-sm">Official Places (${officialOwnedPlaces.length})</div>
+          <div class="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+            ${officialOwnedPlaces.map((p) => {
+              const thumb = getCachedPlaceThumb(p.id, 0);
+              return `
+                <div class="rbx-subpanel overflow-hidden cursor-pointer hover:border-[#196ec7]" data-open-place="${esc(p.id)}">
+                  <div class="aspect-video bg-[#cdd6e0] border-b border-[#c3cbd6] overflow-hidden">
+                    ${thumb ? `<img src="${thumb}" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-xs text-[#556375]">${esc(p.title)}</div>`}
+                  </div>
+                  <div class="p-2.5">
+                    <div class="text-xs font-extrabold text-[#143d70] truncate">${esc(p.title)}</div>
+                    <div class="text-[11px] text-[#556375]">${esc(p.genre)}</div>
+                  </div>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </section>
+      ` : ''}
+
+      ${officialCatalogCards.length > 0 ? `
+        <section class="rbx-panel overflow-hidden">
+          <div class="rbx-panel-header px-4 py-2 text-sm">Official Catalog Items (${officialCatalogCards.length})</div>
+          <div class="p-4 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
+            ${officialCatalogCards.map((it) => `
+              <div class="rbx-subpanel p-2 text-center cursor-pointer hover:border-[#196ec7]" data-open-item="${esc(it.key)}">
+                <img src="${renderAvatarPortrait(it.avatar, it.mode)}" class="w-16 h-16 mx-auto rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] object-cover" />
+                <div class="text-[11px] font-bold text-[#143d70] truncate mt-1">${esc(it.name)}</div>
+                <div class="text-[10px] font-bold text-[#b45309]">${esc(it.priceLabel)}</div>
+              </div>
+            `).join('')}
+          </div>
+        </section>
+      ` : ''}
+
+      ${!user.isOfficial ? `
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <section class="rbx-panel overflow-hidden">
+            <div class="rbx-panel-header px-4 py-2 text-sm">Friends (${friends.length})</div>
+            <div class="p-3.5 grid grid-cols-3 sm:grid-cols-4 gap-2.5">
+              ${friends.length === 0
+                ? `<div class="col-span-full text-xs text-[#556375]">No friends yet.</div>`
+                : friends.map((f) => `
+                    <div class="rbx-subpanel p-2 text-center cursor-pointer hover:border-[#196ec7]" data-open-user="${esc(f.username)}">
+                      <img src="${renderAvatarPortrait(f.avatar, 'bust', f.customTShirtPixels)}" class="w-12 h-12 mx-auto rounded-xs border border-[#aeb7c4] bg-[#9ec5eb]" />
+                      <div class="text-[11px] font-bold text-[#143d70] truncate mt-1">${esc(f.username)}</div>
+                    </div>
+                  `).join('')
+              }
+            </div>
+          </section>
+
+          <section class="rbx-panel overflow-hidden">
+            <div class="rbx-panel-header px-4 py-2 text-sm">Badges (${unlockedBadges.length})</div>
+            <div class="p-3.5 grid grid-cols-3 sm:grid-cols-4 gap-2.5">
+              ${unlockedBadges.length === 0
+                ? `<div class="col-span-full text-xs text-[#556375]">No badges unlocked yet.</div>`
+                : unlockedBadges.map((b) => `
+                    <div class="rbx-subpanel p-2 text-center">
+                      <img src="${generateBadgeIcon(b, true)}" class="w-11 h-11 mx-auto" />
+                      <div class="text-[10px] font-bold text-[#16202c] truncate mt-1">${esc(b.name)}</div>
+                    </div>
+                  `).join('')
+              }
+            </div>
+          </section>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <section class="rbx-panel overflow-hidden">
+            <div class="rbx-panel-header px-4 py-2 text-sm">Created Places (${createdPlaces.length})</div>
+            <div class="p-3.5 grid grid-cols-1 sm:grid-cols-2 gap-3">
+              ${createdPlaces.length === 0
+                ? `<div class="col-span-full text-xs text-[#556375]">No Studio Places published yet.</div>`
+                : createdPlaces.map((p) => `
+                    <div class="rbx-subpanel overflow-hidden cursor-pointer hover:border-[#196ec7]" data-open-place="${esc(p.id)}">
+                      ${p.thumbDataUrl ? `<img src="${p.thumbDataUrl}" class="w-full aspect-video object-cover border-b border-[#c3cbd6]" />` : ''}
+                      <div class="p-2 text-xs font-extrabold text-[#143d70] truncate">${esc(p.title)}</div>
+                    </div>
+                  `).join('')
+              }
+            </div>
+          </section>
+
+          <section class="rbx-panel overflow-hidden">
+            <div class="rbx-panel-header px-4 py-2 text-sm">Created Catalog Items (${createdItems.length})</div>
+            <div class="p-3.5 grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+              ${createdItems.length === 0
+                ? `<div class="col-span-full text-xs text-[#556375]">No Catalog items published yet.</div>`
+                : createdItems.map((it) => `
+                    <div class="rbx-subpanel p-2 text-center cursor-pointer hover:border-[#196ec7]" data-open-item="custom-tshirt:${esc(it.id)}">
+                      <canvas data-up-px="${esc(it.id)}" width="56" height="56" class="w-14 h-14 mx-auto border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas>
+                      <div class="text-[11px] font-bold text-[#143d70] truncate mt-1">${esc(it.name)}</div>
+                      <div class="text-[10px] font-bold text-[#b45309]">${it.priceTix} Tix</div>
+                    </div>
+                  `).join('')
+              }
+            </div>
+          </section>
+        </div>
+      ` : ''}
+    </div>
+  `;
+
+  container.querySelector('#up-join-game')?.addEventListener('click', () => {
+    if (user?.presence.roomId && user.presence.placeId) {
+      cb.onJoinWsRoom(user.presence.placeId, user.presence.roomId);
+    }
+  });
+  container.querySelector('#up-add-fr')?.addEventListener('click', async () => {
+    if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
+    await platformApi.sendFriendRequest(user!.username);
+    cb.onToast(`Friend Request sent to ${user!.username}!`);
+  });
+  container.querySelector('#up-bio-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const statusBlurb = (container.querySelector('#up-status-in') as HTMLInputElement).value;
+    const bio = (container.querySelector('#up-bio-in') as HTMLTextAreaElement).value;
+    await platformApi.updateProfile({ statusBlurb, bio });
+    cb.onToast('Profile saved!');
+    renderUserProfileView(container, username, cb);
+  });
+  container.querySelectorAll<HTMLElement>('[data-open-user]').forEach((el) => {
+    el.addEventListener('click', () => cb.onOpenUser(el.dataset.openUser!));
+  });
+  container.querySelectorAll<HTMLElement>('[data-open-place]').forEach((el) => {
+    el.addEventListener('click', () => cb.onOpenPlace(el.dataset.openPlace!));
+  });
+  container.querySelectorAll<HTMLElement>('[data-open-item]').forEach((el) => {
+    el.addEventListener('click', () => cb.onOpenCatalogItem(el.dataset.openItem!));
+  });
+  container.querySelectorAll<HTMLCanvasElement>('canvas[data-up-px]').forEach((c) => {
+    const it = createdItems.find((x) => x.id === c.dataset.upPx);
+    if (it) drawPixels16(c, it.pixels16);
+  });
+}
