@@ -8,8 +8,10 @@ import {
   buildSphereMesh,
   buildLinkedSwordMesh,
   buildPropMeshes,
+  buildWedgeMesh,
   type MeshData,
 } from './meshes';
+import { DEFAULT_ATMOSPHERE, type AtmosphereState } from './atmosphere';
 import {
   RenderBatches,
   INSTANCE_BYTES,
@@ -19,6 +21,8 @@ import {
   MAX_SPHERE_INST,
   MAX_SWORD_INST,
   MAX_PROP_INST,
+  MAX_WEDGE_INST,
+  MAX_WEDGE_TRANSP_INST,
 } from './instanceBuilder';
 import type { IRenderer, RendererStats } from './rendererWebGPU';
 
@@ -48,10 +52,13 @@ out vec4 vLightPos;
 void main() {
   mat4 model = mat4(iM0, iM1, iM2, iM3);
   vec4 wp = model * vec4(aPos, 1.0);
-  vec3 rx = normalize(iM0.xyz);
-  vec3 ry = normalize(iM1.xyz);
-  vec3 rz = normalize(iM2.xyz);
-  vec3 wn = normalize(rx * aNorm.x + ry * aNorm.y + rz * aNorm.z);
+  float sxLen = max(length(iM0.xyz), 0.0001);
+  float syLen = max(length(iM1.xyz), 0.0001);
+  float szLen = max(length(iM2.xyz), 0.0001);
+  vec3 rx = iM0.xyz / sxLen;
+  vec3 ry = iM1.xyz / syLen;
+  vec3 rz = iM2.xyz / szLen;
+  vec3 wn = normalize(rx * (aNorm.x / sxLen) + ry * (aNorm.y / syLen) + rz * (aNorm.z / szLen));
 
   vWorldPos = wp.xyz;
   vWorldNorm = wn;
@@ -76,6 +83,10 @@ in vec4 vLightPos;
 
 uniform vec4 uCamPos;
 uniform vec4 uSunDir;
+uniform vec4 uSkyZenith;
+uniform vec4 uSkyHorizon;
+uniform vec4 uFogColor;
+uniform vec4 uSunColor;
 
 out vec4 fragColor;
 
@@ -260,7 +271,7 @@ void main() {
     float lz = (vLocalPos.z + 0.5) * sc.z;
     float studFw = max(fwidth(lx), fwidth(lz));
     float studAA = 1.0 - smoothstep(0.18, 0.56, studFw);
-    if (vLocalNorm.y > 0.7) {
+    if (vLocalNorm.y > 0.9) {
       vec2 cell = fract(vec2(lx, lz)) - 0.5;
       float d = length(cell);
       float rim = smoothstep(0.24, 0.32, d) * (1.0 - smoothstep(0.32, 0.39, d)) * studAA;
@@ -270,7 +281,7 @@ void main() {
       baseCol += vec3(0.045) * cap;
       vec2 dir2 = cell / max(d, 0.001);
       N = normalize(N + vec3(dir2.x, 0.0, dir2.y) * rim * 0.52);
-    } else if (vLocalNorm.y < -0.7) {
+    } else if (vLocalNorm.y < -0.9) {
       vec2 cell = fract(vec2(lx, lz)) - 0.5;
       float d = length(cell);
       float recess = smoothstep(0.24, 0.30, d) * (1.0 - smoothstep(0.30, 0.36, d)) * studAA;
@@ -322,16 +333,23 @@ void main() {
   vec3 H = normalize(L + V);
   float ndotl = max(dot(N, L), 0.0);
   float hemi = N.y * 0.5 + 0.5;
-  vec3 ambient = mix(vec3(0.18, 0.22, 0.30), vec3(0.34, 0.43, 0.56), hemi);
-  vec3 sunCol = vec3(1.06, 0.99, 0.90);
+  float ambTint = uSkyZenith.w;
+  float flash = uFogColor.w;
+  vec3 ambient = mix(vec3(0.18, 0.22, 0.30), vec3(0.34, 0.43, 0.56), hemi) * ambTint + vec3(flash * 0.45);
+  vec3 sunCol = uSunColor.xyz;
   float spec = pow(max(dot(N, H), 0.0), specPow) * specStr * step(0.01, ndotl);
 
   vec3 lit = baseCol * (ambient + sunCol * ndotl * 0.88) + sunCol * spec;
   lit = mix(lit, baseCol * 1.15, emissive);
 
   float dist = length(uCamPos.xyz - vWorldPos);
-  float fogAmt = clamp((dist - 155.0) / 280.0, 0.0, 0.65);
-  lit = mix(lit, vec3(0.74, 0.88, 0.99), fogAmt);
+  float fogDens = uSkyHorizon.w;
+  float fogStart = mix(155.0, 28.0, fogDens);
+  float fogRange = mix(280.0, 95.0, fogDens);
+  float fogMax = mix(0.65, 0.90, fogDens);
+  float fogAmt = clamp((dist - fogStart) / fogRange, 0.0, fogMax);
+  vec3 fogCol = clamp(uFogColor.xyz + vec3(flash * 0.35), 0.0, 1.0);
+  lit = mix(lit, fogCol, fogAmt);
   vec3 finalRgb = clamp(pow(clamp(lit, 0.0, 1.35), vec3(0.96)), 0.0, 1.0);
   fragColor = vec4(finalRgb, vColor.a);
 }
@@ -353,6 +371,10 @@ in vec2 vNdc;
 uniform mat4 uInvVP;
 uniform vec4 uCamPos;
 uniform vec4 uSunDir;
+uniform vec4 uSkyZenith;
+uniform vec4 uSkyHorizon;
+uniform vec4 uFogColor;
+uniform vec4 uSunColor;
 out vec4 fragColor;
 
 float hash2(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }
@@ -377,29 +399,35 @@ void main() {
   vec4 farClip = uInvVP * vec4(vNdc, 1.0, 1.0);
   vec3 dir = normalize(farClip.xyz / farClip.w - uCamPos.xyz);
   float h = clamp(dir.y, -0.2, 1.0);
-  vec3 zenith = vec3(0.21, 0.51, 0.89);
-  vec3 horizon = vec3(0.76, 0.90, 1.00);
-  vec3 below = vec3(0.58, 0.78, 0.96);
-  vec3 sky = h < 0.0 ? mix(horizon, below, clamp(-h * 4.0, 0.0, 1.0)) : mix(horizon, zenith, pow(max(h, 0.0), 0.58));
+  vec3 zenith = uSkyZenith.xyz;
+  vec3 horizon = uSkyHorizon.xyz;
+  vec3 below = mix(horizon, zenith * 0.75, 0.35);
+  vec3 sky = h < 0.0 ? mix(horizon, below, clamp(-h * 4.0, 0.0, 1.0)) : mix(horizon, zenith, pow(max(h, 0.0001), 0.58));
 
   if (dir.y > 0.03) {
     float t = uCamPos.w * 0.015;
     vec2 uv = dir.xz / (dir.y + 0.18) * 1.45 + vec2(t, t * 0.4);
     float c = fbm(uv);
     float mask = smoothstep(0.50, 0.74, c) * smoothstep(0.03, 0.22, dir.y);
-    vec3 shade = mix(vec3(0.85, 0.91, 0.98), vec3(1.0, 1.0, 0.98), smoothstep(0.54, 0.78, c));
+    vec3 cloudLo = mix(horizon * 0.85, vec3(0.85, 0.91, 0.98), 0.35 * uSkyZenith.w);
+    vec3 cloudHi = mix(horizon * 1.05, vec3(1.0, 1.0, 0.98), 0.55 * uSkyZenith.w);
+    vec3 shade = mix(cloudLo, cloudHi, smoothstep(0.54, 0.78, c));
     sky = mix(sky, shade, mask * 0.90);
   }
   vec3 sunD = normalize(uSunDir.xyz);
   float sdot = max(dot(dir, sunD), 0.0);
-  sky += vec3(1.0, 0.95, 0.80) * pow(sdot, 22.0) * 0.28;
-  sky += vec3(1.0, 0.99, 0.92) * smoothstep(0.9972, 0.9990, sdot) * 1.1;
+  float sunVis = clamp(uSkyZenith.w * (1.0 - uSkyHorizon.w * 0.6), 0.15, 1.0);
+  sky += uSunColor.xyz * pow(sdot, 22.0) * 0.26 * sunVis;
+  sky += mix(uSunColor.xyz, vec3(1.0), 0.5) * smoothstep(0.9972, 0.9990, sdot) * 1.1 * sunVis;
+  sky += vec3(uFogColor.w * 0.45);
   fragColor = vec4(clamp(sky, 0.0, 1.0), 1.0);
 }
 `;
 
 interface GLMesh {
   vao: WebGLVertexArrayObject;
+  vb: WebGLBuffer;
+  ib: WebGLBuffer;
   instBuf: WebGLBuffer;
   indexCount: number;
 }
@@ -418,13 +446,23 @@ export class WebGL2FallbackRenderer implements IRenderer {
   private uLightVP: WebGLUniformLocation | null;
   private uCamPos: WebGLUniformLocation | null;
   private uSunDir: WebGLUniformLocation | null;
+  private uMainSkyZenith: WebGLUniformLocation | null;
+  private uMainSkyHorizon: WebGLUniformLocation | null;
+  private uMainFogColor: WebGLUniformLocation | null;
+  private uMainSunColor: WebGLUniformLocation | null;
 
   private uSkyInvVP: WebGLUniformLocation | null;
   private uSkyCam: WebGLUniformLocation | null;
   private uSkySun: WebGLUniformLocation | null;
+  private uSkySkyZenith: WebGLUniformLocation | null;
+  private uSkySkyHorizon: WebGLUniformLocation | null;
+  private uSkyFogColor: WebGLUniformLocation | null;
+  private uSkySunColor: WebGLUniformLocation | null;
 
   private meshBrickOpaque: GLMesh;
   private meshBrickTransp: GLMesh;
+  private meshWedgeOpaque: GLMesh;
+  private meshWedgeTransp: GLMesh;
   private meshHead: GLMesh;
   private meshSphere: GLMesh;
   private meshSword: GLMesh;
@@ -444,14 +482,25 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.uLightVP = gl.getUniformLocation(this.progMain, 'uLightVP');
     this.uCamPos = gl.getUniformLocation(this.progMain, 'uCamPos');
     this.uSunDir = gl.getUniformLocation(this.progMain, 'uSunDir');
+    this.uMainSkyZenith = gl.getUniformLocation(this.progMain, 'uSkyZenith');
+    this.uMainSkyHorizon = gl.getUniformLocation(this.progMain, 'uSkyHorizon');
+    this.uMainFogColor = gl.getUniformLocation(this.progMain, 'uFogColor');
+    this.uMainSunColor = gl.getUniformLocation(this.progMain, 'uSunColor');
 
     this.uSkyInvVP = gl.getUniformLocation(this.progSky, 'uInvVP');
     this.uSkyCam = gl.getUniformLocation(this.progSky, 'uCamPos');
     this.uSkySun = gl.getUniformLocation(this.progSky, 'uSunDir');
+    this.uSkySkyZenith = gl.getUniformLocation(this.progSky, 'uSkyZenith');
+    this.uSkySkyHorizon = gl.getUniformLocation(this.progSky, 'uSkyHorizon');
+    this.uSkyFogColor = gl.getUniformLocation(this.progSky, 'uFogColor');
+    this.uSkySunColor = gl.getUniformLocation(this.progSky, 'uSunColor');
 
     const brick = buildBeveledBrickMesh();
+    const wedge = buildWedgeMesh();
     this.meshBrickOpaque = this.createMesh(brick, MAX_BRICK_INST);
     this.meshBrickTransp = this.createMesh(brick, MAX_TRANSP_INST);
+    this.meshWedgeOpaque = this.createMesh(wedge, MAX_WEDGE_INST);
+    this.meshWedgeTransp = this.createMesh(wedge, MAX_WEDGE_TRANSP_INST);
     this.meshHead = this.createMesh(buildR6HeadMesh(), MAX_HEAD_INST);
     this.meshSphere = this.createMesh(buildSphereMesh(), MAX_SPHERE_INST);
     this.meshSword = this.createMesh(buildLinkedSwordMesh(), MAX_SWORD_INST);
@@ -514,7 +563,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
     }
 
     gl.bindVertexArray(null);
-    return { vao, instBuf, indexCount: m.indexCount };
+    return { vao, vb, ib, instBuf, indexCount: m.indexCount };
   }
 
   public resize(width: number, height: number): void {
@@ -537,13 +586,14 @@ export class WebGL2FallbackRenderer implements IRenderer {
     lightViewProj: Float32Array,
     camX: number, camY: number, camZ: number,
     simTime: number,
-    batches: RenderBatches
+    batches: RenderBatches,
+    atmosphere: Readonly<AtmosphereState> = DEFAULT_ATMOSPHERE
   ): void {
     const t0 = performance.now();
     const gl = this.gl;
     this.lastDrawCalls = 0;
 
-    gl.clearColor(0.45, 0.72, 0.96, 1.0);
+    gl.clearColor(atmosphere.skyHorizon[0], atmosphere.skyHorizon[1], atmosphere.skyHorizon[2], 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
     gl.useProgram(this.progMain);
@@ -551,10 +601,15 @@ export class WebGL2FallbackRenderer implements IRenderer {
     gl.uniformMatrix4fv(this.uLightVP, false, lightViewProj);
     gl.uniform4f(this.uCamPos, camX, camY, camZ, simTime);
     gl.uniform4f(this.uSunDir, 0.45, 0.78, 0.42, 0);
+    gl.uniform4f(this.uMainSkyZenith, atmosphere.skyZenith[0], atmosphere.skyZenith[1], atmosphere.skyZenith[2], atmosphere.ambientTint);
+    gl.uniform4f(this.uMainSkyHorizon, atmosphere.skyHorizon[0], atmosphere.skyHorizon[1], atmosphere.skyHorizon[2], atmosphere.fogDensity);
+    gl.uniform4f(this.uMainFogColor, atmosphere.fogColor[0], atmosphere.fogColor[1], atmosphere.fogColor[2], atmosphere.flashBoost);
+    gl.uniform4f(this.uMainSunColor, atmosphere.sunColor[0], atmosphere.sunColor[1], atmosphere.sunColor[2], 1.0);
 
     gl.depthMask(true);
     gl.disable(gl.BLEND);
     this.drawBatch(this.meshBrickOpaque, batches.brickOpaque, batches.brickOpaqueCount);
+    this.drawBatch(this.meshWedgeOpaque, batches.wedgeOpaque, batches.wedgeOpaqueCount);
     this.drawBatch(this.meshHead, batches.heads, batches.headCount);
     this.drawBatch(this.meshSphere, batches.spheres, batches.sphereCount);
     this.drawBatch(this.meshSword, batches.swords, batches.swordCount);
@@ -567,17 +622,22 @@ export class WebGL2FallbackRenderer implements IRenderer {
     gl.uniformMatrix4fv(this.uSkyInvVP, false, invViewProj);
     gl.uniform4f(this.uSkyCam, camX, camY, camZ, simTime);
     gl.uniform4f(this.uSkySun, 0.45, 0.78, 0.42, 0);
+    gl.uniform4f(this.uSkySkyZenith, atmosphere.skyZenith[0], atmosphere.skyZenith[1], atmosphere.skyZenith[2], atmosphere.ambientTint);
+    gl.uniform4f(this.uSkySkyHorizon, atmosphere.skyHorizon[0], atmosphere.skyHorizon[1], atmosphere.skyHorizon[2], atmosphere.fogDensity);
+    gl.uniform4f(this.uSkyFogColor, atmosphere.fogColor[0], atmosphere.fogColor[1], atmosphere.fogColor[2], atmosphere.flashBoost);
+    gl.uniform4f(this.uSkySunColor, atmosphere.sunColor[0], atmosphere.sunColor[1], atmosphere.sunColor[2], 1.0);
     gl.bindVertexArray(this.skyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     this.lastDrawCalls++;
     gl.depthFunc(gl.LESS);
 
-    // Translucent bricks & particles
-    if (batches.brickTranspCount > 0) {
+    // Translucent bricks, wedges & particles
+    if (batches.brickTranspCount > 0 || batches.wedgeTranspCount > 0) {
       gl.useProgram(this.progMain);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       this.drawBatch(this.meshBrickTransp, batches.brickTransp, batches.brickTranspCount);
+      this.drawBatch(this.meshWedgeTransp, batches.wedgeTransp, batches.wedgeTranspCount);
       gl.disable(gl.BLEND);
     }
     gl.depthMask(true);
@@ -585,6 +645,8 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.lastInstances =
       batches.brickOpaqueCount +
       batches.brickTranspCount +
+      batches.wedgeOpaqueCount +
+      batches.wedgeTranspCount +
       batches.headCount +
       batches.sphereCount +
       batches.swordCount +
@@ -611,8 +673,10 @@ export class WebGL2FallbackRenderer implements IRenderer {
       gl.deleteProgram(this.progMain);
       gl.deleteProgram(this.progSky);
       gl.deleteVertexArray(this.skyVao);
-      for (const m of [this.meshBrickOpaque, this.meshBrickTransp, this.meshHead, this.meshSphere, this.meshSword]) {
+      for (const m of [this.meshBrickOpaque, this.meshBrickTransp, this.meshWedgeOpaque, this.meshWedgeTransp, this.meshHead, this.meshSphere, this.meshSword, ...this.meshProps]) {
         gl.deleteVertexArray(m.vao);
+        gl.deleteBuffer(m.vb);
+        gl.deleteBuffer(m.ib);
         gl.deleteBuffer(m.instBuf);
       }
       gl.getExtension('WEBGL_lose_context')?.loseContext();

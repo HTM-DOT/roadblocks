@@ -16,8 +16,13 @@ import {
   BTN_SHIFTLOCK,
   DISASTER_ACID,
   DISASTER_TORNADO,
+  DISASTER_TSUNAMI,
+  DISASTER_BLIZZARD,
+  DISASTER_LIGHTNING,
+  DISASTER_PHASE_ACTIVE,
   BF_FINISH,
 } from './physics';
+import { DISASTER_MAPS } from './maps';
 import { BOT_CHAT_LINES } from './colors';
 
 export class BotController {
@@ -161,40 +166,73 @@ export class BotController {
         }
         if (world.pGrounded[i] && world.rand() < dt * 0.8) btns |= BTN_JUMP;
       } else if (world.mode === MODE_DISASTER) {
-        // Evade active disaster!
-        if (world.disasterType === DISASTER_ACID) {
-          // Climb toward high hill (-19, -15) or watchtower (18, -6)
-          const gx = (i & 1) ? -19 : 18;
-          const gz = (i & 1) ? -15 : -6;
-          const dx = gx - px;
-          const dz = gz - pz;
-          const d = Math.hypot(dx, dz) || 1;
-          if (d > 3.5) {
-            mx = dx / d;
-            mz = dz / d;
-            if (world.pGrounded[i] && world.rand() < dt * 2.0) btns |= BTN_JUMP;
-          }
-        } else if (world.disasterType === DISASTER_TORNADO) {
-          // Run away from tornado vortex while staying on island
-          const dx = px - world.tornadoX;
-          const dz = pz - world.tornadoZ;
-          const d = Math.hypot(dx, dz) || 1;
-          mx = dx / d;
-          mz = dz / d;
-        } else {
+        // If in Lobby (intermission, recap, or eliminated spectator), wander safely on the Lobby deck
+        if (world.roundPhase !== 'active' || world.pEliminated[i] === 1 || world.isInDisasterLobby(px, py, pz)) {
           if (this.retargetTimer[i] <= 0) {
-            this.retargetTimer[i] = 1.6 + world.rand() * 2.2;
-            this.goalX[i] = (world.rand() - 0.5) * 34;
-            this.goalZ[i] = (world.rand() - 0.5) * 34;
+            this.retargetTimer[i] = 2.0 + world.rand() * 2.5;
+            this.goalX[i] = (world.rand() - 0.5) * 16;
+            this.goalZ[i] = 57 + world.rand() * 10;
           }
           const dx = this.goalX[i] - px;
           const dz = this.goalZ[i] - pz;
           const d = Math.hypot(dx, dz) || 1;
-          if (d > 2.0) { mx = dx / d; mz = dz / d; }
+          if (d > 1.8) { mx = (dx / d) * 0.6; mz = (dz / d) * 0.6; }
+          if (px < -9.5) mx = 0.8;
+          if (px > 9.5) mx = -0.8;
+          if (pz < 55.5) mz = 0.8;
+          if (pz > 68.5) mz = -0.8;
+        } else {
+          const mapMeta = DISASTER_MAPS[world.disasterMapId] || DISASTER_MAPS[0];
+          const active = world.disasterPhase === DISASTER_PHASE_ACTIVE;
+          if (active && (world.isActiveDisaster(DISASTER_ACID) || world.isActiveDisaster(DISASTER_TSUNAMI))) {
+            // Path to nearest truss until high enough (py >= 12.5), then move onto highGround
+            const pts = py < 12.5 && mapMeta.trusses.length > 0 ? mapMeta.trusses : mapMeta.highGround;
+            const [gx, gz] = pts[i % pts.length];
+            const dx = gx - px;
+            const dz = gz - pz;
+            const d = Math.hypot(dx, dz) || 1;
+            if (d > 1.2) {
+              mx = dx / d;
+              mz = dz / d;
+              if (world.pGrounded[i] && world.rand() < dt * 2.2) btns |= BTN_JUMP;
+            } else if (py < 12.5) {
+              btns |= BTN_JUMP;
+            }
+          } else if (active && world.isActiveDisaster(DISASTER_BLIZZARD)) {
+            const pts = mapMeta.shelters;
+            const [gx, gz] = pts[i % pts.length];
+            const dx = gx - px;
+            const dz = gz - pz;
+            const d = Math.hypot(dx, dz) || 1;
+            if (d > 3.0) {
+              mx = dx / d;
+              mz = dz / d;
+            }
+          } else if (active && world.isActiveDisaster(DISASTER_LIGHTNING) && world.lightningWarnTimer > 0) {
+            const dx = px - world.lightningX;
+            const dz = pz - world.lightningZ;
+            const d = Math.hypot(dx, dz) || 1;
+            if (d < 12) { mx = dx / d; mz = dz / d; }
+          } else if (active && world.isActiveDisaster(DISASTER_TORNADO)) {
+            const dx = px - world.tornadoX;
+            const dz = pz - world.tornadoZ;
+            const d = Math.hypot(dx, dz) || 1;
+            mx = dx / d;
+            mz = dz / d;
+          } else {
+            if (this.retargetTimer[i] <= 0) {
+              this.retargetTimer[i] = 1.6 + world.rand() * 2.2;
+              this.goalX[i] = (world.rand() - 0.5) * 34;
+              this.goalZ[i] = (world.rand() - 0.5) * 34;
+            }
+            const dx = this.goalX[i] - px;
+            const dz = this.goalZ[i] - pz;
+            const d = Math.hypot(dx, dz) || 1;
+            if (d > 2.0) { mx = dx / d; mz = dz / d; }
+          }
+          if (Math.abs(px) > 26) mx = -Math.sign(px);
+          if (Math.abs(pz) > 26) mz = -Math.sign(pz);
         }
-        // Keep inside island boundary
-        if (Math.abs(px) > 25) mx = -Math.sign(px);
-        if (Math.abs(pz) > 25) mz = -Math.sign(pz);
       } else if (world.mode === MODE_SPLEEF) {
         // Keep moving across intact tiles & shoot snowballs at rivals
         world.pToolSlot[i] = 1;

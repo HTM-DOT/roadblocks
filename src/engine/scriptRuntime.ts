@@ -20,6 +20,8 @@ import {
   SFX_CHIME,
   SFX_CHECKPOINT,
   SFX_TILE_DROP,
+  SFX_INTERACT,
+  SFX_FALL_THUD,
   TOOL_SWORD,
   TOOL_ROCKET,
   TOOL_SLINGSHOT,
@@ -30,6 +32,12 @@ import {
   DISASTER_ACID,
   DISASTER_TORNADO,
   DISASTER_EARTHQUAKE,
+  DISASTER_TSUNAMI,
+  DISASTER_BLIZZARD,
+  DISASTER_VOLCANO,
+  DISASTER_LIGHTNING,
+  DISASTER_SANDSTORM,
+  DISASTER_INFERNO,
   type SimCallbacks,
 } from './physics';
 import { getBrickRGB } from './avatar';
@@ -60,13 +68,14 @@ export interface ScriptRuntimeHooks {
   onSystemChat: (text: string) => void;
   onHudStat: (label: string, value: string) => void;
   onAwardTix: (playerSlot: number, amount: number) => void;
+  onPromptSync?: (tag: string, label: string) => void;
   onLog?: (entry: string) => void;
 }
 
 const SOUND_MAP: Record<string, number> = {
   Jump: SFX_JUMP, Bounce: SFX_BOUNCE, Slash: SFX_SLASH, Lunge: SFX_LUNGE,
   Rocket: SFX_ROCKET, Explosion: SFX_EXPLOSION, Clatter: SFX_CLATTER,
-  Oof: SFX_OOF, Chime: SFX_CHIME, Checkpoint: SFX_CHECKPOINT, TileDrop: SFX_TILE_DROP,
+  Oof: SFX_OOF, Chime: SFX_CHIME, Checkpoint: SFX_CHECKPOINT, TileDrop: SFX_TILE_DROP, Interact: SFX_INTERACT, FallThud: SFX_FALL_THUD,
 };
 
 const TOOL_MAP: Record<string, number> = {
@@ -77,6 +86,9 @@ const TOOL_MAP: Record<string, number> = {
 const DISASTER_MAP: Record<string, number> = {
   None: DISASTER_NONE, 'Meteor Shower': DISASTER_METEOR, 'Rising Acid': DISASTER_ACID,
   Tornado: DISASTER_TORNADO, Earthquake: DISASTER_EARTHQUAKE,
+  Tsunami: DISASTER_TSUNAMI, Blizzard: DISASTER_BLIZZARD,
+  'Volcanic Eruption': DISASTER_VOLCANO, Thunderstorm: DISASTER_LIGHTNING,
+  Sandstorm: DISASTER_SANDSTORM, Inferno: DISASTER_INFERNO,
 };
 
 const TEAM_MAP: Record<string, number> = { Red: 0, Blue: 1, Yellow: 2, Green: 3 };
@@ -140,6 +152,14 @@ export class BlockScriptRuntime {
   public triggerRoundStart(): void {
     this.tixAwardedThisRound = 0;
     this.triggerHat('ev_round_start', () => true, 0, -1);
+  }
+
+  public triggerBrickInteract(world: WorldState, playerSlot: number, brickIdx: number): void {
+    const tag = world.getBrickTag(brickIdx);
+    this.triggerHat('ev_brick_interact', (hat) => {
+      const want = String(hat.fields.tag || '').trim();
+      return !want || want === tag;
+    }, playerSlot, brickIdx);
   }
 
   public triggerBrickTouched(world: WorldState, playerSlot: number, brickIdx: number): void {
@@ -507,6 +527,20 @@ export class BlockScriptRuntime {
         const z = this.evalNum(node, 'z', world, th);
         const r = Math.min(24, Math.max(2, Number(node.fields.r) || 8));
         world.triggerExplosion(x, y, z, r, -1, simCb);
+        return;
+      }
+      case 'w_atmosphere': {
+        const preset = String(node.fields.preset || 'day').trim().toLowerCase();
+        world.atmospherePreset = preset === 'auto' ? '' : preset;
+        return;
+      }
+      case 'w_set_prompt': {
+        const tag = String(node.fields.tag || '').trim();
+        const label = this.evalStr(node, 'label', world, th);
+        forTagBricks(tag, (i) => {
+          world.setBrickPrompt(i, label);
+        });
+        if (tag) this.hooks.onPromptSync?.(tag, label);
         return;
       }
       case 'w_gravity':

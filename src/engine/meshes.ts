@@ -11,6 +11,7 @@ export const MESH_BRICK = 0;
 export const MESH_HEAD = 1;
 export const MESH_SPHERE = 2;
 export const MESH_SWORD = 3;
+export const MESH_WEDGE = 4;
 
 /**
  * Generates a unit box [-0.5, 0.5]^3 with subtle chamfered plastic edges so
@@ -295,6 +296,66 @@ export function buildTorusMesh(segs = 28, tubeSegs = 10): MeshData {
     }
   }
   return { vertices: new Float32Array(verts), indices: new Uint16Array(inds), indexCount: inds.length };
+}
+
+/**
+ * Generates a unit right-triangular ramp/wedge mesh in [-0.5, 0.5]^3 with strictly outward CCW winding.
+ * Default orientation (rotY = 0): low edge at -Z (y = -0.5), high wall at +Z (y = +0.5), slope rising toward +Z.
+ */
+export function buildWedgeMesh(): MeshData {
+  const verts: number[] = [];
+  const inds: number[] = [];
+
+  const pushQuad = (
+    p0: [number, number, number],
+    p1: [number, number, number],
+    p2: [number, number, number],
+    p3: [number, number, number],
+    n: [number, number, number]
+  ) => {
+    const base = verts.length / 8;
+    verts.push(
+      p0[0], p0[1], p0[2], n[0], n[1], n[2], 0, 0,
+      p1[0], p1[1], p1[2], n[0], n[1], n[2], 1, 0,
+      p2[0], p2[1], p2[2], n[0], n[1], n[2], 1, 1,
+      p3[0], p3[1], p3[2], n[0], n[1], n[2], 0, 1
+    );
+    inds.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  };
+
+  const pushTri = (
+    p0: [number, number, number],
+    p1: [number, number, number],
+    p2: [number, number, number],
+    n: [number, number, number]
+  ) => {
+    const base = verts.length / 8;
+    verts.push(
+      p0[0], p0[1], p0[2], n[0], n[1], n[2], 0, 0,
+      p1[0], p1[1], p1[2], n[0], n[1], n[2], 1, 0,
+      p2[0], p2[1], p2[2], n[0], n[1], n[2], 0, 1
+    );
+    inds.push(base, base + 1, base + 2);
+  };
+
+  const h = 0.5;
+  const invS2 = Math.SQRT1_2;
+  // Bottom (-Y)
+  pushQuad([-h, -h, -h], [h, -h, -h], [h, -h, h], [-h, -h, h], [0, -1, 0]);
+  // Back vertical wall (+Z)
+  pushQuad([-h, -h, h], [h, -h, h], [h, h, h], [-h, h, h], [0, 0, 1]);
+  // Inclined slope (+Y, -Z)
+  pushQuad([-h, h, h], [h, h, h], [h, -h, -h], [-h, -h, -h], [0, invS2, -invS2]);
+  // Right triangle (+X)
+  pushTri([h, -h, h], [h, -h, -h], [h, h, h], [1, 0, 0]);
+  // Left triangle (-X)
+  pushTri([-h, -h, -h], [-h, -h, h], [-h, h, h], [-1, 0, 0]);
+
+  return {
+    vertices: new Float32Array(verts),
+    indices: new Uint16Array(inds),
+    indexCount: inds.length,
+  };
 }
 
 /** Prop meshes in PROP_* slot order (instanceBuilder.ts): cylinder, cone, frustum, torus. */

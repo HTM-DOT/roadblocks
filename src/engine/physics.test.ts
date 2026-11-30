@@ -1,3 +1,6 @@
+import { ATMOSPHERE_PRESETS, cloneAtmosphere, lerpAtmosphereInPlace, resolveAtmospherePresetName } from './atmosphere';
+import { packBricks, unpackBricks } from '../../server/types';
+import { loadCustomPlace } from './maps';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -17,6 +20,38 @@ import {
   DISASTER_ACID,
   DISASTER_TORNADO,
   DISASTER_EARTHQUAKE,
+  DISASTER_TSUNAMI,
+  DISASTER_BLIZZARD,
+  DISASTER_VOLCANO,
+  DISASTER_LIGHTNING,
+  DISASTER_SANDSTORM,
+  DISASTER_INFERNO,
+  DISASTER_COUNT,
+  DISASTER_PHASE_INTERMISSION,
+  DISASTER_PHASE_GRACE,
+  DISASTER_PHASE_ACTIVE,
+  DISASTER_PHASE_RECAP,
+  EVENT_DOUBLE_DISASTER,
+  EVENT_LOW_GRAVITY,
+  EVENT_TURBO_SPEED,
+  EVENT_BLITZ,
+  BF_BURNING,
+  BF_INTERACT,
+  BF_BOUNCE,
+  BTN_INTERACT,
+  SFX_INTERACT,
+  SFX_FALL_THUD,
+  SHAPE_WEDGE,
+  MAT_STUDDED,
+  BF_FOLIAGE,
+  PROJ_LAVA,
+  GRAVITY,
+  areDisastersCompatible,
+  PLAYER_HALF_W,
+  PLAYER_HEIGHT,
+  BF_SOLID,
+  BF_TRUSS,
+  BTN_JUMP,
   BF_SPLEEF,
   BF_FINISH,
   BF_TEAM_SPAWN,
@@ -24,9 +59,10 @@ import {
   BF_SOLID,
   MAX_DEBRIS,
 } from './physics';
-import { loadMap } from './maps';
+import { loadMap, DISASTER_MAP_COUNT, DISASTER_MAPS } from './maps';
 import {
   buildBeveledBrickMesh,
+  buildWedgeMesh,
   buildR6HeadMesh,
   buildSphereMesh,
   buildLinkedSwordMesh,
@@ -398,3 +434,413 @@ test('WGSL shaders obey strict Tint uniformity rules (no derivatives inside cond
 });
 
 
+
+test('Natural Disaster Overhaul: all 5 maps build cleanly with Lobby + Arena spawns', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  for (let mapId = 0; mapId < DISASTER_MAP_COUNT; mapId++) {
+    loadMap(w, MODE_DISASTER, undefined, mapId);
+    assert.equal(w.disasterMapId, mapId);
+    assert.equal(w.roundPhase, 'intermission');
+    assert.equal(w.disasterPhase, DISASTER_PHASE_INTERMISSION);
+    assert.ok(w.lobbySpawnCount >= 8, `Map ${mapId} must have >= 8 lobby spawns`);
+    assert.ok(w.spawnCount >= 8, `Map ${mapId} must have >= 8 arena spawns`);
+    assert.ok(w.isInDisasterLobby(w.pPosX[0], w.pPosY[0], w.pPosZ[0]), `Map ${mapId}: player should spawn in Lobby during intermission`);
+  }
+});
+
+test('Natural Disaster Overhaul: all 10 disasters run cleanly with distinct physics effects', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  for (let d = 1; d <= DISASTER_COUNT; d++) {
+    loadMap(w, MODE_DISASTER, d, 0);
+    assert.equal(w.disasterType, d);
+    assert.equal(w.roundPhase, 'active');
+    assert.equal(w.disasterPhase, DISASTER_PHASE_ACTIVE);
+
+    if (d === DISASTER_BLIZZARD) {
+      // Exposed player in open air takes cold damage
+      w.pPosX[0] = 0; w.pPosY[0] = 1.5; w.pPosZ[0] = -15;
+      const hpBefore = w.pHp[0];
+      for (let t = 0; t < 45; t++) stepWorld(w, 1 / 30);
+      assert.ok(w.pHp[0] < hpBefore, 'Blizzard must damage exposed player');
+    } else if (d === DISASTER_TSUNAMI) {
+      const xBefore = w.tsunamiX;
+      for (let t = 0; t < 45; t++) stepWorld(w, 1 / 30);
+      assert.equal(w.tsunamiActive, 1);
+      assert.ok(w.tsunamiX > xBefore, 'Tsunami must sweep across X');
+    } else if (d === DISASTER_VOLCANO) {
+      let sawLava = false;
+      for (let t = 0; t < 60; t++) {
+        stepWorld(w, 1 / 30);
+        for (let p = 0; p < 32; p++) if (w.prActive[p] && w.prType[p] === PROJ_LAVA) sawLava = true;
+      }
+      assert.ok(sawLava, 'Volcano must launch PROJ_LAVA projectiles');
+    } else if (d === DISASTER_LIGHTNING) {
+      let sawWarn = false;
+      for (let t = 0; t < 75; t++) {
+        stepWorld(w, 1 / 30);
+        if (w.lightningWarnTimer > 0) sawWarn = true;
+      }
+      assert.ok(sawWarn, 'Thunderstorm must telegraph lightning strikes');
+    } else if (d === DISASTER_INFERNO) {
+      for (let t = 0; t < 30; t++) stepWorld(w, 1 / 30);
+      let burning = 0;
+      for (let b = 0; b < w.brickCount; b++) if (w.bActive[b] && (w.bFlags[b] & BF_BURNING)) burning++;
+      assert.ok(burning >= 1, 'Inferno must ignite BF_BURNING bricks');
+    } else {
+      for (let t = 0; t < 40; t++) stepWorld(w, 1 / 30);
+    }
+  }
+});
+
+test('Natural Disaster Overhaul: Lobby containment, PvP immunity, and Double Disaster non-starvation', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  w.pConnected[1] = 1;
+  loadMap(w, MODE_DISASTER, undefined, 0);
+
+  // Jump off lobby during intermission -> teleported back, never eliminated
+  w.pPosX[0] = 0; w.pPosY[0] = 5; w.pPosZ[0] = 0;
+  stepWorld(w, 1 / 30);
+  assert.ok(w.isInDisasterLobby(w.pPosX[0], w.pPosY[0], w.pPosZ[0]), 'Jumping off lobby during intermission must snap back to lobby');
+  assert.equal(w.pEliminated[0], 0);
+
+  // PvP sword attacks deal zero damage in MODE_DISASTER
+  loadMap(w, MODE_DISASTER, DISASTER_METEOR, 0);
+  w.pPosX[0] = 0; w.pPosY[0] = 1.5; w.pPosZ[0] = 0; w.pYaw[0] = 0; w.pToolSlot[0] = 1;
+  w.pPosX[1] = 0; w.pPosY[1] = 1.5; w.pPosZ[1] = 2.0;
+  const hp1 = w.pHp[1];
+  w.usePlayerTool(0, true);
+  assert.equal(w.pHp[1], hp1, 'Linked Sword must not deal PvP damage in MODE_DISASTER');
+
+  // Double Disaster compatibility & non-starvation (Tornado + Lightning)
+  assert.equal(areDisastersCompatible(DISASTER_ACID, DISASTER_TSUNAMI), false);
+  assert.equal(areDisastersCompatible(DISASTER_ACID, DISASTER_BLIZZARD), false);
+  assert.equal(areDisastersCompatible(DISASTER_TSUNAMI, DISASTER_BLIZZARD), false);
+  assert.equal(areDisastersCompatible(DISASTER_TORNADO, DISASTER_LIGHTNING), true);
+
+  w.disasterType = DISASTER_TORNADO;
+  w.disasterType2 = DISASTER_LIGHTNING;
+  w.disasterEvent = EVENT_DOUBLE_DISASTER;
+  let sawWarn = false;
+  for (let t = 0; t < 75; t++) {
+    stepWorld(w, 1 / 30);
+    if (w.lightningWarnTimer > 0) sawWarn = true;
+  }
+  assert.ok(sawWarn, 'Tornado timer must never starve Lightning in Double Disaster');
+});
+
+test('Natural Disaster Overhaul: full 4-stage lifecycle and Low Gravity / Turbo Speed events', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  w.pConnected[1] = 1;
+  loadMap(w, MODE_DISASTER, undefined, 1);
+  w.disasterEvent = EVENT_LOW_GRAVITY;
+  w.roundTimer = 0.05;
+
+  // Intermission -> Grace
+  stepRoundLogic(w, 0.1);
+  assert.equal(w.roundPhase, 'active');
+  assert.equal(w.disasterPhase, DISASTER_PHASE_GRACE);
+  assert.equal(w.gravity, GRAVITY, 'Low Gravity should wait until disasterPhase === ACTIVE');
+
+  // Grace -> Active
+  w.disasterGraceTimer = 0.05;
+  stepRoundLogic(w, 0.1);
+  assert.equal(w.disasterPhase, DISASTER_PHASE_ACTIVE);
+  assert.equal(w.gravity, 27.0, 'Low Gravity must activate with gravity=27.0');
+
+  // Active -> Recap (both players survive -> both get wins!)
+  w.roundTimer = 0.05;
+  stepRoundLogic(w, 0.1);
+  assert.equal(w.roundPhase, 'ended');
+  assert.equal(w.disasterPhase, DISASTER_PHASE_RECAP);
+  assert.equal(w.pWins[0], 1);
+  assert.equal(w.pWins[1], 1);
+  assert.equal(w.gravity, GRAVITY, 'Gravity must reset after round ends');
+
+  // Recap -> returns MODE_DISASTER (stays in mode)
+  w.roundTimer = 0.05;
+  const next = stepRoundLogic(w, 0.1);
+  assert.equal(next, MODE_DISASTER);
+});
+
+test('Natural Disaster Overhaul: ZERO spawn overlaps, climbable trusses (>14 studs), and valid Blizzard shelters across all 5 maps', () => {
+  const w = new WorldState();
+  for (let i = 0; i < 8; i++) w.pConnected[i] = 1;
+
+  for (let mapId = 0; mapId < DISASTER_MAP_COUNT; mapId++) {
+    loadMap(w, MODE_DISASTER, DISASTER_METEOR, mapId);
+
+    // 1. Check all 8 player spawns for zero solid-brick intersection
+    for (let slot = 0; slot < 8; slot++) {
+      w.spawnPlayerAtMapSpawn(slot);
+      const px = w.pPosX[slot], py = w.pPosY[slot], pz = w.pPosZ[slot];
+      for (let b = 0; b < w.brickCount; b++) {
+        if (!w.bActive[b] || !(w.bFlags[b] & BF_SOLID)) continue;
+        const overlap =
+          px + PLAYER_HALF_W > w.bPosX[b] - w.bHalfX[b] &&
+          px - PLAYER_HALF_W < w.bPosX[b] + w.bHalfX[b] &&
+          pz + PLAYER_HALF_W > w.bPosZ[b] - w.bHalfZ[b] &&
+          pz - PLAYER_HALF_W < w.bPosZ[b] + w.bHalfZ[b] &&
+          py + PLAYER_HEIGHT > w.bPosY[b] - w.bHalfY[b] &&
+          py < w.bPosY[b] + w.bHalfY[b];
+        assert.equal(overlap, false, `Map ${mapId} slot ${slot} at (${px.toFixed(1)},${py.toFixed(1)},${pz.toFixed(1)}) overlaps brick #${b}`);
+      }
+    }
+
+    // 2. Verify at least one truss on every map lets a player climb above y >= 14 (above Acid 12.5 & Tsunami 12.0)
+    let maxReached = 0;
+    for (let b = 0; b < w.brickCount; b++) {
+      if (!w.bActive[b] || !(w.bFlags[b] & BF_TRUSS)) continue;
+      w.pPosX[0] = w.bPosX[b];
+      w.pPosY[0] = 1.5;
+      w.pPosZ[0] = w.bPosZ[b];
+      w.pVelX[0] = 0; w.pVelY[0] = 0; w.pVelZ[0] = 0;
+      w.inMoveX[0] = 0; w.inMoveZ[0] = 0;
+      w.inButtons[0] = BTN_JUMP;
+      for (let t = 0; t < 120; t++) {
+        stepWorld(w, 1 / 30, undefined, true); // isClient=true so meteors don't interfere with climb check
+        if (w.pPosY[0] > maxReached) maxReached = w.pPosY[0];
+      }
+    }
+    assert.ok(maxReached >= 14.0, `Map ${mapId} (${DISASTER_MAPS[mapId].name}) max truss climb height was only ${maxReached.toFixed(2)} (< 14.0)`);
+
+    // 3. Verify every shelter waypoint in DISASTER_MAPS protects from Blizzard (no cold damage)
+    loadMap(w, MODE_DISASTER, DISASTER_BLIZZARD, mapId);
+    for (const [sx, sz] of DISASTER_MAPS[mapId].shelters) {
+      w.pPosX[0] = sx; w.pPosY[0] = 1.6; w.pPosZ[0] = sz;
+      w.pVelX[0] = 0; w.pVelY[0] = 0; w.pVelZ[0] = 0;
+      w.pHp[0] = 100; w.inButtons[0] = 0; w.inMoveX[0] = 0; w.inMoveZ[0] = 0;
+      for (let t = 0; t < 45; t++) stepWorld(w, 1 / 30);
+      assert.equal(w.pHp[0], 100, `Map ${mapId} shelter (${sx},${sz}) failed to protect from Blizzard (hp=${w.pHp[0]})`);
+    }
+  }
+});
+
+test('Natural Disaster Overhaul: client prediction (isClient=true) never runs authoritative destructive disasters', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  loadMap(w, MODE_DISASTER, DISASTER_INFERNO, 0);
+  for (let t = 0; t < 45; t++) stepWorld(w, 1 / 30, undefined, true);
+  let burning = 0;
+  for (let b = 0; b < w.brickCount; b++) if (w.bFlags[b] & BF_BURNING) burning++;
+  assert.equal(burning, 0, 'Client prediction must not locally ignite or destroy bricks');
+});
+
+
+test('Engine Upgrade: Wedge ramps allow smooth walking UP in all 4 rotY orientations and block back wall', () => {
+  for (let rotY = 0; rotY < 4; rotY++) {
+    const w = new WorldState();
+    w.pConnected[0] = 1;
+    // Floor + wedge ramp centered at (0, 2, 0), height 4 (y in [0, 4]), run 8 along local Z, width 6 along local X
+    w.addBrick(0, -1, 0, 60, 2, 60, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    w.addWedge(0, 2, 0, 6, 4, 8, 0.8, 0.8, 0.8, rotY, MAT_STUDDED, BF_SOLID);
+    w.rebuildSpatialGrid();
+
+    // Direction of climb: rotY=0 -> +Z, 1 -> +X, 2 -> -Z, 3 -> -X
+    const dirs: Array<[number, number]> = [[0, 1], [1, 0], [0, -1], [-1, 0]];
+    const [dx, dz] = dirs[rotY];
+
+    // Place player right before low edge and walk up without jumping
+    w.pAlive[0] = 1;
+    w.pPosX[0] = -dx * 5.2;
+    w.pPosY[0] = 0.05;
+    w.pPosZ[0] = -dz * 5.2;
+    w.pVelX[0] = 0; w.pVelY[0] = 0; w.pVelZ[0] = 0;
+    w.inMoveX[0] = dx;
+    w.inMoveZ[0] = dz;
+    w.inButtons[0] = 0;
+
+    let maxY = 0;
+    for (let t = 0; t < 26; t++) {
+      stepWorld(w, 1 / 30);
+      if (w.pPosY[0] > maxY) maxY = w.pPosY[0];
+    }
+    assert.ok(maxY >= 3.2, `rotY=${rotY}: expected player to climb smoothly up ramp without jumping, got maxY=${maxY.toFixed(2)}`);
+
+    // Now test approaching the tall vertical back wall from behind — should be blocked, not teleported onto top!
+    w.pPosX[0] = dx * 5.5;
+    w.pPosY[0] = 0.05;
+    w.pPosZ[0] = dz * 5.5;
+    w.pVelX[0] = 0; w.pVelY[0] = 0; w.pVelZ[0] = 0;
+    w.inMoveX[0] = -dx;
+    w.inMoveZ[0] = -dz;
+    for (let t = 0; t < 15; t++) stepWorld(w, 1 / 30);
+    assert.ok(w.pPosY[0] < 1.0, `rotY=${rotY}: back vertical wall must block climbing from behind (got y=${w.pPosY[0].toFixed(2)})`);
+  }
+});
+
+test('Engine Upgrade: 90-degree rotated box uses swapped world half-extents for collision & spatial grid', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  w.addBrick(0, -1, 0, 40, 2, 40, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  // Long wall sx=12, sy=6, sz=2 rotated 90 deg -> world halfX=1, world halfZ=6!
+  const wall = w.addBrick(0, 3, 0, 12, 6, 2, 0.8, 0.2, 0.2, MAT_STUDDED, BF_SOLID);
+  w.setBrickRotation(wall, 1);
+  w.rebuildSpatialGrid();
+
+  assert.equal(w.brickWorldHalfX(wall), 1);
+  assert.equal(w.brickWorldHalfZ(wall), 6);
+
+  // Walking at z=4.5 across x=0 must hit the rotated wall (since world halfZ=6)
+  w.pAlive[0] = 1;
+  w.pPosX[0] = -3.0; w.pPosY[0] = 0.05; w.pPosZ[0] = 4.5;
+  w.inMoveX[0] = 1; w.inMoveZ[0] = 0;
+  for (let t = 0; t < 20; t++) stepWorld(w, 1 / 30);
+  assert.ok(w.pPosX[0] < -1.0, `Rotated wall should block player at z=4.5 (got x=${w.pPosX[0].toFixed(2)})`);
+});
+
+test('Engine Upgrade: Fall damage & Falling Debris impact damage respect thresholds, cooldown, and Lobby immunity', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  loadMap(w, MODE_DISASTER, 1, 0); // Active disaster phase -> fall & debris damage enabled
+  assert.equal(w.fallDamageEnabled, true);
+  assert.equal(w.debrisDamageEnabled, true);
+
+  // 1. High-velocity landing deals fall damage (capped <= 85) and emits SFX_FALL_THUD
+  let thuds = 0;
+  w.pPosX[0] = 0; w.pPosY[0] = 4.0; w.pPosZ[0] = -20;
+  w.pVelY[0] = -64; // > 46 studs/s threshold
+  w.pGrounded[0] = 0;
+  w.pHp[0] = 100;
+  for (let t = 0; t < 10 && !w.pGrounded[0]; t++) {
+    stepWorld(w, 1 / 30, { onSfx: (id) => { if (id === SFX_FALL_THUD) thuds++; } });
+  }
+  assert.ok(w.pHp[0] < 100 && w.pHp[0] >= 15, `Expected fall damage in (0, 85], got hp=${w.pHp[0]}`);
+  assert.ok(thuds >= 1, 'Expected SFX_FALL_THUD on hard landing');
+
+  // 2. Fast large falling debris damages player once per 0.6s cooldown
+  w.pPosX[0] = 0; w.pPosY[0] = 1.0; w.pPosZ[0] = -20;
+  w.pVelX[0] = 0; w.pVelY[0] = 0; w.pVelZ[0] = 0;
+  w.pHp[0] = 100;
+  w.pDebrisHitCooldown[0] = 0;
+  w.spawnDebris(0, 4.0, -20, 0, -24, 0, 1.2, 1.0, 1.2, 0.8, 0.3, 0.2, MAT_STUDDED, 5.0);
+  for (let t = 0; t < 5; t++) stepWorld(w, 1 / 30);
+  assert.equal(w.pHp[0], 84, 'Large fast falling debris must deal 16 HP damage');
+
+  // 3. Lobby players are completely immune to fall damage & debris damage
+  w.spawnPlayerAtLobby(0);
+  w.pHp[0] = 100;
+  w.pPosY[0] += 3.0;
+  w.pVelY[0] = -65;
+  w.pGrounded[0] = 0;
+  for (let t = 0; t < 10; t++) stepWorld(w, 1 / 30);
+  assert.equal(w.pHp[0], 100, 'Lobby player must be immune to fall damage');
+});
+
+test('Engine Upgrade: ProximityPrompt [E] triggers on rising edge only and Atmosphere presets lerp cleanly', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  w.addBrick(0, -1, 0, 40, 2, 40, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  const kiosk = w.addBrick(3, 2, 0, 2, 3, 2, 0.2, 0.8, 1.0, MAT_STUDDED, BF_SOLID);
+  w.setBrickTag(kiosk, 'test_kiosk');
+  w.setBrickPrompt(kiosk, 'Activate Terminal');
+  w.rebuildSpatialGrid();
+
+  assert.ok((w.bFlags[kiosk] & BF_INTERACT) !== 0);
+  assert.equal(w.getBrickPrompt(kiosk), 'Activate Terminal');
+  assert.equal(w.findNearestPromptBrick(0, 2, 0, 9.0), kiosk);
+
+  w.pAlive[0] = 1;
+  w.pPosX[0] = 0; w.pPosY[0] = 0.05; w.pPosZ[0] = 0;
+  let interactCalls = 0;
+  let interactSfx = 0;
+  w.inButtons[0] = BTN_INTERACT;
+  // Hold BTN_INTERACT for 5 ticks — must trigger ONCE (rising edge only)
+  for (let t = 0; t < 5; t++) {
+    stepWorld(w, 1 / 30, {
+      onBrickInteract: (_slot, b) => { if (b === kiosk) interactCalls++; },
+      onSfx: (id) => { if (id === SFX_INTERACT) interactSfx++; },
+    });
+  }
+  assert.equal(interactCalls, 1, 'ProximityPrompt must fire once on rising edge');
+  assert.equal(interactSfx, 1, 'ProximityPrompt must emit SFX_INTERACT');
+
+  // Atmosphere resolution & lerp
+  w.atmospherePreset = 'night';
+  assert.equal(resolveAtmospherePresetName(w), 'night');
+  const atmos = cloneAtmosphere(ATMOSPHERE_PRESETS.day);
+  lerpAtmosphereInPlace(atmos, ATMOSPHERE_PRESETS.night, 0.5, 0.8);
+  assert.ok(atmos.ambientTint < ATMOSPHERE_PRESETS.day.ambientTint && atmos.ambientTint > ATMOSPHERE_PRESETS.night.ambientTint);
+  assert.equal(atmos.flashBoost, 0.8);
+
+  // Packed brick round-trip preserves shape, rotY, and prompt
+  const packed = packBricks([
+    { x: 1, y: 2, z: 3, sx: 4, sy: 4, sz: 6, colorIdx: 2, mat: MAT_STUDDED, flags: BF_SOLID, shape: SHAPE_WEDGE, rotY: 3, tag: 'ramp1', prompt: 'Inspect Ramp' },
+  ]);
+  const unpacked = unpackBricks(packed);
+  assert.equal(unpacked.length, 1);
+  assert.equal(unpacked[0].shape, SHAPE_WEDGE);
+  assert.equal(unpacked[0].rotY, 3);
+  assert.equal(unpacked[0].prompt, 'Inspect Ramp');
+  loadCustomPlace(w, unpacked, [1]);
+  assert.equal(w.bShape[0], SHAPE_WEDGE);
+  assert.equal(w.bRotY[0], 3);
+  assert.equal(w.getBrickPrompt(0), 'Inspect Ramp');
+});
+
+
+test('Engine Upgrade Regressions: Jumping on wedge, walking DOWN wedge, client prediction immunity, and surface-distance prompt', () => {
+  // 1. P0-1: Jumping on the middle of a wedge must lift the player UP, never teleport under the floor!
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  w.addBrick(0, -1, 0, 60, 2, 60, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  w.addWedge(0, 2, 0, 6, 4, 8, 0.8, 0.8, 0.8, 0, MAT_STUDDED, BF_SOLID);
+  w.rebuildSpatialGrid();
+
+  w.pAlive[0] = 1;
+  w.pPosX[0] = 0; w.pPosY[0] = 2.05; w.pPosZ[0] = 0;
+  w.pGrounded[0] = 1;
+  w.pVelY[0] = 0;
+  w.inButtons[0] = BTN_JUMP;
+  stepWorld(w, 1 / 30);
+  assert.ok(w.pPosY[0] > 2.4, `P0-1: Jumping on wedge must move player upward, got y=${w.pPosY[0].toFixed(3)}`);
+  assert.ok(w.pVelY[0] > 15, `P0-1: Jumping on wedge must keep upward velocity, got velY=${w.pVelY[0].toFixed(2)}`);
+
+  // 1b. P0-Round2: Jumping WHILE running uphill on a wedge must never horizontally eject the player!
+  w.pPosX[0] = 0; w.pPosY[0] = 2.01; w.pPosZ[0] = 0;
+  w.pVelX[0] = 0; w.pVelY[0] = 0; w.pVelZ[0] = 0;
+  w.pGrounded[0] = 1;
+  w.inMoveX[0] = 0; w.inMoveZ[0] = 1;
+  w.inButtons[0] = BTN_JUMP;
+  stepWorld(w, 1 / 30);
+  assert.ok(Math.abs(w.pPosZ[0]) < 1.2, `P0-R2: Uphill wedge jump must not eject player horizontally, got z=${w.pPosZ[0].toFixed(3)}`);
+  assert.ok(w.pPosY[0] > 2.4, `P0-R2: Uphill wedge jump must lift player cleanly, got y=${w.pPosY[0].toFixed(3)}`);
+
+  // 2. P1-1: Walking DOWN a wedge stays grounded smoothly without bouncing
+  w.pPosX[0] = 0; w.pPosY[0] = 3.55; w.pPosZ[0] = 3.0;
+  w.pVelX[0] = 0; w.pVelY[0] = 0; w.pVelZ[0] = 0;
+  w.pGrounded[0] = 1;
+  w.inMoveX[0] = 0; w.inMoveZ[0] = -1;
+  w.inButtons[0] = 0;
+  let groundedTicks = 0;
+  for (let t = 0; t < 10; t++) {
+    stepWorld(w, 1 / 30);
+    if (w.pGrounded[0]) groundedTicks++;
+  }
+  assert.ok(groundedTicks >= 8, `P1-1: Walking down wedge must stay grounded (>=8/10 ticks), got ${groundedTicks}/10`);
+
+  // 3. P1-2: Client-side prediction (isClient=true) never applies authoritative fall or debris damage
+  const w2 = new WorldState();
+  w2.pConnected[0] = 1;
+  loadMap(w2, MODE_DISASTER, 1, 0);
+  w2.pPosX[0] = 0; w2.pPosY[0] = 4.0; w2.pPosZ[0] = -20;
+  w2.pVelY[0] = -64;
+  w2.pGrounded[0] = 0;
+  w2.pHp[0] = 100;
+  for (let t = 0; t < 10; t++) stepWorld(w2, 1 / 30, undefined, true);
+  assert.equal(w2.pHp[0], 100, 'P1-2: Client prediction must never apply fall damage');
+  w2.spawnDebris(0, 4.0, -20, 0, -24, 0, 1.2, 1.0, 1.2, 0.8, 0.3, 0.2, MAT_STUDDED, 5.0);
+  for (let t = 0; t < 5; t++) stepWorld(w2, 1 / 30, undefined, true);
+  assert.equal(w2.pHp[0], 100, 'P1-2: Client prediction must never apply debris impact damage');
+
+  // 4. P2-7: findNearestPromptBrick uses brick AABB surface distance (not center)
+  const w3 = new WorldState();
+  const wideDoor = w3.addBrick(0, 3, 0, 26, 6, 2, 0.4, 0.4, 0.4, MAT_STUDDED, BF_SOLID);
+  w3.setBrickPrompt(wideDoor, 'Open Gate');
+  w3.rebuildSpatialGrid();
+  // Player at x=15 (2 studs from surface, 15 studs from center > 9.0) must still detect prompt!
+  assert.equal(w3.findNearestPromptBrick(15, 2, 0, 9.0), wideDoor, 'P2-7: Large brick prompt must be detectable near its surface');
+});

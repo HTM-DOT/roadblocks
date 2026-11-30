@@ -4,6 +4,7 @@
 // WebGPU device-lost recovery without crashing or losing game state.
 
 import { RenderBatches } from './instanceBuilder';
+import type { AtmosphereState } from './atmosphere';
 import {
   WebGPURenderer,
   type IRenderer,
@@ -137,10 +138,11 @@ export class GraphicsLayer implements IRenderer {
     lightViewProj: Float32Array,
     camX: number, camY: number, camZ: number,
     simTime: number,
-    batches: RenderBatches
+    batches: RenderBatches,
+    atmosphere?: Readonly<AtmosphereState>
   ): void {
     if (this.recovering || this.disposed) return;
-    this.active.render(viewProj, invViewProj, lightViewProj, camX, camY, camZ, simTime, batches);
+    this.active.render(viewProj, invViewProj, lightViewProj, camX, camY, camZ, simTime, batches, atmosphere);
   }
 
   public getStats(): RendererStats {

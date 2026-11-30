@@ -19,6 +19,8 @@ import {
   BF_DESTRUCTIBLE,
   BF_CHECKPOINT,
   BF_FINISH,
+  SHAPE_BOX,
+  SHAPE_WEDGE,
 } from '../engine/physics';
 import { mat4Perspective, mat4LookAt, mat4Ortho, mat4Multiply, mat4Invert, clamp } from '../engine/math';
 import { getBrickRGB } from '../engine/avatar';
@@ -33,7 +35,7 @@ export const STUDIO_MAX_Y = 512;
 
 export type StudioTool = 'select' | 'place' | 'paint' | 'resize' | 'delete' | 'boxfill';
 export type StudioPartKind =
-  | 'brick' | 'smooth' | 'neon' | 'spawn' | 'kill' | 'bounce'
+  | 'brick' | 'wedge' | 'smooth' | 'neon' | 'spawn' | 'kill' | 'bounce'
   | 'truss' | 'destructible' | 'moving' | 'checkpoint' | 'finish'
   | 'prefab_tree' | 'prefab_tower';
 export type StudioTemplate = 'baseplate' | 'island' | 'obby' | 'arena';
@@ -46,10 +48,12 @@ export interface StudioPartDef {
   mat: number;
   flags: number;
   moveAxis?: number;
+  shape?: number;
 }
 
 export const STUDIO_PARTS: readonly StudioPartDef[] = [
   { id: 'brick',        label: 'Plastic Brick',  size: [4, 2, 4],    defaultColor: 3,  mat: MAT_STUDDED, flags: BF_SOLID },
+  { id: 'wedge',        label: 'Wedge Ramp',     size: [4, 4, 6],    defaultColor: 10, mat: MAT_STUDDED, flags: BF_SOLID, shape: SHAPE_WEDGE },
   { id: 'smooth',       label: 'Smooth Block',   size: [4, 2, 4],    defaultColor: 10, mat: MAT_SMOOTH,  flags: BF_SOLID },
   { id: 'neon',         label: 'Neon Brick',     size: [4, 1, 4],    defaultColor: 6,  mat: MAT_NEON,    flags: BF_SOLID },
   { id: 'spawn',        label: 'Spawn Pad',      size: [6, 1, 6],    defaultColor: 9,  mat: MAT_SPAWN,   flags: BF_SOLID },
@@ -124,6 +128,7 @@ export class RoadblocksStudioEngine {
   public partKind: StudioPartKind = 'brick';
   public colorIdx = 3;
   public snapGrid = 1;
+  public placeRotY = 0;
 
   // Free-fly camera
   public camX = 24;
@@ -309,6 +314,11 @@ export class RoadblocksStudioEngine {
     const col = base ? base.colorIdx : this.colorIdx;
     const mat = base ? base.mat : def.mat;
     const flags = base ? base.flags : def.flags;
+    const shape = base ? (base.shape ?? SHAPE_BOX) : (def.shape ?? SHAPE_BOX);
+    const rotY = base ? ((base.rotY ?? 0) & 3) : this.placeRotY;
+    const rotOdd = (rotY & 1) !== 0;
+    const stepX = (rotOdd ? sz : sx) + gap;
+    const stepZ = (rotOdd ? sx : sz) + gap;
 
     const added: SerializedBrick[] = [];
     const startIdx = this.bricks.length;
@@ -317,13 +327,18 @@ export class RoadblocksStudioEngine {
         for (let iz = 0; iz < cz && added.length < avail; iz++) {
           if (base && ix === 0 && iy === 0 && iz === 0) continue;
           const nb: SerializedBrick = {
-            x: clamp(ox + ix * (sx + gap), STUDIO_MIN_XZ, STUDIO_MAX_XZ),
+            x: clamp(ox + ix * stepX, STUDIO_MIN_XZ, STUDIO_MAX_XZ),
             y: clamp(oy + iy * (sy + gap), STUDIO_MIN_Y, STUDIO_MAX_Y),
-            z: clamp(oz + iz * (sz + gap), STUDIO_MIN_XZ, STUDIO_MAX_XZ),
+            z: clamp(oz + iz * stepZ, STUDIO_MIN_XZ, STUDIO_MAX_XZ),
             sx, sy, sz,
             colorIdx: col,
             mat,
             flags,
+            shape,
+            rotY,
+            alpha: base?.alpha,
+            tag: base?.tag,
+            prompt: base?.prompt,
           };
           this.bricks.push(nb);
           added.push({ ...nb });
@@ -364,9 +379,12 @@ export class RoadblocksStudioEngine {
       if (idx < 0 || idx >= this.bricks.length) continue;
       const before = { ...this.bricks[idx] };
       const b = this.bricks[idx];
-      b.sx = Math.max(0.5, this.snap(b.sx + dsx * this.snapGrid));
+      const rotOdd = ((b.rotY || 0) & 1) !== 0;
+      const effX = rotOdd ? dsz : dsx;
+      const effZ = rotOdd ? dsx : dsz;
+      b.sx = Math.max(0.5, this.snap(b.sx + effX * this.snapGrid));
       b.sy = Math.max(0.5, this.snap(b.sy + dsy * this.snapGrid));
-      b.sz = Math.max(0.5, this.snap(b.sz + dsz * this.snapGrid));
+      b.sz = Math.max(0.5, this.snap(b.sz + effZ * this.snapGrid));
       entries.push({ idx, before, after: { ...b } });
     }
     if (entries.length > 0) {
@@ -383,6 +401,23 @@ export class RoadblocksStudioEngine {
       if (idx < 0 || idx >= this.bricks.length) continue;
       const before = { ...this.bricks[idx] };
       this.bricks[idx].colorIdx = colorIdx;
+      entries.push({ idx, before, after: { ...this.bricks[idx] } });
+    }
+    if (entries.length > 0) {
+      this.pushDelta({ kind: 'modify', entries });
+      this.markDirty();
+    }
+  }
+
+  public setSelectedPrompt(prompt: string): void {
+    if (this.selectedIndices.size === 0) return;
+    const clean = prompt.trim().slice(0, 48);
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length) continue;
+      const before = { ...this.bricks[idx] };
+      if (clean) this.bricks[idx].prompt = clean;
+      else delete this.bricks[idx].prompt;
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
@@ -463,6 +498,28 @@ export class RoadblocksStudioEngine {
     }
   }
 
+  public rotateSelected(): void {
+    if (this.selectedIndices.size === 0) {
+      if (this.tool === 'place') {
+        this.placeRotY = (this.placeRotY + 1) & 3;
+        this.onChange();
+      }
+      return;
+    }
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length) continue;
+      const before = { ...this.bricks[idx] };
+      const nextRot = ((before.rotY || 0) + 1) & 3;
+      this.bricks[idx] = { ...before, rotY: nextRot };
+      entries.push({ idx, before, after: { ...this.bricks[idx] } });
+    }
+    if (entries.length > 0) {
+      this.pushDelta({ kind: 'modify', entries });
+      this.markDirty();
+    }
+  }
+
   public deleteSelected(): void {
     if (this.selectedIndices.size === 0) return;
     const sorted = Array.from(this.selectedIndices).filter((i) => i >= 0 && i < this.bricks.length).sort((a, b) => a - b);
@@ -535,9 +592,13 @@ export class RoadblocksStudioEngine {
 
     for (let i = 0; i < this.bricks.length; i++) {
       const b = this.bricks[i];
-      const minX = b.x - b.sx * 0.5, maxX = b.x + b.sx * 0.5;
-      const minY = b.y - b.sy * 0.5, maxY = b.y + b.sy * 0.5;
-      const minZ = b.z - b.sz * 0.5, maxZ = b.z + b.sz * 0.5;
+      const rotOdd = ((b.rotY || 0) & 1) !== 0;
+      const hx = (rotOdd ? b.sz : b.sx) * 0.5;
+      const hy = b.sy * 0.5;
+      const hz = (rotOdd ? b.sx : b.sz) * 0.5;
+      const minX = b.x - hx, maxX = b.x + hx;
+      const minY = b.y - hy, maxY = b.y + hy;
+      const minZ = b.z - hz, maxZ = b.z + hz;
 
       const invX = ray.dx !== 0 ? 1 / ray.dx : 1e9;
       const invY = ray.dy !== 0 ? 1 / ray.dy : 1e9;
@@ -556,9 +617,9 @@ export class RoadblocksStudioEngine {
         const hx = ray.ox + ray.dx * tmin;
         const hy = ray.oy + ray.dy * tmin;
         const hz = ray.oz + ray.dz * tmin;
-        const ex = Math.abs((hx - b.x) / (b.sx * 0.5));
-        const ey = Math.abs((hy - b.y) / (b.sy * 0.5));
-        const ez = Math.abs((hz - b.z) / (b.sz * 0.5));
+        const ex = Math.abs((hx - b.x) / Math.max(0.01, (rotOdd ? b.sz : b.sx) * 0.5));
+        const ey = Math.abs((hy - b.y) / Math.max(0.01, b.sy * 0.5));
+        const ez = Math.abs((hz - b.z) / Math.max(0.01, (rotOdd ? b.sx : b.sz) * 0.5));
         if (ey >= ex && ey >= ez) { bnx = 0; bny = hy > b.y ? 1 : -1; bnz = 0; }
         else if (ex >= ez) { bnx = hx > b.x ? 1 : -1; bny = 0; bnz = 0; }
         else { bnx = 0; bny = 0; bnz = hz > b.z ? 1 : -1; }
@@ -589,13 +650,15 @@ export class RoadblocksStudioEngine {
       push({ x: cx, y: cy + 9.5, z: cz, sx: 11, sy: 1, sz: 11, colorIdx: this.colorIdx, mat: MAT_STUDDED, flags: BF_SOLID | BF_DESTRUCTIBLE });
       push({ x: cx, y: cy + 5, z: cz + 5.2, sx: 2, sy: 9, sz: 1, colorIdx: 12, mat: MAT_TRUSS, flags: BF_TRUSS });
     } else {
-      const col = (def.id === 'brick' || def.id === 'smooth' || def.id === 'neon' || def.id === 'destructible') ? this.colorIdx : def.defaultColor;
+      const col = (def.id === 'brick' || def.id === 'wedge' || def.id === 'smooth' || def.id === 'neon' || def.id === 'destructible') ? this.colorIdx : def.defaultColor;
       push({
         x: cx, y: cy + def.size[1] * 0.5, z: cz,
         sx: def.size[0], sy: def.size[1], sz: def.size[2],
         colorIdx: col,
         mat: def.mat,
         flags: def.flags,
+        shape: def.shape ?? SHAPE_BOX,
+        rotY: this.placeRotY,
         moveAxis: def.moveAxis,
         moveAmp: def.moveAxis ? 6 : undefined,
         moveFreq: def.moveAxis ? 1.6 : undefined,
@@ -703,6 +766,7 @@ export class RoadblocksStudioEngine {
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') { e.preventDefault(); this.undo(); return; }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyY') { e.preventDefault(); this.redo(); return; }
     if (e.code === 'KeyF') { e.preventDefault(); this.focusSelected(); return; }
+    if (e.code === 'KeyR') { e.preventDefault(); this.rotateSelected(); return; }
     if (e.code === 'Delete' || e.code === 'Backspace') { this.deleteSelected(); return; }
     this.keys.add(e.code);
   };
@@ -727,7 +791,11 @@ export class RoadblocksStudioEngine {
     for (let i = 0; i < this.bricks.length; i++) {
       const b = this.bricks[i];
       const rgb = getBrickRGB(b.colorIdx);
-      this.world.addBrick(b.x, b.y, b.z, b.sx, b.sy, b.sz, rgb[0], rgb[1], rgb[2], b.mat, b.flags, b.alpha ?? 1, b.param ?? 0);
+      const idx = this.world.addBrick(b.x, b.y, b.z, b.sx, b.sy, b.sz, rgb[0], rgb[1], rgb[2], b.mat, b.flags, b.alpha ?? 1, b.param ?? 0);
+      if (idx >= 0) {
+        if (b.shape === SHAPE_WEDGE) this.world.bShape[idx] = SHAPE_WEDGE;
+        if (b.rotY) this.world.setBrickRotation(idx, b.rotY);
+      }
     }
     this.worldDirty = false;
   }
@@ -775,9 +843,10 @@ export class RoadblocksStudioEngine {
         if (idx < 0 || idx >= this.bricks.length) continue;
         shownSel++;
         const s = this.bricks[idx];
-        const hx = s.sx * 0.5 + 0.14;
+        const rotOdd = ((s.rotY || 0) & 1) !== 0;
+        const hx = (rotOdd ? s.sz : s.sx) * 0.5 + 0.14;
         const hy = s.sy * 0.5 + 0.14;
-        const hz = s.sz * 0.5 + 0.14;
+        const hz = (rotOdd ? s.sx : s.sz) * 0.5 + 0.14;
         const t = 0.20;
         const r = 0.10, g = 0.92, b = 1.0;
         for (const sxSign of [-1, 1]) {
@@ -799,12 +868,22 @@ export class RoadblocksStudioEngine {
 
       if (this.ghostPos && this.tool === 'place') {
         const def = STUDIO_PARTS.find((p) => p.id === this.partKind) || STUDIO_PARTS[0];
-        this.batches.pushBrick(
-          false,
-          this.ghostPos[0], this.ghostPos[1] + def.size[1] * 0.5, this.ghostPos[2],
-          0, 0, 0, def.size[0], def.size[1], def.size[2],
-          0.25, 0.95, 0.45, 0.42, MAT_NEON
-        );
+        const ghostRy = this.placeRotY * (Math.PI * 0.5);
+        if (def.shape === SHAPE_WEDGE) {
+          this.batches.pushWedge(
+            false,
+            this.ghostPos[0], this.ghostPos[1] + def.size[1] * 0.5, this.ghostPos[2],
+            ghostRy, def.size[0], def.size[1], def.size[2],
+            0.25, 0.95, 0.45, 0.42, MAT_NEON
+          );
+        } else {
+          this.batches.pushBrick(
+            false,
+            this.ghostPos[0], this.ghostPos[1] + def.size[1] * 0.5, this.ghostPos[2],
+            0, ghostRy, 0, def.size[0], def.size[1], def.size[2],
+            0.25, 0.95, 0.45, 0.42, MAT_NEON
+          );
+        }
       }
 
       mat4LookAt(this.lightViewMat, 55, 95, 50, 0, 4, 0, 0, 1, 0);

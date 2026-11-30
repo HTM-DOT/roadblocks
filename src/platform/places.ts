@@ -196,13 +196,13 @@ export const PLACES: readonly PlaceDef[] = [
     creator: 'Roadblocks',
     genre: 'Survival',
     maxPlayers: 8,
-    tagline: 'Survive Meteor Showers, Rising Acid Floods, Tornado Vortices, and Earthquakes on a destructible island.',
+    tagline: '5 rotating maps, 10 deadly disasters, random round events, and a live elevated Lobby Tower.',
     description:
-      'Take shelter in the island house, climb the 3-story stone watchtower, or race to the western grassy hill. Every round unleashes a different disaster—dodging flaming meteors, out-climbing rising acid water, escaping the swirling tornado, or bracing through brick-shattering earthquakes.',
+      'Wait in the elevated Lobby Tower overlooking the arena as 5 destructible maps rotate every round (Classic Island, Glass Office Tower, Alpine Ski Lodge, Harbor Lighthouse & Pier, and Sandstone Fortress). Survive 10 unique disasters and chaotic random events like Double Disaster, Low Gravity, Turbo Speed, Super Disaster, and Blitz Rounds!',
     rules: [
-      '4 Rotating Disasters: Meteor Shower, Rising Acid Flood, Tornado Vortex, and Earthquake.',
-      'Seek high ground during Acid Floods and stay clear of collapsing roofs during Earthquakes.',
-      'Survive until the 50-second timer hits zero to claim victory.',
+      '5 Rotating Maps & 10 Disasters: Meteor Shower, Acid Flood, Tornado, Earthquake, Tsunami, Blizzard, Volcano, Thunderstorm, Sandstorm, and Inferno.',
+      'Random Events can trigger Double Disasters, Low Gravity, Turbo Speed, Super Disasters, or 35s Blitz Rounds.',
+      'Eliminated players spectate live from the Lobby Tower; all survivors win when the timer reaches zero!',
     ],
     controls: [
       'WASD + Space: Dodge & Climb',

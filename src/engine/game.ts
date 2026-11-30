@@ -25,11 +25,18 @@ import {
   MODE_NAMES,
   MODE_TOOLS,
   DISASTER_NAMES,
+  DISASTER_META,
+  DISASTER_EVENT_META,
+  DISASTER_PHASE_GRACE,
+  DISASTER_PHASE_ACTIVE,
+  EVENT_DOUBLE_DISASTER,
+  EVENT_NONE,
   BTN_JUMP,
   BTN_USE,
   BTN_LUNGE,
   BTN_RESET,
   BTN_SHIFTLOCK,
+  BTN_INTERACT,
   SFX_JUMP,
   SFX_BOUNCE,
   SFX_SLASH,
@@ -42,10 +49,14 @@ import {
   SFX_CHIME,
   SFX_CHECKPOINT,
   SFX_TILE_DROP,
+  SFX_INTERACT,
+  SFX_FALL_THUD,
   MAX_PLAYERS,
   BF_SOLID,
+  SHAPE_WEDGE,
+  getWedgeSurfaceY,
 } from './physics';
-import { loadMap, loadCustomPlace } from './maps';
+import { loadMap, loadCustomPlace, DISASTER_MAPS } from './maps';
 import type { SerializedBrick, BlockScriptDoc } from '../../server/types';
 import { BlockScriptRuntime } from './scriptRuntime';
 import { BotController } from './bots';
@@ -55,6 +66,13 @@ import { RenderBatches } from './instanceBuilder';
 import { type IRenderer, type GraphicsTier } from './rendererWebGPU';
 import { GraphicsLayer, type RendererPreference } from './rendererLayer';
 import { BOT_NAMES } from './colors';
+import {
+  ATMOSPHERE_PRESETS,
+  cloneAtmosphere,
+  resolveAtmospherePresetName,
+  lerpAtmosphereInPlace,
+  type AtmosphereState,
+} from './atmosphere';
 
 export type AppPhase = 'title' | 'playing' | 'paused' | 'gameover';
 
@@ -78,6 +96,7 @@ export interface EngineOptions {
   onPortalPrompt?: (targetMode: number) => void;
   onSessionEvent?: (ev: SessionEvent) => void;
   onPlayersChanged?: () => void;
+  onCanvasReplaced?: (newCanvas: HTMLCanvasElement) => void;
 }
 
 export interface ChatMessage {
@@ -112,6 +131,7 @@ export interface HudBridge {
   onPhaseChange(phase: AppPhase): void;
   onChat(msg: ChatMessage): void;
   onAnnouncement(text: string): void;
+  onDisasterAlert?(primary: number, secondary: number, event: number, mapName: string): void;
   onSyncHud(world: WorldState, localSlot: number, shiftLock: boolean, netStatus: string, peerCount: number): void;
   onProjectLabels(
     world: WorldState,
@@ -131,6 +151,7 @@ export class BloxGameEngine {
   public readonly sound = new SoundEngine();
   public readonly bots = new BotController();
   public readonly batches = new RenderBatches();
+  public readonly atmosphere: AtmosphereState = cloneAtmosphere();
   public readonly net: NetworkManager;
   public readonly scriptRuntime: BlockScriptRuntime;
 
@@ -145,6 +166,13 @@ export class BloxGameEngine {
   public localAvatar: AvatarConfig = defaultAvatar();
   public qualityScale = 1.0;
   private opts: EngineOptions = {};
+  private virtualMoveRight = 0;
+  private virtualMoveFwd = 0;
+  private virtualButtons = 0;
+  private pendingInteract = false;
+  private prevGamepadLB = false;
+  private prevGamepadStart = false;
+  private hubWeatherIdx = 0;
   private roundStartMs = performance.now();
 
   private canvas: HTMLCanvasElement;
@@ -238,6 +266,9 @@ export class BloxGameEngine {
           this.opts.onAwardTix?.(amount);
         }
       },
+      onPromptSync: (tag, label) => {
+        if (this.net.role === 'host') this.net.broadcastRaw(encodeScriptHudPacket(4, tag, label));
+      },
       onLog: (line) => this.opts.onScriptLog?.(line),
     });
 
@@ -256,17 +287,34 @@ export class BloxGameEngine {
           this.world.customHudLabel = textA;
           this.world.customHudValue = textB;
           this.syncHudNow();
+        } else if (kind === 4) {
+          for (let i = 0; i < this.world.brickCount; i++) {
+            if (this.world.getBrickTag(i) === textA) {
+              this.world.setBrickPrompt(i, textB);
+            }
+          }
         }
       },
-      onRoundSync: (mode, disaster, winnerText) => {
+      onRoundSync: (mode, disaster, winnerText, mapId, roundId, disaster2, event) => {
         if (winnerText) {
           this.world.winnerText = winnerText;
           this.hud.onAnnouncement(winnerText);
         }
-        if (mode !== this.world.mode) {
-          loadMap(this.world, mode, disaster);
+        const sameDisasterNewMap =
+          mode === MODE_DISASTER &&
+          ((mapId !== undefined && mapId !== this.world.disasterMapId) ||
+           (roundId !== undefined && roundId !== this.world.roundId));
+        if (mode !== this.world.mode || sameDisasterNewMap) {
+          loadMap(this.world, mode, mode === MODE_DISASTER ? undefined : disaster, mapId);
+          if (roundId !== undefined) this.world.roundId = roundId;
+          if (disaster2 !== undefined) this.world.disasterType2 = disaster2;
+          if (event !== undefined) this.world.disasterEvent = event;
+          if (mode === MODE_DISASTER && this.world.roundPhase === 'intermission') {
+            this.camYaw = 0;
+          }
           this.sound.playRoundChime();
-          this.hud.onAnnouncement(`Loaded ${MODE_NAMES[mode]}`);
+          const mapTitle = mode === MODE_DISASTER ? (DISASTER_MAPS[this.world.disasterMapId]?.name || MODE_NAMES[mode]) : MODE_NAMES[mode];
+          this.hud.onAnnouncement(mode === MODE_DISASTER ? `Next Map: ${mapTitle}` : `Loaded ${MODE_NAMES[mode]}`);
         }
         this.syncHudNow();
       },
@@ -391,6 +439,7 @@ export class BloxGameEngine {
       this.canvas.addEventListener('mousedown', this.onMouseDown);
       this.canvas.addEventListener('wheel', this.onWheel, { passive: false });
       this.canvas.addEventListener('contextmenu', this.onContextMenu);
+      this.opts.onCanvasReplaced?.(nextCanvas);
       this.resizeCanvas();
     });
     this.resizeCanvas();
@@ -416,6 +465,7 @@ export class BloxGameEngine {
       this.keys.clear();
       this.mouseLeftDown = false;
       this.rightDragging = false;
+      this.clearVirtualInputs();
       if (document.pointerLockElement) {
         document.exitPointerLock?.();
       }
@@ -433,14 +483,41 @@ export class BloxGameEngine {
     this.setPhase('playing');
   }
 
-  public selectMinigame(mode: number, disasterOverride?: number): void {
+  public selectMinigame(mode: number, disasterOverride?: number, mapOverride?: number): void {
     if (this.net.role === 'client') return;
-    loadMap(this.world, mode, disasterOverride);
+    loadMap(this.world, mode, disasterOverride, mapOverride);
     this.roundStartMs = performance.now();
     this.sound.playRoundChime();
-    const label = mode === MODE_DISASTER
-      ? `${MODE_NAMES[mode]} — ${DISASTER_NAMES[this.world.disasterType]}!`
-      : MODE_NAMES[mode];
+    if (mode === MODE_DISASTER) {
+      if (this.world.roundPhase === 'intermission') {
+        this.camYaw = 0;
+        const mapName = DISASTER_MAPS[this.world.disasterMapId]?.name || 'Classic Island';
+        this.hud.onAnnouncement(`Intermission — Next Map: ${mapName}`);
+        this.hud.onChat({
+          id: this.chatMsgId++,
+          sender: 'Disaster',
+          text: `Intermission! Next map: ${mapName}. Starting in ${Math.ceil(this.world.roundTimer)}s...`,
+          system: true,
+        });
+      } else {
+        const meta = DISASTER_META[this.world.disasterType];
+        const mapName = DISASTER_MAPS[this.world.disasterMapId]?.name || 'Classic Island';
+        this.hud.onDisasterAlert?.(this.world.disasterType, this.world.disasterType2, this.world.disasterEvent, mapName);
+        this.hud.onAnnouncement(`${meta?.name || 'Disaster'}!`);
+      }
+      this.net.broadcastRoundChange(
+        mode,
+        this.world.disasterType,
+        '',
+        this.world.disasterMapId,
+        this.world.roundId,
+        this.world.disasterType2,
+        this.world.disasterEvent
+      );
+      this.syncHudNow();
+      return;
+    }
+    const label = MODE_NAMES[mode];
     this.hud.onAnnouncement(label);
     this.hud.onChat({
       id: this.chatMsgId++,
@@ -485,13 +562,47 @@ export class BloxGameEngine {
     this.syncHudNow();
   }
 
+  public clearVirtualInputs(): void {
+    this.virtualMoveRight = 0;
+    this.virtualMoveFwd = 0;
+    this.virtualButtons = 0;
+    this.pendingInteract = false;
+  }
+
+  public setVirtualMove(right: number, fwd: number): void {
+    this.sound.unlock();
+    this.virtualMoveRight = clamp(right, -1, 1);
+    this.virtualMoveFwd = clamp(fwd, -1, 1);
+  }
+
+  public setVirtualButton(bit: number, down: boolean): void {
+    if (down) this.sound.unlock();
+    if (down) this.virtualButtons |= bit;
+    else this.virtualButtons &= ~bit;
+  }
+
+  public triggerInteract(): void {
+    this.sound.unlock();
+    this.pendingInteract = true;
+  }
+
+  public applyCameraDelta(dx: number, dy: number): void {
+    if (this.phase !== 'playing') return;
+    this.sound.unlock();
+    this.camYaw -= dx * 0.0065;
+    this.camPitch = clamp(this.camPitch + dy * 0.0052, -1.15, 1.25);
+  }
+
   public triggerResetCharacter(): void {
     this.pendingReset = true;
   }
 
   public setChatFocused(f: boolean): void {
     this.chatFocused = f;
-    if (f) this.keys.clear();
+    if (f) {
+      this.keys.clear();
+      this.clearVirtualInputs();
+    }
   }
 
   public resizeCanvas(): void {
@@ -526,6 +637,7 @@ export class BloxGameEngine {
     this.keys.clear();
     this.mouseLeftDown = false;
     this.rightDragging = false;
+    this.clearVirtualInputs();
   };
 
   private onVisChange = (): void => {
@@ -633,12 +745,60 @@ export class BloxGameEngine {
       return;
     }
 
-    let fwd = 0;
-    let right = 0;
+    let fwd = this.virtualMoveFwd;
+    let right = this.virtualMoveRight;
     if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) fwd += 1;
     if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) fwd -= 1;
     if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) right += 1;
     if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) right -= 1;
+
+    let btns = this.virtualButtons;
+    if (this.keys.has('Space')) btns |= BTN_JUMP;
+    if (this.keys.has('KeyE')) btns |= BTN_INTERACT;
+    if (this.mouseLeftDown) btns |= BTN_USE;
+    if (this.pendingLunge) {
+      btns |= BTN_LUNGE;
+      this.pendingLunge = false;
+    }
+    if (this.pendingReset) {
+      btns |= BTN_RESET;
+      this.pendingReset = false;
+    }
+    if (this.pendingInteract) {
+      btns |= BTN_INTERACT;
+      this.pendingInteract = false;
+    }
+    if (this.shiftLock || this.camDist < 1.2) btns |= BTN_SHIFTLOCK;
+
+    // Poll standard Gamepad API (left stick move, right stick camera, A=Jump, RT/X=Use, RB=Lunge, Y=Interact, LB=Cycle Tool)
+    const pads = typeof navigator !== 'undefined' && navigator.getGamepads ? navigator.getGamepads() : null;
+    if (pads) {
+      for (let gi = 0; gi < pads.length; gi++) {
+        const gp = pads[gi];
+        if (!gp || !gp.connected) continue;
+        const dead = 0.15;
+        const lx = Math.abs(gp.axes[0] || 0) > dead ? gp.axes[0] : 0;
+        const ly = Math.abs(gp.axes[1] || 0) > dead ? gp.axes[1] : 0;
+        right += lx;
+        fwd -= ly;
+        if (gp.buttons[0]?.pressed) btns |= BTN_JUMP;
+        if (gp.buttons[2]?.pressed || (gp.buttons[7]?.value ?? 0) > 0.35) btns |= BTN_USE;
+        if (gp.buttons[5]?.pressed) btns |= BTN_LUNGE;
+        if (gp.buttons[3]?.pressed) btns |= BTN_INTERACT;
+        const lbDown = !!gp.buttons[4]?.pressed;
+        if (lbDown && !this.prevGamepadLB) {
+          const tools = this.world.customTools ? this.world.customTools : (MODE_TOOLS[this.world.mode] || []);
+          const count = tools.length;
+          if (count > 0) {
+            const cur = this.world.pToolSlot[s];
+            const nextSlot = cur >= count ? 0 : cur + 1;
+            this.equipToolSlot(nextSlot);
+          }
+        }
+        this.prevGamepadLB = lbDown;
+        break;
+      }
+    }
 
     // Camera forward vector in XZ plane: camera looks along (-sin(camYaw), -cos(camYaw))
     const sinY = Math.sin(this.camYaw);
@@ -653,19 +813,6 @@ export class BloxGameEngine {
     const len = Math.hypot(mx, mz);
     if (len > 1) { mx /= len; mz /= len; }
 
-    let btns = 0;
-    if (this.keys.has('Space')) btns |= BTN_JUMP;
-    if (this.mouseLeftDown) btns |= BTN_USE;
-    if (this.pendingLunge) {
-      btns |= BTN_LUNGE;
-      this.pendingLunge = false;
-    }
-    if (this.pendingReset) {
-      btns |= BTN_RESET;
-      this.pendingReset = false;
-    }
-    if (this.shiftLock || this.camDist < 1.2) btns |= BTN_SHIFTLOCK;
-
     this.world.inMoveX[s] = mx;
     this.world.inMoveZ[s] = mz;
     // Character aim yaw faces away from camera (along camera look vector)
@@ -675,20 +822,22 @@ export class BloxGameEngine {
   }
 
   private simCallbacks = {
-    onSfx: (id: number) => {
+    onSfx: (id: number, x: number, y: number, z: number) => {
       switch (id) {
-        case SFX_JUMP: this.sound.playJump(); break;
-        case SFX_BOUNCE: this.sound.playBounce(); break;
-        case SFX_SLASH: this.sound.playSwordSlash(); break;
-        case SFX_LUNGE: this.sound.playSwordLunge(); break;
-        case SFX_ROCKET: this.sound.playRocketLaunch(); break;
-        case SFX_SLINGSHOT: this.sound.playSlingshot(); break;
-        case SFX_EXPLOSION: this.sound.playExplosion(); break;
-        case SFX_CLATTER: this.sound.playBrickClatter(); break;
-        case SFX_OOF: this.sound.playOof(); break;
+        case SFX_JUMP: this.sound.playJump(x, y, z); break;
+        case SFX_BOUNCE: this.sound.playBounce(x, y, z); break;
+        case SFX_SLASH: this.sound.playSwordSlash(x, y, z); break;
+        case SFX_LUNGE: this.sound.playSwordLunge(x, y, z); break;
+        case SFX_ROCKET: this.sound.playRocketLaunch(x, y, z); break;
+        case SFX_SLINGSHOT: this.sound.playSlingshot(x, y, z); break;
+        case SFX_EXPLOSION: this.sound.playExplosion(1.0, x, y, z); break;
+        case SFX_CLATTER: this.sound.playBrickClatter(x, y, z); break;
+        case SFX_OOF: this.sound.playOof(x, y, z); break;
         case SFX_CHIME: this.sound.playRoundChime(); break;
-        case SFX_CHECKPOINT: this.sound.playCheckpoint(); break;
-        case SFX_TILE_DROP: this.sound.playTileDrop(); break;
+        case SFX_CHECKPOINT: this.sound.playCheckpoint(x, y, z); break;
+        case SFX_TILE_DROP: this.sound.playTileDrop(x, y, z); break;
+        case SFX_INTERACT: this.sound.playInteract(x, y, z); break;
+        case SFX_FALL_THUD: this.sound.playFallThud(x, y, z); break;
       }
     },
     onAnnouncement: (text: string) => this.hud.onAnnouncement(text),
@@ -696,9 +845,20 @@ export class BloxGameEngine {
       const msg = this.world.winnerText || `${winnerName} wins ${MODE_NAMES[mode]}!`;
       this.hud.onAnnouncement(msg);
       this.hud.onChat({ id: this.chatMsgId++, sender: 'System', text: msg, system: true });
-      this.net.broadcastRoundChange(mode, this.world.disasterType, msg);
+      this.net.broadcastRoundChange(
+        mode,
+        this.world.disasterType,
+        msg,
+        this.world.disasterMapId,
+        this.world.roundId,
+        this.world.disasterType2,
+        this.world.disasterEvent
+      );
       const localSlot = this.net.localSlot;
-      if (this.world.winnerSlot === localSlot) {
+      const localWon = mode === MODE_DISASTER
+        ? (this.world.pConnected[localSlot] === 1 && this.world.pEliminated[localSlot] === 0 && this.world.winnerSlot >= 0)
+        : (this.world.winnerSlot === localSlot);
+      if (localWon) {
         const obbySec = mode === MODE_OBBY ? (performance.now() - this.roundStartMs) / 1000 : undefined;
         this.opts.onSessionEvent?.({ type: 'win', obbySec });
       } else {
@@ -729,6 +889,28 @@ export class BloxGameEngine {
     onBrickTouch: (playerSlot: number, brickIdx: number) => {
       if (this.net.role !== 'client') this.scriptRuntime.triggerBrickTouched(this.world, playerSlot, brickIdx);
     },
+    onBrickInteract: (playerSlot: number, brickIdx: number) => {
+      const tag = this.world.getBrickTag(brickIdx);
+      if (playerSlot === this.net.localSlot) {
+        if (tag === 'hub_weather_board') {
+          const cycle = ['', 'sunset', 'night', 'storm', 'blizzard', 'volcano', 'sandstorm', 'acid'];
+          this.hubWeatherIdx = (this.hubWeatherIdx + 1) % cycle.length;
+          const next = cycle[this.hubWeatherIdx];
+          this.world.atmospherePreset = next;
+          const label = next ? next.toUpperCase() : 'DAY (AUTO)';
+          this.hud.onAnnouncement(`Sky Atmosphere: ${label}`);
+        } else if (tag === 'disaster_info_board') {
+          const mapMeta = DISASTER_MAPS[this.world.disasterMapId] || DISASTER_MAPS[0];
+          const dMeta = DISASTER_META[this.world.disasterType];
+          const msg = this.world.disasterPhase === DISASTER_PHASE_ACTIVE && dMeta
+            ? `${mapMeta.name}: ${dMeta.name} — ${dMeta.tip}`
+            : `Next Map: ${mapMeta.name} — ${mapMeta.tagline}`;
+          this.hud.onAnnouncement(msg);
+          this.hud.onChat({ id: this.chatMsgId++, sender: 'Briefing', text: msg, system: true });
+        }
+      }
+      if (this.net.role !== 'client') this.scriptRuntime.triggerBrickInteract(this.world, playerSlot, brickIdx);
+    },
     onBrickDestroyed: (brickIdx: number, attackerSlot: number) => {
       if (this.net.role !== 'client') this.scriptRuntime.triggerBrickDestroyed(this.world, brickIdx);
     },
@@ -740,6 +922,35 @@ export class BloxGameEngine {
     },
     onPlayerToolUse: (playerSlot: number, _toolId: number) => {
       if (this.net.role !== 'client') this.scriptRuntime.triggerToolUsed(playerSlot, _toolId);
+    },
+    onDisasterPhaseChange: (phase: number, mapId: number) => {
+      const mapName = DISASTER_MAPS[mapId]?.name || 'Classic Island';
+      if (phase === DISASTER_PHASE_GRACE) {
+        this.hud.onAnnouncement(`Round Started: ${mapName}! Find shelter or high ground!`);
+        this.hud.onChat({
+          id: this.chatMsgId++,
+          sender: 'Disaster',
+          text: `Deployed to ${mapName}! Disaster incoming in ${Math.ceil(this.world.disasterGraceTimer)}s...`,
+          system: true,
+        });
+      }
+      this.syncHudNow();
+    },
+    onDisasterStart: (primary: number, secondary: number, event: number, mapId: number) => {
+      const mapName = DISASTER_MAPS[mapId]?.name || 'Classic Island';
+      const pMeta = DISASTER_META[primary];
+      const sMeta = event === EVENT_DOUBLE_DISASTER && secondary > 0 ? DISASTER_META[secondary] : null;
+      const eMeta = event !== EVENT_NONE ? DISASTER_EVENT_META[event] : null;
+      this.hud.onDisasterAlert?.(primary, secondary, event, mapName);
+      const title = sMeta ? `${pMeta.name} + ${sMeta.name}` : pMeta.name;
+      const evStr = eMeta ? ` [Event: ${eMeta.name}]` : '';
+      this.hud.onChat({
+        id: this.chatMsgId++,
+        sender: 'WARNING',
+        text: `${title}${evStr} — ${pMeta.warning} Tip: ${pMeta.tip}`,
+        system: true,
+      });
+      this.syncHudNow();
     },
   };
 
@@ -766,7 +977,7 @@ export class BloxGameEngine {
       }
     } else {
       // Client-side prediction for local slot + 100ms snapshot interpolation for remote peers
-      stepWorld(this.world, dt, this.simCallbacks);
+      stepWorld(this.world, dt, this.simCallbacks, true);
       this.scriptRuntime.tick(this.world, dt, this.simCallbacks);
       this.net.interp.sampleRemotePlayers(nowMs, this.net.localSlot, this.world);
     }
@@ -863,9 +1074,26 @@ export class BloxGameEngine {
       }
     }
 
+    // Poll gamepad right stick smoothly at display refresh rate for camera orbit
+    if (this.phase === 'playing' && typeof navigator !== 'undefined' && navigator.getGamepads) {
+      const pads = navigator.getGamepads();
+      for (let gi = 0; gi < pads.length; gi++) {
+        const gp = pads[gi];
+        if (!gp || !gp.connected) continue;
+        const rx = Math.abs(gp.axes[2] || 0) > 0.15 ? gp.axes[2] : 0;
+        const ry = Math.abs(gp.axes[3] || 0) > 0.15 ? gp.axes[3] : 0;
+        if (rx !== 0 || ry !== 0) {
+          this.camYaw -= rx * dt * 2.6;
+          this.camPitch = clamp(this.camPitch + ry * dt * 1.9, -1.15, 1.25);
+        }
+        break;
+      }
+    }
+
     this.camPosX = ex;
     this.camPosY = ey;
     this.camPosZ = ez;
+    this.sound.setListener(ex, ey, ez, this.camYaw);
 
     mat4LookAt(this.viewMat, ex, ey, ez, tx, ty, tz, 0, 1, 0);
     mat4Multiply(this.viewProjMat, this.projMat, this.viewMat);
@@ -889,11 +1117,16 @@ export class BloxGameEngine {
     for (let c = 0; c < count; c++) {
       const i = w.queryOut[c];
       if (!w.bActive[i] || !(w.bFlags[i] & BF_SOLID)) continue;
+      const whx = w.brickWorldHalfX(i);
+      const whz = w.brickWorldHalfZ(i);
       if (
-        Math.abs(x - w.bPosX[i]) < w.bHalfX[i] + 0.35 &&
+        Math.abs(x - w.bPosX[i]) < whx + 0.35 &&
         Math.abs(y - w.bPosY[i]) < w.bHalfY[i] + 0.35 &&
-        Math.abs(z - w.bPosZ[i]) < w.bHalfZ[i] + 0.35
+        Math.abs(z - w.bPosZ[i]) < whz + 0.35
       ) {
+        if (w.bShape[i] === SHAPE_WEDGE) {
+          if (y > getWedgeSurfaceY(w, i, x, z) + 0.35) continue;
+        }
         return true;
       }
     }
@@ -915,6 +1148,23 @@ export class BloxGameEngine {
     const rawDtMs = nowMs - this.lastFrameMs;
     this.lastFrameMs = nowMs;
     const dt = Math.min(rawDtMs / 1000, 0.05);
+
+    // Poll Gamepad Start button even while paused so controller players can always unpause
+    if ((this.phase === 'playing' || this.phase === 'paused') && typeof navigator !== 'undefined' && navigator.getGamepads) {
+      const pads = navigator.getGamepads();
+      let startDown = false;
+      for (let gi = 0; gi < pads.length; gi++) {
+        const gp = pads[gi];
+        if (gp && gp.connected) {
+          startDown = !!gp.buttons[9]?.pressed;
+          break;
+        }
+      }
+      if (startDown && !this.prevGamepadStart) {
+        this.setPhase(this.phase === 'paused' ? 'playing' : 'paused');
+      }
+      this.prevGamepadStart = startDown;
+    }
 
     if (this.phase !== 'paused') {
       this.simAccum += dt;
@@ -956,6 +1206,12 @@ export class BloxGameEngine {
     const firstPerson = this.phase === 'playing' && !this.fixedCamActive && this.camDist < 1.2;
     this.batches.buildFromWorld(this.world, firstPerson ? this.net.localSlot : -1, this.viewProjMat);
 
+    // Smoothly interpolate dynamic sky/fog/lighting atmosphere toward active preset
+    const presetName = resolveAtmospherePresetName(this.world);
+    const targetAtmos = ATMOSPHERE_PRESETS[presetName];
+    const flash = Math.min(1, this.world.lightningStrikeFlash);
+    lerpAtmosphereInPlace(this.atmosphere, targetAtmos, Math.min(1, dt * 2.4), flash);
+
     if (this.renderer) {
       this.renderer.render(
         this.viewProjMat,
@@ -963,7 +1219,8 @@ export class BloxGameEngine {
         this.lightViewProjMat,
         this.camPosX, this.camPosY, this.camPosZ,
         this.world.simTime,
-        this.batches
+        this.batches,
+        this.atmosphere
       );
       // Record perf sample into preallocated ring buffer (zero allocations!)
       const stats = this.renderer.getStats();
