@@ -140,18 +140,5 @@ export function computeCurrencyExchange(
       gainedLabel: `${rawUnits} R$`,
     };
   }
-  if (direction === 'bux_to_tix') {
-    if (roadbux < rawUnits) {
-      return { ok: false, error: `Not enough Roadbux (need ${rawUnits} R$).` };
-    }
-    const gainedTix = rawUnits * TIX_PER_ROADBUX;
-    return {
-      ok: true,
-      nextTix: tix + gainedTix,
-      nextBux: roadbux - rawUnits,
-      spentLabel: `${rawUnits} R$`,
-      gainedLabel: `${gainedTix} Tix`,
-    };
-  }
-  return { ok: false, error: 'Invalid exchange direction.' };
+  return { ok: false, error: 'Only Tix -> Roadbux conversion is enabled.' };
 }

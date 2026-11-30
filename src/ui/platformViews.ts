@@ -112,7 +112,7 @@ export function openTradeCurrencyModal(
       <div class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4" id="tc-backdrop">
         <div class="w-full max-w-md bg-white border-2 border-[#134a8a] rounded shadow-2xl overflow-hidden text-[#16202c]">
           <div class="bg-[#18569c] text-white px-4 py-2.5 flex items-center justify-between">
-            <span class="font-extrabold text-sm">Trade Currency (Tix &harr; Roadbux)</span>
+            <span class="font-extrabold text-sm">Trade Currency (Tix &rarr; Roadbux)</span>
             <button id="tc-close" type="button" class="text-xs font-bold text-blue-100 hover:text-white cursor-pointer">Close</button>
           </div>
           <div class="p-4 space-y-3 text-xs">
@@ -127,24 +127,17 @@ export function openTradeCurrencyModal(
               </div>
             </div>
             <div class="bg-[#eff6ff] border border-[#93c5fd] rounded px-3 py-2 text-[11px] text-[#1e3a8a] font-bold text-center">
-              Classic Fixed Rate: ${TIX_PER_ROADBUX} Tix = 1 R$ (zero fees)
+              Classic Fixed Rate: ${TIX_PER_ROADBUX} Tix &rarr; 1 R$ (zero fees)
             </div>
             <form id="tc-form" class="space-y-2.5">
               <div>
-                <label class="block font-bold mb-1">Direction</label>
-                <select id="tc-dir" class="w-full bg-white border border-[#aeb7c4] rounded px-2.5 py-1.5 text-xs font-bold">
-                  <option value="tix_to_bux">Trade Tix &rarr; Roadbux (${TIX_PER_ROADBUX} Tix per 1 R$)</option>
-                  <option value="bux_to_tix">Trade Roadbux &rarr; Tix (1 R$ per ${TIX_PER_ROADBUX} Tix)</option>
-                </select>
-              </div>
-              <div>
-                <label class="block font-bold mb-1">Roadbux Units (1 = ${TIX_PER_ROADBUX} Tix)</label>
+                <label class="block font-bold mb-1">Roadbux to Receive (1 R$ = ${TIX_PER_ROADBUX} Tix)</label>
                 <input id="tc-amt" type="number" min="1" max="10000" step="1" value="1"
                   class="w-full bg-white border border-[#aeb7c4] rounded px-2.5 py-1.5 text-xs font-mono font-bold" />
               </div>
               <div id="tc-preview" class="text-[11px] font-bold text-[#354354]"></div>
               <div id="tc-err" class="text-xs font-bold text-[#dc2626] hidden"></div>
-              <button type="submit" class="rbx-btn-play w-full py-2 rounded text-xs font-extrabold">Convert Currency</button>
+              <button type="submit" class="rbx-btn-play w-full py-2 rounded text-xs font-extrabold">Convert Tix to Roadbux</button>
             </form>
           </div>
         </div>
@@ -157,28 +150,23 @@ export function openTradeCurrencyModal(
       if (e.target === e.currentTarget) close();
     });
 
-    const dirEl = modalHost.querySelector('#tc-dir') as HTMLSelectElement;
     const amtEl = modalHost.querySelector('#tc-amt') as HTMLInputElement;
     const prevEl = modalHost.querySelector('#tc-preview') as HTMLElement;
     const errEl = modalHost.querySelector('#tc-err') as HTMLElement;
 
     const updatePreview = () => {
       const u = Math.max(1, Math.floor(Number(amtEl.value) || 0));
-      prevEl.textContent = dirEl.value === 'tix_to_bux'
-        ? `Spend ${u * TIX_PER_ROADBUX} Tix -> Receive ${u} R$`
-        : `Spend ${u} R$ -> Receive ${u * TIX_PER_ROADBUX} Tix`;
+      prevEl.textContent = `Spend ${u * TIX_PER_ROADBUX} Tix -> Receive ${u} R$`;
     };
-    dirEl.addEventListener('change', updatePreview);
     amtEl.addEventListener('input', updatePreview);
     updatePreview();
 
     modalHost.querySelector('#tc-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
       errEl.classList.add('hidden');
-      const dir = dirEl.value as 'tix_to_bux' | 'bux_to_tix';
       const u = Math.floor(Number(amtEl.value) || 0);
       try {
-        const res = await platformApi.exchangeCurrency(dir, u);
+        const res = await platformApi.exchangeCurrency('tix_to_bux', u);
         onToast(`Converted ${res.spentLabel} into ${res.gainedLabel}!`);
         onCompleted();
         render();

@@ -13,7 +13,7 @@ import {
   computeCurrencyExchange,
 } from './quests';
 
-test('Platform Economy: Trade Currency converts Tix <-> Roadbux and rejects invalid/insufficient amounts', () => {
+test('Platform Economy: Trade Currency converts Tix -> Roadbux and rejects bux_to_tix or invalid amounts', () => {
   const r1 = computeCurrencyExchange(100, 10, 'tix_to_bux', 3);
   assert.equal(r1.ok, true);
   if (r1.ok) {
@@ -21,12 +21,8 @@ test('Platform Economy: Trade Currency converts Tix <-> Roadbux and rejects inva
     assert.equal(r1.nextBux, 13);
   }
 
-  const r2 = computeCurrencyExchange(10, 5, 'bux_to_tix', 4);
-  assert.equal(r2.ok, true);
-  if (r2.ok) {
-    assert.equal(r2.nextTix, 10 + 4 * TIX_PER_ROADBUX);
-    assert.equal(r2.nextBux, 1);
-  }
+  // Roadbux -> Tix is disabled
+  assert.equal(computeCurrencyExchange(10, 5, 'bux_to_tix', 4).ok, false);
 
   // Reject insufficient funds, floats, zero, negative, huge values
   assert.equal(computeCurrencyExchange(15, 0, 'tix_to_bux', 2).ok, false);
