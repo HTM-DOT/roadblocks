@@ -14,11 +14,13 @@ import {
   RoadblocksStudioEngine,
   MAX_STUDIO_BRICKS,
   STUDIO_PARTS,
+  STUDIO_TOOL_KEYS,
   type StudioTool,
   type StudioPartKind,
   type StudioTemplate,
 } from '../studio/studio';
 import { VisualBlockEditor } from '../studio/blockEditor';
+import { STUDIO_ICONS, STUDIO_ICON_DEFS } from './studioIcons';
 import { CustomSfxEditor } from '../studio/sfxEditor';
 import { AvatarViewport } from './avatarViewport';
 import { platformApi } from '../platform/api';
@@ -188,6 +190,21 @@ export function drawPixels16(canvas: HTMLCanvasElement, pixels: number[]): void 
   }
 }
 
+const TOOL_UI: Record<StudioTool, { label: string; tip: string; hint: string }> = {
+  select: { label: 'Select', tip: 'Select — click a part, Shift+click to add more', hint: 'Click a part to select it · Shift+Click adds to the selection · drag a selected part to slide it' },
+  move: { label: 'Move', tip: 'Move — drag the colored arrows', hint: 'Drag the red / green / blue arrows to move along X / Y / Z · drag the part itself to slide it on the ground' },
+  resize: { label: 'Scale', tip: 'Scale — drag a face handle to resize that side', hint: 'Drag a colored face handle to grow or shrink that side of the part' },
+  place: { label: 'Place', tip: 'Place — click the world to build the chosen part', hint: 'Click to place the chosen part · R rotates it · pick another part on the left' },
+  paint: { label: 'Paint', tip: 'Paint — click parts to apply the BrickColor', hint: 'Click parts to paint them with the selected BrickColor' },
+  boxfill: { label: 'Fill', tip: 'Box Fill — repeat the selected part as a grid or wall', hint: 'Select a part, set the X / Y / Z counts on the right, then press Generate' },
+  delete: { label: 'Delete', tip: 'Delete — click a part to remove it', hint: 'Click a part to delete it (Ctrl+Z to undo)' },
+};
+
+/** Aero ribbon button: icon first (the global language), short label second, shortcut badge in the corner. */
+function aeroBtn(attrs: string, icon: string, label: string, tip: string, kbd = '', extra = ''): string {
+  return `<button ${attrs} type="button" class="aero-btn ${extra}" title="${esc(tip)}${kbd ? ` (${kbd})` : ''}">${kbd ? `<kbd>${kbd}</kbd>` : ''}${STUDIO_ICONS[icon]}<span>${esc(label)}</span></button>`;
+}
+
 export interface StudioMountHandle {
   studio: RoadblocksStudioEngine;
   dispose: () => void;
@@ -212,45 +229,57 @@ export function mountBloxStudioView(
 
   container.innerHTML = `
     <div class="space-y-3">
-      <!-- Studio Top Toolbar -->
-      <div class="rbx-panel p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div class="flex flex-wrap items-center gap-1.5">
-          <span class="font-black text-[#134a8a] mr-1">ROADBLOCKS STUDIO</span>
-          <div class="inline-flex rounded border border-[#aeb7c4] overflow-hidden mr-1">
-            <button data-vmode="3d" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-[#196ec7] text-white">3D World</button>
-            <button data-vmode="scripts" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Scripts</button>
-            <button data-vmode="sfx" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Audio / SFX</button>
-            <button data-vmode="split" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Split View</button>
+      ${STUDIO_ICON_DEFS}
+      <!-- Studio Top Toolbar (Aero ribbon: icons are the primary language, labels secondary) -->
+      <div class="aero-bar p-1.5 flex flex-wrap items-stretch justify-between gap-y-1.5 text-xs">
+        <div class="flex flex-wrap items-stretch gap-y-1.5">
+          <div class="aero-group items-center gap-1.5">
+            <div class="inline-flex rounded border border-[#8fb0d6] overflow-hidden self-center">
+              <button data-vmode="3d" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-[#196ec7] text-white">3D</button>
+              <button data-vmode="scripts" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Scripts</button>
+              <button data-vmode="sfx" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Audio</button>
+              <button data-vmode="split" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Split</button>
+            </div>
           </div>
-          ${(['select', 'place', 'paint', 'resize', 'boxfill', 'delete'] as StudioTool[]).map((t) => `
-            <button data-stool="${t}" type="button" class="px-2 py-1 rounded border font-bold cursor-pointer capitalize ${
-              t === 'place' ? 'bg-[#196ec7] text-white border-[#0e4682]' : 'bg-white text-[#243040] border-[#aeb7c4]'
-            }">${t === 'boxfill' ? 'Box Fill' : t}</button>
-          `).join('')}
-          <button id="st-focus" type="button" class="rbx-btn-grey px-2 py-1 rounded" title="Focus Camera on Selection (F)">Focus</button>
-          <button id="st-rot" type="button" class="rbx-btn-grey px-2 py-1 rounded" title="Rotate 90° (R)">Rotate [R]</button>
-          <button id="st-dup" type="button" class="rbx-btn-grey px-2 py-1 rounded">Clone</button>
-          <button id="st-undo" type="button" class="rbx-btn-grey px-2 py-1 rounded">Undo</button>
-          <button id="st-redo" type="button" class="rbx-btn-grey px-2 py-1 rounded">Redo</button>
-          <select id="st-snap" class="bg-white border border-[#aeb7c4] rounded px-1.5 py-1 text-xs font-bold">
-            <option value="0.5">0.5 Stud</option>
-            <option value="1" selected>1 Stud</option>
-            <option value="2">2 Studs</option>
-            <option value="4">4 Studs</option>
-          </select>
-          <select id="st-tpl" class="bg-white border border-[#aeb7c4] rounded px-1.5 py-1 text-xs font-bold">
-            <option value="">Template...</option>
-            <option value="baseplate">Green Baseplate</option>
-            <option value="island">Island Starter</option>
-            <option value="obby">Obby Starter</option>
-            <option value="arena">Arena Platform</option>
-          </select>
+          <div class="aero-group">
+            ${STUDIO_TOOL_KEYS.map((t, i) => aeroBtn(`data-stool="${t}"`, t, TOOL_UI[t].label, TOOL_UI[t].tip, String(i + 1), t === 'place' ? 'is-active' : '')).join('')}
+          </div>
+          <div class="aero-group">
+            ${aeroBtn('id="st-rot"', 'rotate', 'Rotate', 'Rotate 90°', 'R')}
+            ${aeroBtn('id="st-dup"', 'clone', 'Clone', 'Clone selection', 'Ctrl+D')}
+            ${aeroBtn('id="st-undo"', 'undo', 'Undo', 'Undo', 'Ctrl+Z')}
+            ${aeroBtn('id="st-redo"', 'redo', 'Redo', 'Redo', 'Ctrl+Y')}
+            ${aeroBtn('id="st-focus"', 'focus', 'Focus', 'Focus camera on selection', 'F')}
+          </div>
+          <div class="aero-group items-center gap-2">
+            <label class="flex flex-col items-center gap-0.5 text-[10px] font-bold text-[#1d3554]" title="Grid snap for placing, moving and scaling">
+              <span class="flex items-center gap-1"><span class="w-[18px] h-[18px] [&>svg]:w-full [&>svg]:h-full">${STUDIO_ICONS.snap}</span>
+                <select id="st-snap" class="aero-select">
+                  <option value="0.5">0.5</option>
+                  <option value="1" selected>1</option>
+                  <option value="2">2</option>
+                  <option value="4">4</option>
+                </select></span>
+              Snap
+            </label>
+            <label class="flex flex-col items-center gap-0.5 text-[10px] font-bold text-[#1d3554]" title="Start from a template (replaces the world; Ctrl+Z to undo)">
+              <span class="flex items-center gap-1"><span class="w-[18px] h-[18px] [&>svg]:w-full [&>svg]:h-full">${STUDIO_ICONS.template}</span>
+                <select id="st-tpl" class="aero-select">
+                  <option value="">…</option>
+                  <option value="baseplate">Baseplate</option>
+                  <option value="island">Island</option>
+                  <option value="obby">Obby</option>
+                  <option value="arena">Arena</option>
+                </select></span>
+              Template
+            </label>
+          </div>
         </div>
 
-        <div class="flex items-center gap-1.5">
-          <button id="st-thumb" type="button" class="rbx-btn-grey px-2.5 py-1 rounded">Thumbnail Cam</button>
-          <button id="st-test" type="button" class="rbx-btn-blue px-3 py-1 rounded">Test Play</button>
-          <button id="st-publish" type="button" class="rbx-btn-play px-3.5 py-1 rounded">${isOffline ? 'Save Offline Place' : 'Publish Online'}</button>
+        <div class="aero-group">
+          ${aeroBtn('id="st-thumb"', 'thumb', 'Thumbnail', 'Capture the place thumbnail from this camera')}
+          ${aeroBtn('id="st-test"', 'play', 'Test', 'Test play this place', '', 'is-go')}
+          ${aeroBtn('id="st-publish"', isOffline ? 'save' : 'publish', isOffline ? 'Save' : 'Publish', isOffline ? 'Save Offline Place' : 'Publish Online')}
         </div>
       </div>
 
@@ -260,11 +289,9 @@ export function mountBloxStudioView(
         <aside id="st-left-pane" class="lg:col-span-2 rbx-panel p-2.5 space-y-3 text-xs">
           <div>
             <div class="font-extrabold text-[#16202c] mb-1.5">Part Palette</div>
-            <div class="grid grid-cols-2 lg:grid-cols-1 gap-1 max-h-[260px] overflow-y-auto">
+            <div class="grid grid-cols-2 lg:grid-cols-1 gap-1 max-h-[300px] overflow-y-auto pr-0.5">
               ${STUDIO_PARTS.map((p) => `
-                <button data-spart="${p.id}" type="button" class="px-2 py-1.5 rounded border text-left font-bold truncate cursor-pointer ${
-                  p.id === 'brick' ? 'bg-[#196ec7] text-white border-[#0e4682]' : 'bg-[#f4f6f9] text-[#243040] border-[#c4ccd6] hover:bg-white'
-                }">${esc(p.label)}</button>
+                <button data-spart="${p.id}" type="button" title="${esc(p.label)}" class="aero-part ${p.id === 'brick' ? 'is-active' : ''}">${STUDIO_ICONS[p.id] || ''}<span class="truncate">${esc(p.label)}</span></button>
               `).join('')}
             </div>
           </div>
@@ -281,12 +308,31 @@ export function mountBloxStudioView(
 
         <!-- Center 3D Viewport -->
         <section id="st-3d-pane" class="lg:col-span-7 rbx-panel overflow-hidden flex flex-col">
-          <div class="bg-[#232a35] text-white px-3 py-1.5 text-[11px] flex items-center justify-between gap-2">
-            <span class="truncate">WASD + Q/E Fly · Right-Drag Look · Shift+Click Multi-Select · F Focus</span>
-            <span id="st-count" class="font-mono font-bold text-[#ffdf33] whitespace-nowrap">0 / 12,000 bricks</span>
+          <div class="aero-hint text-white px-3 py-1.5 text-[11px] flex items-center justify-between gap-2">
+            <span class="flex items-center gap-2 min-w-0"><span id="st-drag" class="aero-chip hidden"></span><span id="st-hint" class="truncate"></span></span>
+            <span class="flex items-center gap-2 shrink-0">
+              <span id="st-count" class="font-mono font-bold text-[#ffdf33] whitespace-nowrap">0 / 12,000 bricks</span>
+              <button id="st-keys-btn" type="button" title="Keyboard & mouse shortcuts" class="w-6 h-6 rounded border border-white/25 bg-white/10 hover:bg-white/25 cursor-pointer [&>svg]:w-full [&>svg]:h-full p-0.5">${STUDIO_ICONS.keys}</button>
+            </span>
           </div>
           <div class="relative flex-1 min-h-[500px] bg-[#6eb2ee]">
             <canvas id="studio-3d-canvas" class="block w-full h-full cursor-crosshair"></canvas>
+            <div id="st-keys" class="aero-keys hidden absolute top-2 right-2 p-3 text-[11px] text-white z-10 w-[250px]">
+              <div class="font-extrabold mb-1.5 text-[#9fd4ff]">Shortcuts</div>
+              <div class="grid grid-cols-[auto_1fr] gap-x-2 gap-y-1 items-center">
+                <span><kbd>1</kbd>–<kbd>7</kbd></span><span>Select · Move · Scale · Place · Paint · Fill · Delete</span>
+                <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></span><span>Fly · <kbd>Q</kbd>/<kbd>E</kbd> down / up</span>
+                <span>Right-drag</span><span>Look around</span>
+                <span>Wheel</span><span>Zoom · Shift+Wheel fly speed</span>
+                <span><kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd></span><span>Nudge selection · Shift+↑↓ up / down</span>
+                <span><kbd>R</kbd></span><span>Rotate 90°</span>
+                <span><kbd>F</kbd></span><span>Focus selection</span>
+                <span><kbd>Ctrl</kbd>+<kbd>D</kbd></span><span>Clone</span>
+                <span><kbd>Ctrl</kbd>+<kbd>Z</kbd>/<kbd>Y</kbd></span><span>Undo / Redo</span>
+                <span><kbd>Del</kbd></span><span>Delete selection</span>
+                <span><kbd>Esc</kbd></span><span>Clear selection</span>
+              </div>
+            </div>
           </div>
         </section>
 
@@ -380,7 +426,18 @@ export function mountBloxStudioView(
 
   let blockEditor: VisualBlockEditor | null = null;
 
+  const hintEl = container.querySelector('#st-hint') as HTMLElement;
+  const dragEl = container.querySelector('#st-drag') as HTMLElement;
+  const syncToolUi = () => {
+    container.querySelectorAll<HTMLButtonElement>('[data-stool]').forEach((x) => x.classList.toggle('is-active', x.dataset.stool === studio.tool));
+    container.querySelectorAll<HTMLButtonElement>('[data-spart]').forEach((x) => x.classList.toggle('is-active', x.dataset.spart === studio.partKind));
+    hintEl.textContent = `${TOOL_UI[studio.tool].hint} · Snap ${studio.snapGrid}`;
+    dragEl.textContent = studio.dragInfo;
+    dragEl.classList.toggle('hidden', !studio.dragInfo);
+  };
+
   const updateInspector = () => {
+    syncToolUi();
     countEl.textContent = `${studio.bricks.length.toLocaleString()} / ${MAX_STUDIO_BRICKS.toLocaleString()} bricks · ${studio.scripts.length} script${studio.scripts.length === 1 ? '' : 's'}`;
     const selCount = studio.selectedIndices.size;
     const b = studio.selectedIdx >= 0 ? studio.bricks[studio.selectedIdx] : null;
@@ -392,7 +449,16 @@ export function mountBloxStudioView(
     const alpha = b.alpha ?? 1.0;
     inspectorEl.innerHTML = `
       <div class="font-extrabold text-[#134a8a]">${selCount > 1 ? `${selCount} Parts Selected` : `Part #${studio.selectedIdx + 1}`}</div>
-      <div class="text-[11px] font-mono text-[#243040]">Pos: (${b.x}, ${b.y}, ${b.z}) · Size: (${b.sx}×${b.sy}×${b.sz}) · Rot: ${((b.rotY || 0) & 3) * 90}°</div>
+      ${(['Position', 'Size'] as const).map((row) => `
+        <div>
+          <div class="text-[11px] font-bold text-[#354354] mb-0.5">${row}${row === 'Size' ? ` · Rot ${((b.rotY || 0) & 3) * 90}°` : ''}</div>
+          <div class="grid grid-cols-3 gap-1">
+            ${(['x', 'y', 'z'] as const).map((ax, i) => {
+              const field = row === 'Position' ? ax : (`s${ax}` as const);
+              return `<label class="flex items-center gap-0.5"><span class="aero-axis" style="background:${['#e0392b', '#2f9e33', '#2f6fdb'][i]}">${ax.toUpperCase()}</span><input data-field="${field}" type="number" step="${studio.snapGrid}" value="${b[field]}" class="w-full min-w-0 bg-white border border-[#aeb7c4] rounded px-1 py-0.5 text-xs font-mono" /></label>`;
+            }).join('')}
+          </div>
+        </div>`).join('')}
       <div>
         <label class="block text-[11px] font-bold text-[#354354] mb-0.5">Brick Tag (for Scripts)</label>
         <input id="st-prop-tag" type="text" maxlength="32" value="${esc(b.tag || '')}" placeholder="e.g. button, door, coin" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-0.5 text-xs" />
@@ -409,22 +475,7 @@ export function mountBloxStudioView(
           Alpha: <input id="st-prop-alpha" type="range" min="0.2" max="1" step="0.1" value="${alpha}" class="w-16" />
         </label>
       </div>
-      <div class="grid grid-cols-3 gap-1">
-        <button data-nudge="-1,0,0" type="button" class="rbx-btn-grey py-0.5 rounded">-X</button>
-        <button data-nudge="0,1,0" type="button" class="rbx-btn-grey py-0.5 rounded">+Y</button>
-        <button data-nudge="1,0,0" type="button" class="rbx-btn-grey py-0.5 rounded">+X</button>
-        <button data-nudge="0,0,-1" type="button" class="rbx-btn-grey py-0.5 rounded">-Z</button>
-        <button data-nudge="0,-1,0" type="button" class="rbx-btn-grey py-0.5 rounded">-Y</button>
-        <button data-nudge="0,0,1" type="button" class="rbx-btn-grey py-0.5 rounded">+Z</button>
-      </div>
-      <div class="grid grid-cols-3 gap-1 pt-1">
-        <button data-rsize="1,0,0" type="button" class="rbx-btn-grey py-0.5 rounded">+W</button>
-        <button data-rsize="0,1,0" type="button" class="rbx-btn-grey py-0.5 rounded">+H</button>
-        <button data-rsize="0,0,1" type="button" class="rbx-btn-grey py-0.5 rounded">+D</button>
-        <button data-rsize="-1,0,0" type="button" class="rbx-btn-grey py-0.5 rounded">-W</button>
-        <button data-rsize="0,-1,0" type="button" class="rbx-btn-grey py-0.5 rounded">-H</button>
-        <button data-rsize="0,0,-1" type="button" class="rbx-btn-grey py-0.5 rounded">-D</button>
-      </div>
+      <div class="text-[10px] text-[#556375]">Tip: use the <strong>Move</strong> (2) and <strong>Scale</strong> (3) tools to drag arrows and handles in 3D.</div>
     `;
     inspectorEl.querySelector('#st-prop-tag')?.addEventListener('change', (e) => {
       studio.setSelectedTag((e.target as HTMLInputElement).value);
@@ -439,16 +490,9 @@ export function mountBloxStudioView(
     inspectorEl.querySelector('#st-prop-alpha')?.addEventListener('change', (e) => {
       studio.setSelectedAlpha(Number((e.target as HTMLInputElement).value));
     });
-    inspectorEl.querySelectorAll<HTMLButtonElement>('[data-nudge]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const [x, y, z] = btn.dataset.nudge!.split(',').map(Number);
-        studio.nudgeSelected(x, y, z);
-      });
-    });
-    inspectorEl.querySelectorAll<HTMLButtonElement>('[data-rsize]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const [x, y, z] = btn.dataset.rsize!.split(',').map(Number);
-        studio.resizeSelected(x, y, z);
+    inspectorEl.querySelectorAll<HTMLInputElement>('input[data-field]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        studio.setSelectedField(inp.dataset.field as 'x' | 'y' | 'z' | 'sx' | 'sy' | 'sz', Number(inp.value));
       });
     });
   };
@@ -571,11 +615,7 @@ export function mountBloxStudioView(
   container.querySelectorAll<HTMLButtonElement>('[data-stool]').forEach((b) => {
     b.addEventListener('click', () => {
       studio.tool = b.dataset.stool as StudioTool;
-      container.querySelectorAll<HTMLButtonElement>('[data-stool]').forEach((x) => {
-        x.className = `px-2 py-1 rounded border font-bold cursor-pointer capitalize ${
-          x.dataset.stool === studio.tool ? 'bg-[#196ec7] text-white border-[#0e4682]' : 'bg-white text-[#243040] border-[#aeb7c4]'
-        }`;
-      });
+      syncToolUi();
     });
   });
 
@@ -583,11 +623,7 @@ export function mountBloxStudioView(
     b.addEventListener('click', () => {
       studio.partKind = b.dataset.spart as StudioPartKind;
       studio.tool = 'place';
-      container.querySelectorAll<HTMLButtonElement>('[data-spart]').forEach((x) => {
-        x.className = `px-2 py-1.5 rounded border text-left font-bold truncate cursor-pointer ${
-          x.dataset.spart === studio.partKind ? 'bg-[#196ec7] text-white border-[#0e4682]' : 'bg-[#f4f6f9] text-[#243040] border-[#c4ccd6] hover:bg-white'
-        }`;
-      });
+      syncToolUi();
     });
   });
 
@@ -615,6 +651,10 @@ export function mountBloxStudioView(
   });
   container.querySelector('#st-snap')?.addEventListener('change', (e) => {
     studio.snapGrid = Number((e.target as HTMLSelectElement).value) || 1;
+    updateInspector();
+  });
+  container.querySelector('#st-keys-btn')?.addEventListener('click', () => {
+    container.querySelector('#st-keys')?.classList.toggle('hidden');
   });
   container.querySelector('#st-tpl')?.addEventListener('change', (e) => {
     const sel = e.target as HTMLSelectElement;

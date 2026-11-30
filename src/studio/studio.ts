@@ -4,7 +4,7 @@
 // and integrated Scratch-style visual block scripts.
 
 import { WebGL2FallbackRenderer } from '../engine/rendererWebGL2';
-import { RenderBatches } from '../engine/instanceBuilder';
+import { RenderBatches, PROP_CYL, PROP_CONE, PROP_SPHERE } from '../engine/instanceBuilder';
 import {
   WorldState,
   MAT_STUDDED,
@@ -33,7 +33,25 @@ export const STUDIO_MAX_XZ = 512;
 export const STUDIO_MIN_Y = -64;
 export const STUDIO_MAX_Y = 512;
 
-export type StudioTool = 'select' | 'place' | 'paint' | 'resize' | 'delete' | 'boxfill';
+export type StudioTool = 'select' | 'move' | 'resize' | 'place' | 'paint' | 'delete' | 'boxfill';
+
+/** Number-key order for tool shortcuts (1..7). */
+export const STUDIO_TOOL_KEYS: readonly StudioTool[] = ['select', 'move', 'resize', 'place', 'paint', 'boxfill', 'delete'];
+
+interface GizmoHandle { axis: 0 | 1 | 2; sign: 1 | -1 }
+interface StudioRay { ox: number; oy: number; oz: number; dx: number; dy: number; dz: number }
+interface DragState {
+  mode: 'move' | 'resize' | 'plane';
+  handle: GizmoHandle | null;
+  startS: number;
+  startX: number;
+  startZ: number;
+  planeY: number;
+  before: Map<number, SerializedBrick>;
+}
+
+const AXIS_RGB: ReadonlyArray<readonly [number, number, number]> = [[0.95, 0.26, 0.2], [0.3, 0.86, 0.32], [0.25, 0.52, 1.0]];
+const HOVER_RGB = [1.0, 0.86, 0.18] as const;
 export type StudioPartKind =
   | 'brick' | 'wedge' | 'smooth' | 'neon' | 'spawn' | 'kill' | 'bounce'
   | 'truss' | 'destructible' | 'moving' | 'checkpoint' | 'finish'
@@ -150,6 +168,14 @@ export class RoadblocksStudioEngine {
   private lastX = 0;
   private lastY = 0;
   private ghostPos: [number, number, number] | null = null;
+
+  // Drag gizmo (Move arrows / Resize face handles) and free planar drag of the selection
+  private hoverHandle: GizmoHandle | null = null;
+  private hoverIdx = -1;
+  private drag: DragState | null = null;
+  private dragAxisOrigin: readonly number[] = [0, 0, 0];
+  /** Live readout of the active drag (e.g. "Move X +4"), shown by the UI. */
+  public dragInfo = '';
 
   private readonly projMat = new Float32Array(16);
   private readonly viewMat = new Float32Array(16);
@@ -475,6 +501,25 @@ export class RoadblocksStudioEngine {
     }
   }
 
+  /** Inspector numeric edit: sets one position/size field on every selected part (undoable). */
+  public setSelectedField(field: 'x' | 'y' | 'z' | 'sx' | 'sy' | 'sz', value: number): void {
+    if (this.selectedIndices.size === 0 || !Number.isFinite(value)) return;
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length) continue;
+      const before = { ...this.bricks[idx] };
+      const b = this.bricks[idx];
+      if (field === 'x' || field === 'z') b[field] = clamp(value, STUDIO_MIN_XZ, STUDIO_MAX_XZ);
+      else if (field === 'y') b.y = clamp(value, STUDIO_MIN_Y, STUDIO_MAX_Y);
+      else b[field] = clamp(value, 0.2, 1024);
+      entries.push({ idx, before, after: { ...b } });
+    }
+    if (entries.length > 0) {
+      this.pushDelta({ kind: 'modify', entries });
+      this.markDirty();
+    }
+  }
+
   public duplicateSelected(): void {
     if (this.selectedIndices.size === 0) return;
     const avail = MAX_STUDIO_BRICKS - this.bricks.length;
@@ -628,6 +673,238 @@ export class RoadblocksStudioEngine {
     return bestIdx >= 0 ? { idx: bestIdx, t: bestT, nx: bnx, ny: bny, nz: bnz } : null;
   }
 
+  // ---------- Drag gizmo ----------
+
+  private selectionBounds(): { c: [number, number, number]; h: [number, number, number] } | null {
+    let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (const idx of this.selectedIndices) {
+      const b = this.bricks[idx];
+      if (!b) continue;
+      const rotOdd = ((b.rotY || 0) & 1) !== 0;
+      const hx = (rotOdd ? b.sz : b.sx) * 0.5, hy = b.sy * 0.5, hz = (rotOdd ? b.sx : b.sz) * 0.5;
+      minX = Math.min(minX, b.x - hx); maxX = Math.max(maxX, b.x + hx);
+      minY = Math.min(minY, b.y - hy); maxY = Math.max(maxY, b.y + hy);
+      minZ = Math.min(minZ, b.z - hz); maxZ = Math.max(maxZ, b.z + hz);
+    }
+    if (minX === Infinity) return null;
+    return {
+      c: [(minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5],
+      h: [(maxX - minX) * 0.5, (maxY - minY) * 0.5, (maxZ - minZ) * 0.5],
+    };
+  }
+
+  /** Handle size in world units, kept roughly constant on screen. */
+  private gizmoScale(c: readonly number[]): number {
+    return clamp(Math.hypot(this.camX - c[0], this.camY - c[1], this.camZ - c[2]) * 0.045, 0.5, 6);
+  }
+
+  private gizmoActive(): boolean {
+    return (this.tool === 'move' || this.tool === 'resize') && this.selectedIndices.size > 0;
+  }
+
+  /** Move: arrow segment [p0,p1]; Resize: handle center p0. */
+  private handleGeom(hd: GizmoHandle, c: readonly number[], h: readonly number[], s: number): { p0: [number, number, number]; p1: [number, number, number] } {
+    const dir: [number, number, number] = [0, 0, 0];
+    dir[hd.axis] = hd.sign;
+    const start = h[hd.axis] + (this.tool === 'move' ? 0.4 : 0.55) * s;
+    const end = start + 2.3 * s;
+    return {
+      p0: [c[0] + dir[0] * start, c[1] + dir[1] * start, c[2] + dir[2] * start],
+      p1: [c[0] + dir[0] * end, c[1] + dir[1] * end, c[2] + dir[2] * end],
+    };
+  }
+
+  private raySegDist(ray: StudioRay, p0: readonly number[], p1: readonly number[]): number {
+    const ux0 = p1[0] - p0[0], uy0 = p1[1] - p0[1], uz0 = p1[2] - p0[2];
+    const len = Math.hypot(ux0, uy0, uz0);
+    const ux = len > 0 ? ux0 / len : 0, uy = len > 0 ? uy0 / len : 0, uz = len > 0 ? uz0 / len : 0;
+    const wx = p0[0] - ray.ox, wy = p0[1] - ray.oy, wz = p0[2] - ray.oz;
+    const b = ux * ray.dx + uy * ray.dy + uz * ray.dz;
+    const d = ux * wx + uy * wy + uz * wz;
+    const e = ray.dx * wx + ray.dy * wy + ray.dz * wz;
+    const den = 1 - b * b;
+    const sc = clamp(den > 1e-6 ? (b * e - d) / den : 0, 0, len);
+    const px = p0[0] + ux * sc, py = p0[1] + uy * sc, pz = p0[2] + uz * sc;
+    const t = Math.max(0, (px - ray.ox) * ray.dx + (py - ray.oy) * ray.dy + (pz - ray.oz) * ray.dz);
+    return Math.hypot(px - (ray.ox + ray.dx * t), py - (ray.oy + ray.dy * t), pz - (ray.oz + ray.dz * t));
+  }
+
+  private pickHandle(ray: StudioRay): GizmoHandle | null {
+    if (!this.gizmoActive()) return null;
+    const bb = this.selectionBounds();
+    if (!bb) return null;
+    const s = this.gizmoScale(bb.c);
+    let best: GizmoHandle | null = null;
+    let bestD = Infinity;
+    for (const axis of [0, 1, 2] as const) {
+      for (const sign of [1, -1] as const) {
+        const hd: GizmoHandle = { axis, sign };
+        const g = this.handleGeom(hd, bb.c, bb.h, s);
+        const d = this.raySegDist(ray, g.p0, this.tool === 'move' ? g.p1 : g.p0);
+        if (d < 0.42 * s && d < bestD) { bestD = d; best = hd; }
+      }
+    }
+    return best;
+  }
+
+  /** Parameter along the world axis line through c closest to the mouse ray (null when looking straight down the axis). */
+  private axisParam(ray: StudioRay, c: readonly number[], axis: number): number | null {
+    const rd = [ray.dx, ray.dy, ray.dz];
+    const w = [c[0] - ray.ox, c[1] - ray.oy, c[2] - ray.oz];
+    const b = rd[axis];
+    const e = rd[0] * w[0] + rd[1] * w[1] + rd[2] * w[2];
+    const den = 1 - b * b;
+    if (den < 1e-3) return null;
+    return (b * e - w[axis]) / den;
+  }
+
+  private beginDrag(mode: DragState['mode'], handle: GizmoHandle | null, ray: StudioRay, hitPoint?: [number, number, number]): boolean {
+    const before = new Map<number, SerializedBrick>();
+    for (const idx of this.selectedIndices) if (this.bricks[idx]) before.set(idx, { ...this.bricks[idx] });
+    if (before.size === 0) return false;
+    let startS = 0;
+    if (handle) {
+      const bb = this.selectionBounds();
+      const sp = bb ? this.axisParam(ray, bb.c, handle.axis) : null;
+      if (sp === null || !bb) return false;
+      startS = sp;
+      this.dragAxisOrigin = bb.c;
+    }
+    this.drag = {
+      mode, handle, startS,
+      startX: hitPoint ? hitPoint[0] : 0,
+      startZ: hitPoint ? hitPoint[2] : 0,
+      planeY: hitPoint ? hitPoint[1] : 0,
+      before,
+    };
+    this.canvas.style.cursor = 'grabbing';
+    return true;
+  }
+
+  private applyDrag(ray: StudioRay): void {
+    const dr = this.drag;
+    if (!dr) return;
+    let info = '';
+    if (dr.mode === 'plane') {
+      if (Math.abs(ray.dy) < 1e-4) return;
+      const t = (dr.planeY - ray.oy) / ray.dy;
+      if (t <= 0) return;
+      const dx = this.snap(ray.ox + ray.dx * t - dr.startX);
+      const dz = this.snap(ray.oz + ray.dz * t - dr.startZ);
+      for (const [idx, b0] of dr.before) {
+        const b = this.bricks[idx];
+        if (!b) continue;
+        b.x = clamp(b0.x + dx, STUDIO_MIN_XZ, STUDIO_MAX_XZ);
+        b.z = clamp(b0.z + dz, STUDIO_MIN_XZ, STUDIO_MAX_XZ);
+      }
+      info = 'Move X ' + (dx >= 0 ? '+' : '') + dx + ' · Z ' + (dz >= 0 ? '+' : '') + dz;
+    } else if (dr.handle) {
+      const sNow = this.axisParam(ray, this.dragAxisOrigin, dr.handle.axis);
+      if (sNow === null) return;
+      const axis = dr.handle.axis;
+      const key = (['x', 'y', 'z'] as const)[axis];
+      const label = 'XYZ'[axis];
+      if (dr.mode === 'move') {
+        const delta = this.snap(sNow - dr.startS);
+        const lo = axis === 1 ? STUDIO_MIN_Y : STUDIO_MIN_XZ;
+        const hi = axis === 1 ? STUDIO_MAX_Y : STUDIO_MAX_XZ;
+        for (const [idx, b0] of dr.before) {
+          const b = this.bricks[idx];
+          if (b) b[key] = clamp(b0[key] + delta, lo, hi);
+        }
+        info = 'Move ' + label + ' ' + (delta >= 0 ? '+' : '') + delta;
+      } else {
+        const raw = (sNow - dr.startS) * dr.handle.sign;
+        let shown = 0;
+        for (const [idx, b0] of dr.before) {
+          const b = this.bricks[idx];
+          if (!b) continue;
+          const rotOdd = ((b0.rotY || 0) & 1) !== 0;
+          const sKey = axis === 1 ? 'sy' : (axis === 0) !== rotOdd ? 'sx' : 'sz';
+          const size = Math.max(Math.min(this.snapGrid, 1), this.snap(b0[sKey] + raw));
+          const grown = size - b0[sKey];
+          b[sKey] = size;
+          b[key] = b0[key] + dr.handle.sign * grown * 0.5; // grow only the dragged face
+          shown = size;
+        }
+        info = 'Resize ' + label + ' → ' + shown;
+      }
+    }
+    if (info !== this.dragInfo) {
+      this.dragInfo = info;
+      this.worldDirty = true;
+      this.onChange();
+    }
+  }
+
+  private endDrag(): void {
+    const dr = this.drag;
+    this.drag = null;
+    this.canvas.style.cursor = '';
+    if (!dr) return;
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const [idx, b0] of dr.before) {
+      const b = this.bricks[idx];
+      if (b && (b.x !== b0.x || b.y !== b0.y || b.z !== b0.z || b.sx !== b0.sx || b.sy !== b0.sy || b.sz !== b0.sz)) {
+        entries.push({ idx, before: b0, after: { ...b } });
+      }
+    }
+    this.dragInfo = '';
+    if (entries.length > 0) {
+      this.pushDelta({ kind: 'modify', entries });
+      this.markDirty();
+    } else {
+      this.onChange();
+    }
+  }
+
+  private drawBoxEdges(s: SerializedBrick, rgb: readonly number[], t: number, pad: number): void {
+    const rotOdd = ((s.rotY || 0) & 1) !== 0;
+    const hx = (rotOdd ? s.sz : s.sx) * 0.5 + pad;
+    const hy = s.sy * 0.5 + pad;
+    const hz = (rotOdd ? s.sx : s.sz) * 0.5 + pad;
+    const r = rgb[0], g = rgb[1], b = rgb[2];
+    for (const a of [-1, 1]) for (const c of [-1, 1]) {
+      this.batches.pushBrick(true, s.x + a * hx, s.y, s.z + c * hz, 0, 0, 0, t, hy * 2 + t, t, r, g, b, 1.0, MAT_NEON);
+      this.batches.pushBrick(true, s.x, s.y + a * hy, s.z + c * hz, 0, 0, 0, hx * 2 + t, t, t, r, g, b, 1.0, MAT_NEON);
+      this.batches.pushBrick(true, s.x + c * hx, s.y + a * hy, s.z, 0, 0, 0, t, t, hz * 2 + t, r, g, b, 1.0, MAT_NEON);
+    }
+  }
+
+  private drawGizmo(): void {
+    if (!this.gizmoActive()) return;
+    const bb = this.selectionBounds();
+    if (!bb) return;
+    const s = this.gizmoScale(bb.c);
+    const HP = Math.PI * 0.5;
+    const active = this.drag?.handle ?? this.hoverHandle;
+    for (const axis of [0, 1, 2] as const) {
+      for (const sign of [1, -1] as const) {
+        const lit = !!active && active.axis === axis && active.sign === sign;
+        const rgb = lit ? HOVER_RGB : AXIS_RGB[axis];
+        const geo = this.handleGeom({ axis, sign }, bb.c, bb.h, s);
+        if (this.tool === 'resize') {
+          const d = (lit ? 0.62 : 0.52) * s;
+          this.batches.pushProp(PROP_SPHERE, geo.p0[0], geo.p0[1], geo.p0[2], 0, 0, 0, d, d, d, rgb[0], rgb[1], rgb[2], MAT_NEON);
+          continue;
+        }
+        // orient the meshes' +Y along the arrow direction
+        const rx = axis === 2 ? sign * HP : axis === 1 && sign < 0 ? Math.PI : 0;
+        const rz = axis === 0 ? -sign * HP : 0;
+        const dirv = [0, 0, 0];
+        dirv[axis] = sign;
+        const shaftLen = 1.6 * s;
+        const w = (lit ? 0.2 : 0.15) * s;
+        const mid = shaftLen * 0.5;
+        this.batches.pushProp(PROP_CYL, geo.p0[0] + dirv[0] * mid, geo.p0[1] + dirv[1] * mid, geo.p0[2] + dirv[2] * mid, rx, 0, rz, w, shaftLen, w, rgb[0], rgb[1], rgb[2], MAT_NEON);
+        const coneH = 0.7 * s;
+        const kd = shaftLen + coneH * 0.5;
+        const kw = (lit ? 0.62 : 0.52) * s;
+        this.batches.pushProp(PROP_CONE, geo.p0[0] + dirv[0] * kd, geo.p0[1] + dirv[1] * kd, geo.p0[2] + dirv[2] * kd, rx, 0, rz, kw, coneH, kw, rgb[0], rgb[1], rgb[2], MAT_NEON);
+      }
+    }
+  }
+
   private placePartAt(x: number, y: number, z: number): void {
     const def = STUDIO_PARTS.find((p) => p.id === this.partKind) || STUDIO_PARTS[0];
     if (this.bricks.length >= MAX_STUDIO_BRICKS - 8) return;
@@ -683,7 +960,16 @@ export class RoadblocksStudioEngine {
   private onCtx = (e: MouseEvent) => e.preventDefault();
   private onWheel = (e: WheelEvent) => {
     e.preventDefault();
-    this.flySpeed = clamp(this.flySpeed - e.deltaY * 0.02, 6, 90);
+    if (e.shiftKey) {
+      this.flySpeed = clamp(this.flySpeed - e.deltaY * 0.02, 6, 90);
+      this.onChange();
+      return;
+    }
+    // dolly the camera along its view direction (Roblox Studio style zoom); Shift+wheel changes fly speed
+    const step = -e.deltaY * 0.025 * Math.max(1, this.flySpeed / 22);
+    this.camX += -Math.sin(this.camYaw) * Math.cos(this.camPitch) * step;
+    this.camY += Math.sin(this.camPitch) * step;
+    this.camZ += -Math.cos(this.camYaw) * Math.cos(this.camPitch) * step;
   };
 
   private onDown = (e: MouseEvent) => {
@@ -695,7 +981,14 @@ export class RoadblocksStudioEngine {
     }
     if (e.button !== 0) return;
     const ray = this.screenRay(e.clientX, e.clientY);
+    const handle = this.pickHandle(ray);
+    if (handle && this.beginDrag(this.tool === 'resize' ? 'resize' : 'move', handle, ray)) return;
     const hit = this.raycastBricks(ray);
+    // grab an already-selected part and slide it across its ground plane
+    if (hit && !e.shiftKey && (this.tool === 'select' || this.tool === 'move') && this.selectedIndices.has(hit.idx)) {
+      const hp: [number, number, number] = [ray.ox + ray.dx * hit.t, ray.oy + ray.dy * hit.t, ray.oz + ray.dz * hit.t];
+      if (this.beginDrag('plane', null, ray, hp)) return;
+    }
 
     if (this.tool === 'place') {
       if (hit) {
@@ -707,7 +1000,7 @@ export class RoadblocksStudioEngine {
         const t = -ray.oy / ray.dy;
         this.placePartAt(this.snap(ray.ox + ray.dx * t), 0, this.snap(ray.oz + ray.dz * t));
       }
-    } else if (this.tool === 'select' || this.tool === 'resize' || this.tool === 'boxfill') {
+    } else if (this.tool === 'select' || this.tool === 'move' || this.tool === 'resize' || this.tool === 'boxfill') {
       if (hit) {
         if (e.shiftKey) {
           if (this.selectedIndices.has(hit.idx)) this.selectedIndices.delete(hit.idx);
@@ -738,6 +1031,22 @@ export class RoadblocksStudioEngine {
       this.camPitch = clamp(this.camPitch - dy * 0.0045, -1.4, 1.4);
       return;
     }
+    if (this.drag) {
+      this.applyDrag(this.screenRay(e.clientX, e.clientY));
+      return;
+    }
+    const rectH = this.canvas.getBoundingClientRect();
+    const inside = e.clientX >= rectH.left && e.clientX <= rectH.right && e.clientY >= rectH.top && e.clientY <= rectH.bottom;
+    if (inside && this.tool !== 'place') {
+      const ray = this.screenRay(e.clientX, e.clientY);
+      this.hoverHandle = this.pickHandle(ray);
+      this.hoverIdx = this.hoverHandle ? -1 : (this.raycastBricks(ray)?.idx ?? -1);
+      this.canvas.style.cursor = this.hoverHandle ? 'grab'
+        : (this.hoverIdx >= 0 && this.selectedIndices.has(this.hoverIdx) && (this.tool === 'select' || this.tool === 'move')) ? 'move' : '';
+    } else {
+      this.hoverHandle = null;
+      this.hoverIdx = -1;
+    }
     if (this.tool === 'place') {
       const rect = this.canvas.getBoundingClientRect();
       if (e.clientX >= rect.left && e.clientX <= rect.right && e.clientY >= rect.top && e.clientY <= rect.bottom) {
@@ -758,6 +1067,7 @@ export class RoadblocksStudioEngine {
 
   private onUp = (e: MouseEvent) => {
     if (e.button === 2) this.rightDrag = false;
+    if (e.button === 0 && this.drag) this.endDrag();
   };
 
   private onKeyDown = (e: KeyboardEvent) => {
@@ -768,6 +1078,27 @@ export class RoadblocksStudioEngine {
     if (e.code === 'KeyF') { e.preventDefault(); this.focusSelected(); return; }
     if (e.code === 'KeyR') { e.preventDefault(); this.rotateSelected(); return; }
     if (e.code === 'Delete' || e.code === 'Backspace') { this.deleteSelected(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.code === 'KeyD') { e.preventDefault(); this.duplicateSelected(); return; }
+    if (e.code === 'Escape') { this.selectedIndices.clear(); this.onChange(); return; }
+    if (!e.ctrlKey && !e.metaKey && /^Digit[1-7]$/.test(e.code)) {
+      this.tool = STUDIO_TOOL_KEYS[Number(e.code.slice(5)) - 1];
+      this.hoverHandle = null;
+      this.onChange();
+      return;
+    }
+    if (e.code.startsWith('Arrow') && this.selectedIndices.size > 0) {
+      e.preventDefault();
+      // camera-relative nudge: Up/Down = away from / toward the camera (Shift: vertical), Left/Right = sideways
+      const fX = -Math.sin(this.camYaw), fZ = -Math.cos(this.camYaw);
+      const fwd: [number, number] = Math.abs(fX) > Math.abs(fZ) ? [Math.sign(fX), 0] : [0, Math.sign(fZ)];
+      const right: [number, number] = [-fwd[1], fwd[0]];
+      if (e.shiftKey && (e.code === 'ArrowUp' || e.code === 'ArrowDown')) this.nudgeSelected(0, e.code === 'ArrowUp' ? 1 : -1, 0);
+      else if (e.code === 'ArrowUp') this.nudgeSelected(fwd[0], 0, fwd[1]);
+      else if (e.code === 'ArrowDown') this.nudgeSelected(-fwd[0], 0, -fwd[1]);
+      else if (e.code === 'ArrowRight') this.nudgeSelected(-right[0], 0, -right[1]);
+      else if (e.code === 'ArrowLeft') this.nudgeSelected(right[0], 0, right[1]);
+      return;
+    }
     this.keys.add(e.code);
   };
 
@@ -840,31 +1171,18 @@ export class RoadblocksStudioEngine {
       let shownSel = 0;
       for (const idx of this.selectedIndices) {
         if (shownSel >= 24) break;
-        if (idx < 0 || idx >= this.bricks.length) continue;
+        const sb = this.bricks[idx];
+        if (!sb) continue;
         shownSel++;
-        const s = this.bricks[idx];
-        const rotOdd = ((s.rotY || 0) & 1) !== 0;
-        const hx = (rotOdd ? s.sz : s.sx) * 0.5 + 0.14;
-        const hy = s.sy * 0.5 + 0.14;
-        const hz = (rotOdd ? s.sx : s.sz) * 0.5 + 0.14;
-        const t = 0.20;
-        const r = 0.10, g = 0.92, b = 1.0;
-        for (const sxSign of [-1, 1]) {
-          for (const szSign of [-1, 1]) {
-            this.batches.pushBrick(true, s.x + sxSign * hx, s.y, s.z + szSign * hz, 0, 0, 0, t, hy * 2 + t, t, r, g, b, 1.0, MAT_NEON);
-          }
-        }
-        for (const sySign of [-1, 1]) {
-          for (const szSign of [-1, 1]) {
-            this.batches.pushBrick(true, s.x, s.y + sySign * hy, s.z + szSign * hz, 0, 0, 0, hx * 2 + t, t, t, r, g, b, 1.0, MAT_NEON);
-          }
-        }
-        for (const sySign of [-1, 1]) {
-          for (const sxSign of [-1, 1]) {
-            this.batches.pushBrick(true, s.x + sxSign * hx, s.y + sySign * hy, s.z, 0, 0, 0, t, t, hz * 2 + t, r, g, b, 1.0, MAT_NEON);
-          }
-        }
+        this.drawBoxEdges(sb, [0.10, 0.92, 1.0], 0.2, 0.14);
       }
+      // hover highlight: tool-tinted outline of the part under the cursor
+      const hb = this.hoverIdx >= 0 && !this.drag && !this.selectedIndices.has(this.hoverIdx) ? this.bricks[this.hoverIdx] : undefined;
+      if (hb) {
+        const tint = this.tool === 'delete' ? [1.0, 0.25, 0.2] : this.tool === 'paint' ? getBrickRGB(this.colorIdx) : [0.95, 0.97, 1.0];
+        this.drawBoxEdges(hb, tint, 0.1, 0.08);
+      }
+      this.drawGizmo();
 
       if (this.ghostPos && this.tool === 'place') {
         const def = STUDIO_PARTS.find((p) => p.id === this.partKind) || STUDIO_PARTS[0];

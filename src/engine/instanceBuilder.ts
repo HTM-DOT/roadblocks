@@ -308,7 +308,7 @@ export class RenderBatches {
   }
 
   /** Rotated, non-uniformly scaled smooth mesh instance (cylinder / cone / frustum / torus / ellipsoid). */
-  private pushProp(
+  public pushProp(
     kind: number,
     px: number, py: number, pz: number,
     rx: number, ry: number, rz: number,
