@@ -773,8 +773,6 @@ export class BloxPortalApp {
           </div>
         ` : ''}
 
-        ${renderDailyQuestsCardHtml(quests, streak, isOffline)}
-
         <!-- Greeting Header + My Feed -->
         <section class="rbx-panel p-4 grid grid-cols-1 lg:grid-cols-12 gap-5 items-center">
           <div class="lg:col-span-7 flex flex-col sm:flex-row items-center gap-4">
@@ -902,6 +900,8 @@ export class BloxPortalApp {
                 }
               </div>
             </section>
+
+            ${renderDailyQuestsCardHtml(quests, streak, isOffline)}
           </div>
         </div>
       </div>

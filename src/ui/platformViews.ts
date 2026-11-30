@@ -33,24 +33,21 @@ export function renderDailyQuestsCardHtml(quests: DailyQuestState, streak: numbe
     const claimed = !!quests.claimed[q.id];
     const done = cur >= q.target;
     return `
-      <div class="rbx-subpanel p-2.5 flex items-center justify-between gap-3">
-        <div class="min-w-0 flex-1">
-          <div class="flex items-center justify-between gap-2 text-xs">
-            <span class="font-extrabold text-[#16202c] truncate">${esc(q.title)}</span>
-            <span class="font-mono text-[11px] font-bold text-[#134a8a]">${cur}/${q.target}</span>
-          </div>
-          <div class="text-[11px] text-[#556375]">${esc(q.description)}</div>
-          <div class="h-1.5 bg-[#dbe2eb] rounded-full overflow-hidden mt-1.5">
+      <div class="rbx-subpanel px-2 py-1.5 space-y-1">
+        <div class="flex items-center justify-between gap-2 text-[11px]">
+          <span class="font-extrabold text-[#16202c] truncate" title="${esc(q.description)}">${esc(q.title)}</span>
+          <span class="font-mono text-[10px] font-bold text-[#134a8a] shrink-0">${cur}/${q.target}</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <div class="h-1 flex-1 bg-[#dbe2eb] rounded-full overflow-hidden">
             <div class="h-full ${done ? 'bg-[#16a34a]' : 'bg-[#196ec7]'}" style="width:${pct}%"></div>
           </div>
-        </div>
-        <div class="shrink-0 text-right">
-          <div class="text-[10px] font-bold text-[#9a6700] mb-1">+${q.rewardTix} Tix · +${q.rewardBux} R$</div>
+          <span class="text-[9px] font-bold text-[#9a6700] shrink-0">+${q.rewardTix}T · +${q.rewardBux}R$</span>
           ${claimed
-            ? `<span class="inline-block px-2.5 py-1 rounded bg-[#dcfce7] text-[#15803d] text-[10px] font-extrabold">Claimed &#10003;</span>`
+            ? `<span class="px-1.5 py-0.5 rounded bg-[#dcfce7] text-[#15803d] text-[9px] font-extrabold shrink-0">&#10003;</span>`
             : done
-              ? `<button data-claim-quest="${q.id}" type="button" class="rbx-btn-play px-3 py-1 rounded text-[11px]">Claim</button>`
-              : `<span class="inline-block px-2 py-0.5 rounded bg-[#e2e8f0] text-[#475569] text-[10px] font-bold">In Progress</span>`
+              ? `<button data-claim-quest="${q.id}" type="button" class="rbx-btn-play px-2 py-0.5 rounded text-[10px] shrink-0">Claim</button>`
+              : ``
           }
         </div>
       </div>
@@ -59,21 +56,21 @@ export function renderDailyQuestsCardHtml(quests: DailyQuestState, streak: numbe
 
   return `
     <section class="rbx-panel overflow-hidden">
-      <div class="rbx-panel-header px-4 py-2 flex items-center justify-between gap-2 text-sm">
-        <span>Daily Quests &amp; Login Streak</span>
-        <div class="flex items-center gap-2">
-          <span class="px-2 py-0.5 rounded-full bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] text-[10px] font-extrabold">
-            &#128293; Day ${streak} Streak
+      <div class="rbx-panel-header px-3 py-1.5 flex items-center justify-between gap-1.5 text-xs">
+        <span>Daily Quests</span>
+        <div class="flex items-center gap-1.5">
+          <span class="px-1.5 py-0.5 rounded-full bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] text-[9px] font-extrabold">
+            &#128293; Day ${streak}
           </span>
-          <button id="home-open-trade" type="button" class="rbx-btn-grey px-2.5 py-0.5 rounded text-[11px]">
-            Trade Currency
+          <button id="home-open-trade" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-[10px]">
+            Trade
           </button>
         </div>
       </div>
-      <div class="p-3.5 space-y-2">
+      <div class="p-2.5 space-y-1.5">
         ${isOffline || platformApi.currentUser
           ? rows
-          : `<div class="text-xs text-[#556375] p-2 text-center">Sign in to track Daily Quests and claim bonus Tix &amp; Roadbux!</div>`
+          : `<div class="text-[11px] text-[#556375] p-1.5 text-center">Sign in to track Daily Quests &amp; earn bonus Tix/R$.</div>`
         }
       </div>
     </section>
