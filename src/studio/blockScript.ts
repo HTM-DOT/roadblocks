@@ -50,7 +50,7 @@ export const CATEGORY_COLOR: Record<BlockCategory, string> = Object.fromEntries(
 
 const TOOLS_OPT = ['Any', 'Sword', 'Rocket', 'Slingshot', 'Bomb', 'Snowball'];
 const SOUNDS_OPT = ['Jump', 'Bounce', 'Slash', 'Lunge', 'Rocket', 'Explosion', 'Clatter', 'Oof', 'Chime', 'Checkpoint', 'TileDrop'];
-const DISASTERS_OPT = ['None', 'Meteor Shower', 'Rising Acid', 'Tornado', 'Earthquake'];
+const DISASTERS_OPT = ['None', 'Meteor Shower', 'Rising Acid', 'Tornado', 'Earthquake', 'Tsunami', 'Blizzard', 'Volcanic Eruption', 'Thunderstorm', 'Sandstorm', 'Inferno'];
 const TEAMS_OPT = ['Red', 'Blue', 'Yellow', 'Green'];
 const BOOL_OPT = ['True', 'False'];
 

@@ -15,6 +15,13 @@ import {
   MODE_SPLEEF,
   MODE_TOOLS,
   DISASTER_NAMES,
+  DISASTER_META,
+  DISASTER_EVENT_META,
+  DISASTER_PHASE_INTERMISSION,
+  DISASTER_PHASE_GRACE,
+  DISASTER_PHASE_ACTIVE,
+  EVENT_NONE,
+  EVENT_DOUBLE_DISASTER,
   TOOL_SWORD,
   TOOL_ROCKET,
   TOOL_SLINGSHOT,
@@ -22,6 +29,7 @@ import {
   TOOL_SNOWBALL,
 } from '../engine/physics';
 import { projectWorldToScreen } from '../engine/math';
+import { DISASTER_MAPS } from '../engine/maps';
 import { renderAvatarPortrait } from '../engine/thumbnails';
 import { PLACE_BY_ID, PLACE_BY_MODE, type PlaceId } from '../platform/places';
 import { platformApi } from '../platform/api';
@@ -98,6 +106,13 @@ export class InPageGameClient implements HudBridge {
   private crosshairEl!: HTMLElement;
   private announceEl!: HTMLElement;
   private announceTimer = 0;
+  private disasterAlertTimer = 0;
+  private disasterAlertActive = false;
+  private disasterPhaseEl!: HTMLElement;
+  private disasterEventEl!: HTMLElement;
+  private disasterCardEl!: HTMLElement;
+  private spectatorPillEl!: HTMLElement;
+  private lastClientDisasterKey = '';
   private modeTitleEl!: HTMLElement;
   private timerEl!: HTMLElement;
   private disasterEl!: HTMLElement;
@@ -333,7 +348,9 @@ export class InPageGameClient implements HudBridge {
             <span id="gc-mode" class="text-xs sm:text-sm font-bold text-white truncate">${escapeHtml(displayTitle)}</span>
             <span class="text-white/30">·</span>
             <span id="gc-timer" class="text-xs sm:text-sm font-mono font-bold text-[#ffdf33] tabular-nums whitespace-nowrap">0:00</span>
-            <span id="gc-disaster" class="hidden text-xs font-bold text-[#ffd180] bg-[#7c2d12]/80 px-1.5 py-0.5 rounded-xs whitespace-nowrap"></span>
+            <span id="gc-disaster-phase" class="hidden text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 rounded-xs whitespace-nowrap"></span>
+            <span id="gc-disaster" class="hidden text-xs font-bold text-[#ffd180] bg-[#7c2d12]/85 px-1.5 py-0.5 rounded-xs whitespace-nowrap"></span>
+            <span id="gc-disaster-event" class="hidden text-[11px] font-extrabold text-[#f3e8ff] bg-[#6b21a8]/90 border border-purple-300/40 px-1.5 py-0.5 rounded-xs whitespace-nowrap"></span>
             <span id="gc-script-hud" class="hidden text-xs font-bold text-[#93c5fd] bg-[#1e3a8a]/80 border border-blue-400/40 px-2 py-0.5 rounded-xs whitespace-nowrap"></span>
           </div>
 
@@ -346,7 +363,13 @@ export class InPageGameClient implements HudBridge {
         </div>
 
         <!-- Center Top Announcement Banner -->
-        <div id="gc-announce" class="fixed top-12 left-1/2 -translate-x-1/2 bg-[#1c2026eb] border border-white/25 rounded px-4 py-1.5 text-sm font-extrabold text-[#ffdf33] hud-text-shadow hidden pointer-events-none whitespace-nowrap z-30"></div>
+        <div id="gc-announce" class="fixed top-12 left-1/2 -translate-x-1/2 max-w-md text-center bg-[#1c2026eb] border border-white/25 rounded px-4 py-1.5 text-xs sm:text-sm font-extrabold text-[#ffdf33] hud-text-shadow hidden pointer-events-none z-30"></div>
+
+        <!-- Natural Disaster Alert / Intermission Card -->
+        <div id="gc-disaster-card" class="fixed top-[108px] left-1/2 -translate-x-1/2 w-[340px] max-w-[calc(100vw-24px)] bg-[#14181ff0] border-2 border-white/25 rounded-md px-3.5 py-2.5 text-center shadow-2xl hidden pointer-events-none z-30"></div>
+
+        <!-- Spectator in Lobby Pill -->
+        <div id="gc-spectator-pill" class="fixed bottom-24 left-1/2 -translate-x-1/2 bg-[#14181fe6] border border-sky-400/50 rounded-full px-4 py-1 text-xs font-extrabold text-sky-200 shadow-lg hidden pointer-events-none z-20"></div>
 
         <!-- Top-Left Classic Chat Box -->
         <div class="fixed top-12 left-3 w-72 sm:w-80 z-20">
@@ -429,6 +452,10 @@ export class InPageGameClient implements HudBridge {
     this.modeTitleEl = this.container.querySelector('#gc-mode') as HTMLElement;
     this.timerEl = this.container.querySelector('#gc-timer') as HTMLElement;
     this.disasterEl = this.container.querySelector('#gc-disaster') as HTMLElement;
+    this.disasterPhaseEl = this.container.querySelector('#gc-disaster-phase') as HTMLElement;
+    this.disasterEventEl = this.container.querySelector('#gc-disaster-event') as HTMLElement;
+    this.disasterCardEl = this.container.querySelector('#gc-disaster-card') as HTMLElement;
+    this.spectatorPillEl = this.container.querySelector('#gc-spectator-pill') as HTMLElement;
     this.scriptHudEl = this.container.querySelector('#gc-script-hud') as HTMLElement;
     this.scriptDebugEl = this.container.querySelector('#gc-script-debug');
     this.perfHudEl = this.container.querySelector('#gc-perf') as HTMLElement;
@@ -728,7 +755,29 @@ export class InPageGameClient implements HudBridge {
     window.clearTimeout(this.announceTimer);
     this.announceTimer = window.setTimeout(() => {
       this.announceEl.classList.add('hidden');
-    }, 3500);
+    }, 3800);
+  }
+
+  public onDisasterAlert(primary: number, secondary: number, event: number, mapName: string): void {
+    const pMeta = DISASTER_META[primary] || DISASTER_META[0];
+    const sMeta = event === EVENT_DOUBLE_DISASTER && secondary > 0 ? DISASTER_META[secondary] : null;
+    const eMeta = event !== EVENT_NONE ? DISASTER_EVENT_META[event] : null;
+    const title = sMeta ? `${pMeta.name} + ${sMeta.name}` : pMeta.name;
+    this.disasterCardEl.style.borderColor = pMeta.accentColor;
+    this.disasterCardEl.innerHTML = `
+      <div class="text-[10px] font-black uppercase tracking-widest text-amber-300">DISASTER WARNING · ${escapeHtml(mapName)}</div>
+      <div class="text-base font-black text-white mt-0.5">${escapeHtml(title)}</div>
+      <div class="text-xs text-slate-200 mt-0.5">${escapeHtml(pMeta.warning)}</div>
+      <div class="text-[11px] font-bold text-[#ffdf33] mt-1">Tip: ${escapeHtml(pMeta.tip)}</div>
+      ${eMeta ? `<div class="mt-1.5 inline-block px-2 py-0.5 rounded bg-[#6b21a8] border border-purple-300/40 text-[10px] font-black text-purple-100">EVENT: ${escapeHtml(eMeta.name)} — ${escapeHtml(eMeta.desc)}</div>` : ''}
+    `;
+    this.disasterCardEl.classList.remove('hidden');
+    this.disasterAlertActive = true;
+    window.clearTimeout(this.disasterAlertTimer);
+    this.disasterAlertTimer = window.setTimeout(() => {
+      this.disasterAlertActive = false;
+      this.disasterCardEl.classList.add('hidden');
+    }, 4800);
   }
 
   private appendScriptLog(line: string): void {
@@ -759,11 +808,85 @@ export class InPageGameClient implements HudBridge {
     const s = sec % 60;
     this.timerEl.textContent = `${m}:${s < 10 ? '0' : ''}${s}`;
 
-    if (world.mode === MODE_DISASTER && world.disasterType > 0) {
-      this.disasterEl.textContent = `· ${DISASTER_NAMES[world.disasterType]}`;
-      this.disasterEl.classList.remove('hidden');
+    if (world.mode === MODE_DISASTER) {
+      const mapMeta = DISASTER_MAPS[world.disasterMapId] || DISASTER_MAPS[0];
+      this.modeTitleEl.textContent = `Natural Disaster · ${mapMeta.name}`;
+
+      this.disasterPhaseEl.classList.remove('hidden');
+      if (world.disasterPhase === DISASTER_PHASE_INTERMISSION) {
+        this.disasterPhaseEl.textContent = 'INTERMISSION';
+        this.disasterPhaseEl.className = 'text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 rounded-xs whitespace-nowrap bg-[#1e3a8a] text-sky-200';
+      } else if (world.disasterPhase === DISASTER_PHASE_GRACE) {
+        this.disasterPhaseEl.textContent = 'EXPLORE';
+        this.disasterPhaseEl.className = 'text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 rounded-xs whitespace-nowrap bg-[#854d0e] text-amber-200';
+      } else if (world.disasterPhase === DISASTER_PHASE_ACTIVE) {
+        this.disasterPhaseEl.textContent = 'SURVIVE';
+        this.disasterPhaseEl.className = 'text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 rounded-xs whitespace-nowrap bg-[#991b1b] text-red-100';
+      } else {
+        this.disasterPhaseEl.textContent = 'RECAP';
+        this.disasterPhaseEl.className = 'text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 rounded-xs whitespace-nowrap bg-[#14532d] text-emerald-200';
+      }
+
+      if (world.disasterPhase === DISASTER_PHASE_ACTIVE && world.disasterType > 0) {
+        const d1 = DISASTER_NAMES[world.disasterType] || 'Disaster';
+        const d2 = world.disasterEvent === EVENT_DOUBLE_DISASTER && world.disasterType2 > 0 ? ` + ${DISASTER_NAMES[world.disasterType2]}` : '';
+        this.disasterEl.textContent = `· ${d1}${d2}`;
+        this.disasterEl.classList.remove('hidden');
+
+        const alertKey = `${world.roundId}:${world.disasterMapId}:${world.disasterType}:${world.disasterType2}:${world.disasterEvent}`;
+        if (alertKey !== this.lastClientDisasterKey) {
+          this.lastClientDisasterKey = alertKey;
+          if (!this.disasterAlertActive) {
+            this.onDisasterAlert(world.disasterType, world.disasterType2, world.disasterEvent, mapMeta.name);
+          }
+        }
+      } else {
+        this.disasterEl.classList.add('hidden');
+      }
+
+      if (world.disasterPhase === DISASTER_PHASE_ACTIVE && world.disasterEvent !== EVENT_NONE) {
+        const evMeta = DISASTER_EVENT_META[world.disasterEvent];
+        this.disasterEventEl.textContent = evMeta ? `★ ${evMeta.name}` : '';
+        this.disasterEventEl.classList.toggle('hidden', !evMeta);
+      } else {
+        this.disasterEventEl.classList.add('hidden');
+      }
+
+      if (!this.disasterAlertActive) {
+        if (world.disasterPhase === DISASTER_PHASE_INTERMISSION) {
+          this.disasterCardEl.style.borderColor = '#38bdf8';
+          this.disasterCardEl.innerHTML = `
+            <div class="text-[10px] font-black uppercase tracking-widest text-sky-300">LOBBY INTERMISSION</div>
+            <div class="text-sm font-black text-white mt-0.5">Next Map: ${escapeHtml(mapMeta.name)}</div>
+            <div class="text-[11px] text-slate-300 mt-0.5">${escapeHtml(mapMeta.tagline)}</div>
+            <div class="text-xs font-mono font-bold text-[#ffdf33] mt-1">Deploying in ${sec}s...</div>
+          `;
+          this.disasterCardEl.classList.remove('hidden');
+        } else if (world.disasterPhase === DISASTER_PHASE_GRACE) {
+          this.disasterCardEl.style.borderColor = '#f59e0b';
+          this.disasterCardEl.innerHTML = `
+            <div class="text-[10px] font-black uppercase tracking-widest text-amber-300">GET READY · ${escapeHtml(mapMeta.name)}</div>
+            <div class="text-xs font-bold text-white mt-0.5">Explore the map — disaster hits in ${Math.max(1, Math.ceil(world.disasterGraceTimer))}s!</div>
+          `;
+          this.disasterCardEl.classList.remove('hidden');
+        } else {
+          this.disasterCardEl.classList.add('hidden');
+        }
+      }
+
+      const spectating = world.roundPhase === 'active' && world.pEliminated[localSlot] === 1;
+      if (spectating) {
+        this.spectatorPillEl.textContent = `Spectating from Lobby · Next round in ${sec}s`;
+        this.spectatorPillEl.classList.remove('hidden');
+      } else {
+        this.spectatorPillEl.classList.add('hidden');
+      }
     } else {
+      this.disasterPhaseEl.classList.add('hidden');
       this.disasterEl.classList.add('hidden');
+      this.disasterEventEl.classList.add('hidden');
+      this.spectatorPillEl.classList.add('hidden');
+      if (!this.disasterAlertActive) this.disasterCardEl.classList.add('hidden');
     }
 
     this.shiftBtn.textContent = shiftLock ? 'Shift-Lock: ON' : 'Shift-Lock';

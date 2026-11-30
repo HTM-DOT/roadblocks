@@ -8,7 +8,18 @@ import {
   SnapshotInterpolator,
   INTERP_DELAY_MS,
 } from './netcode';
-import { WorldState, MODE_DOOMSPIRE, PROJ_ROCKET } from './physics';
+import {
+  WorldState,
+  MODE_DOOMSPIRE,
+  MODE_DISASTER,
+  PROJ_ROCKET,
+  DISASTER_TSUNAMI,
+  DISASTER_LIGHTNING,
+  EVENT_DOUBLE_DISASTER,
+  EVENT_LOW_GRAVITY,
+  DISASTER_PHASE_ACTIVE,
+  BF_BURNING,
+} from './physics';
 import { loadMap } from './maps';
 import { encodeQR } from './qrcode';
 
@@ -81,4 +92,67 @@ test('procedural QR code encoder generates valid finder-patterned square matrix'
   assert.equal(qr.modules[0], 1);
   assert.equal(qr.modules[3 * qr.size + 3], 1);
   assert.equal(qr.modules[1 * qr.size + 1], 0);
+});
+
+test('binary snapshot replicates Natural Disaster mapId, roundId, events, lightning, tsunami, and uint16 BF_BURNING + >160 brick deltas', () => {
+  const host = new WorldState();
+  host.pConnected[0] = 1;
+  host.pConnected[1] = 1;
+  loadMap(host, MODE_DISASTER, DISASTER_TSUNAMI, 3);
+  host.disasterType2 = DISASTER_LIGHTNING;
+  host.disasterEvent = EVENT_DOUBLE_DISASTER;
+  host.disasterPhase = DISASTER_PHASE_ACTIVE;
+  host.roundId = 7;
+  host.tsunamiActive = 1;
+  host.tsunamiDir = -1;
+  host.tsunamiX = 14.5;
+  host.lightningX = 6.25;
+  host.lightningY = 4.0;
+  host.lightningZ = -9.5;
+  host.lightningWarnTimer = 0.85;
+  host.disasterGraceTimer = 4.2;
+  // Mark brick 5 burning and change 180 bricks to verify round-robin pagination
+  host.bFlags[5] |= BF_BURNING;
+  host.markBrickChanged(5);
+  const limit = Math.min(host.brickCount, 185);
+  for (let b = 6; b < limit; b++) {
+    host.setBrickActive(b, 0);
+  }
+
+  const client = new WorldState();
+  loadMap(client, MODE_DISASTER, DISASTER_TSUNAMI, 0); // starts on different mapId!
+  let reloadedMap = -1;
+  let reloadedRound = -1;
+
+  // Send 2 snapshots so round-robin covers >160 changed bricks
+  for (let s = 0; s < 2; s++) {
+    const pkt = encodeSnapshotPacket(host, 10 + s);
+    const view = new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength);
+    applySnapshotPacket(view, client, 1, (_m, _d, mapId, roundId) => {
+      reloadedMap = mapId;
+      reloadedRound = roundId;
+      loadMap(client, MODE_DISASTER, DISASTER_TSUNAMI, mapId);
+    });
+  }
+
+  assert.equal(reloadedMap, 3, 'Client must detect same-mode map rotation via disasterMapId');
+  assert.equal(reloadedRound, 7, 'Client must detect roundId change');
+  assert.equal(client.disasterType2, DISASTER_LIGHTNING);
+  assert.equal(client.disasterEvent, EVENT_DOUBLE_DISASTER);
+  assert.equal(client.tsunamiActive, 1);
+  assert.equal(client.tsunamiDir, -1);
+  assert.ok(Math.abs(client.tsunamiX - 14.5) < 0.01);
+  assert.ok(Math.abs(client.lightningX - 6.25) < 0.01);
+  assert.ok(Math.abs(client.lightningWarnTimer - 0.85) < 0.01);
+  assert.ok(Math.abs(client.disasterGraceTimer - 4.2) < 0.15, "disasterGraceTimer must replicate to clients");
+  assert.ok((client.bFlags[5] & BF_BURNING) !== 0, 'uint16 BF_BURNING flag must replicate');
+  if (limit > 170) {
+    assert.equal(client.bActive[limit - 1], 0, 'Brick #170+ must replicate via round-robin pagination');
+  }
+
+  // Verify Low Gravity client prediction sync
+  host.disasterEvent = EVENT_LOW_GRAVITY;
+  const pkt2 = encodeSnapshotPacket(host, 12);
+  applySnapshotPacket(new DataView(pkt2.buffer, pkt2.byteOffset, pkt2.byteLength), client, 1);
+  assert.equal(client.gravity, 27.0, 'Client gravity must derive from replicated EVENT_LOW_GRAVITY');
 });

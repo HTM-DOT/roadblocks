@@ -10,7 +10,7 @@ export const MAX_SPAWNS = 64;
 export const MAX_CHECKPOINTS = 64;
 export const MAX_DEBRIS = 512;
 export const MAX_PROJECTILES = 128;
-export const MAX_PARTICLES = 512;
+export const MAX_PARTICLES = 1024;
 export const MAX_PLAYERS = 8;
 
 // Game Modes
@@ -61,6 +61,8 @@ export const BF_PORTAL = 1 << 8;
 export const BF_CHECKPOINT = 1 << 9;
 export const BF_FINISH = 1 << 10;
 export const BF_TEAM_SPAWN = 1 << 11;
+export const BF_BURNING = 1 << 12;
+export const BF_FOLIAGE = 1 << 13;
 
 // Projectile types
 export const PROJ_ROCKET = 1;
@@ -68,21 +70,85 @@ export const PROJ_PELLET = 2;
 export const PROJ_BOMB = 3;
 export const PROJ_SNOWBALL = 4;
 export const PROJ_METEOR = 5;
+export const PROJ_LAVA = 6;
 
-// Disasters
+// Disasters (10 total)
 export const DISASTER_NONE = 0;
 export const DISASTER_METEOR = 1;
 export const DISASTER_ACID = 2;
 export const DISASTER_TORNADO = 3;
 export const DISASTER_EARTHQUAKE = 4;
+export const DISASTER_TSUNAMI = 5;
+export const DISASTER_BLIZZARD = 6;
+export const DISASTER_VOLCANO = 7;
+export const DISASTER_LIGHTNING = 8;
+export const DISASTER_SANDSTORM = 9;
+export const DISASTER_INFERNO = 10;
+export const DISASTER_COUNT = 10;
 
-export const DISASTER_NAMES: readonly string[] = [
-  'Calm Skies',
-  'Meteor Shower',
-  'Rising Acid Flood',
-  'Tornado Vortex',
-  'Earthquake',
+export interface DisasterMeta {
+  id: number;
+  name: string;
+  warning: string;
+  tip: string;
+  accentColor: string;
+}
+
+export const DISASTER_META: readonly DisasterMeta[] = [
+  { id: DISASTER_NONE, name: 'Calm Skies', warning: 'Clear skies ahead.', tip: 'Explore the map and find high ground or shelter.', accentColor: '#38bdf8' },
+  { id: DISASTER_METEOR, name: 'Meteor Shower', warning: 'Flaming meteors are raining from the sky!', tip: 'Keep moving or take cover inside sturdy structures.', accentColor: '#f97316' },
+  { id: DISASTER_ACID, name: 'Rising Acid Flood', warning: 'Toxic acid is flooding the island!', tip: 'Climb to the highest ground or tower roof immediately.', accentColor: '#84cc16' },
+  { id: DISASTER_TORNADO, name: 'Tornado Vortex', warning: 'A massive tornado has touched down!', tip: 'Run away from the funnel and stay clear of flying debris.', accentColor: '#94a3b8' },
+  { id: DISASTER_EARTHQUAKE, name: 'Earthquake', warning: 'Violent tremors are tearing buildings apart!', tip: 'Stay in open ground away from collapsing walls.', accentColor: '#d97706' },
+  { id: DISASTER_TSUNAMI, name: 'Tsunami Wave', warning: 'A towering tsunami wave is surging across the island!', tip: 'Climb above 12 studs high before the wave hits!', accentColor: '#0284c7' },
+  { id: DISASTER_BLIZZARD, name: 'Blizzard', warning: 'A freezing blizzard is sweeping the area!', tip: 'Get under a solid building roof — trees will not protect you!', accentColor: '#7dd3fc' },
+  { id: DISASTER_VOLCANO, name: 'Volcanic Eruption', warning: 'An offshore volcano is erupting with lava bombs!', tip: 'Watch the sky and take cover on the far side of the map.', accentColor: '#ef4444' },
+  { id: DISASTER_LIGHTNING, name: 'Thunderstorm', warning: 'Severe lightning is striking the island!', tip: 'Dodge glowing yellow target rings and avoid exposed peaks.', accentColor: '#facc15' },
+  { id: DISASTER_SANDSTORM, name: 'Sandstorm', warning: 'Ferocious desert gusts are blasting across the arena!', tip: 'Brace behind solid walls to block the wind.', accentColor: '#eab308' },
+  { id: DISASTER_INFERNO, name: 'Inferno', warning: 'Wildfire is spreading rapidly through structures!', tip: 'Stay away from glowing burning bricks before they collapse.', accentColor: '#dc2626' },
 ];
+
+export const DISASTER_NAMES: readonly string[] = DISASTER_META.map((d) => d.name);
+
+// Disaster Sub-Phases
+export const DISASTER_PHASE_INTERMISSION = 0;
+export const DISASTER_PHASE_GRACE = 1;
+export const DISASTER_PHASE_ACTIVE = 2;
+export const DISASTER_PHASE_RECAP = 3;
+
+// Random Round Events
+export const EVENT_NONE = 0;
+export const EVENT_DOUBLE_DISASTER = 1;
+export const EVENT_LOW_GRAVITY = 2;
+export const EVENT_TURBO_SPEED = 3;
+export const EVENT_SUPER_DISASTER = 4;
+export const EVENT_BLITZ = 5;
+export const DISASTER_EVENT_COUNT = 5;
+
+export interface DisasterEventMeta {
+  id: number;
+  name: string;
+  desc: string;
+  accentColor: string;
+}
+
+export const DISASTER_EVENT_META: readonly DisasterEventMeta[] = [
+  { id: EVENT_NONE, name: 'Standard Round', desc: 'Classic survival rules.', accentColor: '#64748b' },
+  { id: EVENT_DOUBLE_DISASTER, name: 'Double Disaster', desc: 'Two disasters strike at the same time!', accentColor: '#dc2626' },
+  { id: EVENT_LOW_GRAVITY, name: 'Low Gravity', desc: 'Half gravity — huge moon jumps and wild knockback!', accentColor: '#a855f7' },
+  { id: EVENT_TURBO_SPEED, name: 'Turbo Speed', desc: 'Everyone moves and jumps faster!', accentColor: '#06b6d4' },
+  { id: EVENT_SUPER_DISASTER, name: 'Super Disaster', desc: 'Disaster intensity cranked up to 145%!', accentColor: '#ea580c' },
+  { id: EVENT_BLITZ, name: 'Blitz Round', desc: 'Fast 35-second intense survival sprint!', accentColor: '#eab308' },
+];
+
+export function areDisastersCompatible(a: number, b: number): boolean {
+  if (a === b || a <= DISASTER_NONE || b <= DISASTER_NONE) return false;
+  const pair = (x: number, y: number) => (a === x && b === y) || (a === y && b === x);
+  if (pair(DISASTER_ACID, DISASTER_TSUNAMI)) return false;
+  if (pair(DISASTER_ACID, DISASTER_BLIZZARD)) return false;
+  if (pair(DISASTER_TSUNAMI, DISASTER_BLIZZARD)) return false;
+  return true;
+}
 
 // Player input button bitmask
 export const BTN_JUMP = 1 << 0;
@@ -170,6 +236,8 @@ export interface SimCallbacks {
   onPlayerSpawn?: (playerSlot: number) => void;
   onPlayerDied?: (playerSlot: number, attackerSlot: number) => void;
   onPlayerToolUse?: (playerSlot: number, toolId: number) => void;
+  onDisasterStart?: (primary: number, secondary: number, event: number, mapId: number) => void;
+  onDisasterPhaseChange?: (phase: number, mapId: number) => void;
 }
 
 const GRID_CELL = 8.0;
@@ -189,11 +257,38 @@ export class WorldState {
   public winnerSlot = -1;
   public winnerText = '';
   public disasterType = DISASTER_NONE;
+  public disasterType2 = DISASTER_NONE;
+  public disasterMapId = 0;
+  public disasterEvent = EVENT_NONE;
+  public disasterPhase = DISASTER_PHASE_INTERMISSION;
+  public disasterGraceTimer = 0;
+  public roundId = 0;
   public disasterTimer = 0;
+  public meteorTimer = 0;
+  public tornadoBrickTimer = 0;
+  public quakeTimer = 0;
+  public tsunamiTimer = 0;
+  public tsunamiX = -90;
+  public tsunamiDir = 1;
+  public tsunamiActive = 0;
+  public blizzardTimer = 0;
+  public volcanoTimer = 0;
+  public lightningTimer = 0;
+  public lightningX = 0;
+  public lightningY = 0;
+  public lightningZ = 0;
+  public lightningWarnTimer = 0;
+  public lightningStrikeFlash = 0;
+  public windAngle = 0;
+  public windGustTimer = 0;
+  public sandstormBrickTimer = 0;
+  public fireSpreadTimer = 0;
+  public fireIgnited = 0;
   public acidLevel = -18;
   public tornadoX = 0;
   public tornadoZ = 0;
   public quakeIntensity = 0;
+  public bChangedCursor = 0;
   public cameraTrauma = 0;
   public hitstopTimer = 0;
   public roundCycleIndex = 0;
@@ -304,6 +399,7 @@ export class WorldState {
   public ptSize = new Float32Array(MAX_PARTICLES);
   public ptLife = new Float32Array(MAX_PARTICLES);
   public ptMaxLife = new Float32Array(MAX_PARTICLES);
+  public ptGravity = new Float32Array(MAX_PARTICLES);
 
   // Players SoA (slots 0..7)
   public pConnected = new Uint8Array(MAX_PLAYERS);
@@ -361,6 +457,12 @@ export class WorldState {
   public pNames: string[] = [];
   public pSpeech: string[] = [];
   public pSpeechTimer = new Float32Array(MAX_PLAYERS);
+
+  // Lobby Spawns (Natural Disaster elevated waiting tower)
+  public lobbySpawnCount = 0;
+  public lobbySpawnX = new Float32Array(MAX_SPAWNS);
+  public lobbySpawnY = new Float32Array(MAX_SPAWNS);
+  public lobbySpawnZ = new Float32Array(MAX_SPAWNS);
 
   // Spawn points for current map (up to 64)
   public spawnCount = 0;
@@ -467,14 +569,40 @@ export class WorldState {
     this.ptActive.fill(0);
 
     this.spawnCount = 0;
+    this.lobbySpawnCount = 0;
     this.cpCount = 0;
     this.teamSpawnAlive.fill(1);
     this.disasterType = DISASTER_NONE;
+    this.disasterType2 = DISASTER_NONE;
+    this.disasterEvent = EVENT_NONE;
+    this.disasterPhase = DISASTER_PHASE_INTERMISSION;
+    this.disasterGraceTimer = 0;
     this.disasterTimer = 0;
+    this.meteorTimer = 0;
+    this.tornadoBrickTimer = 0;
+    this.quakeTimer = 0;
+    this.tsunamiTimer = 0;
+    this.tsunamiX = -90;
+    this.tsunamiDir = 1;
+    this.tsunamiActive = 0;
+    this.blizzardTimer = 0;
+    this.volcanoTimer = 0;
+    this.lightningTimer = 0;
+    this.lightningX = 0;
+    this.lightningY = 0;
+    this.lightningZ = 0;
+    this.lightningWarnTimer = 0;
+    this.lightningStrikeFlash = 0;
+    this.windAngle = 0;
+    this.windGustTimer = 0;
+    this.sandstormBrickTimer = 0;
+    this.fireSpreadTimer = 0;
+    this.fireIgnited = 0;
     this.acidLevel = -18;
     this.tornadoX = 0;
     this.tornadoZ = 0;
     this.quakeIntensity = 0;
+    this.bChangedCursor = 0;
     this.pStandingBrick.fill(-1);
   }
 
@@ -722,11 +850,81 @@ export class WorldState {
     return i;
   }
 
+  public addLobbySpawn(x: number, y: number, z: number): void {
+    if (this.lobbySpawnCount >= MAX_SPAWNS) return;
+    const i = this.lobbySpawnCount++;
+    this.lobbySpawnX[i] = x;
+    this.lobbySpawnY[i] = y;
+    this.lobbySpawnZ[i] = z;
+  }
+
+  public isInDisasterLobby(x: number, y: number, z: number): boolean {
+    return z >= 48 && y >= 22 && Math.abs(x) <= 16;
+  }
+
+  public isActiveDisaster(d: number): boolean {
+    if (d <= DISASTER_NONE) return false;
+    if (this.disasterType === d) return true;
+    return this.disasterEvent === EVENT_DOUBLE_DISASTER && this.disasterType2 === d;
+  }
+
+  public isPlayerDisasterImmune(slot: number): boolean {
+    if (this.mode !== MODE_DISASTER) return false;
+    if (this.roundPhase !== 'active' || this.disasterPhase !== DISASTER_PHASE_ACTIVE) return true;
+    if (this.pEliminated[slot] === 1) return true;
+    return this.isInDisasterLobby(this.pPosX[slot], this.pPosY[slot], this.pPosZ[slot]);
+  }
+
+  public applyDisasterEventModifiers(): void {
+    if (this.mode !== MODE_DISASTER) return;
+    const active = this.roundPhase === 'active' && this.disasterPhase === DISASTER_PHASE_ACTIVE;
+    this.gravity = active && this.disasterEvent === EVENT_LOW_GRAVITY ? 27.0 : GRAVITY;
+    const spd = active && this.disasterEvent === EVENT_TURBO_SPEED ? 26.0 : MOVE_SPEED;
+    const jmp = active && this.disasterEvent === EVENT_TURBO_SPEED ? 31.0 : JUMP_VEL;
+    this.pWalkSpeed.fill(spd);
+    this.pJumpPower.fill(jmp);
+  }
+
+  public spawnPlayerAtLobby(slot: number, cb?: SimCallbacks): void {
+    let sx = 0, sy = 27.6, sz = 60;
+    if (this.lobbySpawnCount > 0) {
+      const pick = slot % this.lobbySpawnCount;
+      sx = this.lobbySpawnX[pick];
+      sy = this.lobbySpawnY[pick];
+      sz = this.lobbySpawnZ[pick];
+    } else if (this.spawnCount > 0) {
+      this.spawnPlayerAtMapSpawn(slot, cb);
+      return;
+    }
+    this.pPosX[slot] = sx;
+    this.pPosY[slot] = sy;
+    this.pPosZ[slot] = sz;
+    this.pVelX[slot] = 0;
+    this.pVelY[slot] = 0;
+    this.pVelZ[slot] = 0;
+    this.pYaw[slot] = Math.PI;
+    this.pHp[slot] = this.pMaxHp[slot];
+    this.pAlive[slot] = 1;
+    this.pGrounded[slot] = 0;
+    this.pClimbing[slot] = 0;
+    this.pCoyote[slot] = 0;
+    this.pJumpBuf[slot] = 0;
+    this.pRespawn[slot] = 0;
+    this.pHitFlash[slot] = 0;
+    this.pSquashY[slot] = 1;
+    this.pSwingTimer[slot] = 0;
+    this.pLungeTimer[slot] = 0;
+    this.pLastAttacker[slot] = -1;
+    this.pStandingBrick[slot] = -1;
+    cb?.onPlayerSpawn?.(slot);
+  }
+
   public spawnParticle(
     x: number, y: number, z: number,
     vx: number, vy: number, vz: number,
     r: number, g: number, b: number,
-    size: number, life: number
+    size: number, life: number,
+    grav = 12.0
   ): void {
     const i = this.partCursor;
     this.partCursor = (i + 1) % MAX_PARTICLES;
@@ -743,6 +941,7 @@ export class WorldState {
     this.ptSize[i] = size;
     this.ptLife[i] = life;
     this.ptMaxLife[i] = life;
+    this.ptGravity[i] = grav;
   }
 
   public spawnProjectile(
@@ -843,7 +1042,7 @@ export class WorldState {
     }
 
     // Elimination rules for survival modes
-    if (this.mode === MODE_DISASTER || this.mode === MODE_SPLEEF) {
+    if (this.mode === MODE_SPLEEF || (this.mode === MODE_DISASTER && this.roundPhase === 'active' && this.disasterPhase === DISASTER_PHASE_ACTIVE)) {
       this.pEliminated[slot] = 1;
     } else if (this.mode === MODE_DOOMSPIRE) {
       const tm = this.pTeam[slot];
@@ -960,6 +1159,7 @@ export class WorldState {
     // Blast nearby players
     for (let i = 0; i < MAX_PLAYERS; i++) {
       if (!this.pConnected[i] || !this.pAlive[i]) continue;
+      if (this.isPlayerDisasterImmune(i)) continue;
       const dx = this.pPosX[i] - ex;
       const dy = (this.pPosY[i] + 2.2) - ey;
       const dz = this.pPosZ[i] - ez;
@@ -1025,6 +1225,7 @@ export class WorldState {
       const hy = py + 2.4;
       const hz = pz + Math.cos(yaw) * 2.1;
       for (let j = 0; j < MAX_PLAYERS; j++) {
+        if (this.mode === MODE_DISASTER) break;
         if (j === slot || !this.pConnected[j] || !this.pAlive[j]) continue;
         if (this.mode === MODE_DOOMSPIRE && this.pTeam[j] === this.pTeam[slot]) continue;
         const dx = this.pPosX[j] - hx;
@@ -1104,7 +1305,7 @@ export class WorldState {
  * Advances the entire authoritative simulation by fixed dt (e.g., 1/30s).
  * Strictly zero heap allocations inside this function.
  */
-export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks): void {
+export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isClient = false): void {
   world.simTime += dt;
   world.tick++;
   world.cameraTrauma = Math.max(0, world.cameraTrauma - dt * 1.8);
@@ -1166,9 +1367,19 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks): voi
     }
   }
 
-  // 2. Natural Disaster Island active disaster physics
-  if (world.mode === MODE_DISASTER && world.roundPhase === 'active') {
+  // 2. Natural Disaster active physics (host/solo authoritative; clients receive snapshots)
+  if (
+    !isClient &&
+    ((world.mode === MODE_DISASTER && world.roundPhase === 'active' && world.disasterPhase === DISASTER_PHASE_ACTIVE) ||
+    (world.mode !== MODE_DISASTER && world.disasterType !== DISASTER_NONE))
+  ) {
     stepDisasters(world, dt, cb);
+  } else {
+    world.quakeIntensity = 0;
+    if (!isClient) {
+      world.lightningWarnTimer = 0;
+      world.lightningStrikeFlash = Math.max(0, world.lightningStrikeFlash - dt * 3);
+    }
   }
 
   // 3. Step all connected players
@@ -1184,7 +1395,18 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks): voi
     world.pSquashY[i] += (1.0 - world.pSquashY[i]) * Math.min(1, dt * 14);
 
     if (!world.pAlive[i]) {
-      if (!world.pEliminated[i]) {
+      if (world.mode === MODE_DISASTER) {
+        world.pRespawn[i] -= dt;
+        if (world.pRespawn[i] <= 0) {
+          if (world.roundPhase === 'active' && world.disasterPhase === DISASTER_PHASE_GRACE && !world.pEliminated[i]) {
+            world.spawnPlayerAtMapSpawn(i, cb);
+          } else if (world.lobbySpawnCount > 0) {
+            world.spawnPlayerAtLobby(i, cb);
+          } else if (!world.pEliminated[i]) {
+            world.spawnPlayerAtMapSpawn(i, cb);
+          }
+        }
+      } else if (!world.pEliminated[i]) {
         world.pRespawn[i] -= dt;
         if (world.pRespawn[i] <= 0) {
           world.spawnPlayerAtMapSpawn(i, cb);
@@ -1193,12 +1415,23 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks): voi
       continue;
     }
 
-    // Regenerate HP slowly in Hub/SFOTH
-    if (world.pHp[i] < world.pMaxHp[i] && world.mode !== MODE_DISASTER) {
+    // Regenerate HP slowly in Hub/SFOTH or while safely in Disaster Lobby
+    if (world.pHp[i] < world.pMaxHp[i] && (world.mode !== MODE_DISASTER || world.isPlayerDisasterImmune(i))) {
       world.pHp[i] = Math.min(world.pMaxHp[i], world.pHp[i] + dt * 2.5);
     }
 
     stepSinglePlayer(world, i, dt, cb);
+
+    // Hard Lobby containment: players in Intermission/Recap or Eliminated cannot jump onto the arena
+    if (
+      world.mode === MODE_DISASTER &&
+      world.lobbySpawnCount > 0 &&
+      world.pAlive[i] &&
+      (world.roundPhase !== 'active' || world.pEliminated[i] === 1) &&
+      !world.isInDisasterLobby(world.pPosX[i], world.pPosY[i], world.pPosZ[i])
+    ) {
+      world.spawnPlayerAtLobby(i);
+    }
   }
 
   // 4. Step projectiles
@@ -1218,7 +1451,11 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
 
   // Reset character (R)
   if ((btns & BTN_RESET) && !(prevBtns & BTN_RESET)) {
-    world.killPlayer(i, -1, cb);
+    if (world.mode === MODE_DISASTER && world.lobbySpawnCount > 0 && (world.roundPhase !== 'active' || world.pEliminated[i] === 1)) {
+      world.spawnPlayerAtLobby(i);
+    } else {
+      world.killPlayer(i, -1, cb);
+    }
     return;
   }
 
@@ -1461,7 +1698,11 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
   }
 
   // Acid flood / scripted hazard fluid
-  if ((world.hazardFluidActive || (world.mode === MODE_DISASTER && world.disasterType === DISASTER_ACID)) && py < world.acidLevel - 0.3) {
+  if (
+    (world.hazardFluidActive || (world.mode === MODE_DISASTER && world.disasterPhase === DISASTER_PHASE_ACTIVE && world.isActiveDisaster(DISASTER_ACID))) &&
+    !world.isPlayerDisasterImmune(i) &&
+    py < world.acidLevel - 0.3
+  ) {
     world.pHp[i] -= dt * 55;
     world.pHitFlash[i] = 0.15;
     if (world.pHp[i] <= 0) {
@@ -1542,21 +1783,24 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
       world.prVelY[i] -= GRAVITY * (type === PROJ_BOMB ? 0.7 : 0.45) * dt;
     } else if (type === PROJ_METEOR) {
       world.prVelY[i] -= 18 * dt;
+    } else if (type === PROJ_LAVA) {
+      world.prVelY[i] -= GRAVITY * 0.55 * dt;
     }
 
     const nx = world.prPosX[i] + world.prVelX[i] * dt;
     const ny = world.prPosY[i] + world.prVelY[i] * dt;
     const nz = world.prPosZ[i] + world.prVelZ[i] * dt;
 
-    // Rocket & meteor smoke trail
-    if ((type === PROJ_ROCKET || type === PROJ_METEOR) && (world.tick & 1) === 0) {
+    // Rocket, meteor & lava smoke trail
+    if ((type === PROJ_ROCKET || type === PROJ_METEOR || type === PROJ_LAVA) && (world.tick & 1) === 0) {
+      const fiery = type === PROJ_METEOR || type === PROJ_LAVA;
       world.spawnParticle(
         nx, ny, nz,
-        (world.rand() - 0.5) * 2, 1.5, (world.rand() - 0.5) * 2,
-        type === PROJ_METEOR ? 1.0 : 0.85,
-        type === PROJ_METEOR ? 0.45 : 0.85,
-        type === PROJ_METEOR ? 0.1 : 0.85,
-        type === PROJ_METEOR ? 0.9 : 0.42, 0.35
+        (world.rand() - 0.5) * 2, 1.8, (world.rand() - 0.5) * 2,
+        fiery ? 1.0 : 0.85,
+        type === PROJ_LAVA ? 0.25 : fiery ? 0.45 : 0.85,
+        fiery ? 0.08 : 0.85,
+        fiery ? 0.85 : 0.42, 0.35, fiery ? -3.0 : 6.0
       );
     }
 
@@ -1599,8 +1843,9 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
         world.prVelZ[i] *= 0.6;
         continue;
       }
-      if (type === PROJ_ROCKET || type === PROJ_METEOR) {
-        world.triggerExplosion(nx, ny, nz, type === PROJ_METEOR ? 9.0 : 8.0, owner, cb);
+      if (type === PROJ_ROCKET || type === PROJ_METEOR || type === PROJ_LAVA) {
+        const rad = type === PROJ_METEOR ? 9.0 : type === PROJ_LAVA ? 7.5 : 8.0;
+        world.triggerExplosion(nx, ny, nz, rad, owner, cb);
       } else if (type === PROJ_SNOWBALL) {
         if (hitBrick >= 0 && (world.bFlags[hitBrick] & BF_SPLEEF)) {
           world.bTimer[hitBrick] = 0.05; // break tile almost immediately!
@@ -1702,23 +1947,57 @@ function stepParticles(world: WorldState, dt: number): void {
       world.ptActive[i] = 0;
       continue;
     }
-    world.ptVelY[i] -= 12 * dt;
+    world.ptVelY[i] -= world.ptGravity[i] * dt;
     world.ptPosX[i] += world.ptVelX[i] * dt;
     world.ptPosY[i] += world.ptVelY[i] * dt;
     world.ptPosZ[i] += world.ptVelZ[i] * dt;
   }
 }
 
-function stepDisasters(world: WorldState, dt: number, cb?: SimCallbacks): void {
-  world.disasterTimer += dt;
-  const d = world.disasterType;
-  world.quakeIntensity = 0;
+function hasStructuralRoofOverhead(world: WorldState, px: number, py: number, pz: number): boolean {
+  const headY = py + PLAYER_HEIGHT;
+  for (let b = 0; b < world.brickCount; b++) {
+    if (!world.bActive[b]) continue;
+    const fl = world.bFlags[b];
+    if (!(fl & BF_SOLID) || (fl & BF_FOLIAGE)) continue;
+    const by = world.bPosY[b] - world.bHalfY[b];
+    if (by < headY - 0.2 || by > headY + 24) continue;
+    if (Math.abs(px - world.bPosX[b]) <= world.bHalfX[b] + 0.6 && Math.abs(pz - world.bPosZ[b]) <= world.bHalfZ[b] + 0.6) {
+      return true;
+    }
+  }
+  return false;
+}
 
+function isShelteredUpwind(world: WorldState, px: number, py: number, pz: number, wx: number, wz: number): boolean {
+  const ty = py + 2.2;
+  for (let step = 1; step <= 3; step++) {
+    const dist = step * 2.1;
+    const sx = px - wx * dist;
+    const sz = pz - wz * dist;
+    for (let b = 0; b < world.brickCount; b++) {
+      if (!world.bActive[b]) continue;
+      const fl = world.bFlags[b];
+      if (!(fl & BF_SOLID) || (fl & BF_FOLIAGE)) continue;
+      if (
+        Math.abs(sx - world.bPosX[b]) <= world.bHalfX[b] + 0.5 &&
+        Math.abs(ty - world.bPosY[b]) <= world.bHalfY[b] + 0.5 &&
+        Math.abs(sz - world.bPosZ[b]) <= world.bHalfZ[b] + 0.5
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function stepSingleDisaster(world: WorldState, d: number, dt: number, mult: number, cb?: SimCallbacks): void {
   if (d === DISASTER_METEOR) {
-    if (world.disasterTimer >= 0.75) {
-      world.disasterTimer = 0;
-      const tx = (world.rand() - 0.5) * 44;
-      const tz = (world.rand() - 0.5) * 44;
+    world.meteorTimer += dt * mult;
+    if (world.meteorTimer >= 0.75) {
+      world.meteorTimer = 0;
+      const tx = (world.rand() - 0.5) * 48;
+      const tz = (world.rand() - 0.5) * 48;
       world.spawnProjectile(
         PROJ_METEOR, -1,
         tx + 18, 56, tz - 12,
@@ -1727,13 +2006,12 @@ function stepDisasters(world: WorldState, dt: number, cb?: SimCallbacks): void {
       );
     }
   } else if (d === DISASTER_ACID) {
-    world.acidLevel = Math.min(11.5, world.acidLevel + dt * 0.65);
+    world.acidLevel = Math.min(12.5, world.acidLevel + dt * 0.52 * mult);
   } else if (d === DISASTER_TORNADO) {
-    const a = world.simTime * 0.65;
+    const a = world.simTime * 0.65 * (mult > 1 ? 1.2 : 1.0);
     const rad = 14 + Math.sin(world.simTime * 0.4) * 9;
     world.tornadoX = Math.cos(a) * rad;
     world.tornadoZ = Math.sin(a) * rad;
-    // Tornado funnel particles
     for (let k = 0; k < 2; k++) {
       const h = world.rand() * 28;
       const r = 2.0 + h * 0.25;
@@ -1743,24 +2021,29 @@ function stepDisasters(world: WorldState, dt: number, cb?: SimCallbacks): void {
         h + 0.5,
         world.tornadoZ + Math.sin(pa) * r,
         -Math.sin(pa) * 8, 6, Math.cos(pa) * 8,
-        0.58, 0.64, 0.70, 0.9 + h * 0.04, 0.45
+        0.58, 0.64, 0.70, 0.9 + h * 0.04, 0.45, 0
       );
     }
-    // Pull players & rip nearby destructible bricks!
     for (let p = 0; p < MAX_PLAYERS; p++) {
-      if (!world.pConnected[p] || !world.pAlive[p]) continue;
+      if (!world.pConnected[p] || !world.pAlive[p] || world.isPlayerDisasterImmune(p)) continue;
       const dx = world.tornadoX - world.pPosX[p];
       const dz = world.tornadoZ - world.pPosZ[p];
       const dist = Math.hypot(dx, dz);
-      if (dist < 15) {
-        const str = (1 - dist / 15) * 32;
-        world.pVelX[p] += ((dx / (dist || 1)) * str - (dz / (dist || 1)) * str * 0.7) * dt;
-        world.pVelZ[p] += ((dz / (dist || 1)) * str + (dx / (dist || 1)) * str * 0.7) * dt;
-        world.pVelY[p] += str * 0.95 * dt;
+      if (dist < 16.5) {
+        const str = (1 - dist / 16.5) * 44 * mult;
+        world.pVelX[p] += ((dx / (dist || 1)) * str * 1.4 - (dz / (dist || 1)) * str * 0.9) * dt;
+        world.pVelZ[p] += ((dz / (dist || 1)) * str * 1.4 + (dx / (dist || 1)) * str * 0.9) * dt;
+        world.pVelY[p] += str * 2.2 * dt;
+        if (dist < 5.5) {
+          world.pHp[p] -= 18 * mult * dt;
+          world.pHitFlash[p] = Math.max(world.pHitFlash[p], 0.12);
+          if (world.pHp[p] <= 0) world.killPlayer(p, -1, cb);
+        }
       }
     }
-    if (world.disasterTimer > 0.35) {
-      world.disasterTimer = 0;
+    world.tornadoBrickTimer += dt * mult;
+    if (world.tornadoBrickTimer > 0.35) {
+      world.tornadoBrickTimer = 0;
       for (let b = 0; b < world.brickCount; b++) {
         if (!world.bActive[b] || !(world.bFlags[b] & BF_DESTRUCTIBLE)) continue;
         const dist = Math.hypot(world.bPosX[b] - world.tornadoX, world.bPosZ[b] - world.tornadoZ);
@@ -1778,15 +2061,21 @@ function stepDisasters(world: WorldState, dt: number, cb?: SimCallbacks): void {
       }
     }
   } else if (d === DISASTER_EARTHQUAKE) {
-    world.quakeIntensity = 0.35;
+    world.quakeIntensity = Math.max(world.quakeIntensity, 0.35 * mult);
     world.cameraTrauma = Math.max(world.cameraTrauma, 0.25);
-    if (world.disasterTimer > 0.45) {
-      world.disasterTimer = 0;
-      // Shake players slightly & detach random building brick
+    world.quakeTimer += dt * mult;
+    if (world.quakeTimer > 0.45) {
+      world.quakeTimer = 0;
       for (let p = 0; p < MAX_PLAYERS; p++) {
-        if (!world.pConnected[p] || !world.pAlive[p] || !world.pGrounded[p]) continue;
-        world.pVelX[p] += (world.rand() - 0.5) * 10;
-        world.pVelZ[p] += (world.rand() - 0.5) * 10;
+        if (!world.pConnected[p] || !world.pAlive[p] || !world.pGrounded[p] || world.isPlayerDisasterImmune(p)) continue;
+        world.pVelX[p] += (world.rand() - 0.5) * 24 * mult;
+        world.pVelZ[p] += (world.rand() - 0.5) * 24 * mult;
+        world.pVelY[p] += 6.5 * mult;
+        if (hasStructuralRoofOverhead(world, world.pPosX[p], world.pPosY[p], world.pPosZ[p])) {
+          world.pHp[p] -= 7 * mult;
+          world.pHitFlash[p] = Math.max(world.pHitFlash[p], 0.12);
+          if (world.pHp[p] <= 0) world.killPlayer(p, -1, cb);
+        }
       }
       for (let attempt = 0; attempt < 8; attempt++) {
         const b = Math.floor(world.rand() * world.brickCount);
@@ -1804,6 +2093,303 @@ function stepDisasters(world: WorldState, dt: number, cb?: SimCallbacks): void {
         }
       }
     }
+  } else if (d === DISASTER_TSUNAMI) {
+    world.tsunamiTimer += dt;
+    if (!world.tsunamiActive) {
+      world.tsunamiActive = 1;
+      world.tsunamiDir = 1;
+      world.tsunamiX = -76;
+    }
+    const waveSpeed = 16.5 * mult;
+    world.tsunamiX += world.tsunamiDir * waveSpeed * dt;
+    if (world.tsunamiDir > 0 && world.tsunamiX > 78) {
+      world.tsunamiDir = -1;
+      world.tsunamiX = 76;
+    } else if (world.tsunamiDir < 0 && world.tsunamiX < -78) {
+      world.tsunamiDir = 1;
+      world.tsunamiX = -76;
+    }
+    if ((world.tick & 1) === 0) {
+      const pz = (world.rand() - 0.5) * 68;
+      world.spawnParticle(
+        world.tsunamiX + world.tsunamiDir * 6, 11.5 + world.rand() * 2.5, pz,
+        world.tsunamiDir * 10, 4 + world.rand() * 4, (world.rand() - 0.5) * 4,
+        0.85, 0.95, 1.0, 1.1, 0.6, 10
+      );
+    }
+    for (let p = 0; p < MAX_PLAYERS; p++) {
+      if (!world.pConnected[p] || !world.pAlive[p] || world.isPlayerDisasterImmune(p)) continue;
+      if (
+        Math.abs(world.pPosX[p] - world.tsunamiX) < 7.2 &&
+        Math.abs(world.pPosZ[p]) < 38 &&
+        world.pPosY[p] < 12.0
+      ) {
+        world.pVelX[p] += world.tsunamiDir * 44 * mult * dt;
+        world.pVelY[p] = Math.max(world.pVelY[p], 6.5);
+        world.pHp[p] -= 42 * mult * dt;
+        world.pHitFlash[p] = 0.15;
+        if (world.pHp[p] <= 0) world.killPlayer(p, -1, cb);
+      }
+    }
+    if ((world.tick % 3) === 0) {
+      let smashed = 0;
+      for (let b = 0; b < world.brickCount && smashed < 2; b++) {
+        if (!world.bActive[b] || !(world.bFlags[b] & BF_DESTRUCTIBLE)) continue;
+        if (
+          world.bPosY[b] < 11.0 &&
+          Math.abs(world.bPosX[b] - world.tsunamiX) < 6.5 &&
+          Math.abs(world.bPosZ[b]) < 38
+        ) {
+          world.setBrickActive(b, 0);
+          world.spawnDebris(
+            world.bPosX[b], world.bPosY[b], world.bPosZ[b],
+            world.tsunamiDir * (14 + world.rand() * 10), 7 + world.rand() * 6, (world.rand() - 0.5) * 8,
+            world.bHalfX[b], world.bHalfY[b], world.bHalfZ[b],
+            world.bColR[b], world.bColG[b], world.bColB[b],
+            world.bMat[b], 5.5
+          );
+          smashed++;
+        }
+      }
+    }
+  } else if (d === DISASTER_BLIZZARD) {
+    for (let k = 0; k < 3; k++) {
+      world.spawnParticle(
+        (world.rand() - 0.5) * 68, 22 + world.rand() * 14, (world.rand() - 0.5) * 68,
+        8 + world.rand() * 4, -7 - world.rand() * 4, 4 + world.rand() * 3,
+        0.92, 0.97, 1.0, 0.42, 1.6, 1.5
+      );
+    }
+    world.blizzardTimer += dt;
+    for (let p = 0; p < MAX_PLAYERS; p++) {
+      if (!world.pConnected[p] || !world.pAlive[p] || world.isPlayerDisasterImmune(p)) continue;
+      const sheltered = hasStructuralRoofOverhead(world, world.pPosX[p], world.pPosY[p], world.pPosZ[p]);
+      if (!sheltered) {
+        world.pVelX[p] += 11 * mult * dt;
+        world.pVelZ[p] += 5 * mult * dt;
+        world.pHp[p] -= 9.5 * mult * dt;
+        world.pHitFlash[p] = Math.max(world.pHitFlash[p], 0.08);
+        if (world.pHp[p] <= 0) world.killPlayer(p, -1, cb);
+      }
+    }
+  } else if (d === DISASTER_VOLCANO) {
+    const vx = -44, vy = 16, vz = -42;
+    if ((world.tick & 1) === 0) {
+      world.spawnParticle(
+        vx + (world.rand() - 0.5) * 5, vy + 1, vz + (world.rand() - 0.5) * 5,
+        (world.rand() - 0.5) * 5, 10 + world.rand() * 8, (world.rand() - 0.5) * 5,
+        0.28, 0.24, 0.24, 1.6, 1.6, -4.0
+      );
+    }
+    world.volcanoTimer += dt * mult;
+    if (world.volcanoTimer >= 0.85) {
+      world.volcanoTimer = 0;
+      const tx = (world.rand() - 0.5) * 48;
+      const tz = (world.rand() - 0.5) * 48;
+      const flightT = 2.0 + world.rand() * 0.5;
+      const gLava = GRAVITY * 0.55;
+      const pvx = (tx - vx) / flightT;
+      const pvz = (tz - vz) / flightT;
+      const pvy = (2 - vy + 0.5 * gLava * flightT * flightT) / flightT;
+      world.spawnProjectile(PROJ_LAVA, -1, vx, vy, vz, pvx, pvy, pvz, 4.5);
+      cb?.onSfx?.(SFX_ROCKET, vx, vy, vz);
+    }
+  } else if (d === DISASTER_LIGHTNING) {
+    world.lightningStrikeFlash = Math.max(0, world.lightningStrikeFlash - dt * 3.5);
+    if (world.lightningWarnTimer > 0) {
+      world.lightningWarnTimer -= dt;
+      if (world.lightningWarnTimer <= 0) {
+        world.lightningWarnTimer = 0;
+        world.lightningStrikeFlash = 1.0;
+        world.cameraTrauma = Math.max(world.cameraTrauma, 0.45);
+        world.triggerExplosion(world.lightningX, world.lightningY, world.lightningZ, 7.5, -1, cb);
+        for (let k = 0; k < 14; k++) {
+          world.spawnParticle(
+            world.lightningX + (world.rand() - 0.5) * 3,
+            world.lightningY + world.rand() * 14,
+            world.lightningZ + (world.rand() - 0.5) * 3,
+            (world.rand() - 0.5) * 14, 4 + world.rand() * 10, (world.rand() - 0.5) * 14,
+            1.0, 0.96, 0.35, 0.55, 0.45, 4.0
+          );
+        }
+      }
+    } else {
+      world.lightningTimer += dt * mult;
+      if (world.lightningTimer >= 1.5) {
+        world.lightningTimer = 0;
+        let tx = (world.rand() - 0.5) * 44;
+        let ty = 2.0;
+        let tz = (world.rand() - 0.5) * 44;
+        if (world.rand() < 0.75) {
+          let chosen = -1;
+          let bestScore = -1e9;
+          for (let p = 0; p < MAX_PLAYERS; p++) {
+            if (!world.pConnected[p] || !world.pAlive[p] || world.isPlayerDisasterImmune(p)) continue;
+            const exposed = hasStructuralRoofOverhead(world, world.pPosX[p], world.pPosY[p], world.pPosZ[p]) ? 0 : 8;
+            const score = world.pPosY[p] + exposed + world.rand() * 12;
+            if (score > bestScore) { bestScore = score; chosen = p; }
+          }
+          if (chosen >= 0) {
+            tx = world.pPosX[chosen] + (world.rand() - 0.5) * 3.5;
+            ty = world.pPosY[chosen] + 1.0;
+            tz = world.pPosZ[chosen] + (world.rand() - 0.5) * 3.5;
+          }
+        }
+        // Snap lightning strike Y to highest solid surface above (tx, tz) so roofs absorb strikes first!
+        let roofY = ty;
+        for (let b = 0; b < world.brickCount; b++) {
+          if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID)) continue;
+          if (Math.abs(tx - world.bPosX[b]) <= world.bHalfX[b] + 0.5 && Math.abs(tz - world.bPosZ[b]) <= world.bHalfZ[b] + 0.5) {
+            const topY = world.bPosY[b] + world.bHalfY[b];
+            if (topY > roofY && topY < 32) roofY = topY;
+          }
+        }
+        world.lightningX = tx;
+        world.lightningY = roofY;
+        world.lightningZ = tz;
+        world.lightningWarnTimer = 1.1;
+        cb?.onSfx?.(SFX_CHIME, tx, ty, tz);
+      }
+    }
+  } else if (d === DISASTER_SANDSTORM) {
+    world.windGustTimer += dt;
+    if (world.windGustTimer >= 7.5) {
+      world.windGustTimer = 0;
+      world.windAngle += Math.PI * 0.5 + (world.rand() - 0.5) * 0.8;
+    }
+    const wx = Math.cos(world.windAngle);
+    const wz = Math.sin(world.windAngle);
+    for (let k = 0; k < 3; k++) {
+      world.spawnParticle(
+        (world.rand() - 0.5) * 66 - wx * 12, 1 + world.rand() * 18, (world.rand() - 0.5) * 66 - wz * 12,
+        wx * 26, (world.rand() - 0.5) * 2, wz * 26,
+        0.86, 0.72, 0.45, 0.75, 0.9, 0.5
+      );
+    }
+    for (let p = 0; p < MAX_PLAYERS; p++) {
+      if (!world.pConnected[p] || !world.pAlive[p] || world.isPlayerDisasterImmune(p)) continue;
+      const blocked = isShelteredUpwind(world, world.pPosX[p], world.pPosY[p], world.pPosZ[p], wx, wz);
+      const push = (blocked ? 16.0 : 195.0) * mult;
+      world.pVelX[p] += wx * push * dt;
+      world.pVelZ[p] += wz * push * dt;
+      if (!blocked) {
+        world.pHp[p] -= 4.5 * mult * dt;
+        if (world.pHp[p] <= 0) world.killPlayer(p, -1, cb);
+      }
+    }
+    world.sandstormBrickTimer += dt * mult;
+    if (world.sandstormBrickTimer >= 0.7) {
+      world.sandstormBrickTimer = 0;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const b = Math.floor(world.rand() * world.brickCount);
+        if (world.bActive[b] && (world.bFlags[b] & BF_DESTRUCTIBLE)) {
+          world.setBrickActive(b, 0);
+          world.spawnDebris(
+            world.bPosX[b], world.bPosY[b], world.bPosZ[b],
+            wx * 18, 6 + world.rand() * 6, wz * 18,
+            world.bHalfX[b], world.bHalfY[b], world.bHalfZ[b],
+            world.bColR[b], world.bColG[b], world.bColB[b],
+            world.bMat[b], 5.5
+          );
+          break;
+        }
+      }
+    }
+  } else if (d === DISASTER_INFERNO) {
+    if (!world.fireIgnited) {
+      world.fireIgnited = 1;
+      let lit = 0;
+      for (let attempt = 0; attempt < 60 && lit < 3; attempt++) {
+        const b = Math.floor(world.rand() * world.brickCount);
+        if (world.bActive[b] && (world.bFlags[b] & BF_DESTRUCTIBLE) && !(world.bFlags[b] & BF_BURNING)) {
+          world.bFlags[b] |= BF_BURNING;
+          world.bTimer[b] = 5.0;
+          world.markBrickChanged(b);
+          lit++;
+        }
+      }
+    }
+    let burningCount = 0;
+    for (let b = 0; b < world.brickCount; b++) {
+      if (!world.bActive[b] || !(world.bFlags[b] & BF_BURNING)) continue;
+      burningCount++;
+      world.bTimer[b] -= dt * mult;
+      if ((world.tick + b) % 8 === 0) {
+        world.spawnParticle(
+          world.bPosX[b] + (world.rand() - 0.5) * world.bHalfX[b] * 1.6,
+          world.bPosY[b] + world.bHalfY[b],
+          world.bPosZ[b] + (world.rand() - 0.5) * world.bHalfZ[b] * 1.6,
+          (world.rand() - 0.5) * 3, 6 + world.rand() * 5, (world.rand() - 0.5) * 3,
+          1.0, 0.35 + world.rand() * 0.35, 0.05, 0.85, 0.55, -6.0
+        );
+      }
+      for (let p = 0; p < MAX_PLAYERS; p++) {
+        if (!world.pConnected[p] || !world.pAlive[p] || world.isPlayerDisasterImmune(p)) continue;
+        const dx = Math.abs(world.pPosX[p] - world.bPosX[b]) - world.bHalfX[b];
+        const dy = Math.abs((world.pPosY[p] + 2.0) - world.bPosY[b]) - world.bHalfY[b];
+        const dz = Math.abs(world.pPosZ[p] - world.bPosZ[b]) - world.bHalfZ[b];
+        if (dx < 3.5 && dy < 3.5 && dz < 3.5) {
+          world.pHp[p] -= 14 * mult * dt;
+          world.pHitFlash[p] = Math.max(world.pHitFlash[p], 0.12);
+          if (world.pHp[p] <= 0) world.killPlayer(p, -1, cb);
+        }
+      }
+      if (world.bTimer[b] <= 0) {
+        world.bFlags[b] &= ~BF_BURNING;
+        world.setBrickActive(b, 0);
+        world.spawnDebris(
+          world.bPosX[b], world.bPosY[b], world.bPosZ[b],
+          (world.rand() - 0.5) * 6, 4, (world.rand() - 0.5) * 6,
+          world.bHalfX[b], world.bHalfY[b], world.bHalfZ[b],
+          0.18, 0.14, 0.12, world.bMat[b], 5.0
+        );
+      }
+    }
+    if (burningCount === 0) {
+      for (let attempt = 0; attempt < 30; attempt++) {
+        const b = Math.floor(world.rand() * world.brickCount);
+        if (world.bActive[b] && (world.bFlags[b] & BF_DESTRUCTIBLE) && !(world.bFlags[b] & BF_BURNING)) {
+          world.bFlags[b] |= BF_BURNING;
+          world.bTimer[b] = 5.0;
+          world.markBrickChanged(b);
+          break;
+        }
+      }
+    }
+    world.fireSpreadTimer += dt * mult;
+    if (world.fireSpreadTimer >= 1.15) {
+      world.fireSpreadTimer = 0;
+      let spread = 0;
+      for (let b = 0; b < world.brickCount && spread < 2; b++) {
+        if (!world.bActive[b] || !(world.bFlags[b] & BF_BURNING)) continue;
+        const bx = world.bPosX[b], by = world.bPosY[b], bz = world.bPosZ[b];
+        for (let nb = 0; nb < world.brickCount && spread < 2; nb++) {
+          if (nb === b || !world.bActive[nb]) continue;
+          const fl = world.bFlags[nb];
+          if (!(fl & BF_DESTRUCTIBLE) || (fl & BF_BURNING)) continue;
+          const d2 = (world.bPosX[nb] - bx) ** 2 + (world.bPosY[nb] - by) ** 2 + (world.bPosZ[nb] - bz) ** 2;
+          if (d2 < 144) {
+            world.bFlags[nb] |= BF_BURNING;
+            world.bTimer[nb] = 5.0;
+            world.markBrickChanged(nb);
+            spread++;
+          }
+        }
+      }
+    }
+  }
+}
+
+function stepDisasters(world: WorldState, dt: number, cb?: SimCallbacks): void {
+  world.disasterTimer += dt;
+  world.quakeIntensity = 0;
+  const mult = world.disasterEvent === EVENT_SUPER_DISASTER ? 1.45 : 1.0;
+
+  if (world.disasterType > DISASTER_NONE) {
+    stepSingleDisaster(world, world.disasterType, dt, mult, cb);
+  }
+  if (world.disasterEvent === EVENT_DOUBLE_DISASTER && world.disasterType2 > DISASTER_NONE && world.disasterType2 !== world.disasterType) {
+    stepSingleDisaster(world, world.disasterType2, dt, mult, cb);
   }
 }
 
@@ -1828,6 +2414,91 @@ export function stepRoundLogic(world: WorldState, dt: number, cb?: SimCallbacks)
     return -1;
   }
 
+  // Dedicated 4-stage Natural Disaster Survival loop (stays inside MODE_DISASTER)
+  if (world.mode === MODE_DISASTER) {
+    if (world.roundPhase === 'intermission') {
+      world.disasterPhase = DISASTER_PHASE_INTERMISSION;
+      if (world.roundTimer <= 0) {
+        world.roundPhase = 'active';
+        world.disasterPhase = DISASTER_PHASE_GRACE;
+        const isBlitz = world.disasterEvent === EVENT_BLITZ;
+        world.roundTimer = isBlitz ? 35 : 55;
+        world.disasterGraceTimer = isBlitz ? 3 : 6;
+        world.applyDisasterEventModifiers();
+        for (let i = 0; i < MAX_PLAYERS; i++) {
+          if (!world.pConnected[i]) continue;
+          world.pEliminated[i] = 0;
+          world.spawnPlayerAtMapSpawn(i, cb);
+        }
+        cb?.onSfx?.(SFX_CHIME, 0, 10, 0);
+        cb?.onDisasterPhaseChange?.(DISASTER_PHASE_GRACE, world.disasterMapId);
+      }
+      return -1;
+    }
+
+    if (world.roundPhase === 'ended') {
+      world.disasterPhase = DISASTER_PHASE_RECAP;
+      if (world.roundTimer <= 0) {
+        return MODE_DISASTER;
+      }
+      return -1;
+    }
+
+    if (world.disasterPhase === DISASTER_PHASE_GRACE) {
+      world.disasterGraceTimer -= dt;
+      if (world.disasterGraceTimer <= 0) {
+        world.disasterPhase = DISASTER_PHASE_ACTIVE;
+        world.disasterGraceTimer = 0;
+        world.acidLevel = world.isActiveDisaster(DISASTER_ACID) ? -3.0 : -18.0;
+        world.tsunamiActive = 0;
+        world.tsunamiX = -76;
+        world.fireIgnited = 0;
+        world.applyDisasterEventModifiers();
+        cb?.onSfx?.(SFX_CHIME, 0, 12, 0);
+        cb?.onDisasterStart?.(world.disasterType, world.disasterType2, world.disasterEvent, world.disasterMapId);
+      }
+      return -1;
+    }
+
+    let aliveCount = 0;
+    let totalConnected = 0;
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      if (!world.pConnected[i]) continue;
+      totalConnected++;
+      if (!world.pEliminated[i]) aliveCount++;
+    }
+
+    if ((totalConnected > 0 && aliveCount === 0) || world.roundTimer <= 0) {
+      world.roundPhase = 'ended';
+      world.disasterPhase = DISASTER_PHASE_RECAP;
+      world.roundTimer = 6.0;
+      world.lightningWarnTimer = 0;
+      world.lightningStrikeFlash = 0;
+      world.tsunamiActive = 0;
+      world.applyDisasterEventModifiers();
+      const survivorNames: string[] = [];
+      let firstWin = -1;
+      for (let i = 0; i < MAX_PLAYERS; i++) {
+        if (!world.pConnected[i]) continue;
+        if (!world.pEliminated[i]) {
+          world.pWins[i]++;
+          if (firstWin < 0) firstWin = i;
+          survivorNames.push(world.pNames[i] || `Player ${i + 1}`);
+        }
+        if (world.lobbySpawnCount > 0) {
+          world.spawnPlayerAtLobby(i);
+        }
+      }
+      world.winnerSlot = firstWin;
+      world.winnerText = survivorNames.length > 0
+        ? `Survivors (${survivorNames.length}): ${survivorNames.slice(0, 4).join(', ')}${survivorNames.length > 4 ? '...' : ''}`
+        : 'No survivors! Everyone was wiped out!';
+      cb?.onRoundEnd?.(firstWin >= 0 ? world.pNames[firstWin] : 'Nobody', world.mode);
+      cb?.onSfx?.(SFX_CHIME, 0, 10, 0);
+    }
+    return -1;
+  }
+
   if (world.roundPhase === 'ended') {
     if (world.roundTimer <= 0) {
       return world.standalonePlace ? world.mode : MODE_HUB;
@@ -1848,8 +2519,7 @@ export function stepRoundLogic(world: WorldState, dt: number, cb?: SimCallbacks)
     }
   }
 
-  // Last-player-standing checks for Spleef & Natural Disaster
-  if ((world.mode === MODE_SPLEEF || world.mode === MODE_DISASTER) && totalConnected > 1 && aliveCount <= 1) {
+  if (world.mode === MODE_SPLEEF && totalConnected > 1 && aliveCount <= 1) {
     world.roundPhase = 'ended';
     world.roundTimer = 5.0;
     if (lastAlive >= 0) {
@@ -1866,7 +2536,6 @@ export function stepRoundLogic(world: WorldState, dt: number, cb?: SimCallbacks)
     return -1;
   }
 
-  // Doomspire: check if <= 1 team spawn remains alive
   if (world.mode === MODE_DOOMSPIRE) {
     let aliveTeams = 0;
     let winningTeam = -1;
@@ -1898,7 +2567,6 @@ export function stepRoundLogic(world: WorldState, dt: number, cb?: SimCallbacks)
     }
   }
 
-  // Timer expiry resolution
   if (world.roundTimer <= 0) {
     world.roundPhase = 'ended';
     world.roundTimer = 5.0;
@@ -1916,21 +2584,7 @@ export function stepRoundLogic(world: WorldState, dt: number, cb?: SimCallbacks)
       world.pWins[best]++;
       world.winnerText = `${world.pNames[best]} rules SFOTH (${bestK} KOs)!`;
       cb?.onRoundEnd?.(world.pNames[best], world.mode);
-    } else if (world.mode === MODE_DISASTER) {
-      let winners = 0;
-      let firstWin = -1;
-      for (let i = 0; i < MAX_PLAYERS; i++) {
-        if (world.pConnected[i] && !world.pEliminated[i]) {
-          world.pWins[i]++;
-          winners++;
-          if (firstWin < 0) firstWin = i;
-        }
-      }
-      world.winnerSlot = firstWin;
-      world.winnerText = winners > 0 ? `${winners} Survivor${winners > 1 ? 's' : ''} beat the disaster!` : 'Island wiped out!';
-      cb?.onRoundEnd?.(firstWin >= 0 ? world.pNames[firstWin] : 'Nobody', world.mode);
     } else {
-      // Top scorer fallback for Obby / Doomspire / Spleef timeout
       let best = lastAlive >= 0 ? lastAlive : 0;
       if (world.mode === MODE_OBBY) {
         let bestCp = -2;

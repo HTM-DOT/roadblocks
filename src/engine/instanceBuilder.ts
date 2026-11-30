@@ -20,13 +20,21 @@ import {
   MAT_TSHIRT,
   BF_VANISHING,
   BF_SPLEEF,
+  BF_BURNING,
   MODE_DISASTER,
+  DISASTER_NONE,
   DISASTER_ACID,
+  DISASTER_TSUNAMI,
+  DISASTER_VOLCANO,
+  DISASTER_PHASE_INTERMISSION,
+  DISASTER_PHASE_GRACE,
+  DISASTER_PHASE_ACTIVE,
   PROJ_ROCKET,
   PROJ_PELLET,
   PROJ_BOMB,
   PROJ_SNOWBALL,
   PROJ_METEOR,
+  PROJ_LAVA,
   TOOL_SWORD,
   TOOL_ROCKET,
   TOOL_SLINGSHOT,
@@ -692,6 +700,12 @@ export class RenderBatches {
         g = blink ? 0.96 : 0.22;
         b = blink ? 0.96 : 0.18;
         mat = MAT_NEON;
+      } else if (world.bFlags[i] & BF_BURNING) {
+        const flicker = 0.5 + 0.5 * Math.sin(world.simTime * 18 + i * 1.7);
+        r = 1.0;
+        g = 0.22 + flicker * 0.35;
+        b = 0.04;
+        mat = MAT_NEON;
       }
 
       this.pushBrickAABB(
@@ -702,8 +716,9 @@ export class RenderBatches {
       );
     }
 
-    // 2. Natural Disaster / Scripted Rising Hazard Fluid Plane
-    if (world.hazardFluidActive || (world.mode === MODE_DISASTER && world.disasterType === DISASTER_ACID)) {
+    // 2. Natural Disaster Visuals (Acid, Tsunami, Volcano, Lightning, Lobby Phase Beacon)
+    const disasterActive = (world.mode === MODE_DISASTER && world.roundPhase === 'active' && world.disasterPhase === DISASTER_PHASE_ACTIVE) || (world.mode !== MODE_DISASTER && world.disasterType !== DISASTER_NONE);
+    if (world.hazardFluidActive || (disasterActive && world.isActiveDisaster(DISASTER_ACID))) {
       this.pushBrick(
         false,
         0, world.acidLevel - 0.5, 0,
@@ -712,6 +727,37 @@ export class RenderBatches {
         BRICK_COLOR.ACID_GREEN[0], BRICK_COLOR.ACID_GREEN[1], BRICK_COLOR.ACID_GREEN[2], 0.62,
         MAT_NEON
       );
+    }
+    if (disasterActive && world.isActiveDisaster(DISASTER_TSUNAMI) && world.tsunamiActive) {
+      // Towering translucent tsunami wall sweeping along X + white foam crest
+      this.pushBrick(false, world.tsunamiX, 5.5, 0, 0, 0, 0, 13.5, 13.0, 78, 0.08, 0.48, 0.88, 0.72, MAT_SMOOTH);
+      this.pushBrick(false, world.tsunamiX + world.tsunamiDir * 4.5, 12.2, 0, 0, 0, 0, 4.8, 2.2, 78, 0.90, 0.97, 1.0, 0.85, MAT_NEON);
+    }
+    if (disasterActive && world.isActiveDisaster(DISASTER_VOLCANO)) {
+      // Offshore stepped volcano cone at (-44, -6, -42) with glowing magma crater
+      const vx = -44, vz = -42;
+      this.pushBrick(true, vx, -1.0, vz, 0, 0, 0, 22, 10, 22, 0.24, 0.21, 0.20, 1.0, MAT_SMOOTH);
+      this.pushBrick(true, vx, 6.5, vz, 0, 0, 0, 15, 7, 15, 0.20, 0.17, 0.17, 1.0, MAT_SMOOTH);
+      this.pushBrick(true, vx, 12.0, vz, 0, 0, 0, 9.5, 5, 9.5, 0.16, 0.14, 0.14, 1.0, MAT_SMOOTH);
+      this.pushBrick(true, vx, 14.8, vz, 0, 0, 0, 6.5, 1.0, 6.5, 1.0, 0.30, 0.05, 1.0, MAT_NEON);
+    }
+    if (disasterActive && world.lightningWarnTimer > 0) {
+      const pulse = 0.45 + 0.55 * Math.abs(Math.sin(world.simTime * 18));
+      this.pushBrick(false, world.lightningX, world.lightningY + 0.2, world.lightningZ, 0, 0, 0, 6.5, 0.35, 6.5, 1.0, 0.92, 0.15, 0.35 + pulse * 0.45, MAT_NEON);
+      this.pushBrick(false, world.lightningX, world.lightningY + 22, world.lightningZ, 0, 0, 0, 0.5, 44, 0.5, 1.0, 0.96, 0.4, 0.25 + pulse * 0.4, MAT_NEON);
+    }
+    if (world.lightningStrikeFlash > 0.05) {
+      this.pushBrick(false, world.lightningX, world.lightningY + 26, world.lightningZ, 0, 0, 0, 2.4, 54, 2.4, 1.0, 0.98, 0.65, Math.min(0.95, world.lightningStrikeFlash), MAT_NEON);
+    }
+    if (world.mode === MODE_DISASTER && world.lobbySpawnCount > 0) {
+      // Dynamic Lobby canopy phase beacon strip
+      let br = 0.15, bg = 0.65, bb = 1.0;
+      if (world.disasterPhase === DISASTER_PHASE_GRACE) { br = 1.0; bg = 0.72; bb = 0.12; }
+      else if (world.disasterPhase === DISASTER_PHASE_ACTIVE) {
+        const p = 0.55 + 0.45 * Math.sin(world.simTime * 8);
+        br = 1.0; bg = 0.12 * p; bb = 0.10;
+      } else if (world.disasterPhase !== DISASTER_PHASE_INTERMISSION) { br = 0.18; bg = 0.90; bb = 0.38; }
+      this.pushBrick(true, 0, 36.2, 61.25, 0, 0, 0, 18.0, 0.7, 0.3, br, bg, bb, 1.0, MAT_NEON);
     }
 
     // 3. Articulated 6-Part Classic R6 Avatars + Custom Colors, Faces, T-Shirts, Hats & Tools
@@ -897,6 +943,8 @@ export class RenderBatches {
         this.pushSphere(x, y, z, 1.1, 1.1, 1.1, 0.94, 0.98, 1.0, 1.0, MAT_NEON);
       } else if (t === PROJ_METEOR) {
         this.pushSphere(x, y, z, 3.8, 3.8, 3.8, 1.0, 0.32, 0.08, 1.0, MAT_NEON);
+      } else if (t === PROJ_LAVA) {
+        this.pushSphere(x, y, z, 2.5, 2.5, 2.5, 1.0, 0.22, 0.04, 1.0, MAT_NEON);
       }
     }
 

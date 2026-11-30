@@ -17,14 +17,37 @@ import {
   DISASTER_ACID,
   DISASTER_TORNADO,
   DISASTER_EARTHQUAKE,
+  DISASTER_TSUNAMI,
+  DISASTER_BLIZZARD,
+  DISASTER_VOLCANO,
+  DISASTER_LIGHTNING,
+  DISASTER_SANDSTORM,
+  DISASTER_INFERNO,
+  DISASTER_COUNT,
+  DISASTER_PHASE_INTERMISSION,
+  DISASTER_PHASE_GRACE,
+  DISASTER_PHASE_ACTIVE,
+  DISASTER_PHASE_RECAP,
+  EVENT_DOUBLE_DISASTER,
+  EVENT_LOW_GRAVITY,
+  EVENT_TURBO_SPEED,
+  EVENT_BLITZ,
+  BF_BURNING,
+  BF_FOLIAGE,
+  PROJ_LAVA,
+  GRAVITY,
+  areDisastersCompatible,
+  PLAYER_HALF_W,
+  PLAYER_HEIGHT,
+  BF_SOLID,
+  BF_TRUSS,
   BF_SPLEEF,
   BF_FINISH,
   BF_TEAM_SPAWN,
   BF_MOVING,
-  BF_SOLID,
   MAX_DEBRIS,
 } from './physics';
-import { loadMap } from './maps';
+import { loadMap, DISASTER_MAP_COUNT, DISASTER_MAPS } from './maps';
 import {
   buildBeveledBrickMesh,
   buildR6HeadMesh,
@@ -398,3 +421,197 @@ test('WGSL shaders obey strict Tint uniformity rules (no derivatives inside cond
 });
 
 
+
+test('Natural Disaster Overhaul: all 5 maps build cleanly with Lobby + Arena spawns', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  for (let mapId = 0; mapId < DISASTER_MAP_COUNT; mapId++) {
+    loadMap(w, MODE_DISASTER, undefined, mapId);
+    assert.equal(w.disasterMapId, mapId);
+    assert.equal(w.roundPhase, 'intermission');
+    assert.equal(w.disasterPhase, DISASTER_PHASE_INTERMISSION);
+    assert.ok(w.lobbySpawnCount >= 8, `Map ${mapId} must have >= 8 lobby spawns`);
+    assert.ok(w.spawnCount >= 8, `Map ${mapId} must have >= 8 arena spawns`);
+    assert.ok(w.isInDisasterLobby(w.pPosX[0], w.pPosY[0], w.pPosZ[0]), `Map ${mapId}: player should spawn in Lobby during intermission`);
+  }
+});
+
+test('Natural Disaster Overhaul: all 10 disasters run cleanly with distinct physics effects', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  for (let d = 1; d <= DISASTER_COUNT; d++) {
+    loadMap(w, MODE_DISASTER, d, 0);
+    assert.equal(w.disasterType, d);
+    assert.equal(w.roundPhase, 'active');
+    assert.equal(w.disasterPhase, DISASTER_PHASE_ACTIVE);
+
+    if (d === DISASTER_BLIZZARD) {
+      // Exposed player in open air takes cold damage
+      w.pPosX[0] = 0; w.pPosY[0] = 1.5; w.pPosZ[0] = -15;
+      const hpBefore = w.pHp[0];
+      for (let t = 0; t < 45; t++) stepWorld(w, 1 / 30);
+      assert.ok(w.pHp[0] < hpBefore, 'Blizzard must damage exposed player');
+    } else if (d === DISASTER_TSUNAMI) {
+      const xBefore = w.tsunamiX;
+      for (let t = 0; t < 45; t++) stepWorld(w, 1 / 30);
+      assert.equal(w.tsunamiActive, 1);
+      assert.ok(w.tsunamiX > xBefore, 'Tsunami must sweep across X');
+    } else if (d === DISASTER_VOLCANO) {
+      let sawLava = false;
+      for (let t = 0; t < 60; t++) {
+        stepWorld(w, 1 / 30);
+        for (let p = 0; p < 32; p++) if (w.prActive[p] && w.prType[p] === PROJ_LAVA) sawLava = true;
+      }
+      assert.ok(sawLava, 'Volcano must launch PROJ_LAVA projectiles');
+    } else if (d === DISASTER_LIGHTNING) {
+      let sawWarn = false;
+      for (let t = 0; t < 75; t++) {
+        stepWorld(w, 1 / 30);
+        if (w.lightningWarnTimer > 0) sawWarn = true;
+      }
+      assert.ok(sawWarn, 'Thunderstorm must telegraph lightning strikes');
+    } else if (d === DISASTER_INFERNO) {
+      for (let t = 0; t < 30; t++) stepWorld(w, 1 / 30);
+      let burning = 0;
+      for (let b = 0; b < w.brickCount; b++) if (w.bActive[b] && (w.bFlags[b] & BF_BURNING)) burning++;
+      assert.ok(burning >= 1, 'Inferno must ignite BF_BURNING bricks');
+    } else {
+      for (let t = 0; t < 40; t++) stepWorld(w, 1 / 30);
+    }
+  }
+});
+
+test('Natural Disaster Overhaul: Lobby containment, PvP immunity, and Double Disaster non-starvation', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  w.pConnected[1] = 1;
+  loadMap(w, MODE_DISASTER, undefined, 0);
+
+  // Jump off lobby during intermission -> teleported back, never eliminated
+  w.pPosX[0] = 0; w.pPosY[0] = 5; w.pPosZ[0] = 0;
+  stepWorld(w, 1 / 30);
+  assert.ok(w.isInDisasterLobby(w.pPosX[0], w.pPosY[0], w.pPosZ[0]), 'Jumping off lobby during intermission must snap back to lobby');
+  assert.equal(w.pEliminated[0], 0);
+
+  // PvP sword attacks deal zero damage in MODE_DISASTER
+  loadMap(w, MODE_DISASTER, DISASTER_METEOR, 0);
+  w.pPosX[0] = 0; w.pPosY[0] = 1.5; w.pPosZ[0] = 0; w.pYaw[0] = 0; w.pToolSlot[0] = 1;
+  w.pPosX[1] = 0; w.pPosY[1] = 1.5; w.pPosZ[1] = 2.0;
+  const hp1 = w.pHp[1];
+  w.usePlayerTool(0, true);
+  assert.equal(w.pHp[1], hp1, 'Linked Sword must not deal PvP damage in MODE_DISASTER');
+
+  // Double Disaster compatibility & non-starvation (Tornado + Lightning)
+  assert.equal(areDisastersCompatible(DISASTER_ACID, DISASTER_TSUNAMI), false);
+  assert.equal(areDisastersCompatible(DISASTER_ACID, DISASTER_BLIZZARD), false);
+  assert.equal(areDisastersCompatible(DISASTER_TSUNAMI, DISASTER_BLIZZARD), false);
+  assert.equal(areDisastersCompatible(DISASTER_TORNADO, DISASTER_LIGHTNING), true);
+
+  w.disasterType = DISASTER_TORNADO;
+  w.disasterType2 = DISASTER_LIGHTNING;
+  w.disasterEvent = EVENT_DOUBLE_DISASTER;
+  let sawWarn = false;
+  for (let t = 0; t < 75; t++) {
+    stepWorld(w, 1 / 30);
+    if (w.lightningWarnTimer > 0) sawWarn = true;
+  }
+  assert.ok(sawWarn, 'Tornado timer must never starve Lightning in Double Disaster');
+});
+
+test('Natural Disaster Overhaul: full 4-stage lifecycle and Low Gravity / Turbo Speed events', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  w.pConnected[1] = 1;
+  loadMap(w, MODE_DISASTER, undefined, 1);
+  w.disasterEvent = EVENT_LOW_GRAVITY;
+  w.roundTimer = 0.05;
+
+  // Intermission -> Grace
+  stepRoundLogic(w, 0.1);
+  assert.equal(w.roundPhase, 'active');
+  assert.equal(w.disasterPhase, DISASTER_PHASE_GRACE);
+  assert.equal(w.gravity, GRAVITY, 'Low Gravity should wait until disasterPhase === ACTIVE');
+
+  // Grace -> Active
+  w.disasterGraceTimer = 0.05;
+  stepRoundLogic(w, 0.1);
+  assert.equal(w.disasterPhase, DISASTER_PHASE_ACTIVE);
+  assert.equal(w.gravity, 27.0, 'Low Gravity must activate with gravity=27.0');
+
+  // Active -> Recap (both players survive -> both get wins!)
+  w.roundTimer = 0.05;
+  stepRoundLogic(w, 0.1);
+  assert.equal(w.roundPhase, 'ended');
+  assert.equal(w.disasterPhase, DISASTER_PHASE_RECAP);
+  assert.equal(w.pWins[0], 1);
+  assert.equal(w.pWins[1], 1);
+  assert.equal(w.gravity, GRAVITY, 'Gravity must reset after round ends');
+
+  // Recap -> returns MODE_DISASTER (stays in mode)
+  w.roundTimer = 0.05;
+  const next = stepRoundLogic(w, 0.1);
+  assert.equal(next, MODE_DISASTER);
+});
+
+test('Natural Disaster Overhaul: ZERO spawn overlaps, climbable trusses (>14 studs), and valid Blizzard shelters across all 5 maps', () => {
+  const w = new WorldState();
+  for (let i = 0; i < 8; i++) w.pConnected[i] = 1;
+
+  for (let mapId = 0; mapId < DISASTER_MAP_COUNT; mapId++) {
+    loadMap(w, MODE_DISASTER, DISASTER_METEOR, mapId);
+
+    // 1. Check all 8 player spawns for zero solid-brick intersection
+    for (let slot = 0; slot < 8; slot++) {
+      w.spawnPlayerAtMapSpawn(slot);
+      const px = w.pPosX[slot], py = w.pPosY[slot], pz = w.pPosZ[slot];
+      for (let b = 0; b < w.brickCount; b++) {
+        if (!w.bActive[b] || !(w.bFlags[b] & BF_SOLID)) continue;
+        const overlap =
+          px + PLAYER_HALF_W > w.bPosX[b] - w.bHalfX[b] &&
+          px - PLAYER_HALF_W < w.bPosX[b] + w.bHalfX[b] &&
+          pz + PLAYER_HALF_W > w.bPosZ[b] - w.bHalfZ[b] &&
+          pz - PLAYER_HALF_W < w.bPosZ[b] + w.bHalfZ[b] &&
+          py + PLAYER_HEIGHT > w.bPosY[b] - w.bHalfY[b] &&
+          py < w.bPosY[b] + w.bHalfY[b];
+        assert.equal(overlap, false, `Map ${mapId} slot ${slot} at (${px.toFixed(1)},${py.toFixed(1)},${pz.toFixed(1)}) overlaps brick #${b}`);
+      }
+    }
+
+    // 2. Verify at least one truss on every map lets a player climb above y >= 14 (above Acid 12.5 & Tsunami 12.0)
+    let maxReached = 0;
+    for (let b = 0; b < w.brickCount; b++) {
+      if (!w.bActive[b] || !(w.bFlags[b] & BF_TRUSS)) continue;
+      w.pPosX[0] = w.bPosX[b];
+      w.pPosY[0] = 1.5;
+      w.pPosZ[0] = w.bPosZ[b];
+      w.pVelX[0] = 0; w.pVelY[0] = 0; w.pVelZ[0] = 0;
+      w.inMoveX[0] = 0; w.inMoveZ[0] = 0;
+      w.inButtons[0] = BTN_JUMP;
+      for (let t = 0; t < 120; t++) {
+        stepWorld(w, 1 / 30, undefined, true); // isClient=true so meteors don't interfere with climb check
+        if (w.pPosY[0] > maxReached) maxReached = w.pPosY[0];
+      }
+    }
+    assert.ok(maxReached >= 14.0, `Map ${mapId} (${DISASTER_MAPS[mapId].name}) max truss climb height was only ${maxReached.toFixed(2)} (< 14.0)`);
+
+    // 3. Verify every shelter waypoint in DISASTER_MAPS protects from Blizzard (no cold damage)
+    loadMap(w, MODE_DISASTER, DISASTER_BLIZZARD, mapId);
+    for (const [sx, sz] of DISASTER_MAPS[mapId].shelters) {
+      w.pPosX[0] = sx; w.pPosY[0] = 1.6; w.pPosZ[0] = sz;
+      w.pVelX[0] = 0; w.pVelY[0] = 0; w.pVelZ[0] = 0;
+      w.pHp[0] = 100; w.inButtons[0] = 0; w.inMoveX[0] = 0; w.inMoveZ[0] = 0;
+      for (let t = 0; t < 45; t++) stepWorld(w, 1 / 30);
+      assert.equal(w.pHp[0], 100, `Map ${mapId} shelter (${sx},${sz}) failed to protect from Blizzard (hp=${w.pHp[0]})`);
+    }
+  }
+});
+
+test('Natural Disaster Overhaul: client prediction (isClient=true) never runs authoritative destructive disasters', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  loadMap(w, MODE_DISASTER, DISASTER_INFERNO, 0);
+  for (let t = 0; t < 45; t++) stepWorld(w, 1 / 30, undefined, true);
+  let burning = 0;
+  for (let b = 0; b < w.brickCount; b++) if (w.bFlags[b] & BF_BURNING) burning++;
+  assert.equal(burning, 0, 'Client prediction must not locally ignite or destroy bricks');
+});

@@ -30,6 +30,12 @@ import {
   DISASTER_ACID,
   DISASTER_TORNADO,
   DISASTER_EARTHQUAKE,
+  DISASTER_TSUNAMI,
+  DISASTER_BLIZZARD,
+  DISASTER_VOLCANO,
+  DISASTER_LIGHTNING,
+  DISASTER_SANDSTORM,
+  DISASTER_INFERNO,
   type SimCallbacks,
 } from './physics';
 import { getBrickRGB } from './avatar';
@@ -77,6 +83,9 @@ const TOOL_MAP: Record<string, number> = {
 const DISASTER_MAP: Record<string, number> = {
   None: DISASTER_NONE, 'Meteor Shower': DISASTER_METEOR, 'Rising Acid': DISASTER_ACID,
   Tornado: DISASTER_TORNADO, Earthquake: DISASTER_EARTHQUAKE,
+  Tsunami: DISASTER_TSUNAMI, Blizzard: DISASTER_BLIZZARD,
+  'Volcanic Eruption': DISASTER_VOLCANO, Thunderstorm: DISASTER_LIGHTNING,
+  Sandstorm: DISASTER_SANDSTORM, Inferno: DISASTER_INFERNO,
 };
 
 const TEAM_MAP: Record<string, number> = { Red: 0, Blue: 1, Yellow: 2, Green: 3 };

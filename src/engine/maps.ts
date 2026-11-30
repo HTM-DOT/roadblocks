@@ -28,12 +28,73 @@ import {
   BF_CHECKPOINT,
   BF_FINISH,
   BF_TEAM_SPAWN,
+  BF_FOLIAGE,
+  DISASTER_NONE,
   DISASTER_METEOR,
   DISASTER_ACID,
-  DISASTER_TORNADO,
-  DISASTER_EARTHQUAKE,
+  DISASTER_COUNT,
+  DISASTER_PHASE_INTERMISSION,
+  DISASTER_PHASE_ACTIVE,
+  EVENT_NONE,
+  EVENT_DOUBLE_DISASTER,
+  DISASTER_EVENT_COUNT,
+  areDisastersCompatible,
   MAX_PLAYERS,
 } from './physics';
+
+export interface DisasterMapMeta {
+  id: number;
+  name: string;
+  tagline: string;
+  highGround: readonly (readonly [number, number])[];
+  shelters: readonly (readonly [number, number])[];
+  trusses: readonly (readonly [number, number])[];
+}
+
+export const DISASTER_MAP_COUNT = 5;
+
+export const DISASTER_MAPS: readonly DisasterMapMeta[] = [
+  {
+    id: 0,
+    name: 'Classic Island',
+    tagline: 'Yellow brick house, stone watchtower, and western hill.',
+    highGround: [[18, -6]],
+    shelters: [[-4, 8]],
+    trusses: [[11.8, -6], [6.2, 8]],
+  },
+  {
+    id: 1,
+    name: 'Glass Office Tower',
+    tagline: '4-story glass skyscraper with exterior fire-escape ladders and rooftop helipad.',
+    highGround: [[0, 0]],
+    shelters: [[0, 0], [-16, 14]],
+    trusses: [[0, 12.2], [0, -12.2]],
+  },
+  {
+    id: 2,
+    name: 'Alpine Ski Lodge',
+    tagline: 'Snowy mountain peak, wooden ski lodge, ravine bridge, and lift tower.',
+    highGround: [[-19, -17], [20, 14]],
+    shelters: [[10, -10]],
+    trusses: [[20, 8.2], [-3.2, -14]],
+  },
+  {
+    id: 3,
+    name: 'Harbor Lighthouse & Pier',
+    tagline: '4-tier coastal lighthouse, dock warehouse, crane, and ocean pier.',
+    highGround: [[-16, -12], [18, -12]],
+    shelters: [[14, 12]],
+    trusses: [[-16, -5.2], [18, -9.2]],
+  },
+  {
+    id: 4,
+    name: 'Sandstone Fortress',
+    tagline: 'Desert castle with 4 corner towers, battlements, and inner keep.',
+    highGround: [[0, -2], [-20, -20], [20, 20]],
+    shelters: [[0, -2]],
+    trusses: [[0, 7.5], [-13.6, -20], [13.6, 20]],
+  },
+];
 
 function addBox(
   w: WorldState,
@@ -48,14 +109,22 @@ function addBox(
   return w.addBrick(x, y, z, sx, sy, sz, col[0], col[1], col[2], mat, flags, alpha, param);
 }
 
-function addBlockyTree(w: WorldState, x: number, baseY: number, z: number, destructible = false): void {
+function addBlockyTree(w: WorldState, x: number, baseY: number, z: number, destructible = false, snowy = false): void {
   const fl = destructible ? BF_SOLID | BF_DESTRUCTIBLE : BF_SOLID;
+  const leafFl = fl | BF_FOLIAGE;
   addBox(w, x, baseY + 3.0, z, 2.0, 6.0, 2.0, BRICK_COLOR.REDDISH_BROWN, MAT_STUDDED, fl);
-  addBox(w, x, baseY + 7.5, z, 7.0, 3.0, 7.0, BRICK_COLOR.DARK_GREEN, MAT_STUDDED, fl);
-  addBox(w, x, baseY + 10.2, z, 4.6, 2.6, 4.6, BRICK_COLOR.BRIGHT_GREEN, MAT_STUDDED, fl);
+  addBox(w, x, baseY + 7.5, z, 7.0, 3.0, 7.0, snowy ? BRICK_COLOR.EARTH_GREEN : BRICK_COLOR.DARK_GREEN, MAT_STUDDED, leafFl);
+  addBox(w, x, baseY + 10.2, z, 4.6, 2.6, 4.6, snowy ? BRICK_COLOR.INSTITUTIONAL_WHITE : BRICK_COLOR.BRIGHT_GREEN, MAT_STUDDED, leafFl);
 }
 
-export function loadMap(world: WorldState, mode: number, disasterOverride?: number): void {
+export function loadMap(
+  world: WorldState,
+  mode: number,
+  disasterOverride?: number,
+  mapOverride?: number,
+  skipLobby = false
+): void {
+  const prevDisasterMap = world.disasterMapId;
   world.resetPools();
   world.customTools = null;
   world.mode = mode;
@@ -91,18 +160,53 @@ export function loadMap(world: WorldState, mode: number, disasterOverride?: numb
       world.roundPhase = 'active';
       world.roundTimer = 90;
       break;
-    case MODE_DISASTER:
-      buildNaturalDisasterIsland(world);
-      world.roundPhase = 'active';
-      world.roundTimer = 50;
-      if (disasterOverride && disasterOverride >= 1 && disasterOverride <= 4) {
-        world.disasterType = disasterOverride;
+    case MODE_DISASTER: {
+      world.roundId = (world.roundId + 1) & 0xff;
+      let mapId = 0;
+      if (mapOverride !== undefined && mapOverride >= 0 && mapOverride < DISASTER_MAP_COUNT) {
+        mapId = mapOverride;
+      } else if (disasterOverride && disasterOverride >= 1 && disasterOverride <= DISASTER_COUNT) {
+        mapId = 0;
       } else {
-        const pick = 1 + (Math.floor(world.simTime * 7 + world.tick) % 4);
-        world.disasterType = pick;
+        const candidate = (prevDisasterMap + 1 + Math.floor(world.rand() * (DISASTER_MAP_COUNT - 1))) % DISASTER_MAP_COUNT;
+        mapId = candidate;
       }
-      world.acidLevel = world.disasterType === DISASTER_ACID ? -3.0 : -18.0;
+      world.disasterMapId = mapId;
+      if (!skipLobby) {
+        buildDisasterLobby(world);
+      }
+      buildDisasterMapById(world, mapId);
+
+      if (disasterOverride && disasterOverride >= 1 && disasterOverride <= DISASTER_COUNT) {
+        world.disasterType = disasterOverride;
+        world.disasterType2 = DISASTER_NONE;
+        world.disasterEvent = EVENT_NONE;
+        world.roundPhase = 'active';
+        world.disasterPhase = DISASTER_PHASE_ACTIVE;
+        world.roundTimer = 55;
+        world.acidLevel = world.disasterType === DISASTER_ACID ? -3.0 : -18.0;
+      } else {
+        const primary = 1 + Math.floor(world.rand() * DISASTER_COUNT);
+        world.disasterType = primary;
+        const rollEvent = world.rand() < 0.48 ? 1 + Math.floor(world.rand() * DISASTER_EVENT_COUNT) : EVENT_NONE;
+        world.disasterEvent = rollEvent;
+        if (rollEvent === EVENT_DOUBLE_DISASTER) {
+          let sec = 1 + Math.floor(world.rand() * DISASTER_COUNT);
+          for (let tries = 0; tries < 24 && !areDisastersCompatible(primary, sec); tries++) {
+            sec = 1 + Math.floor(world.rand() * DISASTER_COUNT);
+          }
+          world.disasterType2 = areDisastersCompatible(primary, sec) ? sec : DISASTER_NONE;
+          if (world.disasterType2 === DISASTER_NONE) world.disasterEvent = EVENT_NONE;
+        } else {
+          world.disasterType2 = DISASTER_NONE;
+        }
+        world.roundPhase = 'intermission';
+        world.disasterPhase = DISASTER_PHASE_INTERMISSION;
+        world.roundTimer = 12;
+        world.acidLevel = -18.0;
+      }
       break;
+    }
     case MODE_SPLEEF:
       buildSpleef(world);
       world.roundPhase = 'active';
@@ -113,7 +217,11 @@ export function loadMap(world: WorldState, mode: number, disasterOverride?: numb
   world.rebuildSpatialGrid();
   for (let i = 0; i < MAX_PLAYERS; i++) {
     if (world.pConnected[i]) {
-      world.spawnPlayerAtMapSpawn(i);
+      if (mode === MODE_DISASTER && world.roundPhase === 'intermission' && world.lobbySpawnCount > 0) {
+        world.spawnPlayerAtLobby(i);
+      } else {
+        world.spawnPlayerAtMapSpawn(i);
+      }
     }
   }
 }
@@ -434,20 +542,20 @@ function buildNaturalDisasterIsland(w: WorldState): void {
   const hx = -4, hz = 8;
   // Base foundation
   addBox(w, hx, 0.9, hz, 18, 0.8, 16, BRICK_COLOR.MED_STONE_GREY, MAT_STUDDED, BF_SOLID);
-  // House walls (yellow classic walls with doorway gap)
-  addBox(w, hx - 8.2, 4.5, hz, 1.5, 6.4, 15.0, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
-  addBox(w, hx + 8.2, 4.5, hz, 1.5, 6.4, 15.0, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
-  addBox(w, hx, 4.5, hz + 7.2, 15.0, 6.4, 1.5, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
+  // House walls (yellow classic walls with doorway gap, zero coplanar corner overlap)
+  addBox(w, hx - 8.2, 4.5, hz, 1.5, 6.4, 15.9, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
+  addBox(w, hx + 8.2, 4.5, hz, 1.5, 6.4, 15.9, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
+  addBox(w, hx, 4.5, hz + 7.2, 14.8, 6.4, 1.5, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
   // Front wall split around doorway
-  addBox(w, hx - 5.4, 4.5, hz - 7.2, 5.2, 6.4, 1.5, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
-  addBox(w, hx + 5.4, 4.5, hz - 7.2, 5.2, 6.4, 1.5, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
+  addBox(w, hx - 5.1, 4.5, hz - 7.2, 4.6, 6.4, 1.5, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
+  addBox(w, hx + 5.1, 4.5, hz - 7.2, 4.6, 6.4, 1.5, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
   addBox(w, hx, 6.8, hz - 7.2, 5.6, 1.8, 1.5, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
   // Second floor & stepped Bright Red roof
   addBox(w, hx, 8.2, hz, 19.2, 1.0, 17.2, BRICK_COLOR.BRIGHT_RED, MAT_STUDDED, flD);
   addBox(w, hx, 9.8, hz, 14.4, 2.2, 13.0, BRICK_COLOR.BRIGHT_RED, MAT_STUDDED, flD);
   addBox(w, hx, 11.8, hz, 9.0, 2.0, 8.4, BRICK_COLOR.BRIGHT_RED, MAT_STUDDED, flD);
-  // Truss ladder onto house roof
-  addBox(w, hx + 9.4, 4.6, hz, 1.0, 8.2, 2.4, BRICK_COLOR.BLACK, MAT_TRUSS, BF_TRUSS);
+  // Truss ladder flush OUTSIDE roof overhang (roof edge X = hx + 9.6 = 5.6 -> truss at 6.2)
+  addBox(w, hx + 10.55, 5.0, hz, 1.1, 9.0, 2.4, BRICK_COLOR.BLACK, MAT_TRUSS, BF_TRUSS);
 
   // Destructible 3-Story Watchtower on East side (x=18, z=-6)
   const tx = 18, tz = -6;
@@ -456,22 +564,323 @@ function buildNaturalDisasterIsland(w: WorldState): void {
     addBox(w, tx, ly, tz, 10, 1.0, 10, BRICK_COLOR.MED_STONE_GREY, MAT_STUDDED, flD);
     for (const cx of [-4.2, 4.2]) {
       for (const cz of [-4.2, 4.2]) {
-        addBox(w, tx + cx, ly + 2.9, tz + cz, 1.6, 4.8, 1.6, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, flD);
+        addBox(w, tx + cx, ly + 2.9, tz + cz, 1.5, 4.8, 1.5, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, flD);
       }
     }
   }
   addBox(w, tx, 18.4, tz, 11.2, 1.1, 11.2, BRICK_COLOR.BRIGHT_BLUE, MAT_STUDDED, flD);
-  addBox(w, tx - 5.5, 9.8, tz, 1.0, 17.5, 2.4, BRICK_COLOR.BLACK, MAT_TRUSS, BF_TRUSS);
+  // Watchtower truss flush OUTSIDE roof overhang (roof edge X = tx - 5.6 = 12.4 -> truss at 11.8, topY = 19.5)
+  addBox(w, tx - 6.55, 10.1, tz, 1.1, 18.8, 2.4, BRICK_COLOR.BLACK, MAT_TRUSS, BF_TRUSS);
 
   // Trees around island
   addBlockyTree(w, -22, 0.7, 16, true);
   addBlockyTree(w, 20, 0.7, 16, true);
   addBlockyTree(w, 2, 0.7, -20, true);
 
-  // Spawns around central clearing
+  // Open-clearing spawns (verified zero overlap with house/tower/hill)
+  const islandSpawns: Array<[number, number]> = [
+    [-2, -10], [4, -10], [4, -4], [-2, -4],
+    [10, 10], [10, 16], [-12, 22], [2, 22],
+  ];
+  for (let i = 0; i < islandSpawns.length; i++) {
+    w.addSpawn(islandSpawns[i][0], 1.2, islandSpawns[i][1], i % 4);
+  }
+}
+
+/**
+ * Elevated Natural Disaster Observation Lobby Tower at (0, 26, 62).
+ * Completely immune to all disasters, facing -Z toward the arena below.
+ */
+function buildDisasterLobby(w: WorldState): void {
+  const lx = 0, ly = 26, lz = 62;
+  // Main indestructible observation deck (24 x 1.5 x 18 -> x in [-12,12], z in [53,71])
+  addBox(w, lx, ly, lz, 24, 1.5, 18, BRICK_COLOR.LIGHT_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  // Dark stone trim around deck
+  addBox(w, lx, ly - 1.0, lz, 25.2, 0.8, 19.2, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  // Structural support column down to ocean (purely visual anchor far from island)
+  addBox(w, lx, 9.5, lz + 4, 6, 32, 6, BRICK_COLOR.MED_STONE_GREY, MAT_STUDDED, BF_SOLID);
+
+  // Front panoramic translucent glass railing (facing -Z arena)
+  addBox(w, lx, ly + 2.5, lz - 8.7, 23.4, 3.5, 0.45, BRICK_COLOR.NEON_CYAN, MAT_SMOOTH, BF_SOLID, 0.34);
+  addBox(w, lx, ly + 4.35, lz - 8.7, 24.0, 0.35, 0.7, BRICK_COLOR.DARK_STONE_GREY, MAT_SMOOTH, BF_SOLID);
+
+  // Side & low rear guardrails (rear height 2.2 keeps 3rd-person camera unobstructed while preventing walk-offs)
+  addBox(w, lx - 11.75, ly + 2.4, lz, 0.5, 3.2, 17.6, BRICK_COLOR.MED_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  addBox(w, lx + 11.75, ly + 2.4, lz, 0.5, 3.2, 17.6, BRICK_COLOR.MED_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  addBox(w, lx, ly + 1.85, lz + 8.75, 23.0, 2.2, 0.5, BRICK_COLOR.MED_STONE_GREY, MAT_STUDDED, BF_SOLID);
+
+  // Rear half elevated canopy roof (y=36) with open back edge so 3rd-person camera never clips
+  addBox(w, lx - 10.5, ly + 5.5, lz + 2.0, 1.4, 9.5, 1.4, BRICK_COLOR.BRIGHT_BLUE, MAT_STUDDED, BF_SOLID);
+  addBox(w, lx + 10.5, ly + 5.5, lz + 2.0, 1.4, 9.5, 1.4, BRICK_COLOR.BRIGHT_BLUE, MAT_STUDDED, BF_SOLID);
+  addBox(w, lx, ly + 10.2, lz + 4.5, 23.0, 1.1, 10.0, BRICK_COLOR.BRIGHT_BLUE, MAT_STUDDED, BF_SOLID);
+
+  // Decorative seating benches on sides
+  addBox(w, lx - 8.5, ly + 1.3, lz + 2.0, 2.2, 1.1, 7.0, BRICK_COLOR.REDDISH_BROWN, MAT_STUDDED, BF_SOLID);
+  addBox(w, lx + 8.5, ly + 1.3, lz + 2.0, 2.2, 1.1, 7.0, BRICK_COLOR.REDDISH_BROWN, MAT_STUDDED, BF_SOLID);
+
+  // 4 Lobby Spawn Pads along z=58..63
   for (let i = 0; i < 8; i++) {
-    const a = (i / 8) * Math.PI * 2;
-    w.addSpawn(Math.cos(a) * 10, 2.0, -4 + Math.sin(a) * 10, i % 4);
+    const sx = ((i % 4) - 1.5) * 4.2;
+    const sz = i < 4 ? lz - 3.2 : lz + 1.5;
+    if (i < 4) {
+      addBox(w, sx, ly + 0.9, sz, 3.4, 0.35, 3.4, BRICK_COLOR.BRIGHT_BLUE, MAT_SPAWN, BF_SOLID);
+    }
+    w.addLobbySpawn(sx, ly + 1.6, sz);
+  }
+}
+
+function buildDisasterMapById(w: WorldState, mapId: number): void {
+  switch (mapId) {
+    case 1: buildDisasterOfficeTower(w); break;
+    case 2: buildDisasterAlpineLodge(w); break;
+    case 3: buildDisasterHarbor(w); break;
+    case 4: buildDisasterFortress(w); break;
+    default: buildNaturalDisasterIsland(w); break;
+  }
+}
+
+/**
+ * Disaster Map 1: Glass Office Tower
+ * 4-story urban skyscraper with destructible cyan glass curtain walls,
+ * sturdy central stairwell core, rooftop helipad, and side bus shelter.
+ */
+function buildDisasterOfficeTower(w: WorldState): void {
+  const flD = BF_SOLID | BF_DESTRUCTIBLE;
+  addBox(w, 0, -1.5, 0, 66, 3, 66, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  addBox(w, 0, 0.1, 0, 58, 1.2, 58, BRICK_COLOR.MED_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  addBox(w, 0, -6.5, 0, 240, 1.0, 240, BRICK_COLOR.WATER_BLUE, MAT_SMOOTH, BF_KILL, 0.85);
+
+  // 4-Story Glass Office Tower centered at (0, 0, 0) with 6.4-stud story height (5.6 clear headroom > PLAYER_HEIGHT 4.8)
+  for (let floor = 0; floor < 4; floor++) {
+    const fy = 0.8 + floor * 6.4;
+    addBox(w, -5.5, fy, 0, 10.9, 0.8, 21.8, BRICK_COLOR.LIGHT_STONE_GREY, MAT_STUDDED, floor === 0 ? BF_SOLID : flD);
+    addBox(w, 5.5, fy, 0, 10.9, 0.8, 21.8, BRICK_COLOR.LIGHT_STONE_GREY, MAT_STUDDED, floor === 0 ? BF_SOLID : flD);
+    const colFl = floor < 2 ? BF_SOLID : flD;
+    for (const cx of [-9.8, 9.8]) {
+      for (const cz of [-9.8, 9.8]) {
+        addBox(w, cx, fy + 3.2, cz, 1.9, 5.5, 1.9, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, colFl);
+      }
+    }
+    addBox(w, -10.2, fy + 3.2, 0, 0.8, 5.5, 17.4, BRICK_COLOR.TEAL, MAT_SMOOTH, flD, 0.55);
+    addBox(w, 10.2, fy + 3.2, 0, 0.8, 5.5, 17.4, BRICK_COLOR.TEAL, MAT_SMOOTH, flD, 0.55);
+    if (floor > 0) {
+      addBox(w, 0, fy + 3.2, -10.2, 17.4, 5.5, 0.8, BRICK_COLOR.TEAL, MAT_SMOOTH, flD, 0.55);
+      addBox(w, 0, fy + 3.2, 10.2, 17.4, 5.5, 0.8, BRICK_COLOR.TEAL, MAT_SMOOTH, flD, 0.55);
+    } else {
+      addBox(w, -6.2, fy + 3.2, -10.2, 5.2, 5.5, 0.8, BRICK_COLOR.TEAL, MAT_SMOOTH, flD, 0.55);
+      addBox(w, 6.2, fy + 3.2, -10.2, 5.2, 5.5, 0.8, BRICK_COLOR.TEAL, MAT_SMOOTH, flD, 0.55);
+      addBox(w, -6.2, fy + 3.2, 10.2, 5.2, 5.5, 0.8, BRICK_COLOR.TEAL, MAT_SMOOTH, flD, 0.55);
+      addBox(w, 6.2, fy + 3.2, 10.2, 5.2, 5.5, 0.8, BRICK_COLOR.TEAL, MAT_SMOOTH, flD, 0.55);
+    }
+  }
+  // Rooftop deck + Helipad (y=26.4, edge Z = ±11.5)
+  addBox(w, 0, 26.4, 0, 23.0, 1.2, 23.0, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  addBox(w, 0, 27.12, 0, 10.0, 0.24, 10.0, BRICK_COLOR.BRIGHT_YELLOW, MAT_SMOOTH, BF_SOLID);
+  addBox(w, 0, 27.28, 0, 6.0, 0.16, 6.0, BRICK_COLOR.DARK_STONE_GREY, MAT_SMOOTH, BF_SOLID);
+  // Exterior fire-escape trusses flush OUTSIDE roof edge (Z = ±12.15, topY = 27.5)
+  addBox(w, 0, 14.1, 12.45, 2.4, 26.8, 1.1, BRICK_COLOR.BLACK, MAT_TRUSS, BF_TRUSS);
+  addBox(w, 0, 14.1, -12.45, 2.4, 26.8, 1.1, BRICK_COLOR.BLACK, MAT_TRUSS, BF_TRUSS);
+
+  // Side concrete bus shelter (clear headroom 6.0 studs > 4.8!)
+  addBox(w, -20.5, 3.8, 14, 1.2, 6.2, 9.0, BRICK_COLOR.MED_STONE_GREY, MAT_STUDDED, flD);
+  addBox(w, -16, 7.2, 14, 10.2, 0.8, 10.0, BRICK_COLOR.BRIGHT_BLUE, MAT_STUDDED, flD);
+
+  // Plaza street trees
+  addBlockyTree(w, 22, 0.7, 20, true);
+  addBlockyTree(w, -22, 0.7, -20, true);
+  addBlockyTree(w, 22, 0.7, -20, true);
+
+  // Open plaza spawns (verified zero overlap with tower, bus shelter, or trees)
+  const officeSpawns: Array<[number, number]> = [
+    [16, 0], [-16, 0], [0, 18], [0, -18],
+    [16, 12], [16, -12], [-16, -12], [-6, 20],
+  ];
+  for (let i = 0; i < officeSpawns.length; i++) {
+    w.addSpawn(officeSpawns[i][0], 1.2, officeSpawns[i][1], i % 4);
+  }
+}
+
+/**
+ * Disaster Map 2: Alpine Ski Lodge
+ * Snowy stepped mountain peak, timber ski lodge, ravine footbridge, and ski-lift tower.
+ */
+function buildDisasterAlpineLodge(w: WorldState): void {
+  const flD = BF_SOLID | BF_DESTRUCTIBLE;
+  // Rocky snow baseplate + ocean
+  addBox(w, 0, -1.5, 0, 68, 3, 68, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  addBox(w, 0, 0.1, 0, 60, 1.2, 60, BRICK_COLOR.INSTITUTIONAL_WHITE, MAT_STUDDED, BF_SOLID);
+  addBox(w, 0, -6.5, 0, 240, 1.0, 240, BRICK_COLOR.WATER_BLUE, MAT_SMOOTH, BF_KILL, 0.85);
+
+  // Stepped Alpine Peak on NW (-18, -16) reaching y=14
+  addBox(w, -16, 2.5, -14, 24, 4.0, 24, BRICK_COLOR.LIGHT_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  addBox(w, -18, 6.5, -16, 17, 4.0, 17, BRICK_COLOR.INSTITUTIONAL_WHITE, MAT_STUDDED, BF_SOLID);
+  addBox(w, -19, 10.5, -17, 11, 4.0, 11, BRICK_COLOR.INSTITUTIONAL_WHITE, MAT_STUDDED, BF_SOLID);
+  addBox(w, -19, 13.8, -17, 6, 2.5, 6, BRICK_COLOR.LIGHT_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  // Exterior truss on East face of mountain base (base edge X = -4.0 -> truss at -3.3, topY = 15.5)
+  addBox(w, -3.3, 8.1, -14, 1.2, 14.8, 2.4, BRICK_COLOR.BLACK, MAT_TRUSS, BF_TRUSS);
+
+  // Timber Ski Lodge on NE (x=10, z=-10) with clean non-overlapping corners
+  const lx = 10, lz = -10;
+  addBox(w, lx, 0.9, lz, 20, 0.8, 16, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  addBox(w, lx - 9.2, 4.4, lz, 1.4, 6.2, 15.8, BRICK_COLOR.REDDISH_BROWN, MAT_STUDDED, flD);
+  addBox(w, lx + 9.2, 4.4, lz, 1.4, 6.2, 15.8, BRICK_COLOR.REDDISH_BROWN, MAT_STUDDED, flD);
+  addBox(w, lx, 4.4, lz - 7.2, 16.8, 6.2, 1.4, BRICK_COLOR.REDDISH_BROWN, MAT_STUDDED, flD);
+  addBox(w, lx - 5.8, 4.4, lz + 7.2, 5.2, 6.2, 1.4, BRICK_COLOR.REDDISH_BROWN, MAT_STUDDED, flD);
+  addBox(w, lx + 5.8, 4.4, lz + 7.2, 5.2, 6.2, 1.4, BRICK_COLOR.REDDISH_BROWN, MAT_STUDDED, flD);
+  // Pitched snow-capped roof
+  addBox(w, lx, 8.0, lz, 21.5, 1.1, 17.5, BRICK_COLOR.BRIGHT_RED, MAT_STUDDED, flD);
+  addBox(w, lx, 9.8, lz, 16.0, 2.2, 13.5, BRICK_COLOR.INSTITUTIONAL_WHITE, MAT_STUDDED, flD);
+  addBox(w, lx, 11.7, lz, 10.0, 1.8, 9.0, BRICK_COLOR.INSTITUTIONAL_WHITE, MAT_STUDDED, flD);
+  // Chimney
+  addBox(w, lx + 6.5, 11.0, lz - 4.0, 2.4, 8.5, 2.4, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, flD);
+
+  // Steel Ski-Lift Tower on SE (x=20, z=14) reaching y=19
+  const tx = 20, tz = 14;
+  for (const cx of [-3.5, 3.5]) {
+    for (const cz of [-3.5, 3.5]) {
+      addBox(w, tx + cx, 9.5, tz + cz, 1.4, 18.0, 1.4, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, BF_SOLID);
+    }
+  }
+  addBox(w, tx, 10.0, tz, 9.0, 1.0, 9.0, BRICK_COLOR.MED_STONE_GREY, MAT_STUDDED, flD);
+  addBox(w, tx, 18.8, tz, 10.0, 1.2, 10.0, BRICK_COLOR.BRIGHT_ORANGE, MAT_STUDDED, BF_SOLID);
+  // Lift tower truss flush OUTSIDE top deck edge (deck Z edge = 9.0 -> truss at 8.35, topY = 19.9)
+  addBox(w, tx, 10.3, tz - 5.95, 2.4, 19.2, 1.1, BRICK_COLOR.BLACK, MAT_TRUSS, BF_TRUSS);
+
+  // Wooden footbridge connecting central ridge
+  addBox(w, -6, 3.8, 12, 16, 1.0, 5.0, BRICK_COLOR.REDDISH_BROWN, MAT_STUDDED, flD);
+  addBox(w, -14, 2.2, 12, 4, 3.2, 5.5, BRICK_COLOR.LIGHT_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  addBox(w, 2, 2.2, 12, 4, 3.2, 5.5, BRICK_COLOR.LIGHT_STONE_GREY, MAT_STUDDED, BF_SOLID);
+
+  // Snowy pines
+  addBlockyTree(w, -22, 0.7, 18, true, true);
+  addBlockyTree(w, 6, 0.7, 22, true, true);
+  addBlockyTree(w, 24, 0.7, -22, true, true);
+
+  const alpineSpawns: Array<[number, number]> = [
+    [0, 2], [6, 2], [12, 2], [-4, 2],
+    [10, 8], [10, 16], [14, 22], [-4, 22],
+  ];
+  for (let i = 0; i < alpineSpawns.length; i++) {
+    w.addSpawn(alpineSpawns[i][0], 1.2, alpineSpawns[i][1], i % 4);
+  }
+}
+
+/**
+ * Disaster Map 3: Harbor Lighthouse & Pier
+ * Coastal stone quay, wooden pier, 4-tier striped Lighthouse, dock warehouse, and crane.
+ */
+function buildDisasterHarbor(w: WorldState): void {
+  const flD = BF_SOLID | BF_DESTRUCTIBLE;
+  // Stone harbor island + wooden pier + ocean
+  addBox(w, 0, -1.5, 0, 64, 3, 60, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  addBox(w, 0, 0.1, 0, 56, 1.2, 52, BRICK_COLOR.MED_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  addBox(w, 0, -6.5, 0, 240, 1.0, 240, BRICK_COLOR.WATER_BLUE, MAT_SMOOTH, BF_KILL, 0.85);
+
+  // Wooden pier extending North (-Z)
+  addBox(w, 0, 0.3, -30, 10, 1.0, 14, BRICK_COLOR.REDDISH_BROWN, MAT_STUDDED, flD);
+
+  // 4-Tier Red & White Coastal Lighthouse at (-16, 0, -12) reaching y=24
+  const lx = -16, lz = -12;
+  const tiers: Array<[number, number, typeof BRICK_COLOR.BRIGHT_RED]> = [
+    [12, 5.5, BRICK_COLOR.INSTITUTIONAL_WHITE],
+    [10, 5.5, BRICK_COLOR.BRIGHT_RED],
+    [8.5, 5.5, BRICK_COLOR.INSTITUTIONAL_WHITE],
+    [7.2, 5.0, BRICK_COLOR.BRIGHT_RED],
+  ];
+  let curY = 0.8;
+  for (let t = 0; t < tiers.length; t++) {
+    const [wSize, h, col] = tiers[t];
+    addBox(w, lx, curY + h * 0.5, lz, wSize, h, wSize, col, MAT_STUDDED, t === 0 ? BF_SOLID : flD);
+    curY += h;
+  }
+  // Lantern room + glowing beacon + roof
+  addBox(w, lx, curY + 0.5, lz, 8.6, 1.0, 8.6, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  addBox(w, lx, curY + 2.8, lz, 4.5, 3.6, 4.5, BRICK_COLOR.NEON_GOLD, MAT_NEON, BF_SOLID, 0.8);
+  addBox(w, lx, curY + 5.0, lz, 7.0, 1.2, 7.0, BRICK_COLOR.BRIGHT_RED, MAT_STUDDED, BF_SOLID);
+  // Lighthouse truss flush OUTSIDE base (base edge Z = -6.0 -> truss at -5.3, topY = 23.8 + stepping platform at y=22.5)
+  addBox(w, lx, 22.4, lz + 4.8, 5.0, 0.8, 2.4, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  addBox(w, lx, 12.2, lz + 6.95, 2.4, 23.0, 1.1, BRICK_COLOR.BLACK, MAT_TRUSS, BF_TRUSS);
+
+  // Dock Warehouse (sturdy shelter at x=14, z=12, clean non-overlapping corners)
+  const wx = 14, wz = 12;
+  addBox(w, wx - 9.0, 4.4, wz, 1.4, 6.6, 15.8, BRICK_COLOR.BRIGHT_BLUE, MAT_STUDDED, flD);
+  addBox(w, wx + 9.0, 4.4, wz, 1.4, 6.6, 15.8, BRICK_COLOR.BRIGHT_BLUE, MAT_STUDDED, flD);
+  addBox(w, wx, 4.4, wz + 7.2, 16.4, 6.6, 1.4, BRICK_COLOR.BRIGHT_BLUE, MAT_STUDDED, flD);
+  addBox(w, wx, 8.2, wz, 19.6, 1.2, 16.4, BRICK_COLOR.LIGHT_STONE_GREY, MAT_STUDDED, flD);
+
+  // Cargo Crane on NE (x=18, z=-12) reaching y=17 (truss flush OUTSIDE boom Z edge = -9.9 -> truss at -9.25)
+  addBox(w, 18, 8.5, -12, 3.0, 16.0, 3.0, BRICK_COLOR.BRIGHT_YELLOW, MAT_STUDDED, BF_SOLID);
+  addBox(w, 14, 16.5, -12, 14.0, 1.4, 4.2, BRICK_COLOR.BRIGHT_YELLOW, MAT_STUDDED, BF_SOLID);
+  addBox(w, 18, 9.2, -8.95, 2.4, 17.6, 1.1, BRICK_COLOR.BLACK, MAT_TRUSS, BF_TRUSS);
+
+  // Shipping containers (destructible cover)
+  addBox(w, -14, 2.8, 14, 11.0, 4.4, 5.0, BRICK_COLOR.BRIGHT_ORANGE, MAT_STUDDED, flD);
+  addBox(w, -14, 7.2, 14, 10.5, 4.2, 4.8, BRICK_COLOR.BRIGHT_GREEN, MAT_STUDDED, flD);
+
+  const harborSpawns: Array<[number, number]> = [
+    [-2, -2], [4, -2], [-2, 4], [4, 4],
+    [0, -14], [6, -14], [-2, 16], [0, -20],
+  ];
+  for (let i = 0; i < harborSpawns.length; i++) {
+    w.addSpawn(harborSpawns[i][0], 1.2, harborSpawns[i][1], i % 4);
+  }
+}
+
+/**
+ * Disaster Map 4: Sandstone Fortress
+ * Desert mesa castle with 4 corner towers, connecting battlements, and roofed inner keep.
+ */
+function buildDisasterFortress(w: WorldState): void {
+  const flD = BF_SOLID | BF_DESTRUCTIBLE;
+  // Desert sandstone mesa + ocean
+  addBox(w, 0, -1.5, 0, 68, 3, 68, BRICK_COLOR.NOUGAT, MAT_STUDDED, BF_SOLID);
+  addBox(w, 0, 0.1, 0, 60, 1.2, 60, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, BF_SOLID);
+  addBox(w, 0, -6.5, 0, 240, 1.0, 240, BRICK_COLOR.WATER_BLUE, MAT_SMOOTH, BF_KILL, 0.85);
+
+  // 4 Corner Watchtowers at (±20, ±20)
+  for (const cx of [-20, 20]) {
+    for (const cz of [-20, 20]) {
+      addBox(w, cx, 5.5, cz, 10, 9.6, 10, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
+      addBox(w, cx, 11.0, cz, 11.2, 1.4, 11.2, BRICK_COLOR.NOUGAT, MAT_STUDDED, BF_SOLID);
+      // Battlement merlons
+      addBox(w, cx - 4.5, 12.6, cz - 4.5, 2.0, 1.8, 2.0, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
+      addBox(w, cx + 4.5, 12.6, cz + 4.5, 2.0, 1.8, 2.0, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
+    }
+  }
+  // Truss ladders flush OUTSIDE tower cap slabs (cap edge X = ±14.4 -> truss at ±13.7, topY = 12.2)
+  addBox(w, -13.45, 6.4, -20, 1.2, 11.6, 2.4, BRICK_COLOR.BLACK, MAT_TRUSS, BF_TRUSS);
+  addBox(w, 13.45, 6.4, 20, 1.2, 11.6, 2.4, BRICK_COLOR.BLACK, MAT_TRUSS, BF_TRUSS);
+
+  // Connecting curtain walls (with gate openings)
+  addBox(w, 0, 4.6, -20, 28, 7.8, 2.4, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
+  addBox(w, -20, 4.6, 0, 2.4, 7.8, 28, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
+  addBox(w, 20, 4.6, 0, 2.4, 7.8, 28, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
+  // South wall split around main gate
+  addBox(w, -9.5, 4.6, 20, 10, 7.8, 2.4, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
+  addBox(w, 9.5, 4.6, 20, 10, 7.8, 2.4, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
+
+  // Elevated Roofed Inner Keep at (0, 0, -2) reaching y=16
+  addBox(w, 0, 1.2, -2, 16, 1.4, 16, BRICK_COLOR.NOUGAT, MAT_STUDDED, BF_SOLID);
+  for (const kx of [-6.5, 6.5]) {
+    for (const kz of [-8.5, 4.5]) {
+      addBox(w, kx, 8.2, kz, 2.2, 12.8, 2.2, BRICK_COLOR.NOUGAT, MAT_STUDDED, BF_SOLID);
+    }
+  }
+  addBox(w, -6.5, 5.2, -2, 1.4, 6.5, 11.0, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
+  addBox(w, 6.5, 5.2, -2, 1.4, 6.5, 11.0, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
+  addBox(w, 0, 5.2, -8.5, 11.0, 6.5, 1.4, BRICK_COLOR.SAND_YELLOW, MAT_STUDDED, flD);
+  // Mid floor & top keep roof (y=15.2)
+  addBox(w, 0, 8.8, -2, 16.5, 1.1, 16.5, BRICK_COLOR.NOUGAT, MAT_STUDDED, flD);
+  addBox(w, 0, 15.2, -2, 17.5, 1.4, 17.5, BRICK_COLOR.BRIGHT_ORANGE, MAT_STUDDED, BF_SOLID);
+  // Keep truss flush OUTSIDE roof overhang (roof Z edge = 6.75 -> truss at 7.45, topY = 16.4)
+  addBox(w, 0, 8.6, 7.75, 2.4, 15.6, 1.2, BRICK_COLOR.BLACK, MAT_TRUSS, BF_TRUSS);
+
+  const fortressSpawns: Array<[number, number]> = [
+    [-12, 12], [-6, 12], [6, 12], [12, 12],
+    [-12, 4], [12, 4], [-12, -12], [12, -12],
+  ];
+  for (let i = 0; i < fortressSpawns.length; i++) {
+    w.addSpawn(fortressSpawns[i][0], 1.2, fortressSpawns[i][1], i % 4);
   }
 }
 

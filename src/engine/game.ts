@@ -25,6 +25,12 @@ import {
   MODE_NAMES,
   MODE_TOOLS,
   DISASTER_NAMES,
+  DISASTER_META,
+  DISASTER_EVENT_META,
+  DISASTER_PHASE_GRACE,
+  DISASTER_PHASE_ACTIVE,
+  EVENT_DOUBLE_DISASTER,
+  EVENT_NONE,
   BTN_JUMP,
   BTN_USE,
   BTN_LUNGE,
@@ -45,7 +51,7 @@ import {
   MAX_PLAYERS,
   BF_SOLID,
 } from './physics';
-import { loadMap, loadCustomPlace } from './maps';
+import { loadMap, loadCustomPlace, DISASTER_MAPS } from './maps';
 import type { SerializedBrick, BlockScriptDoc } from '../../server/types';
 import { BlockScriptRuntime } from './scriptRuntime';
 import { BotController } from './bots';
@@ -112,6 +118,7 @@ export interface HudBridge {
   onPhaseChange(phase: AppPhase): void;
   onChat(msg: ChatMessage): void;
   onAnnouncement(text: string): void;
+  onDisasterAlert?(primary: number, secondary: number, event: number, mapName: string): void;
   onSyncHud(world: WorldState, localSlot: number, shiftLock: boolean, netStatus: string, peerCount: number): void;
   onProjectLabels(
     world: WorldState,
@@ -258,15 +265,26 @@ export class BloxGameEngine {
           this.syncHudNow();
         }
       },
-      onRoundSync: (mode, disaster, winnerText) => {
+      onRoundSync: (mode, disaster, winnerText, mapId, roundId, disaster2, event) => {
         if (winnerText) {
           this.world.winnerText = winnerText;
           this.hud.onAnnouncement(winnerText);
         }
-        if (mode !== this.world.mode) {
-          loadMap(this.world, mode, disaster);
+        const sameDisasterNewMap =
+          mode === MODE_DISASTER &&
+          ((mapId !== undefined && mapId !== this.world.disasterMapId) ||
+           (roundId !== undefined && roundId !== this.world.roundId));
+        if (mode !== this.world.mode || sameDisasterNewMap) {
+          loadMap(this.world, mode, mode === MODE_DISASTER ? undefined : disaster, mapId);
+          if (roundId !== undefined) this.world.roundId = roundId;
+          if (disaster2 !== undefined) this.world.disasterType2 = disaster2;
+          if (event !== undefined) this.world.disasterEvent = event;
+          if (mode === MODE_DISASTER && this.world.roundPhase === 'intermission') {
+            this.camYaw = 0;
+          }
           this.sound.playRoundChime();
-          this.hud.onAnnouncement(`Loaded ${MODE_NAMES[mode]}`);
+          const mapTitle = mode === MODE_DISASTER ? (DISASTER_MAPS[this.world.disasterMapId]?.name || MODE_NAMES[mode]) : MODE_NAMES[mode];
+          this.hud.onAnnouncement(mode === MODE_DISASTER ? `Next Map: ${mapTitle}` : `Loaded ${MODE_NAMES[mode]}`);
         }
         this.syncHudNow();
       },
@@ -433,14 +451,41 @@ export class BloxGameEngine {
     this.setPhase('playing');
   }
 
-  public selectMinigame(mode: number, disasterOverride?: number): void {
+  public selectMinigame(mode: number, disasterOverride?: number, mapOverride?: number): void {
     if (this.net.role === 'client') return;
-    loadMap(this.world, mode, disasterOverride);
+    loadMap(this.world, mode, disasterOverride, mapOverride);
     this.roundStartMs = performance.now();
     this.sound.playRoundChime();
-    const label = mode === MODE_DISASTER
-      ? `${MODE_NAMES[mode]} — ${DISASTER_NAMES[this.world.disasterType]}!`
-      : MODE_NAMES[mode];
+    if (mode === MODE_DISASTER) {
+      if (this.world.roundPhase === 'intermission') {
+        this.camYaw = 0;
+        const mapName = DISASTER_MAPS[this.world.disasterMapId]?.name || 'Classic Island';
+        this.hud.onAnnouncement(`Intermission — Next Map: ${mapName}`);
+        this.hud.onChat({
+          id: this.chatMsgId++,
+          sender: 'Disaster',
+          text: `Intermission! Next map: ${mapName}. Starting in ${Math.ceil(this.world.roundTimer)}s...`,
+          system: true,
+        });
+      } else {
+        const meta = DISASTER_META[this.world.disasterType];
+        const mapName = DISASTER_MAPS[this.world.disasterMapId]?.name || 'Classic Island';
+        this.hud.onDisasterAlert?.(this.world.disasterType, this.world.disasterType2, this.world.disasterEvent, mapName);
+        this.hud.onAnnouncement(`${meta?.name || 'Disaster'}!`);
+      }
+      this.net.broadcastRoundChange(
+        mode,
+        this.world.disasterType,
+        '',
+        this.world.disasterMapId,
+        this.world.roundId,
+        this.world.disasterType2,
+        this.world.disasterEvent
+      );
+      this.syncHudNow();
+      return;
+    }
+    const label = MODE_NAMES[mode];
     this.hud.onAnnouncement(label);
     this.hud.onChat({
       id: this.chatMsgId++,
@@ -696,9 +741,20 @@ export class BloxGameEngine {
       const msg = this.world.winnerText || `${winnerName} wins ${MODE_NAMES[mode]}!`;
       this.hud.onAnnouncement(msg);
       this.hud.onChat({ id: this.chatMsgId++, sender: 'System', text: msg, system: true });
-      this.net.broadcastRoundChange(mode, this.world.disasterType, msg);
+      this.net.broadcastRoundChange(
+        mode,
+        this.world.disasterType,
+        msg,
+        this.world.disasterMapId,
+        this.world.roundId,
+        this.world.disasterType2,
+        this.world.disasterEvent
+      );
       const localSlot = this.net.localSlot;
-      if (this.world.winnerSlot === localSlot) {
+      const localWon = mode === MODE_DISASTER
+        ? (this.world.pConnected[localSlot] === 1 && this.world.pEliminated[localSlot] === 0 && this.world.winnerSlot >= 0)
+        : (this.world.winnerSlot === localSlot);
+      if (localWon) {
         const obbySec = mode === MODE_OBBY ? (performance.now() - this.roundStartMs) / 1000 : undefined;
         this.opts.onSessionEvent?.({ type: 'win', obbySec });
       } else {
@@ -741,6 +797,35 @@ export class BloxGameEngine {
     onPlayerToolUse: (playerSlot: number, _toolId: number) => {
       if (this.net.role !== 'client') this.scriptRuntime.triggerToolUsed(playerSlot, _toolId);
     },
+    onDisasterPhaseChange: (phase: number, mapId: number) => {
+      const mapName = DISASTER_MAPS[mapId]?.name || 'Classic Island';
+      if (phase === DISASTER_PHASE_GRACE) {
+        this.hud.onAnnouncement(`Round Started: ${mapName}! Find shelter or high ground!`);
+        this.hud.onChat({
+          id: this.chatMsgId++,
+          sender: 'Disaster',
+          text: `Deployed to ${mapName}! Disaster incoming in ${Math.ceil(this.world.disasterGraceTimer)}s...`,
+          system: true,
+        });
+      }
+      this.syncHudNow();
+    },
+    onDisasterStart: (primary: number, secondary: number, event: number, mapId: number) => {
+      const mapName = DISASTER_MAPS[mapId]?.name || 'Classic Island';
+      const pMeta = DISASTER_META[primary];
+      const sMeta = event === EVENT_DOUBLE_DISASTER && secondary > 0 ? DISASTER_META[secondary] : null;
+      const eMeta = event !== EVENT_NONE ? DISASTER_EVENT_META[event] : null;
+      this.hud.onDisasterAlert?.(primary, secondary, event, mapName);
+      const title = sMeta ? `${pMeta.name} + ${sMeta.name}` : pMeta.name;
+      const evStr = eMeta ? ` [Event: ${eMeta.name}]` : '';
+      this.hud.onChat({
+        id: this.chatMsgId++,
+        sender: 'WARNING',
+        text: `${title}${evStr} — ${pMeta.warning} Tip: ${pMeta.tip}`,
+        system: true,
+      });
+      this.syncHudNow();
+    },
   };
 
   private stepFixed(dt: number, nowMs: number): void {
@@ -766,7 +851,7 @@ export class BloxGameEngine {
       }
     } else {
       // Client-side prediction for local slot + 100ms snapshot interpolation for remote peers
-      stepWorld(this.world, dt, this.simCallbacks);
+      stepWorld(this.world, dt, this.simCallbacks, true);
       this.scriptRuntime.tick(this.world, dt, this.simCallbacks);
       this.net.interp.sampleRemotePlayers(nowMs, this.net.localSlot, this.world);
     }

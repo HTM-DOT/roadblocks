@@ -154,8 +154,21 @@ export async function startServer(
 
   app.post('/api/auth/login', (req, res) => {
     const { username, password } = req.body || {};
+    const pw = String(password || '');
     const user = repo.findUserByUsername(String(username || ''));
-    if (!user || user.isOfficial || !verifyPassword(String(password || ''), user.salt, user.passwordHash)) {
+    if (!user) {
+      res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
+    if (user.isOfficial) {
+      const adminPw = process.env.OFFICIAL_ADMIN_PASSWORD || '';
+      const a = Buffer.from(pw, 'utf8');
+      const b = Buffer.from(adminPw, 'utf8');
+      if (!adminPw || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        res.status(401).json({ error: 'Invalid username or password.' });
+        return;
+      }
+    } else if (!verifyPassword(pw, user.salt, user.passwordHash)) {
       res.status(401).json({ error: 'Invalid username or password.' });
       return;
     }

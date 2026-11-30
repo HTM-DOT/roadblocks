@@ -31,7 +31,7 @@ import {
 import { PLACE_BY_ID, type PlaceId, type BadgeDef } from '../platform/places';
 import { BRICK_COLOR } from './colors';
 
-const THUMB_VERSION = 'v3';
+const THUMB_VERSION = 'v4';
 const THUMB_W = 640;
 const THUMB_H = 360;
 const PORTRAIT_SIZE = 224;
@@ -142,7 +142,7 @@ function stagePlaceScene(placeId: PlaceId): void {
   const place = PLACE_BY_ID[placeId];
   scratchWorld.pConnected.fill(0);
   scratchWorld.pAlive.fill(0);
-  loadMap(scratchWorld, place.mode, place.thumbDisaster);
+  loadMap(scratchWorld, place.mode, place.thumbDisaster, 0, true);
   scratchWorld.simTime = 2.4;
 
   if (place.mode === MODE_HUB) {
