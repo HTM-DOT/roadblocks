@@ -66,6 +66,7 @@ export interface ScriptRuntimeHooks {
   onSystemChat: (text: string) => void;
   onHudStat: (label: string, value: string) => void;
   onAwardTix: (playerSlot: number, amount: number) => void;
+  onCustomSfx?: (name: string) => void;
   onLog?: (entry: string) => void;
 }
 
@@ -635,6 +636,11 @@ export class BlockScriptRuntime {
       case 'ui_sound': {
         const sid = SOUND_MAP[String(node.fields.sound || 'Chime')] || SFX_CHIME;
         simCb?.onSfx?.(sid, world.pPosX[s], world.pPosY[s], world.pPosZ[s]);
+        return;
+      }
+      case 'ui_custom_sfx': {
+        const name = this.evalStr(node, 'name', world, th).trim();
+        if (name) this.hooks.onCustomSfx?.(name);
         return;
       }
       case 'ui_hud_stat': {

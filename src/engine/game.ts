@@ -52,7 +52,8 @@ import {
   BF_SOLID,
 } from './physics';
 import { loadMap, loadCustomPlace, DISASTER_MAPS } from './maps';
-import type { SerializedBrick, BlockScriptDoc } from '../../server/types';
+import type { SerializedBrick, BlockScriptDoc, CustomSfxAsset } from '../../server/types';
+import { CustomSfxPlayer } from '../studio/sfxSynth';
 import { BlockScriptRuntime } from './scriptRuntime';
 import { BotController } from './bots';
 import { NetworkManager, encodeChatPacket, encodeAvatarPacket, encodeScriptHudPacket } from './netcode';
@@ -75,7 +76,7 @@ export interface EngineOptions {
   localName?: string;
   localAvatar?: AvatarConfig;
   localCustomTShirt?: number[] | null;
-  customPlace?: { title: string; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; killPlaneY?: number };
+  customPlace?: { title: string; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; customSfx?: CustomSfxAsset[]; killPlaneY?: number };
   onScriptLog?: (line: string) => void;
   onAwardTix?: (amount: number) => void;
   qualityScale?: number;
@@ -136,6 +137,7 @@ const PERF_CAP = 4096;
 export class BloxGameEngine {
   public readonly world = new WorldState();
   public readonly sound = new SoundEngine();
+  private readonly customSfxPlayer = new CustomSfxPlayer();
   public readonly bots = new BotController();
   public readonly batches = new RenderBatches();
   public readonly net: NetworkManager;
@@ -244,6 +246,14 @@ export class BloxGameEngine {
         if (playerSlot === this.net.localSlot) {
           this.opts.onAwardTix?.(amount);
         }
+      },
+      onCustomSfx: (name) => {
+        if (this.sound.isMuted()) return;
+        const list = this.opts.customPlace?.customSfx;
+        if (!list || list.length === 0) return;
+        const key = name.toLowerCase();
+        const found = list.find((a) => a.name.toLowerCase() === key || a.id === name);
+        if (found) this.customSfxPlayer.playAsset(found, false);
       },
       onLog: (line) => this.opts.onScriptLog?.(line),
     });
@@ -1246,6 +1256,7 @@ export class BloxGameEngine {
     this.renderer?.dispose();
     this.renderer = null;
     this.sound.dispose();
+    this.customSfxPlayer.dispose();
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);

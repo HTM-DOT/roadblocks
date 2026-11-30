@@ -17,6 +17,7 @@ import {
   type LiveWsServerInfo,
   type SerializedBrick,
   type BlockScriptDoc,
+  type CustomSfxAsset,
   type StudioCameraPose,
 } from '../../server/types';
 import {
@@ -658,11 +659,13 @@ export class PlatformClient {
     bricks: SerializedBrick[];
     scripts?: BlockScriptDoc[];
     killPlaneY?: number;
+    customSfx?: CustomSfxAsset[];
     thumbCamera: StudioCameraPose;
     thumbDataUrl: string;
   }): Promise<PublishedPlaceRecord> {
     const cleanBricks = payload.bricks.slice(0, 12000);
     const cleanScripts = payload.scripts || [];
+    const cleanSfx = (payload.customSfx || []).slice(0, 32);
 
     if (this.isOnlineMode()) {
       if (!this.isOnline() || !this.currentUser) {
@@ -680,12 +683,13 @@ export class PlatformClient {
           tools: payload.tools,
           packedBricks,
           scripts: cleanScripts,
+          customSfx: cleanSfx,
           killPlaneY: payload.killPlaneY ?? -28,
           thumbCamera: payload.thumbCamera,
           thumbDataUrl: payload.thumbDataUrl,
         }),
       });
-      const full: PublishedPlaceRecord = { ...res.place, bricks: cleanBricks, scripts: cleanScripts };
+      const full: PublishedPlaceRecord = { ...res.place, bricks: cleanBricks, scripts: cleanScripts, customSfx: cleanSfx };
       this.fullPlaceCache.set(full.id, full);
       const summary: PublishedPlaceSummary = {
         id: full.id,
@@ -727,6 +731,7 @@ export class PlatformClient {
       bricks: cleanBricks,
       brickCount: cleanBricks.length,
       scripts: cleanScripts,
+      customSfx: cleanSfx,
       killPlaneY: payload.killPlaneY ?? -28,
       thumbCamera: payload.thumbCamera,
       thumbDataUrl: payload.thumbDataUrl,
@@ -763,6 +768,7 @@ export class PlatformClient {
       tools: draft.tools,
       bricks: draft.bricks || [],
       scripts: draft.scripts || [],
+      customSfx: draft.customSfx || [],
       killPlaneY: draft.killPlaneY ?? -28,
       thumbCamera: draft.thumbCamera,
       thumbDataUrl: draft.thumbDataUrl,

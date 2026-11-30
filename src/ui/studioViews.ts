@@ -19,9 +19,10 @@ import {
   type StudioTemplate,
 } from '../studio/studio';
 import { VisualBlockEditor } from '../studio/blockEditor';
+import { CustomSfxEditor } from '../studio/sfxEditor';
 import { AvatarViewport } from './avatarViewport';
 import { platformApi } from '../platform/api';
-import type { PublishedPlaceRecord } from '../../server/types';
+import type { PublishedPlaceRecord, CustomSfxAsset } from '../../server/types';
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -191,7 +192,7 @@ export interface StudioMountHandle {
   studio: RoadblocksStudioEngine;
   dispose: () => void;
   getDraftPlace: () => PublishedPlaceRecord;
-  setViewMode: (mode: '3d' | 'scripts' | 'split') => void;
+  setViewMode: (mode: '3d' | 'scripts' | 'sfx' | 'split') => void;
 }
 
 export function mountBloxStudioView(
@@ -206,7 +207,8 @@ export function mountBloxStudioView(
   let maxPlayers = existingPlace?.maxPlayers || 8;
   let tools: number[] = existingPlace?.tools ? [...existingPlace.tools] : [TOOL_SWORD, TOOL_ROCKET];
   let thumbDataUrl = existingPlace?.thumbDataUrl || '';
-  let viewMode: '3d' | 'scripts' | 'split' = '3d';
+  let viewMode: '3d' | 'scripts' | 'sfx' | 'split' = '3d';
+  let customSfxList: CustomSfxAsset[] = existingPlace?.customSfx ? [...existingPlace.customSfx] : [];
 
   container.innerHTML = `
     <div class="space-y-3">
@@ -217,6 +219,7 @@ export function mountBloxStudioView(
           <div class="inline-flex rounded border border-[#aeb7c4] overflow-hidden mr-1">
             <button data-vmode="3d" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-[#196ec7] text-white">3D World</button>
             <button data-vmode="scripts" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Scripts</button>
+            <button data-vmode="sfx" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Audio / SFX</button>
             <button data-vmode="split" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Split View</button>
           </div>
           ${(['select', 'place', 'paint', 'resize', 'boxfill', 'delete'] as StudioTool[]).map((t) => `
@@ -289,6 +292,11 @@ export function mountBloxStudioView(
         <!-- Visual Block Scripting Pane -->
         <section id="st-scripts-pane" class="hidden lg:col-span-12 rbx-panel overflow-hidden">
           <div id="st-blocks-host" class="min-h-[520px]"></div>
+        </section>
+
+        <!-- Custom Audio / SFX Studio Pane -->
+        <section id="st-sfx-pane" class="hidden lg:col-span-12 rbx-panel overflow-hidden">
+          <div id="st-sfx-host" class="min-h-[540px]"></div>
         </section>
 
         <!-- Right 3 Cols: Selected Brick Inspector + Place Config -->
@@ -364,8 +372,10 @@ export function mountBloxStudioView(
   const leftPane = container.querySelector('#st-left-pane') as HTMLElement;
   const pane3d = container.querySelector('#st-3d-pane') as HTMLElement;
   const paneScripts = container.querySelector('#st-scripts-pane') as HTMLElement;
+  const paneSfx = container.querySelector('#st-sfx-pane') as HTMLElement;
   const rightPane = container.querySelector('#st-right-pane') as HTMLElement;
   const blocksHost = container.querySelector('#st-blocks-host') as HTMLElement;
+  const sfxHost = container.querySelector('#st-sfx-host') as HTMLElement;
 
   let blockEditor: VisualBlockEditor | null = null;
 
@@ -453,7 +463,16 @@ export function mountBloxStudioView(
     getBrickTags: () => studio.getNamedTags(),
   });
 
-  const setViewMode = (mode: '3d' | 'scripts' | 'split') => {
+  const sfxEditor = new CustomSfxEditor(
+    sfxHost,
+    customSfxList,
+    (next) => {
+      customSfxList = next;
+    },
+    cb.onToast
+  );
+
+  const setViewMode = (mode: '3d' | 'scripts' | 'sfx' | 'split') => {
     viewMode = mode;
     container.querySelectorAll<HTMLButtonElement>('[data-vmode]').forEach((b) => {
       const active = b.dataset.vmode === viewMode;
@@ -467,16 +486,26 @@ export function mountBloxStudioView(
       pane3d.className = 'lg:col-span-7 rbx-panel overflow-hidden flex flex-col';
       rightPane.classList.remove('hidden');
       paneScripts.classList.add('hidden');
+      paneSfx.classList.add('hidden');
     } else if (viewMode === 'scripts') {
       leftPane.classList.add('hidden');
       pane3d.classList.add('hidden');
       rightPane.classList.add('hidden');
+      paneSfx.classList.add('hidden');
       paneScripts.classList.remove('hidden');
       paneScripts.className = 'lg:col-span-12 rbx-panel overflow-hidden';
       blockEditor?.render();
+    } else if (viewMode === 'sfx') {
+      leftPane.classList.add('hidden');
+      pane3d.classList.add('hidden');
+      rightPane.classList.add('hidden');
+      paneScripts.classList.add('hidden');
+      paneSfx.classList.remove('hidden');
+      paneSfx.className = 'lg:col-span-12 rbx-panel overflow-hidden';
     } else {
       leftPane.classList.add('hidden');
       rightPane.classList.add('hidden');
+      paneSfx.classList.add('hidden');
       pane3d.classList.remove('hidden');
       pane3d.className = 'lg:col-span-6 rbx-panel overflow-hidden flex flex-col';
       paneScripts.classList.remove('hidden');
@@ -487,7 +516,7 @@ export function mountBloxStudioView(
   };
 
   container.querySelectorAll<HTMLButtonElement>('[data-vmode]').forEach((b) => {
-    b.addEventListener('click', () => setViewMode(b.dataset.vmode as '3d' | 'scripts' | 'split'));
+    b.addEventListener('click', () => setViewMode(b.dataset.vmode as '3d' | 'scripts' | 'sfx' | 'split'));
   });
 
   const readConfig = () => {
@@ -518,6 +547,7 @@ export function mountBloxStudioView(
       bricks: studio.bricks.map((b) => ({ ...b })),
       brickCount: studio.bricks.length,
       scripts: JSON.parse(JSON.stringify(studio.scripts)),
+      customSfx: sfxEditor.getAssets(),
       killPlaneY: studio.killPlaneY,
       thumbCamera: studio.thumbCamera,
       thumbDataUrl,
@@ -612,6 +642,7 @@ export function mountBloxStudioView(
         tools: draft.tools,
         bricks: draft.bricks || [],
         scripts: draft.scripts,
+        customSfx: draft.customSfx,
         killPlaneY: draft.killPlaneY,
         thumbCamera: draft.thumbCamera,
         thumbDataUrl: draft.thumbDataUrl,
@@ -625,7 +656,10 @@ export function mountBloxStudioView(
 
   return {
     studio,
-    dispose: () => studio.dispose(),
+    dispose: () => {
+      sfxEditor.dispose();
+      studio.dispose();
+    },
     getDraftPlace,
     setViewMode,
   };

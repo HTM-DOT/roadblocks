@@ -450,6 +450,7 @@ export async function startServer(
       brickCount: packed.rows.length,
       packedBricks: packed,
       scripts: Array.isArray(body.scripts) ? body.scripts.slice(0, 24) : [],
+      customSfx: Array.isArray(body.customSfx) ? body.customSfx.slice(0, 32) : [],
       killPlaneY: typeof body.killPlaneY === 'number' ? body.killPlaneY : -28,
       thumbCamera: body.thumbCamera && Array.isArray(body.thumbCamera.eye)
         ? body.thumbCamera

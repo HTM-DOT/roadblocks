@@ -189,7 +189,7 @@ export class InPageGameClient implements HudBridge {
       localName: platformApi.getActiveUsername(),
       localAvatar: platformApi.getActiveAvatar(),
       localCustomTShirt: platformApi.getActiveCustomTShirtPixels(),
-      customPlace: req.customPlace ? { title: req.customPlace.title, bricks: req.customPlace.bricks || [], tools: req.customPlace.tools, scripts: req.customPlace.scripts, killPlaneY: req.customPlace.killPlaneY } : undefined,
+      customPlace: req.customPlace ? { title: req.customPlace.title, bricks: req.customPlace.bricks || [], tools: req.customPlace.tools, scripts: req.customPlace.scripts, customSfx: req.customPlace.customSfx, killPlaneY: req.customPlace.killPlaneY } : undefined,
       onScriptLog: (line) => this.appendScriptLog(line),
       qualityScale: prof.settings.qualityScale,
       volume: prof.settings.volume,

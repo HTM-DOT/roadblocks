@@ -63,6 +63,36 @@ export interface BlockScriptDoc {
   stacks: BlockNode[][];
 }
 
+export interface CustomSfxNote {
+  pitch: number;    // MIDI note 0..127
+  start: number;    // seconds
+  duration: number; // seconds
+  velocity: number; // 0..1
+  channel: number;  // 0..15 (9 = percussion)
+  track: number;
+}
+
+export interface CustomSfxAsset {
+  id: string;
+  name: string;
+  kind: 'wave' | 'midi';
+  wave: number[];         // 64 samples in [-1, 1]
+  pitchCurve: number[];   // 32 points in [-24, +24] semitones
+  ampCurve: number[];     // 32 points in [0, 1]
+  baseFreq: number;       // Hz
+  duration: number;       // seconds
+  noiseMix: number;       // 0..1
+  filterHz: number;       // lowpass Hz
+  volume: number;         // 0..1
+  midiNotes?: CustomSfxNote[];
+  midiBpm?: number;
+  midiSpeed?: number;
+  midiTrimStart?: number;
+  midiTrimEnd?: number;
+  midiMutedTracks?: number[];
+  midiTimbre?: 'custom' | 'chiptune' | 'synth' | 'bell' | 'piano';
+}
+
 export interface PublishedPlaceSummary {
   id: string;
   creatorId: string;
@@ -96,6 +126,7 @@ export interface PublishedPlaceRecord {
   packedBricks?: PackedPlaceBricks;
   bricks?: SerializedBrick[]; // legacy compatibility when small
   scripts?: BlockScriptDoc[];
+  customSfx?: CustomSfxAsset[];
   killPlaneY?: number;
   thumbCamera: StudioCameraPose;
   thumbDataUrl: string;

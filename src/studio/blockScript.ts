@@ -135,6 +135,7 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 'ui_banner',          category: 'ui', shape: 'stack', label: 'Show Banner', fields: [{ name: 'text', kind: 'text', default: 'Door Opened!', socket: true }] },
   { op: 'ui_chat',            category: 'ui', shape: 'stack', label: 'Send System Chat', fields: [{ name: 'text', kind: 'text', default: 'Welcome!', socket: true }] },
   { op: 'ui_sound',           category: 'ui', shape: 'stack', label: 'Play Sound', fields: [{ name: 'sound', kind: 'select', default: 'Chime', options: SOUNDS_OPT }] },
+  { op: 'ui_custom_sfx',      category: 'ui', shape: 'stack', label: 'Play Custom SFX', fields: [{ name: 'name', kind: 'text', default: 'Coin Pickup', socket: true }] },
   { op: 'ui_hud_stat',        category: 'ui', shape: 'stack', label: 'Set HUD Stat', fields: [{ name: 'label', kind: 'text', default: 'Score' }, { name: 'val', label: 'to', kind: 'text', default: '0', socket: true }] },
   { op: 'ui_round_timer',     category: 'ui', shape: 'stack', label: 'Set Round Timer', fields: [{ name: 'sec', kind: 'number', default: 60, socket: true }] },
   { op: 'ui_end_round',       category: 'ui', shape: 'stack', label: 'End Round Winner', fields: [{ name: 'text', kind: 'text', default: 'Round Complete!', socket: true }] },
