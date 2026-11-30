@@ -3,6 +3,7 @@
 // official accounts (Roadblocks, Klautthe, Jemni), and zero fake seeded data.
 
 import type { AvatarConfig } from '../src/engine/avatar';
+import type { DailyQuestState } from '../src/platform/quests';
 
 export interface SerializedBrick {
   x: number;
@@ -165,6 +166,33 @@ export interface UserStats {
   recentlyPlayed: string[];
 }
 
+export interface SavedOutfitRecord {
+  id: string;
+  name: string;
+  avatar: AvatarConfig;
+  customTShirtId: string | null;
+  createdAt: number;
+}
+
+export interface PrivateMessageRecord {
+  id: string;
+  fromUserId: string;
+  fromUsername: string;
+  toUserId: string;
+  toUsername: string;
+  subject: string;
+  body: string;
+  read: boolean;
+  createdAt: number;
+}
+
+export interface GlobalLeaderboardsResponse {
+  topWins: Array<{ username: string; value: number; avatar: AvatarConfig; customTShirtPixels?: number[] | null }>;
+  topKos: Array<{ username: string; value: number; avatar: AvatarConfig; customTShirtPixels?: number[] | null }>;
+  topObby: Array<{ username: string; value: number; label: string; avatar: AvatarConfig; customTShirtPixels?: number[] | null }>;
+  topPlaces: Array<{ id: string; title: string; creatorName: string; visits: number; isOfficial: boolean }>;
+}
+
 export interface UserRecord {
   id: string;
   username: string;
@@ -174,6 +202,9 @@ export interface UserRecord {
   salt: string;
   createdAt: number;
   lastLoginDate: string; // YYYY-MM-DD UTC
+  loginStreak?: number;
+  dailyQuests?: DailyQuestState;
+  savedOutfits?: SavedOutfitRecord[];
   tix: number;
   roadbux: number;
   bio: string;
@@ -230,10 +261,12 @@ export interface FeedPostRecord {
 export interface NotificationRecord {
   id: string;
   userId: string;
-  type: 'friend_request' | 'friend_accept' | 'sale' | 'badge' | 'stipend';
+  type: 'friend_request' | 'friend_accept' | 'sale' | 'badge' | 'stipend' | 'message' | 'quest';
   text: string;
   read: boolean;
   createdAt: number;
+  actorUsername?: string;
+  linkHash?: string;
 }
 
 export interface HighScoreRecord {
@@ -284,6 +317,7 @@ export interface DbStateSnapshot {
   itemComments: Record<string, ItemCommentRecord[]>;
   officialCounters: Record<string, { visits: number; likes: number; dislikes: number; favorites: number }>;
   catalogSales: Record<string, number>;
+  messages?: PrivateMessageRecord[];
 }
 
 export function packBricks(bricks: readonly SerializedBrick[]): PackedPlaceBricks {

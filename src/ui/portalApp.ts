@@ -46,6 +46,14 @@ import {
   type StudioMountHandle,
 } from './studioViews';
 import { renderPeopleDirectoryView, renderUserProfileView } from './socialViews';
+import {
+  renderDailyQuestsCardHtml,
+  wireDailyQuestsCard,
+  openTradeCurrencyModal,
+  renderSavedOutfitsPanelHtml,
+  renderMessagesView,
+  renderLeaderboardsView,
+} from './platformViews';
 import type { PublishedPlaceRecord, PublishedPlaceSummary, LiveWsServerInfo } from '../../server/types';
 
 type PortalPage =
@@ -60,7 +68,9 @@ type PortalPage =
   | 'people'
   | 'user-profile'
   | 'avatar'
-  | 'servers';
+  | 'servers'
+  | 'messages'
+  | 'leaderboards';
 
 type DetailTab = 'about' | 'servers' | 'leaderboard';
 type AvatarTab = 'colors' | 'faces' | 'hats' | 'tshirts';
@@ -81,6 +91,9 @@ export class BloxPortalApp {
   private activePlaceId: string = 'doomspire';
   private activeCatalogItemKey = '';
   private activeProfileUsername = '';
+  private messageComposeTo = '';
+  private mobileMenuOpen = false;
+  private globalSearchTimer = 0;
   private editingStudioPlace: PublishedPlaceRecord | undefined = undefined;
   private detailTab: DetailTab = 'about';
   private galleryIdx = 0;
@@ -182,6 +195,18 @@ export class BloxPortalApp {
     if (h.startsWith('user/')) { this.page = 'user-profile'; this.activeProfileUsername = decodeURIComponent(h.slice(5)); return; }
     if (h === 'avatar') { this.page = 'avatar'; return; }
     if (h === 'servers') { this.page = 'servers'; return; }
+    if (h === 'leaderboards') { this.page = 'leaderboards'; return; }
+    if (h === 'messages' || h.startsWith('messages?')) {
+      this.page = 'messages';
+      const qIdx = h.indexOf('?');
+      if (qIdx >= 0) {
+        const sp = new URLSearchParams(h.slice(qIdx + 1));
+        this.messageComposeTo = sp.get('to') || '';
+      } else {
+        this.messageComposeTo = '';
+      }
+      return;
+    }
   }
 
   private buildShell(): void {
@@ -326,6 +351,14 @@ export class BloxPortalApp {
   }
 
   private renderTopbar(): void {
+    const activeEl = document.activeElement as HTMLInputElement | null;
+    if (activeEl && (activeEl.id === 'nav-global-search' || activeEl.id === 'nav-mobile-search')) {
+      const tixEl = this.topbarEl.querySelector('#nav-tix');
+      const buxEl = this.topbarEl.querySelector('#nav-bux');
+      if (tixEl) tixEl.textContent = `Tix: ${fmtNum(platformApi.getActiveTix())}`;
+      if (buxEl) buxEl.textContent = `R$: ${fmtNum(platformApi.getActiveRoadbux())}`;
+      return;
+    }
     const user = platformApi.currentUser;
     const uname = platformApi.getActiveUsername();
     const headshot = renderAvatarPortrait(platformApi.getActiveAvatar(), 'bust', platformApi.getActiveCustomTShirtPixels());
@@ -334,6 +367,7 @@ export class BloxPortalApp {
     const isOffline = platformApi.isOfflineMode();
     const pendingFr = isOffline ? 0 : platformApi.friendsData.incoming.length;
     const unreadNtf = isOffline ? 0 : platformApi.unreadNotifications;
+    const unreadMsg = isOffline ? 0 : (user?.unreadMessages || 0);
 
     this.topbarEl.className = isOffline ? 'rbx-topbar-offline sticky top-0 z-30' : 'rbx-topbar sticky top-0 z-30';
     document.body.dataset.appMode = platformApi.appMode;
@@ -360,15 +394,22 @@ export class BloxPortalApp {
               <span class="font-black text-white text-sm tracking-wider">ROADBLOCKS</span>
             </span>
           </button>
-          <nav class="flex items-center gap-0.5 overflow-x-auto">
+          <button id="nav-mobile-toggle" type="button" aria-label="Menu" class="md:hidden bg-white/15 hover:bg-white/25 border border-white/25 rounded px-2 py-1 text-white text-xs font-black cursor-pointer">&#9776;</button>
+          <nav class="hidden md:flex items-center gap-0.5 overflow-x-auto">
             ${navBtn('home', 'Home')}
             ${navBtn('games', 'Games')}
             ${navBtn('catalog', isOffline ? 'Catalog (Local)' : 'Catalog')}
             ${navBtn('create', isOffline ? 'Create (Local)' : 'Create')}
             ${!isOffline ? navBtn('people', 'People', pendingFr) : ''}
+            ${navBtn('leaderboards', 'Ranks')}
             ${navBtn('avatar', 'Avatar')}
             ${navBtn('servers', isOffline ? 'LAN / Local' : 'Servers')}
           </nav>
+          <div class="relative hidden lg:block ml-1">
+            <input id="nav-global-search" type="search" placeholder="Search places, items, players..."
+              class="w-44 xl:w-52 bg-black/25 border border-white/25 rounded px-2.5 py-1 text-[11px] text-white placeholder-white/65 outline-none focus:bg-black/40 focus:border-[#7dd3fc]" />
+            <div id="nav-search-results" class="hidden absolute left-0 top-full mt-1 w-72 bg-white text-[#16202c] border-2 border-[#134a8a] rounded shadow-2xl z-50 max-h-80 overflow-y-auto text-xs"></div>
+          </div>
         </div>
 
         <div class="flex items-center gap-1.5 shrink-0">
@@ -386,16 +427,19 @@ export class BloxPortalApp {
           }
 
           ${!isOffline && user ? `
+            <button id="nav-msg-btn" type="button" title="Private Messages" class="relative ${pillBg} hover:bg-[#11407a] border border-white/20 rounded px-2 py-1 text-xs text-white cursor-pointer">
+              &#9993;${unreadMsg > 0 ? `<span class="ml-1 px-1 rounded-full bg-[#e03a2a] text-[10px] font-bold">${unreadMsg}</span>` : ''}
+            </button>
             <button id="nav-ntf-btn" type="button" title="Notifications" class="relative ${pillBg} hover:bg-[#11407a] border border-white/20 rounded px-2 py-1 text-xs text-white cursor-pointer">
               &#128276;${unreadNtf > 0 ? `<span class="ml-1 px-1 rounded-full bg-[#e03a2a] text-[10px] font-bold">${unreadNtf}</span>` : ''}
             </button>
           ` : ''}
 
-          <div class="flex items-center gap-1.5 ${pillBg} border border-white/20 rounded px-2 py-1 text-[11px] font-bold text-white">
+          <button id="nav-currency-btn" type="button" title="Open Trade Currency (Tix <-> R$)" class="flex items-center gap-1.5 ${pillBg} hover:bg-[#11407a] border border-white/20 rounded px-2 py-1 text-[11px] font-bold text-white cursor-pointer">
             <span class="text-[#ffdf33] tabular-nums" id="nav-tix">Tix: ${fmtNum(tix)}</span>
             <span class="text-white/30">|</span>
             <span class="text-[#5ee872] tabular-nums" id="nav-bux">R$: ${fmtNum(bux)}</span>
-          </div>
+          </button>
 
           ${isOffline
             ? `<div class="flex items-center gap-1.5 ${pillBg} border border-white/20 rounded pl-1 pr-2 py-0.5">
@@ -415,9 +459,85 @@ export class BloxPortalApp {
           }
         </div>
       </div>
+      ${this.mobileMenuOpen ? `
+        <div id="nav-mobile-drawer" class="md:hidden bg-[#0f294a] border-t border-white/15 px-4 py-2.5 space-y-2 text-xs">
+          <div class="relative">
+            <input id="nav-mobile-search" type="search" placeholder="Search places, items, players..."
+              class="w-full bg-black/30 border border-white/25 rounded px-2.5 py-1.5 text-xs text-white placeholder-white/65 outline-none focus:border-[#7dd3fc]" />
+            <div id="nav-mobile-search-results" class="hidden mt-1 w-full bg-white text-[#16202c] border-2 border-[#134a8a] rounded shadow-xl max-h-64 overflow-y-auto text-xs"></div>
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            ${navBtn('home', 'Home')}
+            ${navBtn('games', 'Games')}
+            ${navBtn('catalog', isOffline ? 'Catalog (Local)' : 'Catalog')}
+            ${navBtn('create', isOffline ? 'Create (Local)' : 'Create')}
+            ${!isOffline ? navBtn('people', 'People', pendingFr) : ''}
+            ${!isOffline && user ? navBtn('messages', 'Messages', unreadMsg) : ''}
+            ${navBtn('leaderboards', 'Ranks')}
+            ${navBtn('avatar', 'Avatar')}
+            ${navBtn('servers', isOffline ? 'LAN / Local' : 'Servers')}
+          </div>
+        </div>
+      ` : ''}
     `;
 
     this.topbarEl.querySelector('#nav-brand')?.addEventListener('click', () => this.navigate('home'));
+    this.topbarEl.querySelector('#nav-mobile-toggle')?.addEventListener('click', () => {
+      this.mobileMenuOpen = !this.mobileMenuOpen;
+      this.renderTopbar();
+    });
+    this.topbarEl.querySelector('#nav-msg-btn')?.addEventListener('click', () => {
+      this.messageComposeTo = '';
+      this.navigate('messages');
+    });
+    this.topbarEl.querySelector('#nav-currency-btn')?.addEventListener('click', () => {
+      if (!isOffline && !user) { this.openAuthModal(); return; }
+      openTradeCurrencyModal(this.modalHostEl, () => { this.renderTopbar(); if (this.page === 'home') this.renderPage(); }, (m) => this.showToast(m));
+    });
+    const bindSearchBox = (inputEl: HTMLInputElement | null, resultsEl: HTMLElement | null) => {
+      if (!inputEl || !resultsEl) return;
+      inputEl.addEventListener('input', () => {
+        window.clearTimeout(this.globalSearchTimer);
+        const q = inputEl.value.trim();
+        if (!q) { resultsEl.classList.add('hidden'); resultsEl.innerHTML = ''; return; }
+        this.globalSearchTimer = window.setTimeout(async () => {
+          try {
+            const res = await platformApi.searchGlobal(q);
+            const total = res.places.length + res.users.length + res.catalog.length;
+            if (total === 0) {
+              resultsEl.innerHTML = `<div class="p-3 text-[#556375] text-center">No matches for "${esc(q)}".</div>`;
+            } else {
+              resultsEl.innerHTML = `
+                ${res.places.length ? `<div class="px-2.5 py-1 bg-[#eef2f6] font-extrabold text-[10px] uppercase text-[#134a8a]">Places</div>` + res.places.map((p) => `<button data-gs-place="${esc(p.id)}" type="button" class="w-full text-left px-3 py-1.5 hover:bg-[#eff6ff] flex justify-between cursor-pointer"><span class="font-bold truncate">${esc(p.title)}</span><span class="text-[10px] text-[#556375] ml-2">${esc(p.genre)}</span></button>`).join('') : ''}
+                ${res.users.length ? `<div class="px-2.5 py-1 bg-[#eef2f6] font-extrabold text-[10px] uppercase text-[#134a8a]">Players</div>` + res.users.map((u) => `<button data-gs-user="${esc(u.username)}" type="button" class="w-full text-left px-3 py-1.5 hover:bg-[#eff6ff] font-bold cursor-pointer">${esc(u.username)}</button>`).join('') : ''}
+                ${res.catalog.length ? `<div class="px-2.5 py-1 bg-[#eef2f6] font-extrabold text-[10px] uppercase text-[#134a8a]">Catalog</div>` + res.catalog.map((c) => `<button data-gs-item="${esc(c.key)}" type="button" class="w-full text-left px-3 py-1.5 hover:bg-[#eff6ff] flex justify-between cursor-pointer"><span class="font-bold truncate">${esc(c.name)}</span><span class="text-[10px] text-[#9a6700]">${c.price === 0 ? 'Free' : c.price + ' Tix'}</span></button>`).join('') : ''}
+              `;
+              const pick = (fn: () => void) => (ev: MouseEvent) => {
+                ev.preventDefault();
+                resultsEl.classList.add('hidden');
+                inputEl.value = '';
+                this.mobileMenuOpen = false;
+                inputEl.blur();
+                fn();
+              };
+              resultsEl.querySelectorAll<HTMLButtonElement>('[data-gs-place]').forEach((b) => b.addEventListener('mousedown', pick(() => this.navigate('game-detail', { placeId: b.dataset.gsPlace! }))));
+              resultsEl.querySelectorAll<HTMLButtonElement>('[data-gs-user]').forEach((b) => b.addEventListener('mousedown', pick(() => this.navigate('user-profile', { username: b.dataset.gsUser! }))));
+              resultsEl.querySelectorAll<HTMLButtonElement>('[data-gs-item]').forEach((b) => b.addEventListener('mousedown', pick(() => this.navigate('catalog-item', { itemKey: b.dataset.gsItem! }))));
+            }
+            resultsEl.classList.remove('hidden');
+          } catch { resultsEl.classList.add('hidden'); }
+        }, 180);
+      });
+      inputEl.addEventListener('blur', () => { resultsEl.classList.add('hidden'); });
+    };
+    bindSearchBox(
+      this.topbarEl.querySelector('#nav-global-search') as HTMLInputElement | null,
+      this.topbarEl.querySelector('#nav-search-results') as HTMLElement | null
+    );
+    bindSearchBox(
+      this.topbarEl.querySelector('#nav-mobile-search') as HTMLInputElement | null,
+      this.topbarEl.querySelector('#nav-mobile-search-results') as HTMLElement | null
+    );
     this.topbarEl.querySelector('#nav-conn-pill')?.addEventListener('click', () => this.openConnectionModal());
     this.topbarEl.querySelector('#nav-switch-mode')?.addEventListener('click', () => platformApi.openModeChooser());
     this.topbarEl.querySelector('#nav-go-online')?.addEventListener('click', async () => {
@@ -436,7 +556,7 @@ export class BloxPortalApp {
     this.topbarEl.querySelector('#nav-auth-btn')?.addEventListener('click', () => this.openAuthModal());
     this.topbarEl.querySelector('#nav-ntf-btn')?.addEventListener('click', () => this.openNotificationsModal());
     this.topbarEl.querySelectorAll<HTMLButtonElement>('[data-nav]').forEach((b) => {
-      b.addEventListener('click', () => this.navigate(b.dataset.nav as PortalPage));
+      b.addEventListener('click', () => { this.mobileMenuOpen = false; const p = b.dataset.nav as PortalPage; if (p === 'messages') this.messageComposeTo = ''; this.navigate(p); });
     });
   }
 
@@ -498,6 +618,10 @@ export class BloxPortalApp {
       renderPeopleDirectoryView(this.mainEl, '', this.socialCallbacks());
     } else if (this.page === 'user-profile') {
       renderUserProfileView(this.mainEl, this.activeProfileUsername, this.socialCallbacks());
+    } else if (this.page === 'messages') {
+      renderMessagesView(this.mainEl, this.messageComposeTo, this.platformCallbacks());
+    } else if (this.page === 'leaderboards') {
+      renderLeaderboardsView(this.mainEl, this.platformCallbacks());
     } else if (this.page === 'avatar') {
       this.renderAvatarPage();
     } else {
@@ -531,8 +655,22 @@ export class BloxPortalApp {
     };
   }
 
+  private platformCallbacks() {
+    return {
+      onOpenUser: (username: string) => this.navigate('user-profile', { username }),
+      onOpenPlace: (placeId: string) => this.navigate('game-detail', { placeId, detailTab: 'about' }),
+      onToast: (m: string) => this.showToast(m),
+      onRequireAuth: () => this.openAuthModal(),
+      onRefreshTopbar: () => this.renderTopbar(),
+    };
+  }
+
   private socialCallbacks() {
     return {
+      onOpenMessages: (toUsername: string) => {
+        this.messageComposeTo = toUsername;
+        this.navigate('messages');
+      },
       onOpenUser: (username: string) => this.navigate('user-profile', { username }),
       onOpenPlace: (placeId: string) => this.navigate('game-detail', { placeId }),
       onOpenCatalogItem: (itemKey: string) => this.navigate('catalog-item', { itemKey }),
@@ -618,16 +756,24 @@ export class BloxPortalApp {
     const recentIds = (stats.recentlyPlayed || ['crossroads', 'doomspire', 'sfoth']).slice(0, 4);
     const liveServers = this.getUnifiedServers();
     const isOffline = platformApi.isOfflineMode();
+    if (isOffline) {
+      const b = store.claimOfflineDailyBonus();
+      if (b.awarded) this.showToast(`Day ${b.streak} Login Bonus: +${b.bonusTix} Tix!`);
+    }
+    const quests = platformApi.getActiveDailyQuests();
+    const streak = platformApi.getActiveLoginStreak();
     const commPlaces = platformApi.getVisibleCommunityPlaces().slice(0, 3);
 
     this.mainEl.innerHTML = `
       <div class="space-y-5">
         ${platformApi.dailyStipendBanner ? `
           <div class="bg-[#fef9c3] border border-[#eab308] text-[#854d0e] rounded px-4 py-2.5 text-xs font-extrabold flex items-center justify-between">
-            <span>&#127881; Daily Login Bonus Claimed! You received +15 Tix for signing in to Roadblocks today!</span>
+            <span>&#127881; Day ${streak} Login Bonus Claimed! You received +${15 + Math.min(streak - 1, 6) * 5} Tix for signing in today!</span>
             <button id="home-dismiss-stipend" type="button" class="underline cursor-pointer">Dismiss</button>
           </div>
         ` : ''}
+
+        ${renderDailyQuestsCardHtml(quests, streak, isOffline)}
 
         <!-- Greeting Header + My Feed -->
         <section class="rbx-panel p-4 grid grid-cols-1 lg:grid-cols-12 gap-5 items-center">
@@ -766,6 +912,15 @@ export class BloxPortalApp {
       this.renderHomePage();
     });
     this.mainEl.querySelector('#home-avatar-box')?.addEventListener('click', () => this.navigate('avatar'));
+    wireDailyQuestsCard(
+      this.mainEl,
+      () => {
+        if (!isOffline && !user) { this.openAuthModal(); return; }
+        openTradeCurrencyModal(this.modalHostEl, () => { this.renderTopbar(); this.renderHomePage(); }, (m) => this.showToast(m));
+      },
+      () => { this.renderTopbar(); this.renderHomePage(); },
+      (m) => this.showToast(m)
+    );
     this.mainEl.querySelector('#home-play-xr')?.addEventListener('click', () => this.playBestServer('crossroads'));
     this.mainEl.querySelector('#home-open-studio')?.addEventListener('click', () => this.navigate('studio', { studioPlace: undefined }));
     this.mainEl.querySelector('#home-open-cat')?.addEventListener('click', () => this.navigate('catalog'));
@@ -820,6 +975,36 @@ export class BloxPortalApp {
       if (q && !p.title.toLowerCase().includes(q) && !p.creatorName.toLowerCase().includes(q)) return false;
       return true;
     });
+
+    const activePlayersOf = (pid: string) =>
+      this.getUnifiedServers().filter((s) => s.placeId === pid).reduce((acc, s) => acc + s.players.length, 0);
+    const visitsOfOfficial = (pid: PlaceId) =>
+      platformApi.isOnline() ? (platformApi.officialCounters[pid]?.visits || 0) : store.getPlaceVisits(pid);
+    const approvalOfOfficial = (pid: PlaceId) => {
+      if (platformApi.isOnline()) {
+        const c = platformApi.officialCounters[pid];
+        if (!c || (c.likes + c.dislikes) === 0) return -1;
+        return c.likes / (c.likes + c.dislikes);
+      }
+      const a = store.getApproval(pid);
+      return a.pct === null ? -1 : a.pct / 100;
+    };
+    if (this.sortBy === 'popular') {
+      officialList.sort((a, b) => visitsOfOfficial(b.id) - visitsOfOfficial(a.id));
+      communityList.sort((a, b) => b.visits - a.visits);
+    } else if (this.sortBy === 'active') {
+      officialList.sort((a, b) => activePlayersOf(b.id) - activePlayersOf(a.id));
+      communityList.sort((a, b) => activePlayersOf(b.id) - activePlayersOf(a.id));
+    } else if (this.sortBy === 'rated') {
+      officialList.sort((a, b) => approvalOfOfficial(b.id) - approvalOfOfficial(a.id));
+      communityList.sort((a, b) => {
+        const ra = (a.likes + a.dislikes) > 0 ? a.likes / (a.likes + a.dislikes) : -1;
+        const rb = (b.likes + b.dislikes) > 0 ? b.likes / (b.likes + b.dislikes) : -1;
+        return rb - ra;
+      });
+    } else if (this.sortBy === 'newest') {
+      communityList.sort((a, b) => b.updatedAt - a.updatedAt);
+    }
 
     this.mainEl.innerHTML = `
       <div class="space-y-4">
@@ -944,7 +1129,7 @@ export class BloxPortalApp {
     return `
       <article class="rbx-card overflow-hidden flex flex-col group cursor-pointer border-[#7aa9e0]" data-open-place="${esc(p.id)}">
         <div class="relative aspect-video bg-[#cdd6e0] overflow-hidden border-b border-[#c4ccd6]">
-          ${p.thumbDataUrl ? `<img src="${p.thumbDataUrl}" alt="${esc(p.title)}" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-xs font-bold text-[#526072]">Studio Place (${p.brickCount} bricks)</div>`}
+          ${p.thumbDataUrl ? `<img src="${esc(p.thumbDataUrl)}" alt="${esc(p.title)}" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-xs font-bold text-[#526072]">Studio Place (${p.brickCount} bricks)</div>`}
           <span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-[10px] font-bold bg-[#6b327c] text-white">${platformApi.isOfflineMode() ? 'Offline' : 'Community'} · ${p.genre}</span>
           <div class="absolute inset-0 bg-black/0 group-hover:bg-black/25 transition-colors flex items-center justify-center">
             <button data-quick-play="${esc(p.id)}" type="button" class="rbx-btn-play px-4 py-1.5 rounded text-xs opacity-0 group-hover:opacity-100">${platformApi.isOfflineMode() ? 'Play Offline' : 'Play Online'}</button>
@@ -1053,7 +1238,7 @@ export class BloxPortalApp {
         <section class="rbx-panel p-4 grid grid-cols-1 lg:grid-cols-12 gap-5">
           <div class="lg:col-span-7 space-y-2.5">
             <div class="relative aspect-video bg-[#cdd6e0] border border-[#b6bec9] rounded-xs overflow-hidden">
-              <img id="gd-hero-img" src="${heroImg}" alt="${esc(title)}" class="w-full h-full object-cover ${heroImg ? '' : 'opacity-0'}" />
+              <img id="gd-hero-img" src="${esc(heroImg)}" alt="${esc(title)}" class="w-full h-full object-cover ${heroImg ? '' : 'opacity-0'}" />
               ${official ? `<button id="gd-prev" type="button" class="absolute left-2 top-1/2 -translate-y-1/2 bg-black/60 text-white w-8 h-8 rounded-full font-bold cursor-pointer">&lsaquo;</button>
               <button id="gd-next" type="button" class="absolute right-2 top-1/2 -translate-y-1/2 bg-black/60 text-white w-8 h-8 rounded-full font-bold cursor-pointer">&rsaquo;</button>` : ''}
             </div>
@@ -1366,6 +1551,7 @@ export class BloxPortalApp {
                 ${CLASSIC_AVATAR_PRESETS.slice(0, 6).map((pr, i) => `<button data-preset="${i}" type="button" class="rbx-btn-grey px-2 py-1 rounded text-xs truncate">${esc(pr.name)}</button>`).join('')}
               </div>
             </div>
+            <div id="av-outfits-host" class="w-full">${renderSavedOutfitsPanelHtml(platformApi.getActiveOutfits())}</div>
           </div>
         </section>
 
@@ -1414,6 +1600,43 @@ export class BloxPortalApp {
       });
     });
 
+    const wireOutfits = () => {
+      const host = this.mainEl.querySelector('#av-outfits-host') as HTMLElement | null;
+      if (!host) return;
+      host.innerHTML = renderSavedOutfitsPanelHtml(platformApi.getActiveOutfits());
+      host.querySelector('#av-save-outfit-form')?.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        if (!platformApi.isOfflineMode() && !platformApi.currentUser) { this.openAuthModal(); return; }
+        const inp = host.querySelector('#av-outfit-name') as HTMLInputElement;
+        try {
+          const saved = await platformApi.saveCurrentOutfit(inp.value);
+          this.showToast(`Saved outfit "${saved.name}"!`);
+          wireOutfits();
+        } catch (err) {
+          this.showToast((err as Error).message);
+        }
+      });
+      host.querySelectorAll<HTMLButtonElement>('[data-wear-outfit]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const found = platformApi.getActiveOutfits().find((o) => o.id === btn.dataset.wearOutfit);
+          if (!found) return;
+          await applyAvatar({ ...found.avatar }, found.customTShirtId ?? null);
+          this.renderAvatarTabBody(applyAvatar);
+          this.showToast(`Equipped "${found.name}"!`);
+        });
+      });
+      host.querySelectorAll<HTMLButtonElement>('[data-del-outfit]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          try {
+            await platformApi.deleteSavedOutfit(btn.dataset.delOutfit!);
+            wireOutfits();
+          } catch (err) {
+            this.showToast((err as Error).message);
+          }
+        });
+      });
+    };
+    wireOutfits();
     this.renderAvatarTabBody(applyAvatar);
   }
 
@@ -1606,7 +1829,7 @@ export class BloxPortalApp {
             this.showToast(`Welcome, ${u}! +15 Daily Tix awarded!`);
           } else {
             const res = await platformApi.login(u, p);
-            this.showToast(res.dailyStipendAwarded ? `Welcome back, ${res.user.username}! +15 Daily Tix!` : `Signed in as ${res.user.username}`);
+            const st = Math.max(1, res.user.loginStreak || 1); const bonus = 15 + Math.min(st - 1, 6) * 5; this.showToast(res.dailyStipendAwarded ? `Welcome back, ${res.user.username}! Day ${st} Bonus: +${bonus} Tix!` : `Signed in as ${res.user.username}`);
           }
           this.modalHostEl.innerHTML = '';
           this.renderTopbar();
@@ -1675,7 +1898,7 @@ export class BloxPortalApp {
   private openNotificationsModal(): void {
     const list = platformApi.notifications;
     this.modalHostEl.innerHTML = `
-      <div class="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
+      <div id="nm-backdrop" class="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
         <div class="w-full max-w-md rbx-panel overflow-hidden text-xs">
           <div class="bg-[#18569c] text-white px-4 py-2.5 flex items-center justify-between font-bold text-sm">
             <span>Notifications (${list.length})</span>
@@ -1683,17 +1906,43 @@ export class BloxPortalApp {
           </div>
           <div class="p-4 space-y-2 max-h-72 overflow-y-auto">
             ${list.length === 0 ? `<div class="text-[#556375]">No notifications yet.</div>` : list.map((n) => `
-              <div class="rbx-subpanel p-2.5 ${n.read ? '' : 'border-[#196ec7] bg-[#eef5ff]'}">
+              <button data-ntf-link="${esc(n.linkHash || '')}" type="button" class="w-full text-left rbx-subpanel p-2.5 ${n.read ? '' : 'border-[#196ec7] bg-[#eef5ff]'} ${n.linkHash ? 'hover:border-[#196ec7] cursor-pointer' : ''}">
                 <div class="text-[#16202c] font-bold">${esc(n.text)}</div>
-                <div class="text-[10px] text-[#64748b] mt-0.5">${new Date(n.createdAt).toLocaleString()}</div>
-              </div>
+                <div class="text-[10px] text-[#64748b] mt-0.5 flex justify-between">
+                  <span>${new Date(n.createdAt).toLocaleString()}</span>
+                  ${n.linkHash ? `<span class="text-[#196ec7] font-bold">Open &raquo;</span>` : ''}
+                </div>
+              </button>
             `).join('')}
           </div>
         </div>
       </div>
     `;
-    platformApi.markNotificationsRead();
-    this.modalHostEl.querySelector('#nm-close')?.addEventListener('click', () => { this.modalHostEl.innerHTML = ''; });
+    platformApi.markNotificationsRead().catch(() => {});
+    const closeModal = () => {
+      window.removeEventListener('keydown', onEsc);
+      this.modalHostEl.innerHTML = '';
+    };
+    const onEsc = (ev: KeyboardEvent) => { if (ev.key === 'Escape') closeModal(); };
+    window.addEventListener('keydown', onEsc);
+    this.modalHostEl.querySelector('#nm-close')?.addEventListener('click', closeModal);
+    this.modalHostEl.querySelector('#nm-backdrop')?.addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) closeModal();
+    });
+    this.modalHostEl.querySelectorAll<HTMLButtonElement>('[data-ntf-link]').forEach((b) => {
+      const target = b.dataset.ntfLink;
+      if (!target) return;
+      b.addEventListener('click', () => {
+        closeModal();
+        if (window.location.hash === target) {
+          this.parseHashRoute();
+          this.renderTopbar();
+          this.renderPage();
+        } else {
+          window.location.hash = target;
+        }
+      });
+    });
   }
 
   private openHostModal(placeId: string): void {
@@ -1813,7 +2062,7 @@ export class BloxPortalApp {
             <span class="text-[11px] font-normal text-blue-100">Game Client</span>
           </div>
           <div class="p-5 flex flex-col items-center text-center gap-3.5">
-            ${thumb ? `<img src="${thumb}" alt="" class="w-56 aspect-video object-cover rounded-xs border border-[#aeb7c4]" />` : ''}
+            ${thumb ? `<img src="${esc(thumb)}" alt="" class="w-56 aspect-video object-cover rounded-xs border border-[#aeb7c4]" />` : ''}
             <div><div class="text-base font-extrabold text-[#16202c]">${esc(title)}</div><div class="text-xs text-[#556375]">${esc(serverLabel)}</div></div>
             <div class="flex items-center gap-2 text-xs font-bold text-[#134a8a]">
               <span class="inline-block w-4 h-4 border-2 border-[#196ec7] border-t-transparent rounded-full animate-spin"></span>

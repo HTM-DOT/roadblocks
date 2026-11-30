@@ -14,7 +14,14 @@ import {
   type UserPublicSummary,
   type PublishedPlaceRecord,
   type CustomCatalogItem,
+  type SavedOutfitRecord,
 } from './types';
+import {
+  DAILY_QUEST_DEFS,
+  MAX_SAVED_OUTFITS,
+  advanceDailyQuests,
+  computeCurrencyExchange,
+} from '../src/platform/quests';
 import {
   HAT_DEFS,
   FACE_DEFS,
@@ -22,7 +29,7 @@ import {
   BUNDLE_DEFS,
   sanitizeAvatar,
 } from '../src/engine/avatar';
-import { ALL_BADGES, PLACE_BY_ID } from '../src/platform/places';
+import { ALL_BADGES, PLACE_BY_ID, PLACES } from '../src/platform/places';
 
 const PORT = Number(process.env.PORT || 3000);
 const MAX_STUDIO_BRICKS = 12_000;
@@ -47,11 +54,17 @@ function sanitizeUserForSelf(user: UserRecord, repo: RoadblocksRepository) {
   const customPixels = user.customTShirtId
     ? repo.state.customCatalog[user.customTShirtId]?.pixels16 || null
     : null;
+  const dailyQuests = repo.ensureUserQuests(user);
+  const { unread: unreadMessages } = repo.getMessagesFor(user.id);
   return {
     id: user.id,
     username: user.username,
     isOfficial: !!user.isOfficial,
     createdAt: user.createdAt,
+    loginStreak: user.loginStreak || 1,
+    dailyQuests,
+    savedOutfits: user.savedOutfits || [],
+    unreadMessages,
     tix: user.tix,
     roadbux: user.roadbux,
     bio: user.bio,
@@ -92,37 +105,106 @@ function toPublicSummary(user: UserRecord, repo: RoadblocksRepository, hub: WsRo
 
 export async function startServer(
   port = PORT,
-  options?: { host?: string; attachWs?: boolean; inlineHtml?: string }
+  options?: { host?: string; attachWs?: boolean; inlineHtml?: string; disableRateLimit?: boolean }
 ) {
   const repo = await RoadblocksRepository.init();
   const app = express();
   app.use(express.json({ limit: '6mb' }));
 
+  const extraOrigins = (process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((x) => x.trim().toLowerCase())
+    .filter(Boolean);
+
+  const isAllowedOrigin = (origin: string | undefined): boolean => {
+    if (!origin) return false;
+    try {
+      const u = new URL(origin);
+      const h = u.hostname.toLowerCase();
+      if (extraOrigins.includes(origin.toLowerCase())) return true;
+      if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return true;
+      if (h.endsWith('.github.io') || h.endsWith('.hf.space') || h.endsWith('.pages.dev') || h.endsWith('.vercel.app') || h.endsWith('.neon.tech')) {
+        return u.protocol === 'https:';
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
+  if (process.env.TRUST_PROXY === '1') {
+    app.set('trust proxy', 1);
+  }
+
   app.use((req, res, next) => {
-    res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');
-    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    const origin = req.headers.origin;
+    if (origin && isAllowedOrigin(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Vary', 'Origin');
+    }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     if (req.method === 'OPTIONS') { res.sendStatus(204); return; }
     next();
   });
 
+  // Non-spoofable sliding-window rate limiter keyed by remote IP + authenticated userId
+  const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+  const rateLimit = (group: string, maxReq: number, windowMs: number) => {
+    return (req: Request, res: Response, next: () => void) => {
+      if (options?.disableRateLimit) { next(); return; }
+      const now = Date.now();
+      if (rateBuckets.size > 4000) {
+        for (const [k, b] of rateBuckets) if (b.resetAt <= now) rateBuckets.delete(k);
+      }
+      const ip = (process.env.TRUST_PROXY === '1' ? req.ip : req.socket.remoteAddress) || 'local';
+      const u = repo.getUserByToken(extractToken(req));
+      const key = u ? `${group}:u:${u.id}` : `${group}:ip:${ip}`;
+      const cur = rateBuckets.get(key);
+      if (!cur || cur.resetAt <= now) {
+        rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+        next();
+        return;
+      }
+      if (cur.count >= maxReq) {
+        res.status(429).json({ error: 'Too many requests. Please wait a moment and try again.' });
+        return;
+      }
+      cur.count++;
+      next();
+    };
+  };
+
   const httpServer = http.createServer(app);
   const hub = new WsRoomHub(options?.attachWs === false ? null : httpServer, repo);
   const authUser = (req: Request): UserRecord | null => repo.getUserByToken(extractToken(req));
 
-  // Keep state synchronized across serverless isolates when backed by Postgres
+  // Keep state synchronized across serverless isolates when backed by Postgres (serialized mutations)
+  let pgMutationQueue: Promise<void> = Promise.resolve();
   app.use('/api', async (req, res, next) => {
-    if (repo.storageKind === 'postgres') {
+    if (repo.storageKind !== 'postgres') { next(); return; }
+    const isMut = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
+    if (!isMut) {
+      await pgMutationQueue;
       await repo.reloadFromBackend();
-      if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') {
-        const origEnd = res.end.bind(res);
-        (res as any).end = (...args: any[]) => {
-          void repo.flushNow();
-          return origEnd(...args);
-        };
-      }
+      next();
+      return;
     }
+    let release!: () => void;
+    const prev = pgMutationQueue;
+    pgMutationQueue = new Promise<void>((r) => { release = r; });
+    await prev;
+    await repo.reloadFromBackend();
+    let finished = false;
+    res.once('finish', () => {
+      finished = true;
+      repo.flushNow().catch(() => {}).finally(() => release());
+    });
+    res.once('close', () => { if (!finished) release(); });
     next();
   });
 
@@ -140,7 +222,7 @@ export async function startServer(
   });
 
   // --- Auth ---
-  app.post('/api/auth/signup', (req, res) => {
+  app.post('/api/auth/signup', rateLimit('auth', 15, 60_000), (req, res) => {
     try {
       const { username, password, starterPreset } = req.body || {};
       const user = repo.createUser(String(username || ''), String(password || ''), Number(starterPreset) || 0);
@@ -152,7 +234,7 @@ export async function startServer(
     }
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', rateLimit('auth', 25, 60_000), (req, res) => {
     const { username, password } = req.body || {};
     const pw = String(password || '');
     const user = repo.findUserByUsername(String(username || ''));
@@ -219,9 +301,17 @@ export async function startServer(
     res.json({ user: sanitizeUserForSelf(user, repo) });
   });
 
-  app.post('/api/me/session-result', (req, res) => {
+  const lastSessionSubmit = new Map<string, number>();
+  app.post('/api/me/session-result', rateLimit('session', 4, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const nowMs = Date.now();
+    const prevSubmit = lastSessionSubmit.get(user.id) || 0;
+    if (!options?.disableRateLimit && nowMs - prevSubmit < 12_000) {
+      res.status(429).json({ error: 'Session results can only be submitted once every 12 seconds.' });
+      return;
+    }
+    lastSessionSubmit.set(user.id, nowMs);
     const { placeId, deltaKos = 0, deltaWins = 0, roundsPlayed = 1, sentChat = false, obbySec } = req.body || {};
     const kos = Math.max(0, Math.min(50, Number(deltaKos) || 0));
     const wins = Math.max(0, Math.min(10, Number(deltaWins) || 0));
@@ -234,6 +324,7 @@ export async function startServer(
     user.stats.totalKos += kos;
     user.stats.totalWins += wins;
     user.stats.roundsPlayed += rounds;
+    user.dailyQuests = advanceDailyQuests(user.dailyQuests, { rounds, kos, wins });
 
     const newBadges: string[] = [];
     const unlock = (bid: string) => {
@@ -326,7 +417,7 @@ export async function startServer(
     res.json({ friends, incoming, outgoing });
   });
 
-  app.post('/api/friends/request', (req, res) => {
+  app.post('/api/friends/request', rateLimit('social', 20, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
     const target = repo.findUserByUsername(String(req.body?.username || ''));
@@ -341,7 +432,7 @@ export async function startServer(
     if (existing) { res.json({ ok: true, status: existing.status, requestId: existing.id }); return; }
     const fr = { id: 'fr-' + crypto.randomBytes(5).toString('hex'), fromUserId: user.id, toUserId: target.id, status: 'pending' as const, createdAt: Date.now() };
     repo.state.friendships.push(fr);
-    const n = repo.addNotification(target.id, 'friend_request', `${user.username} sent you a Friend Request!`);
+    const n = repo.addNotification(target.id, 'friend_request', `${user.username} sent you a Friend Request!`, user.username, '#/people');
     hub.notifyUser(target.id, n);
     repo.scheduleSave();
     res.status(201).json({ ok: true, requestId: fr.id, status: 'pending' });
@@ -356,7 +447,7 @@ export async function startServer(
     const fr = repo.state.friendships[idx];
     if (action === 'accept') {
       fr.status = 'accepted';
-      const n = repo.addNotification(fr.fromUserId, 'friend_accept', `${user.username} accepted your Friend Request!`);
+      const n = repo.addNotification(fr.fromUserId, 'friend_accept', `${user.username} accepted your Friend Request!`, user.username, `#/user/${encodeURIComponent(user.username)}`);
       hub.notifyUser(fr.fromUserId, n);
     } else {
       repo.state.friendships.splice(idx, 1);
@@ -368,7 +459,7 @@ export async function startServer(
   // --- Feed & Notifications ---
   app.get('/api/feed', (_req, res) => res.json({ feed: repo.state.feed.slice(0, 30) }));
 
-  app.post('/api/feed', (req, res) => {
+  app.post('/api/feed', rateLimit('social', 20, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
     const text = String(req.body?.text || '').trim();
@@ -412,21 +503,42 @@ export async function startServer(
     res.json({ place: p });
   });
 
-  app.post('/api/places', (req, res) => {
+  app.post('/api/places', rateLimit('publish', 15, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to publish Places.' }); return; }
     const body = req.body || {};
 
     let packed = body.packedBricks && Array.isArray(body.packedBricks.rows) ? body.packedBricks : null;
-    if (!packed && Array.isArray(body.bricks)) {
-      packed = packBricks(body.bricks.slice(0, MAX_STUDIO_BRICKS));
+    if (packed) {
+      const cleanTags = Array.isArray(packed.tags)
+        ? packed.tags.slice(0, 1024).map((t: unknown) => String(t || '').trim().slice(0, 32))
+        : [];
+      const cleanPrompts = Array.isArray(packed.prompts)
+        ? packed.prompts.slice(0, 1024).map((p: unknown) => String(p || '').trim().slice(0, 48))
+        : undefined;
+      const cleanRows = packed.rows
+        .slice(0, MAX_STUDIO_BRICKS)
+        .filter((r: unknown): r is number[] =>
+          Array.isArray(r) &&
+          r.length >= 16 && r.length <= 19 &&
+          r.every((v) => typeof v === 'number' && Number.isFinite(v)) &&
+          r[3] > 0 && r[4] > 0 && r[5] > 0
+        )
+        .map((r: number[]) => r.slice(0, 19));
+      packed = cleanPrompts
+        ? { v: 1 as const, tags: cleanTags, prompts: cleanPrompts, rows: cleanRows }
+        : { v: 1 as const, tags: cleanTags, rows: cleanRows };
+    } else if (Array.isArray(body.bricks)) {
+      const cleanBricks = body.bricks.slice(0, MAX_STUDIO_BRICKS).filter((b: any) =>
+        b && Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.z) &&
+        Number.isFinite(b.sx) && Number.isFinite(b.sy) && Number.isFinite(b.sz) &&
+        b.sx > 0 && b.sy > 0 && b.sz > 0
+      );
+      packed = packBricks(cleanBricks);
     }
     if (!packed || packed.rows.length === 0) {
-      res.status(400).json({ error: 'Place must contain at least 1 brick.' });
+      res.status(400).json({ error: 'Place must contain at least 1 valid brick.' });
       return;
-    }
-    if (packed.rows.length > MAX_STUDIO_BRICKS) {
-      packed.rows = packed.rows.slice(0, MAX_STUDIO_BRICKS);
     }
 
     const existingId = typeof body.id === 'string' && body.id.startsWith('comm-') ? body.id : null;
@@ -449,15 +561,22 @@ export async function startServer(
       tools: Array.isArray(body.tools) ? body.tools.slice(0, 3).map(Number) : [1],
       brickCount: packed.rows.length,
       packedBricks: packed,
-      scripts: Array.isArray(body.scripts) ? body.scripts.slice(0, 24) : [],
+      scripts: Array.isArray(body.scripts)
+        ? body.scripts.slice(0, 24).filter((sc: any) => sc && typeof sc.id === 'string' && typeof sc.name === 'string' && Array.isArray(sc.stacks))
+        : [],
       customSfx: Array.isArray(body.customSfx) ? body.customSfx.slice(0, 32) : [],
-      killPlaneY: typeof body.killPlaneY === 'number' ? body.killPlaneY : -28,
-      thumbCamera: body.thumbCamera && Array.isArray(body.thumbCamera.eye)
-        ? body.thumbCamera
+      killPlaneY: typeof body.killPlaneY === 'number' && Number.isFinite(body.killPlaneY) ? Math.max(-256, Math.min(256, body.killPlaneY)) : -28,
+      thumbCamera: body.thumbCamera &&
+        Array.isArray(body.thumbCamera.eye) && body.thumbCamera.eye.length === 3 && body.thumbCamera.eye.every((v: unknown) => typeof v === 'number' && Number.isFinite(v)) &&
+        Array.isArray(body.thumbCamera.target) && body.thumbCamera.target.length === 3 && body.thumbCamera.target.every((v: unknown) => typeof v === 'number' && Number.isFinite(v))
+        ? { eye: [body.thumbCamera.eye[0], body.thumbCamera.eye[1], body.thumbCamera.eye[2]], target: [body.thumbCamera.target[0], body.thumbCamera.target[1], body.thumbCamera.target[2]] }
         : { eye: [28, 18, 28], target: [0, 4, 0] },
-      thumbDataUrl: typeof body.thumbDataUrl === 'string' && body.thumbDataUrl.startsWith('data:image/')
-        ? body.thumbDataUrl.slice(0, 240_000)
-        : (existing?.thumbDataUrl || ''),
+      thumbDataUrl: (() => {
+        const re = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+        if (typeof body.thumbDataUrl === 'string' && body.thumbDataUrl.length <= 240_000 && re.test(body.thumbDataUrl)) return body.thumbDataUrl;
+        if (typeof existing?.thumbDataUrl === 'string' && existing.thumbDataUrl.length <= 240_000 && re.test(existing.thumbDataUrl)) return existing.thumbDataUrl;
+        return '';
+      })(),
       visits: existing?.visits || 0,
       likes: existing?.likes || 0,
       dislikes: existing?.dislikes || 0,
@@ -535,7 +654,7 @@ export async function startServer(
     });
   });
 
-  app.post('/api/places/:id/guestbook', (req, res) => {
+  app.post('/api/places/:id/guestbook', rateLimit('social', 20, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to post comments.' }); return; }
     const text = String(req.body?.text || '').trim();
@@ -552,7 +671,7 @@ export async function startServer(
     });
   });
 
-  app.post('/api/catalog/tshirt', (req, res) => {
+  app.post('/api/catalog/tshirt', rateLimit('publish', 10, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to publish T-Shirts.' }); return; }
     const { name, description, priceTix, pixels16 } = req.body || {};
@@ -584,7 +703,7 @@ export async function startServer(
     res.status(201).json({ item, user: sanitizeUserForSelf(user, repo) });
   });
 
-  app.post('/api/catalog/buy', (req, res) => {
+  app.post('/api/catalog/buy', rateLimit('economy', 30, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to purchase items.' }); return; }
     const { kind, itemId, currency = 'tix' } = req.body || {};
@@ -678,7 +797,7 @@ export async function startServer(
     res.json({ comments: repo.state.itemComments[req.params.id] || [] });
   });
 
-  app.post('/api/catalog/:id/comments', (req, res) => {
+  app.post('/api/catalog/:id/comments', rateLimit('social', 20, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to comment.' }); return; }
     const text = String(req.body?.text || '').trim();
@@ -688,6 +807,243 @@ export async function startServer(
   });
 
   // --- Live Servers ---
+  // --- Economy: Classic Trade Currency (Tix <-> Roadbux) ---
+  app.post('/api/economy/exchange', rateLimit('economy', 30, 60_000), (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const { direction, amount } = req.body || {};
+    const result = computeCurrencyExchange(user.tix, user.roadbux, direction, Number(amount));
+    if (!result.ok) { res.status(400).json({ error: result.error }); return; }
+    user.tix = result.nextTix;
+    user.roadbux = result.nextBux;
+    repo.scheduleSave();
+    res.json({
+      ok: true,
+      spentLabel: result.spentLabel,
+      gainedLabel: result.gainedLabel,
+      user: sanitizeUserForSelf(user, repo),
+    });
+  });
+
+  // --- Daily Quests Claim ---
+  app.post('/api/me/quests/claim', rateLimit('economy', 20, 60_000), (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const questId = String(req.body?.questId || '');
+    const def = DAILY_QUEST_DEFS.find((q) => q.id === questId);
+    if (!def) { res.status(404).json({ error: 'Quest not found.' }); return; }
+    const state = repo.ensureUserQuests(user);
+    if (state.claimed[def.id]) { res.status(400).json({ error: 'Quest already claimed today.' }); return; }
+    if ((state.progress[def.id] || 0) < def.target) {
+      res.status(400).json({ error: 'Quest objective is not completed yet.' });
+      return;
+    }
+    state.claimed[def.id] = true;
+    user.tix += def.rewardTix;
+    user.roadbux += def.rewardBux;
+    const n = repo.addNotification(
+      user.id,
+      'quest',
+      `Daily Quest Claimed: ${def.title} (+${def.rewardTix} Tix, +${def.rewardBux} R$)`,
+      undefined,
+      '#/home'
+    );
+    hub.notifyUser(user.id, n);
+    repo.scheduleSave();
+    res.json({ ok: true, rewardTix: def.rewardTix, rewardBux: def.rewardBux, user: sanitizeUserForSelf(user, repo) });
+  });
+
+  // --- Avatar Saved Outfits ---
+  app.post('/api/me/outfits', rateLimit('social', 20, 60_000), (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    repo.ensureUserQuests(user);
+    const outfits = user.savedOutfits!;
+    if (outfits.length >= MAX_SAVED_OUTFITS) {
+      res.status(400).json({ error: `Maximum of ${MAX_SAVED_OUTFITS} saved outfits reached. Delete one first.` });
+      return;
+    }
+    const name = String(req.body?.name || '').trim().slice(0, 28) || `Outfit #${outfits.length + 1}`;
+    let validCustomId: string | null = null;
+    if (user.customTShirtId) {
+      const ci = repo.state.customCatalog[user.customTShirtId];
+      if (ci && (user.ownedCustomTShirts.includes(ci.id) || ci.creatorId === user.id || ci.priceTix === 0)) {
+        validCustomId = ci.id;
+      }
+    }
+    const rec: SavedOutfitRecord = {
+      id: 'out-' + crypto.randomBytes(5).toString('hex'),
+      name,
+      avatar: sanitizeAvatar(user.avatar),
+      customTShirtId: validCustomId,
+      createdAt: Date.now(),
+    };
+    outfits.unshift(rec);
+    repo.scheduleSave();
+    res.status(201).json({ outfit: rec, user: sanitizeUserForSelf(user, repo) });
+  });
+
+  app.delete('/api/me/outfits/:id', (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    repo.ensureUserQuests(user);
+    const before = user.savedOutfits!.length;
+    user.savedOutfits = user.savedOutfits!.filter((o) => o.id !== req.params.id);
+    if (user.savedOutfits.length === before) { res.status(404).json({ error: 'Outfit not found.' }); return; }
+    repo.scheduleSave();
+    res.json({ ok: true, user: sanitizeUserForSelf(user, repo) });
+  });
+
+  // --- Unfriend / Cancel Friend Request ---
+  app.post('/api/friends/remove', (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const target = repo.findUserByUsername(String(req.body?.username || ''));
+    if (!target) { res.status(404).json({ error: 'User not found.' }); return; }
+    const removed = repo.removeFriendship(user.id, target.id);
+    res.json({ ok: true, removed });
+  });
+
+  // --- Delete Published Place (creator only) ---
+  app.delete('/api/places/:id', (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const existing = repo.state.places[req.params.id];
+    if (!existing) { res.status(404).json({ error: 'Place not found.' }); return; }
+    if (existing.creatorId !== user.id) {
+      res.status(403).json({ error: 'You can only delete your own Place.' });
+      return;
+    }
+    repo.deletePlace(req.params.id, user.id);
+    res.json({ ok: true });
+  });
+
+  // --- Private Messages (Inbox) ---
+  app.get('/api/messages', (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    res.json(repo.getMessagesFor(user.id));
+  });
+
+  app.post('/api/messages', rateLimit('social', 20, 60_000), (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const toUsername = String(req.body?.toUsername || '').trim();
+    const subject = String(req.body?.subject || '').trim();
+    const body = String(req.body?.body || '').trim();
+    if (!body) { res.status(400).json({ error: 'Message body cannot be empty.' }); return; }
+    if (subject.length > 80) { res.status(400).json({ error: 'Subject must be 80 characters or fewer.' }); return; }
+    if (body.length > 600) { res.status(400).json({ error: 'Message body must be 600 characters or fewer.' }); return; }
+    const target = repo.findUserByUsername(toUsername);
+    if (!target) { res.status(404).json({ error: 'Recipient not found.' }); return; }
+    if (target.id === user.id || target.isOfficial) {
+      res.status(400).json({ error: target.isOfficial ? 'Cannot message official system accounts.' : 'Cannot message yourself.' });
+      return;
+    }
+    const msg = repo.addMessage(user, target, subject, body);
+    const n = repo.addNotification(
+      target.id,
+      'message',
+      `New Message from ${user.username}: "${msg.subject}"`,
+      user.username,
+      '#/messages'
+    );
+    hub.notifyUser(target.id, n);
+    res.status(201).json({ message: msg });
+  });
+
+  app.post('/api/messages/:id/read', (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const ok = repo.markMessageRead(user.id, req.params.id);
+    if (!ok) { res.status(404).json({ error: 'Message not found.' }); return; }
+    res.json({ ok: true });
+  });
+
+  // --- Global Leaderboards (100% real data, zero fake/seeded scores) ---
+  app.get('/api/leaderboards', (_req, res) => {
+    const players = Object.values(repo.state.users).filter((u) => !u.isOfficial);
+    const pixelsOf = (u: UserRecord) => u.customTShirtId ? (repo.state.customCatalog[u.customTShirtId]?.pixels16 || null) : null;
+
+    const topWins = players
+      .filter((u) => u.stats.totalWins > 0)
+      .sort((a, b) => b.stats.totalWins - a.stats.totalWins || b.stats.totalKos - a.stats.totalKos)
+      .slice(0, 15)
+      .map((u) => ({ username: u.username, value: u.stats.totalWins, avatar: u.avatar, customTShirtPixels: pixelsOf(u) }));
+
+    const topKos = players
+      .filter((u) => u.stats.totalKos > 0)
+      .sort((a, b) => b.stats.totalKos - a.stats.totalKos || b.stats.totalWins - a.stats.totalWins)
+      .slice(0, 15)
+      .map((u) => ({ username: u.username, value: u.stats.totalKos, avatar: u.avatar, customTShirtPixels: pixelsOf(u) }));
+
+    const topObby = players
+      .filter((u) => typeof u.stats.obbyBestSec === 'number' && u.stats.obbyBestSec > 0)
+      .sort((a, b) => (a.stats.obbyBestSec as number) - (b.stats.obbyBestSec as number))
+      .slice(0, 15)
+      .map((u) => ({
+        username: u.username,
+        value: u.stats.obbyBestSec as number,
+        label: `${(u.stats.obbyBestSec as number).toFixed(1)}s`,
+        avatar: u.avatar,
+        customTShirtPixels: pixelsOf(u),
+      }));
+
+    const officialPlaces = PLACES.map((p) => ({
+      id: p.id,
+      title: p.title,
+      creatorName: p.creator,
+      visits: repo.state.officialCounters[p.id]?.visits || 0,
+      isOfficial: true,
+    }));
+    const commPlaces = Object.values(repo.state.places).map((p) => ({
+      id: p.id,
+      title: p.title,
+      creatorName: p.creatorName,
+      visits: p.visits,
+      isOfficial: false,
+    }));
+    const topPlaces = [...officialPlaces, ...commPlaces]
+      .sort((a, b) => b.visits - a.visits)
+      .slice(0, 15);
+
+    res.json({ topWins, topKos, topObby, topPlaces });
+  });
+
+  // --- Global Unified Search ---
+  app.get('/api/search', (req, res) => {
+    const q = String(req.query.q || '').trim().toLowerCase();
+    if (!q) { res.json({ places: [], users: [], catalog: [] }); return; }
+
+    const officialMatches = PLACES.filter((p) =>
+      p.title.toLowerCase().includes(q) || p.genre.toLowerCase().includes(q)
+    ).map((p) => ({ id: p.id, title: p.title, creatorName: p.creator, genre: p.genre, isOfficial: true }));
+
+    const commMatches = Object.values(repo.state.places)
+      .filter((p) => p.title.toLowerCase().includes(q) || p.creatorName.toLowerCase().includes(q) || p.genre.toLowerCase().includes(q))
+      .map((p) => ({ id: p.id, title: p.title, creatorName: p.creatorName, genre: p.genre, isOfficial: false }));
+
+    const users = Object.values(repo.state.users)
+      .filter((u) => u.usernameLower.includes(q))
+      .slice(0, 8)
+      .map((u) => toPublicSummary(u, repo, hub));
+
+    const catalog = [
+      ...HAT_DEFS.filter((h) => h.id > 0 && h.name.toLowerCase().includes(q)).map((h) => ({ key: `hat:${h.id}`, name: h.name, kind: 'Hat', price: h.costTix })),
+      ...FACE_DEFS.filter((fa) => fa.name.toLowerCase().includes(q)).map((fa) => ({ key: `face:${fa.id}`, name: fa.name, kind: 'Face', price: fa.costTix })),
+      ...TSHIRT_DEFS.filter((t) => t.id > 0 && t.name.toLowerCase().includes(q)).map((t) => ({ key: `tshirt:${t.id}`, name: t.name, kind: 'T-Shirt', price: t.costTix })),
+      ...Object.values(repo.state.customCatalog)
+        .filter((c) => c.name.toLowerCase().includes(q) || c.creatorName.toLowerCase().includes(q))
+        .map((c) => ({ key: `custom-tshirt:${c.id}`, name: c.name, kind: 'Custom T-Shirt', price: c.priceTix })),
+    ].slice(0, 8);
+
+    res.json({
+      places: [...officialMatches, ...commMatches].slice(0, 8),
+      users,
+      catalog,
+    });
+  });
+
   app.get('/api/servers', async (_req, res) => res.json({ servers: await hub.getPublicServersAsync() }));
 
   // --- Static Built Frontend (dist/) ---

@@ -19,6 +19,7 @@ export interface SocialCallbacks {
   onJoinWsRoom: (placeId: string, roomId: string) => void;
   onToast: (msg: string) => void;
   onRequireAuth: () => void;
+  onOpenMessages?: (toUsername: string) => void;
 }
 
 export async function renderPeopleDirectoryView(
@@ -261,7 +262,8 @@ export async function renderUserProfileView(
               <div class="flex flex-wrap items-center gap-2">
                 ${statusHtml}
                 ${!user.isOfficial && !isSelf && !isFriend && platformApi.isOnline() ? `<button id="up-add-fr" type="button" class="rbx-btn-blue px-3.5 py-1 rounded text-xs">+ Add Friend</button>` : ''}
-                ${isFriend ? `<span class="text-xs font-bold text-[#1d8a34] px-2">Friends &#10003;</span>` : ''}
+                ${isFriend ? `<span class="text-xs font-bold text-[#1d8a34] px-2">Friends &#10003;</span><button id="up-unfriend" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs text-[#b91c1c]">Unfriend</button>` : ''}
+                ${!user.isOfficial && !isSelf && platformApi.isOnline() ? `<button id="up-msg-user" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs">&#9993; Message</button>` : ''}
               </div>
             </div>
 
@@ -365,7 +367,7 @@ export async function renderUserProfileView(
                 ? `<div class="col-span-full text-xs text-[#556375]">No Studio Places published yet.</div>`
                 : createdPlaces.map((p) => `
                     <div class="rbx-subpanel overflow-hidden cursor-pointer hover:border-[#196ec7]" data-open-place="${esc(p.id)}">
-                      ${p.thumbDataUrl ? `<img src="${p.thumbDataUrl}" class="w-full aspect-video object-cover border-b border-[#c3cbd6]" />` : ''}
+                      ${p.thumbDataUrl ? `<img src="${esc(p.thumbDataUrl)}" class="w-full aspect-video object-cover border-b border-[#c3cbd6]" />` : ''}
                       <div class="p-2 text-xs font-extrabold text-[#143d70] truncate">${esc(p.title)}</div>
                     </div>
                   `).join('')
@@ -402,6 +404,17 @@ export async function renderUserProfileView(
     if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
     await platformApi.sendFriendRequest(user!.username);
     cb.onToast(`Friend Request sent to ${user!.username}!`);
+  });
+  container.querySelector('#up-unfriend')?.addEventListener('click', async () => {
+    if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
+    if (!window.confirm(`Remove ${user!.username} from your Friends list?`)) return;
+    await platformApi.removeFriend(user!.username);
+    cb.onToast(`Removed ${user!.username} from Friends.`);
+    renderUserProfileView(container, username, cb);
+  });
+  container.querySelector('#up-msg-user')?.addEventListener('click', () => {
+    if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
+    cb.onOpenMessages?.(user!.username);
   });
   container.querySelector('#up-bio-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
