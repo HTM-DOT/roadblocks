@@ -176,6 +176,8 @@ export class RoadblocksStudioEngine {
   private dragAxisOrigin: readonly number[] = [0, 0, 0];
   /** Live readout of the active drag (e.g. "Move X +4"), shown by the UI. */
   public dragInfo = '';
+  /** Orbit pivot set by Focus (F): right-drag orbits and the wheel zooms around it until the user flies (WASD/QE). */
+  public orbitTarget: [number, number, number] | null = null;
 
   private readonly projMat = new Float32Array(16);
   private readonly viewMat = new Float32Array(16);
@@ -578,23 +580,31 @@ export class RoadblocksStudioEngine {
     this.markDirty();
   }
 
+  /** Frames the selection (keeping the current view angle) and makes it the camera's orbit pivot. */
   public focusSelected(): void {
-    if (this.selectedIndices.size === 0) return;
-    let cx = 0, cy = 0, cz = 0, n = 0;
-    for (const idx of this.selectedIndices) {
-      if (idx < 0 || idx >= this.bricks.length) continue;
-      cx += this.bricks[idx].x;
-      cy += this.bricks[idx].y;
-      cz += this.bricks[idx].z;
-      n++;
-    }
-    if (n === 0) return;
-    cx /= n; cy /= n; cz /= n;
-    this.camX = cx + 16;
-    this.camY = cy + 12;
-    this.camZ = cz + 18;
-    this.camYaw = Math.atan2(this.camX - cx, this.camZ - cz);
-    this.camPitch = -0.45;
+    const bb = this.selectionBounds();
+    if (!bb) return;
+    this.orbitTarget = bb.c;
+    if (this.camPitch > -0.15) this.camPitch = -0.45; // look down at the part rather than skimming the ground
+    this.placeCameraOnOrbit(clamp(Math.max(bb.h[0], bb.h[1], bb.h[2]) * 3.2, 12, 300));
+    this.onChange();
+  }
+
+  /** Puts the camera `dist` units behind its view direction from the orbit pivot (so it keeps looking at it). */
+  private placeCameraOnOrbit(dist: number): void {
+    const t = this.orbitTarget;
+    if (!t) return;
+    const fX = -Math.sin(this.camYaw) * Math.cos(this.camPitch);
+    const fY = Math.sin(this.camPitch);
+    const fZ = -Math.cos(this.camYaw) * Math.cos(this.camPitch);
+    this.camX = t[0] - fX * dist;
+    this.camY = t[1] - fY * dist;
+    this.camZ = t[2] - fZ * dist;
+  }
+
+  private orbitDistance(): number {
+    const t = this.orbitTarget;
+    return t ? Math.hypot(this.camX - t[0], this.camY - t[1], this.camZ - t[2]) : 0;
   }
 
   public captureThumbnail(): { camera: StudioCameraPose; dataUrl: string } {
@@ -967,6 +977,10 @@ export class RoadblocksStudioEngine {
     }
     // dolly the camera along its view direction (Roblox Studio style zoom); Shift+wheel changes fly speed
     const step = -e.deltaY * 0.025 * Math.max(1, this.flySpeed / 22);
+    if (this.orbitTarget) {
+      this.placeCameraOnOrbit(clamp(this.orbitDistance() - step, 2, 600));
+      return;
+    }
     this.camX += -Math.sin(this.camYaw) * Math.cos(this.camPitch) * step;
     this.camY += Math.sin(this.camPitch) * step;
     this.camZ += -Math.cos(this.camYaw) * Math.cos(this.camPitch) * step;
@@ -1027,8 +1041,10 @@ export class RoadblocksStudioEngine {
       const dy = e.clientY - this.lastY;
       this.lastX = e.clientX;
       this.lastY = e.clientY;
+      const dist = this.orbitDistance();
       this.camYaw -= dx * 0.0055;
       this.camPitch = clamp(this.camPitch - dy * 0.0045, -1.4, 1.4);
+      if (this.orbitTarget) this.placeCameraOnOrbit(dist); // orbit around the focused part
       return;
     }
     if (this.drag) {
@@ -1150,6 +1166,10 @@ export class RoadblocksStudioEngine {
     if (this.keys.has('KeyE')) up += 1;
     if (this.keys.has('KeyQ')) up -= 1;
 
+    if (this.orbitTarget && (fwd !== 0 || right !== 0 || up !== 0)) {
+      this.orbitTarget = null; // flying hands the camera back to free-look
+      this.onChange();
+    }
     const spd = this.flySpeed * dt;
     this.camX += (fX * fwd + rX * right) * spd;
     this.camY += (fY * fwd + up) * spd;

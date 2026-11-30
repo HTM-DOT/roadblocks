@@ -431,9 +431,12 @@ export function mountBloxStudioView(
   const syncToolUi = () => {
     container.querySelectorAll<HTMLButtonElement>('[data-stool]').forEach((x) => x.classList.toggle('is-active', x.dataset.stool === studio.tool));
     container.querySelectorAll<HTMLButtonElement>('[data-spart]').forEach((x) => x.classList.toggle('is-active', x.dataset.spart === studio.partKind));
-    hintEl.textContent = `${TOOL_UI[studio.tool].hint} · Snap ${studio.snapGrid}`;
-    dragEl.textContent = studio.dragInfo;
-    dragEl.classList.toggle('hidden', !studio.dragInfo);
+    hintEl.textContent = studio.orbitTarget
+      ? 'Orbiting the focused part · right-drag to circle it · wheel to zoom · WASD returns to free fly'
+      : `${TOOL_UI[studio.tool].hint} · Snap ${studio.snapGrid}`;
+    const chip = studio.dragInfo || (studio.orbitTarget ? 'Orbit' : '');
+    dragEl.textContent = chip;
+    dragEl.classList.toggle('hidden', !chip);
   };
 
   const updateInspector = () => {
