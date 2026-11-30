@@ -66,6 +66,13 @@ export interface FriendsData {
   outgoing: Array<{ requestId: string; user: UserPublicSummary }>;
 }
 
+const DEFAULT_CLOUD_SERVER_URL = 'https://br-little-butterfly-bc9r41rt-roadblocks.compute.c-16.us-east-1.aws.neon.tech';
+
+function isStaticFrontendHost(hostname: string): boolean {
+  const h = hostname.toLowerCase();
+  return h.endsWith('.github.io') || h.endsWith('.hf.space') || h.endsWith('.pages.dev') || h.endsWith('.vercel.app');
+}
+
 const APP_MODE_KEY = 'roadblocks_app_mode_v1';
 const ONLINE_TOKEN_KEY = 'roadblocks_online_token_v1';
 const ONLINE_SERVER_URL_KEY = 'roadblocks_online_server_url_v1';
@@ -117,10 +124,12 @@ export class PlatformClient {
     const savedUrl = localStorage.getItem(ONLINE_SERVER_URL_KEY);
     if (savedUrl) {
       this.serverUrl = savedUrl.replace(/\/$/, '');
+    } else if (isStaticFrontendHost(window.location.hostname)) {
+      this.serverUrl = DEFAULT_CLOUD_SERVER_URL;
     } else if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
       this.serverUrl = window.location.origin;
     } else {
-      this.serverUrl = '';
+      this.serverUrl = DEFAULT_CLOUD_SERVER_URL;
     }
 
     const params = new URLSearchParams(window.location.search);

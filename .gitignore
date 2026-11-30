@@ -10,3 +10,4 @@ coverage/
 .aistudio/
 dist-server/
 data/
+server/inline-html.ts

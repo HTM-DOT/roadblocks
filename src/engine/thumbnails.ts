@@ -3,7 +3,7 @@
 // RenderBatches, and custom R6 avatars. Caches results in memory + localStorage.
 
 import { WebGL2FallbackRenderer } from './rendererWebGL2';
-import { RenderBatches } from './instanceBuilder';
+import { RenderBatches, HAT_TOP } from './instanceBuilder';
 import {
   WorldState,
   MODE_HUB,
@@ -294,9 +294,17 @@ export function renderAvatarPortrait(cfg: AvatarConfig, mode: 'bust' | 'full' = 
   scratchWorld.setPlayerAvatar(0, cfg);
   scratchWorld.setPlayerCustomTShirt(0, customPixels || null);
 
-  // Bust framing leaves headroom so tall Klautthe accessories (top hat, wizard spire, wings) aren't cropped.
-  const eye: [number, number, number] = mode === 'bust' ? [1.3, 5.0, 4.5] : [2.2, 3.6, 8.2];
-  const target: [number, number, number] = mode === 'bust' ? [0, 4.72, 0] : [0, 2.75, 0];
+  // Base framing fits accessories up to ~roomTop (head-local y); taller ones (wizard spire, wings) pull the
+  // camera back and up just enough that nothing is cropped.
+  const bust = mode === 'bust';
+  const roomTop = bust ? 1.45 : 1.15;
+  const halfH = bust ? 1.6 : 3.0;
+  const extra = Math.max(0, (HAT_TOP[cfg.hat] ?? 0) - roomTop);
+  const k = 1 + (extra * 0.5) / halfH;
+  const target: [number, number, number] = bust ? [0, 4.72 + extra * 0.5, 0] : [0, 2.75 + extra * 0.5, 0];
+  const base: readonly [number, number, number] = bust ? [1.3, 5.0, 4.5] : [2.2, 3.6, 8.2];
+  const baseTargetY = bust ? 4.72 : 2.75;
+  const eye: [number, number, number] = [base[0] * k, target[1] + (base[1] - baseTargetY) * k, base[2] * k];
   const dataUrl = renderSceneToDataUrl(PORTRAIT_SIZE, PORTRAIT_SIZE, eye, target, 40, 1.2);
   if (dataUrl) memPortraitCache.set(key, dataUrl);
   return dataUrl;

@@ -57,15 +57,10 @@ type RGB = readonly [number, number, number];
 const C_WHITE: RGB = [0.96, 0.96, 0.97];
 const C_INK: RGB = [0.08, 0.09, 0.11];
 const C_RED: RGB = [0.80, 0.16, 0.12];
-const C_RED_L: RGB = [0.88, 0.22, 0.16];
 const C_RED_D: RGB = [0.62, 0.10, 0.08];
-const C_YEL: RGB = [0.97, 0.80, 0.16];
-const C_YEL_L: RGB = [0.99, 0.87, 0.28];
-const C_YEL_D: RGB = [0.90, 0.70, 0.10];
 const C_SILVER: RGB = [0.80, 0.83, 0.87];
 const C_LAMP: RGB = [1.0, 0.95, 0.72];
 const C_BLACK: RGB = [0.07, 0.08, 0.10];
-const C_BLACK_S: RGB = [0.10, 0.11, 0.14];
 const C_BLACK_HI: RGB = [0.20, 0.21, 0.25];
 const C_CRIMSON: RGB = [0.66, 0.08, 0.12];
 const C_GOLD: RGB = [0.96, 0.76, 0.20];
@@ -91,19 +86,25 @@ const C_MIDNIGHT_L: RGB = [0.17, 0.32, 0.70];
 const C_MIDNIGHT_D: RGB = [0.10, 0.20, 0.48];
 const C_STAR: RGB = [1.0, 0.90, 0.40];
 const C_CYAN: RGB = [0.10, 0.90, 1.0];
-const C_CYAN_D: RGB = [0.06, 0.66, 0.86];
 const C_MAGENTA: RGB = [1.0, 0.22, 0.78];
 const C_FRAME: RGB = [0.16, 0.20, 0.26];
 const C_LEATHER: RGB = [0.36, 0.22, 0.13];
-const C_LEATHER_L: RGB = [0.44, 0.28, 0.17];
 const C_LEATHER_D: RGB = [0.26, 0.16, 0.10];
 const C_BONE: RGB = [0.94, 0.92, 0.86];
-const C_CHAR: RGB = [0.20, 0.22, 0.26];
-const C_CHAR_L: RGB = [0.24, 0.26, 0.31];
-const C_CHAR_D: RGB = [0.15, 0.16, 0.19];
 const C_TEAL: RGB = [0.10, 0.62, 0.62];
 const C_CUSHION: RGB = [0.14, 0.15, 0.18];
-const BEANIE_COLORS: readonly RGB[] = [C_RED, [0.12, 0.48, 0.86], C_YEL, [0.26, 0.72, 0.30]];
+const C_ORANGE: RGB = [0.98, 0.50, 0.10];
+const C_ORANGE_L: RGB = [1.0, 0.62, 0.20];
+const C_ORANGE_D: RGB = [0.86, 0.40, 0.06];
+const C_GUNMETAL: RGB = [0.30, 0.32, 0.36];
+const C_VIOLET: RGB = [0.36, 0.16, 0.62];
+const C_TOPHAT: RGB = [0.15, 0.16, 0.20];
+const C_FEDORA: RGB = [0.42, 0.44, 0.48];
+const C_FEDORA_D: RGB = [0.30, 0.32, 0.36];
+const BEANIE_COLORS: readonly RGB[] = [C_RED, [0.12, 0.48, 0.86], C_ORANGE, [0.26, 0.72, 0.30]];
+
+/** Approximate top (head-local y, head top = 0.59) of each hat id, used to frame catalog portraits. */
+export const HAT_TOP: readonly number[] = [0, 0.91, 0.98, 1.48, 0.30, 1.36, 1.48, 1.53, 2.17, 1.66, 1.64, 1.19, 1.12, 0.71, 0.34];
 
 export class RenderBatches {
   public readonly brickOpaque = new Float32Array(MAX_BRICK_INST * INSTANCE_FLOATS);
@@ -306,9 +307,11 @@ export class RenderBatches {
   /**
    * Klautthe premium accessory line: 14 smooth multi-part R6 accessories anchored to the head socket,
    * built from ellipsoids, soft cylinders, cones, frustum chains and tori (no voxel look).
+   * Design rules (art-direction pass): bold oversized silhouettes, no head-yellow as a main color,
+   * brims/straps >= 0.10 thick, every face item visible from behind, shell seams covered by bands.
    * Local frame: +x = avatar's right, +y = up from head center, +z = face direction. Head is a
    * 1.18 cylinder (radius 0.59, top at +0.59). R = Ry(yaw+ry)·Rx(rx)·Rz(rz): +rx tilts up toward +z,
-   * +rz tilts +x toward +y.
+   * +rz tilts +x toward +y. Keep HAT_TOP in sync when changing heights.
    */
   private pushHat(
     hatId: number,
@@ -326,207 +329,219 @@ export class RenderBatches {
       this.pushBrick(true, wx(lx, lz), headY + ly * sy, wz(lx, lz), rx, yaw + ry, rz, w * sxz, h * sy, d * sxz, c[0], c[1], c[2], 1, mat);
     const Q = (k: number, lx: number, ly: number, lz: number, w: number, h: number, d: number, c: RGB, mat = MAT_SMOOTH, rx = 0, rz = 0, ry = 0) =>
       this.pushProp(k, wx(lx, lz), headY + ly * sy, wz(lx, lz), rx, yaw + ry, rz, w * sxz, h * sy, d * sxz, c[0], c[1], c[2], mat);
-    // Mesh whose local +Y runs from point 0 to point 1 (cylinder/frustum/cone segments of horns, spires, rods).
-    const seg = (k: number, x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, dia: number, c: RGB, mat = MAT_SMOOTH) => {
+    // Mesh whose local +Y runs from point 0 to point 1 (cylinder/frustum/cone segments of horns, spires, straps).
+    const seg = (k: number, x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, dia: number, c: RGB, mat = MAT_SMOOTH, depth = dia) => {
       const dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
       const L = Math.hypot(dx, dy, dz) || 1;
-      Q(k, (x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5, dia, L, dia, c, mat, Math.atan2(dz, dy), Math.asin(-dx / L));
+      Q(k, (x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5, dia, L, depth, c, mat, Math.atan2(dz, dy), Math.asin(-dx / L));
     };
     // Four-point sparkle: two crossed flat ellipsoids facing +z.
     const star = (lx: number, ly: number, lz: number, size: number) => {
-      Q(E, lx, ly, lz, size, size * 0.28, 0.03, C_STAR, MAT_NEON);
-      Q(E, lx, ly, lz, size * 0.28, size, 0.03, C_STAR, MAT_NEON);
+      Q(E, lx, ly, lz, size, size * 0.28, 0.04, C_STAR, MAT_NEON);
+      Q(E, lx, ly, lz, size * 0.28, size, 0.04, C_STAR, MAT_NEON);
     };
 
     if (hatId === 1) {
-      // Red Cap: rounded crown, sweatband, top button, curved oval bill, white crest with red ring
-      Q(E, 0, 0.42, -0.02, 1.26, 0.92, 1.26, C_RED);
-      Q(C, 0, 0.37, -0.02, 1.24, 0.10, 1.24, C_RED_D);
-      Q(E, 0, 0.87, -0.02, 0.16, 0.10, 0.16, C_RED_D);
-      Q(C, 0, 0.34, 0.66, 1.10, 0.07, 0.96, C_RED_D, MAT_SMOOTH, 0.30);
-      Q(C, 0, 0.56, 0.585, 0.30, 0.04, 0.26, C_WHITE, MAT_SMOOTH, HP);
-      Q(T, 0, 0.56, 0.607, 0.18, 0.6, 0.16, C_RED, MAT_SMOOTH, HP);
+      // Red Cap: tall rounded crown, deep sweatband hiding the seam, thick curved bill, crest, back adjuster
+      Q(E, 0, 0.40, -0.02, 1.28, 1.02, 1.28, C_RED);
+      Q(C, 0, 0.27, -0.02, 1.28, 0.16, 1.28, C_RED_D);
+      Q(E, 0, 0.91, -0.02, 0.18, 0.10, 0.18, C_RED_D);
+      Q(C, 0, 0.30, 0.70, 1.12, 0.11, 1.05, C_RED_D, MAT_SMOOTH, 0.30);
+      Q(C, 0, 0.56, 0.595, 0.32, 0.04, 0.28, C_WHITE, MAT_SMOOTH, HP);
+      Q(T, 0, 0.56, 0.617, 0.20, 0.7, 0.18, C_RED, MAT_SMOOTH, HP);
+      Q(C, 0, 0.36, -0.64, 0.34, 0.05, 0.16, C_INK, MAT_SMOOTH, HP);
+      Q(E, 0, 0.36, -0.665, 0.14, 0.07, 0.04, C_SILVER);
     } else if (hatId === 2) {
-      // Builder's Hard Hat: domed shell + center ridge, oval brim, reflective band, glowing headlamp
-      Q(C, 0, 0.36, 0.06, 1.58, 0.06, 1.74, C_YEL_D);
-      Q(E, 0, 0.40, 0, 1.32, 1.04, 1.40, C_YEL);
-      Q(E, 0, 0.62, 0, 0.26, 0.66, 1.44, C_YEL_L);
-      Q(T, 0, 0.50, 0, 1.34, 1.2, 1.42, C_SILVER, MAT_NEON);
-      Q(C, 0, 0.58, 0.66, 0.26, 0.10, 0.26, C_INK, MAT_SMOOTH, HP);
-      Q(E, 0, 0.58, 0.72, 0.18, 0.18, 0.08, C_LAMP, MAT_NEON);
+      // Builder's Hard Hat: safety-orange shell + ridge, thick oval brim, reflective stripe, glowing headlamp
+      Q(C, 0, 0.30, 0.06, 1.62, 0.10, 1.80, C_ORANGE_D);
+      Q(E, 0, 0.46, 0, 1.34, 1.00, 1.42, C_ORANGE);
+      Q(E, 0, 0.66, 0, 0.28, 0.64, 1.46, C_ORANGE_L);
+      Q(C, 0, 0.55, 0, 1.34, 0.08, 1.42, C_SILVER, MAT_NEON);
+      Q(C, 0, 0.62, 0.69, 0.28, 0.12, 0.28, C_INK, MAT_SMOOTH, HP);
+      Q(E, 0, 0.62, 0.76, 0.20, 0.20, 0.08, C_LAMP, MAT_NEON);
     } else if (hatId === 3) {
-      // Top Hat: oval brim, tall silk crown with sheen lip, crimson band, gold ring buckle
-      Q(C, 0, 0.52, 0, 1.72, 0.07, 1.62, C_BLACK);
-      Q(C, 0, 0.92, 0, 1.08, 0.78, 1.08, C_BLACK_S);
-      Q(C, 0, 1.28, 0, 1.14, 0.08, 1.14, C_BLACK_HI);
-      Q(C, 0, 0.66, 0, 1.12, 0.18, 1.12, C_CRIMSON);
-      Q(T, 0, 0.66, 0.565, 0.24, 0.6, 0.22, C_GOLD, MAT_NEON, HP);
+      // Top Hat: wide thick brim, tall silk crown (lifted off pure black), sheen lip, crimson band, gold ring buckle
+      Q(C, 0, 0.52, 0, 1.90, 0.10, 1.78, C_BLACK);
+      Q(C, 0, 1.00, 0, 1.08, 0.95, 1.08, C_TOPHAT);
+      Q(C, 0, 1.44, 0, 1.14, 0.08, 1.14, C_BLACK_HI);
+      Q(C, 0, 0.68, 0, 1.12, 0.20, 1.12, C_CRIMSON);
+      Q(T, 0, 0.68, 0.565, 0.26, 0.6, 0.24, C_GOLD, MAT_NEON, HP);
     } else if (hatId === 4) {
-      // Shades → aviators: oval gradient lenses in round gold rims, wire bridge, hinges and temples
+      // Aviators: large teardrop gradient lenses in gunmetal rims, bridge + brow bar, temples with ear hooks
       for (let s = -1; s <= 1; s += 2) {
-        Q(C, s * 0.27, 0.07, 0.63, 0.40, 0.04, 0.32, C_LENS, MAT_SMOOTH, HP);
-        Q(C, s * 0.27, 0.01, 0.645, 0.32, 0.02, 0.12, C_LENS_TINT, MAT_SMOOTH, HP);
-        Q(T, s * 0.27, 0.07, 0.645, 0.44, 0.5, 0.36, C_GOLD, MAT_SMOOTH, HP);
-        seg(C, s * 0.48, 0.16, 0.64, s * 0.61, 0.18, 0.40, 0.035, C_GOLD);
-        seg(C, s * 0.61, 0.18, 0.40, s * 0.61, 0.18, -0.30, 0.035, C_GOLD);
+        Q(C, s * 0.28, 0.08, 0.63, 0.48, 0.04, 0.38, C_LENS, MAT_SMOOTH, HP);
+        Q(E, s * 0.24, -0.04, 0.635, 0.36, 0.26, 0.03, C_LENS);
+        Q(E, s * 0.26, -0.01, 0.655, 0.30, 0.12, 0.02, C_LENS_TINT);
+        Q(T, s * 0.28, 0.08, 0.645, 0.52, 0.7, 0.42, C_GUNMETAL, MAT_SMOOTH, HP);
+        seg(C, s * 0.52, 0.16, 0.64, s * 0.62, 0.18, 0.42, 0.06, C_GUNMETAL);
+        seg(C, s * 0.62, 0.18, 0.42, s * 0.62, 0.18, -0.20, 0.06, C_GUNMETAL);
+        seg(C, s * 0.62, 0.18, -0.20, s * 0.60, 0.02, -0.36, 0.07, C_INK);
       }
-      seg(C, -0.07, 0.15, 0.645, 0.07, 0.15, 0.645, 0.035, C_GOLD);
-      seg(C, -0.12, 0.24, 0.645, 0.12, 0.24, 0.645, 0.03, C_GOLD);
-      Q(E, -0.35, 0.14, 0.66, 0.09, 0.03, 0.02, C_WHITE, MAT_NEON);
+      seg(C, -0.08, 0.18, 0.645, 0.08, 0.18, 0.645, 0.05, C_GUNMETAL);
+      seg(C, -0.14, 0.27, 0.645, 0.14, 0.27, 0.645, 0.05, C_GUNMETAL);
+      Q(E, -0.38, 0.16, 0.66, 0.10, 0.035, 0.02, C_WHITE, MAT_NEON);
     } else if (hatId === 5) {
-      // Viking Helm: steel dome, bronze band + crest, rivets, nose guard, smooth curved ivory horns
-      Q(E, 0, 0.42, 0, 1.34, 1.06, 1.34, C_STEEL);
-      Q(C, 0, 0.36, 0, 1.38, 0.16, 1.38, C_BRONZE);
-      Q(E, 0, 0.62, 0, 0.16, 0.68, 1.40, C_BRONZE);
-      Q(E, 0, 0.14, 0.66, 0.13, 0.46, 0.06, C_STEEL);
+      // Viking Helm: taller steel dome, deep bronze band + crest, rivets, nose guard, thick curved ivory horns
+      Q(E, 0, 0.44, 0, 1.34, 1.18, 1.34, C_STEEL);
+      Q(C, 0, 0.30, 0, 1.38, 0.20, 1.38, C_BRONZE);
+      Q(E, 0, 0.66, 0, 0.16, 0.76, 1.40, C_BRONZE);
+      Q(E, 0, 0.10, 0.66, 0.14, 0.46, 0.07, C_STEEL);
       for (let k = 0; k < 8; k++) {
         const a = (k + 0.5) * Math.PI * 0.25;
-        Q(E, Math.sin(a) * 0.69, 0.36, Math.cos(a) * 0.69, 0.08, 0.08, 0.08, C_STEEL_L);
+        Q(E, Math.sin(a) * 0.69, 0.30, Math.cos(a) * 0.69, 0.09, 0.09, 0.09, C_STEEL_L);
       }
       for (let s = -1; s <= 1; s += 2) {
-        seg(C, s * 0.58, 0.485, 0, s * 0.70, 0.52, 0, 0.36, C_BRONZE);
-        seg(C, s * 0.62, 0.50, 0, s * 0.90, 0.60, 0, 0.30, C_IVORY_D);
-        Q(E, s * 0.90, 0.60, 0, 0.30, 0.30, 0.30, C_IVORY_D);
-        seg(C, s * 0.90, 0.60, 0, s * 1.08, 0.80, 0, 0.25, C_IVORY);
-        Q(E, s * 1.08, 0.80, 0, 0.25, 0.25, 0.25, C_IVORY);
-        seg(C, s * 1.08, 0.80, 0, s * 1.15, 1.02, 0, 0.19, C_IVORY);
-        Q(E, s * 1.15, 1.02, 0, 0.19, 0.19, 0.19, C_IVORY);
-        seg(K, s * 1.15, 1.02, 0, s * 1.11, 1.26, 0, 0.19, C_IVORY_L);
+        seg(C, s * 0.58, 0.47, 0, s * 0.70, 0.51, 0, 0.42, C_BRONZE);
+        seg(C, s * 0.62, 0.50, 0, s * 0.92, 0.62, 0, 0.36, C_IVORY_D);
+        Q(E, s * 0.92, 0.62, 0, 0.36, 0.36, 0.36, C_IVORY_D);
+        seg(C, s * 0.92, 0.62, 0, s * 1.12, 0.84, 0, 0.30, C_IVORY);
+        Q(E, s * 1.12, 0.84, 0, 0.30, 0.30, 0.30, C_IVORY);
+        seg(C, s * 1.12, 0.84, 0, s * 1.20, 1.08, 0, 0.23, C_IVORY);
+        Q(E, s * 1.20, 1.08, 0, 0.23, 0.23, 0.23, C_IVORY);
+        seg(K, s * 1.20, 1.08, 0, s * 1.16, 1.36, 0, 0.23, C_IVORY_L);
       }
     } else if (hatId === 6) {
-      // Golden Crown: velvet dome, gold band with rolled rims, alternating cone points + pearls, jewels, orb & cross
-      Q(E, 0, 0.62, 0, 1.06, 0.66, 1.06, C_VELVET);
-      Q(C, 0, 0.54, 0, 1.34, 0.26, 1.34, C_GOLD);
-      Q(T, 0, 0.42, 0, 1.40, 0.9, 1.40, C_GOLD_D);
-      Q(T, 0, 0.67, 0, 1.40, 0.9, 1.40, C_GOLD_L);
+      // Golden Crown: raised gold band framed by bronze/gold rims, velvet fill + dome, tall cone points with pearls, big jewels, orb & cross
+      Q(C, 0, 0.62, 0, 1.30, 0.28, 1.30, C_VELVET);
+      Q(E, 0, 0.74, 0, 1.06, 0.80, 1.06, C_VELVET);
+      Q(C, 0, 0.62, 0, 1.34, 0.28, 1.34, C_GOLD);
+      Q(T, 0, 0.48, 0, 1.40, 1.0, 1.40, C_BRONZE);
+      Q(T, 0, 0.76, 0, 1.40, 0.9, 1.40, C_GOLD_L);
       for (let k = 0; k < 8; k++) {
         const a = k * Math.PI * 0.25;
         const x = Math.sin(a) * 0.62, z = Math.cos(a) * 0.62;
         const tall = (k & 1) === 0;
-        Q(K, x, tall ? 0.88 : 0.84, z, 0.20, tall ? 0.40 : 0.30, 0.20, C_GOLD);
-        if (tall) Q(E, x, 1.08, z, 0.13, 0.13, 0.13, C_PEARL);
-        else Q(E, Math.sin(a) * 0.68, 0.54, Math.cos(a) * 0.68, 0.07, 0.07, 0.07, C_WHITE, MAT_NEON);
+        Q(K, x, tall ? 1.05 : 0.97, z, 0.26, tall ? 0.58 : 0.42, 0.26, C_GOLD);
+        if (tall) Q(E, x, 1.36, z, 0.17, 0.17, 0.17, C_PEARL);
+        else Q(E, Math.sin(a) * 0.68, 0.62, Math.cos(a) * 0.68, 0.09, 0.09, 0.09, C_WHITE, MAT_NEON);
       }
-      Q(E, 0, 0.54, 0.68, 0.18, 0.20, 0.08, C_RUBY, MAT_NEON);
-      Q(E, 0.68, 0.54, 0, 0.06, 0.16, 0.14, C_SAPPHIRE, MAT_NEON);
-      Q(E, -0.68, 0.54, 0, 0.06, 0.16, 0.14, C_SAPPHIRE, MAT_NEON);
-      Q(E, 0, 0.54, -0.68, 0.14, 0.16, 0.06, C_EMERALD, MAT_NEON);
-      Q(E, 0, 0.98, 0, 0.20, 0.20, 0.20, C_GOLD);
-      seg(C, 0, 1.06, 0, 0, 1.28, 0, 0.05, C_GOLD_L, MAT_NEON);
-      seg(C, -0.07, 1.19, 0, 0.07, 1.19, 0, 0.05, C_GOLD_L, MAT_NEON);
+      Q(E, 0, 0.62, 0.68, 0.22, 0.24, 0.09, C_RUBY, MAT_NEON);
+      Q(E, 0.68, 0.62, 0, 0.08, 0.20, 0.17, C_SAPPHIRE, MAT_NEON);
+      Q(E, -0.68, 0.62, 0, 0.08, 0.20, 0.17, C_SAPPHIRE, MAT_NEON);
+      Q(E, 0, 0.62, -0.68, 0.17, 0.20, 0.08, C_EMERALD, MAT_NEON);
+      Q(E, 0, 1.16, 0, 0.22, 0.22, 0.22, C_GOLD);
+      seg(C, 0, 1.24, 0, 0, 1.48, 0, 0.06, C_GOLD_L, MAT_NEON);
+      seg(C, -0.08, 1.38, 0, 0.08, 1.38, 0, 0.06, C_GOLD_L, MAT_NEON);
     } else if (hatId === 7) {
-      // Domino Crown: obsidian band with gold rims and dome, four domino tiles with glowing pearl pips
-      Q(C, 0, 0.56, 0, 1.36, 0.24, 1.36, C_OBSIDIAN);
-      Q(T, 0, 0.44, 0, 1.42, 0.9, 1.42, C_GOLD_D);
-      Q(T, 0, 0.68, 0, 1.42, 0.9, 1.42, C_GOLD);
-      Q(E, 0, 0.66, 0, 0.98, 0.56, 0.98, C_OBSIDIAN);
-      Q(E, 0, 0.96, 0, 0.24, 0.24, 0.24, C_WHITE, MAT_NEON);
+      // Domino Crown: obsidian band with gold rims + dome, four big out-tilted domino tiles with gold outline and glowing pips
+      Q(C, 0, 0.56, 0, 1.36, 0.26, 1.36, C_OBSIDIAN);
+      Q(T, 0, 0.43, 0, 1.42, 0.9, 1.42, C_GOLD_D);
+      Q(T, 0, 0.69, 0, 1.42, 0.9, 1.42, C_GOLD);
+      Q(E, 0, 0.68, 0, 1.00, 0.60, 1.00, C_OBSIDIAN);
+      Q(E, 0, 1.00, 0, 0.26, 0.26, 0.26, C_WHITE, MAT_NEON);
+      const tilt = 0.18, st = Math.sin(tilt), ct = Math.cos(tilt);
       for (let k = 0; k < 4; k++) {
         const nx = k === 1 ? 1 : k === 3 ? -1 : 0;
         const nz = k === 0 ? 1 : k === 2 ? -1 : 0;
         const ry = Math.atan2(nx, nz);
-        const tx = nx * 0.64, tz = nz * 0.64;
-        const fx = tx + nx * 0.08, fz = tz + nz * 0.08; // outer face
-        P(tx, 0.92, tz, 0.48, 0.72, 0.14, C_OBSIDIAN_L, MAT_SMOOTH, 0, 0, ry);
-        P(fx, 0.92, fz, 0.36, 0.025, 0.02, C_GOLD, MAT_SMOOTH, 0, 0, ry);
-        Q(E, fx + nz * 0.11, 1.17, fz - nx * 0.11, 0.09, 0.09, 0.09, C_WHITE, MAT_NEON);
-        Q(E, fx - nz * 0.11, 1.03, fz + nx * 0.11, 0.09, 0.09, 0.09, C_WHITE, MAT_NEON);
-        Q(E, fx, 0.76, fz, 0.09, 0.09, 0.09, C_WHITE, MAT_NEON);
+        const tx = nx * 0.64, tz = nz * 0.64, ty = 1.08;
+        P(tx - nx * 0.03, ty, tz - nz * 0.03, 0.62, 0.91, 0.10, C_GOLD, MAT_SMOOTH, tilt, 0, ry);
+        P(tx, ty, tz, 0.56, 0.85, 0.14, C_OBSIDIAN_L, MAT_SMOOTH, tilt, 0, ry);
+        // point on the tilted outer face at height h (rel. center) and sideways offset u
+        const face = (h: number, u: number, size: number, c: RGB) => {
+          const out = 0.08 + h * st;
+          Q(E, tx + nx * out + nz * u, ty + h * ct, tz + nz * out - nx * u, size, size, size, c, MAT_NEON);
+        };
+        P(tx + nx * 0.075, ty, tz + nz * 0.075, 0.44, 0.03, 0.02, C_GOLD, MAT_SMOOTH, tilt, 0, ry);
+        face(0.26, 0.13, 0.12, C_WHITE);
+        face(0.12, -0.13, 0.12, C_WHITE);
+        face(-0.20, 0, 0.12, C_WHITE);
       }
     } else if (hatId === 8) {
-      // Wizard Hat: wide oval brim, glowing gold band, tapering spire that bends into a star-lit tip
-      Q(C, 0, 0.50, 0, 2.00, 0.05, 2.00, C_MIDNIGHT_D);
-      Q(C, 0, 0.62, 0, 1.18, 0.16, 1.18, C_GOLD, MAT_NEON);
-      seg(F, 0, 0.60, 0, 0.04, 1.02, 0, 1.08, C_MIDNIGHT);
-      Q(E, 0.04, 1.02, 0, 0.54, 0.54, 0.54, C_MIDNIGHT);
-      seg(F, 0.04, 1.02, 0, 0.20, 1.31, 0, 0.54, C_MIDNIGHT_L);
-      Q(E, 0.20, 1.31, 0, 0.27, 0.27, 0.27, C_MIDNIGHT_L);
-      seg(F, 0.20, 1.31, 0, 0.44, 1.45, 0, 0.27, C_MIDNIGHT_L);
-      Q(E, 0.44, 1.45, 0, 0.135, 0.135, 0.135, C_MIDNIGHT_L);
-      seg(K, 0.44, 1.45, 0, 0.68, 1.40, 0, 0.135, C_MIDNIGHT_L);
-      Q(E, 0.72, 1.39, 0, 0.12, 0.12, 0.12, C_STAR, MAT_NEON);
-      star(-0.22, 0.80, 0.39, 0.16);
-      star(0.30, 0.72, 0.38, 0.11);
-      star(0.12, 1.15, 0.23, 0.10);
+      // Wizard Hat: wide thick brim, violet band with gold trim, tall tapering spire bending into a star-lit tip
+      Q(C, 0, 0.50, 0, 2.20, 0.10, 2.20, C_MIDNIGHT_D);
+      Q(C, 0, 0.64, 0, 1.32, 0.18, 1.32, C_VIOLET);
+      Q(T, 0, 0.73, 0, 1.34, 0.8, 1.34, C_GOLD_D);
+      seg(F, 0, 0.58, 0, 0.02, 1.35, 0, 1.30, C_MIDNIGHT);
+      Q(E, 0.02, 1.35, 0, 0.65, 0.65, 0.65, C_MIDNIGHT);
+      seg(F, 0.02, 1.35, 0, 0.14, 1.85, 0, 0.65, C_MIDNIGHT_L);
+      Q(E, 0.14, 1.85, 0, 0.325, 0.325, 0.325, C_MIDNIGHT_L);
+      seg(F, 0.14, 1.85, 0, 0.40, 2.10, 0, 0.325, C_MIDNIGHT_L);
+      Q(E, 0.40, 2.10, 0, 0.16, 0.16, 0.16, C_MIDNIGHT_L);
+      seg(K, 0.40, 2.10, 0, 0.68, 2.08, 0, 0.16, C_MIDNIGHT_L);
+      Q(E, 0.72, 2.08, 0, 0.18, 0.18, 0.18, C_STAR, MAT_NEON);
+      star(-0.25, 0.92, 0.46, 0.26);
+      star(0.32, 0.80, 0.48, 0.20);
+      star(0.10, 1.60, 0.25, 0.18);
     } else if (hatId === 9) {
-      // Valkyrie Helm: gold dome, pearl crest, cyan brow + gem, cheek guards, five-feather fanned wings
-      Q(E, 0, 0.42, 0, 1.34, 1.06, 1.34, C_GOLD);
-      Q(C, 0, 0.36, 0, 1.38, 0.14, 1.38, C_GOLD_D);
-      Q(E, 0, 0.62, 0, 0.12, 0.66, 1.38, C_PEARL);
-      Q(E, 0, 0.40, 0.66, 0.86, 0.10, 0.10, C_CYAN, MAT_NEON);
-      Q(E, 0, 0.54, 0.66, 0.16, 0.20, 0.10, C_CYAN, MAT_NEON);
+      // Valkyrie Helm: steel dome with gold band + crest, cyan brow + gem, flat dark-gold cheek guards, large fanned wings
+      Q(E, 0, 0.44, 0, 1.34, 1.18, 1.34, C_STEEL_L);
+      Q(C, 0, 0.30, 0, 1.38, 0.20, 1.38, C_GOLD_D);
+      Q(E, 0, 0.66, 0, 0.14, 0.76, 1.40, C_GOLD);
+      Q(E, 0, 0.46, 0.67, 0.86, 0.12, 0.12, C_CYAN, MAT_NEON);
+      Q(E, 0, 0.62, 0.64, 0.18, 0.22, 0.10, C_CYAN, MAT_NEON);
       for (let s = -1; s <= 1; s += 2) {
-        Q(E, s * 0.60, 0.14, 0.24, 0.10, 0.52, 0.50, C_GOLD);
+        Q(E, s * 0.61, 0.08, 0.26, 0.06, 0.46, 0.44, C_GOLD_D);
         for (let f = 0; f < 5; f++) {
           const a = 0.10 + 0.30 * f;
-          const len = 0.82 - 0.10 * f;
+          const len = 1.00 - 0.10 * f;
           const c = f < 2 ? C_WHITE : f < 4 ? C_PEARL : C_GOLD_L;
-          Q(E, s * (0.74 + Math.sin(a) * len * 0.5), 0.62 + Math.cos(a) * len * 0.5, -0.12 - 0.02 * f, 0.18, len, 0.06, c, MAT_SMOOTH, 0, -s * a);
+          Q(E, s * (0.74 + Math.sin(a) * len * 0.5), 0.66 + Math.cos(a) * len * 0.5, -0.12 - 0.02 * f, 0.20, len, 0.09, c, MAT_SMOOTH, 0, -s * a);
         }
-        Q(E, s * 0.72, 0.60, -0.08, 0.16, 0.26, 0.26, C_GOLD_D);
-        Q(E, s * 0.80, 0.62, -0.06, 0.08, 0.08, 0.08, C_CYAN, MAT_NEON);
+        Q(E, s * 0.72, 0.64, -0.08, 0.18, 0.30, 0.30, C_GOLD);
+        Q(E, s * 0.81, 0.66, -0.06, 0.10, 0.10, 0.10, C_CYAN, MAT_NEON);
       }
     } else if (hatId === 10) {
-      // Pirate Tricorne: domed leather crown, three gold-edged upturned flaps, skull & crossbones, red plume
-      const crownZ = (y: number) => 0.57 * Math.sqrt(Math.max(0, 1 - ((y - 0.48) / 0.43) ** 2));
-      Q(C, 0, 0.46, 0, 1.66, 0.05, 1.66, C_LEATHER_D);
-      Q(E, 0, 0.48, 0, 1.14, 0.86, 1.14, C_LEATHER);
+      // Pirate Tricorne: wide brim folded into three tall gold-edged walls, raised leather crown, big skull & crossbones, red plume
+      const crownZ = (y: number) => 0.65 * Math.sqrt(Math.max(0, 1 - ((y - 0.60) / 0.48) ** 2));
+      Q(C, 0, 0.46, 0, 2.00, 0.10, 2.00, C_LEATHER_D);
+      Q(E, 0, 0.60, 0, 1.30, 0.96, 1.30, C_LEATHER);
       for (let k = 0; k < 3; k++) {
         const phi = k === 0 ? Math.PI : k === 1 ? 1.05 : -1.05;
         const nx = Math.sin(phi), nz = Math.cos(phi);
-        // low, wide, strongly out-tilted flaps read as an upturned brim rather than round lobes
-        Q(E, nx * 0.66, 0.535, nz * 0.66, 1.52, 0.38, 0.05, C_GOLD, MAT_SMOOTH, 0.62, 0, phi);
-        Q(E, nx * 0.68, 0.53, nz * 0.68, 1.44, 0.32, 0.08, C_LEATHER_D, MAT_SMOOTH, 0.62, 0, phi);
+        Q(E, nx * 0.78, 0.725, nz * 0.78, 1.58, 0.68, 0.05, C_GOLD, MAT_SMOOTH, 0.30, 0, phi);
+        Q(E, nx * 0.80, 0.72, nz * 0.80, 1.50, 0.62, 0.09, C_LEATHER_D, MAT_SMOOTH, 0.30, 0, phi);
       }
-      seg(C, -0.15, 0.53, crownZ(0.53) + 0.01, 0.15, 0.67, crownZ(0.67) + 0.01, 0.04, C_BONE);
-      seg(C, 0.15, 0.53, crownZ(0.53) + 0.01, -0.15, 0.67, crownZ(0.67) + 0.01, 0.04, C_BONE);
-      Q(E, 0, 0.64, crownZ(0.64) + 0.02, 0.20, 0.18, 0.08, C_BONE);
-      Q(E, 0, 0.56, crownZ(0.56) + 0.02, 0.12, 0.06, 0.06, C_BONE);
-      Q(E, -0.045, 0.65, crownZ(0.65) + 0.055, 0.05, 0.05, 0.02, C_INK);
-      Q(E, 0.045, 0.65, crownZ(0.65) + 0.055, 0.05, 0.05, 0.02, C_INK);
-      Q(E, -0.58, 0.98, -0.28, 0.10, 0.72, 0.22, C_RED, MAT_SMOOTH, -0.55, 0.20);
-      Q(E, -0.62, 1.26, -0.50, 0.06, 0.26, 0.14, C_WHITE, MAT_SMOOTH, -0.75, 0.20);
+      seg(C, -0.22, 0.72, crownZ(0.72) + 0.01, 0.22, 1.00, crownZ(1.00) + 0.01, 0.06, C_BONE);
+      seg(C, 0.22, 0.72, crownZ(0.72) + 0.01, -0.22, 1.00, crownZ(1.00) + 0.01, 0.06, C_BONE);
+      Q(E, 0, 0.86, crownZ(0.86) + 0.03, 0.32, 0.28, 0.10, C_BONE);
+      Q(E, 0, 0.74, crownZ(0.74) + 0.02, 0.18, 0.08, 0.07, C_BONE);
+      Q(E, -0.07, 0.88, crownZ(0.88) + 0.075, 0.07, 0.07, 0.03, C_INK);
+      Q(E, 0.07, 0.88, crownZ(0.88) + 0.075, 0.07, 0.07, 0.03, C_INK);
+      Q(E, -0.64, 1.12, -0.30, 0.16, 0.95, 0.26, C_RED, MAT_SMOOTH, -0.55, 0.20);
+      Q(E, -0.70, 1.48, -0.58, 0.09, 0.32, 0.18, C_WHITE, MAT_SMOOTH, -0.75, 0.20);
     } else if (hatId === 11) {
-      // Propeller Beanie: four-color paneled dome, rolled white cuff, gold hub, spinning two-tone propeller
+      // Propeller Beanie: smooth four-color paneled dome, thick white cuff, raised gold hub, long two-tone propeller
       for (let q = 0; q < 4; q++) {
         const qx = q & 1 ? 1 : -1, qz = q & 2 ? -1 : 1;
-        Q(E, qx * 0.10, 0.44, qz * 0.10, 1.12, 0.88, 1.12, BEANIE_COLORS[q]);
+        Q(E, qx * 0.03, 0.48, qz * 0.03, 1.24, 1.04, 1.24, BEANIE_COLORS[q]);
       }
-      Q(T, 0, 0.38, 0, 1.30, 1.1, 1.30, C_WHITE);
-      Q(C, 0, 0.92, 0, 0.08, 0.14, 0.08, C_SILVER);
-      Q(E, 0, 1.00, 0, 0.18, 0.12, 0.18, C_GOLD);
+      Q(T, 0, 0.32, 0, 1.30, 1.6, 1.30, C_WHITE);
+      Q(C, 0, 1.05, 0, 0.09, 0.14, 0.09, C_SILVER);
+      Q(E, 0, 1.12, 0, 0.20, 0.14, 0.20, C_GOLD);
       const spin = yaw + simTime * 7.5;
-      const hy = headY + 1.02 * sy;
+      const hy = headY + 1.16 * sy;
       const hx = wx(0, 0), hz = wz(0, 0);
       const ux = Math.cos(spin) * sxz, uz = -Math.sin(spin) * sxz;
       for (let b = -1; b <= 1; b += 2) {
         const c = b > 0 ? C_RED : BEANIE_COLORS[1];
-        this.pushProp(E, hx + ux * 0.34 * b, hy, hz + uz * 0.34 * b, 0, spin, 0, 0.66 * sxz, 0.04 * sy, 0.20 * sxz, c[0], c[1], c[2], MAT_SMOOTH);
-        this.pushProp(E, hx + ux * 0.64 * b, hy, hz + uz * 0.64 * b, 0, spin, 0, 0.08 * sxz, 0.06 * sy, 0.08 * sxz, C_STAR[0], C_STAR[1], C_STAR[2], MAT_NEON);
+        this.pushProp(E, hx + ux * 0.45 * b, hy, hz + uz * 0.45 * b, 0, spin, 0, 0.90 * sxz, 0.05 * sy, 0.24 * sxz, c[0], c[1], c[2], MAT_SMOOTH);
+        this.pushProp(E, hx + ux * 0.88 * b, hy, hz + uz * 0.88 * b, 0, spin, 0, 0.10 * sxz, 0.07 * sy, 0.10 * sxz, C_STAR[0], C_STAR[1], C_STAR[2], MAT_NEON);
       }
     } else if (hatId === 12) {
-      // Charcoal Fedora: oval snap-brim, rounded pinched crown with top dent, white band with bow, teal feather
-      Q(C, 0, 0.52, 0.02, 1.86, 0.06, 1.80, C_CHAR, MAT_SMOOTH, 0.06);
-      Q(C, 0, 0.78, 0, 1.12, 0.46, 1.16, C_CHAR_L);
-      Q(E, 0, 0.98, 0, 1.10, 0.26, 1.14, C_CHAR_L);
-      Q(E, 0, 1.06, -0.02, 0.26, 0.10, 0.86, C_CHAR_D);
-      Q(C, 0, 0.62, 0, 1.16, 0.14, 1.20, C_WHITE);
-      Q(E, 0.56, 0.62, -0.10, 0.06, 0.12, 0.18, C_WHITE);
-      Q(E, 0.54, 0.76, 0.30, 0.06, 0.38, 0.10, C_TEAL, MAT_SMOOTH, 0, -0.45);
-      Q(E, 0.58, 0.70, 0.24, 0.05, 0.26, 0.08, C_LEATHER, MAT_SMOOTH, 0, -0.75);
+      // Charcoal Fedora: mid-grey tapered crown with center dent + front pinches, black band, snap-brim, long teal feather
+      Q(C, 0, 0.50, 0.02, 1.90, 0.10, 1.84, C_FEDORA_D, MAT_SMOOTH, 0.14);
+      Q(C, 0, 0.74, 0, 1.14, 0.38, 1.18, C_FEDORA);
+      Q(E, 0, 0.93, 0, 1.06, 0.30, 1.10, C_FEDORA);
+      Q(E, 0, 1.04, -0.02, 0.24, 0.10, 0.84, C_FEDORA_D);
+      Q(E, -0.24, 0.96, 0.42, 0.14, 0.20, 0.10, C_FEDORA_D);
+      Q(E, 0.24, 0.96, 0.42, 0.14, 0.20, 0.10, C_FEDORA_D);
+      Q(C, 0, 0.62, 0, 1.18, 0.14, 1.22, C_INK);
+      Q(E, 0.58, 0.62, -0.10, 0.07, 0.14, 0.20, C_INK);
+      Q(E, 0.56, 0.84, 0.28, 0.07, 0.55, 0.12, C_TEAL, MAT_SMOOTH, 0, -0.45);
+      Q(E, 0.60, 0.76, 0.22, 0.06, 0.34, 0.09, C_LEATHER, MAT_SMOOTH, 0, -0.75);
     } else if (hatId === 13) {
-      // Studio Headphones: smooth arched band with cushion, silver sliders, round red cups, cushion rings, glowing logo
-      let ox = -0.70, oy = 0.32;
+      // Studio Headphones: flat padded strap arching just over the head, silver sliders, round red cups, cushion rings, glowing logo
+      let ox = -0.70, oy = 0.34;
       for (let i = 1; i <= 6; i++) {
         const th = -HP + (i / 6) * Math.PI;
-        const x = Math.sin(th) * 0.70, y = 0.32 + 0.38 * Math.cos(th);
-        seg(C, ox, oy, 0, x, y, 0, 0.12, C_INK);
-        if (i < 6) Q(E, x, y, 0, 0.12, 0.12, 0.12, C_INK);
+        const x = Math.sin(th) * 0.70, y = 0.34 + 0.32 * Math.cos(th);
+        seg(C, ox, oy, 0, x, y, 0, 0.10, C_INK, MAT_SMOOTH, 0.26);
+        if (i < 6) Q(E, x, y, 0, 0.10, 0.10, 0.26, C_INK);
         ox = x; oy = y;
       }
-      Q(E, 0, 0.64, 0, 0.50, 0.06, 0.22, C_CUSHION);
       for (let s = -1; s <= 1; s += 2) {
-        seg(C, s * 0.70, 0.34, 0, s * 0.72, 0.22, 0, 0.06, C_SILVER);
+        seg(C, s * 0.70, 0.34, 0, s * 0.72, 0.22, 0, 0.07, C_SILVER);
         Q(C, s * 0.74, 0.02, 0, 0.62, 0.18, 0.62, C_RED, MAT_SMOOTH, 0, HP);
         Q(T, s * 0.64, 0.02, 0, 0.60, 1.2, 0.60, C_CUSHION, MAT_SMOOTH, 0, HP);
         Q(C, s * 0.64, 0.02, 0, 0.48, 0.06, 0.48, C_CUSHION, MAT_SMOOTH, 0, HP);
@@ -534,15 +549,15 @@ export class RenderBatches {
         Q(T, s * 0.865, 0.02, 0, 0.24, 0.6, 0.24, C_WHITE, MAT_NEON, 0, HP);
       }
     } else if (hatId === 14) {
-      // Neon Visor: curved wraparound cyan lens, slim frame, magenta side emitters, temple straps, sweeping scanline
-      Q(E, 0, 0.12, 0.40, 1.36, 0.32, 0.64, C_FRAME);
-      Q(E, 0, 0.12, 0.42, 1.34, 0.24, 0.62, C_CYAN, MAT_NEON);
+      // Neon Visor: tall curved wraparound lens in a dark frame, head strap for the back view, big magenta emitters, scanline
+      Q(T, 0, 0.14, 0, 1.24, 1.2, 1.24, C_FRAME);
+      Q(E, 0, 0.12, 0.40, 1.38, 0.44, 0.66, C_FRAME);
+      Q(E, 0, 0.12, 0.43, 1.34, 0.34, 0.62, C_CYAN, MAT_NEON);
       for (let s = -1; s <= 1; s += 2) {
-        Q(E, s * 0.67, 0.14, 0.40, 0.08, 0.10, 0.10, C_MAGENTA, MAT_NEON);
-        seg(C, s * 0.64, 0.14, 0.34, s * 0.62, 0.14, -0.30, 0.06, C_FRAME);
+        Q(E, s * 0.68, 0.14, 0.40, 0.12, 0.14, 0.14, C_MAGENTA, MAT_NEON);
       }
       const scan = Math.sin(simTime * 3) * 0.36;
-      Q(E, scan, 0.12, 0.40 + 0.31 * Math.sqrt(1 - (scan / 0.67) ** 2) + 0.012, 0.06, 0.22, 0.02, C_WHITE, MAT_NEON);
+      Q(E, scan, 0.12, 0.43 + 0.31 * Math.sqrt(1 - (scan / 0.67) ** 2) + 0.012, 0.06, 0.30, 0.02, C_WHITE, MAT_NEON);
     }
   }
 

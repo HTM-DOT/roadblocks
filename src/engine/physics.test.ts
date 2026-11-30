@@ -30,6 +30,7 @@ import {
   buildR6HeadMesh,
   buildSphereMesh,
   buildLinkedSwordMesh,
+  buildPropMeshes,
   type MeshData,
 } from './meshes';
 import { RenderBatches, INSTANCE_FLOATS } from './instanceBuilder';
@@ -211,6 +212,7 @@ test('all procedural meshes have strictly outward CCW triangle winding (no insid
   checkOutwardCCW('R6Head', buildR6HeadMesh());
   checkOutwardCCW('Sphere', buildSphereMesh());
   checkOutwardCCW('LinkedSword', buildLinkedSwordMesh());
+  buildPropMeshes().forEach((m, i) => checkOutwardCCW(`Prop${i}`, m));
 });
 
 test('R6 avatar limbs pivot from hip/shoulder sockets (never upside down) across walk, jump, and sword poses', () => {

@@ -129,7 +129,8 @@ export function buildR6HeadMesh(): MeshData {
 /**
  * Generates a smooth UV sphere of radius 0.5 for projectiles, bombs, snowballs, meteors.
  */
-export function buildSphereMesh(latSegs = 10, lonSegs = 14): MeshData {
+// 18x28: accessory domes/ellipsoids intersect the head, and coarser tessellation shows a jagged seam.
+export function buildSphereMesh(latSegs = 18, lonSegs = 28): MeshData {
   const verts: number[] = [];
   const inds: number[] = [];
   const r = 0.5;
