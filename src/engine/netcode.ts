@@ -48,6 +48,7 @@ const TX_EVENT_VIEW = new DataView(TX_EVENT_BUF);
 const TX_EVENT_U8 = new Uint8Array(TX_EVENT_BUF);
 
 const TEXT_ENC = new TextEncoder();
+const ATMOS_NET_LIST: readonly string[] = ['', 'day', 'sunset', 'night', 'storm', 'blizzard', 'volcano', 'sandstorm', 'acid'];
 const TEXT_DEC = new TextDecoder();
 
 export function encodeInputPacket(
@@ -129,6 +130,8 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
   v.setFloat32(o, world.lightningZ, true); o += 4;
   v.setFloat32(o, world.lightningWarnTimer, true); o += 4;
   v.setFloat32(o, world.lightningStrikeFlash, true); o += 4;
+  const atmosIdx = ATMOS_NET_LIST.indexOf(world.atmospherePreset);
+  v.setUint8(o++, atmosIdx >= 0 ? atmosIdx : 0);
 
   // Count active players
   let pCount = 0;
@@ -455,6 +458,7 @@ export function applySnapshotPacket(
   const lz = view.getFloat32(o, true); o += 4;
   const lWarn = view.getFloat32(o, true); o += 4;
   const lFlash = view.getFloat32(o, true); o += 4;
+  const atmosIdx = view.getUint8(o++);
 
   const needsReload = mode !== world.mode || (mode === MODE_DISASTER && (mapId !== world.disasterMapId || roundId !== world.roundId));
   if (needsReload && onModeChange) {
@@ -479,6 +483,7 @@ export function applySnapshotPacket(
   world.lightningZ = lz;
   world.lightningWarnTimer = lWarn;
   world.lightningStrikeFlash = lFlash;
+  world.atmospherePreset = ATMOS_NET_LIST[atmosIdx] ?? '';
   if (mode === MODE_DISASTER) {
     world.applyDisasterEventModifiers();
   }

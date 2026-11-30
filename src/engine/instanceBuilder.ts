@@ -21,6 +21,7 @@ import {
   BF_VANISHING,
   BF_SPLEEF,
   BF_BURNING,
+  SHAPE_WEDGE,
   MODE_DISASTER,
   DISASTER_NONE,
   DISASTER_ACID,
@@ -50,6 +51,8 @@ export const MAX_TRANSP_INST = 4096;
 export const MAX_HEAD_INST = 16;
 export const MAX_SPHERE_INST = 512;
 export const MAX_SWORD_INST = 16;
+export const MAX_WEDGE_INST = 2048;
+export const MAX_WEDGE_TRANSP_INST = 512;
 
 // Smooth accessory meshes (index = props[] slot; renderers build them in this order). PROP_SPHERE routes to the sphere batch.
 export const PROP_CYL = 0;
@@ -125,6 +128,12 @@ export class RenderBatches {
   public readonly brickTransp = new Float32Array(MAX_TRANSP_INST * INSTANCE_FLOATS);
   public brickTranspCount = 0;
 
+  public readonly wedgeOpaque = new Float32Array(MAX_WEDGE_INST * INSTANCE_FLOATS);
+  public wedgeOpaqueCount = 0;
+
+  public readonly wedgeTransp = new Float32Array(MAX_WEDGE_TRANSP_INST * INSTANCE_FLOATS);
+  public wedgeTranspCount = 0;
+
   public readonly heads = new Float32Array(MAX_HEAD_INST * INSTANCE_FLOATS);
   public headCount = 0;
 
@@ -181,6 +190,32 @@ export class RenderBatches {
     buf[o + 20] = mat; buf[o + 21] = sx; buf[o + 22] = sy; buf[o + 23] = sz;
     if (opaque) this.brickOpaqueCount = count + 1;
     else this.brickTranspCount = count + 1;
+  }
+
+  public pushWedge(
+    opaque: boolean,
+    px: number, py: number, pz: number,
+    ry: number,
+    sx: number, sy: number, sz: number,
+    r: number, g: number, b: number, a: number,
+    mat: number
+  ): void {
+    const buf = opaque ? this.wedgeOpaque : this.wedgeTransp;
+    const max = opaque ? MAX_WEDGE_INST : MAX_WEDGE_TRANSP_INST;
+    const count = opaque ? this.wedgeOpaqueCount : this.wedgeTranspCount;
+    if (count >= max) return;
+    const o = count * INSTANCE_FLOATS;
+    mat4FromPosEulerScale(buf, o, px, py, pz, 0, ry, 0, sx, sy, sz);
+    buf[o + 16] = r;
+    buf[o + 17] = g;
+    buf[o + 18] = b;
+    buf[o + 19] = a;
+    buf[o + 20] = mat;
+    buf[o + 21] = sx;
+    buf[o + 22] = sy;
+    buf[o + 23] = sz;
+    if (opaque) this.wedgeOpaqueCount = count + 1;
+    else this.wedgeTranspCount = count + 1;
   }
 
   public pushBrick(
@@ -660,6 +695,8 @@ export class RenderBatches {
   public buildFromWorld(world: WorldState, hideLocalSlot = -1, viewProj?: Float32Array): void {
     this.brickOpaqueCount = 0;
     this.brickTranspCount = 0;
+    this.wedgeOpaqueCount = 0;
+    this.wedgeTranspCount = 0;
     this.headCount = 0;
     this.sphereCount = 0;
     this.swordCount = 0;
@@ -683,7 +720,9 @@ export class RenderBatches {
       const hx = world.bHalfX[i];
       const hy = world.bHalfY[i];
       const hz = world.bHalfZ[i];
-      if (doCull && !this.aabbInFrustum(cx, cy, cz, hx, hy, hz)) {
+      const whx = world.brickWorldHalfX(i);
+      const whz = world.brickWorldHalfZ(i);
+      if (doCull && !this.aabbInFrustum(cx, cy, cz, whx, hy, whz)) {
         this.lastCulledCount++;
         continue;
       }
@@ -708,12 +747,31 @@ export class RenderBatches {
         mat = MAT_NEON;
       }
 
-      this.pushBrickAABB(
-        a >= 0.99,
-        cx, cy, cz,
-        hx * 2, hy * 2, hz * 2,
-        r, g, b, a, mat
-      );
+      const rot = world.bRotY[i] & 3;
+      if (world.bShape[i] === SHAPE_WEDGE) {
+        this.pushWedge(
+          a >= 0.99,
+          cx, cy, cz,
+          rot * (Math.PI * 0.5),
+          hx * 2, hy * 2, hz * 2,
+          r, g, b, a, mat
+        );
+      } else if (rot !== 0) {
+        this.pushBrick(
+          a >= 0.99,
+          cx, cy, cz,
+          0, rot * (Math.PI * 0.5), 0,
+          hx * 2, hy * 2, hz * 2,
+          r, g, b, a, mat
+        );
+      } else {
+        this.pushBrickAABB(
+          a >= 0.99,
+          cx, cy, cz,
+          hx * 2, hy * 2, hz * 2,
+          r, g, b, a, mat
+        );
+      }
     }
 
     // 2. Natural Disaster Visuals (Acid, Tsunami, Volcano, Lightning, Lobby Phase Beacon)

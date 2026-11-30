@@ -1,3 +1,6 @@
+import { ATMOSPHERE_PRESETS, cloneAtmosphere, lerpAtmosphereInPlace, resolveAtmospherePresetName } from './atmosphere';
+import { packBricks, unpackBricks } from '../../server/types';
+import { loadCustomPlace } from './maps';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -33,6 +36,13 @@ import {
   EVENT_TURBO_SPEED,
   EVENT_BLITZ,
   BF_BURNING,
+  BF_INTERACT,
+  BF_BOUNCE,
+  BTN_INTERACT,
+  SFX_INTERACT,
+  SFX_FALL_THUD,
+  SHAPE_WEDGE,
+  MAT_STUDDED,
   BF_FOLIAGE,
   PROJ_LAVA,
   GRAVITY,
@@ -41,15 +51,18 @@ import {
   PLAYER_HEIGHT,
   BF_SOLID,
   BF_TRUSS,
+  BTN_JUMP,
   BF_SPLEEF,
   BF_FINISH,
   BF_TEAM_SPAWN,
   BF_MOVING,
+  BF_SOLID,
   MAX_DEBRIS,
 } from './physics';
 import { loadMap, DISASTER_MAP_COUNT, DISASTER_MAPS } from './maps';
 import {
   buildBeveledBrickMesh,
+  buildWedgeMesh,
   buildR6HeadMesh,
   buildSphereMesh,
   buildLinkedSwordMesh,
@@ -614,4 +627,220 @@ test('Natural Disaster Overhaul: client prediction (isClient=true) never runs au
   let burning = 0;
   for (let b = 0; b < w.brickCount; b++) if (w.bFlags[b] & BF_BURNING) burning++;
   assert.equal(burning, 0, 'Client prediction must not locally ignite or destroy bricks');
+});
+
+
+test('Engine Upgrade: Wedge ramps allow smooth walking UP in all 4 rotY orientations and block back wall', () => {
+  for (let rotY = 0; rotY < 4; rotY++) {
+    const w = new WorldState();
+    w.pConnected[0] = 1;
+    // Floor + wedge ramp centered at (0, 2, 0), height 4 (y in [0, 4]), run 8 along local Z, width 6 along local X
+    w.addBrick(0, -1, 0, 60, 2, 60, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    w.addWedge(0, 2, 0, 6, 4, 8, 0.8, 0.8, 0.8, rotY, MAT_STUDDED, BF_SOLID);
+    w.rebuildSpatialGrid();
+
+    // Direction of climb: rotY=0 -> +Z, 1 -> +X, 2 -> -Z, 3 -> -X
+    const dirs: Array<[number, number]> = [[0, 1], [1, 0], [0, -1], [-1, 0]];
+    const [dx, dz] = dirs[rotY];
+
+    // Place player right before low edge and walk up without jumping
+    w.pAlive[0] = 1;
+    w.pPosX[0] = -dx * 5.2;
+    w.pPosY[0] = 0.05;
+    w.pPosZ[0] = -dz * 5.2;
+    w.pVelX[0] = 0; w.pVelY[0] = 0; w.pVelZ[0] = 0;
+    w.inMoveX[0] = dx;
+    w.inMoveZ[0] = dz;
+    w.inButtons[0] = 0;
+
+    let maxY = 0;
+    for (let t = 0; t < 26; t++) {
+      stepWorld(w, 1 / 30);
+      if (w.pPosY[0] > maxY) maxY = w.pPosY[0];
+    }
+    assert.ok(maxY >= 3.2, `rotY=${rotY}: expected player to climb smoothly up ramp without jumping, got maxY=${maxY.toFixed(2)}`);
+
+    // Now test approaching the tall vertical back wall from behind — should be blocked, not teleported onto top!
+    w.pPosX[0] = dx * 5.5;
+    w.pPosY[0] = 0.05;
+    w.pPosZ[0] = dz * 5.5;
+    w.pVelX[0] = 0; w.pVelY[0] = 0; w.pVelZ[0] = 0;
+    w.inMoveX[0] = -dx;
+    w.inMoveZ[0] = -dz;
+    for (let t = 0; t < 15; t++) stepWorld(w, 1 / 30);
+    assert.ok(w.pPosY[0] < 1.0, `rotY=${rotY}: back vertical wall must block climbing from behind (got y=${w.pPosY[0].toFixed(2)})`);
+  }
+});
+
+test('Engine Upgrade: 90-degree rotated box uses swapped world half-extents for collision & spatial grid', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  w.addBrick(0, -1, 0, 40, 2, 40, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  // Long wall sx=12, sy=6, sz=2 rotated 90 deg -> world halfX=1, world halfZ=6!
+  const wall = w.addBrick(0, 3, 0, 12, 6, 2, 0.8, 0.2, 0.2, MAT_STUDDED, BF_SOLID);
+  w.setBrickRotation(wall, 1);
+  w.rebuildSpatialGrid();
+
+  assert.equal(w.brickWorldHalfX(wall), 1);
+  assert.equal(w.brickWorldHalfZ(wall), 6);
+
+  // Walking at z=4.5 across x=0 must hit the rotated wall (since world halfZ=6)
+  w.pAlive[0] = 1;
+  w.pPosX[0] = -3.0; w.pPosY[0] = 0.05; w.pPosZ[0] = 4.5;
+  w.inMoveX[0] = 1; w.inMoveZ[0] = 0;
+  for (let t = 0; t < 20; t++) stepWorld(w, 1 / 30);
+  assert.ok(w.pPosX[0] < -1.0, `Rotated wall should block player at z=4.5 (got x=${w.pPosX[0].toFixed(2)})`);
+});
+
+test('Engine Upgrade: Fall damage & Falling Debris impact damage respect thresholds, cooldown, and Lobby immunity', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  loadMap(w, MODE_DISASTER, 1, 0); // Active disaster phase -> fall & debris damage enabled
+  assert.equal(w.fallDamageEnabled, true);
+  assert.equal(w.debrisDamageEnabled, true);
+
+  // 1. High-velocity landing deals fall damage (capped <= 85) and emits SFX_FALL_THUD
+  let thuds = 0;
+  w.pPosX[0] = 0; w.pPosY[0] = 4.0; w.pPosZ[0] = -20;
+  w.pVelY[0] = -64; // > 46 studs/s threshold
+  w.pGrounded[0] = 0;
+  w.pHp[0] = 100;
+  for (let t = 0; t < 10 && !w.pGrounded[0]; t++) {
+    stepWorld(w, 1 / 30, { onSfx: (id) => { if (id === SFX_FALL_THUD) thuds++; } });
+  }
+  assert.ok(w.pHp[0] < 100 && w.pHp[0] >= 15, `Expected fall damage in (0, 85], got hp=${w.pHp[0]}`);
+  assert.ok(thuds >= 1, 'Expected SFX_FALL_THUD on hard landing');
+
+  // 2. Fast large falling debris damages player once per 0.6s cooldown
+  w.pPosX[0] = 0; w.pPosY[0] = 1.0; w.pPosZ[0] = -20;
+  w.pVelX[0] = 0; w.pVelY[0] = 0; w.pVelZ[0] = 0;
+  w.pHp[0] = 100;
+  w.pDebrisHitCooldown[0] = 0;
+  w.spawnDebris(0, 4.0, -20, 0, -24, 0, 1.2, 1.0, 1.2, 0.8, 0.3, 0.2, MAT_STUDDED, 5.0);
+  for (let t = 0; t < 5; t++) stepWorld(w, 1 / 30);
+  assert.equal(w.pHp[0], 84, 'Large fast falling debris must deal 16 HP damage');
+
+  // 3. Lobby players are completely immune to fall damage & debris damage
+  w.spawnPlayerAtLobby(0);
+  w.pHp[0] = 100;
+  w.pPosY[0] += 3.0;
+  w.pVelY[0] = -65;
+  w.pGrounded[0] = 0;
+  for (let t = 0; t < 10; t++) stepWorld(w, 1 / 30);
+  assert.equal(w.pHp[0], 100, 'Lobby player must be immune to fall damage');
+});
+
+test('Engine Upgrade: ProximityPrompt [E] triggers on rising edge only and Atmosphere presets lerp cleanly', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  w.addBrick(0, -1, 0, 40, 2, 40, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  const kiosk = w.addBrick(3, 2, 0, 2, 3, 2, 0.2, 0.8, 1.0, MAT_STUDDED, BF_SOLID);
+  w.setBrickTag(kiosk, 'test_kiosk');
+  w.setBrickPrompt(kiosk, 'Activate Terminal');
+  w.rebuildSpatialGrid();
+
+  assert.ok((w.bFlags[kiosk] & BF_INTERACT) !== 0);
+  assert.equal(w.getBrickPrompt(kiosk), 'Activate Terminal');
+  assert.equal(w.findNearestPromptBrick(0, 2, 0, 9.0), kiosk);
+
+  w.pAlive[0] = 1;
+  w.pPosX[0] = 0; w.pPosY[0] = 0.05; w.pPosZ[0] = 0;
+  let interactCalls = 0;
+  let interactSfx = 0;
+  w.inButtons[0] = BTN_INTERACT;
+  // Hold BTN_INTERACT for 5 ticks — must trigger ONCE (rising edge only)
+  for (let t = 0; t < 5; t++) {
+    stepWorld(w, 1 / 30, {
+      onBrickInteract: (_slot, b) => { if (b === kiosk) interactCalls++; },
+      onSfx: (id) => { if (id === SFX_INTERACT) interactSfx++; },
+    });
+  }
+  assert.equal(interactCalls, 1, 'ProximityPrompt must fire once on rising edge');
+  assert.equal(interactSfx, 1, 'ProximityPrompt must emit SFX_INTERACT');
+
+  // Atmosphere resolution & lerp
+  w.atmospherePreset = 'night';
+  assert.equal(resolveAtmospherePresetName(w), 'night');
+  const atmos = cloneAtmosphere(ATMOSPHERE_PRESETS.day);
+  lerpAtmosphereInPlace(atmos, ATMOSPHERE_PRESETS.night, 0.5, 0.8);
+  assert.ok(atmos.ambientTint < ATMOSPHERE_PRESETS.day.ambientTint && atmos.ambientTint > ATMOSPHERE_PRESETS.night.ambientTint);
+  assert.equal(atmos.flashBoost, 0.8);
+
+  // Packed brick round-trip preserves shape, rotY, and prompt
+  const packed = packBricks([
+    { x: 1, y: 2, z: 3, sx: 4, sy: 4, sz: 6, colorIdx: 2, mat: MAT_STUDDED, flags: BF_SOLID, shape: SHAPE_WEDGE, rotY: 3, tag: 'ramp1', prompt: 'Inspect Ramp' },
+  ]);
+  const unpacked = unpackBricks(packed);
+  assert.equal(unpacked.length, 1);
+  assert.equal(unpacked[0].shape, SHAPE_WEDGE);
+  assert.equal(unpacked[0].rotY, 3);
+  assert.equal(unpacked[0].prompt, 'Inspect Ramp');
+  loadCustomPlace(w, unpacked, [1]);
+  assert.equal(w.bShape[0], SHAPE_WEDGE);
+  assert.equal(w.bRotY[0], 3);
+  assert.equal(w.getBrickPrompt(0), 'Inspect Ramp');
+});
+
+
+test('Engine Upgrade Regressions: Jumping on wedge, walking DOWN wedge, client prediction immunity, and surface-distance prompt', () => {
+  // 1. P0-1: Jumping on the middle of a wedge must lift the player UP, never teleport under the floor!
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  w.addBrick(0, -1, 0, 60, 2, 60, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  w.addWedge(0, 2, 0, 6, 4, 8, 0.8, 0.8, 0.8, 0, MAT_STUDDED, BF_SOLID);
+  w.rebuildSpatialGrid();
+
+  w.pAlive[0] = 1;
+  w.pPosX[0] = 0; w.pPosY[0] = 2.05; w.pPosZ[0] = 0;
+  w.pGrounded[0] = 1;
+  w.pVelY[0] = 0;
+  w.inButtons[0] = BTN_JUMP;
+  stepWorld(w, 1 / 30);
+  assert.ok(w.pPosY[0] > 2.4, `P0-1: Jumping on wedge must move player upward, got y=${w.pPosY[0].toFixed(3)}`);
+  assert.ok(w.pVelY[0] > 15, `P0-1: Jumping on wedge must keep upward velocity, got velY=${w.pVelY[0].toFixed(2)}`);
+
+  // 1b. P0-Round2: Jumping WHILE running uphill on a wedge must never horizontally eject the player!
+  w.pPosX[0] = 0; w.pPosY[0] = 2.01; w.pPosZ[0] = 0;
+  w.pVelX[0] = 0; w.pVelY[0] = 0; w.pVelZ[0] = 0;
+  w.pGrounded[0] = 1;
+  w.inMoveX[0] = 0; w.inMoveZ[0] = 1;
+  w.inButtons[0] = BTN_JUMP;
+  stepWorld(w, 1 / 30);
+  assert.ok(Math.abs(w.pPosZ[0]) < 1.2, `P0-R2: Uphill wedge jump must not eject player horizontally, got z=${w.pPosZ[0].toFixed(3)}`);
+  assert.ok(w.pPosY[0] > 2.4, `P0-R2: Uphill wedge jump must lift player cleanly, got y=${w.pPosY[0].toFixed(3)}`);
+
+  // 2. P1-1: Walking DOWN a wedge stays grounded smoothly without bouncing
+  w.pPosX[0] = 0; w.pPosY[0] = 3.55; w.pPosZ[0] = 3.0;
+  w.pVelX[0] = 0; w.pVelY[0] = 0; w.pVelZ[0] = 0;
+  w.pGrounded[0] = 1;
+  w.inMoveX[0] = 0; w.inMoveZ[0] = -1;
+  w.inButtons[0] = 0;
+  let groundedTicks = 0;
+  for (let t = 0; t < 10; t++) {
+    stepWorld(w, 1 / 30);
+    if (w.pGrounded[0]) groundedTicks++;
+  }
+  assert.ok(groundedTicks >= 8, `P1-1: Walking down wedge must stay grounded (>=8/10 ticks), got ${groundedTicks}/10`);
+
+  // 3. P1-2: Client-side prediction (isClient=true) never applies authoritative fall or debris damage
+  const w2 = new WorldState();
+  w2.pConnected[0] = 1;
+  loadMap(w2, MODE_DISASTER, 1, 0);
+  w2.pPosX[0] = 0; w2.pPosY[0] = 4.0; w2.pPosZ[0] = -20;
+  w2.pVelY[0] = -64;
+  w2.pGrounded[0] = 0;
+  w2.pHp[0] = 100;
+  for (let t = 0; t < 10; t++) stepWorld(w2, 1 / 30, undefined, true);
+  assert.equal(w2.pHp[0], 100, 'P1-2: Client prediction must never apply fall damage');
+  w2.spawnDebris(0, 4.0, -20, 0, -24, 0, 1.2, 1.0, 1.2, 0.8, 0.3, 0.2, MAT_STUDDED, 5.0);
+  for (let t = 0; t < 5; t++) stepWorld(w2, 1 / 30, undefined, true);
+  assert.equal(w2.pHp[0], 100, 'P1-2: Client prediction must never apply debris impact damage');
+
+  // 4. P2-7: findNearestPromptBrick uses brick AABB surface distance (not center)
+  const w3 = new WorldState();
+  const wideDoor = w3.addBrick(0, 3, 0, 26, 6, 2, 0.4, 0.4, 0.4, MAT_STUDDED, BF_SOLID);
+  w3.setBrickPrompt(wideDoor, 'Open Gate');
+  w3.rebuildSpatialGrid();
+  // Player at x=15 (2 studs from surface, 15 studs from center > 9.0) must still detect prompt!
+  assert.equal(w3.findNearestPromptBrick(15, 2, 0, 9.0), wideDoor, 'P2-7: Large brick prompt must be detectable near its surface');
 });

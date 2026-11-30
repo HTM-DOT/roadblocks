@@ -49,7 +49,8 @@ export const CATEGORY_COLOR: Record<BlockCategory, string> = Object.fromEntries(
 ) as Record<BlockCategory, string>;
 
 const TOOLS_OPT = ['Any', 'Sword', 'Rocket', 'Slingshot', 'Bomb', 'Snowball'];
-const SOUNDS_OPT = ['Jump', 'Bounce', 'Slash', 'Lunge', 'Rocket', 'Explosion', 'Clatter', 'Oof', 'Chime', 'Checkpoint', 'TileDrop'];
+const SOUNDS_OPT = ['Jump', 'Bounce', 'Slash', 'Lunge', 'Rocket', 'Explosion', 'Clatter', 'Oof', 'Chime', 'Checkpoint', 'TileDrop', 'Interact', 'FallThud'];
+const ATMOSPHERE_OPT = ['day', 'sunset', 'night', 'storm', 'blizzard', 'volcano', 'sandstorm', 'acid', 'auto'];
 const DISASTERS_OPT = ['None', 'Meteor Shower', 'Rising Acid', 'Tornado', 'Earthquake', 'Tsunami', 'Blizzard', 'Volcanic Eruption', 'Thunderstorm', 'Sandstorm', 'Inferno'];
 const TEAMS_OPT = ['Red', 'Blue', 'Yellow', 'Green'];
 const BOOL_OPT = ['True', 'False'];
@@ -59,6 +60,7 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 'ev_game_start',      category: 'events', shape: 'hat', label: 'When Game Starts', fields: [] },
   { op: 'ev_round_start',     category: 'events', shape: 'hat', label: 'When Round Starts', fields: [] },
   { op: 'ev_brick_touched',   category: 'events', shape: 'hat', label: 'When Brick Touched', fields: [{ name: 'tag', label: 'tag', kind: 'text', default: 'button' }] },
+  { op: 'ev_brick_interact',  category: 'events', shape: 'hat', label: 'When Brick Interacted [E]', fields: [{ name: 'tag', label: 'tag', kind: 'text', default: 'terminal' }] },
   { op: 'ev_brick_destroyed', category: 'events', shape: 'hat', label: 'When Brick Destroyed', fields: [{ name: 'tag', label: 'tag', kind: 'text', default: 'target' }] },
   { op: 'ev_player_spawn',    category: 'events', shape: 'hat', label: 'When Player Spawns', fields: [] },
   { op: 'ev_player_died',     category: 'events', shape: 'hat', label: 'When Player Dies', fields: [] },
@@ -90,6 +92,8 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 'w_gravity',          category: 'world', shape: 'stack', label: 'Set World Gravity', fields: [{ name: 'g', kind: 'number', default: 32, socket: true }] },
   { op: 'w_fluid_level',      category: 'world', shape: 'stack', label: 'Set Hazard Fluid Y', fields: [{ name: 'y', kind: 'number', default: 2, socket: true }] },
   { op: 'w_disaster',         category: 'world', shape: 'stack', label: 'Trigger Disaster', fields: [{ name: 'kind', kind: 'select', default: 'Meteor Shower', options: DISASTERS_OPT }] },
+  { op: 'w_atmosphere',       category: 'world', shape: 'stack', label: 'Set Sky Atmosphere', fields: [{ name: 'preset', kind: 'select', default: 'sunset', options: ATMOSPHERE_OPT }] },
+  { op: 'w_set_prompt',       category: 'world', shape: 'stack', label: 'Set Brick [E] Prompt', fields: [{ name: 'tag', kind: 'text', default: 'terminal' }, { name: 'label', label: 'text', kind: 'text', default: 'Activate', socket: true }] },
 
   // --- PLAYER & COMBAT ---
   { op: 'p_tp_pos',           category: 'player', shape: 'stack', label: 'Teleport Player To', fields: [{ name: 'x', label: 'X', kind: 'number', default: 0, socket: true }, { name: 'y', label: 'Y', kind: 'number', default: 5, socket: true }, { name: 'z', label: 'Z', kind: 'number', default: 0, socket: true }] },

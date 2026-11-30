@@ -156,3 +156,19 @@ test('binary snapshot replicates Natural Disaster mapId, roundId, events, lightn
   applySnapshotPacket(new DataView(pkt2.buffer, pkt2.byteOffset, pkt2.byteLength), client, 1);
   assert.equal(client.gravity, 27.0, 'Client gravity must derive from replicated EVENT_LOW_GRAVITY');
 });
+
+
+test('Engine Upgrade: binary snapshot replicates atmospherePreset cleanly', () => {
+  const host = new WorldState();
+  const client = new WorldState();
+  host.pConnected[0] = 1;
+  client.pConnected[0] = 1;
+  host.atmospherePreset = 'volcano';
+  const pkt = encodeSnapshotPacket(host, 42);
+  applySnapshotPacket(new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength), client, 0);
+  assert.equal(client.atmospherePreset, 'volcano');
+  host.atmospherePreset = '';
+  const pkt2 = encodeSnapshotPacket(host, 43);
+  applySnapshotPacket(new DataView(pkt2.buffer, pkt2.byteOffset, pkt2.byteLength), client, 0);
+  assert.equal(client.atmospherePreset, '');
+});

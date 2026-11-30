@@ -228,6 +228,7 @@ export function mountBloxStudioView(
             }">${t === 'boxfill' ? 'Box Fill' : t}</button>
           `).join('')}
           <button id="st-focus" type="button" class="rbx-btn-grey px-2 py-1 rounded" title="Focus Camera on Selection (F)">Focus</button>
+          <button id="st-rot" type="button" class="rbx-btn-grey px-2 py-1 rounded" title="Rotate 90° (R)">Rotate [R]</button>
           <button id="st-dup" type="button" class="rbx-btn-grey px-2 py-1 rounded">Clone</button>
           <button id="st-undo" type="button" class="rbx-btn-grey px-2 py-1 rounded">Undo</button>
           <button id="st-redo" type="button" class="rbx-btn-grey px-2 py-1 rounded">Redo</button>
@@ -391,10 +392,14 @@ export function mountBloxStudioView(
     const alpha = b.alpha ?? 1.0;
     inspectorEl.innerHTML = `
       <div class="font-extrabold text-[#134a8a]">${selCount > 1 ? `${selCount} Parts Selected` : `Part #${studio.selectedIdx + 1}`}</div>
-      <div class="text-[11px] font-mono text-[#243040]">Pos: (${b.x}, ${b.y}, ${b.z}) · Size: (${b.sx}×${b.sy}×${b.sz})</div>
+      <div class="text-[11px] font-mono text-[#243040]">Pos: (${b.x}, ${b.y}, ${b.z}) · Size: (${b.sx}×${b.sy}×${b.sz}) · Rot: ${((b.rotY || 0) & 3) * 90}°</div>
       <div>
         <label class="block text-[11px] font-bold text-[#354354] mb-0.5">Brick Tag (for Scripts)</label>
         <input id="st-prop-tag" type="text" maxlength="32" value="${esc(b.tag || '')}" placeholder="e.g. button, door, coin" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-0.5 text-xs" />
+      </div>
+      <div>
+        <label class="block text-[11px] font-bold text-[#354354] mb-0.5">ProximityPrompt [E] Label</label>
+        <input id="st-prop-prompt" type="text" maxlength="48" value="${esc(b.prompt || '')}" placeholder="e.g. Open Door, Activate" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-0.5 text-xs" />
       </div>
       <div class="flex items-center justify-between gap-2">
         <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer">
@@ -424,6 +429,9 @@ export function mountBloxStudioView(
     inspectorEl.querySelector('#st-prop-tag')?.addEventListener('change', (e) => {
       studio.setSelectedTag((e.target as HTMLInputElement).value);
       blockEditor?.render();
+    });
+    inspectorEl.querySelector('#st-prop-prompt')?.addEventListener('change', (e) => {
+      studio.setSelectedPrompt((e.target as HTMLInputElement).value);
     });
     inspectorEl.querySelector('#st-prop-solid')?.addEventListener('change', (e) => {
       studio.setSelectedSolid((e.target as HTMLInputElement).checked);
@@ -594,6 +602,7 @@ export function mountBloxStudioView(
   });
 
   container.querySelector('#st-focus')?.addEventListener('click', () => studio.focusSelected());
+  container.querySelector('#st-rot')?.addEventListener('click', () => studio.rotateSelected());
   container.querySelector('#st-dup')?.addEventListener('click', () => studio.duplicateSelected());
   container.querySelector('#st-undo')?.addEventListener('click', () => studio.undo());
   container.querySelector('#st-redo')?.addEventListener('click', () => studio.redo());

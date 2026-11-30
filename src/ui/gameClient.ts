@@ -27,6 +27,10 @@ import {
   TOOL_SLINGSHOT,
   TOOL_BOMB,
   TOOL_SNOWBALL,
+  BTN_JUMP,
+  BTN_USE,
+  BTN_LUNGE,
+  BTN_INTERACT,
 } from '../engine/physics';
 import { projectWorldToScreen } from '../engine/math';
 import { DISASTER_MAPS } from '../engine/maps';
@@ -153,6 +157,21 @@ export class InPageGameClient implements HudBridge {
   private readonly labelNameEls: HTMLElement[] = [];
   private readonly labelSpeechEls: HTMLElement[] = [];
   private readonly portalNodes: HTMLElement[] = [];
+  private promptBadgeEl!: HTMLButtonElement;
+  private promptBadgeTextEl!: HTMLElement;
+  private touchHudEl!: HTMLElement;
+  private touchInteractBtn!: HTMLButtonElement;
+  private touchEnabled = false;
+  private joyTouchId: number | null = null;
+  private camTouchId: number | null = null;
+  private camTouchLastX = 0;
+  private camTouchLastY = 0;
+  private joyCenterX = 0;
+  private joyCenterY = 0;
+  private joyKnobEl: HTMLElement | null = null;
+  private onCanvasTouchStart!: (e: TouchEvent) => void;
+  private onCanvasTouchMove!: (e: TouchEvent) => void;
+  private onCanvasTouchEnd!: (e: TouchEvent) => void;
   private readonly projScratch = new Float32Array(3);
 
   private perfTickTimer = 0;
@@ -211,6 +230,7 @@ export class InPageGameClient implements HudBridge {
         else if (ev.type === 'chat') this.sessionChat = true;
       },
       onPlayersChanged: () => this.syncHostBeacon(),
+      onCanvasReplaced: (nextCanvas) => this.rebindCanvasTouch(nextCanvas),
     });
 
     this.globalKeyHandler = (e: KeyboardEvent) => {
@@ -233,6 +253,7 @@ export class InPageGameClient implements HudBridge {
       }
     };
     window.addEventListener('keydown', this.globalKeyHandler);
+    window.addEventListener('blur', this.resetTouchTracking);
     this.wireActions();
   }
 
@@ -407,6 +428,30 @@ export class InPageGameClient implements HudBridge {
           <div class="font-bold text-cyan-400 mb-0.5">Script Debug Console</div>
           <div id="gc-script-debug-lines" class="space-y-0.5"></div>
         </div>` : ''}
+        <!-- Projected 3D ProximityPrompt [E] Badge -->
+        <button id="gc-prompt-badge" type="button" tabindex="-1"
+          class="fixed top-0 left-0 z-[25] hidden px-3 py-1.5 rounded-md bg-[#111827eb] border-2 border-[#38bdf8] text-white text-xs font-extrabold shadow-xl flex items-center gap-2 cursor-pointer active:scale-95">
+          <span class="px-1.5 py-0.5 rounded bg-[#38bdf8] text-[#0f172a] font-mono text-[11px] font-black">E</span>
+          <span id="gc-prompt-text">Interact</span>
+        </button>
+
+        <!-- Mobile Touch Controls HUD (auto-enabled on touch screens or via Settings) -->
+        <div id="gc-touch-hud" class="fixed inset-0 pointer-events-none z-[25] hidden">
+          <!-- Bottom-Left Virtual Analog Joystick -->
+          <div id="gc-joy-zone" class="pointer-events-auto fixed bottom-20 left-5 w-32 h-32 rounded-full bg-black/35 border-2 border-white/25 flex items-center justify-center touch-none select-none">
+            <div id="gc-joy-knob" class="w-12 h-12 rounded-full bg-white/75 border-2 border-white shadow-lg transition-transform duration-75"></div>
+          </div>
+          <!-- Bottom-Right Tactile Action Buttons -->
+          <div class="pointer-events-auto fixed bottom-20 right-5 flex flex-col items-end gap-2.5 touch-none select-none">
+            <button id="gc-t-interact" type="button" class="hidden px-3.5 py-2 rounded-full bg-[#0284c7e6] border-2 border-[#7dd3fc] text-white text-xs font-black shadow-lg active:scale-95">E · INTERACT</button>
+            <div class="flex items-center gap-2.5">
+              <button id="gc-t-lunge" type="button" class="w-14 h-14 rounded-full bg-[#f59e0bd9] border-2 border-white/50 text-white text-[11px] font-black shadow-lg active:scale-95">LUNGE</button>
+              <button id="gc-t-use" type="button" class="w-16 h-16 rounded-full bg-[#ef4444d9] border-2 border-white/50 text-white text-xs font-black shadow-lg active:scale-95">USE</button>
+            </div>
+            <button id="gc-t-jump" type="button" class="w-20 h-20 rounded-full bg-[#22c55ed9] border-2 border-white/60 text-white text-sm font-black shadow-xl active:scale-95">JUMP</button>
+          </div>
+        </div>
+
         <!-- Bottom-Center 1-3 Tool Hotbar -->
         <div id="gc-hotbar" class="fixed bottom-4 left-1/2 -translate-x-1/2 flex items-end gap-2 z-20"></div>
 
@@ -447,6 +492,15 @@ export class InPageGameClient implements HudBridge {
     `;
 
     this.canvas = this.container.querySelector('#blox-canvas') as HTMLCanvasElement;
+    this.promptBadgeEl = this.container.querySelector('#gc-prompt-badge') as HTMLButtonElement;
+    this.promptBadgeTextEl = this.container.querySelector('#gc-prompt-text') as HTMLElement;
+    this.touchHudEl = this.container.querySelector('#gc-touch-hud') as HTMLElement;
+    this.touchInteractBtn = this.container.querySelector('#gc-t-interact') as HTMLButtonElement;
+    const savedTouch = store.get().settings.touchControls;
+    this.touchEnabled = typeof savedTouch === 'boolean'
+      ? savedTouch
+      : (typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0));
+    this.touchHudEl.classList.toggle('hidden', !this.touchEnabled);
     this.crosshairEl = this.container.querySelector('#blox-crosshair') as HTMLElement;
     this.announceEl = this.container.querySelector('#gc-announce') as HTMLElement;
     this.modeTitleEl = this.container.querySelector('#gc-mode') as HTMLElement;
@@ -522,7 +576,10 @@ export class InPageGameClient implements HudBridge {
       this.engine.triggerResetCharacter();
     });
 
-    this.chatInput.addEventListener('focus', () => this.engine.setChatFocused(true));
+    this.chatInput.addEventListener('focus', () => {
+      this.resetTouchTracking();
+      this.engine.setChatFocused(true);
+    });
     this.chatInput.addEventListener('blur', () => this.engine.setChatFocused(false));
     this.chatForm.addEventListener('submit', (e) => {
       e.preventDefault();
@@ -551,6 +608,135 @@ export class InPageGameClient implements HudBridge {
       this.hideTeleportPrompt();
       this.engine.setPhase('playing');
     });
+
+    // Clickable ProximityPrompt [E] badge (latched 1-tick trigger, never drops on slow frames)
+    this.promptBadgeEl.addEventListener('click', () => {
+      this.engine.triggerInteract();
+    });
+
+    // Mobile Touch Controls wiring (multi-touch safe via Touch.identifier)
+    const joyZone = this.container.querySelector('#gc-joy-zone') as HTMLElement;
+    const joyKnob = this.container.querySelector('#gc-joy-knob') as HTMLElement;
+    this.joyKnobEl = joyKnob;
+    const maxR = 42;
+    const updateJoy = (clientX: number, clientY: number) => {
+      let dx = clientX - this.joyCenterX;
+      let dy = clientY - this.joyCenterY;
+      const dist = Math.hypot(dx, dy);
+      if (dist > maxR) {
+        dx = (dx / dist) * maxR;
+        dy = (dy / dist) * maxR;
+      }
+      joyKnob.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
+      this.engine.setVirtualMove(dx / maxR, -dy / maxR);
+    };
+    joyZone.addEventListener('touchstart', (e) => {
+      e.preventDefault();
+      if (this.joyTouchId !== null) return;
+      const t = e.changedTouches[0];
+      if (!t) return;
+      const rect = joyZone.getBoundingClientRect();
+      this.joyCenterX = rect.left + rect.width * 0.5;
+      this.joyCenterY = rect.top + rect.height * 0.5;
+      this.joyTouchId = t.identifier;
+      updateJoy(t.clientX, t.clientY);
+    }, { passive: false });
+    joyZone.addEventListener('touchmove', (e) => {
+      e.preventDefault();
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        const t = e.changedTouches[i];
+        if (t.identifier === this.joyTouchId) {
+          updateJoy(t.clientX, t.clientY);
+          break;
+        }
+      }
+    }, { passive: false });
+    const endJoy = (e: TouchEvent) => {
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        if (e.changedTouches[i].identifier === this.joyTouchId) {
+          this.joyTouchId = null;
+          joyKnob.style.transform = 'translate3d(0, 0, 0)';
+          this.engine.setVirtualMove(0, 0);
+          break;
+        }
+      }
+    };
+    joyZone.addEventListener('touchend', endJoy);
+    joyZone.addEventListener('touchcancel', endJoy);
+
+    // Canvas right-side touch-drag camera orbit (re-bound cleanly if GraphicsLayer swaps canvas)
+    this.onCanvasTouchStart = (e: TouchEvent) => {
+      if (!this.touchEnabled || this.engine.phase !== 'playing') return;
+      this.engine.sound.unlock();
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        const t = e.changedTouches[i];
+        if (this.camTouchId === null && t.identifier !== this.joyTouchId) {
+          this.camTouchId = t.identifier;
+          this.camTouchLastX = t.clientX;
+          this.camTouchLastY = t.clientY;
+          break;
+        }
+      }
+    };
+    this.onCanvasTouchMove = (e: TouchEvent) => {
+      if (this.camTouchId === null) return;
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        const t = e.changedTouches[i];
+        if (t.identifier === this.camTouchId) {
+          e.preventDefault();
+          const dx = t.clientX - this.camTouchLastX;
+          const dy = t.clientY - this.camTouchLastY;
+          this.camTouchLastX = t.clientX;
+          this.camTouchLastY = t.clientY;
+          this.engine.applyCameraDelta(dx, dy);
+          break;
+        }
+      }
+    };
+    this.onCanvasTouchEnd = (e: TouchEvent) => {
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        if (e.changedTouches[i].identifier === this.camTouchId) {
+          this.camTouchId = null;
+          break;
+        }
+      }
+    };
+    this.bindCanvasTouch(this.canvas);
+
+    const bindTouchHold = (sel: string, bit: number) => {
+      const btn = this.container.querySelector(sel) as HTMLButtonElement | null;
+      if (!btn) return;
+      btn.addEventListener('touchstart', (e) => { e.preventDefault(); this.engine.setVirtualButton(bit, true); }, { passive: false });
+      btn.addEventListener('touchend', (e) => { e.preventDefault(); this.engine.setVirtualButton(bit, false); }, { passive: false });
+      btn.addEventListener('touchcancel', () => this.engine.setVirtualButton(bit, false));
+      btn.addEventListener('mousedown', () => this.engine.setVirtualButton(bit, true));
+      btn.addEventListener('mouseup', () => this.engine.setVirtualButton(bit, false));
+      btn.addEventListener('mouseleave', () => this.engine.setVirtualButton(bit, false));
+    };
+    bindTouchHold('#gc-t-jump', BTN_JUMP);
+    bindTouchHold('#gc-t-use', BTN_USE);
+    bindTouchHold('#gc-t-lunge', BTN_LUNGE);
+    bindTouchHold('#gc-t-interact', BTN_INTERACT);
+  }
+
+  private bindCanvasTouch(c: HTMLCanvasElement): void {
+    c.addEventListener('touchstart', this.onCanvasTouchStart, { passive: true });
+    c.addEventListener('touchmove', this.onCanvasTouchMove, { passive: false });
+    c.addEventListener('touchend', this.onCanvasTouchEnd);
+    c.addEventListener('touchcancel', this.onCanvasTouchEnd);
+  }
+
+  private unbindCanvasTouch(c: HTMLCanvasElement): void {
+    c.removeEventListener('touchstart', this.onCanvasTouchStart);
+    c.removeEventListener('touchmove', this.onCanvasTouchMove);
+    c.removeEventListener('touchend', this.onCanvasTouchEnd);
+    c.removeEventListener('touchcancel', this.onCanvasTouchEnd);
+  }
+
+  private rebindCanvasTouch(nextCanvas: HTMLCanvasElement): void {
+    this.unbindCanvasTouch(this.canvas);
+    this.canvas = nextCanvas;
+    this.bindCanvasTouch(this.canvas);
   }
 
   private showTeleportPrompt(targetPlaceId: PlaceId): void {
@@ -654,6 +840,10 @@ export class InPageGameClient implements HudBridge {
             <span class="font-bold text-slate-200">Show FPS / Perf HUD</span>
             <input id="set-perf" type="checkbox" ${s.showPerfHud ? 'checked' : ''} class="w-4 h-4 accent-[#5bb6ff]" />
           </label>
+          <label class="flex items-center justify-between cursor-pointer">
+            <span class="font-bold text-slate-200">On-Screen Touch Controls</span>
+            <input id="set-touch" type="checkbox" ${this.touchEnabled ? 'checked' : ''} class="w-4 h-4 accent-[#5bb6ff]" />
+          </label>
         </div>
       `;
       this.menuBodyEl.querySelector('#set-quality')?.addEventListener('change', (e) => {
@@ -676,6 +866,11 @@ export class InPageGameClient implements HudBridge {
         const checked = (e.target as HTMLInputElement).checked;
         store.updateSettings({ showPerfHud: checked });
         this.updatePerfHud();
+      });
+      this.menuBodyEl.querySelector('#set-touch')?.addEventListener('change', (e) => {
+        this.touchEnabled = (e.target as HTMLInputElement).checked;
+        store.updateSettings({ touchControls: this.touchEnabled });
+        this.touchHudEl.classList.toggle('hidden', !this.touchEnabled);
       });
     }
   }
@@ -724,7 +919,16 @@ export class InPageGameClient implements HudBridge {
   }
 
   // --- HudBridge Implementation ---
+  private resetTouchTracking = (): void => {
+    this.joyTouchId = null;
+    this.camTouchId = null;
+    if (this.joyKnobEl) this.joyKnobEl.style.transform = 'translate3d(0, 0, 0)';
+  };
+
   public onPhaseChange(phase: AppPhase): void {
+    if (phase !== 'playing') {
+      this.resetTouchTracking();
+    }
     if (this.disposed) return;
     const showMenu = phase === 'paused' && !this.pendingTeleportPlace;
     this.menuOverlay.classList.toggle('hidden', !showMenu);
@@ -994,6 +1198,41 @@ export class InPageGameClient implements HudBridge {
       node.classList.remove('hidden');
       node.style.transform = `translate3d(${Math.round(this.projScratch[0])}px, ${Math.round(this.projScratch[1])}px, 0) translate(-50%, -100%)`;
     }
+
+    // Project nearest ProximityPrompt [E] brick above its top surface
+    if (this.engine.phase === 'playing' && world.pAlive[localSlot]) {
+      const pb = world.findNearestPromptBrick(
+        world.pPosX[localSlot],
+        world.pPosY[localSlot] + 2.2,
+        world.pPosZ[localSlot],
+        9.0
+      );
+      if (pb >= 0) {
+        const label = world.getBrickPrompt(pb);
+        if (label) {
+          this.touchInteractBtn.classList.remove('hidden');
+          const ok = projectWorldToScreen(
+            this.projScratch,
+            vp,
+            world.bPosX[pb],
+            world.bPosY[pb] + world.bHalfY[pb] + 1.4,
+            world.bPosZ[pb],
+            width,
+            height
+          );
+          if (ok) {
+            this.promptBadgeTextEl.textContent = label;
+            this.promptBadgeEl.classList.remove('hidden');
+            this.promptBadgeEl.style.transform = `translate3d(${Math.round(this.projScratch[0])}px, ${Math.round(this.projScratch[1])}px, 0) translate(-50%, -100%)`;
+          } else {
+            this.promptBadgeEl.classList.add('hidden');
+          }
+          return;
+        }
+      }
+    }
+    this.promptBadgeEl.classList.add('hidden');
+    this.touchInteractBtn.classList.add('hidden');
   }
 
   public dispose(): void {
@@ -1001,7 +1240,10 @@ export class InPageGameClient implements HudBridge {
     this.disposed = true;
     window.clearInterval(this.perfTickTimer);
     window.clearTimeout(this.announceTimer);
+    window.clearTimeout(this.disasterAlertTimer);
+    this.unbindCanvasTouch(this.canvas);
     window.removeEventListener('keydown', this.globalKeyHandler);
+    window.removeEventListener('blur', this.resetTouchTracking);
     if (this.req.mode === 'ws-host' || this.req.mode === 'ws-join') {
       platformApi.setRoomHandlers(null, null);
       platformApi.sendWsJson({ type: 'leave_room' });

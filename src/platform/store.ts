@@ -56,6 +56,7 @@ export interface OfflineProfile {
     shiftLock: boolean;
     showPerfHud: boolean;
     lanSignalUrl: string;
+    touchControls?: boolean;
   };
 }
 

@@ -29,6 +29,7 @@ import {
   BF_FINISH,
   BF_TEAM_SPAWN,
   BF_FOLIAGE,
+  SHAPE_WEDGE,
   DISASTER_NONE,
   DISASTER_METEOR,
   DISASTER_ACID,
@@ -161,6 +162,8 @@ export function loadMap(
       world.roundTimer = 90;
       break;
     case MODE_DISASTER: {
+      world.fallDamageEnabled = true;
+      world.debrisDamageEnabled = true;
       world.roundId = (world.roundId + 1) & 0xff;
       let mapId = 0;
       if (mapOverride !== undefined && mapOverride >= 0 && mapOverride < DISASTER_MAP_COUNT) {
@@ -254,6 +257,14 @@ function buildHubLobby(w: WorldState): void {
 
   // Central Intermission / Scoreboard Monument Tower (landmark visible on spawn!)
   addBox(w, 0, 1.2, 0, 12, 2.2, 12, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  // Walkable stone wedge ramps leading smoothly onto the monument base
+  w.addWedge(9.0, 1.15, 0, 6.0, 2.3, 5.5, BRICK_COLOR.MED_STONE_GREY[0], BRICK_COLOR.MED_STONE_GREY[1], BRICK_COLOR.MED_STONE_GREY[2], 3, MAT_STUDDED, BF_SOLID);
+  w.addWedge(-9.0, 1.15, 0, 6.0, 2.3, 5.5, BRICK_COLOR.MED_STONE_GREY[0], BRICK_COLOR.MED_STONE_GREY[1], BRICK_COLOR.MED_STONE_GREY[2], 1, MAT_STUDDED, BF_SOLID);
+  // Interactive [E] Sky & Weather Control Kiosk in Crossroads Plaza
+  addBox(w, 8.5, 1.6, 10.5, 2.4, 3.2, 1.4, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  const hubKiosk = addBox(w, 8.5, 2.4, 11.25, 1.8, 1.4, 0.3, BRICK_COLOR.NEON_CYAN, MAT_NEON, BF_SOLID);
+  w.setBrickTag(hubKiosk, 'hub_weather_board');
+  w.setBrickPrompt(hubKiosk, 'Cycle Sky Atmosphere');
   // 4 Corner pillars
   const pillarOff = 4.5;
   for (const px of [-pillarOff, pillarOff]) {
@@ -532,8 +543,9 @@ function buildNaturalDisasterIsland(w: WorldState): void {
   // Surrounding ocean blue visual water plane (low below island)
   addBox(w, 0, -6.5, 0, 220, 1.0, 220, BRICK_COLOR.WATER_BLUE, MAT_SMOOTH, BF_KILL, 0.85);
 
-  // Elevated grassy hill on West side (high ground escape for Acid Flood)
+  // Elevated grassy hill on West side (high ground escape for Acid Flood) + walkable wedge ramp
   addBox(w, -18, 2.5, -14, 18, 4.0, 18, BRICK_COLOR.DARK_GREEN, MAT_STUDDED, BF_SOLID);
+  w.addWedge(-5.5, 2.6, -16.5, 5.0, 3.8, 7.0, BRICK_COLOR.DARK_GREEN[0], BRICK_COLOR.DARK_GREEN[1], BRICK_COLOR.DARK_GREEN[2], 3, MAT_STUDDED, BF_SOLID);
   addBox(w, -19, 6.0, -15, 11, 3.2, 11, BRICK_COLOR.BRIGHT_GREEN, MAT_STUDDED, BF_SOLID);
 
   const flD = BF_SOLID | BF_DESTRUCTIBLE;
@@ -617,6 +629,11 @@ function buildDisasterLobby(w: WorldState): void {
   // Decorative seating benches on sides
   addBox(w, lx - 8.5, ly + 1.3, lz + 2.0, 2.2, 1.1, 7.0, BRICK_COLOR.REDDISH_BROWN, MAT_STUDDED, BF_SOLID);
   addBox(w, lx + 8.5, ly + 1.3, lz + 2.0, 2.2, 1.1, 7.0, BRICK_COLOR.REDDISH_BROWN, MAT_STUDDED, BF_SOLID);
+  // Interactive [E] Disaster Briefing Terminal on the observation deck
+  addBox(w, lx, ly + 1.8, lz - 7.3, 3.2, 2.2, 1.0, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, BF_SOLID);
+  const infoScreen = addBox(w, lx, ly + 2.3, lz - 6.72, 2.4, 1.2, 0.25, BRICK_COLOR.NEON_CYAN, MAT_NEON, BF_SOLID);
+  w.setBrickTag(infoScreen, 'disaster_info_board');
+  w.setBrickPrompt(infoScreen, 'Check Disaster Briefing');
 
   // 4 Lobby Spawn Pads along z=58..63
   for (let i = 0; i < 8; i++) {
@@ -971,7 +988,10 @@ export function loadCustomPlace(
       b.param ?? 0
     );
     if (idx >= 0) {
+      if (b.shape === SHAPE_WEDGE) world.bShape[idx] = SHAPE_WEDGE;
+      if (b.rotY) world.setBrickRotation(idx, b.rotY);
       if (b.tag) world.setBrickTag(idx, b.tag);
+      if (b.prompt) world.setBrickPrompt(idx, b.prompt);
       if (b.moveAxis && b.moveAxis > 0) {
         world.setBrickMotion(idx, b.moveAxis, b.moveAmp || 6, b.moveFreq || 1.5, i * 0.7);
       }

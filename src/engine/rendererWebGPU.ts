@@ -13,8 +13,10 @@ import {
   buildSphereMesh,
   buildLinkedSwordMesh,
   buildPropMeshes,
+  buildWedgeMesh,
   type MeshData,
 } from './meshes';
+import { DEFAULT_ATMOSPHERE, type AtmosphereState } from './atmosphere';
 import {
   RenderBatches,
   INSTANCE_BYTES,
@@ -24,6 +26,8 @@ import {
   MAX_SPHERE_INST,
   MAX_SWORD_INST,
   MAX_PROP_INST,
+  MAX_WEDGE_INST,
+  MAX_WEDGE_TRANSP_INST,
 } from './instanceBuilder';
 
 export type GraphicsTier = 'webgpu-hw' | 'webgpu-fallback' | 'webgl2-compat';
@@ -50,7 +54,8 @@ export interface IRenderer {
     lightViewProj: Float32Array,
     camX: number, camY: number, camZ: number,
     simTime: number,
-    batches: RenderBatches
+    batches: RenderBatches,
+    atmosphere?: Readonly<AtmosphereState>
   ): void;
   getStats(): RendererStats;
   dispose(): void;
@@ -63,8 +68,12 @@ struct FrameUniforms {
   viewProj: mat4x4<f32>,
   invViewProj: mat4x4<f32>,
   lightViewProj: mat4x4<f32>,
-  camPos: vec4<f32>,   // xyz, simTime
-  sunDir: vec4<f32>,   // xyz, shadowTexel
+  camPos: vec4<f32>,      // xyz, simTime
+  sunDir: vec4<f32>,      // xyz, shadowTexel
+  skyZenith: vec4<f32>,   // rgb, ambientTint
+  skyHorizon: vec4<f32>,  // rgb, fogDensity
+  fogColor: vec4<f32>,    // rgb, flashBoost
+  sunColor: vec4<f32>,    // rgb, 1.0
 };
 
 struct InstanceData {
@@ -131,11 +140,14 @@ fn vs_main(in: VSIn) -> VSOut {
   let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
   let wp = model * vec4<f32>(in.pos, 1.0);
 
-  // Extract rotation/normal transform (normalize each column to handle non-uniform brick scaling!)
-  let rx = normalize(inst.m0.xyz);
-  let ry = normalize(inst.m1.xyz);
-  let rz = normalize(inst.m2.xyz);
-  let wn = normalize(rx * in.norm.x + ry * in.norm.y + rz * in.norm.z);
+  // Inverse-transpose normal transform for accurate non-uniform brick & wedge slope normals!
+  let sxLen = max(length(inst.m0.xyz), 0.0001);
+  let syLen = max(length(inst.m1.xyz), 0.0001);
+  let szLen = max(length(inst.m2.xyz), 0.0001);
+  let rx = inst.m0.xyz / sxLen;
+  let ry = inst.m1.xyz / syLen;
+  let rz = inst.m2.xyz / szLen;
+  let wn = normalize(rx * (in.norm.x / sxLen) + ry * (in.norm.y / syLen) + rz * (in.norm.z / szLen));
 
   var out: VSOut;
   out.clipPos = frame.viewProj * wp;
@@ -334,7 +346,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 
   // Material 0: Classic Studded Plastic Brick (top studs, bottom inlets, subtle edge bevels!)
   if (matType == 0) {
-    if (in.localNorm.y > 0.7) {
+    if (in.localNorm.y > 0.9) {
       // Repeating 1-stud circular raised stud grid
       let cell = fract(vec2<f32>(lx, lz)) - vec2<f32>(0.5, 0.5);
       let d = length(cell);
@@ -347,7 +359,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
       // Perturb world normal radially on stud rim for crisp glossy plastic specular!
       let dir2 = cell / max(d, 0.001);
       N = normalize(N + vec3<f32>(dir2.x, 0.0, dir2.y) * rim * 0.52);
-    } else if (in.localNorm.y < -0.7) {
+    } else if (in.localNorm.y < -0.9) {
       // Bottom circular stud inlets
       let cell = fract(vec2<f32>(lx, lz)) - vec2<f32>(0.5, 0.5);
       let d = length(cell);
@@ -408,19 +420,25 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   let ndotl = max(dot(N, L), 0.0);
   let shadow = sampleShadowPCF(in.lightPos, frame.sunDir.w);
 
-  // Rich cool sky/ground ambient + crisp warm directional sun key
+  // Dynamic hemisphere ambient + directional sun key + lightning flash boost
   let hemi = N.y * 0.5 + 0.5;
-  let ambient = mix(vec3<f32>(0.18, 0.22, 0.30), vec3<f32>(0.34, 0.43, 0.56), hemi);
-  let sunCol = vec3<f32>(1.06, 0.99, 0.90);
+  let ambTint = frame.skyZenith.w;
+  let flash = frame.fogColor.w;
+  let ambient = mix(vec3<f32>(0.18, 0.22, 0.30), vec3<f32>(0.34, 0.43, 0.56), hemi) * ambTint + vec3<f32>(flash * 0.45);
+  let sunCol = frame.sunColor.xyz;
   let spec = pow(max(dot(N, H), 0.0), specPower) * specStrength * shadow * step(0.01, ndotl);
 
   var lit = baseCol * (ambient + sunCol * ndotl * shadow * 0.88) + sunCol * spec;
   lit = mix(lit, baseCol * 1.15, emissive);
 
-  // Smooth atmospheric sky-horizon fog (matches procedural skybox!)
+  // Dynamic atmospheric distance fog (clear day -> dense blizzard/storm/sandstorm)
   let dist = length(frame.camPos.xyz - in.worldPos);
-  let fogAmt = clamp((dist - 155.0) / 280.0, 0.0, 0.65);
-  let fogCol = vec3<f32>(0.74, 0.88, 0.99);
+  let fogDens = frame.skyHorizon.w;
+  let fogStart = mix(155.0, 28.0, fogDens);
+  let fogRange = mix(280.0, 95.0, fogDens);
+  let fogMax = mix(0.65, 0.90, fogDens);
+  let fogAmt = clamp((dist - fogStart) / fogRange, 0.0, fogMax);
+  let fogCol = clamp(frame.fogColor.xyz + vec3<f32>(flash * 0.35), vec3<f32>(0.0), vec3<f32>(1.0));
   lit = mix(lit, fogCol, fogAmt);
 
   // Crisp BrickColor response without washing out primary BrickColors
@@ -487,28 +505,32 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
   let worldPt = farClip.xyz / farClip.w;
   let dir = normalize(worldPt - frame.camPos.xyz);
 
-  // Sunny azure sky gradient
+  // Dynamic atmospheric sky gradient
   let h = clamp(dir.y, -0.2, 1.0);
-  let zenith = vec3<f32>(0.21, 0.51, 0.89);
-  let horizon = vec3<f32>(0.76, 0.90, 1.00);
-  let below = vec3<f32>(0.58, 0.78, 0.96);
+  let zenith = frame.skyZenith.xyz;
+  let horizon = frame.skyHorizon.xyz;
+  let below = mix(horizon, zenith * 0.75, 0.35);
   var sky = select(mix(horizon, zenith, pow(max(h, 0.0001), 0.58)), mix(horizon, below, clamp(-h * 4.0, 0.0, 1.0)), h < 0.0);
 
-  // Procedural drifting puffy daytime clouds
+  // Procedural drifting clouds tinted by atmosphere
   if (dir.y > 0.03) {
     let t = frame.camPos.w * 0.015;
     let cloudUV = dir.xz / (dir.y + 0.18) * 1.45 + vec2<f32>(t, t * 0.4);
     let c = fbm(cloudUV);
     let cloudMask = smoothstep(0.50, 0.74, c) * smoothstep(0.03, 0.22, dir.y);
-    let cloudShade = mix(vec3<f32>(0.85, 0.91, 0.98), vec3<f32>(1.0, 1.0, 0.98), smoothstep(0.54, 0.78, c));
+    let cloudLo = mix(horizon * 0.85, vec3<f32>(0.85, 0.91, 0.98), 0.35 * frame.skyZenith.w);
+    let cloudHi = mix(horizon * 1.05, vec3<f32>(1.0, 1.0, 0.98), 0.55 * frame.skyZenith.w);
+    let cloudShade = mix(cloudLo, cloudHi, smoothstep(0.54, 0.78, c));
     sky = mix(sky, cloudShade, cloudMask * 0.90);
   }
 
-  // Bright Sun Disc & Warm Halo
+  // Sun Disc & Halo + Lightning Flash Boost
   let sunD = normalize(frame.sunDir.xyz);
   let sdot = max(dot(dir, sunD), 0.0);
-  sky += vec3<f32>(1.0, 0.95, 0.80) * pow(sdot, 22.0) * 0.28;
-  sky += vec3<f32>(1.0, 0.99, 0.92) * smoothstep(0.9972, 0.9990, sdot) * 1.1;
+  let sunVis = clamp(frame.skyZenith.w * (1.0 - frame.skyHorizon.w * 0.6), 0.15, 1.0);
+  sky += frame.sunColor.xyz * pow(sdot, 22.0) * 0.26 * sunVis;
+  sky += mix(frame.sunColor.xyz, vec3<f32>(1.0), 0.5) * smoothstep(0.9972, 0.9990, sdot) * 1.1 * sunVis;
+  sky += vec3<f32>(frame.fogColor.w * 0.45);
 
   return vec4<f32>(clamp(sky, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }
@@ -544,10 +566,12 @@ export class WebGPURenderer implements IRenderer {
   private shadowSamp: GPUSampler;
 
   private frameUniformBuf: GPUBuffer;
-  private readonly frameUniformData = new Float32Array(56); // 3 mat4 (48) + 2 vec4 (8) = 56 floats (224 bytes)
+  private readonly frameUniformData = new Float32Array(72); // 3 mat4 (48) + 6 vec4 (24) = 72 floats (288 bytes)
 
   private instBrickOpaqueBuf: GPUBuffer;
   private instBrickTranspBuf: GPUBuffer;
+  private instWedgeOpaqueBuf: GPUBuffer;
+  private instWedgeTranspBuf: GPUBuffer;
   private instHeadBuf: GPUBuffer;
   private instSphereBuf: GPUBuffer;
   private instSwordBuf: GPUBuffer;
@@ -557,6 +581,7 @@ export class WebGPURenderer implements IRenderer {
   private mainBG_Props: GPUBindGroup[];
 
   private meshBrick: GPUMeshBuf;
+  private meshWedge: GPUMeshBuf;
   private meshHead: GPUMeshBuf;
   private meshSphere: GPUMeshBuf;
   private meshSword: GPUMeshBuf;
@@ -567,11 +592,14 @@ export class WebGPURenderer implements IRenderer {
   private skyPipe: GPURenderPipeline;
 
   private shadowBG_Brick: GPUBindGroup;
+  private shadowBG_Wedge: GPUBindGroup;
   private shadowBG_Head: GPUBindGroup;
   private shadowBG_Sphere: GPUBindGroup;
   private shadowBG_Sword: GPUBindGroup;
   private mainBG_Brick: GPUBindGroup;
   private mainBG_Transp: GPUBindGroup;
+  private mainBG_Wedge: GPUBindGroup;
+  private mainBG_WedgeTransp: GPUBindGroup;
   private mainBG_Head: GPUBindGroup;
   private mainBG_Sphere: GPUBindGroup;
   private mainBG_Sword: GPUBindGroup;
@@ -640,7 +668,7 @@ export class WebGPURenderer implements IRenderer {
     });
 
     this.frameUniformBuf = device.createBuffer({
-      size: 256,
+      size: 320,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
@@ -652,11 +680,14 @@ export class WebGPURenderer implements IRenderer {
 
     this.instBrickOpaqueBuf = mkInst(MAX_BRICK_INST);
     this.instBrickTranspBuf = mkInst(MAX_TRANSP_INST);
+    this.instWedgeOpaqueBuf = mkInst(MAX_WEDGE_INST);
+    this.instWedgeTranspBuf = mkInst(MAX_WEDGE_TRANSP_INST);
     this.instHeadBuf = mkInst(MAX_HEAD_INST);
     this.instSphereBuf = mkInst(MAX_SPHERE_INST);
     this.instSwordBuf = mkInst(MAX_SWORD_INST);
 
     this.meshBrick = this.uploadMesh(buildBeveledBrickMesh());
+    this.meshWedge = this.uploadMesh(buildWedgeMesh());
     this.meshHead = this.uploadMesh(buildR6HeadMesh());
     this.meshSphere = this.uploadMesh(buildSphereMesh());
     this.meshSword = this.uploadMesh(buildLinkedSwordMesh());
@@ -696,11 +727,14 @@ export class WebGPURenderer implements IRenderer {
       });
 
     this.shadowBG_Brick = mkShadowBG(this.instBrickOpaqueBuf);
+    this.shadowBG_Wedge = mkShadowBG(this.instWedgeOpaqueBuf);
     this.shadowBG_Head = mkShadowBG(this.instHeadBuf);
     this.shadowBG_Sphere = mkShadowBG(this.instSphereBuf);
     this.shadowBG_Sword = mkShadowBG(this.instSwordBuf);
     this.mainBG_Brick = mkMainBG(this.opaquePipe, this.instBrickOpaqueBuf);
     this.mainBG_Transp = mkMainBG(this.transpPipe, this.instBrickTranspBuf);
+    this.mainBG_Wedge = mkMainBG(this.opaquePipe, this.instWedgeOpaqueBuf);
+    this.mainBG_WedgeTransp = mkMainBG(this.transpPipe, this.instWedgeTranspBuf);
     this.mainBG_Head = mkMainBG(this.opaquePipe, this.instHeadBuf);
     this.mainBG_Sphere = mkMainBG(this.opaquePipe, this.instSphereBuf);
     this.mainBG_Sword = mkMainBG(this.opaquePipe, this.instSwordBuf);
@@ -1006,7 +1040,8 @@ export class WebGPURenderer implements IRenderer {
     lightViewProj: Float32Array,
     camX: number, camY: number, camZ: number,
     simTime: number,
-    batches: RenderBatches
+    batches: RenderBatches,
+    atmosphere: Readonly<AtmosphereState> = DEFAULT_ATMOSPHERE
   ): void {
     if (this.lost) return;
     // Acquire swapchain texture first and guarantee MSAA/depth attachments match its exact dimensions!
@@ -1025,6 +1060,10 @@ export class WebGPURenderer implements IRenderer {
     u.set(lightViewProj, 32);
     u[48] = camX; u[49] = camY; u[50] = camZ; u[51] = simTime;
     u[52] = 0.45; u[53] = 0.78; u[54] = 0.42; u[55] = 1.0 / this.shadowRes;
+    u[56] = atmosphere.skyZenith[0]; u[57] = atmosphere.skyZenith[1]; u[58] = atmosphere.skyZenith[2]; u[59] = atmosphere.ambientTint;
+    u[60] = atmosphere.skyHorizon[0]; u[61] = atmosphere.skyHorizon[1]; u[62] = atmosphere.skyHorizon[2]; u[63] = atmosphere.fogDensity;
+    u[64] = atmosphere.fogColor[0]; u[65] = atmosphere.fogColor[1]; u[66] = atmosphere.fogColor[2]; u[67] = atmosphere.flashBoost;
+    u[68] = atmosphere.sunColor[0]; u[69] = atmosphere.sunColor[1]; u[70] = atmosphere.sunColor[2]; u[71] = 1.0;
     this.device.queue.writeBuffer(this.frameUniformBuf, 0, u.buffer, u.byteOffset, u.byteLength);
 
     // Upload only active instance ranges (ZERO .subarray() allocations via 5-arg writeBuffer!)
@@ -1040,6 +1079,20 @@ export class WebGPURenderer implements IRenderer {
         this.instBrickTranspBuf, 0,
         batches.brickTransp.buffer, batches.brickTransp.byteOffset,
         batches.brickTranspCount * INSTANCE_BYTES
+      );
+    }
+    if (batches.wedgeOpaqueCount > 0) {
+      this.device.queue.writeBuffer(
+        this.instWedgeOpaqueBuf, 0,
+        batches.wedgeOpaque.buffer, batches.wedgeOpaque.byteOffset,
+        batches.wedgeOpaqueCount * INSTANCE_BYTES
+      );
+    }
+    if (batches.wedgeTranspCount > 0) {
+      this.device.queue.writeBuffer(
+        this.instWedgeTranspBuf, 0,
+        batches.wedgeTransp.buffer, batches.wedgeTransp.byteOffset,
+        batches.wedgeTranspCount * INSTANCE_BYTES
       );
     }
     if (batches.headCount > 0) {
@@ -1080,6 +1133,13 @@ export class WebGPURenderer implements IRenderer {
       sp.setVertexBuffer(0, this.meshBrick.vb);
       sp.setIndexBuffer(this.meshBrick.ib, 'uint16');
       sp.drawIndexed(this.meshBrick.indexCount, batches.brickOpaqueCount);
+      draws++;
+    }
+    if (batches.wedgeOpaqueCount > 0) {
+      sp.setBindGroup(0, this.shadowBG_Wedge);
+      sp.setVertexBuffer(0, this.meshWedge.vb);
+      sp.setIndexBuffer(this.meshWedge.ib, 'uint16');
+      sp.drawIndexed(this.meshWedge.indexCount, batches.wedgeOpaqueCount);
       draws++;
     }
     if (batches.headCount > 0) {
@@ -1124,6 +1184,7 @@ export class WebGPURenderer implements IRenderer {
       delete this.mainColorAtt.resolveTarget;
     }
 
+    this.mainColorAtt.clearValue = { r: atmosphere.skyHorizon[0], g: atmosphere.skyHorizon[1], b: atmosphere.skyHorizon[2], a: 1.0 };
     const rp = enc.beginRenderPass(this.mainPassDesc);
 
     // Opaque instanced meshes
@@ -1133,6 +1194,13 @@ export class WebGPURenderer implements IRenderer {
       rp.setVertexBuffer(0, this.meshBrick.vb);
       rp.setIndexBuffer(this.meshBrick.ib, 'uint16');
       rp.drawIndexed(this.meshBrick.indexCount, batches.brickOpaqueCount);
+      draws++;
+    }
+    if (batches.wedgeOpaqueCount > 0) {
+      rp.setBindGroup(0, this.mainBG_Wedge);
+      rp.setVertexBuffer(0, this.meshWedge.vb);
+      rp.setIndexBuffer(this.meshWedge.ib, 'uint16');
+      rp.drawIndexed(this.meshWedge.indexCount, batches.wedgeOpaqueCount);
       draws++;
     }
     if (batches.headCount > 0) {
@@ -1172,14 +1240,23 @@ export class WebGPURenderer implements IRenderer {
     rp.draw(3);
     draws++;
 
-    // Translucent neon portals, acid flood, & explosion particles
-    if (batches.brickTranspCount > 0) {
+    // Translucent neon portals, acid flood, wedges, & explosion particles
+    if (batches.brickTranspCount > 0 || batches.wedgeTranspCount > 0) {
       rp.setPipeline(this.transpPipe);
-      rp.setBindGroup(0, this.mainBG_Transp);
-      rp.setVertexBuffer(0, this.meshBrick.vb);
-      rp.setIndexBuffer(this.meshBrick.ib, 'uint16');
-      rp.drawIndexed(this.meshBrick.indexCount, batches.brickTranspCount);
-      draws++;
+      if (batches.brickTranspCount > 0) {
+        rp.setBindGroup(0, this.mainBG_Transp);
+        rp.setVertexBuffer(0, this.meshBrick.vb);
+        rp.setIndexBuffer(this.meshBrick.ib, 'uint16');
+        rp.drawIndexed(this.meshBrick.indexCount, batches.brickTranspCount);
+        draws++;
+      }
+      if (batches.wedgeTranspCount > 0) {
+        rp.setBindGroup(0, this.mainBG_WedgeTransp);
+        rp.setVertexBuffer(0, this.meshWedge.vb);
+        rp.setIndexBuffer(this.meshWedge.ib, 'uint16');
+        rp.drawIndexed(this.meshWedge.indexCount, batches.wedgeTranspCount);
+        draws++;
+      }
     }
     rp.end();
 
@@ -1215,6 +1292,8 @@ export class WebGPURenderer implements IRenderer {
     this.lastInstances =
       batches.brickOpaqueCount +
       batches.brickTranspCount +
+      batches.wedgeOpaqueCount +
+      batches.wedgeTranspCount +
       batches.headCount +
       batches.sphereCount +
       batches.swordCount +
@@ -1242,19 +1321,27 @@ export class WebGPURenderer implements IRenderer {
     this.frameUniformBuf.destroy();
     this.instBrickOpaqueBuf.destroy();
     this.instBrickTranspBuf.destroy();
+    this.instWedgeOpaqueBuf.destroy();
+    this.instWedgeTranspBuf.destroy();
     this.instHeadBuf.destroy();
     this.instSphereBuf.destroy();
     this.instSwordBuf.destroy();
     this.meshBrick.vb.destroy();
     this.meshBrick.ib.destroy();
+    this.meshWedge.vb.destroy();
+    this.meshWedge.ib.destroy();
     this.meshHead.vb.destroy();
     this.meshHead.ib.destroy();
     this.meshSphere.vb.destroy();
     this.meshSphere.ib.destroy();
     this.meshSword.vb.destroy();
     this.meshSword.ib.destroy();
+    for (const b of this.instPropBufs) b.destroy();
+    for (const m of this.meshProps) { m.vb.destroy(); m.ib.destroy(); }
+    this.querySet?.destroy();
     this.resolveBuf?.destroy();
     for (const b of this.readBufs) b.destroy();
     this.ctx.unconfigure?.();
+    this.device.destroy?.();
   }
 }

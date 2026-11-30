@@ -21,6 +21,9 @@ export interface SerializedBrick {
   moveFreq?: number;
   movePhase?: number;
   tag?: string;
+  shape?: number; // 0 = box, 1 = wedge ramp
+  rotY?: number;  // 0..3 (0/90/180/270 deg around Y)
+  prompt?: string; // ProximityPrompt [E] label
 }
 
 // Compact packed tuple format for fast storage & transmission of up to 12,000 bricks:
@@ -31,12 +34,14 @@ export type PackedBrickTuple = [
   number, number, number,
   number, number,
   number, number, number, number,
-  number
+  number,
+  number?, number?, number?
 ];
 
 export interface PackedPlaceBricks {
   v: 1;
   tags: string[];
+  prompts?: string[];
   rows: PackedBrickTuple[];
 }
 
@@ -284,6 +289,8 @@ export interface DbStateSnapshot {
 export function packBricks(bricks: readonly SerializedBrick[]): PackedPlaceBricks {
   const tagMap = new Map<string, number>();
   const tags: string[] = [];
+  const promptMap = new Map<string, number>();
+  const prompts: string[] = [];
   const rows: PackedBrickTuple[] = new Array(bricks.length);
   for (let i = 0; i < bricks.length; i++) {
     const b = bricks[i];
@@ -298,7 +305,20 @@ export function packBricks(bricks: readonly SerializedBrick[]): PackedPlaceBrick
         tagMap.set(clean, tagIdx);
       }
     }
-    rows[i] = [
+    let promptIdx = -1;
+    if (b.prompt && b.prompt.trim()) {
+      const cleanP = b.prompt.trim().slice(0, 48);
+      const existingP = promptMap.get(cleanP);
+      if (existingP !== undefined) promptIdx = existingP;
+      else {
+        promptIdx = prompts.length;
+        prompts.push(cleanP);
+        promptMap.set(cleanP, promptIdx);
+      }
+    }
+    const shape = (b.shape ?? 0) | 0;
+    const rotY = ((b.rotY ?? 0) & 3);
+    const row: PackedBrickTuple = [
       +b.x.toFixed(2), +b.y.toFixed(2), +b.z.toFixed(2),
       +b.sx.toFixed(2), +b.sy.toFixed(2), +b.sz.toFixed(2),
       b.colorIdx | 0, b.mat | 0, b.flags | 0,
@@ -310,8 +330,12 @@ export function packBricks(bricks: readonly SerializedBrick[]): PackedPlaceBrick
       b.movePhase ? +b.movePhase.toFixed(2) : 0,
       tagIdx,
     ];
+    if (shape !== 0 || rotY !== 0 || promptIdx >= 0) {
+      row.push(shape, rotY, promptIdx);
+    }
+    rows[i] = row;
   }
-  return { v: 1, tags, rows };
+  return prompts.length > 0 ? { v: 1, tags, prompts, rows } : { v: 1, tags, rows };
 }
 
 export function unpackBricks(packed: PackedPlaceBricks | undefined, fallback?: SerializedBrick[]): SerializedBrick[] {
@@ -319,9 +343,11 @@ export function unpackBricks(packed: PackedPlaceBricks | undefined, fallback?: S
     return Array.isArray(fallback) ? fallback : [];
   }
   const tags = Array.isArray(packed.tags) ? packed.tags : [];
+  const prompts = Array.isArray(packed.prompts) ? packed.prompts : [];
   const out: SerializedBrick[] = new Array(packed.rows.length);
   for (let i = 0; i < packed.rows.length; i++) {
     const r = packed.rows[i];
+    const pIdx = r[18] ?? -1;
     out[i] = {
       x: r[0], y: r[1], z: r[2],
       sx: r[3], sy: r[4], sz: r[5],
@@ -332,6 +358,9 @@ export function unpackBricks(packed: PackedPlaceBricks | undefined, fallback?: S
       moveFreq: r[13] || undefined,
       movePhase: r[14] || undefined,
       tag: r[15] >= 0 && r[15] < tags.length ? tags[r[15]] : undefined,
+      shape: r[16] || undefined,
+      rotY: r[17] || undefined,
+      prompt: pIdx >= 0 && pIdx < prompts.length ? prompts[pIdx] : undefined,
     };
   }
   return out;
