@@ -868,6 +868,7 @@ export class PlatformClient {
       if (kind === 'hat') {
         const d = HAT_DEFS.find((x) => x.id === Number(itemId));
         if (!d) throw new Error('Item not found');
+        if (d.buxOnly && currency !== 'bux') throw new Error('This special item can only be bought with R$ (Roadbux).');
         costTix = d.costTix; costBux = (d.costBux ?? 0);
       } else if (kind === 'face') {
         const d = FACE_DEFS.find((x) => x.id === Number(itemId));

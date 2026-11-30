@@ -32,6 +32,7 @@ export interface UnifiedCatalogItem {
   desc: string;
   priceTix: number;
   priceBux?: number;
+  buxOnly?: boolean;
   featured: boolean;
   sales: number;
   createdAt: number;
@@ -57,6 +58,7 @@ export function getAllCatalogItems(): UnifiedCatalogItem[] {
       desc: h.desc,
       priceTix: h.costTix,
       priceBux: h.costBux,
+      buxOnly: h.buxOnly,
       featured: !!h.featured,
       sales: salesMap[`hat-${h.id}`] || 0,
       createdAt: 1000 + h.id,
@@ -189,7 +191,8 @@ export function renderCatalogBrowseView(
     if (state.category === 'featured' && !item.featured) return false;
     if (state.category !== 'featured' && item.category !== state.category) return false;
     if (state.currency === 'free' && item.priceTix > 0) return false;
-    if (state.currency === 'tix' && item.priceTix === 0) return false;
+    if (state.currency === 'tix' && (item.priceTix === 0 || item.buxOnly)) return false;
+    if (state.currency === 'free' && item.buxOnly) return false;
     if (state.currency === 'bux' && !item.priceBux) return false;
     if (state.search) {
       const q = state.search.toLowerCase();
@@ -257,6 +260,7 @@ export function renderCatalogBrowseView(
                   <div class="relative aspect-square bg-gradient-to-b from-[#98c8f2] to-[#d9ebfa] border-b border-[#c4ccd6] overflow-hidden">
                     <img src="${img}" alt="${esc(item.name)}" class="w-full h-full object-cover" />
                     ${owned ? `<span class="absolute top-2 right-2 px-1.5 py-0.5 rounded-xs text-[10px] font-bold bg-[#1d8a34] text-white">Owned</span>` : ''}
+                    ${item.buxOnly ? `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-[10px] font-bold bg-[#2563eb] text-white">✦ SPECIAL</span>` : ''}
                     ${item.kind === 'custom-tshirt' ? `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-[10px] font-bold bg-[#6b327c] text-white">Community</span>` : ''}
                   </div>
                   <div class="p-2.5 flex-1 flex flex-col justify-between gap-1">
@@ -268,7 +272,7 @@ export function renderCatalogBrowseView(
                       </div>
                     </div>
                     <div class="flex items-center justify-between text-[11px] font-bold pt-1 border-t border-[#e5e9ef]">
-                      <span class="text-[#b45309]">${item.priceTix === 0 ? 'Free' : `${item.priceTix} Tix`}</span>
+                      ${item.buxOnly ? `<span class="text-[#2563eb]">Special</span>` : `<span class="text-[#b45309]">${item.priceTix === 0 ? 'Free' : `${item.priceTix} Tix`}</span>`}
                       ${item.priceBux ? `<span class="text-[#15803d]">${item.priceBux} R$</span>` : `<span class="text-[#64748b] font-normal">${item.sales} sold</span>`}
                     </div>
                   </div>
@@ -369,14 +373,16 @@ export function mountCatalogItemDetailView(
               <div>
                 <div class="text-[11px] font-bold uppercase text-[#5c6a7c]">Price</div>
                 <div class="flex items-center gap-3 mt-0.5">
-                  <span class="text-xl font-extrabold text-[#b45309]">${item.priceTix === 0 ? 'FREE' : `${item.priceTix} Tix`}</span>
-                  ${item.priceBux ? `<span class="text-base font-extrabold text-[#15803d]">or ${item.priceBux} R$</span>` : ''}
+                  ${item.buxOnly
+                    ? `<span class="text-xl font-extrabold text-[#15803d]">${item.priceBux} R$</span><span class="text-[11px] font-bold text-[#2563eb]">Special item · R$ only</span>`
+                    : `<span class="text-xl font-extrabold text-[#b45309]">${item.priceTix === 0 ? 'FREE' : `${item.priceTix} Tix`}</span>
+                  ${item.priceBux ? `<span class="text-base font-extrabold text-[#15803d]">or ${item.priceBux} R$</span>` : ''}`}
                 </div>
               </div>
               <div class="flex flex-wrap gap-2">
                 ${owned
                   ? `<button id="cid-wear" type="button" class="rbx-btn-blue px-6 py-2.5 rounded text-sm">Owned — Wear Now</button>`
-                  : `<button id="cid-buy-tix" type="button" class="rbx-btn-play px-6 py-2.5 rounded text-sm">${item.priceTix === 0 ? 'Get Free & Wear' : `Buy with ${item.priceTix} Tix`}</button>
+                  : `${item.buxOnly ? '' : `<button id="cid-buy-tix" type="button" class="rbx-btn-play px-6 py-2.5 rounded text-sm">${item.priceTix === 0 ? 'Get Free & Wear' : `Buy with ${item.priceTix} Tix`}</button>`}
                      ${item.priceBux ? `<button id="cid-buy-bux" type="button" class="rbx-btn-blue px-4 py-2.5 rounded text-sm">Buy (${item.priceBux} R$)</button>` : ''}`
                 }
               </div>

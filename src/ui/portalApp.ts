@@ -18,6 +18,7 @@ import {
   CLASSIC_AVATAR_PRESETS,
   FACE_DEFS,
   HAT_DEFS,
+  hatPriceLabel,
   TSHIRT_DEFS,
   type AvatarConfig,
 } from '../engine/avatar';
@@ -1466,7 +1467,7 @@ export class BloxPortalApp {
             <div class="min-w-0"><div class="text-xs font-extrabold truncate">${esc(h.name)}</div><div class="text-[10px] text-[#556375] truncate">${esc(h.desc)}</div></div>
           </div>
           ${owned ? `<button data-wear-hat="${h.id}" class="${active ? 'rbx-btn-grey' : 'rbx-btn-blue'} px-2.5 py-1 rounded text-xs shrink-0">${active ? 'Wearing' : 'Wear'}</button>`
-                  : `<button data-shop-item="hat:${h.id}" class="rbx-btn-play px-2.5 py-1 rounded text-xs shrink-0">${h.costTix} Tix</button>`}
+                  : `<button data-shop-item="hat:${h.id}" class="rbx-btn-play px-2.5 py-1 rounded text-xs shrink-0">${hatPriceLabel(h)}</button>`}
         </div>`;
       }).join('')}</div>`;
       body.querySelectorAll<HTMLButtonElement>('[data-wear-hat]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), hat: Number(b.dataset.wearHat) }); this.renderAvatarTabBody(applyAvatar); }));

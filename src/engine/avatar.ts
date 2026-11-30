@@ -69,6 +69,8 @@ export interface HatDef {
   costTix: number;
   costBux?: number;
   badgeReq?: string;
+  /** Special item sold only for R$ (Roadbux); Tix purchases are rejected client- and server-side. */
+  buxOnly?: boolean;
   creator: 'Klautthe';
   desc: string;
   previewHex: string;
@@ -77,21 +79,26 @@ export interface HatDef {
 
 export const HAT_DEFS: readonly HatDef[] = [
   { id: 0,  name: 'No Hat',             costTix: 0,   creator: 'Klautthe', desc: 'Bare head with no headwear.',                  previewHex: '#cccccc' },
-  { id: 1,  name: 'Red Cap',            costTix: 0,   creator: 'Klautthe', desc: 'Tiered red crown with a stitched button, curved bill and white R crest.',                     previewHex: '#c4281c' },
-  { id: 2,  name: "Builder's Hard Hat", costTix: 0,   creator: 'Klautthe', desc: 'Stepped safety dome with reflective stripe and a glowing headlamp.',               previewHex: '#f5cd30', featured: true },
-  { id: 3,  name: 'Top Hat',            costTix: 25,  creator: 'Klautthe', desc: 'Flared silk crown with a crimson band and polished gold buckle.',    previewHex: '#1b2a35' },
-  { id: 4,  name: 'Shades',             costTix: 30,  creator: 'Klautthe', desc: 'Gold-wire aviators with gradient tinted lenses and a lens glint.',                previewHex: '#111114' },
+  { id: 1,  name: 'Red Cap',            costTix: 0,   creator: 'Klautthe', desc: 'Tall rounded red crown with a stitched button, thick curved bill, crest and back adjuster.',                     previewHex: '#c4281c' },
+  { id: 2,  name: "Builder's Hard Hat", costTix: 0,   creator: 'Klautthe', desc: 'Safety-orange shell with center ridge, reflective stripe and a glowing headlamp.',               previewHex: '#f5cd30', featured: true },
+  { id: 3,  name: 'Top Hat',            costTix: 25,  creator: 'Klautthe', desc: 'Tall silk crown, wide brim, crimson band and a polished gold ring buckle.',    previewHex: '#1b2a35' },
+  { id: 4,  name: 'Shades',             costTix: 30,  creator: 'Klautthe', desc: 'Gunmetal aviators with big gradient teardrop lenses and ear hooks.',                previewHex: '#111114' },
   { id: 5,  name: 'Viking Helm',        costTix: 45,  creator: 'Klautthe', desc: 'Stepped steel dome, bronze crest, nose guard and curved ivory horns.',    previewHex: '#8d9299', featured: true },
   { id: 6,  name: 'Golden Crown',       costTix: 60,  costBux: 8,  badgeReq: 'sfoth_champion', creator: 'Klautthe', desc: 'Velvet-lined champion crown with ruby, sapphire and emerald inlays, pearl points and orb.', previewHex: '#f5c52b', featured: true },
   { id: 7,  name: 'Domino Crown',       costTix: 120, costBux: 15, creator: 'Klautthe', desc: 'Obsidian crown of four domino tiles with glowing pips and a radiant core.', previewHex: '#12151c', featured: true },
-  { id: 8,  name: 'Wizard Hat',         costTix: 55,  creator: 'Klautthe', desc: 'Midnight spire that droops into a star-lit tip, with a glowing gold band.',  previewHex: '#1d3c85', featured: true },
-  { id: 9,  name: 'Valkyrie Helm',      costTix: 95,  costBux: 12, creator: 'Klautthe', desc: 'Gold helm with cheek guards, cyan brow gem and fanned feather wings.',           previewHex: '#d4af37', featured: true },
-  { id: 10, name: 'Pirate Tricorne',    costTix: 40,  creator: 'Klautthe', desc: 'Leather tricorne with gold-braided brims, skull emblem and red plume.', previewHex: '#4f311d' },
+  { id: 8,  name: 'Wizard Hat',         costTix: 55,  creator: 'Klautthe', desc: 'Towering midnight spire that bends into a star-lit tip, with a violet and gold band.',  previewHex: '#1d3c85', featured: true },
+  { id: 9,  name: 'Valkyrie Helm',      costTix: 95,  costBux: 12, creator: 'Klautthe', desc: 'Steel helm with gold crest, cyan brow gem and large fanned feather wings.',           previewHex: '#d4af37', featured: true },
+  { id: 10, name: 'Pirate Tricorne',    costTix: 40,  creator: 'Klautthe', desc: 'Classic three-cornered leather tricorne with gold piping, skull & crossbones and red plume.', previewHex: '#4f311d' },
   { id: 11, name: 'Propeller Beanie',   costTix: 35,  creator: 'Klautthe', desc: 'Four-color quartered beanie with gold hub and a spinning tipped propeller.',  previewHex: '#e13a2d' },
-  { id: 12, name: 'Charcoal Fedora',    costTix: 50,  creator: 'Klautthe', desc: 'Snap-brim fedora with a pinched crown, white band and teal feather.',    previewHex: '#2e3440' },
+  { id: 12, name: 'Charcoal Fedora',    costTix: 50,  creator: 'Klautthe', desc: 'Grey snap-brim fedora with a pinched crown, black band and teal feather.',    previewHex: '#2e3440' },
   { id: 13, name: 'Studio Headphones',  costTix: 45,  creator: 'Klautthe', desc: 'Padded arched headband, silver sliders and red cups with a glowing logo.',                previewHex: '#cc2419' },
   { id: 14, name: 'Neon Visor',         costTix: 65,  costBux: 8,  creator: 'Klautthe', desc: 'Wraparound cyan visor with magenta emitters and a sweeping scanline.',   previewHex: '#10d8f5', featured: true },
+  { id: 15, name: 'Ice Crown',          costTix: 100000, costBux: 1000, buxOnly: true, creator: 'Klautthe', desc: 'SPECIAL ITEM. A jagged crown of living glacier ice that constantly sheds glittering frost particles.', previewHex: '#9fd8ff', featured: true },
 ];
+
+/** Shop label for a hat: R$-only specials, Free, or Tix. */
+export const hatPriceLabel = (h: HatDef): string =>
+  h.buxOnly ? `${h.costBux} R$` : h.costTix === 0 ? 'Free' : `${h.costTix} Tix`;
 
 export interface TShirtDef {
   id: number;

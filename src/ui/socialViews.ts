@@ -2,7 +2,7 @@
 // Supports official verified accounts: Roadblocks (Places), Klautthe (Catalog Hats/T-Shirts/Bundles), Jemni (Catalog Faces).
 
 import { renderAvatarPortrait, generateBadgeIcon, getCachedPlaceThumb } from '../engine/thumbnails';
-import { OFFICIAL_ACCOUNTS, HAT_DEFS, FACE_DEFS, TSHIRT_DEFS, BUNDLE_DEFS, defaultAvatar } from '../engine/avatar';
+import { OFFICIAL_ACCOUNTS, HAT_DEFS, hatPriceLabel, FACE_DEFS, TSHIRT_DEFS, BUNDLE_DEFS, defaultAvatar } from '../engine/avatar';
 import { ALL_BADGES, PLACES } from '../platform/places';
 import { platformApi } from '../platform/api';
 import { drawPixels16 } from './studioViews';
@@ -223,7 +223,7 @@ export async function renderUserProfileView(
   const officialCatalogCards: Array<{ key: string; name: string; priceLabel: string; avatar: typeof user.avatar; mode: 'bust' | 'full' }> = [];
   const mannequin = defaultAvatar();
   if (lower === 'klautthe') {
-    for (const h of HAT_DEFS) if (h.id > 0) officialCatalogCards.push({ key: `hat:${h.id}`, name: h.name, priceLabel: h.costTix === 0 ? 'Free' : `${h.costTix} Tix`, avatar: { ...mannequin, hat: h.id }, mode: 'bust' });
+    for (const h of HAT_DEFS) if (h.id > 0) officialCatalogCards.push({ key: `hat:${h.id}`, name: h.name, priceLabel: hatPriceLabel(h), avatar: { ...mannequin, hat: h.id }, mode: 'bust' });
     for (const t of TSHIRT_DEFS) if (t.id > 0) officialCatalogCards.push({ key: `tshirt:${t.id}`, name: t.name, priceLabel: t.costTix === 0 ? 'Free' : `${t.costTix} Tix`, avatar: { ...mannequin, tshirt: t.id }, mode: 'full' });
     for (const b of BUNDLE_DEFS) officialCatalogCards.push({ key: `bundle:${b.id}`, name: b.name, priceLabel: `${b.costTix} Tix`, avatar: { ...b.colors, hat: b.hatId, face: b.faceId, tshirt: b.tshirtId }, mode: 'full' });
   } else if (lower === 'jemni') {

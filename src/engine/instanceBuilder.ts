@@ -101,10 +101,14 @@ const C_VIOLET: RGB = [0.36, 0.16, 0.62];
 const C_TOPHAT: RGB = [0.15, 0.16, 0.20];
 const C_FEDORA: RGB = [0.42, 0.44, 0.48];
 const C_FEDORA_D: RGB = [0.30, 0.32, 0.36];
+const C_ICE: RGB = [0.62, 0.85, 1.0];
+const C_ICE_L: RGB = [0.88, 0.96, 1.0];
+const C_ICE_D: RGB = [0.34, 0.60, 0.92];
+const C_ICE_GLOW: RGB = [0.50, 0.88, 1.0];
 const BEANIE_COLORS: readonly RGB[] = [C_RED, [0.12, 0.48, 0.86], C_ORANGE, [0.26, 0.72, 0.30]];
 
 /** Approximate top (head-local y, head top = 0.59) of each hat id, used to frame catalog portraits. */
-export const HAT_TOP: readonly number[] = [0, 0.91, 0.98, 1.48, 0.30, 1.36, 1.48, 1.53, 2.17, 1.66, 1.64, 1.19, 1.12, 0.71, 0.34];
+export const HAT_TOP: readonly number[] = [0, 0.91, 0.98, 1.48, 0.30, 1.36, 1.48, 1.62, 2.17, 1.66, 1.64, 1.19, 1.12, 0.71, 0.34, 1.75];
 
 export class RenderBatches {
   public readonly brickOpaque = new Float32Array(MAX_BRICK_INST * INSTANCE_FLOATS);
@@ -429,11 +433,10 @@ export class RenderBatches {
       Q(T, 0, 0.69, 0, 1.42, 0.9, 1.42, C_GOLD);
       Q(E, 0, 0.68, 0, 1.00, 0.60, 1.00, C_OBSIDIAN);
       Q(E, 0, 1.00, 0, 0.26, 0.26, 0.26, C_WHITE, MAT_NEON);
-      const tilt = 0.18, st = Math.sin(tilt), ct = Math.cos(tilt);
+      const tilt = 0.10, st = Math.sin(tilt), ct = Math.cos(tilt);
       for (let k = 0; k < 4; k++) {
-        const nx = k === 1 ? 1 : k === 3 ? -1 : 0;
-        const nz = k === 0 ? 1 : k === 2 ? -1 : 0;
-        const ry = Math.atan2(nx, nz);
+        const ry = (k + 0.5) * HP; // diagonal: front view shows two angled faces, not edge-on prongs
+        const nx = Math.sin(ry), nz = Math.cos(ry);
         const tx = nx * 0.64, tz = nz * 0.64, ty = 1.08;
         P(tx - nx * 0.03, ty, tz - nz * 0.03, 0.62, 0.91, 0.10, C_GOLD, MAT_SMOOTH, tilt, 0, ry);
         P(tx, ty, tz, 0.56, 0.85, 0.14, C_OBSIDIAN_L, MAT_SMOOTH, tilt, 0, ry);
@@ -482,22 +485,25 @@ export class RenderBatches {
         Q(E, s * 0.81, 0.66, -0.06, 0.10, 0.10, 0.10, C_CYAN, MAT_NEON);
       }
     } else if (hatId === 10) {
-      // Pirate Tricorne: wide brim folded into three tall gold-edged walls, raised leather crown, big skull & crossbones, red plume
-      const crownZ = (y: number) => 0.65 * Math.sqrt(Math.max(0, 1 - ((y - 0.60) / 0.48) ** 2));
-      Q(C, 0, 0.46, 0, 2.00, 0.10, 2.00, C_LEATHER_D);
-      Q(E, 0, 0.60, 0, 1.30, 0.96, 1.30, C_LEATHER);
+      // Pirate Tricorne: three wide leather walls forming a triangle seen from above (point at the front),
+      // tapering ends cross into sharp corners; gold braid peeks over each wall; skull & crossbones above the point
+      const crownZ = (y: number) => 0.62 * Math.sqrt(Math.max(0, 1 - ((y - 0.70) / 0.55) ** 2));
+      Q(C, 0, 0.57, 0, 1.28, 0.08, 1.28, C_LEATHER_D);
+      Q(E, 0, 0.70, 0, 1.24, 1.10, 1.24, C_LEATHER);
       for (let k = 0; k < 3; k++) {
-        const phi = k === 0 ? Math.PI : k === 1 ? 1.05 : -1.05;
+        const phi = k === 0 ? Math.PI : k === 1 ? Math.PI / 3 : -Math.PI / 3;
         const nx = Math.sin(phi), nz = Math.cos(phi);
-        Q(E, nx * 0.78, 0.725, nz * 0.78, 1.58, 0.68, 0.05, C_GOLD, MAT_SMOOTH, 0.30, 0, phi);
-        Q(E, nx * 0.80, 0.72, nz * 0.80, 1.50, 0.62, 0.09, C_LEATHER_D, MAT_SMOOTH, 0.30, 0, phi);
+        // flat-bottomed wall: straight strip below + half-ellipse above (its lower half hides inside the strip)
+        Q(E, nx * 0.615, 0.80, nz * 0.615, 2.30, 0.58, 0.05, C_GOLD, MAT_SMOOTH, 0, 0, phi);
+        Q(E, nx * 0.64, 0.80, nz * 0.64, 2.22, 0.50, 0.10, C_LEATHER_D, MAT_SMOOTH, 0, 0, phi);
+        P(nx * 0.64, 0.675, nz * 0.64, 2.22, 0.25, 0.11, C_LEATHER_D, MAT_SMOOTH, 0, 0, phi);
       }
-      seg(C, -0.22, 0.72, crownZ(0.72) + 0.01, 0.22, 1.00, crownZ(1.00) + 0.01, 0.06, C_BONE);
-      seg(C, 0.22, 0.72, crownZ(0.72) + 0.01, -0.22, 1.00, crownZ(1.00) + 0.01, 0.06, C_BONE);
-      Q(E, 0, 0.86, crownZ(0.86) + 0.03, 0.32, 0.28, 0.10, C_BONE);
-      Q(E, 0, 0.74, crownZ(0.74) + 0.02, 0.18, 0.08, 0.07, C_BONE);
-      Q(E, -0.07, 0.88, crownZ(0.88) + 0.075, 0.07, 0.07, 0.03, C_INK);
-      Q(E, 0.07, 0.88, crownZ(0.88) + 0.075, 0.07, 0.07, 0.03, C_INK);
+      seg(C, -0.18, 0.98, crownZ(0.98) + 0.01, 0.18, 1.18, crownZ(1.18) + 0.01, 0.06, C_BONE);
+      seg(C, 0.18, 0.98, crownZ(0.98) + 0.01, -0.18, 1.18, crownZ(1.18) + 0.01, 0.06, C_BONE);
+      Q(E, 0, 1.08, crownZ(1.08) + 0.03, 0.30, 0.28, 0.10, C_BONE);
+      Q(E, 0, 0.97, crownZ(0.97) + 0.02, 0.17, 0.08, 0.07, C_BONE);
+      Q(E, -0.065, 1.10, crownZ(1.10) + 0.075, 0.07, 0.07, 0.03, C_INK);
+      Q(E, 0.065, 1.10, crownZ(1.10) + 0.075, 0.07, 0.07, 0.03, C_INK);
       Q(E, -0.64, 1.12, -0.30, 0.16, 0.95, 0.26, C_RED, MAT_SMOOTH, -0.55, 0.20);
       Q(E, -0.70, 1.48, -0.58, 0.09, 0.32, 0.18, C_WHITE, MAT_SMOOTH, -0.75, 0.20);
     } else if (hatId === 11) {
@@ -520,14 +526,14 @@ export class RenderBatches {
       }
     } else if (hatId === 12) {
       // Charcoal Fedora: mid-grey tapered crown with center dent + front pinches, black band, snap-brim, long teal feather
-      Q(C, 0, 0.50, 0.02, 1.90, 0.10, 1.84, C_FEDORA_D, MAT_SMOOTH, 0.14);
-      Q(C, 0, 0.74, 0, 1.14, 0.38, 1.18, C_FEDORA);
+      Q(C, 0, 0.50, 0.02, 1.90, 0.10, 1.84, C_FEDORA_D, MAT_SMOOTH, 0.08);
+      Q(C, 0, 0.69, 0, 1.14, 0.48, 1.18, C_FEDORA);
       Q(E, 0, 0.93, 0, 1.06, 0.30, 1.10, C_FEDORA);
       Q(E, 0, 1.04, -0.02, 0.24, 0.10, 0.84, C_FEDORA_D);
       Q(E, -0.24, 0.96, 0.42, 0.14, 0.20, 0.10, C_FEDORA_D);
       Q(E, 0.24, 0.96, 0.42, 0.14, 0.20, 0.10, C_FEDORA_D);
-      Q(C, 0, 0.62, 0, 1.18, 0.14, 1.22, C_INK);
-      Q(E, 0.58, 0.62, -0.10, 0.07, 0.14, 0.20, C_INK);
+      Q(C, 0, 0.58, 0, 1.18, 0.14, 1.22, C_INK);
+      Q(E, 0.58, 0.58, -0.10, 0.07, 0.14, 0.20, C_INK);
       Q(E, 0.56, 0.84, 0.28, 0.07, 0.55, 0.12, C_TEAL, MAT_SMOOTH, 0, -0.45);
       Q(E, 0.60, 0.76, 0.22, 0.06, 0.34, 0.09, C_LEATHER, MAT_SMOOTH, 0, -0.75);
     } else if (hatId === 13) {
@@ -558,6 +564,44 @@ export class RenderBatches {
       }
       const scan = Math.sin(simTime * 3) * 0.36;
       Q(E, scan, 0.12, 0.43 + 0.31 * Math.sqrt(1 - (scan / 0.67) ** 2) + 0.012, 0.06, 0.30, 0.02, C_WHITE, MAT_NEON);
+    } else if (hatId === 15) {
+      // Ice Crown (special, R$ only): frosted ice tiara, ring of jagged out-leaning crystal shards (some glowing),
+      // taller center cluster, and a continuous stateless drift of frost particles rising off the crown.
+      Q(C, 0, 0.42, 0, 1.30, 0.22, 1.30, C_ICE_D);
+      Q(T, 0, 0.31, 0, 1.36, 1.0, 1.36, C_ICE_L);
+      Q(T, 0, 0.53, 0, 1.36, 0.9, 1.36, C_ICE_L);
+      Q(E, 0, 0.56, 0, 1.14, 0.40, 1.14, C_ICE);
+      const SHARDS = 11;
+      for (let i = 0; i < SHARDS; i++) {
+        const a = (i / SHARDS) * Math.PI * 2;
+        const sa = Math.sin(a), ca = Math.cos(a);
+        const h = 0.55 + 0.38 * Math.abs(Math.sin(i * 2.7 + 0.6)) + (Math.abs(a - Math.PI) > 2.4 ? 0.22 : 0); // tallest at front
+        const glow = i % 3 === 0;
+        seg(K, sa * 0.56, 0.50, ca * 0.56, sa * (0.56 + h * 0.28), 0.50 + h, ca * (0.56 + h * 0.28), 0.30, glow ? C_ICE_GLOW : (i & 1 ? C_ICE_L : C_ICE), glow ? MAT_NEON : MAT_SMOOTH);
+        Q(E, sa * 0.66, 0.42, ca * 0.66, 0.12, 0.14, 0.12, C_ICE_L, MAT_NEON);
+      }
+      seg(K, 0, 0.62, 0, 0.04, 1.62, 0.06, 0.34, C_ICE_GLOW, MAT_NEON);
+      seg(K, -0.16, 0.62, -0.04, -0.30, 1.30, 0.02, 0.28, C_ICE_L);
+      seg(K, 0.16, 0.62, -0.04, 0.32, 1.38, -0.06, 0.28, C_ICE);
+      // frost particles: each loops every ~2.9s, rising and spiralling outward while shrinking and fading
+      const PARTS = 22;
+      for (let i = 0; i < PARTS; i++) {
+        const ph = (simTime * 0.35 + i * 0.6180339) % 1;
+        const ang = i * 2.39996 + simTime * 0.5 + ph * 1.6;
+        const rad = 0.35 + 0.55 * ph;
+        const lx = Math.sin(ang) * rad, lz = Math.cos(ang) * rad;
+        const size = (0.20 * (1 - ph) + 0.05) * sxz;
+        const c = i % 3 === 0 ? C_ICE_L : C_ICE_D;
+        this.pushBrick(false, wx(lx, lz), headY + (0.70 + ph * 1.55) * sy, wz(lx, lz),
+          simTime * 2.1 + i, simTime * 1.7 + i * 0.7, 0.785, size, size, size, c[0], c[1], c[2], 0.35 + 0.6 * (1 - ph), MAT_NEON);
+      }
+      // twinkles on shard tips
+      for (let i = 0; i < 4; i++) {
+        const tw = Math.max(0, Math.sin(simTime * 3.1 + i * 1.9));
+        if (tw <= 0.05) continue;
+        const a = (i * 3 / SHARDS) * Math.PI * 2;
+        Q(E, Math.sin(a) * 0.80, 1.20 + 0.06 * i, Math.cos(a) * 0.80, 0.10 * tw, 0.10 * tw, 0.10 * tw, C_WHITE, MAT_NEON);
+      }
     }
   }
 

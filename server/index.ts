@@ -579,6 +579,7 @@ export async function startServer(
       const id = Number(itemId);
       const def = HAT_DEFS.find((h) => h.id === id);
       if (!def) { res.status(404).json({ error: 'Hat not found.' }); return; }
+      if (def.buxOnly && currency !== 'bux' && !user.ownedHats.includes(id)) { res.status(400).json({ error: 'This special item can only be bought with R$ (Roadbux).' }); return; }
       if (!user.ownedHats.includes(id)) {
         const useBux = currency === 'bux' && def.costBux;
         if (useBux) {

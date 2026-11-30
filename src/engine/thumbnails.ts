@@ -299,7 +299,8 @@ export function renderAvatarPortrait(cfg: AvatarConfig, mode: 'bust' | 'full' = 
   const bust = mode === 'bust';
   const roomTop = bust ? 1.45 : 1.15;
   const halfH = bust ? 1.6 : 3.0;
-  const extra = Math.max(0, (HAT_TOP[cfg.hat] ?? 0) - roomTop);
+  // capped so a future very tall hat can't shrink the face in every headshot on the site
+  const extra = Math.min(0.8, Math.max(0, (HAT_TOP[cfg.hat] ?? 0) - roomTop));
   const k = 1 + (extra * 0.5) / halfH;
   const target: [number, number, number] = bust ? [0, 4.72 + extra * 0.5, 0] : [0, 2.75 + extra * 0.5, 0];
   const base: readonly [number, number, number] = bust ? [1.3, 5.0, 4.5] : [2.2, 3.6, 8.2];
