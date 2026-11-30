@@ -10,6 +10,18 @@ import {
   sanitizeAvatar,
 } from '../engine/avatar';
 import { ALL_BADGES, type PlaceId } from './places';
+import {
+  DAILY_QUEST_DEFS,
+  MAX_SAVED_OUTFITS,
+  createDailyQuestState,
+  ensureDailyQuestState,
+  advanceDailyQuests,
+  computeDailyLoginBonus,
+  computeCurrencyExchange,
+  todayUtcStr,
+  type DailyQuestState,
+} from './quests';
+import type { SavedOutfitRecord } from '../../server/types';
 
 export interface HighScoreEntry {
   name: string;
@@ -45,6 +57,10 @@ export interface OfflineProfile {
     visitsByPlace: Record<string, number>;
     recentlyPlayed: string[];
   };
+  lastLoginDate?: string;
+  loginStreak?: number;
+  dailyQuests?: DailyQuestState;
+  savedOutfits?: SavedOutfitRecord[];
   favorites: string[];
   votes: Record<string, 'up' | 'down'>;
   badges: Record<string, boolean>;
@@ -56,6 +72,7 @@ export interface OfflineProfile {
     shiftLock: boolean;
     showPerfHud: boolean;
     lanSignalUrl: string;
+    touchControls?: boolean;
   };
 }
 
@@ -96,6 +113,10 @@ function createDefaultOfflineProfile(): OfflineProfile {
       visitsByPlace: {},
       recentlyPlayed: [],
     },
+    lastLoginDate: todayUtcStr(),
+    loginStreak: 1,
+    dailyQuests: createDailyQuestState(todayUtcStr()),
+    savedOutfits: [],
     favorites: [],
     votes: {},
     badges: {},
@@ -144,6 +165,10 @@ class OfflineSandboxStore {
           visitsByPlace: { ...(parsed.stats?.visitsByPlace || {}) },
           recentlyPlayed: Array.isArray(parsed.stats?.recentlyPlayed) ? parsed.stats.recentlyPlayed : [],
         },
+        lastLoginDate: parsed.lastLoginDate || def.lastLoginDate,
+        loginStreak: Math.max(1, Number(parsed.loginStreak) || 1),
+        dailyQuests: ensureDailyQuestState(parsed.dailyQuests, todayUtcStr()),
+        savedOutfits: Array.isArray(parsed.savedOutfits) ? parsed.savedOutfits.slice(0, MAX_SAVED_OUTFITS) : [],
         favorites: Array.isArray(parsed.favorites) ? parsed.favorites : [],
         votes: { ...(parsed.votes || {}) },
         badges: { ...(parsed.badges || {}) },
@@ -361,6 +386,11 @@ class OfflineSandboxStore {
       this.addHighScore(placeId, label, deltaWins, false);
     }
 
+    this.profile.dailyQuests = advanceDailyQuests(this.profile.dailyQuests, {
+      rounds: roundsPlayed,
+      kos: deltaKos,
+      wins: deltaWins,
+    });
     this.save();
     return { earnedTix, earnedBux, newBadges };
   }
@@ -408,6 +438,82 @@ class OfflineSandboxStore {
 
   public getPlaceFavorites(placeId: string): number {
     return this.profile.favorites.includes(placeId) ? 1 : 0;
+  }
+
+  public claimOfflineDailyBonus(): { awarded: boolean; streak: number; bonusTix: number } {
+    this.profile.dailyQuests = ensureDailyQuestState(this.profile.dailyQuests, todayUtcStr());
+    const b = computeDailyLoginBonus(this.profile.lastLoginDate, this.profile.loginStreak);
+    if (b.awarded) {
+      this.profile.lastLoginDate = b.today;
+      this.profile.loginStreak = b.nextStreak;
+      this.profile.tix += b.bonusTix;
+      this.save();
+    }
+    return { awarded: b.awarded, streak: this.profile.loginStreak || 1, bonusTix: b.bonusTix };
+  }
+
+  public getDailyQuests(): DailyQuestState {
+    const q = ensureDailyQuestState(this.profile.dailyQuests, todayUtcStr());
+    if (q.date !== this.profile.dailyQuests?.date) {
+      this.profile.dailyQuests = q;
+      this.save();
+    }
+    return q;
+  }
+
+  public claimDailyQuest(questId: string): { ok: true; rewardTix: number; rewardBux: number } | { ok: false; error: string } {
+    const def = DAILY_QUEST_DEFS.find((x) => x.id === questId);
+    if (!def) return { ok: false, error: 'Quest not found.' };
+    const q = this.getDailyQuests();
+    if (q.claimed[def.id]) return { ok: false, error: 'Quest already claimed today.' };
+    if ((q.progress[def.id] || 0) < def.target) return { ok: false, error: 'Quest not completed yet.' };
+    q.claimed[def.id] = true;
+    this.profile.dailyQuests = q;
+    this.profile.tix += def.rewardTix;
+    this.profile.roadbux += def.rewardBux;
+    this.save();
+    return { ok: true, rewardTix: def.rewardTix, rewardBux: def.rewardBux };
+  }
+
+  public exchangeCurrency(direction: 'tix_to_bux' | 'bux_to_tix', units: number) {
+    const res = computeCurrencyExchange(this.profile.tix, this.profile.roadbux, direction, units);
+    if (!res.ok) return res;
+    this.profile.tix = res.nextTix;
+    this.profile.roadbux = res.nextBux;
+    this.save();
+    return res;
+  }
+
+  public saveOutfit(name: string): { ok: true; outfit: SavedOutfitRecord } | { ok: false; error: string } {
+    const list = this.profile.savedOutfits || [];
+    if (list.length >= MAX_SAVED_OUTFITS) {
+      return { ok: false, error: `Maximum of ${MAX_SAVED_OUTFITS} saved outfits reached. Delete one first.` };
+    }
+    const outfit: SavedOutfitRecord = {
+      id: 'out-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
+      name: name.trim().slice(0, 28) || `Outfit #${list.length + 1}`,
+      avatar: sanitizeAvatar(this.profile.avatar),
+      customTShirtId: this.profile.customTShirtId,
+      createdAt: Date.now(),
+    };
+    this.profile.savedOutfits = [outfit, ...list];
+    this.save();
+    return { ok: true, outfit };
+  }
+
+  public deleteOutfit(id: string): void {
+    this.profile.savedOutfits = (this.profile.savedOutfits || []).filter((o) => o.id !== id);
+    this.save();
+  }
+
+  public cleanupDeletedPlace(placeId: string): void {
+    this.profile.favorites = this.profile.favorites.filter((id) => id !== placeId);
+    delete this.profile.votes[placeId];
+    this.profile.stats.recentlyPlayed = this.profile.stats.recentlyPlayed.filter((id) => id !== placeId);
+    delete this.profile.stats.visitsByPlace[placeId];
+    delete this.profile.highScores[placeId];
+    delete this.profile.guestbook[placeId];
+    this.save();
   }
 }
 

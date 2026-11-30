@@ -20,7 +20,13 @@ import type {
   GuestbookRecord,
   ItemCommentRecord,
   HighScoreRecord,
+  PrivateMessageRecord,
 } from './types';
+import {
+  createDailyQuestState,
+  ensureDailyQuestState,
+  computeDailyLoginBonus,
+} from '../src/platform/quests';
 import {
   CLASSIC_AVATAR_PRESETS,
   OFFICIAL_ACCOUNTS,
@@ -101,6 +107,7 @@ function createInitialState(): DbStateSnapshot {
     itemComments: {},
     officialCounters: {},
     catalogSales: {},
+    messages: [],
   };
 }
 
@@ -233,10 +240,12 @@ export class RoadblocksRepository {
           itemComments: loaded.itemComments || {},
           officialCounters: loaded.officialCounters || {},
           catalogSales: loaded.catalogSales || {},
+          messages: Array.isArray(loaded.messages) ? loaded.messages : [],
         }
       : initial;
 
     const repo = new RoadblocksRepository(backend, merged);
+    repo.pruneExpiredSessions();
     await repo.flushNow();
     return repo;
   }
@@ -278,6 +287,7 @@ export class RoadblocksRepository {
           itemComments: loaded.itemComments || {},
           officialCounters: loaded.officialCounters || {},
           catalogSales: loaded.catalogSales || {},
+          messages: Array.isArray(loaded.messages) ? loaded.messages : [],
         };
       }
     } catch (err) {
@@ -317,6 +327,9 @@ export class RoadblocksRepository {
       salt,
       createdAt: Date.now(),
       lastLoginDate: todayUtc(),
+      loginStreak: 1,
+      dailyQuests: createDailyQuestState(todayUtc()),
+      savedOutfits: [],
       tix: 80,
       roadbux: 15,
       bio: `Hi, I'm ${clean}! Welcome to my Roadblocks profile.`,
@@ -345,7 +358,20 @@ export class RoadblocksRepository {
     return user;
   }
 
+  public pruneExpiredSessions(now = Date.now()): number {
+    let removed = 0;
+    for (const [tok, sess] of Object.entries(this.state.sessions)) {
+      if (!sess || sess.expiresAt < now || !this.state.users[sess.userId]) {
+        delete this.state.sessions[tok];
+        removed++;
+      }
+    }
+    if (removed > 0) this.scheduleSave();
+    return removed;
+  }
+
   public createSession(userId: string): string {
+    this.pruneExpiredSessions();
     const token = crypto.randomBytes(24).toString('hex');
     const now = Date.now();
     this.state.sessions[token] = {
@@ -378,19 +404,40 @@ export class RoadblocksRepository {
     }
   }
 
+  public ensureUserQuests(user: UserRecord) {
+    user.dailyQuests = ensureDailyQuestState(user.dailyQuests, todayUtc());
+    if (!Array.isArray(user.savedOutfits)) user.savedOutfits = [];
+    if (!user.loginStreak || user.loginStreak < 1) user.loginStreak = 1;
+    return user.dailyQuests;
+  }
+
   public claimDailyStipend(user: UserRecord): boolean {
-    const today = todayUtc();
-    if (user.lastLoginDate !== today) {
-      user.lastLoginDate = today;
-      user.tix += 15;
-      this.addNotification(user.id, 'stipend', 'Daily Login Bonus: +15 Tix awarded!');
+    this.ensureUserQuests(user);
+    const bonus = computeDailyLoginBonus(user.lastLoginDate, user.loginStreak);
+    if (bonus.awarded) {
+      user.lastLoginDate = bonus.today;
+      user.loginStreak = bonus.nextStreak;
+      user.tix += bonus.bonusTix;
+      this.addNotification(
+        user.id,
+        'stipend',
+        `Day ${bonus.nextStreak} Login Bonus: +${bonus.bonusTix} Tix awarded!`,
+        undefined,
+        '#/home'
+      );
       this.scheduleSave();
       return true;
     }
     return false;
   }
 
-  public addNotification(userId: string, type: NotificationRecord['type'], text: string): NotificationRecord {
+  public addNotification(
+    userId: string,
+    type: NotificationRecord['type'],
+    text: string,
+    actorUsername?: string,
+    linkHash?: string
+  ): NotificationRecord {
     const rec: NotificationRecord = {
       id: 'ntf-' + crypto.randomBytes(5).toString('hex'),
       userId,
@@ -398,9 +445,16 @@ export class RoadblocksRepository {
       text,
       read: false,
       createdAt: Date.now(),
+      actorUsername,
+      linkHash,
     };
     this.state.notifications.unshift(rec);
-    if (this.state.notifications.length > 500) this.state.notifications.length = 500;
+    let userCount = 0;
+    this.state.notifications = this.state.notifications.filter((n) => {
+      if (n.userId !== userId) return true;
+      userCount++;
+      return userCount <= 100;
+    });
     this.scheduleSave();
     return rec;
   }
@@ -428,6 +482,83 @@ export class RoadblocksRepository {
     this.state.places[place.id] = place;
     this.scheduleSave();
     return place;
+  }
+
+  public deletePlace(placeId: string, userId: string): boolean {
+    const existing = this.state.places[placeId];
+    if (!existing || existing.creatorId !== userId) return false;
+    delete this.state.places[placeId];
+    delete this.state.guestbook[placeId];
+    delete this.state.highScores[placeId];
+    for (const u of Object.values(this.state.users)) {
+      if (u.favorites.includes(placeId)) {
+        u.favorites = u.favorites.filter((x) => x !== placeId);
+      }
+      if (u.votes[placeId]) delete u.votes[placeId];
+      if (Array.isArray(u.stats.recentlyPlayed) && u.stats.recentlyPlayed.includes(placeId)) {
+        u.stats.recentlyPlayed = u.stats.recentlyPlayed.filter((x) => x !== placeId);
+      }
+      if (u.stats.visitsByPlace && u.stats.visitsByPlace[placeId] !== undefined) {
+        delete u.stats.visitsByPlace[placeId];
+      }
+    }
+    this.scheduleSave();
+    return true;
+  }
+
+  public removeFriendship(userId: string, otherUserId: string): boolean {
+    const before = this.state.friendships.length;
+    this.state.friendships = this.state.friendships.filter(
+      (f) => !((f.fromUserId === userId && f.toUserId === otherUserId) || (f.fromUserId === otherUserId && f.toUserId === userId))
+    );
+    if (this.state.friendships.length !== before) {
+      this.scheduleSave();
+      return true;
+    }
+    return false;
+  }
+
+  public addMessage(fromUser: UserRecord, toUser: UserRecord, subject: string, body: string): PrivateMessageRecord {
+    if (!Array.isArray(this.state.messages)) this.state.messages = [];
+    const msg: PrivateMessageRecord = {
+      id: 'pm-' + crypto.randomBytes(6).toString('hex'),
+      fromUserId: fromUser.id,
+      fromUsername: fromUser.username,
+      toUserId: toUser.id,
+      toUsername: toUser.username,
+      subject: subject.trim().slice(0, 80) || '(No Subject)',
+      body: body.trim().slice(0, 600),
+      read: false,
+      createdAt: Date.now(),
+    };
+    this.state.messages.unshift(msg);
+    let toCount = 0;
+    this.state.messages = this.state.messages.filter((m) => {
+      if (m.toUserId !== toUser.id) return true;
+      toCount++;
+      return toCount <= 100;
+    });
+    this.scheduleSave();
+    return msg;
+  }
+
+  public getMessagesFor(userId: string): { inbox: PrivateMessageRecord[]; sent: PrivateMessageRecord[]; unread: number } {
+    const all = Array.isArray(this.state.messages) ? this.state.messages : [];
+    const inbox = all.filter((m) => m.toUserId === userId).slice(0, 50);
+    const sent = all.filter((m) => m.fromUserId === userId).slice(0, 50);
+    const unread = inbox.filter((m) => !m.read).length;
+    return { inbox, sent, unread };
+  }
+
+  public markMessageRead(userId: string, msgId: string): boolean {
+    const all = Array.isArray(this.state.messages) ? this.state.messages : [];
+    const found = all.find((m) => m.id === msgId && m.toUserId === userId);
+    if (!found) return false;
+    if (!found.read) {
+      found.read = true;
+      this.scheduleSave();
+    }
+    return true;
   }
 
   public addCustomCatalogItem(item: CustomCatalogItem): CustomCatalogItem {

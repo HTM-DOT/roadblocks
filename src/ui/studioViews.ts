@@ -76,14 +76,15 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
                 ${myPlaces.map((p) => `
                   <div class="rbx-subpanel overflow-hidden flex flex-col">
                     <div class="aspect-video bg-[#cdd6e0] border-b border-[#c3cbd6] overflow-hidden">
-                      ${p.thumbDataUrl ? `<img src="${p.thumbDataUrl}" alt="${esc(p.title)}" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-xs text-[#556375]">3D Place (${p.brickCount} bricks)</div>`}
+                      ${p.thumbDataUrl ? `<img src="${esc(p.thumbDataUrl)}" alt="${esc(p.title)}" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-xs text-[#556375]">3D Place (${p.brickCount} bricks)</div>`}
                     </div>
                     <div class="p-3 space-y-2">
                       <div class="font-extrabold text-sm text-[#143d70] truncate">${esc(p.title)}</div>
                       <div class="text-[11px] text-[#556375]">${p.genre} · ${p.brickCount} bricks · ${p.scriptCount} scripts · ${p.visits} visits</div>
                       <div class="flex gap-2">
                         <button data-edit-place="${esc(p.id)}" type="button" class="rbx-btn-blue flex-1 py-1 rounded text-xs">Edit in Studio</button>
-                        <button data-view-place="${esc(p.id)}" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs">Page</button>
+                        <button data-view-place="${esc(p.id)}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs">Page</button>
+                        <button data-del-place="${esc(p.id)}" data-del-title="${esc(p.title)}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs text-[#b91c1c]" title="Delete Place">Delete</button>
                       </div>
                     </div>
                   </div>
@@ -146,6 +147,19 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
   });
   container.querySelectorAll<HTMLButtonElement>('[data-view-place]').forEach((b) => {
     b.addEventListener('click', () => cb.onOpenPlaceDetail(b.dataset.viewPlace!));
+  });
+  container.querySelectorAll<HTMLButtonElement>('[data-del-place]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      const title = b.dataset.delTitle || 'this Place';
+      if (!window.confirm(`Permanently delete "${title}"?`)) return;
+      try {
+        await platformApi.deletePlace(b.dataset.delPlace!);
+        cb.onToast(`Deleted "${title}".`);
+        renderCreateHubView(container, cb);
+      } catch (err) {
+        cb.onToast((err as Error).message);
+      }
+    });
   });
   container.querySelectorAll<HTMLButtonElement>('[data-import-draft]').forEach((b) => {
     b.addEventListener('click', async () => {
@@ -225,6 +239,7 @@ export function mountBloxStudioView(
             }">${t === 'boxfill' ? 'Box Fill' : t}</button>
           `).join('')}
           <button id="st-focus" type="button" class="rbx-btn-grey px-2 py-1 rounded" title="Focus Camera on Selection (F)">Focus</button>
+          <button id="st-rot" type="button" class="rbx-btn-grey px-2 py-1 rounded" title="Rotate 90° (R)">Rotate [R]</button>
           <button id="st-dup" type="button" class="rbx-btn-grey px-2 py-1 rounded">Clone</button>
           <button id="st-undo" type="button" class="rbx-btn-grey px-2 py-1 rounded">Undo</button>
           <button id="st-redo" type="button" class="rbx-btn-grey px-2 py-1 rounded">Redo</button>
@@ -244,6 +259,8 @@ export function mountBloxStudioView(
         </div>
 
         <div class="flex items-center gap-1.5">
+          <button id="st-export-json" type="button" class="rbx-btn-grey px-2 py-1 rounded" title="Export Place JSON backup">Export JSON</button>
+          <label class="rbx-btn-grey px-2 py-1 rounded cursor-pointer" title="Import Place JSON backup">Import JSON<input id="st-import-json" type="file" accept=".json,application/json" class="hidden" /></label>
           <button id="st-thumb" type="button" class="rbx-btn-grey px-2.5 py-1 rounded">Thumbnail Cam</button>
           <button id="st-test" type="button" class="rbx-btn-blue px-3 py-1 rounded">Test Play</button>
           <button id="st-publish" type="button" class="rbx-btn-play px-3.5 py-1 rounded">${isOffline ? 'Save Offline Place' : 'Publish Online'}</button>
@@ -350,7 +367,7 @@ export function mountBloxStudioView(
             </div>
             <div id="st-thumb-preview" class="${thumbDataUrl ? '' : 'hidden'}">
               <div class="text-[11px] font-bold text-[#1c822f] mb-1">Captured 3D Thumbnail:</div>
-              <img id="st-thumb-img" src="${thumbDataUrl}" class="w-full aspect-video object-cover rounded-xs border border-[#aeb7c4]" />
+              <img id="st-thumb-img" src="${esc(thumbDataUrl)}" class="w-full aspect-video object-cover rounded-xs border border-[#aeb7c4]" />
             </div>
           </div>
         </aside>
@@ -381,10 +398,14 @@ export function mountBloxStudioView(
     const alpha = b.alpha ?? 1.0;
     inspectorEl.innerHTML = `
       <div class="font-extrabold text-[#134a8a]">${selCount > 1 ? `${selCount} Parts Selected` : `Part #${studio.selectedIdx + 1}`}</div>
-      <div class="text-[11px] font-mono text-[#243040]">Pos: (${b.x}, ${b.y}, ${b.z}) · Size: (${b.sx}×${b.sy}×${b.sz})</div>
+      <div class="text-[11px] font-mono text-[#243040]">Pos: (${b.x}, ${b.y}, ${b.z}) · Size: (${b.sx}×${b.sy}×${b.sz}) · Rot: ${((b.rotY || 0) & 3) * 90}°</div>
       <div>
         <label class="block text-[11px] font-bold text-[#354354] mb-0.5">Brick Tag (for Scripts)</label>
         <input id="st-prop-tag" type="text" maxlength="32" value="${esc(b.tag || '')}" placeholder="e.g. button, door, coin" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-0.5 text-xs" />
+      </div>
+      <div>
+        <label class="block text-[11px] font-bold text-[#354354] mb-0.5">ProximityPrompt [E] Label</label>
+        <input id="st-prop-prompt" type="text" maxlength="48" value="${esc(b.prompt || '')}" placeholder="e.g. Open Door, Activate" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-0.5 text-xs" />
       </div>
       <div class="flex items-center justify-between gap-2">
         <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer">
@@ -414,6 +435,9 @@ export function mountBloxStudioView(
     inspectorEl.querySelector('#st-prop-tag')?.addEventListener('change', (e) => {
       studio.setSelectedTag((e.target as HTMLInputElement).value);
       blockEditor?.render();
+    });
+    inspectorEl.querySelector('#st-prop-prompt')?.addEventListener('change', (e) => {
+      studio.setSelectedPrompt((e.target as HTMLInputElement).value);
     });
     inspectorEl.querySelector('#st-prop-solid')?.addEventListener('change', (e) => {
       studio.setSelectedSolid((e.target as HTMLInputElement).checked);
@@ -564,6 +588,104 @@ export function mountBloxStudioView(
   });
 
   container.querySelector('#st-focus')?.addEventListener('click', () => studio.focusSelected());
+  container.querySelector('#st-rot')?.addEventListener('click', () => studio.rotateSelected());
+  container.querySelector('#st-export-json')?.addEventListener('click', () => {
+    const draft = getDraftPlace();
+    const payload = {
+      format: 'roadblocks-place-v1',
+      title: draft.title,
+      description: draft.description,
+      genre: draft.genre,
+      maxPlayers: draft.maxPlayers,
+      tools: draft.tools,
+      killPlaneY: draft.killPlaneY,
+      bricks: draft.bricks || [],
+      scripts: draft.scripts || [],
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${(draft.title || 'roadblocks-place').replace(/[^a-z0-9_-]+/gi, '-').toLowerCase()}.json`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    cb.onToast(`Exported "${draft.title}" (${(draft.bricks || []).length} bricks).`);
+  });
+  container.querySelector('#st-import-json')?.addEventListener('change', async (e) => {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (!parsed || !Array.isArray(parsed.bricks) || parsed.bricks.length === 0) {
+        throw new Error('Invalid Place JSON: missing non-empty bricks array.');
+      }
+      const cleanBricks = parsed.bricks
+        .slice(0, MAX_STUDIO_BRICKS)
+        .filter((b: any) =>
+          b && Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.z) &&
+          Number.isFinite(b.sx) && Number.isFinite(b.sy) && Number.isFinite(b.sz) &&
+          b.sx > 0 && b.sy > 0 && b.sz > 0
+        )
+        .map((b: any) => ({
+          x: Math.max(-512, Math.min(512, Number(b.x))),
+          y: Math.max(-64, Math.min(512, Number(b.y))),
+          z: Math.max(-512, Math.min(512, Number(b.z))),
+          sx: Math.max(0.5, Math.min(256, Number(b.sx))),
+          sy: Math.max(0.2, Math.min(256, Number(b.sy))),
+          sz: Math.max(0.5, Math.min(256, Number(b.sz))),
+          colorIdx: Math.max(0, Math.min(23, Math.floor(Number(b.colorIdx) || 0))),
+          mat: Math.max(0, Math.min(6, Math.floor(Number(b.mat) || 0))),
+          flags: Math.max(0, Math.floor(Number(b.flags) || 1)),
+          alpha: typeof b.alpha === 'number' && Number.isFinite(b.alpha) ? Math.max(0.1, Math.min(1, b.alpha)) : undefined,
+          param: typeof b.param === 'number' && Number.isFinite(b.param) ? Math.floor(b.param) : undefined,
+          shape: b.shape === 1 ? 1 : 0,
+          rotY: ((Math.floor(Number(b.rotY) || 0) % 4) + 4) & 3,
+          tag: typeof b.tag === 'string' && b.tag.trim() ? b.tag.trim().slice(0, 32) : undefined,
+          prompt: typeof b.prompt === 'string' && b.prompt.trim() ? b.prompt.trim().slice(0, 48) : undefined,
+          moveAxis: typeof b.moveAxis === 'number' ? Math.max(0, Math.min(3, Math.floor(b.moveAxis))) : undefined,
+          moveAmp: typeof b.moveAmp === 'number' && Number.isFinite(b.moveAmp) ? b.moveAmp : undefined,
+          moveFreq: typeof b.moveFreq === 'number' && Number.isFinite(b.moveFreq) ? b.moveFreq : undefined,
+          movePhase: typeof b.movePhase === 'number' && Number.isFinite(b.movePhase) ? b.movePhase : undefined,
+        }));
+      if (cleanBricks.length === 0) throw new Error('No valid bricks found in JSON.');
+      studio.replaceAllBricks(cleanBricks);
+      if (Array.isArray(parsed.scripts)) studio.scripts = parsed.scripts.filter((sc: any) => sc && typeof sc.id === 'string' && typeof sc.name === 'string' && Array.isArray(sc.stacks)).slice(0, 24);
+      if (typeof parsed.killPlaneY === 'number' && Number.isFinite(parsed.killPlaneY)) {
+        studio.killPlaneY = Math.max(-256, Math.min(256, parsed.killPlaneY));
+      }
+      if (typeof parsed.title === 'string' && parsed.title.trim()) {
+        const titleInput = container.querySelector('#st-title') as HTMLInputElement | null;
+        if (titleInput) titleInput.value = parsed.title.trim().slice(0, 48);
+      }
+      if (typeof parsed.description === 'string') {
+        const descInput = container.querySelector('#st-desc') as HTMLTextAreaElement | null;
+        if (descInput) descInput.value = parsed.description.trim().slice(0, 400);
+      }
+      if (typeof parsed.genre === 'string' && ['Social', 'Obby', 'Fighting', 'Destruction', 'Survival'].includes(parsed.genre)) {
+        const genreSel = container.querySelector('#st-genre') as HTMLSelectElement | null;
+        if (genreSel) genreSel.value = parsed.genre;
+      }
+      if (typeof parsed.maxPlayers === 'number' && Number.isFinite(parsed.maxPlayers)) {
+        const maxpIn = container.querySelector('#st-maxp') as HTMLInputElement | null;
+        if (maxpIn) maxpIn.value = String(Math.min(8, Math.max(2, Math.floor(parsed.maxPlayers))));
+      }
+      if (Array.isArray(parsed.tools)) {
+        const toolSet = new Set(parsed.tools.slice(0, 3).map(Number));
+        container.querySelectorAll<HTMLInputElement>('input[data-sttool]').forEach((el) => {
+          el.checked = toolSet.has(Number(el.dataset.sttool));
+        });
+      }
+      updateInspector();
+      blockEditor?.render();
+      cb.onToast(`Imported ${cleanBricks.length} bricks from JSON!`);
+    } catch (err) {
+      cb.onToast((err as Error).message || 'Failed to import JSON.');
+    } finally {
+      input.value = '';
+    }
+  });
   container.querySelector('#st-dup')?.addEventListener('click', () => studio.duplicateSelected());
   container.querySelector('#st-undo')?.addEventListener('click', () => studio.undo());
   container.querySelector('#st-redo')?.addEventListener('click', () => studio.redo());

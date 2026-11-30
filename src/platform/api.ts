@@ -18,7 +18,12 @@ import {
   type SerializedBrick,
   type BlockScriptDoc,
   type StudioCameraPose,
+  type SavedOutfitRecord,
+  type PrivateMessageRecord,
+  type GlobalLeaderboardsResponse,
 } from '../../server/types';
+import { createDailyQuestState, type DailyQuestState } from './quests';
+import { PLACES } from './places';
 import {
   type AvatarConfig,
   HAT_DEFS,
@@ -36,6 +41,10 @@ export interface OnlineUserSelf {
   username: string;
   isOfficial?: boolean;
   createdAt: number;
+  loginStreak?: number;
+  dailyQuests?: DailyQuestState;
+  savedOutfits?: SavedOutfitRecord[];
+  unreadMessages?: number;
   tix: number;
   roadbux: number;
   bio: string;
@@ -410,8 +419,12 @@ export class PlatformClient {
               this.emit();
             }
           } else if (msg.type === 'notification' && msg.data) {
-            this.notifications.unshift(msg.data as NotificationRecord);
+            const ntf = msg.data as NotificationRecord;
+            this.notifications.unshift(ntf);
             this.unreadNotifications++;
+            if (ntf.type === 'message' && this.currentUser) {
+              this.currentUser.unreadMessages = (this.currentUser.unreadMessages || 0) + 1;
+            }
             this.refreshSocial();
             this.emit();
           } else if (msg.type === 'presence_list') {
@@ -537,7 +550,14 @@ export class PlatformClient {
   public async updateProfile(patch: { bio?: string; statusBlurb?: string; avatar?: AvatarConfig; customTShirtId?: string | null; customTShirtPixels?: number[] | null }): Promise<void> {
     if (this.isOfflineMode()) {
       if (patch.avatar) store.setAvatar(patch.avatar);
-      if (patch.customTShirtId !== undefined) store.setCustomTShirt(patch.customTShirtId, patch.customTShirtPixels ?? null);
+      if (patch.customTShirtId !== undefined) {
+        let px = patch.customTShirtPixels;
+        if (px === undefined && patch.customTShirtId) {
+          const found = this.getVisibleCustomCatalog().find((c) => c.id === patch.customTShirtId);
+          px = found ? found.pixels16 : null;
+        }
+        store.setCustomTShirt(patch.customTShirtId, px ?? null);
+      }
       this.emit();
       return;
     }
@@ -930,6 +950,185 @@ export class PlatformClient {
       body: JSON.stringify({ text }),
     });
     return res.comment;
+  }
+
+  // --- Trade Currency (Online & Offline) ---
+  public async exchangeCurrency(
+    direction: 'tix_to_bux' | 'bux_to_tix',
+    amount: number
+  ): Promise<{ spentLabel: string; gainedLabel: string }> {
+    if (this.isOfflineMode()) {
+      const r = store.exchangeCurrency(direction, amount);
+      if (!r.ok) throw new Error(r.error);
+      this.emit();
+      return { spentLabel: r.spentLabel, gainedLabel: r.gainedLabel };
+    }
+    const res = await this.apiFetch<{ spentLabel: string; gainedLabel: string; user: OnlineUserSelf }>('/api/economy/exchange', {
+      method: 'POST',
+      body: JSON.stringify({ direction, amount }),
+    });
+    this.currentUser = res.user;
+    this.emit();
+    return { spentLabel: res.spentLabel, gainedLabel: res.gainedLabel };
+  }
+
+  // --- Daily Quests (Online & Offline) ---
+  public getActiveDailyQuests(): DailyQuestState {
+    if (this.isOfflineMode()) return store.getDailyQuests();
+    if (!this.currentUser?.dailyQuests) return createDailyQuestState();
+    return this.currentUser.dailyQuests;
+  }
+
+  public getActiveLoginStreak(): number {
+    if (this.isOfflineMode()) return store.get().loginStreak || 1;
+    return this.currentUser?.loginStreak || 1;
+  }
+
+  public async claimDailyQuest(questId: string): Promise<{ rewardTix: number; rewardBux: number }> {
+    if (this.isOfflineMode()) {
+      const r = store.claimDailyQuest(questId);
+      if (!r.ok) throw new Error(r.error);
+      this.emit();
+      return { rewardTix: r.rewardTix, rewardBux: r.rewardBux };
+    }
+    const res = await this.apiFetch<{ rewardTix: number; rewardBux: number; user: OnlineUserSelf }>('/api/me/quests/claim', {
+      method: 'POST',
+      body: JSON.stringify({ questId }),
+    });
+    this.currentUser = res.user;
+    this.emit();
+    return { rewardTix: res.rewardTix, rewardBux: res.rewardBux };
+  }
+
+  // --- Saved Avatar Outfits (Online & Offline) ---
+  public getActiveOutfits(): SavedOutfitRecord[] {
+    if (this.isOfflineMode()) return store.get().savedOutfits || [];
+    return this.currentUser?.savedOutfits || [];
+  }
+
+  public async saveCurrentOutfit(name: string): Promise<SavedOutfitRecord> {
+    if (this.isOfflineMode()) {
+      const r = store.saveOutfit(name);
+      if (!r.ok) throw new Error(r.error);
+      this.emit();
+      return r.outfit;
+    }
+    const res = await this.apiFetch<{ outfit: SavedOutfitRecord; user: OnlineUserSelf }>('/api/me/outfits', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+    this.currentUser = res.user;
+    this.emit();
+    return res.outfit;
+  }
+
+  public async deleteSavedOutfit(id: string): Promise<void> {
+    if (this.isOfflineMode()) {
+      store.deleteOutfit(id);
+      this.emit();
+      return;
+    }
+    const res = await this.apiFetch<{ user: OnlineUserSelf }>(`/api/me/outfits/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+    this.currentUser = res.user;
+    this.emit();
+  }
+
+  // --- Delete Published Place (Online & Offline) ---
+  public async deletePlace(placeId: string): Promise<void> {
+    if (this.isOfflineMode()) {
+      this.offlinePlaces = this.offlinePlaces.filter((p) => p.id !== placeId);
+      try { localStorage.setItem(OFFLINE_PLACES_KEY, JSON.stringify(this.offlinePlaces)); } catch { /* ignore */ }
+      store.cleanupDeletedPlace(placeId);
+      this.emit();
+      return;
+    }
+    await this.apiFetch('/api/places/' + encodeURIComponent(placeId), { method: 'DELETE' });
+    this.communityPlaces = this.communityPlaces.filter((p) => p.id !== placeId);
+    this.fullPlaceCache.delete(placeId);
+    if (this.currentUser) {
+      this.currentUser.favorites = this.currentUser.favorites.filter((x) => x !== placeId);
+      delete this.currentUser.votes[placeId];
+      this.currentUser.stats.recentlyPlayed = this.currentUser.stats.recentlyPlayed.filter((x) => x !== placeId);
+      delete this.currentUser.stats.visitsByPlace[placeId];
+    }
+    this.emit();
+  }
+
+  // --- Unfriend ---
+  public async removeFriend(username: string): Promise<void> {
+    await this.apiFetch('/api/friends/remove', {
+      method: 'POST',
+      body: JSON.stringify({ username }),
+    });
+    await this.refreshSocial();
+  }
+
+  // --- Private Messages (Inbox) ---
+  public async fetchMessages(): Promise<{ inbox: PrivateMessageRecord[]; sent: PrivateMessageRecord[]; unread: number }> {
+    if (!this.isOnline() || !this.currentUser) return { inbox: [], sent: [], unread: 0 };
+    const res = await this.apiFetch<{ inbox: PrivateMessageRecord[]; sent: PrivateMessageRecord[]; unread: number }>('/api/messages');
+    if (this.currentUser) this.currentUser.unreadMessages = res.unread;
+    this.emit();
+    return res;
+  }
+
+  public async sendMessage(toUsername: string, subject: string, body: string): Promise<PrivateMessageRecord> {
+    const res = await this.apiFetch<{ message: PrivateMessageRecord }>('/api/messages', {
+      method: 'POST',
+      body: JSON.stringify({ toUsername, subject, body }),
+    });
+    return res.message;
+  }
+
+  public async markMessageRead(msgId: string): Promise<void> {
+    await this.apiFetch(`/api/messages/${encodeURIComponent(msgId)}/read`, { method: 'POST' });
+    if (this.currentUser && (this.currentUser.unreadMessages || 0) > 0) {
+      this.currentUser.unreadMessages = Math.max(0, (this.currentUser.unreadMessages || 0) - 1);
+      this.emit();
+    }
+  }
+
+  // --- Global Leaderboards ---
+  public async fetchLeaderboards(): Promise<GlobalLeaderboardsResponse> {
+    if (!this.isOnline()) {
+      const p = store.get();
+      return {
+        topWins: p.stats.totalWins > 0 ? [{ username: p.username, value: p.stats.totalWins, avatar: p.avatar, customTShirtPixels: p.customTShirtPixels }] : [],
+        topKos: p.stats.totalKos > 0 ? [{ username: p.username, value: p.stats.totalKos, avatar: p.avatar, customTShirtPixels: p.customTShirtPixels }] : [],
+        topObby: p.stats.obbyBestSec ? [{ username: p.username, value: p.stats.obbyBestSec, label: `${p.stats.obbyBestSec.toFixed(1)}s`, avatar: p.avatar, customTShirtPixels: p.customTShirtPixels }] : [],
+        topPlaces: [],
+      };
+    }
+    return this.apiFetch<GlobalLeaderboardsResponse>('/api/leaderboards');
+  }
+
+  // --- Global Unified Search ---
+  public async searchGlobal(query: string): Promise<{
+    places: Array<{ id: string; title: string; creatorName: string; genre: string; isOfficial: boolean }>;
+    users: UserPublicSummary[];
+    catalog: Array<{ key: string; name: string; kind: string; price: number }>;
+  }> {
+    const q = query.trim();
+    if (!q) return { places: [], users: [], catalog: [] };
+    if (!this.isOnline()) {
+      const low = q.toLowerCase();
+      const offPlaces = PLACES.filter((p) =>
+        p.title.toLowerCase().includes(low) || p.genre.toLowerCase().includes(low) || p.creator.toLowerCase().includes(low)
+      ).map((p) => ({ id: p.id, title: p.title, creatorName: p.creator, genre: p.genre, isOfficial: true }));
+      const localPlaces = this.offlinePlaces.filter((p) =>
+        p.title.toLowerCase().includes(low) || p.genre.toLowerCase().includes(low)
+      ).map((p) => ({ id: p.id, title: p.title, creatorName: p.creatorName, genre: p.genre, isOfficial: false }));
+      const catalog = [
+        ...HAT_DEFS.filter((h) => h.id > 0 && h.name.toLowerCase().includes(low)).map((h) => ({ key: `hat:${h.id}`, name: h.name, kind: 'Hat', price: h.costTix })),
+        ...FACE_DEFS.filter((fa) => fa.name.toLowerCase().includes(low)).map((fa) => ({ key: `face:${fa.id}`, name: fa.name, kind: 'Face', price: fa.costTix })),
+        ...TSHIRT_DEFS.filter((t) => t.id > 0 && t.name.toLowerCase().includes(low)).map((t) => ({ key: `tshirt:${t.id}`, name: t.name, kind: 'T-Shirt', price: t.costTix })),
+        ...this.offlineTShirts.filter((c) => c.name.toLowerCase().includes(low)).map((c) => ({ key: `custom-tshirt:${c.id}`, name: c.name, kind: 'Local T-Shirt', price: c.priceTix })),
+      ].slice(0, 8);
+      return { places: [...offPlaces, ...localPlaces].slice(0, 8), users: [], catalog };
+    }
+    return this.apiFetch(`/api/search?q=${encodeURIComponent(q)}`);
   }
 }
 
