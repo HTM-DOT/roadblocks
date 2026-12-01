@@ -58,14 +58,16 @@ export const MAX_SWORD_INST = 16;
 export const MAX_WEDGE_INST = 2048;
 export const MAX_WEDGE_TRANSP_INST = 512;
 
-// Smooth accessory meshes (index = props[] slot; renderers build them in this order). PROP_SPHERE routes to the sphere batch.
+// Smooth accessory & shape meshes (index = props[] slot; renderers build them in this order). PROP_SPHERE routes to the sphere batch.
 export const PROP_CYL = 0;
 export const PROP_CONE = 1;
 export const PROP_FRUSTUM = 2;
 export const PROP_TORUS = 3;
-export const PROP_SPHERE = 4;
-export const PROP_MESH_COUNT = 4;
+export const PROP_CORNER_WEDGE = 4;
+export const PROP_SPHERE = 5;
+export const PROP_MESH_COUNT = 5;
 export const MAX_PROP_INST = 1024;
+export const MAX_POINT_LIGHTS = 16;
 
 // Klautthe accessory palette (RGB 0..1), module-level so hats allocate no color arrays per frame.
 type RGB = readonly [number, number, number];
@@ -154,6 +156,12 @@ export class RenderBatches {
 
   public readonly props: readonly Float32Array[] = Array.from({ length: PROP_MESH_COUNT }, () => new Float32Array(MAX_PROP_INST * INSTANCE_FLOATS));
   public readonly propCount = new Int32Array(PROP_MESH_COUNT);
+
+  // Dynamic MAT_NEON point lights (up to 16 nearest to camera, zero allocations per frame)
+  public readonly pointLightPos = new Float32Array(MAX_POINT_LIGHTS * 4); // [x, y, z, radius]
+  public readonly pointLightCol = new Float32Array(MAX_POINT_LIGHTS * 4); // [r, g, b, intensity]
+  public pointLightCount = 0;
+  private readonly pointLightDistSq = new Float32Array(MAX_POINT_LIGHTS);
 
   // 6 frustum planes (a, b, c, d) extracted from viewProj (zero allocations)
   private readonly frustumPlanes = new Float32Array(24);
@@ -822,7 +830,12 @@ export class RenderBatches {
     this.sphereCount = 0;
     this.swordCount = 0;
     this.propCount.fill(0);
+    this.pointLightCount = 0;
     this.lastCulledCount = 0;
+
+    const lightRefX = camX ?? 0;
+    const lightRefY = camY ?? 12;
+    const lightRefZ = camZ ?? 0;
 
     const doCull = !!viewProj && world.brickCount > 64;
     if (doCull && viewProj) {
@@ -883,6 +896,54 @@ export class RenderBatches {
         mat = MAT_NEON;
       }
 
+      // Register dynamic point lights for MAT_NEON bricks (nearest 16 to camera)
+      if (mat === MAT_NEON) {
+        const maxH = Math.max(hx, hy, hz);
+        const radius = Math.min(36, Math.max(10, maxH * 3.5 + 10));
+        const dx = cx - lightRefX;
+        const dy = cy - lightRefY;
+        const dz = cz - lightRefZ;
+        const d2 = dx * dx + dy * dy + dz * dz;
+        const maxDist = radius + 140;
+        if (d2 <= maxDist * maxDist) {
+          const intensity = Math.min(1.4, 0.72 + maxH * 0.08);
+          if (this.pointLightCount < MAX_POINT_LIGHTS) {
+            const slot = this.pointLightCount++;
+            const lo = slot * 4;
+            this.pointLightPos[lo] = cx;
+            this.pointLightPos[lo + 1] = cy;
+            this.pointLightPos[lo + 2] = cz;
+            this.pointLightPos[lo + 3] = radius;
+            this.pointLightCol[lo] = r;
+            this.pointLightCol[lo + 1] = g;
+            this.pointLightCol[lo + 2] = b;
+            this.pointLightCol[lo + 3] = intensity;
+            this.pointLightDistSq[slot] = d2;
+          } else {
+            let farSlot = 0;
+            let farD2 = this.pointLightDistSq[0];
+            for (let k = 1; k < MAX_POINT_LIGHTS; k++) {
+              if (this.pointLightDistSq[k] > farD2) {
+                farD2 = this.pointLightDistSq[k];
+                farSlot = k;
+              }
+            }
+            if (d2 < farD2) {
+              const lo = farSlot * 4;
+              this.pointLightPos[lo] = cx;
+              this.pointLightPos[lo + 1] = cy;
+              this.pointLightPos[lo + 2] = cz;
+              this.pointLightPos[lo + 3] = radius;
+              this.pointLightCol[lo] = r;
+              this.pointLightCol[lo + 1] = g;
+              this.pointLightCol[lo + 2] = b;
+              this.pointLightCol[lo + 3] = intensity;
+              this.pointLightDistSq[farSlot] = d2;
+            }
+          }
+        }
+      }
+
       const rot = world.bRotY[i] & 3;
       const shape = world.bShape[i];
 
@@ -898,7 +959,13 @@ export class RenderBatches {
         } else {
           this.pushProp(PROP_CYL, cx, cy, cz, 0, rot * (Math.PI * 0.5), 0, hx * 2, hy * 2, hz * 2, r, g, b, mat);
         }
-      } else if (shape === SHAPE_WEDGE || shape === SHAPE_CORNER_WEDGE) {
+      } else if (shape === SHAPE_CORNER_WEDGE) {
+        if (hasQuat) {
+          this.pushPropQuat(PROP_CORNER_WEDGE, cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, mat);
+        } else {
+          this.pushProp(PROP_CORNER_WEDGE, cx, cy, cz, 0, rot * (Math.PI * 0.5), 0, hx * 2, hy * 2, hz * 2, r, g, b, mat);
+        }
+      } else if (shape === SHAPE_WEDGE) {
         if (hasQuat) {
           this.pushWedgeQuat(a >= 0.99, cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
         } else {

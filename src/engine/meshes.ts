@@ -358,5 +358,77 @@ export function buildWedgeMesh(): MeshData {
   };
 }
 
-/** Prop meshes in PROP_* slot order (instanceBuilder.ts): cylinder, cone, frustum, torus. */
-export const buildPropMeshes = (): MeshData[] => [buildCylinderMesh(), buildConeMesh(), buildFrustumMesh(), buildTorusMesh()];
+/**
+ * Generates a unit corner-wedge (4-sided pyramid with apex at (-0.5, +0.5, +0.5))
+ * matching SHAPE_CORNER_WEDGE convex hull in physicsBackend.ts, with strictly outward CCW winding.
+ */
+export function buildCornerWedgeMesh(): MeshData {
+  const verts: number[] = [];
+  const inds: number[] = [];
+
+  const pushQuad = (
+    p0: [number, number, number],
+    p1: [number, number, number],
+    p2: [number, number, number],
+    p3: [number, number, number],
+    n: [number, number, number]
+  ) => {
+    const base = verts.length / 8;
+    verts.push(
+      p0[0], p0[1], p0[2], n[0], n[1], n[2], 0, 0,
+      p1[0], p1[1], p1[2], n[0], n[1], n[2], 1, 0,
+      p2[0], p2[1], p2[2], n[0], n[1], n[2], 1, 1,
+      p3[0], p3[1], p3[2], n[0], n[1], n[2], 0, 1
+    );
+    inds.push(base, base + 1, base + 2, base, base + 2, base + 3);
+  };
+
+  const pushTri = (
+    p0: [number, number, number],
+    p1: [number, number, number],
+    p2: [number, number, number],
+    n: [number, number, number]
+  ) => {
+    const base = verts.length / 8;
+    verts.push(
+      p0[0], p0[1], p0[2], n[0], n[1], n[2], 0, 0,
+      p1[0], p1[1], p1[2], n[0], n[1], n[2], 1, 0,
+      p2[0], p2[1], p2[2], n[0], n[1], n[2], 0, 1
+    );
+    inds.push(base, base + 1, base + 2);
+  };
+
+  const h = 0.5;
+  const invS2 = Math.SQRT1_2;
+  const A: [number, number, number] = [-h, -h, -h];
+  const B: [number, number, number] = [h, -h, -h];
+  const C: [number, number, number] = [h, -h, h];
+  const D: [number, number, number] = [-h, -h, h];
+  const T: [number, number, number] = [-h, h, h];
+
+  // Bottom (-Y)
+  pushQuad(A, B, C, D, [0, -1, 0]);
+  // Back vertical (+Z)
+  pushTri(D, C, T, [0, 0, 1]);
+  // Left vertical (-X)
+  pushTri(A, D, T, [-1, 0, 0]);
+  // Front slope (+Y, -Z)
+  pushTri(B, A, T, [0, invS2, -invS2]);
+  // Right slope (+X, +Y)
+  pushTri(C, B, T, [invS2, invS2, 0]);
+
+  return {
+    vertices: new Float32Array(verts),
+    indices: new Uint16Array(inds),
+    indexCount: inds.length,
+  };
+}
+
+/** Prop meshes in PROP_* slot order (instanceBuilder.ts): cylinder, cone, frustum, torus, cornerWedge. */
+export const buildPropMeshes = (): MeshData[] => [
+  buildCylinderMesh(),
+  buildConeMesh(),
+  buildFrustumMesh(),
+  buildTorusMesh(),
+  buildCornerWedgeMesh(),
+];

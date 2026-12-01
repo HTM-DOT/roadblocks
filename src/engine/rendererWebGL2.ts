@@ -87,6 +87,9 @@ uniform vec4 uSkyZenith;
 uniform vec4 uSkyHorizon;
 uniform vec4 uFogColor;
 uniform vec4 uSunColor;
+uniform int uPointLightCount;
+uniform vec4 uPointLightPos[16];
+uniform vec4 uPointLightCol[16];
 
 out vec4 fragColor;
 
@@ -340,6 +343,24 @@ void main() {
   float spec = pow(max(dot(N, H), 0.0), specPow) * specStr * step(0.01, ndotl);
 
   vec3 lit = baseCol * (ambient + sunCol * ndotl * 0.88) + sunCol * spec;
+
+  for (int pi = 0; pi < 16; pi++) {
+    if (pi >= uPointLightCount) break;
+    vec4 plP = uPointLightPos[pi];
+    vec4 plC = uPointLightCol[pi];
+    vec3 toL = plP.xyz - vWorldPos;
+    float d2 = dot(toL, toL);
+    float r2 = plP.w * plP.w;
+    if (d2 < r2 && d2 > 0.0001) {
+      float d = sqrt(d2);
+      vec3 pL = toL / d;
+      float atten = clamp(1.0 - d / plP.w, 0.0, 1.0);
+      float smoothAtten = atten * atten * plC.w;
+      float pNdotL = max(dot(N, pL), 0.18);
+      lit += baseCol * plC.rgb * pNdotL * smoothAtten;
+    }
+  }
+
   lit = mix(lit, baseCol * 1.15, emissive);
 
   float dist = length(uCamPos.xyz - vWorldPos);
@@ -450,6 +471,9 @@ export class WebGL2FallbackRenderer implements IRenderer {
   private uMainSkyHorizon: WebGLUniformLocation | null;
   private uMainFogColor: WebGLUniformLocation | null;
   private uMainSunColor: WebGLUniformLocation | null;
+  private uPointLightCount: WebGLUniformLocation | null;
+  private uPointLightPos: WebGLUniformLocation | null;
+  private uPointLightCol: WebGLUniformLocation | null;
 
   private uSkyInvVP: WebGLUniformLocation | null;
   private uSkyCam: WebGLUniformLocation | null;
@@ -486,6 +510,9 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.uMainSkyHorizon = gl.getUniformLocation(this.progMain, 'uSkyHorizon');
     this.uMainFogColor = gl.getUniformLocation(this.progMain, 'uFogColor');
     this.uMainSunColor = gl.getUniformLocation(this.progMain, 'uSunColor');
+    this.uPointLightCount = gl.getUniformLocation(this.progMain, 'uPointLightCount');
+    this.uPointLightPos = gl.getUniformLocation(this.progMain, 'uPointLightPos');
+    this.uPointLightCol = gl.getUniformLocation(this.progMain, 'uPointLightCol');
 
     this.uSkyInvVP = gl.getUniformLocation(this.progSky, 'uInvVP');
     this.uSkyCam = gl.getUniformLocation(this.progSky, 'uCamPos');
@@ -605,6 +632,11 @@ export class WebGL2FallbackRenderer implements IRenderer {
     gl.uniform4f(this.uMainSkyHorizon, atmosphere.skyHorizon[0], atmosphere.skyHorizon[1], atmosphere.skyHorizon[2], atmosphere.fogDensity);
     gl.uniform4f(this.uMainFogColor, atmosphere.fogColor[0], atmosphere.fogColor[1], atmosphere.fogColor[2], atmosphere.flashBoost);
     gl.uniform4f(this.uMainSunColor, atmosphere.sunColor[0], atmosphere.sunColor[1], atmosphere.sunColor[2], 1.0);
+    gl.uniform1i(this.uPointLightCount, batches.pointLightCount);
+    if (batches.pointLightCount > 0) {
+      gl.uniform4fv(this.uPointLightPos, batches.pointLightPos);
+      gl.uniform4fv(this.uPointLightCol, batches.pointLightCol);
+    }
 
     gl.depthMask(true);
     gl.disable(gl.BLEND);

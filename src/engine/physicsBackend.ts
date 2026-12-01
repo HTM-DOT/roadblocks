@@ -63,6 +63,7 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
   private dynamicBrickList: number[] = [];
   private waterBrickList: number[] = [];
   private jointEntries: JointHandleEntry[] = [];
+  private ragdolls: Array<{ bodies: RAPIER.RigidBody[]; debrisSlots: number[]; life: number }> = [];
   private prevSpeedByBrick = new Float32Array(12288);
   private syncedBrickCount = -1;
 
@@ -83,7 +84,58 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
     this.dynamicBrickList.length = 0;
     this.waterBrickList.length = 0;
     this.jointEntries.length = 0;
+    this.ragdolls.length = 0;
     this.syncedBrickCount = -1;
+  }
+
+  /** Spawns a 6-limb R6 Ragdoll connected with Rapier SphericalJoints, rendered via the debris pool. */
+  public spawnPlayerRagdoll(world: WorldState, slot: number): boolean {
+    if (!this.rWorld || slot < 0 || slot >= MAX_PLAYERS) return false;
+    const px = world.pPosX[slot];
+    const py = world.pPosY[slot];
+    const pz = world.pPosZ[slot];
+    const vx = world.pVelX[slot];
+    const vy = world.pVelY[slot];
+    const vz = world.pVelZ[slot];
+
+    const specs: Array<{ ox: number; oy: number; hx: number; hy: number; hz: number; joint?: [number, number, number, number, number, number] }> = [
+      { ox: 0, oy: 3.0, hx: 1.0, hy: 1.0, hz: 0.5 }, // 0: Torso
+      { ox: 0, oy: 4.55, hx: 0.55, hy: 0.55, hz: 0.55, joint: [0, 1.0, 0, 0, -0.55, 0] }, // 1: Head
+      { ox: -1.5, oy: 3.0, hx: 0.48, hy: 0.98, hz: 0.48, joint: [-1.0, 0.85, 0, 0.48, 0.85, 0] }, // 2: LArm
+      { ox: 1.5, oy: 3.0, hx: 0.48, hy: 0.98, hz: 0.48, joint: [1.0, 0.85, 0, -0.48, 0.85, 0] }, // 3: RArm
+      { ox: -0.52, oy: 1.0, hx: 0.48, hy: 0.98, hz: 0.48, joint: [-0.52, -1.0, 0, 0, 0.98, 0] }, // 4: LLeg
+      { ox: 0.52, oy: 1.0, hx: 0.48, hy: 0.98, hz: 0.48, joint: [0.52, -1.0, 0, 0, 0.98, 0] }, // 5: RLeg
+    ];
+
+    const bodies: RAPIER.RigidBody[] = [];
+    const debrisSlots: number[] = [];
+    for (let k = 0; k < specs.length; k++) {
+      const sp = specs[k];
+      const rbDesc = RAPIER.RigidBodyDesc.dynamic()
+        .setTranslation(px + sp.ox, py + sp.oy, pz)
+        .setLinearDamping(0.25)
+        .setAngularDamping(0.35);
+      const rb = this.rWorld.createRigidBody(rbDesc);
+      rb.setLinvel({ x: vx, y: vy + 3, z: vz }, true);
+      const col = RAPIER.ColliderDesc.cuboid(sp.hx, sp.hy, sp.hz).setDensity(1.0).setFriction(0.6);
+      this.rWorld.createCollider(col, rb);
+      bodies.push(rb);
+
+      if (sp.joint && bodies[0]) {
+        const jData = RAPIER.JointData.spherical(
+          { x: sp.joint[0], y: sp.joint[1], z: sp.joint[2] },
+          { x: sp.joint[3], y: sp.joint[4], z: sp.joint[5] }
+        );
+        const h = this.rWorld.createImpulseJoint(jData, bodies[0], rb, true);
+        h.setContactsEnabled(false);
+      }
+
+      const dIdx = world.debrisCursor;
+      world.spawnDebris(px + sp.ox, py + sp.oy, pz, vx, vy, vz, sp.hx, sp.hy, sp.hz, 0.85, 0.72, 0.25, 0, 3.0);
+      debrisSlots.push(dIdx);
+    }
+    this.ragdolls.push({ bodies, debrisSlots, life: 3.0 });
+    return true;
   }
 
   private hasActiveRigidSimulation(world: WorldState): boolean {
@@ -571,11 +623,67 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       }
     }
 
+    // 3b. VehicleSeat driving: convert seated player WASD into chassis thrust, steering torque & hinge wheel motors
+    for (let p = 0; p < MAX_PLAYERS; p++) {
+      if (!world.pConnected[p] || !world.pAlive[p]) continue;
+      const seatB = world.pSeatedBrick[p];
+      if (seatB < 0) continue;
+      const rb = this.bodyByBrick.get(seatB);
+      if (!rb || !rb.isDynamic()) continue;
+
+      const throttle = -world.inMoveZ[p]; // W = forward (+1), S = reverse (-1)
+      const steer = -world.inMoveX[p];    // A = left (+1), D = right (-1)
+      if (Math.abs(throttle) > 0.05 || Math.abs(steer) > 0.05) {
+        rb.wakeUp();
+        const q = rb.rotation();
+        // Forward axis (0, 0, -1) rotated by chassis quaternion
+        const fx = -2 * (q.x * q.z + q.w * q.y);
+        const fz = -(1 - 2 * (q.x * q.x + q.y * q.y));
+        const mass = Math.max(1, rb.mass());
+        const driveImp = throttle * mass * 26.0 * dt;
+        rb.applyImpulse({ x: fx * driveImp, y: 0, z: fz * driveImp }, true);
+        rb.applyTorqueImpulse({ x: 0, y: steer * mass * 9.0 * dt, z: 0 }, true);
+      }
+
+      // Drive any hinge wheel motors attached to this VehicleSeat chassis
+      for (let j = 0; j < this.jointEntries.length; j++) {
+        const je = this.jointEntries[j];
+        if (je.record.type === 'hinge' && (je.record.brickA === seatB || je.record.brickB === seatB)) {
+          (je.handle as RAPIER.RevoluteImpulseJoint).configureMotorVelocity(throttle * 18.0, 24.0);
+        }
+      }
+    }
+
     // 4. Step Rapier3D with 2 fixed substeps per 30 Hz tick (= 60 Hz internal solver for rock-solid stacking!)
     const subSteps = 2;
     this.rWorld.timestep = dt / subSteps;
     for (let s = 0; s < subSteps; s++) {
       this.rWorld.step();
+    }
+
+    // 4b. Sync active R6 Ragdolls -> debris visual pool
+    for (let r = this.ragdolls.length - 1; r >= 0; r--) {
+      const rd = this.ragdolls[r];
+      rd.life -= dt;
+      if (rd.life <= 0) {
+        for (const rb of rd.bodies) this.rWorld.removeRigidBody(rb);
+        this.ragdolls.splice(r, 1);
+        continue;
+      }
+      for (let k = 0; k < rd.bodies.length; k++) {
+        const dIdx = rd.debrisSlots[k];
+        if (!world.dActive[dIdx]) continue;
+        const t = rd.bodies[k].translation();
+        const q = rd.bodies[k].rotation();
+        world.dPosX[dIdx] = t.x;
+        world.dPosY[dIdx] = t.y;
+        world.dPosZ[dIdx] = t.z;
+        const qo = dIdx * 4;
+        world.dQuat[qo] = q.x;
+        world.dQuat[qo + 1] = q.y;
+        world.dQuat[qo + 2] = q.z;
+        world.dQuat[qo + 3] = q.w;
+      }
     }
 
     // 5. Sync awake dynamic bodies back -> WorldState SoA arrays + impact foley detection

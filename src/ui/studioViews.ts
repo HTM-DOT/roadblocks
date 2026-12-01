@@ -11,6 +11,7 @@ import {
   BF_SOLID,
   BF_DYNAMIC,
   BF_WATER,
+  BF_SEAT,
 } from '../engine/physics';
 import {
   RoadblocksStudioEngine,
@@ -496,12 +497,15 @@ export function mountBloxStudioView(
           Alpha: <input id="st-prop-alpha" type="range" min="0.2" max="1" step="0.1" value="${alpha}" class="w-16" />
         </label>
       </div>
-      <div class="flex items-center justify-between gap-2">
+      <div class="flex flex-wrap items-center justify-between gap-1.5">
         <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer" title="Uncheck for real Rapier3D dynamic physics">
           <input id="st-prop-anchored" type="checkbox" ${b.anchored !== false && !(b.flags & BF_DYNAMIC) ? 'checked' : ''} /> Anchored
         </label>
         <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer" title="Fluid volume with Archimedes buoyancy">
           <input id="st-prop-water" type="checkbox" ${b.flags & BF_WATER ? 'checked' : ''} /> Water
+        </label>
+        <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer" title="Driveable VehicleSeat (WASD)">
+          <input id="st-prop-seat" type="checkbox" ${b.flags & BF_SEAT ? 'checked' : ''} /> Seat
         </label>
         <select id="st-prop-shape" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5 text-[10px] font-bold">
           <option value="0" ${(b.shape || 0) === 0 ? 'selected' : ''}>Box</option>
@@ -511,35 +515,38 @@ export function mountBloxStudioView(
           <option value="4" ${b.shape === 4 ? 'selected' : ''}>Corner</option>
         </select>
       </div>
-      <div class="text-[10px] text-[#556375]">Tip: use the <strong>Move</strong> (2) and <strong>Scale</strong> (3) tools to drag arrows and handles in 3D.</div>
+      ${selCount >= 2 ? `
+        <div class="grid grid-cols-2 gap-1 pt-1">
+          <button id="st-joint-weld" type="button" class="rbx-btn-blue py-1 rounded text-[10px] font-bold">Weld Selected (${selCount})</button>
+          <button id="st-joint-hinge" type="button" class="rbx-btn-grey py-1 rounded text-[10px] font-bold">Hinge Motor</button>
+        </div>
+      ` : ''}
+      <div class="text-[10px] text-[#556375]">Tip: Shift+Click 2 parts to Weld/Hinge · ${studio.joints.length} joint${studio.joints.length === 1 ? '' : 's'}</div>
     `;
     inspectorEl.querySelector('#st-prop-anchored')?.addEventListener('change', (e) => {
-      const anc = (e.target as HTMLInputElement).checked;
-      for (const idx of studio.selectedIndices) {
-        const br = studio.bricks[idx];
-        if (!br) continue;
-        br.anchored = anc;
-        if (anc) br.flags &= ~BF_DYNAMIC;
-        else br.flags |= BF_DYNAMIC | BF_SOLID;
-      }
+      studio.setSelectedAnchored((e.target as HTMLInputElement).checked);
       updateInspector();
     });
     inspectorEl.querySelector('#st-prop-water')?.addEventListener('change', (e) => {
-      const isW = (e.target as HTMLInputElement).checked;
-      for (const idx of studio.selectedIndices) {
-        const br = studio.bricks[idx];
-        if (!br) continue;
-        if (isW) { br.flags = (br.flags | BF_WATER) & ~BF_SOLID; br.alpha = 0.55; }
-        else { br.flags &= ~BF_WATER; }
-      }
+      studio.setSelectedWater((e.target as HTMLInputElement).checked);
+      updateInspector();
+    });
+    inspectorEl.querySelector('#st-prop-seat')?.addEventListener('change', (e) => {
+      studio.setSelectedSeat((e.target as HTMLInputElement).checked);
       updateInspector();
     });
     inspectorEl.querySelector('#st-prop-shape')?.addEventListener('change', (e) => {
-      const sh = Number((e.target as HTMLSelectElement).value) || 0;
-      for (const idx of studio.selectedIndices) {
-        const br = studio.bricks[idx];
-        if (br) br.shape = sh;
-      }
+      studio.setSelectedShape(Number((e.target as HTMLSelectElement).value) || 0);
+      updateInspector();
+    });
+    inspectorEl.querySelector('#st-joint-weld')?.addEventListener('click', () => {
+      const n = studio.addJointBetweenSelected('weld', 250);
+      cb.onToast(`Created ${n} breakable Weld joint${n === 1 ? '' : 's'}!`);
+      updateInspector();
+    });
+    inspectorEl.querySelector('#st-joint-hinge')?.addEventListener('click', () => {
+      const n = studio.addJointBetweenSelected('hinge', 6);
+      cb.onToast(`Created ${n} motorized Hinge joint${n === 1 ? '' : 's'}!`);
       updateInspector();
     });
     inspectorEl.querySelector('#st-prop-tag')?.addEventListener('change', (e) => {
@@ -569,6 +576,7 @@ export function mountBloxStudioView(
     existingPlace?.scripts || []
   );
   if (typeof existingPlace?.killPlaneY === 'number') studio.killPlaneY = existingPlace.killPlaneY;
+  if (Array.isArray(existingPlace?.joints)) studio.joints = existingPlace.joints.map((j) => ({ ...j }));
   updateInspector();
 
   blockEditor = new VisualBlockEditor(blocksHost, {
@@ -664,6 +672,7 @@ export function mountBloxStudioView(
       brickCount: studio.bricks.length,
       scripts: JSON.parse(JSON.stringify(studio.scripts)),
       customSfx: sfxEditor.getAssets(),
+      joints: studio.joints.map((j) => ({ ...j })),
       killPlaneY: studio.killPlaneY,
       thumbCamera: studio.thumbCamera,
       thumbDataUrl,
@@ -716,6 +725,7 @@ export function mountBloxStudioView(
       bricks: draft.bricks || [],
       scripts: draft.scripts || [],
       customSfx: draft.customSfx || [],
+      joints: draft.joints || [],
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
@@ -774,6 +784,8 @@ export function mountBloxStudioView(
       if (cleanBricks.length === 0) throw new Error('No valid bricks found in JSON.');
       studio.replaceAllBricks(cleanBricks);
       if (Array.isArray(parsed.scripts)) studio.scripts = parsed.scripts.filter((sc: any) => sc && typeof sc.id === 'string' && typeof sc.name === 'string' && Array.isArray(sc.stacks)).slice(0, 24);
+      if (Array.isArray(parsed.customSfx) && parsed.customSfx.length > 0) sfxEditor.setAssets(parsed.customSfx);
+      if (Array.isArray(parsed.joints)) studio.joints = parsed.joints.slice(0, 256);
       if (typeof parsed.killPlaneY === 'number' && Number.isFinite(parsed.killPlaneY)) {
         studio.killPlaneY = Math.max(-256, Math.min(256, parsed.killPlaneY));
       }
@@ -861,6 +873,7 @@ export function mountBloxStudioView(
         bricks: draft.bricks || [],
         scripts: draft.scripts,
         customSfx: draft.customSfx,
+        joints: draft.joints,
         killPlaneY: draft.killPlaneY,
         thumbCamera: draft.thumbCamera,
         thumbDataUrl: draft.thumbDataUrl,

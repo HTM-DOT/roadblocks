@@ -19,13 +19,16 @@ import {
   BF_DESTRUCTIBLE,
   BF_CHECKPOINT,
   BF_FINISH,
+  BF_DYNAMIC,
+  BF_WATER,
+  BF_SEAT,
   SHAPE_BOX,
   SHAPE_WEDGE,
 } from '../engine/physics';
 import { mat4Perspective, mat4LookAt, mat4Ortho, mat4Multiply, mat4Invert, clamp } from '../engine/math';
 import { getBrickRGB } from '../engine/avatar';
 import { renderCustomPlaceThumb } from '../engine/thumbnails';
-import type { SerializedBrick, StudioCameraPose, BlockScriptDoc } from '../../server/types';
+import type { SerializedBrick, StudioCameraPose, BlockScriptDoc, JointDef } from '../../server/types';
 
 export const MAX_STUDIO_BRICKS = 12000;
 export const STUDIO_MIN_XZ = -512;
@@ -501,6 +504,94 @@ export class RoadblocksStudioEngine {
       this.pushDelta({ kind: 'modify', entries });
       this.markDirty();
     }
+  }
+
+  public setSelectedAnchored(anchored: boolean): void {
+    if (this.selectedIndices.size === 0) return;
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length) continue;
+      const before = { ...this.bricks[idx] };
+      this.bricks[idx].anchored = anchored;
+      if (anchored) this.bricks[idx].flags &= ~BF_DYNAMIC;
+      else this.bricks[idx].flags |= BF_DYNAMIC | BF_SOLID;
+      entries.push({ idx, before, after: { ...this.bricks[idx] } });
+    }
+    if (entries.length > 0) {
+      this.pushDelta({ kind: 'modify', entries });
+      this.markDirty();
+    }
+  }
+
+  public setSelectedWater(isWater: boolean): void {
+    if (this.selectedIndices.size === 0) return;
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length) continue;
+      const before = { ...this.bricks[idx] };
+      if (isWater) {
+        this.bricks[idx].flags = (this.bricks[idx].flags | BF_WATER) & ~BF_SOLID;
+        this.bricks[idx].alpha = 0.55;
+      } else {
+        this.bricks[idx].flags &= ~BF_WATER;
+      }
+      entries.push({ idx, before, after: { ...this.bricks[idx] } });
+    }
+    if (entries.length > 0) {
+      this.pushDelta({ kind: 'modify', entries });
+      this.markDirty();
+    }
+  }
+
+  public setSelectedSeat(isSeat: boolean): void {
+    if (this.selectedIndices.size === 0) return;
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length) continue;
+      const before = { ...this.bricks[idx] };
+      if (isSeat) this.bricks[idx].flags |= BF_SEAT | BF_SOLID;
+      else this.bricks[idx].flags &= ~BF_SEAT;
+      entries.push({ idx, before, after: { ...this.bricks[idx] } });
+    }
+    if (entries.length > 0) {
+      this.pushDelta({ kind: 'modify', entries });
+      this.markDirty();
+    }
+  }
+
+  public setSelectedShape(shape: number): void {
+    if (this.selectedIndices.size === 0) return;
+    const clamped = Math.max(0, Math.min(4, Math.floor(shape)));
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length) continue;
+      const before = { ...this.bricks[idx] };
+      this.bricks[idx].shape = clamped;
+      entries.push({ idx, before, after: { ...this.bricks[idx] } });
+    }
+    if (entries.length > 0) {
+      this.pushDelta({ kind: 'modify', entries });
+      this.markDirty();
+    }
+  }
+
+  public joints: JointDef[] = [];
+
+  public addJointBetweenSelected(type: 'weld' | 'hinge', param = 250): number {
+    const sel = Array.from(this.selectedIndices).filter((i) => i >= 0 && i < this.bricks.length);
+    if (sel.length < 2) return 0;
+    let created = 0;
+    const base = sel[0];
+    for (let k = 1; k < sel.length; k++) {
+      this.joints.push(
+        type === 'hinge'
+          ? { id: `jnt-${Date.now()}-${k}`, type: 'hinge', brickA: base, brickB: sel[k], axis: [0, 0, 1], motorSpeed: param }
+          : { id: `jnt-${Date.now()}-${k}`, type: 'weld', brickA: base, brickB: sel[k], breakForce: param }
+      );
+      created++;
+    }
+    this.markDirty();
+    return created;
   }
 
   /** Inspector numeric edit: sets one position/size field on every selected part (undoable). */

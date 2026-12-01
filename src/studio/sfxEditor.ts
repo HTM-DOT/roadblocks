@@ -88,6 +88,21 @@ export class CustomSfxEditor {
     }));
   }
 
+  public setAssets(next: CustomSfxAsset[]): void {
+    if (!Array.isArray(next) || next.length === 0) return;
+    this.assets = next.slice(0, 32).map((a) => ({
+      ...a,
+      wave: a.wave?.length === WAVE_SAMPLES ? [...a.wave] : makeWavePreset('bell'),
+      pitchCurve: a.pitchCurve?.length === CURVE_POINTS ? [...a.pitchCurve] : makeDefaultPitchCurve('flat'),
+      ampCurve: a.ampCurve?.length === CURVE_POINTS ? [...a.ampCurve] : makeDefaultAmpCurve('pluck'),
+      midiNotes: a.midiNotes ? a.midiNotes.map((n) => ({ ...n })) : undefined,
+      midiMutedTracks: a.midiMutedTracks ? [...a.midiMutedTracks] : [],
+    }));
+    this.selectedId = this.assets[0].id;
+    this.emitChange();
+    this.render();
+  }
+
   public dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);

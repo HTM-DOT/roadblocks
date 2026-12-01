@@ -42,7 +42,9 @@ import {
   SFX_INTERACT,
   SFX_FALL_THUD,
   SHAPE_WEDGE,
+  SHAPE_CORNER_WEDGE,
   MAT_STUDDED,
+  MAT_NEON,
   BF_FOLIAGE,
   PROJ_LAVA,
   GRAVITY,
@@ -61,13 +63,14 @@ import { loadMap, DISASTER_MAP_COUNT, DISASTER_MAPS } from './maps';
 import {
   buildBeveledBrickMesh,
   buildWedgeMesh,
+  buildCornerWedgeMesh,
   buildR6HeadMesh,
   buildSphereMesh,
   buildLinkedSwordMesh,
   buildPropMeshes,
   type MeshData,
 } from './meshes';
-import { RenderBatches, INSTANCE_FLOATS } from './instanceBuilder';
+import { RenderBatches, INSTANCE_FLOATS, PROP_CORNER_WEDGE, MAX_POINT_LIGHTS } from './instanceBuilder';
 import { WGSL_SHADOW, WGSL_MAIN, WGSL_SKY } from './rendererWebGPU';
 
 test('all 6 worlds (Hub + 5 minigames) build cleanly with valid spawns and reset debris pool', () => {
@@ -972,4 +975,53 @@ test('Phase 1.3 & 1.4: tagToBricks incremental grid update, color/alpha netcode 
   assert.equal(batches.brickTransp[14], -30, 'farthest transparent brick must be drawn first');
   assert.equal(batches.brickTransp[INSTANCE_FLOATS + 14], -15);
   assert.equal(batches.brickTransp[2 * INSTANCE_FLOATS + 14], -5, 'nearest transparent brick must be drawn last');
+});
+
+test('CornerWedge mesh outward CCW winding + RenderBatches PROP_CORNER_WEDGE and 16 MAT_NEON point lights', () => {
+  // 1. Verify buildCornerWedgeMesh has strictly outward CCW winding on every triangle
+  const m = buildCornerWedgeMesh();
+  assert.ok(m.indexCount >= 18, 'CornerWedge must have 6 triangles (18 indices)');
+  for (let i = 0; i < m.indexCount; i += 3) {
+    const i0 = m.indices[i] * 8;
+    const i1 = m.indices[i + 1] * 8;
+    const i2 = m.indices[i + 2] * 8;
+    const ax = m.vertices[i1] - m.vertices[i0];
+    const ay = m.vertices[i1 + 1] - m.vertices[i0 + 1];
+    const az = m.vertices[i1 + 2] - m.vertices[i0 + 2];
+    const bx = m.vertices[i2] - m.vertices[i0];
+    const by = m.vertices[i2 + 1] - m.vertices[i0 + 1];
+    const bz = m.vertices[i2 + 2] - m.vertices[i0 + 2];
+    const cx = ay * bz - az * by;
+    const cy = az * bx - ax * bz;
+    const cz = ax * by - ay * bx;
+    const nx = m.vertices[i0 + 3];
+    const ny = m.vertices[i0 + 4];
+    const nz = m.vertices[i0 + 5];
+    const dot = cx * nx + cy * ny + cz * nz;
+    assert.ok(dot > 0, `CornerWedge triangle ${i / 3} winding must match outward normal (dot=${dot})`);
+  }
+
+  // 2. Verify SHAPE_CORNER_WEDGE routes to PROP_CORNER_WEDGE & MAT_NEON collects nearest 16 point lights
+  const w = new WorldState();
+  w.resetPools();
+  const cw = w.addBrick(0, 2, 0, 4, 4, 4, 0.2, 0.8, 0.9, MAT_STUDDED, BF_SOLID);
+  w.bShape[cw] = SHAPE_CORNER_WEDGE;
+  // Add 20 neon lamps at increasing distances from camera (0, 10, 0)
+  for (let k = 0; k < 20; k++) {
+    w.addBrick(k * 5, 4, 0, 2, 2, 2, 0.1, 0.9, 1.0, MAT_NEON, BF_SOLID);
+  }
+  const batches = new RenderBatches();
+  batches.buildFromWorld(w, -1, undefined, 0, 10, 0);
+  assert.equal(batches.propCount[PROP_CORNER_WEDGE], 1, 'SHAPE_CORNER_WEDGE must route to PROP_CORNER_WEDGE');
+  assert.equal(batches.pointLightCount, MAX_POINT_LIGHTS, 'MAT_NEON point lights must cap at MAX_POINT_LIGHTS (16)');
+  // Ensure the nearest lamp (x=0) is included and the farthest (x=95) was evicted
+  let hasNear = false;
+  let hasFar = false;
+  for (let k = 0; k < batches.pointLightCount; k++) {
+    const lx = batches.pointLightPos[k * 4];
+    if (lx === 0) hasNear = true;
+    if (lx === 95) hasFar = true;
+  }
+  assert.equal(hasNear, true, 'Nearest MAT_NEON light must be selected');
+  assert.equal(hasFar, false, 'Farthest MAT_NEON light beyond 16 must be evicted');
 });

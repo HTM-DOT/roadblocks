@@ -74,6 +74,9 @@ struct FrameUniforms {
   skyHorizon: vec4<f32>,  // rgb, fogDensity
   fogColor: vec4<f32>,    // rgb, flashBoost
   sunColor: vec4<f32>,    // rgb, 1.0
+  pointLightInfo: vec4<f32>, // x = count (0..16)
+  pointLightPos: array<vec4<f32>, 16>, // xyz = pos, w = radius
+  pointLightCol: array<vec4<f32>, 16>, // rgb = color, w = intensity
 };
 
 struct InstanceData {
@@ -429,6 +432,26 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   let spec = pow(max(dot(N, H), 0.0), specPower) * specStrength * shadow * step(0.01, ndotl);
 
   var lit = baseCol * (ambient + sunCol * ndotl * shadow * 0.88) + sunCol * spec;
+
+  // Dynamic MAT_NEON point lights (up to 16 nearest emissive bricks)
+  let plCount = i32(frame.pointLightInfo.x + 0.5);
+  for (var pi: i32 = 0; pi < 16; pi = pi + 1) {
+    if (pi >= plCount) { break; }
+    let plP = frame.pointLightPos[pi];
+    let plC = frame.pointLightCol[pi];
+    let toL = plP.xyz - in.worldPos;
+    let d2 = dot(toL, toL);
+    let r2 = plP.w * plP.w;
+    if (d2 < r2 && d2 > 0.0001) {
+      let d = sqrt(d2);
+      let pL = toL / d;
+      let atten = clamp(1.0 - d / plP.w, 0.0, 1.0);
+      let smoothAtten = atten * atten * plC.w;
+      let pNdotL = max(dot(N, pL), 0.18);
+      lit = lit + baseCol * plC.rgb * pNdotL * smoothAtten;
+    }
+  }
+
   lit = mix(lit, baseCol * 1.15, emissive);
 
   // Dynamic atmospheric distance fog (clear day -> dense blizzard/storm/sandstorm)
@@ -566,7 +589,7 @@ export class WebGPURenderer implements IRenderer {
   private shadowSamp: GPUSampler;
 
   private frameUniformBuf: GPUBuffer;
-  private readonly frameUniformData = new Float32Array(72); // 3 mat4 (48) + 6 vec4 (24) = 72 floats (288 bytes)
+  private readonly frameUniformData = new Float32Array(204); // 3 mat4 (48) + 7 vec4 (28) + 32 vec4 pointLights (128) = 204 floats (816 bytes)
 
   private instBrickOpaqueBuf: GPUBuffer;
   private instBrickTranspBuf: GPUBuffer;
@@ -668,7 +691,7 @@ export class WebGPURenderer implements IRenderer {
     });
 
     this.frameUniformBuf = device.createBuffer({
-      size: 320,
+      size: this.frameUniformData.byteLength,
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
@@ -1064,6 +1087,9 @@ export class WebGPURenderer implements IRenderer {
     u[60] = atmosphere.skyHorizon[0]; u[61] = atmosphere.skyHorizon[1]; u[62] = atmosphere.skyHorizon[2]; u[63] = atmosphere.fogDensity;
     u[64] = atmosphere.fogColor[0]; u[65] = atmosphere.fogColor[1]; u[66] = atmosphere.fogColor[2]; u[67] = atmosphere.flashBoost;
     u[68] = atmosphere.sunColor[0]; u[69] = atmosphere.sunColor[1]; u[70] = atmosphere.sunColor[2]; u[71] = 1.0;
+    u[72] = batches.pointLightCount; u[73] = 0; u[74] = 0; u[75] = 0;
+    u.set(batches.pointLightPos, 76);
+    u.set(batches.pointLightCol, 140);
     this.device.queue.writeBuffer(this.frameUniformBuf, 0, u.buffer, u.byteOffset, u.byteLength);
 
     // Upload only active instance ranges (ZERO .subarray() allocations via 5-arg writeBuffer!)

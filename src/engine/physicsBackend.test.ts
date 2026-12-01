@@ -6,6 +6,8 @@ import {
   BF_SOLID,
   BF_DYNAMIC,
   BF_WATER,
+  BF_SEAT,
+  BTN_JUMP,
   MAT_STUDDED,
   MAT_TRUSS,
 } from './physics';
@@ -116,7 +118,6 @@ test('Phase 3 (Rapier3D WASM): HingeConstraint motor rotates dynamic blade and B
 
 
 import { encodeSnapshotPacket, applySnapshotPacket } from './netcode';
-import { BF_SEAT } from './physics';
 import { packBricks, unpackBricks } from '../../server/types';
 
 test('Critic Regressions: runtime setBrickAnchored(false) enableCcd, uint32 BF_WATER/BF_SEAT netcode, and v2 packBricks roundtrip', async () => {
@@ -166,6 +167,69 @@ test('Critic Regressions: runtime setBrickAnchored(false) enableCcd, uint32 BF_W
   assert.equal(unpacked[0].density, 2.5);
   assert.equal(unpacked[0].friction, 0.8);
   assert.equal(unpacked[0].restitution, 0.4);
+
+  backend.dispose();
+});
+
+test('OBB collision on rotated dynamic brick, VehicleSeat driving/exit, and 6-limb R6 Ragdoll on killPlayer', async () => {
+  await initRapierPhysics();
+  const w = new WorldState();
+  w.resetPools();
+  const backend = new RapierPhysicsBackend();
+  w.physicsBackend = backend;
+
+  // Floor at y = -1 (top at y = 0)
+  w.addBrick(0, -1, 0, 120, 2, 120, 0.4, 0.7, 0.4, MAT_STUDDED, BF_SOLID);
+
+  // 1. OBB collision against a 35-degree tilted dynamic plank
+  const plank = w.addBrick(0, 2.5, 0, 10, 1, 6, 0.8, 0.4, 0.2, MAT_STUDDED, BF_SOLID | BF_DYNAMIC);
+  const halfAng = (35 * Math.PI) / 360;
+  w.setBrickQuat(plank, 0, 0, Math.sin(halfAng), Math.cos(halfAng));
+  w.pConnected[0] = 1;
+  w.pAlive[0] = 1;
+  w.pPosX[0] = 0;
+  w.pPosY[0] = 5.0;
+  w.pPosZ[0] = 0;
+  w.rebuildSpatialGrid();
+  for (let t = 0; t < 15; t++) stepWorld(w, 1 / 30);
+  assert.ok(w.pPosY[0] > 0.5, `OBB collision should support/deflect player on tilted brick, y=${w.pPosY[0]}`);
+
+  // 2. VehicleSeat: dynamic chassis with BF_SEAT + player sits, accelerates with WASD, and exits on Jump
+  const chassis = w.addBrick(30, 1.5, 0, 4, 1.2, 6, 0.9, 0.1, 0.1, MAT_STUDDED, BF_SOLID | BF_DYNAMIC | BF_SEAT);
+  w.bFriction[chassis] = 0.05;
+  w.rebuildSpatialGrid();
+  w.pPosX[0] = 30;
+  w.pPosY[0] = 2.6;
+  w.pPosZ[0] = 0;
+  w.pVelX[0] = 0;
+  w.pVelY[0] = -1;
+  w.pVelZ[0] = 0;
+  w.pSeatedBrick[0] = chassis;
+  w.inMoveZ[0] = 1.0;
+  w.inMoveX[0] = 0;
+  w.inButtons[0] = 0;
+  const startZ = w.bPosZ[chassis];
+  for (let t = 0; t < 20; t++) stepWorld(w, 1 / 30);
+  assert.equal(w.pSeatedBrick[0], chassis, 'Player should remain seated while driving');
+  assert.ok(Math.abs(w.bPosZ[chassis] - startZ) > 0.5, `Vehicle chassis should move under WASD throttle (dz=${w.bPosZ[chassis] - startZ})`);
+
+  // Jump exits seat
+  w.inButtons[0] = BTN_JUMP;
+  stepWorld(w, 1 / 30);
+  assert.equal(w.pSeatedBrick[0], -1, 'Pressing Jump must exit VehicleSeat');
+
+  // 3. 6-limb R6 Ragdoll on killPlayer
+  w.inButtons[0] = 0;
+  w.pPosX[0] = -20;
+  w.pPosY[0] = 4.0;
+  w.pPosZ[0] = 0;
+  w.killPlayer(0, -1);
+  let activeDebris = 0;
+  for (let i = 0; i < w.dActive.length; i++) {
+    if (w.dActive[i]) activeDebris++;
+  }
+  assert.ok(activeDebris >= 6, `killPlayer with Rapier backend should spawn 6-limb R6 ragdoll synced to debris pool (got ${activeDebris})`);
+  for (let t = 0; t < 15; t++) stepWorld(w, 1 / 30);
 
   backend.dispose();
 });
