@@ -5,6 +5,7 @@
 import {
   WorldState,
   stepWorld,
+  stepSinglePlayer,
   stepRoundLogic,
   MAX_PLAYERS,
   MODE_HUB,
@@ -58,14 +59,25 @@ const AMBIENT_KINDS = ['wind', 'rain', 'water', 'neon', 'cave'] as const;
 const SCRIPT_TIX_HOURLY_CAP = 50;
 const userHourlyScriptTix = new Map<string, { windowStart: number; earned: number }>();
 
+interface QueuedInput {
+  seq: number;
+  mx: number;
+  mz: number;
+  yaw: number;
+  pitch: number;
+  btns: number;
+  tool: number;
+}
+
 interface RoomPlayerState {
   clientId: string;
   slot: number;
   userId: string | null;
   username: string;
-  lastSeq: number;
+  lastSeq: number;        // last SIMULATED seq (stamped as ackSeq on snapshots)
+  lastQueuedSeq: number;  // highest RECEIVED seq (monotonic dedup)
   lastInputMs: number;
-  pendingButtons: number; // latches transient taps (BTN_JUMP/USE/LUNGE/INTERACT) across jitter bursts
+  inputQueue: QueuedInput[];
   // Anti-exploit rate limit buckets
   inputWindowStart: number;
   inputCount: number;
@@ -324,8 +336,9 @@ export class ServerGameRoom {
       userId,
       username: safeName,
       lastSeq: 0,
+      lastQueuedSeq: 0,
       lastInputMs: now,
-      pendingButtons: 0,
+      inputQueue: [],
       inputWindowStart: now,
       inputCount: 0,
       lastChatMs: 0,
@@ -415,7 +428,7 @@ export class ServerGameRoom {
     if (kind === PKT_INPUT && buf.byteLength >= 24) {
       const inp = decodeInputPacket(view);
       // Drop stale out-of-order input packets (prevents pg_notify reordering from resurrecting old movement!)
-      if (p.lastSeq > 0 && inp.seq <= p.lastSeq && (p.lastSeq - inp.seq) < 0x80000000) return;
+      if (p.lastQueuedSeq > 0 && inp.seq <= p.lastQueuedSeq && (p.lastQueuedSeq - inp.seq) < 0x80000000) return;
 
       // Reject NaN/Infinity and normalize movement vector to unit disk (blocks speedhack/flyhack!)
       let mx = Number.isFinite(inp.moveX) ? Math.max(-1, Math.min(1, inp.moveX)) : 0;
@@ -439,14 +452,19 @@ export class ServerGameRoom {
       const pitch = Number.isFinite(inp.pitch) ? Math.max(-1.55, Math.min(1.55, inp.pitch)) : this.world.inPitch[s];
       const safeTool = Math.max(0, Math.min(this.allowedToolCount, inp.toolSlot));
 
-      p.lastSeq = inp.seq;
+      p.lastQueuedSeq = inp.seq;
       p.lastInputMs = now;
-      p.pendingButtons |= btns;
+      // Push into per-player FIFO queue so each client seq is simulated EXACTLY ONCE on the server!
+      if (p.inputQueue.length >= 16) {
+        p.inputQueue.shift();
+      }
+      p.inputQueue.push({ seq: inp.seq, mx, mz, yaw, pitch, btns, tool: safeTool });
+      // Also mirror latest clamped input on world for immediate inspection/tests before tick
       this.world.inMoveX[s] = mx;
       this.world.inMoveZ[s] = mz;
       this.world.inYaw[s] = yaw;
       this.world.inPitch[s] = pitch;
-      this.world.inButtons[s] = btns | p.pendingButtons;
+      this.world.inButtons[s] = btns;
       this.world.pToolSlot[s] = safeTool;
       return;
     }
@@ -549,24 +567,51 @@ export class ServerGameRoom {
   public stepServerTick(): void {
     if (this.disposed || this.players.size === 0) return;
 
-    // Decay stale inputs if a player stops sending packets for >350ms, and apply latched button taps
+    // Pop EXACTLY ONE queued input per player so server(ackSeq) === client(hist[ackSeq]) 1:1!
     const now = Date.now();
     for (const p of this.players.values()) {
-      if (now - p.lastInputMs > 350) {
-        this.world.inMoveX[p.slot] = 0;
-        this.world.inMoveZ[p.slot] = 0;
-        this.world.inButtons[p.slot] = 0;
-        p.pendingButtons = 0;
-      } else if (p.pendingButtons) {
-        this.world.inButtons[p.slot] |= p.pendingButtons;
+      const s = p.slot;
+      if (p.inputQueue.length > 0) {
+        const cmd = p.inputQueue.shift()!;
+        this.world.inMoveX[s] = cmd.mx;
+        this.world.inMoveZ[s] = cmd.mz;
+        this.world.inYaw[s] = cmd.yaw;
+        this.world.inPitch[s] = cmd.pitch;
+        this.world.inButtons[s] = cmd.btns;
+        this.world.pToolSlot[s] = cmd.tool;
+        p.lastSeq = cmd.seq;
+        this.world.pSkipStep[s] = 0;
+      } else if (p.lastSeq > 0 && now - p.lastInputMs < 250) {
+        // Brief TCP jitter gap: wait 1 tick for delayed packet instead of applying phantom gravity/movement!
+        this.world.pSkipStep[s] = 1;
+      } else {
+        // Player idle/tabbed-out/disconnected: decay inputs to 0 and step normally (gravity & hazards still apply)
+        this.world.inMoveX[s] = 0;
+        this.world.inMoveZ[s] = 0;
+        this.world.inButtons[s] = 0;
+        this.world.pSkipStep[s] = 0;
       }
     }
 
     stepWorld(this.world, FIXED_DT, this.simCallbacks);
-    // Clear latched transient buttons after they have been consumed by stepWorld
+
+    // If TCP delivered a burst of packets (queue > 2), step 1 extra catch-up tick for that player
+    // so queue latency stays near zero while preserving exact 1:1 input-to-tick simulation!
     for (const p of this.players.values()) {
-      p.pendingButtons = 0;
+      if (p.inputQueue.length > 2 && this.world.pConnected[p.slot] && this.world.pAlive[p.slot]) {
+        const s = p.slot;
+        const cmd = p.inputQueue.shift()!;
+        this.world.inMoveX[s] = cmd.mx;
+        this.world.inMoveZ[s] = cmd.mz;
+        this.world.inYaw[s] = cmd.yaw;
+        this.world.inPitch[s] = cmd.pitch;
+        this.world.inButtons[s] = cmd.btns;
+        this.world.pToolSlot[s] = cmd.tool;
+        p.lastSeq = cmd.seq;
+        stepSinglePlayer(this.world, s, FIXED_DT, this.simCallbacks, false);
+      }
     }
+
     this.scriptRuntime.tick(this.world, FIXED_DT, this.simCallbacks);
 
     // Run official round logic (Obby/SFOTH/Doomspire/Disaster/Spleef)

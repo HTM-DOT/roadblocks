@@ -523,6 +523,7 @@ export class WorldState {
   public pEliminated = new Uint8Array(MAX_PLAYERS); // for last-player-standing rounds
   public pStandingBrick = new Int16Array(MAX_PLAYERS); // brick index stood on last tick (-1 if airborne)
   public pSeatedBrick = new Int32Array(MAX_PLAYERS).fill(-1);
+  public pSkipStep = new Uint8Array(MAX_PLAYERS);
   public pSeatCooldown = new Float32Array(MAX_PLAYERS);
   public pWalkSpeed = new Float32Array(MAX_PLAYERS);
   public pJumpPower = new Float32Array(MAX_PLAYERS);
@@ -1790,6 +1791,10 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
   // 3. Step all connected players
   for (let i = 0; i < MAX_PLAYERS; i++) {
     if (!world.pConnected[i]) continue;
+    if (world.pSkipStep[i]) {
+      world.pSkipStep[i] = 0;
+      continue;
+    }
     if (world.pSpeechTimer[i] > 0) {
       world.pSpeechTimer[i] = Math.max(0, world.pSpeechTimer[i] - dt);
     }

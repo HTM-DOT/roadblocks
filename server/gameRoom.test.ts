@@ -21,7 +21,8 @@ import {
   PKT_REMOTE_EVENT,
   PKT_WELCOME,
 } from '../src/engine/netcode';
-import { WorldState, BF_SOLID, BTN_JUMP } from '../src/engine/physics';
+import { WorldState, stepWorld, BF_SOLID, BTN_JUMP } from '../src/engine/physics';
+import { loadMap } from '../src/engine/maps';
 import { BlockScriptRuntime } from '../src/engine/scriptRuntime';
 import { defaultAvatar } from '../src/engine/avatar';
 
@@ -298,6 +299,61 @@ test('Critic Online Movement Regressions: out-of-order input drop, key-release p
     assert.equal(cli.pPosX[0], 5.0, 'Delayed snapshot matching ackSeq history must NOT pull stopped client backward');
     assert.equal(cli.pPosY[0], 6.0, 'Delayed snapshot matching ackSeq history must NOT yank jumping client downward');
     assert.deepEqual(corr, [0, 0, 0]);
+
+    // 7. 1:1 Client-Server tick lock under TCP jitter (bursts of 3 packets + empty ticks):
+    // Client walks, jumps, and stops; ServerGameRoom FIFO queue MUST match client(hist[ackSeq]) within < 0.05 studs!
+    const roomJit = new ServerGameRoom(
+      'wsrv-jit',
+      'crossroads',
+      repo,
+      { sendBinaryToClient: () => {}, broadcastBinaryToRoom: () => {} },
+      false
+    );
+    roomJit.addPlayer('pJ', 0, null, 'JitterTest', defaultAvatar());
+    // Mirror exact client world & spawn
+    const cWorld = new WorldState();
+    loadMap(cWorld, roomJit.world.mode);
+    cWorld.pConnected.fill(0); cWorld.pAlive.fill(0);
+    cWorld.pConnected[0] = 1; cWorld.pAlive[0] = 1;
+    cWorld.pPosX[0] = roomJit.world.pPosX[0];
+    cWorld.pPosY[0] = roomJit.world.pPosY[0];
+    cWorld.pPosZ[0] = roomJit.world.pPosZ[0];
+    // Settle both on floor
+    for (let t = 0; t < 20; t++) {
+      stepWorld(cWorld, 1 / 30, undefined, true, 0);
+      roomJit.stepServerTick();
+    }
+    const hist = new Map<number, [number, number, number]>();
+    const packets: Uint8Array[] = [];
+    for (let seq = 1; seq <= 24; seq++) {
+      const mx = seq <= 16 ? 1 : 0;
+      const btns = seq === 8 ? BTN_JUMP : 0;
+      cWorld.inMoveX[0] = mx;
+      cWorld.inMoveZ[0] = 0;
+      cWorld.inButtons[0] = btns;
+      stepWorld(cWorld, 1 / 30, undefined, true, 0);
+      hist.set(seq, [cWorld.pPosX[0], cWorld.pPosY[0], cWorld.pPosZ[0]]);
+      packets.push(new Uint8Array(encodeInputPacket(seq, mx, 0, 0, 0, btns, 0)));
+    }
+    // Deliver packets in jittery bursts of 3 followed by 2 empty ticks
+    let sent = 0;
+    for (let tick = 0; tick < 35; tick++) {
+      if (tick % 3 === 0) {
+        for (let b = 0; b < 3 && sent < packets.length; b++) {
+          roomJit.handleClientBinary('pJ', packets[sent++]);
+        }
+      }
+      roomJit.stepServerTick();
+    }
+    // After draining all 24 packets, server position must match client hist[24] to < 0.05 studs!
+    const expected = hist.get(24)!;
+    const errTotal = Math.hypot(
+      roomJit.world.pPosX[0] - expected[0],
+      roomJit.world.pPosY[0] - expected[1],
+      roomJit.world.pPosZ[0] - expected[2]
+    );
+    assert.ok(errTotal < 0.05, `Server FIFO queue must match client prediction 1:1 under TCP jitter (err=${errTotal.toFixed(4)})`);
+    roomJit.dispose();
 
     room.dispose();
   } finally {
