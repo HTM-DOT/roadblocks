@@ -1053,7 +1053,9 @@ export class BloxGameEngine {
         this.scriptRuntime.setMode('client');
         this.scriptRuntime.triggerGameStart();
       }
-      stepWorld(this.world, dt, this.simCallbacks, true, this.net.localSlot);
+      if (this.net.isReadyForPrediction()) {
+        stepWorld(this.world, dt, this.simCallbacks, true, this.net.localSlot);
+      }
       this.scriptRuntime.tick(this.world, dt, this.simCallbacks);
       this.net.interp.sampleRemotePlayers(nowMs, this.net.localSlot, this.world);
     }
@@ -1258,24 +1260,38 @@ export class BloxGameEngine {
       }
     }
 
+    this.net.decayRenderError(dt);
+
     // Interpolate player render positions between previous and current fixed physics ticks
-    // so both camera and characters update smoothly at full monitor refresh rate (60/120/144+ Hz).
+    // and fold any visual reconciliation offset in without corrupting physics state.
     const interpActive = this.hasPrevPos && this.phase !== 'paused';
-    if (interpActive) {
-      const alpha = clamp(this.simAccum / FIXED_DT, 0, 1);
+    const applyRenderErr =
+      this.net.role === 'client' &&
+      this.phase !== 'paused' &&
+      (this.net.renderErrX !== 0 || this.net.renderErrY !== 0 || this.net.renderErrZ !== 0);
+    if (interpActive || applyRenderErr) {
       this.currPosX.set(this.world.pPosX);
       this.currPosY.set(this.world.pPosY);
       this.currPosZ.set(this.world.pPosZ);
-      for (let i = 0; i < MAX_PLAYERS; i++) {
-        if (!this.world.pConnected[i]) continue;
-        const dx = this.currPosX[i] - this.prevPosX[i];
-        const dy = this.currPosY[i] - this.prevPosY[i];
-        const dz = this.currPosZ[i] - this.prevPosZ[i];
-        if (dx * dx + dy * dy + dz * dz < 36) {
-          this.world.pPosX[i] = this.prevPosX[i] + dx * alpha;
-          this.world.pPosY[i] = this.prevPosY[i] + dy * alpha;
-          this.world.pPosZ[i] = this.prevPosZ[i] + dz * alpha;
+      if (interpActive) {
+        const alpha = clamp(this.simAccum / FIXED_DT, 0, 1);
+        for (let i = 0; i < MAX_PLAYERS; i++) {
+          if (!this.world.pConnected[i]) continue;
+          const dx = this.currPosX[i] - this.prevPosX[i];
+          const dy = this.currPosY[i] - this.prevPosY[i];
+          const dz = this.currPosZ[i] - this.prevPosZ[i];
+          if (dx * dx + dy * dy + dz * dz < 36) {
+            this.world.pPosX[i] = this.prevPosX[i] + dx * alpha;
+            this.world.pPosY[i] = this.prevPosY[i] + dy * alpha;
+            this.world.pPosZ[i] = this.prevPosZ[i] + dz * alpha;
+          }
         }
+      }
+      if (applyRenderErr) {
+        const ls = this.net.localSlot;
+        this.world.pPosX[ls] += this.net.renderErrX;
+        this.world.pPosY[ls] += this.net.renderErrY;
+        this.world.pPosZ[ls] += this.net.renderErrZ;
       }
     }
 
@@ -1327,7 +1343,7 @@ export class BloxGameEngine {
       firstPerson
     );
 
-    if (interpActive) {
+    if (interpActive || applyRenderErr) {
       this.world.pPosX.set(this.currPosX);
       this.world.pPosY.set(this.currPosY);
       this.world.pPosZ.set(this.currPosZ);

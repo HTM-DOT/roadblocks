@@ -17,11 +17,13 @@ import {
   encodePingPacket,
   encodeSnapshotPacket,
   applySnapshotPacket,
+  reconcileLocalPlayerWithReplay,
+  type ReplayBuffer,
   PKT_PONG,
   PKT_REMOTE_EVENT,
   PKT_WELCOME,
 } from '../src/engine/netcode';
-import { WorldState, stepWorld, BF_SOLID, BTN_JUMP } from '../src/engine/physics';
+import { WorldState, stepWorld, stepSinglePlayer, BF_SOLID, BTN_JUMP } from '../src/engine/physics';
 import { loadMap } from '../src/engine/maps';
 import { BlockScriptRuntime } from '../src/engine/scriptRuntime';
 import { defaultAvatar } from '../src/engine/avatar';
@@ -361,4 +363,115 @@ test('Critic Online Movement Regressions: out-of-order input drop, key-release p
     if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
     try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
   }
+});
+
+test('P0 Netcode Sync: simTime phase sync, pGrounded bit 7 replication, and Full Input Replay + visual renderErr', () => {
+  // 1. simTime sync + pGrounded bit 7 in applySnapshotPacket
+  const srv = new WorldState();
+  srv.resetPools();
+  srv.tick = 180; // 6.0 seconds
+  srv.pConnected[0] = 1;
+  srv.pAlive[0] = 1;
+  srv.pGrounded[0] = 1;
+  srv.pPosX[0] = 4; srv.pPosY[0] = 2; srv.pPosZ[0] = -3;
+
+  const snap = encodeSnapshotPacket(srv, 5);
+  const cli = new WorldState();
+  cli.resetPools();
+  cli.simTime = 0.0;
+  cli.pConnected[0] = 1;
+  cli.pAlive[0] = 1;
+  cli.pGrounded[0] = 0;
+
+  const srvOut = new Float32Array(7);
+  applySnapshotPacket(
+    new DataView(snap.buffer, snap.byteOffset, snap.byteLength),
+    cli,
+    0,
+    undefined,
+    true, // forceSnapLocal
+    false,
+    null,
+    undefined,
+    srvOut
+  );
+  assert.ok(Math.abs(cli.simTime - 6.0) < 0.001, `Client simTime must snap to tick * (1/30) = 6.0 (got ${cli.simTime})`);
+  assert.equal(srvOut[6], 1, 'Bit 7 of player flags must replicate pGrounded = 1');
+  assert.equal(cli.pGrounded[0], 1, 'Hard snap must restore pGrounded from server flags');
+
+  // 2. Full Input Replay: simulate mid-jump server knockback at ackSeq=5 with 4 unacknowledged inputs (seq=6..9)
+  const makeFloorWorld = () => {
+    const w = new WorldState();
+    w.resetPools();
+    w.addBrick(0, -1, 0, 120, 2, 120, 0.5, 0.5, 0.5, 0, BF_SOLID);
+    w.rebuildSpatialGrid();
+    w.pConnected[0] = 1;
+    w.pAlive[0] = 1;
+    return w;
+  };
+
+  // Authoritative server reference: at seq=5 knocked downward (py=5.0, vy=-10, grounded=0), then runs seq=6..9
+  const wRef = makeFloorWorld();
+  wRef.pPosX[0] = 0; wRef.pPosY[0] = 5.0; wRef.pPosZ[0] = 0;
+  wRef.pVelX[0] = 0; wRef.pVelY[0] = -10; wRef.pVelZ[0] = 0;
+  wRef.pGrounded[0] = 0;
+
+  // Client had predicted seq=5 higher (py=7.0, vy=+8) and ran seq=6..9 forward in X
+  const wCli = makeFloorWorld();
+  wCli.pPosX[0] = 0; wCli.pPosY[0] = 7.0; wCli.pPosZ[0] = 0;
+  wCli.pVelX[0] = 0; wCli.pVelY[0] = 8; wCli.pVelZ[0] = 0;
+  wCli.pGrounded[0] = 0;
+
+  const buf: ReplayBuffer = {
+    predSeq: new Uint32Array(64),
+    predX: new Float32Array(64),
+    predY: new Float32Array(64),
+    predZ: new Float32Array(64),
+    predMoveX: new Float32Array(64),
+    predMoveZ: new Float32Array(64),
+    predYaw: new Float32Array(64),
+    predPitch: new Float32Array(64),
+    predButtons: new Uint8Array(64),
+    predPrevButtons: new Uint8Array(64),
+  };
+  buf.predSeq[5] = 5;
+  buf.predX[5] = 0;
+  buf.predY[5] = 7.0; // mismatch vs server 4.0!
+  buf.predZ[5] = 0;
+
+  let prevBtns = 0;
+  for (let seq = 6; seq <= 9; seq++) {
+    const mx = 1;
+    const btns = 0;
+    wCli.inMoveX[0] = mx; wCli.inMoveZ[0] = 0; wCli.inButtons[0] = btns;
+    stepSinglePlayer(wCli, 0, 1 / 30, undefined, true);
+    buf.predSeq[seq] = seq;
+    buf.predX[seq] = wCli.pPosX[0];
+    buf.predY[seq] = wCli.pPosY[0];
+    buf.predZ[seq] = wCli.pPosZ[0];
+    buf.predMoveX[seq] = mx;
+    buf.predMoveZ[seq] = 0;
+    buf.predYaw[seq] = 0;
+    buf.predPitch[seq] = 0;
+    buf.predButtons[seq] = btns;
+    buf.predPrevButtons[seq] = prevBtns;
+
+    wRef.inMoveX[0] = mx; wRef.inMoveZ[0] = 0; wRef.inButtons[0] = btns;
+    stepSinglePlayer(wRef, 0, 1 / 30, undefined, true);
+    prevBtns = btns;
+  }
+
+  const preReplayY = wCli.pPosY[0];
+  const srvStateAt5 = new Float32Array([0, 5.0, 0, 0, -10, 0, 0]);
+  const renderErr: [number, number, number] = [0, 0, 0];
+  const snapped = reconcileLocalPlayerWithReplay(wCli, 0, 5, 9, srvStateAt5, buf, renderErr);
+
+  assert.equal(snapped, false);
+  assert.ok(
+    Math.hypot(wCli.pPosX[0] - wRef.pPosX[0], wCli.pPosY[0] - wRef.pPosY[0], wCli.pPosZ[0] - wRef.pPosZ[0]) < 1e-4,
+    `Full Input Replay must reproduce exact server trajectory (cliY=${wCli.pPosY[0]} vs refY=${wRef.pPosY[0]})`
+  );
+  assert.ok(Math.abs(wCli.pVelY[0] - wRef.pVelY[0]) < 1e-4, 'Full Input Replay must restore exact server velocity');
+  assert.ok(Math.abs((wCli.pPosY[0] + renderErr[1]) - preReplayY) < 1e-4, 'renderErr must absorb visual delta cleanly without corrupting physics');
+  assert.ok(Math.abs(buf.predY[9] - wRef.pPosY[0]) < 1e-4, 'Updated history entries must match replayed trajectory');
 });

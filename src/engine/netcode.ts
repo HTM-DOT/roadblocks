@@ -8,6 +8,7 @@
 
 import {
   WorldState,
+  stepSinglePlayer,
   MAX_PLAYERS,
   MAX_PROJECTILES,
   MAX_DEBRIS,
@@ -152,7 +153,8 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
       (world.pIsBot[i] ? 2 : 0) |
       (world.pEliminated[i] ? 4 : 0) |
       ((world.pToolSlot[i] & 3) << 3) |
-      ((world.pTeam[i] & 3) << 5);
+      ((world.pTeam[i] & 3) << 5) |
+      (world.pGrounded[i] ? 128 : 0);
     v.setUint8(o++, flags);
     v.setUint8(o++, world.pPreset[i]);
     v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.pHp[i]))));
@@ -617,7 +619,8 @@ export function applySnapshotPacket(
   forceSnapLocal = false,
   preserveLocalTool = false,
   histPos?: readonly [number, number, number] | null,
-  appliedCorrOut?: [number, number, number]
+  appliedCorrOut?: [number, number, number],
+  serverLocalStateOut?: Float32Array
 ): number {
   let o = 1;
   const mode = view.getUint8(o++);
@@ -651,6 +654,15 @@ export function applySnapshotPacket(
   }
 
   world.tick = tick;
+  if (tick > 0) {
+    const srvSimTime = tick * (1 / 30);
+    const dtSim = srvSimTime - world.simTime;
+    if (forceSnapLocal || Math.abs(dtSim) > 0.5) {
+      world.simTime = srvSimTime;
+    } else if (Math.abs(dtSim) > 0.04) {
+      world.simTime += dtSim * 0.25;
+    }
+  }
   world.roundPhase = phaseCode === 0 ? 'intermission' : phaseCode === 1 ? 'active' : 'ended';
   world.disasterType = disaster;
   world.disasterMapId = mapId;
@@ -710,6 +722,16 @@ export function applySnapshotPacket(
     world.pLungeTimer[slot] = lunge;
 
     if (slot === localSlot) {
+      const srvGrounded = (flags & 128) ? 1 : 0;
+      if (serverLocalStateOut) {
+        serverLocalStateOut[0] = px;
+        serverLocalStateOut[1] = py;
+        serverLocalStateOut[2] = pz;
+        serverLocalStateOut[3] = vx;
+        serverLocalStateOut[4] = vy;
+        serverLocalStateOut[5] = vz;
+        serverLocalStateOut[6] = srvGrounded;
+      }
       if (appliedCorrOut) { appliedCorrOut[0] = 0; appliedCorrOut[1] = 0; appliedCorrOut[2] = 0; }
       if (forceSnapLocal || !wasAlive || !world.pAlive[slot]) {
         world.pPosX[slot] = px;
@@ -718,6 +740,10 @@ export function applySnapshotPacket(
         world.pVelX[slot] = vx;
         world.pVelY[slot] = vy;
         world.pVelZ[slot] = vz;
+        world.pGrounded[slot] = srvGrounded;
+        if (appliedCorrOut) { appliedCorrOut[0] = NaN; }
+      } else if (serverLocalStateOut) {
+        // Full Input Replay will reconcile from serverLocalStateOut in NetworkManager
       } else if (histPos) {
         // Exact ackSeq historical comparison (Valve/Roblox style):
         // Compare server(ackSeq) against client's OWN predicted position at ackSeq.
@@ -969,6 +995,142 @@ function fromBase64Url(str: string): Uint8Array<ArrayBuffer> {
 export type NetRole = 'solo' | 'host' | 'client';
 export type TransportKind = 'none' | 'broadcast' | 'webrtc' | 'lan' | 'ws';
 
+export interface ReplayBuffer {
+  predSeq: Uint32Array;
+  predX: Float32Array;
+  predY: Float32Array;
+  predZ: Float32Array;
+  predMoveX: Float32Array;
+  predMoveZ: Float32Array;
+  predYaw: Float32Array;
+  predPitch: Float32Array;
+  predButtons: Uint8Array;
+  predPrevButtons: Uint8Array;
+}
+
+/**
+ * Full Input Replay reconciliation (Source/Roblox style):
+ * Compares authoritative server state at ackSeq against client history at ackSeq,
+ * replays unacknowledged inputs (ackSeq+1..headSeq) cleanly without corrupting velocity/grounded,
+ * and folds any positional correction into purely visual renderErrOut[0..2].
+ * Returns true if a hard teleport/snap occurred (caller should clear history).
+ */
+export function reconcileLocalPlayerWithReplay(
+  world: WorldState,
+  localSlot: number,
+  ackSeq: number,
+  headSeq: number,
+  srvState: Float32Array,
+  buf: ReplayBuffer,
+  renderErrOut: [number, number, number]
+): boolean {
+  const s = localSlot;
+  if (s < 0 || s >= MAX_PLAYERS) return false;
+  const srvPx = srvState[0];
+  const srvPy = srvState[1];
+  const srvPz = srvState[2];
+  const srvVx = srvState[3];
+  const srvVy = srvState[4];
+  const srvVz = srvState[5];
+  const srvGrounded = srvState[6] ? 1 : 0;
+
+  const hi = ackSeq & 63;
+  if (ackSeq === 0 || buf.predSeq[hi] !== ackSeq) {
+    const err = Math.hypot(srvPx - world.pPosX[s], srvPy - world.pPosY[s], srvPz - world.pPosZ[s]);
+    if (err > 12.0) {
+      world.pPosX[s] = srvPx;
+      world.pPosY[s] = srvPy;
+      world.pPosZ[s] = srvPz;
+      world.pVelX[s] = srvVx;
+      world.pVelY[s] = srvVy;
+      world.pVelZ[s] = srvVz;
+      world.pGrounded[s] = srvGrounded;
+      renderErrOut[0] = 0;
+      renderErrOut[1] = 0;
+      renderErrOut[2] = 0;
+      return true;
+    }
+    return false;
+  }
+
+  const errXZ = Math.hypot(srvPx - buf.predX[hi], srvPz - buf.predZ[hi]);
+  const errY = Math.abs(srvPy - buf.predY[hi]);
+  if (errXZ <= 0.25 && errY <= 0.30) {
+    return false; // Exact match with prediction history: zero replay needed
+  }
+
+  const oldX = world.pPosX[s];
+  const oldY = world.pPosY[s];
+  const oldZ = world.pPosZ[s];
+  const liveMx = world.inMoveX[s];
+  const liveMz = world.inMoveZ[s];
+  const liveYaw = world.inYaw[s];
+  const livePitch = world.inPitch[s];
+  const liveBtns = world.inButtons[s];
+  const livePrevBtns = world.inPrevButtons[s];
+
+  // Restore authoritative server state at ackSeq
+  world.pPosX[s] = srvPx;
+  world.pPosY[s] = srvPy;
+  world.pPosZ[s] = srvPz;
+  world.pVelX[s] = srvVx;
+  world.pVelY[s] = srvVy;
+  world.pVelZ[s] = srvVz;
+  world.pGrounded[s] = srvGrounded;
+  world.pCoyote[s] = srvGrounded ? 0.11 : 0;
+  world.pJumpBuf[s] = 0;
+  buf.predX[hi] = srvPx;
+  buf.predY[hi] = srvPy;
+  buf.predZ[hi] = srvPz;
+
+  // Replay unacknowledged inputs (ackSeq + 1 .. headSeq, up to 48 ticks)
+  const pending = Math.min(48, (headSeq - ackSeq) >>> 0);
+  for (let k = 1; k <= pending; k++) {
+    const stepSeq = (ackSeq + k) >>> 0;
+    const ki = stepSeq & 63;
+    if (buf.predSeq[ki] !== stepSeq) break;
+    world.inMoveX[s] = buf.predMoveX[ki];
+    world.inMoveZ[s] = buf.predMoveZ[ki];
+    world.inYaw[s] = buf.predYaw[ki];
+    world.inPitch[s] = buf.predPitch[ki];
+    world.inButtons[s] = buf.predButtons[ki];
+    world.inPrevButtons[s] = buf.predPrevButtons[ki];
+    stepSinglePlayer(world, s, 1 / 30, undefined, true);
+    buf.predX[ki] = world.pPosX[s];
+    buf.predY[ki] = world.pPosY[s];
+    buf.predZ[ki] = world.pPosZ[s];
+  }
+
+  // Restore live inputs
+  world.inMoveX[s] = liveMx;
+  world.inMoveZ[s] = liveMz;
+  world.inYaw[s] = liveYaw;
+  world.inPitch[s] = livePitch;
+  world.inButtons[s] = liveBtns;
+  world.inPrevButtons[s] = livePrevBtns;
+
+  const vdx = oldX - world.pPosX[s];
+  const vdy = oldY - world.pPosY[s];
+  const vdz = oldZ - world.pPosZ[s];
+  if (Math.hypot(vdx, vdy, vdz) < 8.0) {
+    renderErrOut[0] += vdx;
+    renderErrOut[1] += vdy;
+    renderErrOut[2] += vdz;
+    const mag = Math.hypot(renderErrOut[0], renderErrOut[1], renderErrOut[2]);
+    if (mag > 6.0) {
+      const scale = 6.0 / mag;
+      renderErrOut[0] *= scale;
+      renderErrOut[1] *= scale;
+      renderErrOut[2] *= scale;
+    }
+  } else {
+    renderErrOut[0] = 0;
+    renderErrOut[1] = 0;
+    renderErrOut[2] = 0;
+  }
+  return false;
+}
+
 interface PeerConn {
   id: string;
   slot: number;
@@ -1013,15 +1175,39 @@ export class NetworkManager {
   private hostPendingDCs: Set<RTCDataChannel> = new Set();
   private clientWelcomed = false;
   private localNeedsSnap = false;
+  private localHasFirstSnap = false;
   private lastToolChangeSeq = 0;
   private lastSnapSimTime = -1;
+  private lastSentButtons = 0;
   // 64-entry zero-allocation prediction history ring buffer keyed by inputSeq
   private readonly predSeq = new Uint32Array(64);
   private readonly predX = new Float32Array(64);
   private readonly predY = new Float32Array(64);
   private readonly predZ = new Float32Array(64);
-  private readonly predHistScratch: [number, number, number] = [0, 0, 0];
+  private readonly predMoveX = new Float32Array(64);
+  private readonly predMoveZ = new Float32Array(64);
+  private readonly predYaw = new Float32Array(64);
+  private readonly predPitch = new Float32Array(64);
+  private readonly predButtons = new Uint8Array(64);
+  private readonly predPrevButtons = new Uint8Array(64);
+  private readonly replayBuf: ReplayBuffer = {
+    predSeq: this.predSeq,
+    predX: this.predX,
+    predY: this.predY,
+    predZ: this.predZ,
+    predMoveX: this.predMoveX,
+    predMoveZ: this.predMoveZ,
+    predYaw: this.predYaw,
+    predPitch: this.predPitch,
+    predButtons: this.predButtons,
+    predPrevButtons: this.predPrevButtons,
+  };
+  private readonly srvLocalStateScratch = new Float32Array(7);
   private readonly appliedCorrScratch: [number, number, number] = [0, 0, 0];
+  private readonly renderErrScratch: [number, number, number] = [0, 0, 0];
+  public renderErrX = 0;
+  public renderErrY = 0;
+  public renderErrZ = 0;
   private clientJoinName = 'Player2';
   private clientJoinPreset = 1;
   private clientJoinAvatar: AvatarConfig = defaultAvatar();
@@ -1047,6 +1233,17 @@ export class NetworkManager {
 
   public getPeerCount(): number {
     return this.peers.length;
+  }
+
+  public isReadyForPrediction(): boolean {
+    return this.role !== 'client' || (this.clientWelcomed && this.localHasFirstSnap);
+  }
+
+  public decayRenderError(dt: number): void {
+    const k = Math.exp(-16 * dt);
+    this.renderErrX = Math.abs(this.renderErrX * k) < 0.002 ? 0 : this.renderErrX * k;
+    this.renderErrY = Math.abs(this.renderErrY * k) < 0.002 ? 0 : this.renderErrY * k;
+    this.renderErrZ = Math.abs(this.renderErrZ * k) < 0.002 ? 0 : this.renderErrZ * k;
   }
 
   public setStatus(msg: string): void {
@@ -1123,6 +1320,13 @@ export class NetworkManager {
     this.transport = 'none';
     this.localSlot = 0;
     this.clientWelcomed = false;
+    this.localNeedsSnap = false;
+    this.localHasFirstSnap = false;
+    this.lastSentButtons = 0;
+    this.predSeq.fill(0);
+    this.renderErrX = 0;
+    this.renderErrY = 0;
+    this.renderErrZ = 0;
     this.interp.clear();
     this.cb.onPeerCountChange(0);
     this.setStatus('Offline / Solo');
@@ -1491,7 +1695,13 @@ export class NetworkManager {
     this.clientCustomPixels = customPixels ? [...customPixels] : null;
     this.clientWelcomed = isHost;
     this.localNeedsSnap = !isHost;
+    this.localHasFirstSnap = isHost;
     this.lastToolChangeSeq = 0;
+    this.lastSentButtons = 0;
+    this.predSeq.fill(0);
+    this.renderErrX = 0;
+    this.renderErrY = 0;
+    this.renderErrZ = 0;
     // Clear any stale solo/bot inputs & flags so local/remote players never walk on their own!
     this.world.inMoveX.fill(0);
     this.world.inMoveZ.fill(0);
@@ -1528,6 +1738,12 @@ export class NetworkManager {
     }
     this.clientWelcomed = this.role === 'host';
     this.localNeedsSnap = this.role === 'client';
+    this.localHasFirstSnap = this.role === 'host';
+    this.lastSentButtons = 0;
+    this.predSeq.fill(0);
+    this.renderErrX = 0;
+    this.renderErrY = 0;
+    this.renderErrZ = 0;
     this.lastSnapSimTime = -1;
     if (this.role === 'client' && ws.readyState === WebSocket.OPEN) {
       const joinPkt = encodeJoinPacket(this.clientJoinName, 0, this.clientJoinAvatar);
@@ -1766,7 +1982,12 @@ export class NetworkManager {
       }
       this.clientWelcomed = true;
       this.localNeedsSnap = true;
+      this.localHasFirstSnap = false;
+      this.lastSentButtons = 0;
       this.predSeq.fill(0);
+      this.renderErrX = 0;
+      this.renderErrY = 0;
+      this.renderErrZ = 0;
       this.lastSnapSimTime = -1;
       this.setStatus(`Connected (Slot #${this.localSlot + 1})`);
       this.cb.onRoundSync(mode, disaster, '', mapId, roundId);
@@ -1778,16 +1999,6 @@ export class NetworkManager {
       this.lastSnapSimTime = snapTick;
       const ackSeq = view.byteLength >= 12 ? view.getUint32(8, true) : 0;
       const preserveTool = this.lastToolChangeSeq > 0 && ackSeq < this.lastToolChangeSeq;
-      let histPos: [number, number, number] | null = null;
-      if (ackSeq > 0) {
-        const hi = ackSeq & 63;
-        if (this.predSeq[hi] === ackSeq) {
-          this.predHistScratch[0] = this.predX[hi];
-          this.predHistScratch[1] = this.predY[hi];
-          this.predHistScratch[2] = this.predZ[hi];
-          histPos = this.predHistScratch;
-        }
-      }
       this.appliedCorrScratch[0] = 0;
       this.appliedCorrScratch[1] = 0;
       this.appliedCorrScratch[2] = 0;
@@ -1797,30 +2008,46 @@ export class NetworkManager {
         this.localSlot,
         (m, d, mapId, roundId) => {
           this.localNeedsSnap = true;
+          this.localHasFirstSnap = false;
           this.predSeq.fill(0);
+          this.renderErrX = 0;
+          this.renderErrY = 0;
+          this.renderErrZ = 0;
           this.cb.onRoundSync(m, d, '', mapId, roundId);
         },
         this.localNeedsSnap,
         preserveTool,
-        histPos,
-        this.appliedCorrScratch
+        null,
+        this.appliedCorrScratch,
+        this.srvLocalStateScratch
       );
-      if (Number.isNaN(this.appliedCorrScratch[0])) {
+      if (this.localNeedsSnap || Number.isNaN(this.appliedCorrScratch[0])) {
         this.predSeq.fill(0);
-      } else if (histPos && (this.appliedCorrScratch[0] !== 0 || this.appliedCorrScratch[1] !== 0 || this.appliedCorrScratch[2] !== 0)) {
-        // Shift all newer history entries by the applied correction so we never double-correct
-        const cx = this.appliedCorrScratch[0];
-        const cy = this.appliedCorrScratch[1];
-        const cz = this.appliedCorrScratch[2];
-        for (let k = 0; k < 64; k++) {
-          if (this.predSeq[k] >= ackSeq) {
-            this.predX[k] += cx;
-            this.predY[k] += cy;
-            this.predZ[k] += cz;
-          }
+        this.renderErrX = 0;
+        this.renderErrY = 0;
+        this.renderErrZ = 0;
+      } else {
+        this.renderErrScratch[0] = this.renderErrX;
+        this.renderErrScratch[1] = this.renderErrY;
+        this.renderErrScratch[2] = this.renderErrZ;
+        const hardSnapped = reconcileLocalPlayerWithReplay(
+          this.world,
+          this.localSlot,
+          ackSeq,
+          this.inputSeq,
+          this.srvLocalStateScratch,
+          this.replayBuf,
+          this.renderErrScratch
+        );
+        if (hardSnapped) {
+          this.predSeq.fill(0);
         }
+        this.renderErrX = this.renderErrScratch[0];
+        this.renderErrY = this.renderErrScratch[1];
+        this.renderErrZ = this.renderErrScratch[2];
       }
       this.localNeedsSnap = false;
+      this.localHasFirstSnap = true;
       const now = performance.now();
       this.interp.pushSnapshot(now, this.world);
       this.interp.sampleRemotePlayers(now, this.localSlot, this.world);
@@ -1975,24 +2202,32 @@ export class NetworkManager {
           this.lastJoinSendMs = nowMs;
         }
       }
-      if (!this.clientWelcomed) {
-        // Do NOT send PKT_INPUT before PKT_WELCOME assigns our authoritative slot & spawn!
+      if (!this.clientWelcomed || !this.localHasFirstSnap) {
+        // Do NOT send PKT_INPUT before PKT_WELCOME + first spawn snapshot arrive!
       } else {
         const s = this.localSlot;
         const seq = ++this.inputSeq;
-        // Record predicted local position for this exact input sequence (ackSeq reconciliation)
+        // Record predicted local state & exact inputs for this seq (Full Input Replay)
         const hi = seq & 63;
+        const btns = this.world.inButtons[s];
         this.predSeq[hi] = seq;
         this.predX[hi] = this.world.pPosX[s];
         this.predY[hi] = this.world.pPosY[s];
         this.predZ[hi] = this.world.pPosZ[s];
+        this.predMoveX[hi] = this.world.inMoveX[s];
+        this.predMoveZ[hi] = this.world.inMoveZ[s];
+        this.predYaw[hi] = this.world.inYaw[s];
+        this.predPitch[hi] = this.world.inPitch[s];
+        this.predButtons[hi] = btns;
+        this.predPrevButtons[hi] = this.lastSentButtons;
+        this.lastSentButtons = btns;
         const pkt = encodeInputPacket(
           seq,
           this.world.inMoveX[s],
           this.world.inMoveZ[s],
           this.world.inYaw[s],
           this.world.inPitch[s],
-          this.world.inButtons[s],
+          btns,
           this.world.pToolSlot[s]
         );
         if (this.transport === 'broadcast' && this.bc && this.peers[0]) {
