@@ -9,6 +9,7 @@
 import {
   WorldState,
   stepSinglePlayer,
+  MAX_BRICKS,
   MAX_PLAYERS,
   MAX_PROJECTILES,
   MAX_DEBRIS,
@@ -608,6 +609,199 @@ export class SnapshotInterpolator {
   }
 }
 
+const MAX_INTERP_DYN = 256;
+
+/**
+ * Zero-allocation client-side interpolator for BF_DYNAMIC rigid bodies and VehicleSeat chassis.
+ * Smooths 20 Hz server physics snapshots to 60–144+ Hz monitor refresh rates using shortest-path
+ * quaternion nlerp, and restores authoritative state immediately after rendering.
+ */
+export class DynamicBodyInterpolator {
+  private readonly lookup = new Int16Array(MAX_BRICKS).fill(-1);
+  private readonly brickIdx = new Uint16Array(MAX_INTERP_DYN);
+  private readonly tPrev = new Float64Array(MAX_INTERP_DYN);
+  private readonly tCurr = new Float64Array(MAX_INTERP_DYN);
+  private readonly prevPos = new Float32Array(MAX_INTERP_DYN * 3);
+  private readonly currPos = new Float32Array(MAX_INTERP_DYN * 3);
+  private readonly prevQuat = new Float32Array(MAX_INTERP_DYN * 4);
+  private readonly currQuat = new Float32Array(MAX_INTERP_DYN * 4);
+  private readonly savedPos = new Float32Array(MAX_INTERP_DYN * 3);
+  private readonly savedQuat = new Float32Array(MAX_INTERP_DYN * 4);
+  private readonly savedValid = new Uint8Array(MAX_INTERP_DYN);
+  public count = 0;
+  private applied = false;
+  private seatedSlot = -1;
+  private savedSeatX = 0;
+  private savedSeatY = 0;
+  private savedSeatZ = 0;
+
+  public clear(): void {
+    for (let k = 0; k < this.count; k++) {
+      this.lookup[this.brickIdx[k]] = -1;
+    }
+    this.count = 0;
+    this.applied = false;
+    this.seatedSlot = -1;
+  }
+
+  public pushDynamicBody(
+    idx: number,
+    nowMs: number,
+    x: number, y: number, z: number,
+    qx: number, qy: number, qz: number, qw: number
+  ): void {
+    if (idx < 0 || idx >= MAX_BRICKS) return;
+    let slot = this.lookup[idx];
+    if (slot < 0) {
+      if (this.count >= MAX_INTERP_DYN) return;
+      slot = this.count++;
+      this.lookup[idx] = slot;
+      this.brickIdx[slot] = idx;
+      const p3 = slot * 3;
+      const q4 = slot * 4;
+      this.prevPos[p3] = x; this.prevPos[p3 + 1] = y; this.prevPos[p3 + 2] = z;
+      this.currPos[p3] = x; this.currPos[p3 + 1] = y; this.currPos[p3 + 2] = z;
+      this.prevQuat[q4] = qx; this.prevQuat[q4 + 1] = qy; this.prevQuat[q4 + 2] = qz; this.prevQuat[q4 + 3] = qw;
+      this.currQuat[q4] = qx; this.currQuat[q4 + 1] = qy; this.currQuat[q4 + 2] = qz; this.currQuat[q4 + 3] = qw;
+      this.tPrev[slot] = nowMs;
+      this.tCurr[slot] = nowMs;
+      return;
+    }
+
+    const p3 = slot * 3;
+    const q4 = slot * 4;
+    const dx = x - this.currPos[p3];
+    const dy = y - this.currPos[p3 + 1];
+    const dz = z - this.currPos[p3 + 2];
+    if (dx * dx + dy * dy + dz * dz > 400) {
+      this.prevPos[p3] = x; this.prevPos[p3 + 1] = y; this.prevPos[p3 + 2] = z;
+      this.currPos[p3] = x; this.currPos[p3 + 1] = y; this.currPos[p3 + 2] = z;
+      this.prevQuat[q4] = qx; this.prevQuat[q4 + 1] = qy; this.prevQuat[q4 + 2] = qz; this.prevQuat[q4 + 3] = qw;
+      this.currQuat[q4] = qx; this.currQuat[q4 + 1] = qy; this.currQuat[q4 + 2] = qz; this.currQuat[q4 + 3] = qw;
+      this.tPrev[slot] = nowMs;
+      this.tCurr[slot] = nowMs;
+      return;
+    }
+
+    this.prevPos[p3] = this.currPos[p3];
+    this.prevPos[p3 + 1] = this.currPos[p3 + 1];
+    this.prevPos[p3 + 2] = this.currPos[p3 + 2];
+    this.prevQuat[q4] = this.currQuat[q4];
+    this.prevQuat[q4 + 1] = this.currQuat[q4 + 1];
+    this.prevQuat[q4 + 2] = this.currQuat[q4 + 2];
+    this.prevQuat[q4 + 3] = this.currQuat[q4 + 3];
+    this.tPrev[slot] = this.tCurr[slot];
+
+    this.currPos[p3] = x;
+    this.currPos[p3 + 1] = y;
+    this.currPos[p3 + 2] = z;
+    this.currQuat[q4] = qx;
+    this.currQuat[q4 + 1] = qy;
+    this.currQuat[q4 + 2] = qz;
+    this.currQuat[q4 + 3] = qw;
+    this.tCurr[slot] = nowMs;
+  }
+
+  public applyForRender(nowMs: number, world: WorldState, localSlot = -1): boolean {
+    if (this.count === 0) return false;
+    this.applied = true;
+    this.seatedSlot = -1;
+    const seatBrick = (localSlot >= 0 && localSlot < MAX_PLAYERS) ? world.pSeatedBrick[localSlot] : -1;
+
+    for (let k = 0; k < this.count; k++) {
+      const idx = this.brickIdx[k];
+      if (idx >= world.brickCount || !world.bActive[idx]) {
+        this.savedValid[k] = 0;
+        continue;
+      }
+      this.savedValid[k] = 1;
+      const p3 = k * 3;
+      const q4 = k * 4;
+      const qo = idx * 4;
+
+      const authX = world.bPosX[idx];
+      const authY = world.bPosY[idx];
+      const authZ = world.bPosZ[idx];
+      this.savedPos[p3] = authX;
+      this.savedPos[p3 + 1] = authY;
+      this.savedPos[p3 + 2] = authZ;
+      this.savedQuat[q4] = world.bQuat[qo];
+      this.savedQuat[q4 + 1] = world.bQuat[qo + 1];
+      this.savedQuat[q4 + 2] = world.bQuat[qo + 2];
+      this.savedQuat[q4 + 3] = world.bQuat[qo + 3];
+
+      const rawDt = this.tCurr[k] - this.tPrev[k];
+      const span = Math.max(25, Math.min(160, rawDt > 0 ? rawDt : 50));
+      const alpha = Math.max(0, Math.min(1, (nowMs - this.tCurr[k]) / span));
+
+      const ix = this.prevPos[p3] + (this.currPos[p3] - this.prevPos[p3]) * alpha;
+      const iy = this.prevPos[p3 + 1] + (this.currPos[p3 + 1] - this.prevPos[p3 + 1]) * alpha;
+      const iz = this.prevPos[p3 + 2] + (this.currPos[p3 + 2] - this.prevPos[p3 + 2]) * alpha;
+
+      const ax = this.prevQuat[q4];
+      const ay = this.prevQuat[q4 + 1];
+      const az = this.prevQuat[q4 + 2];
+      const aw = this.prevQuat[q4 + 3];
+      let bx = this.currQuat[q4];
+      let by = this.currQuat[q4 + 1];
+      let bz = this.currQuat[q4 + 2];
+      let bw = this.currQuat[q4 + 3];
+      if (ax * bx + ay * by + az * bz + aw * bw < 0) {
+        bx = -bx; by = -by; bz = -bz; bw = -bw;
+      }
+      const rx = ax + (bx - ax) * alpha;
+      const ry = ay + (by - ay) * alpha;
+      const rz = az + (bz - az) * alpha;
+      const rw = aw + (bw - aw) * alpha;
+      const invLen = 1 / (Math.hypot(rx, ry, rz, rw) || 1);
+
+      world.bPosX[idx] = ix;
+      world.bPosY[idx] = iy;
+      world.bPosZ[idx] = iz;
+      world.bQuat[qo] = rx * invLen;
+      world.bQuat[qo + 1] = ry * invLen;
+      world.bQuat[qo + 2] = rz * invLen;
+      world.bQuat[qo + 3] = rw * invLen;
+
+      if (idx === seatBrick && localSlot >= 0) {
+        this.seatedSlot = localSlot;
+        this.savedSeatX = world.pPosX[localSlot];
+        this.savedSeatY = world.pPosY[localSlot];
+        this.savedSeatZ = world.pPosZ[localSlot];
+        world.pPosX[localSlot] += ix - authX;
+        world.pPosY[localSlot] += iy - authY;
+        world.pPosZ[localSlot] += iz - authZ;
+      }
+    }
+    return true;
+  }
+
+  public restoreAfterRender(world: WorldState): void {
+    if (!this.applied) return;
+    this.applied = false;
+    for (let k = 0; k < this.count; k++) {
+      if (!this.savedValid[k]) continue;
+      const idx = this.brickIdx[k];
+      const p3 = k * 3;
+      const q4 = k * 4;
+      const qo = idx * 4;
+      world.bPosX[idx] = this.savedPos[p3];
+      world.bPosY[idx] = this.savedPos[p3 + 1];
+      world.bPosZ[idx] = this.savedPos[p3 + 2];
+      world.bQuat[qo] = this.savedQuat[q4];
+      world.bQuat[qo + 1] = this.savedQuat[q4 + 1];
+      world.bQuat[qo + 2] = this.savedQuat[q4 + 2];
+      world.bQuat[qo + 3] = this.savedQuat[q4 + 3];
+    }
+    if (this.seatedSlot >= 0) {
+      world.pPosX[this.seatedSlot] = this.savedSeatX;
+      world.pPosY[this.seatedSlot] = this.savedSeatY;
+      world.pPosZ[this.seatedSlot] = this.savedSeatZ;
+      this.seatedSlot = -1;
+    }
+  }
+}
+
 /**
  * Applies a received binary snapshot to a client WorldState (zero allocations).
  */
@@ -620,7 +814,8 @@ export function applySnapshotPacket(
   preserveLocalTool = false,
   histPos?: readonly [number, number, number] | null,
   appliedCorrOut?: [number, number, number],
-  serverLocalStateOut?: Float32Array
+  serverLocalStateOut?: Float32Array,
+  onDynBody?: (idx: number, x: number, y: number, z: number, qx: number, qy: number, qz: number, qw: number) => void
 ): number {
   let o = 1;
   const mode = view.getUint8(o++);
@@ -911,7 +1106,9 @@ export function applySnapshotPacket(
         world.bPosZ[idx] = dz;
         world.bFlags[idx] |= BF_DYNAMIC;
         world.updateBrickInGrid(idx);
-        o = unpackSmallestThreeQuat(view, o, world.bQuat, idx * 4);
+        const qo = idx * 4;
+        o = unpackSmallestThreeQuat(view, o, world.bQuat, qo);
+        onDynBody?.(idx, dx, dy, dz, world.bQuat[qo], world.bQuat[qo + 1], world.bQuat[qo + 2], world.bQuat[qo + 3]);
       } else {
         o += 6;
       }
@@ -1223,6 +1420,7 @@ export class NetworkManager {
   private lastStatTime = performance.now();
 
   public readonly interp = new SnapshotInterpolator();
+  public readonly dynInterp = new DynamicBodyInterpolator();
   private cb: NetCallbacks;
   private world: WorldState;
 
@@ -1328,6 +1526,7 @@ export class NetworkManager {
     this.renderErrY = 0;
     this.renderErrZ = 0;
     this.interp.clear();
+    this.dynInterp.clear();
     this.cb.onPeerCountChange(0);
     this.setStatus('Offline / Solo');
   }
@@ -1989,6 +2188,7 @@ export class NetworkManager {
       this.renderErrY = 0;
       this.renderErrZ = 0;
       this.lastSnapSimTime = -1;
+      this.dynInterp.clear();
       this.setStatus(`Connected (Slot #${this.localSlot + 1})`);
       this.cb.onRoundSync(mode, disaster, '', mapId, roundId);
     } else if (kind === PKT_SNAPSHOT) {
@@ -2002,6 +2202,7 @@ export class NetworkManager {
       this.appliedCorrScratch[0] = 0;
       this.appliedCorrScratch[1] = 0;
       this.appliedCorrScratch[2] = 0;
+      const now = performance.now();
       applySnapshotPacket(
         view,
         this.world,
@@ -2013,13 +2214,15 @@ export class NetworkManager {
           this.renderErrX = 0;
           this.renderErrY = 0;
           this.renderErrZ = 0;
+          this.dynInterp.clear();
           this.cb.onRoundSync(m, d, '', mapId, roundId);
         },
         this.localNeedsSnap,
         preserveTool,
         null,
         this.appliedCorrScratch,
-        this.srvLocalStateScratch
+        this.srvLocalStateScratch,
+        (idx, x, y, z, qx, qy, qz, qw) => this.dynInterp.pushDynamicBody(idx, now, x, y, z, qx, qy, qz, qw)
       );
       if (this.localNeedsSnap || Number.isNaN(this.appliedCorrScratch[0])) {
         this.predSeq.fill(0);
@@ -2048,7 +2251,6 @@ export class NetworkManager {
       }
       this.localNeedsSnap = false;
       this.localHasFirstSnap = true;
-      const now = performance.now();
       this.interp.pushSnapshot(now, this.world);
       this.interp.sampleRemotePlayers(now, this.localSlot, this.world);
     } else if (kind === PKT_CHAT) {
@@ -2234,8 +2436,11 @@ export class NetworkManager {
           this.txBytesWindow += pkt.byteLength;
           this.bc.postMessage({ from: this.peers[0].id, to: 'host', data: pkt.slice() });
         } else if (this.transport === 'ws' && this.wsRoom && this.wsRoom.readyState === WebSocket.OPEN) {
-          this.txBytesWindow += pkt.byteLength;
-          this.wsRoom.send(pkt);
+          const isCritical = btns !== 0 || (this.world.inMoveX[s] === 0 && this.world.inMoveZ[s] === 0);
+          if (this.wsRoom.bufferedAmount <= 4096 || isCritical) {
+            this.txBytesWindow += pkt.byteLength;
+            this.wsRoom.send(pkt);
+          }
         } else if (this.clientDC && this.clientDC.readyState === 'open') {
           this.txBytesWindow += pkt.byteLength;
           this.clientDC.send(pkt);

@@ -1295,6 +1295,11 @@ export class BloxGameEngine {
       }
     }
 
+    const dynInterpApplied =
+      this.net.role === 'client' &&
+      this.phase !== 'paused' &&
+      this.net.dynInterp.applyForRender(nowMs, this.world, this.net.localSlot);
+
     this.updateCamera(dt);
 
     const firstPerson = this.phase === 'playing' && !this.fixedCamActive && this.camDist < 1.2;
@@ -1342,6 +1347,10 @@ export class BloxGameEngine {
       this.net.localSlot,
       firstPerson
     );
+
+    if (dynInterpApplied) {
+      this.net.dynInterp.restoreAfterRender(this.world);
+    }
 
     if (interpActive || applyRenderErr) {
       this.world.pPosX.set(this.currPosX);

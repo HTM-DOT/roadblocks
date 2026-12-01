@@ -11,6 +11,7 @@ import {
 } from './types';
 import { RoadblocksRepository } from './db';
 import { ServerGameRoom } from './gameRoom';
+import { encodeBusBinary, decodeBusBinary } from './rooms';
 import {
   encodeInputPacket,
   encodeRemoteEventPacket,
@@ -18,12 +19,13 @@ import {
   encodeSnapshotPacket,
   applySnapshotPacket,
   reconcileLocalPlayerWithReplay,
+  DynamicBodyInterpolator,
   type ReplayBuffer,
   PKT_PONG,
   PKT_REMOTE_EVENT,
   PKT_WELCOME,
 } from '../src/engine/netcode';
-import { WorldState, stepWorld, stepSinglePlayer, BF_SOLID, BTN_JUMP } from '../src/engine/physics';
+import { WorldState, stepWorld, stepSinglePlayer, BF_SOLID, BF_DYNAMIC, BF_SEAT, BTN_JUMP } from '../src/engine/physics';
 import { loadMap } from '../src/engine/maps';
 import { BlockScriptRuntime } from '../src/engine/scriptRuntime';
 import { defaultAvatar } from '../src/engine/avatar';
@@ -474,4 +476,74 @@ test('P0 Netcode Sync: simTime phase sync, pGrounded bit 7 replication, and Full
   assert.ok(Math.abs(wCli.pVelY[0] - wRef.pVelY[0]) < 1e-4, 'Full Input Replay must restore exact server velocity');
   assert.ok(Math.abs((wCli.pPosY[0] + renderErr[1]) - preReplayY) < 1e-4, 'renderErr must absorb visual delta cleanly without corrupting physics');
   assert.ok(Math.abs(buf.predY[9] - wRef.pPosY[0]) < 1e-4, 'Updated history entries must match replayed trajectory');
+});
+
+test('P1 DynamicBodyInterpolator: 60-144Hz pos + shortest-path quat nlerp + VehicleSeat rider shift + clean restore', () => {
+  const w = new WorldState();
+  w.resetPools();
+  const chassis = w.addBrick(10, 2, 0, 4, 1.2, 6, 0.9, 0.2, 0.2, 0, BF_SOLID | BF_DYNAMIC | BF_SEAT);
+  w.pConnected[0] = 1;
+  w.pAlive[0] = 1;
+  w.pSeatedBrick[0] = chassis;
+  w.pPosX[0] = 10; w.pPosY[0] = 3.5; w.pPosZ[0] = 0;
+
+  // Negated 90-degree Y rotation quaternion to verify shortest-hemisphere nlerp
+  const s45 = Math.sin(Math.PI / 4);
+  const c45 = Math.cos(Math.PI / 4);
+  const interp = new DynamicBodyInterpolator();
+  interp.pushDynamicBody(chassis, 1000, 0, 2, 0, 0, 0, 0, 1);
+  interp.pushDynamicBody(chassis, 1050, 10, 2, 0, 0, -s45, 0, -c45);
+
+  // Authoritative state in world is at the newest snapshot (x=10)
+  w.bPosX[chassis] = 10; w.bPosY[chassis] = 2; w.bPosZ[chassis] = 0;
+  w.setBrickQuat(chassis, 0, -s45, 0, -c45);
+
+  // Halfway between tCurr(1050) + span(50): nowMs = 1075 -> alpha = 0.5 -> pos.x = 5, angle = 45 deg around Y
+  const applied = interp.applyForRender(1075, w, 0);
+  assert.equal(applied, true);
+  assert.ok(Math.abs(w.bPosX[chassis] - 5.0) < 0.01, `Interpolated chassis X must be halfway (got ${w.bPosX[chassis]})`);
+
+  // Shortest-path nlerp of 0 deg and 90 deg must be +/- 45 deg (dot with +45 deg quat close to 1, qw > 0.9)
+  const qo = chassis * 4;
+  const qLen = Math.hypot(w.bQuat[qo], w.bQuat[qo + 1], w.bQuat[qo + 2], w.bQuat[qo + 3]);
+  assert.ok(Math.abs(qLen - 1.0) < 1e-4, 'Interpolated quaternion must be unit normalized');
+  assert.ok(Math.abs(w.bQuat[qo + 3]) > 0.90, `Shortest-path nlerp must stay near 45 deg (|qw|=${Math.abs(w.bQuat[qo + 3])})`);
+
+  // Seated player shifted smoothly by ix - authX = 5 - 10 = -5 -> pPosX = 5
+  assert.ok(Math.abs(w.pPosX[0] - 5.0) < 0.01, `Seated player must shift with interpolated chassis (got ${w.pPosX[0]})`);
+
+  // Restore exact authoritative state after render
+  interp.restoreAfterRender(w);
+  assert.equal(w.bPosX[chassis], 10, 'Authoritative chassis position must restore cleanly after render');
+  assert.equal(w.pPosX[0], 10, 'Authoritative seated player position must restore cleanly after render');
+});
+
+test('P2 Cross-Isolate Bus Compression: encodeBusBinary/decodeBusBinary shrinks 3.5 KB snapshot >40% and roundtrips losslessly', () => {
+  const w = new WorldState();
+  w.resetPools();
+  // Create 180 bricks + 8 players + 120 changed/dynamic bricks to produce a ~3.5 KB snapshot
+  for (let i = 0; i < 180; i++) {
+    const idx = w.addBrick(i * 2, 4, (i % 10) * 3, 2, 2, 2, 0.2, 0.6, 0.9, 0, BF_SOLID | BF_DYNAMIC);
+    w.bAwake[idx] = 1;
+    w.markBrickChanged(idx);
+  }
+  for (let p = 0; p < 8; p++) {
+    w.pConnected[p] = 1;
+    w.pAlive[p] = 1;
+    w.pPosX[p] = p * 5;
+  }
+  const snap = Buffer.from(encodeSnapshotPacket(w, 42));
+  assert.ok(snap.length >= 2500, `Expected realistic large snapshot >= 2500B, got ${snap.length}B`);
+
+  const enc = encodeBusBinary(snap);
+  assert.equal(enc.z, 1, 'Snapshots >= 192B must use deflate compression');
+  const rawB64Len = snap.toString('base64').length;
+  assert.ok(
+    enc.b64.length < rawB64Len * 0.6,
+    `Compressed base64 (${enc.b64.length}) must achieve >40% reduction vs raw (${rawB64Len})`
+  );
+  assert.ok(enc.b64.length < 7800, 'Compressed payload must fit comfortably within 8 KB pg_notify limit');
+
+  const decoded = decodeBusBinary(enc.b64, enc.z);
+  assert.equal(Buffer.compare(decoded, snap), 0, 'Decoded snapshot must match original byte-for-byte');
 });

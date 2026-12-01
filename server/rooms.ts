@@ -5,6 +5,7 @@
 import type { Server as HttpServer } from 'node:http';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import crypto from 'node:crypto';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { Pool, Client as PgClient } from 'pg';
 import type { RoadblocksRepository } from './db';
 import type { LiveWsServerInfo } from './types';
@@ -52,8 +53,8 @@ interface SharedRoom {
 
 type BusMessage =
   | { kind: 'rooms_sync'; from: string; seq?: number }
-  | { kind: 'bin'; from: string; seq?: number; toClientId?: string; roomId?: string; excludeClientId?: string; b64: string }
-  | { kind: 'bin_to_room'; from: string; seq?: number; roomId: string; senderClientId: string; b64: string }
+  | { kind: 'bin'; from: string; seq?: number; toClientId?: string; roomId?: string; excludeClientId?: string; b64: string; z?: 1 }
+  | { kind: 'bin_to_room'; from: string; seq?: number; roomId: string; senderClientId: string; b64: string; z?: 1 }
   | { kind: 'room_join'; from: string; seq?: number; roomId: string; member: SharedMember }
   | { kind: 'room_leave'; from: string; seq?: number; roomId: string; clientId: string }
   | { kind: 'room_dispose'; from: string; seq?: number; roomId: string }
@@ -64,6 +65,21 @@ export const RELAY_UNICAST_TO_CLIENT = 0xfd;
 
 const BUS_CHANNEL = 'roadblocks_bus';
 const ROOM_TTL_MS = 45 * 1000; // Auto-expire ghost rooms if host stops heartbeating for 45s
+
+export function encodeBusBinary(buf: Buffer): { b64: string; z?: 1 } {
+  if (buf.length >= 192) {
+    const comp = deflateRawSync(buf, { level: 1 });
+    if (comp.length < buf.length) {
+      return { b64: comp.toString('base64'), z: 1 };
+    }
+  }
+  return { b64: buf.toString('base64') };
+}
+
+export function decodeBusBinary(b64: string, z?: number): Buffer {
+  const raw = Buffer.from(b64, 'base64');
+  return z === 1 ? inflateRawSync(raw) : raw;
+}
 
 export class WsRoomHub {
   private wss: WebSocketServer | null = null;
@@ -83,49 +99,86 @@ export class WsRoomHub {
   private hostHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private busSeq = 0;
   private lastRxBinSeq = new Map<string, number>();
+  private statefulOnly = process.env.ROADBLOCKS_STATEFUL === '1';
+  private pendingBusSnaps = new Map<string, BusMessage>();
+  private snapFlushTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(httpServer: HttpServer | null, repo: RoadblocksRepository) {
     this.repo = repo;
     if (httpServer) {
-      this.wss = new WebSocketServer({ server: httpServer, path: '/ws', maxPayload: 64 * 1024 });
+      this.wss = new WebSocketServer({ server: httpServer, path: '/ws', maxPayload: 64 * 1024, perMessageDeflate: false });
       this.wss.on('connection', (ws) => this.handleConnection(ws));
     }
     const dbUrl = process.env.DATABASE_URL?.trim();
-    if (dbUrl) {
+    if (dbUrl && !this.statefulOnly) {
       this.pgPool = new Pool({
         connectionString: dbUrl,
         max: 5,
         ssl: dbUrl.includes('localhost') || dbUrl.includes('127.0.0.1') ? false : { rejectUnauthorized: false },
       });
       this.pgPool.on('error', () => {});
-      // Periodically touch updated_at for any room hosted or simulated by THIS isolate, and prune dead WS clients
-      this.hostHeartbeatTimer = setInterval(() => {
-        const now = Date.now();
-        for (const c of this.clients.values()) {
-          if (now - c.lastPingMs > 40_000 && c.ws.readyState === WebSocket.OPEN) {
-            try { c.ws.terminate(); } catch { /* ignore */ }
-          }
+    }
+    // Periodically touch updated_at for any room hosted or simulated by THIS isolate, and prune dead WS clients
+    this.hostHeartbeatTimer = setInterval(() => {
+      const now = Date.now();
+      for (const c of this.clients.values()) {
+        if (now - c.lastPingMs > 40_000 && c.ws.readyState === WebSocket.OPEN) {
+          try { c.ws.terminate(); } catch { /* ignore */ }
         }
-        // Expire old reconnect session tokens
-        for (const [tok, rec] of this.sessionTokens.entries()) {
-          if (now > rec.expiresAt) this.sessionTokens.delete(tok);
-        }
-        if (!this.pgPool || !this.pgReady) return;
-        const hostedIds = new Set<string>();
-        for (const sid of this.gameRooms.keys()) hostedIds.add(sid);
-        for (const c of this.clients.values()) {
-          if (!c.roomId || c.ws.readyState !== WebSocket.OPEN) continue;
-          const r = this.rooms.get(c.roomId);
-          if (r && r.hostClientId === c.id) hostedIds.add(r.serverId);
-        }
-        if (hostedIds.size > 0) {
-          this.pgPool.query(
-            `UPDATE roadblocks_live_rooms SET updated_at = NOW() WHERE server_id = ANY($1::text[])`,
-            [Array.from(hostedIds)]
-          ).catch(() => {});
-        }
-      }, 15_000);
-      this.hostHeartbeatTimer.unref?.();
+      }
+      // Expire old reconnect session tokens
+      for (const [tok, rec] of this.sessionTokens.entries()) {
+        if (now > rec.expiresAt) this.sessionTokens.delete(tok);
+      }
+      if (!this.pgPool || !this.pgReady) return;
+      const hostedIds = new Set<string>();
+      for (const sid of this.gameRooms.keys()) hostedIds.add(sid);
+      for (const c of this.clients.values()) {
+        if (!c.roomId || c.ws.readyState !== WebSocket.OPEN) continue;
+        const r = this.rooms.get(c.roomId);
+        if (r && r.hostClientId === c.id) hostedIds.add(r.serverId);
+      }
+      if (hostedIds.size > 0) {
+        this.pgPool.query(
+          `UPDATE roadblocks_live_rooms SET updated_at = NOW() WHERE server_id = ANY($1::text[])`,
+          [Array.from(hostedIds)]
+        ).catch(() => {});
+      }
+    }, 15_000);
+    this.hostHeartbeatTimer.unref?.();
+  }
+
+  public getTransportStats(): {
+    isolateId: string;
+    transportMode: 'stateful' | 'multi-isolate';
+    tcpNoDelay: boolean;
+    activeGameRooms: number;
+  } {
+    return {
+      isolateId: this.isolateId,
+      transportMode: this.pgPool ? 'multi-isolate' : 'stateful',
+      tcpNoDelay: true,
+      activeGameRooms: this.gameRooms.size,
+    };
+  }
+
+  private enqueueBusSnapshot(key: string, msg: BusMessage): void {
+    this.pendingBusSnaps.set(key, msg);
+    if (!this.snapFlushTimer) {
+      this.snapFlushTimer = setTimeout(() => {
+        this.snapFlushTimer = null;
+        this.flushBusSnapshots();
+      }, 25);
+      this.snapFlushTimer.unref?.();
+    }
+  }
+
+  private flushBusSnapshots(): void {
+    if (this.pendingBusSnaps.size === 0) return;
+    const entries = Array.from(this.pendingBusSnaps.values());
+    this.pendingBusSnaps.clear();
+    for (const msg of entries) {
+      this.publishBus(msg);
     }
   }
 
@@ -238,7 +291,12 @@ export class WsRoomHub {
         if (msg.seq < prev && prev - msg.seq < 1000) return; // Drop out-of-order binary frame
         this.lastRxBinSeq.set(key, msg.seq);
       }
-      const buf = Buffer.from(msg.b64, 'base64');
+      let buf: Buffer;
+      try {
+        buf = decodeBusBinary(msg.b64, msg.z);
+      } catch {
+        return;
+      }
       if (msg.toClientId) {
         const target = this.clients.get(msg.toClientId);
         if (target && target.ws.readyState === WebSocket.OPEN) {
@@ -257,7 +315,13 @@ export class WsRoomHub {
     if (msg.kind === 'bin_to_room') {
       const gr = this.gameRooms.get(msg.roomId);
       if (gr) {
-        gr.handleClientBinary(msg.senderClientId, Buffer.from(msg.b64, 'base64'));
+        let buf: Buffer;
+        try {
+          buf = decodeBusBinary(msg.b64, msg.z);
+        } catch {
+          return;
+        }
+        gr.handleClientBinary(msg.senderClientId, buf);
       }
       return;
     }
@@ -364,6 +428,8 @@ export class WsRoomHub {
   }
 
   public handleConnection(ws: WebSocket): void {
+    // Disable Nagle's algorithm immediately for minimal input/snapshot latency
+    (ws as unknown as { _socket?: { setNoDelay?: (v: boolean) => void } })._socket?.setNoDelay?.(true);
     const cid = 'ws-' + crypto.randomBytes(5).toString('hex');
     const client: WsClient = {
       id: cid,
@@ -383,6 +449,7 @@ export class WsRoomHub {
       this.sendJson(ws, {
         type: 'hello',
         clientId: cid,
+        transportMode: this.pgPool ? 'multi-isolate' : 'stateful',
         servers: this.getPublicServers(),
       });
     });
@@ -430,8 +497,14 @@ export class WsRoomHub {
       if (local.ws.readyState === WebSocket.OPEN) {
         local.ws.send(buf, { binary: true });
       }
-    } else {
-      this.publishBus({ kind: 'bin', from: this.isolateId, toClientId: clientId, b64: buf.toString('base64') });
+    } else if (this.pgPool) {
+      const enc = encodeBusBinary(buf);
+      const msg: BusMessage = { kind: 'bin', from: this.isolateId, toClientId: clientId, b64: enc.b64, ...(enc.z ? { z: 1 } : {}) };
+      if (buf[0] === 2) {
+        this.enqueueBusSnapshot(`c:${clientId}`, msg);
+      } else {
+        this.publishBus(msg);
+      }
     }
   }
 
@@ -761,13 +834,20 @@ export class WsRoomHub {
         hasRemote = true;
       }
     }
-    if (hasRemote) {
-      this.publishBus({
+    if (hasRemote && this.pgPool) {
+      const enc = encodeBusBinary(buf);
+      const msg: BusMessage = {
         kind: 'bin',
         from: this.isolateId,
         roomId: serverId,
-        b64: buf.toString('base64'),
-      });
+        b64: enc.b64,
+        ...(enc.z ? { z: 1 } : {}),
+      };
+      if (buf[0] === 2) {
+        this.enqueueBusSnapshot(`r:${serverId}`, msg);
+      } else {
+        this.publishBus(msg);
+      }
     }
   }
 
@@ -784,13 +864,15 @@ export class WsRoomHub {
       const localGameRoom = this.gameRooms.get(room.serverId);
       if (localGameRoom) {
         localGameRoom.handleClientBinary(sender.id, buf);
-      } else {
+      } else if (this.pgPool) {
+        const enc = encodeBusBinary(buf);
         this.publishBus({
           kind: 'bin_to_room',
           from: this.isolateId,
           roomId: room.serverId,
           senderClientId: sender.id,
-          b64: buf.toString('base64'),
+          b64: enc.b64,
+          ...(enc.z ? { z: 1 } : {}),
         });
       }
       return;
@@ -836,13 +918,15 @@ export class WsRoomHub {
           }
         }
         // Always publish to bus when pgPool is active and room has >1 member (or remote member)
-        if (hasRemote) {
+        if (hasRemote && this.pgPool) {
+          const enc = encodeBusBinary(buf);
           this.publishBus({
             kind: 'bin',
             from: this.isolateId,
             roomId: room.serverId,
             excludeClientId: sender.id,
-            b64: buf.toString('base64'),
+            b64: enc.b64,
+            ...(enc.z ? { z: 1 } : {}),
           });
         }
       }

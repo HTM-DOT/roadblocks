@@ -221,6 +221,7 @@ export async function startServer(
       users: Object.keys(repo.state.users).length,
       communityPlaces: Object.keys(repo.state.places).length,
       liveServers: servers.length,
+      ...hub.getTransportStats(),
     });
   });
 
