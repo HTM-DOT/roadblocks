@@ -48,7 +48,7 @@ const TX_SNAP_BUF = new ArrayBuffer(4096);
 const TX_SNAP_VIEW = new DataView(TX_SNAP_BUF);
 const TX_SNAP_U8 = new Uint8Array(TX_SNAP_BUF);
 
-const TX_EVENT_BUF = new ArrayBuffer(512);
+const TX_EVENT_BUF = new ArrayBuffer(1024);
 const TX_EVENT_VIEW = new DataView(TX_EVENT_BUF);
 const TX_EVENT_U8 = new Uint8Array(TX_EVENT_BUF);
 
@@ -288,6 +288,15 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
     v.setUint8(seatCountOffset, seatSent);
   }
 
+  // Optional physics modifiers sync (gravity + per-player walkSpeed/jumpPower)
+  if (o + 4 + MAX_PLAYERS * 2 <= TX_SNAP_BUF.byteLength) {
+    v.setFloat32(o, world.gravity, true); o += 4;
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      v.setUint8(o++, Math.max(1, Math.min(255, Math.round(world.pWalkSpeed[i] * 2))));
+      v.setUint8(o++, Math.max(1, Math.min(255, Math.round(world.pJumpPower[i] * 2))));
+    }
+  }
+
   return TX_SNAP_U8.subarray(0, o);
 }
 
@@ -415,7 +424,8 @@ export function encodeWelcomePacket(
   TX_EVENT_VIEW.setUint8(o++, disasterMapId);
   TX_EVENT_VIEW.setUint8(o++, roundId & 0xff);
   for (let i = 0; i < MAX_PLAYERS; i++) {
-    const nb = TEXT_ENC.encode((names[i] || `P${i + 1}`).slice(0, 16));
+    const rawNb = TEXT_ENC.encode(names[i] || `P${i + 1}`);
+    const nb = rawNb.length > 24 ? rawNb.subarray(0, 24) : rawNb;
     TX_EVENT_VIEW.setUint8(o++, nb.length);
     TX_EVENT_U8.set(nb, o);
     o += nb.length;
@@ -603,7 +613,9 @@ export function applySnapshotPacket(
   view: DataView,
   world: WorldState,
   localSlot: number,
-  onModeChange?: (newMode: number, disaster: number, mapId: number, roundId: number) => void
+  onModeChange?: (newMode: number, disaster: number, mapId: number, roundId: number) => void,
+  forceSnapLocal = false,
+  preserveLocalTool = false
 ): number {
   let o = 1;
   const mode = view.getUint8(o++);
@@ -679,11 +691,14 @@ export function applySnapshotPacket(
     const lunge = view.getUint8(o++) / 200;
 
     if (slot >= MAX_PLAYERS) continue;
+    const wasAlive = world.pAlive[slot];
     world.pConnected[slot] = 1;
     world.pAlive[slot] = (flags & 1) ? 1 : 0;
     world.pIsBot[slot] = (flags & 2) ? 1 : 0;
     world.pEliminated[slot] = (flags & 4) ? 1 : 0;
-    world.pToolSlot[slot] = (flags >>> 3) & 3;
+    if (!(slot === localSlot && preserveLocalTool)) {
+      world.pToolSlot[slot] = (flags >>> 3) & 3;
+    }
     world.pTeam[slot] = (flags >>> 5) & 3;
     world.pPreset[slot] = preset;
     world.pHp[slot] = hp;
@@ -693,14 +708,15 @@ export function applySnapshotPacket(
     world.pLungeTimer[slot] = lunge;
 
     if (slot === localSlot) {
-      // Latency-compensated client reconciliation (handles 150-300ms internet RTT without rubber-banding):
-      // Compare predicted position against velocity-led host position; only hard-snap on real teleport/respawn (>12 studs).
-      const leadPx = px + vx * 0.16;
-      const leadPz = pz + vz * 0.16;
-      const errXZ = Math.hypot(leadPx - world.pPosX[slot], leadPz - world.pPosZ[slot]);
+      // Latency-compensated client reconciliation without post-stop sliding:
+      // Only apply velocity lead when the local player is actively pressing movement keys!
+      const isMovingLocal = Math.hypot(world.inMoveX[slot], world.inMoveZ[slot]) > 0.05;
+      const targetPx = isMovingLocal ? px + vx * 0.14 : px;
+      const targetPz = isMovingLocal ? pz + vz * 0.14 : pz;
+      const errXZ = Math.hypot(targetPx - world.pPosX[slot], targetPz - world.pPosZ[slot]);
       const errY = Math.abs(py - world.pPosY[slot]);
       const err = Math.hypot(errXZ, errY);
-      if (err > 12.0 || !world.pAlive[slot]) {
+      if (forceSnapLocal || !wasAlive || !world.pAlive[slot] || err > 12.0) {
         world.pPosX[slot] = px;
         world.pPosY[slot] = py;
         world.pPosZ[slot] = pz;
@@ -708,12 +724,14 @@ export function applySnapshotPacket(
         world.pVelY[slot] = vy;
         world.pVelZ[slot] = vz;
       } else {
-        if (errXZ > 0.45) {
-          world.pPosX[slot] += (leadPx - world.pPosX[slot]) * 0.08;
-          world.pPosZ[slot] += (leadPz - world.pPosZ[slot]) * 0.08;
+        const deadbandXZ = isMovingLocal ? 0.5 : 0.15;
+        if (errXZ > deadbandXZ) {
+          const blend = isMovingLocal ? 0.08 : 0.18;
+          world.pPosX[slot] += (targetPx - world.pPosX[slot]) * blend;
+          world.pPosZ[slot] += (targetPz - world.pPosZ[slot]) * blend;
         }
-        if (errY > 0.5) {
-          world.pPosY[slot] += (py - world.pPosY[slot]) * 0.12;
+        if (errY > 0.35) {
+          world.pPosY[slot] += (py - world.pPosY[slot]) * 0.16;
         }
       }
     } else {
@@ -842,6 +860,18 @@ export function applySnapshotPacket(
     }
   }
 
+  // Optional physics modifiers sync (gravity + per-player walkSpeed/jumpPower)
+  if (o + 4 + MAX_PLAYERS * 2 <= view.byteLength) {
+    const g = view.getFloat32(o, true); o += 4;
+    if (mode !== MODE_DISASTER && Number.isFinite(g) && g > 0 && g < 300) world.gravity = g;
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      const ws = view.getUint8(o++) * 0.5;
+      const jp = view.getUint8(o++) * 0.5;
+      if (ws > 0) world.pWalkSpeed[i] = ws;
+      if (jp > 0) world.pJumpPower[i] = jp;
+    }
+  }
+
   return ackSeq;
 }
 
@@ -939,6 +969,8 @@ export class NetworkManager {
   private hostPendingPCs: Set<RTCPeerConnection> = new Set();
   private hostPendingDCs: Set<RTCDataChannel> = new Set();
   private clientWelcomed = false;
+  private localNeedsSnap = false;
+  private lastToolChangeSeq = 0;
   private lastSnapSimTime = -1;
   private clientJoinName = 'Player2';
   private clientJoinPreset = 1;
@@ -1408,6 +1440,14 @@ export class NetworkManager {
     this.clientJoinAvatar = { ...avatar };
     this.clientCustomPixels = customPixels ? [...customPixels] : null;
     this.clientWelcomed = isHost;
+    this.localNeedsSnap = !isHost;
+    this.lastToolChangeSeq = 0;
+    // Clear any stale solo/bot inputs & flags so local/remote players never walk on their own!
+    this.world.inMoveX.fill(0);
+    this.world.inMoveZ.fill(0);
+    this.world.inButtons.fill(0);
+    this.world.inPrevButtons.fill(0);
+    this.world.pIsBot.fill(0);
     this.world.pNames[slot] = playerName;
     this.world.setPlayerAvatar(slot, avatar);
     this.world.setPlayerCustomTShirt(slot, this.clientCustomPixels);
@@ -1437,6 +1477,7 @@ export class NetworkManager {
       this.localSlot = slot;
     }
     this.clientWelcomed = this.role === 'host';
+    this.localNeedsSnap = this.role === 'client';
     this.lastSnapSimTime = -1;
     if (this.role === 'client' && ws.readyState === WebSocket.OPEN) {
       const joinPkt = encodeJoinPacket(this.clientJoinName, 0, this.clientJoinAvatar);
@@ -1450,6 +1491,10 @@ export class NetworkManager {
       this.lastJoinSendMs = performance.now();
     }
     this.setStatus(this.role === 'host' ? 'Online Server (Host)' : `Reconnected (Slot #${this.localSlot + 1})`);
+  }
+
+  public markLocalToolChanged(): void {
+    this.lastToolChangeSeq = this.inputSeq + 1;
   }
 
   public sendRemoteEvent(name: string, payload: string): void {
@@ -1670,6 +1715,7 @@ export class NetworkManager {
         this.world.pAvatar.set(u8.subarray(o + 1, o + 1 + MAX_PLAYERS * AVATAR_BYTES), 0);
       }
       this.clientWelcomed = true;
+      this.localNeedsSnap = true;
       this.lastSnapSimTime = -1;
       this.setStatus(`Connected (Slot #${this.localSlot + 1})`);
       this.cb.onRoundSync(mode, disaster, '', mapId, roundId);
@@ -1679,9 +1725,20 @@ export class NetworkManager {
         return; // Drop out-of-order snapshot by monotonic tick
       }
       this.lastSnapSimTime = snapTick;
-      applySnapshotPacket(view, this.world, this.localSlot, (m, d, mapId, roundId) => {
-        this.cb.onRoundSync(m, d, '', mapId, roundId);
-      });
+      const ackSeq = view.byteLength >= 12 ? view.getUint32(8, true) : 0;
+      const preserveTool = this.lastToolChangeSeq > 0 && ackSeq < this.lastToolChangeSeq;
+      applySnapshotPacket(
+        view,
+        this.world,
+        this.localSlot,
+        (m, d, mapId, roundId) => {
+          this.localNeedsSnap = true;
+          this.cb.onRoundSync(m, d, '', mapId, roundId);
+        },
+        this.localNeedsSnap,
+        preserveTool
+      );
+      this.localNeedsSnap = false;
       const now = performance.now();
       this.interp.pushSnapshot(now, this.world);
       this.interp.sampleRemotePlayers(now, this.localSlot, this.world);
@@ -1836,25 +1893,29 @@ export class NetworkManager {
           this.lastJoinSendMs = nowMs;
         }
       }
-      const s = this.localSlot;
-      const pkt = encodeInputPacket(
-        ++this.inputSeq,
-        this.world.inMoveX[s],
-        this.world.inMoveZ[s],
-        this.world.inYaw[s],
-        this.world.inPitch[s],
-        this.world.inButtons[s],
-        this.world.pToolSlot[s]
-      );
-      if (this.transport === 'broadcast' && this.bc && this.peers[0]) {
-        this.txBytesWindow += pkt.byteLength;
-        this.bc.postMessage({ from: this.peers[0].id, to: 'host', data: pkt.slice() });
-      } else if (this.transport === 'ws' && this.wsRoom && this.wsRoom.readyState === WebSocket.OPEN) {
-        this.txBytesWindow += pkt.byteLength;
-        this.wsRoom.send(pkt);
-      } else if (this.clientDC && this.clientDC.readyState === 'open') {
-        this.txBytesWindow += pkt.byteLength;
-        this.clientDC.send(pkt);
+      if (!this.clientWelcomed) {
+        // Do NOT send PKT_INPUT before PKT_WELCOME assigns our authoritative slot & spawn!
+      } else {
+        const s = this.localSlot;
+        const pkt = encodeInputPacket(
+          ++this.inputSeq,
+          this.world.inMoveX[s],
+          this.world.inMoveZ[s],
+          this.world.inYaw[s],
+          this.world.inPitch[s],
+          this.world.inButtons[s],
+          this.world.pToolSlot[s]
+        );
+        if (this.transport === 'broadcast' && this.bc && this.peers[0]) {
+          this.txBytesWindow += pkt.byteLength;
+          this.bc.postMessage({ from: this.peers[0].id, to: 'host', data: pkt.slice() });
+        } else if (this.transport === 'ws' && this.wsRoom && this.wsRoom.readyState === WebSocket.OPEN) {
+          this.txBytesWindow += pkt.byteLength;
+          this.wsRoom.send(pkt);
+        } else if (this.clientDC && this.clientDC.readyState === 'open') {
+          this.txBytesWindow += pkt.byteLength;
+          this.clientDC.send(pkt);
+        }
       }
 
       // Send binary RTT ping every 2 seconds

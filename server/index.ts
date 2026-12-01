@@ -113,21 +113,22 @@ export async function startServer(
   const app = express();
   app.use(express.json({ limit: '6mb' }));
 
-  const extraOrigins = (process.env.ALLOWED_ORIGINS || '')
-    .split(',')
-    .map((x) => x.trim().toLowerCase())
-    .filter(Boolean);
+  const defaultAllowedOrigins = new Set<string>([
+    'https://htm-dot.github.io',
+    'https://br-little-butterfly-bc9r41rt-roadblocks.compute.c-16.us-east-1.aws.neon.tech',
+  ]);
+  for (const o of (process.env.ALLOWED_ORIGINS || '').split(',')) {
+    const clean = o.trim().toLowerCase().replace(/\/$/, '');
+    if (clean) defaultAllowedOrigins.add(clean);
+  }
 
   const isAllowedOrigin = (origin: string | undefined): boolean => {
     if (!origin) return false;
     try {
       const u = new URL(origin);
       const h = u.hostname.toLowerCase();
-      if (extraOrigins.includes(origin.toLowerCase())) return true;
+      if (defaultAllowedOrigins.has(u.origin.toLowerCase())) return true;
       if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return true;
-      if (h.endsWith('.github.io') || h.endsWith('.hf.space') || h.endsWith('.pages.dev') || h.endsWith('.vercel.app') || h.endsWith('.neon.tech')) {
-        return u.protocol === 'https:';
-      }
       return false;
     } catch {
       return false;
@@ -584,17 +585,88 @@ export async function startServer(
       tools: Array.isArray(body.tools) ? body.tools.slice(0, 3).map(Number) : [1],
       brickCount: packed.rows.length,
       packedBricks: packed,
-      scripts: Array.isArray(body.scripts)
-        ? body.scripts
-            .slice(0, 24)
-            .filter((sc: any) => sc && typeof sc.id === 'string' && typeof sc.name === 'string' && Array.isArray(sc.stacks))
-            .map((sc: any) => ({
-              ...sc,
-              runContext: sc.runContext === 'client' ? 'client' : 'server',
-            }))
-        : [],
+      scripts: (() => {
+        if (!Array.isArray(body.scripts)) return [];
+        const MAX_NODES = 500;
+        const MAX_DEPTH = 12;
+        const sanitizeNode = (n: any, depth: number, counter: { count: number }): any => {
+          if (!n || typeof n !== 'object' || depth > MAX_DEPTH || counter.count >= MAX_NODES) return null;
+          if (typeof n.op !== 'string' || n.op.length > 48) return null;
+          counter.count++;
+          const fields: Record<string, string | number | boolean> = {};
+          if (n.fields && typeof n.fields === 'object') {
+            for (const [fk, fv] of Object.entries(n.fields).slice(0, 12)) {
+              if (typeof fv === 'number' && Number.isFinite(fv)) fields[fk.slice(0, 24)] = fv;
+              else if (typeof fv === 'boolean') fields[fk.slice(0, 24)] = fv;
+              else if (typeof fv === 'string') fields[fk.slice(0, 24)] = fv.slice(0, 160);
+            }
+          }
+          const out: Record<string, unknown> = {
+            id: typeof n.id === 'string' ? n.id.slice(0, 32) : `n-${counter.count}`,
+            op: n.op,
+            fields,
+          };
+          if (n.inputs && typeof n.inputs === 'object') {
+            const inputs: Record<string, unknown> = {};
+            for (const [ik, iv] of Object.entries(n.inputs).slice(0, 6)) {
+              const cn = sanitizeNode(iv, depth + 1, counter);
+              if (cn) inputs[ik.slice(0, 24)] = cn;
+            }
+            if (Object.keys(inputs).length > 0) out.inputs = inputs;
+          }
+          if (Array.isArray(n.body)) {
+            out.body = n.body.slice(0, 64).map((c: any) => sanitizeNode(c, depth + 1, counter)).filter(Boolean);
+          }
+          if (Array.isArray(n.elseBody)) {
+            out.elseBody = n.elseBody.slice(0, 64).map((c: any) => sanitizeNode(c, depth + 1, counter)).filter(Boolean);
+          }
+          return out;
+        };
+        return body.scripts
+          .slice(0, 24)
+          .filter((sc: any) => sc && typeof sc.id === 'string' && typeof sc.name === 'string' && Array.isArray(sc.stacks))
+          .map((sc: any) => {
+            const counter = { count: 0 };
+            return {
+              id: String(sc.id).slice(0, 32),
+              name: String(sc.name).slice(0, 48),
+              enabled: sc.enabled !== false,
+              runContext: sc.runContext === 'client' ? 'client' as const : 'server' as const,
+              ...(typeof sc.targetTag === 'string' ? { targetTag: sc.targetTag.slice(0, 32) } : {}),
+              stacks: sc.stacks
+                .slice(0, 16)
+                .filter((st: unknown) => Array.isArray(st))
+                .map((st: any[]) => st.slice(0, 64).map((n) => sanitizeNode(n, 0, counter)).filter(Boolean))
+                .filter((st: any[]) => st.length > 0),
+            };
+          });
+      })(),
       customSfx: Array.isArray(body.customSfx) ? body.customSfx.slice(0, 32) : [],
-      joints: Array.isArray(body.joints) ? body.joints.slice(0, 256) : [],
+      joints: (() => {
+        if (!Array.isArray(body.joints)) return [];
+        const maxB = packed.rows.length;
+        const validTypes = new Set(['weld', 'hinge', 'spring', 'rope']);
+        const vec3 = (v: unknown): [number, number, number] | undefined =>
+          Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === 'number' && Number.isFinite(n))
+            ? [Math.max(-500, Math.min(500, v[0])), Math.max(-500, Math.min(500, v[1])), Math.max(-500, Math.min(500, v[2]))]
+            : undefined;
+        return body.joints
+          .slice(0, 256)
+          .filter((j: any) => j && validTypes.has(j.type) && Number.isInteger(j.brickA) && Number.isInteger(j.brickB) && j.brickA >= 0 && j.brickA < maxB && j.brickB >= 0 && j.brickB < maxB)
+          .map((j: any) => ({
+            type: j.type as 'weld' | 'hinge' | 'spring' | 'rope',
+            brickA: j.brickA as number,
+            brickB: j.brickB as number,
+            ...(vec3(j.anchorA) ? { anchorA: vec3(j.anchorA) } : {}),
+            ...(vec3(j.anchorB) ? { anchorB: vec3(j.anchorB) } : {}),
+            ...(vec3(j.axis) ? { axis: vec3(j.axis) } : {}),
+            ...(typeof j.breakForce === 'number' && Number.isFinite(j.breakForce) ? { breakForce: Math.max(0, Math.min(100000, j.breakForce)) } : {}),
+            ...(typeof j.motorSpeed === 'number' && Number.isFinite(j.motorSpeed) ? { motorSpeed: Math.max(-50, Math.min(50, j.motorSpeed)) } : {}),
+            ...(typeof j.stiffness === 'number' && Number.isFinite(j.stiffness) ? { stiffness: Math.max(0, Math.min(5000, j.stiffness)) } : {}),
+            ...(typeof j.damping === 'number' && Number.isFinite(j.damping) ? { damping: Math.max(0, Math.min(500, j.damping)) } : {}),
+            ...(typeof j.restLength === 'number' && Number.isFinite(j.restLength) ? { restLength: Math.max(0.1, Math.min(200, j.restLength)) } : {}),
+          }));
+      })(),
       killPlaneY: typeof body.killPlaneY === 'number' && Number.isFinite(body.killPlaneY) ? Math.max(-256, Math.min(256, body.killPlaneY)) : -28,
       copyLocked: body.copyLocked === false ? false : true,
       thumbCamera: body.thumbCamera &&
@@ -620,7 +692,7 @@ export async function startServer(
     res.status(existing ? 200 : 201).json({ place: rec });
   });
 
-  app.post('/api/places/:id/visit', (req, res) => {
+  app.post('/api/places/:id/visit', rateLimit('visit', 20, 60_000), (req, res) => {
     const pid = req.params.id;
     const comm = repo.state.places[pid];
     if (comm) comm.visits++;
@@ -628,6 +700,9 @@ export async function startServer(
       const c = repo.state.officialCounters[pid] || { visits: 0, likes: 0, dislikes: 0, favorites: 0 };
       c.visits++;
       repo.state.officialCounters[pid] = c;
+    } else {
+      res.status(404).json({ error: 'Place not found.' });
+      return;
     }
     const user = authUser(req);
     if (user) {
@@ -638,13 +713,17 @@ export async function startServer(
     res.json({ ok: true });
   });
 
-  app.post('/api/places/:id/vote', (req, res) => {
+  app.post('/api/places/:id/vote', rateLimit('vote', 30, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to vote.' }); return; }
     const pid = req.params.id;
+    const comm = repo.state.places[pid];
+    if (!comm && !PLACE_BY_ID[pid as keyof typeof PLACE_BY_ID]) {
+      res.status(404).json({ error: 'Place not found.' });
+      return;
+    }
     const vote = req.body?.vote === 'down' ? 'down' : 'up';
     const prev = user.votes[pid];
-    const comm = repo.state.places[pid];
     const counter = comm || (repo.state.officialCounters[pid] ||= { visits: 0, likes: 0, dislikes: 0, favorites: 0 });
     if (prev === 'up') counter.likes = Math.max(0, counter.likes - 1);
     if (prev === 'down') counter.dislikes = Math.max(0, counter.dislikes - 1);
@@ -658,11 +737,15 @@ export async function startServer(
     res.json({ ok: true, vote: user.votes[pid] || null, likes: counter.likes, dislikes: counter.dislikes });
   });
 
-  app.post('/api/places/:id/favorite', (req, res) => {
+  app.post('/api/places/:id/favorite', rateLimit('fav', 30, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to favorite.' }); return; }
     const pid = req.params.id;
     const comm = repo.state.places[pid];
+    if (!comm && !PLACE_BY_ID[pid as keyof typeof PLACE_BY_ID]) {
+      res.status(404).json({ error: 'Place not found.' });
+      return;
+    }
     const counter = comm || (repo.state.officialCounters[pid] ||= { visits: 0, likes: 0, dislikes: 0, favorites: 0 });
     const idx = user.favorites.indexOf(pid);
     let favorited = false;

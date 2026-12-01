@@ -588,14 +588,16 @@ export class BloxGameEngine {
   }
 
   public sendChat(raw: string): void {
-    const text = raw.trim().slice(0, 140);
+    const text = raw.trim().slice(0, 120);
     if (!text) return;
     const s = this.net.localSlot;
-    this.world.pSpeech[s] = text;
-    this.world.pSpeechTimer[s] = 5.0;
-    this.hud.onChat({ id: this.chatMsgId++, sender: this.world.pNames[s], text });
+    if (this.net.role !== 'client') {
+      this.world.pSpeech[s] = text;
+      this.world.pSpeechTimer[s] = 5.0;
+      this.hud.onChat({ id: this.chatMsgId++, sender: this.world.pNames[s], text });
+      this.scriptRuntime.triggerChat(s, text);
+    }
     this.net.sendChat(text);
-    if (this.net.role !== 'client') this.scriptRuntime.triggerChat(s, text);
     this.opts.onSessionEvent?.({ type: 'chat' });
   }
 
@@ -609,6 +611,7 @@ export class BloxGameEngine {
     } else {
       this.world.pToolSlot[s] = slotNum;
     }
+    this.net.markLocalToolChanged();
     this.syncHudNow();
   }
 
@@ -1038,11 +1041,12 @@ export class BloxGameEngine {
         }
       }
     } else {
-      // Client-side prediction for local slot + 100ms snapshot interpolation for remote peers
+      // Client-side prediction for local slot ONLY + 100ms snapshot interpolation for remote peers
       if (this.scriptRuntime.mode !== 'client') {
         this.scriptRuntime.setMode('client');
+        this.scriptRuntime.triggerGameStart();
       }
-      stepWorld(this.world, dt, this.simCallbacks, true);
+      stepWorld(this.world, dt, this.simCallbacks, true, this.net.localSlot);
       this.scriptRuntime.tick(this.world, dt, this.simCallbacks);
       this.net.interp.sampleRemotePlayers(nowMs, this.net.localSlot, this.world);
     }
@@ -1388,6 +1392,9 @@ export class BloxGameEngine {
    * Exposes headless verification API on window.__BLOX__ (never visible in DOM UI).
    */
   private exposeAutomationAPI(): void {
+    // Security: do not expose teleport/explosion/stepSim cheat handles in production builds
+    const isDev = typeof import.meta !== 'undefined' && (import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV === true;
+    if (!isDev) return;
     const api = {
       startGame: () => this.startGame(),
       setPhase: (p: AppPhase) => this.setPhase(p),

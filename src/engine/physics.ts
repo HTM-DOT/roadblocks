@@ -1705,7 +1705,7 @@ export class WorldState {
  * Advances the entire authoritative simulation by fixed dt (e.g., 1/30s).
  * Strictly zero heap allocations inside this function.
  */
-export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isClient = false): void {
+export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isClient = false, localSlot = -1): void {
   world.simTime += dt;
   world.tick++;
   world.cameraTrauma = Math.max(0, world.cameraTrauma - dt * 1.8);
@@ -1799,7 +1799,13 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
     if (world.pLungeTimer[i] > 0) world.pLungeTimer[i] = Math.max(0, world.pLungeTimer[i] - dt);
     world.pSquashY[i] += (1.0 - world.pSquashY[i]) * Math.min(1, dt * 14);
 
+    // On online clients, ONLY predict the local player; remote players are driven strictly by SnapshotInterpolator!
+    if (isClient && localSlot >= 0 && i !== localSlot) {
+      continue;
+    }
+
     if (!world.pAlive[i]) {
+      if (isClient) continue;
       if (world.mode === MODE_DISASTER) {
         world.pRespawn[i] -= dt;
         if (world.pRespawn[i] <= 0) {
@@ -1839,8 +1845,10 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
     }
   }
 
-  // 4. Step projectiles
-  stepProjectiles(world, dt, cb);
+  // 4. Step projectiles (authoritative server/solo only; clients receive replicated projectiles via snapshots)
+  if (!isClient) {
+    stepProjectiles(world, dt, cb);
+  }
 
   // 5. Step rigid-body debris pool
   stepDebris(world, dt, cb, isClient);

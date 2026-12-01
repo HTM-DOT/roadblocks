@@ -128,6 +128,7 @@ export class PlatformClient {
   private activeRoomSession: { serverId: string; sessionToken: string } | null = null;
   private listeners = new Set<Listener>();
   private binaryHandler: BinaryHandler | null = null;
+  private pendingBinaryFrames: ArrayBuffer[] = [];
   private roomEventHandler: RoomEventHandler | null = null;
 
   constructor() {
@@ -413,23 +414,28 @@ export class PlatformClient {
         this.wsHeartbeatTimer = window.setInterval(() => {
           this.sendWsJson({ type: 'ping', ts: Date.now() });
         }, 10_000);
-        // Seamless mid-game room rejoin if socket dropped while playing!
-        if (this.activeRoomSession) {
-          this.sendWsJson({
-            type: 'rejoin_room',
-            serverId: this.activeRoomSession.serverId,
-            sessionToken: this.activeRoomSession.sessionToken,
-          });
-        }
       };
       ws.onmessage = (ev) => {
         if (ev.data instanceof ArrayBuffer) {
-          this.binaryHandler?.(ev.data);
+          if (this.binaryHandler) {
+            this.binaryHandler(ev.data);
+          } else if (this.pendingBinaryFrames.length < 32) {
+            this.pendingBinaryFrames.push(ev.data);
+          }
           return;
         }
         try {
           const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
-          if (msg.type === 'hello' || msg.type === 'rooms_update') {
+          if (msg.type === 'auth_ok') {
+            // Rejoin ONLY after server confirms auth so player rejoins authenticated (not as guest!)
+            if (this.activeRoomSession) {
+              this.sendWsJson({
+                type: 'rejoin_room',
+                serverId: this.activeRoomSession.serverId,
+                sessionToken: this.activeRoomSession.sessionToken,
+              });
+            }
+          } else if (msg.type === 'hello' || msg.type === 'rooms_update') {
             if (Array.isArray(msg.servers)) {
               this.wsServers = msg.servers as LiveWsServerInfo[];
               this.emit();
@@ -519,6 +525,12 @@ export class PlatformClient {
   public setRoomHandlers(onBinary: BinaryHandler | null, onEvent: RoomEventHandler | null): void {
     this.binaryHandler = onBinary;
     this.roomEventHandler = onEvent;
+    if (onBinary && this.pendingBinaryFrames.length > 0) {
+      const queued = this.pendingBinaryFrames.splice(0, this.pendingBinaryFrames.length);
+      for (const frame of queued) onBinary(frame);
+    } else if (!onBinary) {
+      this.pendingBinaryFrames.length = 0;
+    }
   }
 
   public async createOrJoinWsRoom(

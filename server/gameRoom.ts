@@ -8,6 +8,8 @@ import {
   stepRoundLogic,
   MAX_PLAYERS,
   MODE_HUB,
+  MODE_DISASTER,
+  DISASTER_PHASE_ACTIVE,
   MODE_TOOLS,
   BF_DYNAMIC,
   type SimCallbacks,
@@ -36,7 +38,15 @@ import {
   encodeScriptFxPacket,
   encodePongPacket,
 } from '../src/engine/netcode';
-import { AVATAR_BYTES, sanitizeAvatar, unpackAvatarBytes, type AvatarConfig } from '../src/engine/avatar';
+import {
+  AVATAR_BYTES,
+  HAT_DEFS,
+  FACE_DEFS,
+  TSHIRT_DEFS,
+  sanitizeAvatar,
+  unpackAvatarBytes,
+  type AvatarConfig,
+} from '../src/engine/avatar';
 import { PLACE_BY_ID, type PlaceId } from '../src/platform/places';
 import { unpackBricks } from './types';
 import type { RoadblocksRepository } from './db';
@@ -45,6 +55,8 @@ const FIXED_DT = 1 / 30;
 const TICK_MS = 33;
 const TEXT_DEC = new TextDecoder();
 const AMBIENT_KINDS = ['wind', 'rain', 'water', 'neon', 'cave'] as const;
+const SCRIPT_TIX_HOURLY_CAP = 50;
+const userHourlyScriptTix = new Map<string, { windowStart: number; earned: number }>();
 
 interface RoomPlayerState {
   clientId: string;
@@ -52,6 +64,7 @@ interface RoomPlayerState {
   userId: string | null;
   username: string;
   lastSeq: number;
+  lastInputMs: number;
   // Anti-exploit rate limit buckets
   inputWindowStart: number;
   inputCount: number;
@@ -117,7 +130,15 @@ export class ServerGameRoom {
         if (!p || !p.userId) return;
         const user = this.repo.findUserById(p.userId);
         if (!user) return;
+        const now = Date.now();
+        let rec = userHourlyScriptTix.get(p.userId);
+        if (!rec || now - rec.windowStart >= 3600_000) {
+          rec = { windowStart: now, earned: 0 };
+          userHourlyScriptTix.set(p.userId, rec);
+        }
         const safeAmt = Math.max(1, Math.min(10, Math.round(amount)));
+        if (rec.earned + safeAmt > SCRIPT_TIX_HOURLY_CAP) return;
+        rec.earned += safeAmt;
         user.tix += safeAmt;
         this.repo.scheduleSave();
       },
@@ -246,6 +267,40 @@ export class ServerGameRoom {
     });
   }
 
+  private resetPlayerSlot(slot: number): void {
+    this.world.inMoveX[slot] = 0;
+    this.world.inMoveZ[slot] = 0;
+    this.world.inButtons[slot] = 0;
+    this.world.inPrevButtons[slot] = 0;
+    this.world.pVelX[slot] = 0;
+    this.world.pVelY[slot] = 0;
+    this.world.pVelZ[slot] = 0;
+    this.world.pKos[slot] = 0;
+    this.world.pRoundKos[slot] = 0;
+    this.world.pWins[slot] = 0;
+    this.world.pEliminated[slot] = 0;
+    this.world.pCheckpoint[slot] = -1;
+    this.world.pSeatedBrick[slot] = -1;
+    this.world.pHasCustomTShirt[slot] = 0;
+    this.world.pToolSlot[slot] = 0;
+  }
+
+  private enforceOwnedAvatar(userId: string | null, raw: AvatarConfig): AvatarConfig {
+    const av = sanitizeAvatar(raw);
+    if (!userId) {
+      if ((HAT_DEFS[av.hat]?.costTix || 0) > 0) av.hat = 0;
+      if ((FACE_DEFS[av.face]?.costTix || 0) > 0) av.face = 0;
+      if ((TSHIRT_DEFS[av.tshirt]?.costTix || 0) > 0) av.tshirt = 0;
+      return av;
+    }
+    const user = this.repo.findUserById(userId);
+    if (!user) return av;
+    if (!user.ownedHats.includes(av.hat) && (HAT_DEFS[av.hat]?.costTix || 0) > 0) av.hat = user.avatar.hat;
+    if (!user.ownedFaces.includes(av.face) && (FACE_DEFS[av.face]?.costTix || 0) > 0) av.face = user.avatar.face;
+    if (!user.ownedTShirts.includes(av.tshirt) && (TSHIRT_DEFS[av.tshirt]?.costTix || 0) > 0) av.tshirt = user.avatar.tshirt;
+    return av;
+  }
+
   public addPlayer(
     clientId: string,
     slot: number,
@@ -256,14 +311,16 @@ export class ServerGameRoom {
   ): void {
     if (this.disposed || slot < 0 || slot >= MAX_PLAYERS) return;
     const safeName = (username || `Player ${slot + 1}`).slice(0, 20);
-    const safeAv = sanitizeAvatar(avatar);
+    const safeAv = this.enforceOwnedAvatar(userId, avatar);
     const now = Date.now();
+    this.resetPlayerSlot(slot);
     this.players.set(clientId, {
       clientId,
       slot,
       userId,
       username: safeName,
       lastSeq: 0,
+      lastInputMs: now,
       inputWindowStart: now,
       inputCount: 0,
       lastChatMs: 0,
@@ -281,7 +338,19 @@ export class ServerGameRoom {
     if (customTShirtPixels && customTShirtPixels.length === 256) {
       this.world.setPlayerCustomTShirt(slot, customTShirtPixels);
     }
-    this.world.spawnPlayerAtMapSpawn(slot, this.simCallbacks);
+    // Natural Disaster mode: spawn in elevated Lobby during intermission/recap or mid-disaster join
+    if (
+      this.world.mode === MODE_DISASTER &&
+      this.world.lobbySpawnCount > 0 &&
+      (this.world.roundPhase !== 'active' || this.world.disasterPhase === DISASTER_PHASE_ACTIVE)
+    ) {
+      this.world.spawnPlayerAtLobby(slot, this.simCallbacks);
+      if (this.world.roundPhase === 'active' && this.world.disasterPhase === DISASTER_PHASE_ACTIVE) {
+        this.world.pEliminated[slot] = 1;
+      }
+    } else {
+      this.world.spawnPlayerAtMapSpawn(slot, this.simCallbacks);
+    }
 
     this.sendWelcomeToClient(clientId, slot);
     this.transport.broadcastBinaryToRoom(Buffer.from(encodeAvatarPacket(slot, safeAv)));
@@ -320,7 +389,7 @@ export class ServerGameRoom {
       this.slotToClient.delete(p.slot);
       this.world.pConnected[p.slot] = 0;
       this.world.pAlive[p.slot] = 0;
-      this.world.pSeatedBrick[p.slot] = -1;
+      this.resetPlayerSlot(p.slot);
       this.transport.broadcastBinaryToRoom(Buffer.from(encodeChatPacket(p.slot, `${p.username} left the server.`)));
     }
   }
@@ -339,14 +408,10 @@ export class ServerGameRoom {
     const s = p.slot;
 
     if (kind === PKT_INPUT && buf.byteLength >= 24) {
-      // Anti-exploit rate limit: max 45 input packets / sec
-      if (now - p.inputWindowStart >= 1000) {
-        p.inputWindowStart = now;
-        p.inputCount = 0;
-      }
-      if (++p.inputCount > 45) return;
-
       const inp = decodeInputPacket(view);
+      // Drop stale out-of-order input packets (prevents pg_notify reordering from resurrecting old movement!)
+      if (p.lastSeq > 0 && inp.seq <= p.lastSeq && (p.lastSeq - inp.seq) < 0x80000000) return;
+
       // Reject NaN/Infinity and normalize movement vector to unit disk (blocks speedhack/flyhack!)
       let mx = Number.isFinite(inp.moveX) ? Math.max(-1, Math.min(1, inp.moveX)) : 0;
       let mz = Number.isFinite(inp.moveZ) ? Math.max(-1, Math.min(1, inp.moveZ)) : 0;
@@ -355,16 +420,27 @@ export class ServerGameRoom {
         mx /= mag;
         mz /= mag;
       }
+      const btns = inp.buttons & 0xff;
+      const isRelease = mx === 0 && mz === 0 && btns === 0;
+
+      // Anti-exploit rate limit: max 65 input packets/sec, NEVER drop key-release packets
+      if (now - p.inputWindowStart >= 1000) {
+        p.inputWindowStart = now;
+        p.inputCount = 0;
+      }
+      if (++p.inputCount > 65 && !isRelease) return;
+
       const yaw = Number.isFinite(inp.yaw) ? inp.yaw : this.world.inYaw[s];
       const pitch = Number.isFinite(inp.pitch) ? Math.max(-1.55, Math.min(1.55, inp.pitch)) : this.world.inPitch[s];
       const safeTool = Math.max(0, Math.min(this.allowedToolCount, inp.toolSlot));
 
       p.lastSeq = inp.seq;
+      p.lastInputMs = now;
       this.world.inMoveX[s] = mx;
       this.world.inMoveZ[s] = mz;
       this.world.inYaw[s] = yaw;
       this.world.inPitch[s] = pitch;
-      this.world.inButtons[s] = inp.buttons & 0xff;
+      this.world.inButtons[s] = btns;
       this.world.pToolSlot[s] = safeTool;
       return;
     }
@@ -421,7 +497,7 @@ export class ServerGameRoom {
     if (kind === PKT_AVATAR && buf.byteLength >= 2 + AVATAR_BYTES) {
       if (now - p.lastAvatarMs < 1000) return;
       p.lastAvatarMs = now;
-      const av = sanitizeAvatar(unpackAvatarBytes(buf, 2));
+      const av = this.enforceOwnedAvatar(p.userId, unpackAvatarBytes(buf, 2));
       this.world.setPlayerAvatar(s, av);
       this.transport.broadcastBinaryToRoom(Buffer.from(encodeAvatarPacket(s, av)));
       return;
@@ -430,9 +506,14 @@ export class ServerGameRoom {
     if (kind === PKT_CUSTOM_TSHIRT && buf.byteLength >= 258) {
       if (now - p.lastAvatarMs < 1000) return;
       p.lastAvatarMs = now;
-      const px = buf.subarray(2, 258);
-      this.world.setPlayerCustomTShirt(s, px);
-      this.transport.broadcastBinaryToRoom(Buffer.from(encodeCustomTShirtPacket(s, px)));
+      // Only allow custom T-shirt pixels from verified user's equipped custom catalog item
+      if (p.userId) {
+        const user = this.repo.findUserById(p.userId);
+        const item = user?.customTShirtId ? this.repo.state.customCatalog[user.customTShirtId] : null;
+        if (!item || !Array.isArray(item.pixels16) || item.pixels16.length !== 256) return;
+        this.world.setPlayerCustomTShirt(s, item.pixels16);
+        this.transport.broadcastBinaryToRoom(Buffer.from(encodeCustomTShirtPacket(s, item.pixels16)));
+      }
       return;
     }
 
@@ -443,6 +524,16 @@ export class ServerGameRoom {
 
   public stepServerTick(): void {
     if (this.disposed || this.players.size === 0) return;
+
+    // Decay stale inputs if a player stops sending packets for >350ms (prevents runaway ghost movement!)
+    const now = Date.now();
+    for (const p of this.players.values()) {
+      if (now - p.lastInputMs > 350) {
+        this.world.inMoveX[p.slot] = 0;
+        this.world.inMoveZ[p.slot] = 0;
+        this.world.inButtons[p.slot] = 0;
+      }
+    }
 
     stepWorld(this.world, FIXED_DT, this.simCallbacks);
     this.scriptRuntime.tick(this.world, FIXED_DT, this.simCallbacks);
@@ -468,12 +559,16 @@ export class ServerGameRoom {
       }
     }
 
-    // Broadcast snapshots at 20 Hz (2 out of every 3 ticks) with per-player ackSeq!
+    // Broadcast snapshots at 20 Hz (2 out of every 3 ticks):
+    // Encode ONCE per tick (so bChangedCursor / bDynCursor never split across players),
+    // then patch only the 4-byte ackSeq at byte offset 8 per player!
     this.tickCounter++;
     if (this.tickCounter % 3 !== 0) {
+      const baseSnap = Buffer.from(encodeSnapshotPacket(this.world, 0));
       for (const p of this.players.values()) {
-        const snap = encodeSnapshotPacket(this.world, p.lastSeq);
-        this.transport.sendBinaryToClient(p.clientId, Buffer.from(snap));
+        const pkt = Buffer.from(baseSnap);
+        pkt.writeUInt32LE(p.lastSeq >>> 0, 8);
+        this.transport.sendBinaryToClient(p.clientId, pkt);
       }
     }
   }

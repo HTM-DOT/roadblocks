@@ -15,6 +15,8 @@ import {
   encodeInputPacket,
   encodeRemoteEventPacket,
   encodePingPacket,
+  encodeSnapshotPacket,
+  applySnapshotPacket,
   PKT_PONG,
   PKT_REMOTE_EVENT,
   PKT_WELCOME,
@@ -213,4 +215,64 @@ test('FilteringEnabled Sandbox: client mode BlockScriptRuntime blocks all server
   assert.equal(awarded, 0, 'Client script must NOT award Tix');
   assert.equal(w.bPosX[b], 0, 'Client script must NOT move authoritative bricks');
   assert.equal(banner, 'UI Allowed', 'Client script MUST still allow local UI opcodes');
+});
+
+test('Critic Online Movement Regressions: out-of-order input drop, key-release priority, slot reset, and zero post-stop slide', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-crit-mv-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  const repo = await RoadblocksRepository.init();
+  try {
+    const room = new ServerGameRoom(
+      'wsrv-mv',
+      'crossroads',
+      repo,
+      { sendBinaryToClient: () => {}, broadcastBinaryToRoom: () => {} },
+      false
+    );
+    room.addPlayer('pA', 0, null, 'Alpha', defaultAvatar());
+
+    // 1. Send burst of 70 moving packets (seq 1..70), then seq 71 key-release (0,0,0) -> key-release MUST NOT be dropped!
+    for (let seq = 1; seq <= 70; seq++) {
+      room.handleClientBinary('pA', encodeInputPacket(seq, 1, 0, 0, 0, 0, 0));
+    }
+    room.handleClientBinary('pA', encodeInputPacket(71, 0, 0, 0, 0, 0, 0));
+    assert.equal(room.world.inMoveX[0], 0, 'Key-release packet must NEVER be dropped by input rate limiter');
+
+    // 2. Stale out-of-order moving packet (seq 65 < lastSeq 71) MUST be ignored
+    room.handleClientBinary('pA', encodeInputPacket(65, 1, 0, 0, 0, 0, 0));
+    assert.equal(room.world.inMoveX[0], 0, 'Out-of-order stale input packet must NOT make player walk on their own');
+
+    // 3. Player A disconnects while moving; Player B joins slot 0 -> inputs must be cleanly zeroed!
+    room.handleClientBinary('pA', encodeInputPacket(72, 1, 1, 0, 0, 1, 0));
+    room.removePlayer('pA');
+    room.addPlayer('pB', 0, null, 'Beta', defaultAvatar());
+    assert.equal(room.world.inMoveX[0], 0, 'Reused slot must have zeroed inMoveX');
+    assert.equal(room.world.inMoveZ[0], 0, 'Reused slot must have zeroed inMoveZ');
+    assert.equal(room.world.inButtons[0], 0, 'Reused slot must have zeroed inButtons');
+
+    // 4. Client reconciliation: stopped player at (10, 2, 0) receiving lagged server velocity vx=16 must NOT be pulled forward!
+    const srv = new WorldState();
+    srv.resetPools();
+    srv.pConnected[0] = 1; srv.pAlive[0] = 1;
+    srv.pPosX[0] = 10; srv.pPosY[0] = 2; srv.pPosZ[0] = 0;
+    srv.pVelX[0] = 16; srv.pVelY[0] = 0; srv.pVelZ[0] = 0;
+    const snap = encodeSnapshotPacket(srv, 10);
+
+    const cli = new WorldState();
+    cli.resetPools();
+    cli.pConnected[0] = 1; cli.pAlive[0] = 1;
+    cli.pPosX[0] = 10; cli.pPosY[0] = 2; cli.pPosZ[0] = 0;
+    cli.inMoveX[0] = 0; cli.inMoveZ[0] = 0; // stopped!
+    applySnapshotPacket(new DataView(snap.buffer, snap.byteOffset, snap.byteLength), cli, 0);
+    assert.equal(cli.pPosX[0], 10, 'Stopped local player must NOT be pulled forward by lagged server velocity lead');
+
+    room.dispose();
+  } finally {
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
 });

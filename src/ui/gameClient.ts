@@ -200,7 +200,7 @@ export class InPageGameClient implements HudBridge {
 
     const prof = store.get();
     const officialPlace = PLACE_BY_ID[req.placeId as PlaceId];
-    const botCount = (req.mode.startsWith('join') || req.mode === 'ws-join') ? 0 : (req.botCount ?? officialPlace?.defaultBots ?? 3);
+    const botCount = (req.mode.startsWith('join') || req.mode === 'ws-join' || req.mode === 'ws-host') ? 0 : (req.botCount ?? officialPlace?.defaultBots ?? 3);
 
     this.engine = new BloxGameEngine(this.canvas, this, {
       initialMode: officialPlace ? officialPlace.mode : 0,

@@ -8,7 +8,8 @@ import crypto from 'node:crypto';
 import { Pool, Client as PgClient } from 'pg';
 import type { RoadblocksRepository } from './db';
 import type { LiveWsServerInfo } from './types';
-import { defaultAvatar, type AvatarConfig } from '../src/engine/avatar';
+import { defaultAvatar, sanitizeAvatar, type AvatarConfig } from '../src/engine/avatar';
+import { PLACE_BY_ID, type PlaceId } from '../src/platform/places';
 import { ServerGameRoom } from './gameRoom';
 
 interface WsClient {
@@ -21,6 +22,9 @@ interface WsClient {
   roomId: string | null;
   slot: number;
   lastPingMs: number;
+  lastCreateRoomMs?: number;
+  ctrlWindowStart?: number;
+  ctrlCount?: number;
 }
 
 interface SharedMember {
@@ -52,6 +56,7 @@ type BusMessage =
   | { kind: 'bin_to_room'; from: string; seq?: number; roomId: string; senderClientId: string; b64: string }
   | { kind: 'room_join'; from: string; seq?: number; roomId: string; member: SharedMember }
   | { kind: 'room_leave'; from: string; seq?: number; roomId: string; clientId: string }
+  | { kind: 'room_dispose'; from: string; seq?: number; roomId: string }
   | { kind: 'json'; from: string; seq?: number; toClientId?: string; toUserId?: string; data: unknown };
 
 export const RELAY_FROM_CLIENT = 0xfe;
@@ -82,7 +87,7 @@ export class WsRoomHub {
   constructor(httpServer: HttpServer | null, repo: RoadblocksRepository) {
     this.repo = repo;
     if (httpServer) {
-      this.wss = new WebSocketServer({ server: httpServer, path: '/ws' });
+      this.wss = new WebSocketServer({ server: httpServer, path: '/ws', maxPayload: 64 * 1024 });
       this.wss.on('connection', (ws) => this.handleConnection(ws));
     }
     const dbUrl = process.env.DATABASE_URL?.trim();
@@ -258,6 +263,8 @@ export class WsRoomHub {
     }
 
     if (msg.kind === 'room_join') {
+      const r = this.rooms.get(msg.roomId);
+      if (r) r.members[msg.member.id] = msg.member;
       const gr = this.gameRooms.get(msg.roomId);
       if (gr) {
         const m = msg.member;
@@ -267,10 +274,22 @@ export class WsRoomHub {
     }
 
     if (msg.kind === 'room_leave') {
+      const r = this.rooms.get(msg.roomId);
+      if (r) delete r.members[msg.clientId];
       const gr = this.gameRooms.get(msg.roomId);
       if (gr) {
         gr.removePlayer(msg.clientId);
       }
+      return;
+    }
+
+    if (msg.kind === 'room_dispose') {
+      const gr = this.gameRooms.get(msg.roomId);
+      if (gr) {
+        gr.dispose();
+        this.gameRooms.delete(msg.roomId);
+      }
+      this.rooms.delete(msg.roomId);
       return;
     }
 
@@ -428,7 +447,42 @@ export class WsRoomHub {
     };
   }
 
+  private getTokenSecret(): string {
+    return process.env.SESSION_SECRET || process.env.OFFICIAL_ADMIN_PASSWORD || 'roadblocks-room-hmac-v1';
+  }
+
+  private signRoomToken(serverId: string, slot: number, userId: string | null): string {
+    const exp = Date.now() + 24 * 60 * 60 * 1000;
+    const payload = Buffer.from(JSON.stringify({ s: serverId, l: slot, u: userId || '', e: exp })).toString('base64url');
+    const sig = crypto.createHmac('sha256', this.getTokenSecret()).update(payload).digest('base64url');
+    return `${payload}.${sig}`;
+  }
+
+  private verifyRoomToken(token: string, expectedServerId: string): { slot: number; userId: string } | null {
+    const parts = token.split('.');
+    if (parts.length !== 2) return null;
+    const [payload, sig] = parts;
+    const expected = crypto.createHmac('sha256', this.getTokenSecret()).update(payload).digest('base64url');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    try {
+      const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { s: string; l: number; u: string; e: number };
+      if (data.s !== expectedServerId || Date.now() > data.e) return null;
+      return { slot: data.l, userId: data.u };
+    } catch {
+      return null;
+    }
+  }
+
   private async handleControlMessage(client: WsClient, raw: string): Promise<void> {
+    const now = Date.now();
+    if (!client.ctrlWindowStart || now - client.ctrlWindowStart >= 1000) {
+      client.ctrlWindowStart = now;
+      client.ctrlCount = 0;
+    }
+    if (++(client.ctrlCount!) > 30) return;
+
     let msg: Record<string, unknown>;
     try {
       msg = JSON.parse(raw) as Record<string, unknown>;
@@ -437,7 +491,7 @@ export class WsRoomHub {
     }
 
     const type = String(msg.type || '');
-    client.lastPingMs = Date.now();
+    client.lastPingMs = now;
     if (type === 'ping') {
       this.sendJson(client.ws, { type: 'pong', ts: msg.ts });
       return;
@@ -461,21 +515,22 @@ export class WsRoomHub {
           client.username = msg.username.trim().slice(0, 18);
         }
         if (msg.avatar && typeof msg.avatar === 'object') {
-          client.avatar = msg.avatar as AvatarConfig;
+          client.avatar = sanitizeAvatar(msg.avatar as AvatarConfig);
         }
       }
       await this.refreshRoomsFromDb();
       this.broadcastPresence();
+      this.sendJson(client.ws, { type: 'auth_ok', userId: client.userId });
       this.sendJson(client.ws, { type: 'rooms_update', servers: this.getPublicServers() });
       return;
     }
 
     if (type === 'avatar_update') {
       if (msg.avatar && typeof msg.avatar === 'object') {
-        client.avatar = msg.avatar as AvatarConfig;
+        client.avatar = sanitizeAvatar(msg.avatar as AvatarConfig);
       }
-      if (Array.isArray(msg.customTShirtPixels)) {
-        client.customTShirtPixels = msg.customTShirtPixels as number[];
+      if (Array.isArray(msg.customTShirtPixels) && msg.customTShirtPixels.length === 256) {
+        client.customTShirtPixels = msg.customTShirtPixels.map((v) => Math.max(0, Math.min(24, Math.floor(Number(v) || 0))));
       } else if (msg.customTShirtPixels === null) {
         client.customTShirtPixels = null;
       }
@@ -491,14 +546,22 @@ export class WsRoomHub {
     }
 
     if (type === 'create_room') {
+      if (client.lastCreateRoomMs && now - client.lastCreateRoomMs < 4000) {
+        this.sendJson(client.ws, { type: 'room_error', error: 'Please wait a few seconds before creating another server.' });
+        return;
+      }
+      client.lastCreateRoomMs = now;
       await this.leaveRoom(client);
       const placeId = String(msg.placeId || 'crossroads').slice(0, 48);
+      if (!PLACE_BY_ID[placeId as PlaceId] && !this.repo.state.places[placeId]) {
+        await this.repo.reloadFromBackend();
+      }
       const placeTitle = String(msg.placeTitle || placeId).slice(0, 48);
       const serverName = String(msg.serverName || `${client.username}'s ${placeTitle}`).slice(0, 48);
       const maxPlayers = Math.min(8, Math.max(2, Number(msg.maxPlayers) || 8));
       const isPrivate = Boolean(msg.isPrivate);
       const serverId = 'wsrv-' + crypto.randomBytes(4).toString('hex');
-      const sessionToken = crypto.randomBytes(12).toString('hex');
+      const sessionToken = this.signRoomToken(serverId, 0, client.userId);
 
       client.roomId = serverId;
       client.slot = 0;
@@ -573,7 +636,7 @@ export class WsRoomHub {
         this.sendJson(client.ws, { type: 'room_error', error: 'No free player slots.' });
         return;
       }
-      const sessionToken = crypto.randomBytes(12).toString('hex');
+      const sessionToken = this.signRoomToken(room.serverId, freeSlot, client.userId);
       client.roomId = room.serverId;
       client.slot = freeSlot;
       const member = this.toSharedMember(client);
@@ -615,17 +678,26 @@ export class WsRoomHub {
     }
 
     if (type === 'rejoin_room') {
+      await this.leaveRoom(client);
       const serverId = String(msg.serverId || '');
       const tok = String(msg.sessionToken || '');
+      const verified = this.verifyRoomToken(tok, serverId);
+      if (!verified) {
+        this.sendJson(client.ws, { type: 'room_error', error: 'Invalid or expired reconnect token.' });
+        return;
+      }
       const room = await this.loadSingleRoomFromDb(serverId);
       if (!room) {
         this.sendJson(client.ws, { type: 'room_error', error: 'Room ended while disconnected.' });
         return;
       }
-      const saved = this.sessionTokens.get(tok);
       const memberList = Object.values(room.members);
+      if (memberList.length >= room.maxPlayers) {
+        this.sendJson(client.ws, { type: 'room_error', error: 'Server is full.' });
+        return;
+      }
       const usedSlots = new Set(memberList.map((m) => m.slot));
-      let slot = saved && saved.serverId === serverId && !usedSlots.has(saved.slot) ? saved.slot : -1;
+      let slot = verified.slot >= 0 && verified.slot < 8 && !usedSlots.has(verified.slot) ? verified.slot : -1;
       if (slot < 0) {
         for (let s = 0; s < 8; s++) {
           if (!usedSlots.has(s)) { slot = s; break; }
@@ -808,6 +880,8 @@ export class WsRoomHub {
       if (localGameRoom) {
         localGameRoom.dispose();
         this.gameRooms.delete(room.serverId);
+      } else if (room.hostClientId === 'server') {
+        this.publishBus({ kind: 'room_dispose', from: this.isolateId, roomId: room.serverId });
       }
       this.rooms.delete(room.serverId);
       await this.deleteRoomFromDb(room.serverId);
