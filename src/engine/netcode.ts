@@ -615,7 +615,9 @@ export function applySnapshotPacket(
   localSlot: number,
   onModeChange?: (newMode: number, disaster: number, mapId: number, roundId: number) => void,
   forceSnapLocal = false,
-  preserveLocalTool = false
+  preserveLocalTool = false,
+  histPos?: readonly [number, number, number] | null,
+  appliedCorrOut?: [number, number, number]
 ): number {
   let o = 1;
   const mode = view.getUint8(o++);
@@ -708,30 +710,71 @@ export function applySnapshotPacket(
     world.pLungeTimer[slot] = lunge;
 
     if (slot === localSlot) {
-      // Latency-compensated client reconciliation without post-stop sliding:
-      // Only apply velocity lead when the local player is actively pressing movement keys!
-      const isMovingLocal = Math.hypot(world.inMoveX[slot], world.inMoveZ[slot]) > 0.05;
-      const targetPx = isMovingLocal ? px + vx * 0.14 : px;
-      const targetPz = isMovingLocal ? pz + vz * 0.14 : pz;
-      const errXZ = Math.hypot(targetPx - world.pPosX[slot], targetPz - world.pPosZ[slot]);
-      const errY = Math.abs(py - world.pPosY[slot]);
-      const err = Math.hypot(errXZ, errY);
-      if (forceSnapLocal || !wasAlive || !world.pAlive[slot] || err > 12.0) {
+      if (appliedCorrOut) { appliedCorrOut[0] = 0; appliedCorrOut[1] = 0; appliedCorrOut[2] = 0; }
+      if (forceSnapLocal || !wasAlive || !world.pAlive[slot]) {
         world.pPosX[slot] = px;
         world.pPosY[slot] = py;
         world.pPosZ[slot] = pz;
         world.pVelX[slot] = vx;
         world.pVelY[slot] = vy;
         world.pVelZ[slot] = vz;
-      } else {
-        const deadbandXZ = isMovingLocal ? 0.5 : 0.15;
-        if (errXZ > deadbandXZ) {
-          const blend = isMovingLocal ? 0.08 : 0.18;
-          world.pPosX[slot] += (targetPx - world.pPosX[slot]) * blend;
-          world.pPosZ[slot] += (targetPz - world.pPosZ[slot]) * blend;
+      } else if (histPos) {
+        // Exact ackSeq historical comparison (Valve/Roblox style):
+        // Compare server(ackSeq) against client's OWN predicted position at ackSeq.
+        // Zero jump yanking & zero post-stop skating even at 250ms+ RTT!
+        const dx = px - histPos[0];
+        const dy = py - histPos[1];
+        const dz = pz - histPos[2];
+        const errXZ = Math.hypot(dx, dz);
+        const errY = Math.abs(dy);
+        const err = Math.hypot(errXZ, errY);
+        if (err > 8.0) {
+          world.pPosX[slot] = px;
+          world.pPosY[slot] = py;
+          world.pPosZ[slot] = pz;
+          world.pVelX[slot] = vx;
+          world.pVelY[slot] = vy;
+          world.pVelZ[slot] = vz;
+          if (appliedCorrOut) { appliedCorrOut[0] = NaN; } // signal hard snap to clear history
+        } else {
+          let cx = 0, cy = 0, cz = 0;
+          if (errXZ > 0.35) {
+            cx = dx * 0.22;
+            cz = dz * 0.22;
+            world.pPosX[slot] += cx;
+            world.pPosZ[slot] += cz;
+          }
+          if (errY > 0.45) {
+            cy = dy * 0.22;
+            world.pPosY[slot] += cy;
+          }
+          if (appliedCorrOut) { appliedCorrOut[0] = cx; appliedCorrOut[1] = cy; appliedCorrOut[2] = cz; }
         }
-        if (errY > 0.35) {
-          world.pPosY[slot] += (py - world.pPosY[slot]) * 0.16;
+      } else {
+        // Fallback when no ackSeq history entry exists (e.g., direct unit test or very high latency >2s)
+        const isMovingLocal = Math.hypot(world.inMoveX[slot], world.inMoveZ[slot]) > 0.05;
+        const targetPx = isMovingLocal ? px + vx * 0.14 : px;
+        const targetPz = isMovingLocal ? pz + vz * 0.14 : pz;
+        const errXZ = Math.hypot(targetPx - world.pPosX[slot], targetPz - world.pPosZ[slot]);
+        const errY = Math.abs(py - world.pPosY[slot]);
+        const err = Math.hypot(errXZ, errY);
+        if (err > 12.0) {
+          world.pPosX[slot] = px;
+          world.pPosY[slot] = py;
+          world.pPosZ[slot] = pz;
+          world.pVelX[slot] = vx;
+          world.pVelY[slot] = vy;
+          world.pVelZ[slot] = vz;
+        } else {
+          const deadbandXZ = isMovingLocal ? 0.5 : 0.15;
+          if (errXZ > deadbandXZ) {
+            const blend = isMovingLocal ? 0.08 : 0.18;
+            world.pPosX[slot] += (targetPx - world.pPosX[slot]) * blend;
+            world.pPosZ[slot] += (targetPz - world.pPosZ[slot]) * blend;
+          }
+          if (errY > 0.55) {
+            world.pPosY[slot] += (py - world.pPosY[slot]) * 0.14;
+          }
         }
       }
     } else {
@@ -972,6 +1015,13 @@ export class NetworkManager {
   private localNeedsSnap = false;
   private lastToolChangeSeq = 0;
   private lastSnapSimTime = -1;
+  // 64-entry zero-allocation prediction history ring buffer keyed by inputSeq
+  private readonly predSeq = new Uint32Array(64);
+  private readonly predX = new Float32Array(64);
+  private readonly predY = new Float32Array(64);
+  private readonly predZ = new Float32Array(64);
+  private readonly predHistScratch: [number, number, number] = [0, 0, 0];
+  private readonly appliedCorrScratch: [number, number, number] = [0, 0, 0];
   private clientJoinName = 'Player2';
   private clientJoinPreset = 1;
   private clientJoinAvatar: AvatarConfig = defaultAvatar();
@@ -1716,6 +1766,7 @@ export class NetworkManager {
       }
       this.clientWelcomed = true;
       this.localNeedsSnap = true;
+      this.predSeq.fill(0);
       this.lastSnapSimTime = -1;
       this.setStatus(`Connected (Slot #${this.localSlot + 1})`);
       this.cb.onRoundSync(mode, disaster, '', mapId, roundId);
@@ -1727,17 +1778,48 @@ export class NetworkManager {
       this.lastSnapSimTime = snapTick;
       const ackSeq = view.byteLength >= 12 ? view.getUint32(8, true) : 0;
       const preserveTool = this.lastToolChangeSeq > 0 && ackSeq < this.lastToolChangeSeq;
+      let histPos: [number, number, number] | null = null;
+      if (ackSeq > 0) {
+        const hi = ackSeq & 63;
+        if (this.predSeq[hi] === ackSeq) {
+          this.predHistScratch[0] = this.predX[hi];
+          this.predHistScratch[1] = this.predY[hi];
+          this.predHistScratch[2] = this.predZ[hi];
+          histPos = this.predHistScratch;
+        }
+      }
+      this.appliedCorrScratch[0] = 0;
+      this.appliedCorrScratch[1] = 0;
+      this.appliedCorrScratch[2] = 0;
       applySnapshotPacket(
         view,
         this.world,
         this.localSlot,
         (m, d, mapId, roundId) => {
           this.localNeedsSnap = true;
+          this.predSeq.fill(0);
           this.cb.onRoundSync(m, d, '', mapId, roundId);
         },
         this.localNeedsSnap,
-        preserveTool
+        preserveTool,
+        histPos,
+        this.appliedCorrScratch
       );
+      if (Number.isNaN(this.appliedCorrScratch[0])) {
+        this.predSeq.fill(0);
+      } else if (histPos && (this.appliedCorrScratch[0] !== 0 || this.appliedCorrScratch[1] !== 0 || this.appliedCorrScratch[2] !== 0)) {
+        // Shift all newer history entries by the applied correction so we never double-correct
+        const cx = this.appliedCorrScratch[0];
+        const cy = this.appliedCorrScratch[1];
+        const cz = this.appliedCorrScratch[2];
+        for (let k = 0; k < 64; k++) {
+          if (this.predSeq[k] >= ackSeq) {
+            this.predX[k] += cx;
+            this.predY[k] += cy;
+            this.predZ[k] += cz;
+          }
+        }
+      }
       this.localNeedsSnap = false;
       const now = performance.now();
       this.interp.pushSnapshot(now, this.world);
@@ -1897,8 +1979,15 @@ export class NetworkManager {
         // Do NOT send PKT_INPUT before PKT_WELCOME assigns our authoritative slot & spawn!
       } else {
         const s = this.localSlot;
+        const seq = ++this.inputSeq;
+        // Record predicted local position for this exact input sequence (ackSeq reconciliation)
+        const hi = seq & 63;
+        this.predSeq[hi] = seq;
+        this.predX[hi] = this.world.pPosX[s];
+        this.predY[hi] = this.world.pPosY[s];
+        this.predZ[hi] = this.world.pPosZ[s];
         const pkt = encodeInputPacket(
-          ++this.inputSeq,
+          seq,
           this.world.inMoveX[s],
           this.world.inMoveZ[s],
           this.world.inYaw[s],

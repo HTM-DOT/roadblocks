@@ -65,6 +65,7 @@ interface RoomPlayerState {
   username: string;
   lastSeq: number;
   lastInputMs: number;
+  pendingButtons: number; // latches transient taps (BTN_JUMP/USE/LUNGE/INTERACT) across jitter bursts
   // Anti-exploit rate limit buckets
   inputWindowStart: number;
   inputCount: number;
@@ -92,6 +93,8 @@ export class ServerGameRoom {
   private rapierBackend: RapierPhysicsBackend | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private tickCounter = 0;
+  private lastWallMs = 0;
+  private simAccum = 0;
   private disposed = false;
   private allowedToolCount = 3;
 
@@ -215,7 +218,8 @@ export class ServerGameRoom {
     this.loadPlaceWorld();
 
     if (autoStartLoop) {
-      this.tickTimer = setInterval(() => this.stepServerTick(), TICK_MS);
+      this.lastWallMs = performance.now();
+      this.tickTimer = setInterval(() => this.stepWallClock(), 16);
       this.tickTimer.unref?.();
     }
   }
@@ -321,6 +325,7 @@ export class ServerGameRoom {
       username: safeName,
       lastSeq: 0,
       lastInputMs: now,
+      pendingButtons: 0,
       inputWindowStart: now,
       inputCount: 0,
       lastChatMs: 0,
@@ -436,11 +441,12 @@ export class ServerGameRoom {
 
       p.lastSeq = inp.seq;
       p.lastInputMs = now;
+      p.pendingButtons |= btns;
       this.world.inMoveX[s] = mx;
       this.world.inMoveZ[s] = mz;
       this.world.inYaw[s] = yaw;
       this.world.inPitch[s] = pitch;
-      this.world.inButtons[s] = btns;
+      this.world.inButtons[s] = btns | p.pendingButtons;
       this.world.pToolSlot[s] = safeTool;
       return;
     }
@@ -522,20 +528,45 @@ export class ServerGameRoom {
     }
   }
 
+  private stepWallClock(): void {
+    if (this.disposed) return;
+    const now = performance.now();
+    const dt = Math.min(0.1, Math.max(0, (now - this.lastWallMs) / 1000));
+    this.lastWallMs = now;
+    if (this.players.size === 0) {
+      this.simAccum = 0;
+      return;
+    }
+    this.simAccum += dt;
+    let steps = 0;
+    while (this.simAccum >= FIXED_DT && steps < 3) {
+      this.stepServerTick();
+      this.simAccum -= FIXED_DT;
+      steps++;
+    }
+  }
+
   public stepServerTick(): void {
     if (this.disposed || this.players.size === 0) return;
 
-    // Decay stale inputs if a player stops sending packets for >350ms (prevents runaway ghost movement!)
+    // Decay stale inputs if a player stops sending packets for >350ms, and apply latched button taps
     const now = Date.now();
     for (const p of this.players.values()) {
       if (now - p.lastInputMs > 350) {
         this.world.inMoveX[p.slot] = 0;
         this.world.inMoveZ[p.slot] = 0;
         this.world.inButtons[p.slot] = 0;
+        p.pendingButtons = 0;
+      } else if (p.pendingButtons) {
+        this.world.inButtons[p.slot] |= p.pendingButtons;
       }
     }
 
     stepWorld(this.world, FIXED_DT, this.simCallbacks);
+    // Clear latched transient buttons after they have been consumed by stepWorld
+    for (const p of this.players.values()) {
+      p.pendingButtons = 0;
+    }
     this.scriptRuntime.tick(this.world, FIXED_DT, this.simCallbacks);
 
     // Run official round logic (Obby/SFOTH/Doomspire/Disaster/Spleef)

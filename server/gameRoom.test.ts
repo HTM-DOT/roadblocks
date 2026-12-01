@@ -21,7 +21,7 @@ import {
   PKT_REMOTE_EVENT,
   PKT_WELCOME,
 } from '../src/engine/netcode';
-import { WorldState, BF_SOLID } from '../src/engine/physics';
+import { WorldState, BF_SOLID, BTN_JUMP } from '../src/engine/physics';
 import { BlockScriptRuntime } from '../src/engine/scriptRuntime';
 import { defaultAvatar } from '../src/engine/avatar';
 
@@ -268,6 +268,36 @@ test('Critic Online Movement Regressions: out-of-order input drop, key-release p
     cli.inMoveX[0] = 0; cli.inMoveZ[0] = 0; // stopped!
     applySnapshotPacket(new DataView(snap.buffer, snap.byteOffset, snap.byteLength), cli, 0);
     assert.equal(cli.pPosX[0], 10, 'Stopped local player must NOT be pulled forward by lagged server velocity lead');
+
+    // 5. Latched BTN_JUMP: seq=1 (BTN_JUMP) + seq=2 (buttons=0) arriving in same server tick must NOT lose the jump!
+    // Settle Beta on ground first
+    for (let t = 0; t < 20; t++) room.stepServerTick();
+    const preJumpY = room.world.pPosY[0];
+    room.handleClientBinary('pB', encodeInputPacket(1, 0, 0, 0, 0, BTN_JUMP, 0));
+    room.handleClientBinary('pB', encodeInputPacket(2, 0, 0, 0, 0, 0, 0));
+    room.stepServerTick();
+    assert.ok(room.world.pVelY[0] > 10 && room.world.pPosY[0] > preJumpY, 'ServerGameRoom must latch BTN_JUMP across coalesced packets');
+
+    // 6. ackSeq historical reconciliation at 200ms RTT:
+    // Client is mid-air at (5.0, 6.0, 0) while receiving delayed snapshot for ackSeq=6 where both server & client were at (2.5, 1.0, 0)
+    srv.pPosX[0] = 2.5; srv.pPosY[0] = 1.0; srv.pPosZ[0] = 0;
+    srv.pVelX[0] = 16; srv.pVelY[0] = 0; srv.pVelZ[0] = 0;
+    const delayedSnap = encodeSnapshotPacket(srv, 6);
+    cli.pPosX[0] = 5.0; cli.pPosY[0] = 6.0; cli.pPosZ[0] = 0;
+    const corr: [number, number, number] = [0, 0, 0];
+    applySnapshotPacket(
+      new DataView(delayedSnap.buffer, delayedSnap.byteOffset, delayedSnap.byteLength),
+      cli,
+      0,
+      undefined,
+      false,
+      false,
+      [2.5, 1.0, 0],
+      corr
+    );
+    assert.equal(cli.pPosX[0], 5.0, 'Delayed snapshot matching ackSeq history must NOT pull stopped client backward');
+    assert.equal(cli.pPosY[0], 6.0, 'Delayed snapshot matching ackSeq history must NOT yank jumping client downward');
+    assert.deepEqual(corr, [0, 0, 0]);
 
     room.dispose();
   } finally {

@@ -191,6 +191,7 @@ export class BloxGameEngine {
   private lastPointerY = 0;
   private mouseLeftDown = false;
   private lastClickMs = 0;
+  private pendingJump = false;
   private pendingLunge = false;
   private pendingReset = false;
   private chatFocused = false;
@@ -732,6 +733,9 @@ export class BloxGameEngine {
     if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'ArrowDown' || e.code === 'ArrowLeft' || e.code === 'ArrowRight') {
       e.preventDefault();
     }
+    if (e.code === 'Space' && !e.repeat) {
+      this.pendingJump = true;
+    }
     if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
       if (!e.repeat) this.toggleShiftLock();
       return;
@@ -814,7 +818,10 @@ export class BloxGameEngine {
     if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) right -= 1;
 
     let btns = this.virtualButtons;
-    if (this.keys.has('Space')) btns |= BTN_JUMP;
+    if (this.keys.has('Space') || this.pendingJump) {
+      btns |= BTN_JUMP;
+      this.pendingJump = false;
+    }
     if (this.keys.has('KeyE')) btns |= BTN_INTERACT;
     if (this.mouseLeftDown) btns |= BTN_USE;
     if (this.pendingLunge) {
