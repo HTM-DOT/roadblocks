@@ -1025,3 +1025,40 @@ test('CornerWedge mesh outward CCW winding + RenderBatches PROP_CORNER_WEDGE and
   assert.equal(hasNear, true, 'Nearest MAT_NEON light must be selected');
   assert.equal(hasFar, false, 'Farthest MAT_NEON light beyond 16 must be evicted');
 });
+
+import { mat4LookAt, mat4Perspective, mat4Ortho, mat4Multiply } from './math';
+
+test('Shadow-caster preservation: off-screen opaque bricks inside lightViewProj are kept while distant/transparent ones are culled', () => {
+  const w = new WorldState();
+  w.resetPools();
+  // Add >64 bricks so frustum culling activates
+  for (let i = 0; i < 70; i++) {
+    w.addBrick(0, 0, -20 - i * 0.5, 1, 1, 1, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  }
+  // 1. Opaque tower BEHIND camera (z = +20, camera at (0,5,0) looking toward -Z), inside shadow frustum
+  w.addBrick(0, 10, 20, 6, 20, 6, 0.8, 0.2, 0.2, MAT_STUDDED, BF_SOLID, 1.0);
+  // 2. Transparent pane BEHIND camera (z = +20) — does not cast shadows, must be culled
+  w.addBrick(0, 10, 20, 6, 10, 1, 0.2, 0.6, 0.9, MAT_STUDDED, BF_SOLID, 0.4);
+  // 3. Distant opaque brick far outside both camera AND shadow frustum (z = +400) — must be culled
+  w.addBrick(0, 10, 400, 6, 20, 6, 0.2, 0.8, 0.2, MAT_STUDDED, BF_SOLID, 1.0);
+
+  const view = new Float32Array(16);
+  const proj = new Float32Array(16);
+  const vp = new Float32Array(16);
+  mat4LookAt(view, 0, 5, 0, 0, 5, -20, 0, 1, 0);
+  mat4Perspective(proj, (65 * Math.PI) / 180, 16 / 9, 0.35, 520, true);
+  mat4Multiply(vp, proj, view);
+
+  const lView = new Float32Array(16);
+  const lProj = new Float32Array(16);
+  const lvp = new Float32Array(16);
+  mat4LookAt(lView, 55, 95, 50, 0, 5, 0, 0, 1, 0);
+  mat4Ortho(lProj, -80, 80, -80, 80, 5, 240, true);
+  mat4Multiply(lvp, lProj, lView);
+
+  const batches = new RenderBatches();
+  batches.buildFromWorld(w, -1, vp, 0, 5, 0, lvp);
+  assert.equal(batches.brickOpaqueCount, 71, '70 visible bricks + 1 off-screen shadow-casting tower must be kept; distant brick culled');
+  assert.equal(batches.brickTranspCount, 0, 'Off-screen transparent brick must be culled');
+  assert.equal(batches.lastCulledCount, 2, 'Exactly 2 off-screen non-shadow-casting bricks must be culled');
+});

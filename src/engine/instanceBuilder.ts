@@ -163,12 +163,12 @@ export class RenderBatches {
   public pointLightCount = 0;
   private readonly pointLightDistSq = new Float32Array(MAX_POINT_LIGHTS);
 
-  // 6 frustum planes (a, b, c, d) extracted from viewProj (zero allocations)
+  // 6 frustum planes (a, b, c, d) extracted from viewProj & lightViewProj (zero allocations)
   private readonly frustumPlanes = new Float32Array(24);
+  private readonly shadowFrustumPlanes = new Float32Array(24);
   public lastCulledCount = 0;
 
-  private extractFrustumPlanes(vp: Float32Array): void {
-    const p = this.frustumPlanes;
+  private extractFrustumPlanes(vp: Float32Array, p: Float32Array = this.frustumPlanes): void {
     p[0] = vp[3] + vp[0];  p[1] = vp[7] + vp[4];  p[2] = vp[11] + vp[8];  p[3] = vp[15] + vp[12];
     p[4] = vp[3] - vp[0];  p[5] = vp[7] - vp[4];  p[6] = vp[11] - vp[8];  p[7] = vp[15] - vp[12];
     p[8] = vp[3] + vp[1];  p[9] = vp[7] + vp[5];  p[10] = vp[11] + vp[9]; p[11] = vp[15] + vp[13];
@@ -177,8 +177,7 @@ export class RenderBatches {
     p[20] = vp[3] - vp[2]; p[21] = vp[7] - vp[6]; p[22] = vp[11] - vp[10]; p[23] = vp[15] - vp[14];
   }
 
-  private aabbInFrustum(cx: number, cy: number, cz: number, hx: number, hy: number, hz: number): boolean {
-    const p = this.frustumPlanes;
+  private aabbInFrustum(cx: number, cy: number, cz: number, hx: number, hy: number, hz: number, p: Float32Array = this.frustumPlanes): boolean {
     for (let i = 0; i < 24; i += 4) {
       const a = p[i], b = p[i + 1], c = p[i + 2], d = p[i + 3];
       const r = hx * Math.abs(a) + hy * Math.abs(b) + hz * Math.abs(c);
@@ -820,7 +819,8 @@ export class RenderBatches {
     viewProj?: Float32Array,
     camX?: number,
     camY?: number,
-    camZ?: number
+    camZ?: number,
+    lightViewProj?: Float32Array
   ): void {
     this.brickOpaqueCount = 0;
     this.brickTranspCount = 0;
@@ -838,14 +838,18 @@ export class RenderBatches {
     const lightRefZ = camZ ?? 0;
 
     const doCull = !!viewProj && world.brickCount > 64;
+    const hasShadowFrustum = doCull && !!lightViewProj;
     if (doCull && viewProj) {
-      this.extractFrustumPlanes(viewProj);
+      this.extractFrustumPlanes(viewProj, this.frustumPlanes);
+      if (lightViewProj) {
+        this.extractFrustumPlanes(lightViewProj, this.shadowFrustumPlanes);
+      }
     }
 
     const quakeX = world.quakeIntensity > 0 ? Math.sin(world.simTime * 42) * world.quakeIntensity : 0;
     const quakeZ = world.quakeIntensity > 0 ? Math.cos(world.simTime * 37) * world.quakeIntensity : 0;
 
-    // 1. Static / Kinematic / Spleef World Bricks (fast AABB matrix + 6-plane frustum culling)
+    // 1. Static / Kinematic / Spleef World Bricks (fast AABB matrix + 6-plane camera & shadow frustum culling)
     for (let i = 0; i < world.brickCount; i++) {
       if (!world.bActive[i]) continue;
       const cx = world.bPosX[i] + quakeX;
@@ -863,23 +867,24 @@ export class RenderBatches {
       const qz = world.bQuat[qo + 2];
       const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
       const hasQuat = isDyn || Math.abs(qx) > 1e-4 || Math.abs(qz) > 1e-4;
+      const a = world.bAlpha[i];
       if (doCull) {
-        if (hasQuat) {
-          const rad = Math.hypot(hx, hy, hz);
-          if (!this.aabbInFrustum(cx, cy, cz, rad, rad, rad)) {
+        const ex = hasQuat ? Math.hypot(hx, hy, hz) : whx;
+        const ey = hasQuat ? ex : hy;
+        const ez = hasQuat ? ex : whz;
+        if (!this.aabbInFrustum(cx, cy, cz, ex, ey, ez, this.frustumPlanes)) {
+          // Preserve off-screen opaque bricks inside the sun shadow frustum so shadows never pop out!
+          const castsVisibleShadow = a >= 0.99 && hasShadowFrustum && this.aabbInFrustum(cx, cy, cz, ex, ey, ez, this.shadowFrustumPlanes);
+          if (!castsVisibleShadow) {
             this.lastCulledCount++;
             continue;
           }
-        } else if (!this.aabbInFrustum(cx, cy, cz, whx, hy, whz)) {
-          this.lastCulledCount++;
-          continue;
         }
       }
 
       let r = world.bColR[i];
       let g = world.bColG[i];
       let b = world.bColB[i];
-      const a = world.bAlpha[i];
       let mat = world.bMat[i];
 
       if ((world.bFlags[i] & (BF_VANISHING | BF_SPLEEF)) && world.bTimer[i] > 0) {

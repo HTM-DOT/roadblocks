@@ -1236,7 +1236,8 @@ export class BloxGameEngine {
       this.viewProjMat,
       this.camPosX,
       this.camPosY,
-      this.camPosZ
+      this.camPosZ,
+      this.lightViewProjMat
     );
 
     // Smoothly interpolate dynamic sky/fog/lighting atmosphere toward active preset
