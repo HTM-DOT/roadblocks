@@ -145,7 +145,7 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 'ui_banner',          category: 'ui', shape: 'stack', label: 'Show Banner', fields: [{ name: 'text', kind: 'text', default: 'Door Opened!', socket: true }] },
   { op: 'ui_chat',            category: 'ui', shape: 'stack', label: 'Send System Chat', fields: [{ name: 'text', kind: 'text', default: 'Welcome!', socket: true }] },
   { op: 'ui_sound',           category: 'ui', shape: 'stack', label: 'Play Sound', fields: [{ name: 'sound', kind: 'select', default: 'Chime', options: SOUNDS_OPT }] },
-  { op: 'ui_sound_at_tag',    category: 'ui', shape: 'stack', label: 'Play 3D Sound at Tag', fields: [{ name: 'tag', kind: 'tag', default: 'speaker' }, { name: 'sound', kind: 'select', default: 'Chime', options: SOUNDS_OPT }] },
+  { op: 'ui_sound_at_tag',    category: 'ui', shape: 'stack', label: 'Play 3D Sound at Tag', fields: [{ name: 'tag', kind: 'text', default: 'speaker' }, { name: 'sound', kind: 'select', default: 'Chime', options: SOUNDS_OPT }] },
   { op: 'ui_ambient',         category: 'ui', shape: 'stack', label: 'Set Ambient Loop', fields: [{ name: 'kind', kind: 'select', default: 'wind', options: ['wind', 'rain', 'water', 'neon', 'cave'] }, { name: 'vol', label: 'vol', kind: 'number', default: 0.2, socket: true }] },
   { op: 'ui_custom_sfx',      category: 'ui', shape: 'stack', label: 'Play Custom SFX', fields: [{ name: 'name', kind: 'text', default: 'Coin Pickup', socket: true }] },
   { op: 'ui_hud_stat',        category: 'ui', shape: 'stack', label: 'Set HUD Stat', fields: [{ name: 'label', kind: 'text', default: 'Score' }, { name: 'val', label: 'to', kind: 'text', default: '0', socket: true }] },

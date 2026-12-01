@@ -28,7 +28,9 @@ export class SoundEngine {
       this.createNoiseBuffer();
     }
     if (this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
+      this.ctx.resume().then(() => this.reconcileAmbient()).catch(() => {});
+    } else if (this.ctx.state === 'running') {
+      this.reconcileAmbient();
     }
   }
 
@@ -66,6 +68,8 @@ export class SoundEngine {
   }
 
   public dispose(): void {
+    this.ambientNodes.clear();
+    this.desiredAmbient.clear();
     if (this.ctx) {
       this.ctx.close().catch(() => {});
       this.ctx = null;
@@ -433,6 +437,7 @@ export class SoundEngine {
 
   private lastFoleyMs = 0;
   private ambientNodes = new Map<string, { src: AudioScheduledSourceNode; gain: GainNode; filter: BiquadFilterNode }>();
+  private desiredAmbient = new Map<'wind' | 'rain' | 'water' | 'neon' | 'cave', number>();
 
   public playFallThud(x?: number, y?: number, z?: number, pitch = 1, gainScale = 1): void {
     const ctx = this.ready();
@@ -506,9 +511,12 @@ export class SoundEngine {
    * Continuous crossfaded procedural ambient soundscape loops ('wind' | 'rain' | 'water' | 'neon' | 'cave').
    */
   public setAmbientLayer(kind: 'wind' | 'rain' | 'water' | 'neon' | 'cave', targetGain: number, fadeSec = 0.6): void {
+    const clamped = Math.max(0, Math.min(0.45, targetGain));
+    if (clamped <= 0.002) this.desiredAmbient.delete(kind);
+    else this.desiredAmbient.set(kind, clamped);
+
     const ctx = this.ready();
     if (!ctx) return;
-    const clamped = Math.max(0, Math.min(0.45, targetGain));
     const now = ctx.currentTime;
     let entry = this.ambientNodes.get(kind);
 
@@ -520,7 +528,7 @@ export class SoundEngine {
         const old = entry;
         this.ambientNodes.delete(kind);
         setTimeout(() => {
-          try { old.src.stop(); old.src.disconnect(); old.gain.disconnect(); } catch { /* ignore */ }
+          try { old.src.stop(); old.src.disconnect(); old.filter.disconnect(); old.gain.disconnect(); } catch { /* ignore */ }
         }, Math.ceil((fadeSec + 0.1) * 1000));
       }
       return;
@@ -553,7 +561,7 @@ export class SoundEngine {
       }
       src.connect(filter);
       filter.connect(gain);
-      gain.connect(this.master || ctx.destination);
+      gain.connect(this.masterGain || ctx.destination);
       src.start(now);
       entry = { src, gain, filter };
       this.ambientNodes.set(kind, entry);
@@ -564,7 +572,14 @@ export class SoundEngine {
     entry.gain.gain.linearRampToValueAtTime(clamped, now + fadeSec);
   }
 
+  public reconcileAmbient(): void {
+    for (const [k, g] of this.desiredAmbient.entries()) {
+      this.setAmbientLayer(k, g, 0.35);
+    }
+  }
+
   public stopAllAmbient(): void {
+    this.desiredAmbient.clear();
     for (const k of Array.from(this.ambientNodes.keys())) {
       this.setAmbientLayer(k as 'wind' | 'rain' | 'water' | 'neon' | 'cave', 0, 0.15);
     }

@@ -89,7 +89,7 @@ export interface EngineOptions {
   localName?: string;
   localAvatar?: AvatarConfig;
   localCustomTShirt?: number[] | null;
-  customPlace?: { title: string; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; customSfx?: CustomSfxAsset[]; killPlaneY?: number };
+  customPlace?: { title: string; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; customSfx?: CustomSfxAsset[]; joints?: import('../../server/types').JointDef[]; killPlaneY?: number };
   onScriptLog?: (line: string) => void;
   onAwardTix?: (amount: number) => void;
   qualityScale?: number;
@@ -362,7 +362,8 @@ export class BloxGameEngine {
         this.world,
         this.opts.customPlace.bricks,
         this.opts.customPlace.tools,
-        this.opts.customPlace.killPlaneY ?? -28
+        this.opts.customPlace.killPlaneY ?? -28,
+        this.opts.customPlace.joints
       );
       this.scriptRuntime.loadScripts(this.opts.customPlace.scripts || []);
       this.scriptRuntime.triggerGameStart();

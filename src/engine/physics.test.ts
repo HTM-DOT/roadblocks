@@ -51,12 +51,10 @@ import {
   PLAYER_HEIGHT,
   BF_SOLID,
   BF_TRUSS,
-  BTN_JUMP,
   BF_SPLEEF,
   BF_FINISH,
   BF_TEAM_SPAWN,
   BF_MOVING,
-  BF_SOLID,
   MAX_DEBRIS,
 } from './physics';
 import { loadMap, DISASTER_MAP_COUNT, DISASTER_MAPS } from './maps';
@@ -848,10 +846,8 @@ test('Engine Upgrade Regressions: Jumping on wedge, walking DOWN wedge, client p
 
 // --- Phase 1 Engine Stabilization & Structural Bug Tests ---
 
-import { loadCustomPlace } from './maps';
 import { BlockScriptRuntime } from './scriptRuntime';
 import { encodeSnapshotPacket, applySnapshotPacket } from './netcode';
-import { RenderBatches, INSTANCE_FLOATS } from './instanceBuilder';
 
 test('Phase 1.1: 2,000+ large bricks never overflow spatial grid & decorative bricks are skipped', () => {
   const w = new WorldState();

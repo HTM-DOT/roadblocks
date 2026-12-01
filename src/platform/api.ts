@@ -18,6 +18,7 @@ import {
   type SerializedBrick,
   type BlockScriptDoc,
   type CustomSfxAsset,
+  type JointDef,
   type StudioCameraPose,
   type SavedOutfitRecord,
   type PrivateMessageRecord,
@@ -680,12 +681,14 @@ export class PlatformClient {
     scripts?: BlockScriptDoc[];
     killPlaneY?: number;
     customSfx?: CustomSfxAsset[];
+    joints?: JointDef[];
     thumbCamera: StudioCameraPose;
     thumbDataUrl: string;
   }): Promise<PublishedPlaceRecord> {
     const cleanBricks = payload.bricks.slice(0, 12000);
     const cleanScripts = payload.scripts || [];
     const cleanSfx = (payload.customSfx || []).slice(0, 32);
+    const cleanJoints = (payload.joints || []).slice(0, 256);
 
     if (this.isOnlineMode()) {
       if (!this.isOnline() || !this.currentUser) {
@@ -704,12 +707,13 @@ export class PlatformClient {
           packedBricks,
           scripts: cleanScripts,
           customSfx: cleanSfx,
+          joints: cleanJoints,
           killPlaneY: payload.killPlaneY ?? -28,
           thumbCamera: payload.thumbCamera,
           thumbDataUrl: payload.thumbDataUrl,
         }),
       });
-      const full: PublishedPlaceRecord = { ...res.place, bricks: cleanBricks, scripts: cleanScripts, customSfx: cleanSfx };
+      const full: PublishedPlaceRecord = { ...res.place, bricks: cleanBricks, scripts: cleanScripts, customSfx: cleanSfx, joints: cleanJoints };
       this.fullPlaceCache.set(full.id, full);
       const summary: PublishedPlaceSummary = {
         id: full.id,
@@ -752,6 +756,7 @@ export class PlatformClient {
       brickCount: cleanBricks.length,
       scripts: cleanScripts,
       customSfx: cleanSfx,
+      joints: cleanJoints,
       killPlaneY: payload.killPlaneY ?? -28,
       thumbCamera: payload.thumbCamera,
       thumbDataUrl: payload.thumbDataUrl,
@@ -789,6 +794,7 @@ export class PlatformClient {
       bricks: draft.bricks || [],
       scripts: draft.scripts || [],
       customSfx: draft.customSfx || [],
+      joints: draft.joints || [],
       killPlaneY: draft.killPlaneY ?? -28,
       thumbCamera: draft.thumbCamera,
       thumbDataUrl: draft.thumbDataUrl,

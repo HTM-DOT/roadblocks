@@ -479,6 +479,7 @@ export class BlockScriptRuntime {
           world.bPosX[i] += dx; world.bPosY[i] += dy; world.bPosZ[i] += dz;
           world.markBrickChanged(i);
           world.updateBrickInGrid(i);
+          world.physicsBackend?.setBrickTransform?.(i, world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
         });
         return;
       }
@@ -490,6 +491,7 @@ export class BlockScriptRuntime {
           world.bPosX[i] = x; world.bPosY[i] = y; world.bPosZ[i] = z;
           world.markBrickChanged(i);
           world.updateBrickInGrid(i);
+          world.physicsBackend?.setBrickTransform?.(i, x, y, z);
         });
         return;
       }
@@ -521,6 +523,7 @@ export class BlockScriptRuntime {
           else world.bFlags[i] &= ~BF_SOLID;
           world.markBrickChanged(i);
           world.updateBrickInGrid(i);
+          world.physicsBackend?.setBrickSolid?.(i, on);
         });
         return;
       }

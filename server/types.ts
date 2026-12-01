@@ -64,6 +64,7 @@ export interface PackedPlaceBricks {
   tags: string[];
   prompts?: string[];
   rows: PackedBrickTuple[];
+  phys?: Record<number, { a?: boolean; q?: [number, number, number, number]; d?: number; f?: number; r?: number }>;
 }
 
 export interface StudioCameraPose {
@@ -347,6 +348,8 @@ export function packBricks(bricks: readonly SerializedBrick[]): PackedPlaceBrick
   const promptMap = new Map<string, number>();
   const prompts: string[] = [];
   const rows: PackedBrickTuple[] = new Array(bricks.length);
+  const phys: Record<number, { a?: boolean; q?: [number, number, number, number]; d?: number; f?: number; r?: number }> = {};
+  let hasPhys = false;
   for (let i = 0; i < bricks.length; i++) {
     const b = bricks[i];
     let tagIdx = -1;
@@ -373,10 +376,11 @@ export function packBricks(bricks: readonly SerializedBrick[]): PackedPlaceBrick
     }
     const shape = (b.shape ?? 0) | 0;
     const rotY = ((b.rotY ?? 0) & 3);
+    const flags = (b.flags | 0) | (b.anchored === false ? (1 << 15) : 0);
     const row: PackedBrickTuple = [
       +b.x.toFixed(2), +b.y.toFixed(2), +b.z.toFixed(2),
       +b.sx.toFixed(2), +b.sy.toFixed(2), +b.sz.toFixed(2),
-      b.colorIdx | 0, b.mat | 0, b.flags | 0,
+      b.colorIdx | 0, b.mat | 0, flags,
       b.alpha !== undefined ? +b.alpha.toFixed(2) : 1,
       (b.param ?? 0) | 0,
       (b.moveAxis ?? 0) | 0,
@@ -389,8 +393,20 @@ export function packBricks(bricks: readonly SerializedBrick[]): PackedPlaceBrick
       row.push(shape, rotY, promptIdx);
     }
     rows[i] = row;
+    if (b.anchored === false || b.quat || b.density !== undefined || b.friction !== undefined || b.restitution !== undefined) {
+      hasPhys = true;
+      const entry: { a?: boolean; q?: [number, number, number, number]; d?: number; f?: number; r?: number } = {};
+      if (b.anchored === false) entry.a = false;
+      if (b.quat) entry.q = b.quat;
+      if (b.density !== undefined) entry.d = b.density;
+      if (b.friction !== undefined) entry.f = b.friction;
+      if (b.restitution !== undefined) entry.r = b.restitution;
+      phys[i] = entry;
+    }
   }
-  return prompts.length > 0 ? { v: 1, tags, prompts, rows } : { v: 1, tags, rows };
+  const out: PackedPlaceBricks = prompts.length > 0 ? { v: 1, tags, prompts, rows } : { v: 1, tags, rows };
+  if (hasPhys) out.phys = phys;
+  return out;
 }
 
 export function unpackBricks(packed: PackedPlaceBricks | undefined, fallback?: SerializedBrick[]): SerializedBrick[] {
@@ -399,14 +415,18 @@ export function unpackBricks(packed: PackedPlaceBricks | undefined, fallback?: S
   }
   const tags = Array.isArray(packed.tags) ? packed.tags : [];
   const prompts = Array.isArray(packed.prompts) ? packed.prompts : [];
+  const phys = packed.phys || {};
   const out: SerializedBrick[] = new Array(packed.rows.length);
   for (let i = 0; i < packed.rows.length; i++) {
     const r = packed.rows[i];
     const pIdx = r[18] ?? -1;
+    const pm = phys[i];
+    const flags = r[8];
+    const anchored = pm?.a === false || ((flags & (1 << 15)) !== 0) ? false : undefined;
     out[i] = {
       x: r[0], y: r[1], z: r[2],
       sx: r[3], sy: r[4], sz: r[5],
-      colorIdx: r[6], mat: r[7], flags: r[8],
+      colorIdx: r[6], mat: r[7], flags,
       alpha: r[9], param: r[10],
       moveAxis: r[11] || undefined,
       moveAmp: r[12] || undefined,
@@ -416,6 +436,11 @@ export function unpackBricks(packed: PackedPlaceBricks | undefined, fallback?: S
       shape: r[16] || undefined,
       rotY: r[17] || undefined,
       prompt: pIdx >= 0 && pIdx < prompts.length ? prompts[pIdx] : undefined,
+      anchored,
+      quat: pm?.q,
+      density: pm?.d,
+      friction: pm?.f,
+      restitution: pm?.r,
     };
   }
   return out;

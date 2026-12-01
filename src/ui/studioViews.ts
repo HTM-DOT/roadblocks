@@ -644,7 +644,6 @@ export function mountBloxStudioView(
     tools = Array.from(container.querySelectorAll<HTMLInputElement>('input[data-sttool]:checked'))
       .map((el) => Number(el.dataset.sttool))
       .slice(0, 3);
-    if (tools.length === 0) tools = [TOOL_SWORD];
   };
 
   const getDraftPlace = (): PublishedPlaceRecord => {
@@ -756,8 +755,15 @@ export function mountBloxStudioView(
           flags: Math.max(0, Math.floor(Number(b.flags) || 1)),
           alpha: typeof b.alpha === 'number' && Number.isFinite(b.alpha) ? Math.max(0.1, Math.min(1, b.alpha)) : undefined,
           param: typeof b.param === 'number' && Number.isFinite(b.param) ? Math.floor(b.param) : undefined,
-          shape: b.shape === 1 ? 1 : 0,
+          shape: typeof b.shape === 'number' ? Math.max(0, Math.min(4, Math.floor(b.shape))) : 0,
           rotY: ((Math.floor(Number(b.rotY) || 0) % 4) + 4) & 3,
+          anchored: b.anchored === false ? false : undefined,
+          quat: Array.isArray(b.quat) && b.quat.length === 4 && b.quat.every((n: unknown) => typeof n === 'number' && Number.isFinite(n))
+            ? [b.quat[0], b.quat[1], b.quat[2], b.quat[3]] as [number, number, number, number]
+            : undefined,
+          density: typeof b.density === 'number' && Number.isFinite(b.density) ? Math.max(0.1, b.density) : undefined,
+          friction: typeof b.friction === 'number' && Number.isFinite(b.friction) ? Math.max(0.02, b.friction) : undefined,
+          restitution: typeof b.restitution === 'number' && Number.isFinite(b.restitution) ? Math.max(0, Math.min(0.95, b.restitution)) : undefined,
           tag: typeof b.tag === 'string' && b.tag.trim() ? b.tag.trim().slice(0, 32) : undefined,
           prompt: typeof b.prompt === 'string' && b.prompt.trim() ? b.prompt.trim().slice(0, 48) : undefined,
           moveAxis: typeof b.moveAxis === 'number' ? Math.max(0, Math.min(3, Math.floor(b.moveAxis))) : undefined,

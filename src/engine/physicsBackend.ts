@@ -108,14 +108,14 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
     } else if (shape === SHAPE_CYLINDER) {
       desc = RAPIER.ColliderDesc.cylinder(hy, Math.max(0.1, Math.min(hx, hz)));
     } else if (shape === SHAPE_WEDGE) {
-      // Exact 6-vertex wedge prism matching Roadblocks wedge geometry (slope rises toward -Z)
+      // Exact 6-vertex wedge prism matching getWedgeSurfaceY (rot=0 slopes upward toward +Z)
       const pts = new Float32Array([
         -hx, -hy, -hz,
          hx, -hy, -hz,
         -hx, -hy,  hz,
          hx, -hy,  hz,
-        -hx,  hy, -hz,
-         hx,  hy, -hz,
+        -hx,  hy,  hz,
+         hx,  hy,  hz,
       ]);
       desc = RAPIER.ColliderDesc.convexHull(pts);
     } else if (shape === SHAPE_CORNER_WEDGE) {
@@ -169,13 +169,12 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
           : RAPIER.RigidBodyDesc.fixed();
 
       const qo = i * 4;
+      const qx = world.bQuat[qo];
+      const qy = world.bQuat[qo + 1];
+      const qz = world.bQuat[qo + 2];
+      const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
       rbDesc.setTranslation(world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
-      rbDesc.setRotation({
-        x: world.bQuat[qo],
-        y: world.bQuat[qo + 1],
-        z: world.bQuat[qo + 2],
-        w: world.bQuat[qo + 3] || 1,
-      });
+      rbDesc.setRotation({ x: qx, y: qy, z: qz, w: qw });
 
       if (isDynamic) {
         rbDesc.setLinearDamping(0.12);
@@ -207,16 +206,30 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
 
       const tA = rbA.translation();
       const tB = rbB.translation();
-      // Default anchors sit at the midpoint between A and B in each body's local frame
+      const rA = rbA.rotation();
+      const rB = rbB.rotation();
+      const rotByInvQuat = (vx: number, vy: number, vz: number, q: { x: number; y: number; z: number; w: number }) => {
+        // Conjugate of unit quaternion: (-x, -y, -z, w)
+        const qx = -q.x, qy = -q.y, qz = -q.z, qw = q.w;
+        const tx = 2 * (qy * vz - qz * vy);
+        const ty = 2 * (qz * vx - qx * vz);
+        const tz = 2 * (qx * vy - qy * vx);
+        return {
+          x: vx + qw * tx + (qy * tz - qz * ty),
+          y: vy + qw * ty + (qz * tx - qx * tz),
+          z: vz + qw * tz + (qx * ty - qy * tx),
+        };
+      };
+      // Default anchors sit at the midpoint between A and B rotated into each body's local frame
       const midX = (tA.x + tB.x) * 0.5;
       const midY = (tA.y + tB.y) * 0.5;
       const midZ = (tA.z + tB.z) * 0.5;
       const aA = rec.anchorA
         ? { x: rec.anchorA[0], y: rec.anchorA[1], z: rec.anchorA[2] }
-        : { x: midX - tA.x, y: midY - tA.y, z: midZ - tA.z };
+        : rotByInvQuat(midX - tA.x, midY - tA.y, midZ - tA.z, rA);
       const aB = rec.anchorB
         ? { x: rec.anchorB[0], y: rec.anchorB[1], z: rec.anchorB[2] }
-        : { x: midX - tB.x, y: midY - tB.y, z: midZ - tB.z };
+        : rotByInvQuat(midX - tB.x, midY - tB.y, midZ - tB.z, rB);
 
       let jData: RAPIER.JointData;
       if (rec.type === 'hinge') {
@@ -265,10 +278,67 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       rb.setBodyType(RAPIER.RigidBodyType.Dynamic, true);
       rb.setLinearDamping(0.12);
       rb.setAngularDamping(0.18);
-      rb.setCcdEnabled(true);
+      rb.enableCcd(true);
       rb.wakeUp();
       if (!this.dynamicBrickList.includes(idx)) this.dynamicBrickList.push(idx);
     }
+  }
+
+  public setBrickTransform(idx: number, x: number, y: number, z: number): void {
+    const rb = this.bodyByBrick.get(idx);
+    if (!rb) return;
+    rb.setTranslation({ x, y, z }, true);
+  }
+
+  public setBrickSolid(idx: number, solid: boolean): void {
+    const rb = this.bodyByBrick.get(idx);
+    if (!rb) return;
+    const count = rb.numColliders();
+    for (let i = 0; i < count; i++) {
+      rb.collider(i).setSensor(!solid);
+    }
+  }
+
+  public addBrickToBackend(world: WorldState, i: number): void {
+    if (!this.rWorld || this.bodyByBrick.has(i)) return;
+    if (!world.bActive[i]) return;
+    const flags = world.bFlags[i];
+    if (flags & BF_WATER) {
+      this.waterBrickList.push(i);
+      this.syncedBrickCount = world.brickCount;
+      return;
+    }
+    if (!(flags & (BF_SOLID | BF_DYNAMIC | BF_SEAT))) {
+      this.syncedBrickCount = world.brickCount;
+      return;
+    }
+    const isDynamic = (flags & BF_DYNAMIC) !== 0;
+    const isMoving = !isDynamic && (flags & BF_MOVING) !== 0;
+    const rbDesc = isDynamic
+      ? RAPIER.RigidBodyDesc.dynamic()
+      : isMoving
+        ? RAPIER.RigidBodyDesc.kinematicPositionBased()
+        : RAPIER.RigidBodyDesc.fixed();
+    const qo = i * 4;
+    const qx = world.bQuat[qo], qy = world.bQuat[qo + 1], qz = world.bQuat[qo + 2];
+    const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
+    rbDesc.setTranslation(world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
+    rbDesc.setRotation({ x: qx, y: qy, z: qz, w: qw });
+    if (isDynamic) {
+      rbDesc.setLinearDamping(0.12);
+      rbDesc.setAngularDamping(0.18);
+      rbDesc.setCanSleep(true);
+      rbDesc.setCcdEnabled(true);
+    }
+    const rb = this.rWorld.createRigidBody(rbDesc);
+    if (isDynamic) {
+      rb.setLinvel({ x: world.bVelX[i], y: world.bVelY[i], z: world.bVelZ[i] }, true);
+      this.dynamicBrickList.push(i);
+      world.updateBrickInGrid(i);
+    }
+    this.rWorld.createCollider(this.buildColliderDesc(world, i), rb);
+    this.bodyByBrick.set(i, rb);
+    this.syncedBrickCount = world.brickCount;
   }
 
   public applyImpulse(brickIdx: number, ix: number, iy: number, iz: number): void {
@@ -430,8 +500,9 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
               },
               true
             );
+            const angDamp = Math.max(0, 1 - 2.2 * submerged * dt);
             rb.setAngvel(
-              { x: av.x * (1 - 2.2 * submerged * dt), y: av.y * (1 - 2.2 * submerged * dt), z: av.z * (1 - 2.2 * submerged * dt) },
+              { x: av.x * angDamp, y: av.y * angDamp, z: av.z * angDamp },
               true
             );
           }

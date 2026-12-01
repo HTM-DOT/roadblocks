@@ -113,3 +113,59 @@ test('Phase 3 (Rapier3D WASM): HingeConstraint motor rotates dynamic blade and B
 
   backend.dispose();
 });
+
+
+import { encodeSnapshotPacket, applySnapshotPacket } from './netcode';
+import { BF_SEAT } from './physics';
+import { packBricks, unpackBricks } from '../../server/types';
+
+test('Critic Regressions: runtime setBrickAnchored(false) enableCcd, uint32 BF_WATER/BF_SEAT netcode, and v2 packBricks roundtrip', async () => {
+  await initRapierPhysics();
+  const w = new WorldState();
+  w.resetPools();
+  const backend = new RapierPhysicsBackend();
+  w.physicsBackend = backend;
+
+  // 1. Runtime unanchor must NOT crash (was rb.setCcdEnabled TypeError!) and must fall under gravity
+  w.addBrick(0, -20, 0, 40, 2, 40, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  const b = w.addBrick(0, 10, 0, 2, 2, 2, 0.9, 0.3, 0.2, MAT_STUDDED, BF_SOLID);
+  w.setBrickRotation(b, 2); // 180 deg rotation -> qw === 0!
+  // Force Rapier world creation with a dummy dynamic brick so setBrickAnchored hits live rb path
+  w.addBrick(20, 5, 0, 2, 2, 2, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID | BF_DYNAMIC);
+  w.rebuildSpatialGrid();
+  stepWorld(w, 1 / 30);
+
+  w.setBrickAnchored(b, false);
+  for (let t = 0; t < 20; t++) stepWorld(w, 1 / 30);
+  assert.ok(w.bPosY[b] < 8.5, `unanchored brick should fall under gravity, y=${w.bPosY[b]}`);
+
+  // 2. uint32 bFlags (BF_WATER | BF_SEAT) must survive binary snapshot replication without uint16 truncation
+  const waterIdx = w.addBrick(0, 0, 0, 10, 4, 10, 0.1, 0.5, 0.9, MAT_STUDDED, BF_WATER | BF_SEAT, 0.5);
+  w.markBrickChanged(waterIdx);
+  const client = new WorldState();
+  client.resetPools();
+  for (let i = 0; i < w.brickCount; i++) {
+    client.addBrick(0, 0, 0, 2, 2, 2, 1, 1, 1, 0, BF_SOLID);
+  }
+  const snap = encodeSnapshotPacket(w, 1);
+  applySnapshotPacket(new DataView(snap.buffer, snap.byteOffset, snap.byteLength), client, 1);
+  assert.ok((client.bFlags[waterIdx] & BF_WATER) !== 0, 'BF_WATER (bit 16) must survive netcode delta');
+  assert.ok((client.bFlags[waterIdx] & BF_SEAT) !== 0, 'BF_SEAT (bit 17) must survive netcode delta');
+
+  // 3. packBricks / unpackBricks preserves v2 fields (anchored, quat, density, friction, restitution, shape=2..4)
+  const packed = packBricks([
+    {
+      x: 1, y: 2, z: 3, sx: 4, sy: 2, sz: 4, colorIdx: 1, mat: 0, flags: BF_SOLID,
+      shape: 2, anchored: false, quat: [0, 1, 0, 0], density: 2.5, friction: 0.8, restitution: 0.4,
+    },
+  ]);
+  const unpacked = unpackBricks(packed);
+  assert.equal(unpacked[0].shape, 2);
+  assert.equal(unpacked[0].anchored, false);
+  assert.deepEqual(unpacked[0].quat, [0, 1, 0, 0]);
+  assert.equal(unpacked[0].density, 2.5);
+  assert.equal(unpacked[0].friction, 0.8);
+  assert.equal(unpacked[0].restitution, 0.4);
+
+  backend.dispose();
+});

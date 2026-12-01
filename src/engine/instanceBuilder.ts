@@ -345,6 +345,49 @@ export class RenderBatches {
     buf[o + 20] = mat; buf[o + 21] = sx; buf[o + 22] = sy; buf[o + 23] = sz;
   }
 
+  private pushPropQuat(
+    kind: number,
+    px: number, py: number, pz: number,
+    qx: number, qy: number, qz: number, qw: number,
+    sx: number, sy: number, sz: number,
+    r: number, g: number, b: number,
+    mat: number
+  ): void {
+    let buf: Float32Array;
+    let idx: number;
+    if (kind === PROP_SPHERE) {
+      if (this.sphereCount >= MAX_SPHERE_INST) return;
+      buf = this.spheres; idx = this.sphereCount++;
+    } else {
+      if (this.propCount[kind] >= MAX_PROP_INST) return;
+      buf = this.props[kind]; idx = this.propCount[kind]++;
+    }
+    const o = idx * INSTANCE_FLOATS;
+    mat4FromPosQuatScale(buf, o, px, py, pz, qx, qy, qz, qw, sx, sy, sz);
+    buf[o + 16] = r; buf[o + 17] = g; buf[o + 18] = b; buf[o + 19] = 1.0;
+    buf[o + 20] = mat; buf[o + 21] = sx; buf[o + 22] = sy; buf[o + 23] = sz;
+  }
+
+  private pushWedgeQuat(
+    opaque: boolean,
+    px: number, py: number, pz: number,
+    qx: number, qy: number, qz: number, qw: number,
+    sx: number, sy: number, sz: number,
+    r: number, g: number, b: number, a: number,
+    mat: number
+  ): void {
+    const buf = opaque ? this.wedgeOpaque : this.wedgeTransp;
+    const max = opaque ? MAX_WEDGE_INST : MAX_WEDGE_TRANSP_INST;
+    const count = opaque ? this.wedgeOpaqueCount : this.wedgeTranspCount;
+    if (count >= max) return;
+    const o = count * INSTANCE_FLOATS;
+    mat4FromPosQuatScale(buf, o, px, py, pz, qx, qy, qz, qw, sx, sy, sz);
+    buf[o + 16] = r; buf[o + 17] = g; buf[o + 18] = b; buf[o + 19] = a;
+    buf[o + 20] = mat; buf[o + 21] = sx; buf[o + 22] = sy; buf[o + 23] = sz;
+    if (opaque) this.wedgeOpaqueCount = count + 1;
+    else this.wedgeTranspCount = count + 1;
+  }
+
   private pushSword(
     px: number, py: number, pz: number,
     rx: number, ry: number, rz: number,
@@ -800,9 +843,24 @@ export class RenderBatches {
       const hz = world.bHalfZ[i];
       const whx = world.brickWorldHalfX(i);
       const whz = world.brickWorldHalfZ(i);
-      if (doCull && !this.aabbInFrustum(cx, cy, cz, whx, hy, whz)) {
-        this.lastCulledCount++;
-        continue;
+      const isDyn = (world.bFlags[i] & BF_DYNAMIC) !== 0;
+      const qo = i * 4;
+      const qx = world.bQuat[qo];
+      const qy = world.bQuat[qo + 1];
+      const qz = world.bQuat[qo + 2];
+      const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
+      const hasQuat = isDyn || Math.abs(qx) > 1e-4 || Math.abs(qz) > 1e-4;
+      if (doCull) {
+        if (hasQuat) {
+          const rad = Math.hypot(hx, hy, hz);
+          if (!this.aabbInFrustum(cx, cy, cz, rad, rad, rad)) {
+            this.lastCulledCount++;
+            continue;
+          }
+        } else if (!this.aabbInFrustum(cx, cy, cz, whx, hy, whz)) {
+          this.lastCulledCount++;
+          continue;
+        }
       }
 
       let r = world.bColR[i];
@@ -827,26 +885,35 @@ export class RenderBatches {
 
       const rot = world.bRotY[i] & 3;
       const shape = world.bShape[i];
-      const isDyn = (world.bFlags[i] & BF_DYNAMIC) !== 0;
-      const qo = i * 4;
-      const hasQuat = isDyn || Math.abs(world.bQuat[qo]) > 1e-4 || Math.abs(world.bQuat[qo + 2]) > 1e-4;
 
       if (shape === SHAPE_SPHERE) {
-        this.pushSphere(cx, cy, cz, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
+        if (hasQuat) {
+          this.pushPropQuat(PROP_SPHERE, cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, mat);
+        } else {
+          this.pushSphere(cx, cy, cz, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
+        }
       } else if (shape === SHAPE_CYLINDER) {
-        this.pushProp(PROP_CYL, cx, cy, cz, 0, rot * (Math.PI * 0.5), 0, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
+        if (hasQuat) {
+          this.pushPropQuat(PROP_CYL, cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, mat);
+        } else {
+          this.pushProp(PROP_CYL, cx, cy, cz, 0, rot * (Math.PI * 0.5), 0, hx * 2, hy * 2, hz * 2, r, g, b, mat);
+        }
       } else if (shape === SHAPE_WEDGE || shape === SHAPE_CORNER_WEDGE) {
-        this.pushWedge(
-          a >= 0.99,
-          cx, cy, cz,
-          rot * (Math.PI * 0.5),
-          hx * 2, hy * 2, hz * 2,
-          r, g, b, a, mat
-        );
+        if (hasQuat) {
+          this.pushWedgeQuat(a >= 0.99, cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
+        } else {
+          this.pushWedge(
+            a >= 0.99,
+            cx, cy, cz,
+            rot * (Math.PI * 0.5),
+            hx * 2, hy * 2, hz * 2,
+            r, g, b, a, mat
+          );
+        }
       } else if (hasQuat) {
         this.pushBrickQuat(
           cx, cy, cz,
-          world.bQuat[qo], world.bQuat[qo + 1], world.bQuat[qo + 2], world.bQuat[qo + 3] || 1,
+          qx, qy, qz, qw,
           hx * 2, hy * 2, hz * 2,
           r, g, b, a, mat,
           a >= 0.99

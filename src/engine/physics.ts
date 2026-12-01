@@ -98,6 +98,9 @@ export interface PhysicsBackendLike {
   syncWorld(world: WorldState): void;
   step(world: WorldState, dt: number, cb?: SimCallbacks, isClient?: boolean): void;
   setBrickAnchored(world: WorldState, idx: number, anchored: boolean): void;
+  setBrickTransform?(idx: number, x: number, y: number, z: number): void;
+  setBrickSolid?(idx: number, solid: boolean): void;
+  addBrickToBackend?(world: WorldState, idx: number): void;
   applyImpulse(brickIdx: number, ix: number, iy: number, iz: number): void;
   breakJointsForBrick(world: WorldState, brickIdx: number): number;
   applyExplosion(world: WorldState, ex: number, ey: number, ez: number, radius: number, force: number, cb?: SimCallbacks): number;
@@ -345,6 +348,7 @@ export class WorldState {
   public tornadoZ = 0;
   public quakeIntensity = 0;
   public bChangedCursor = 0;
+  public bDynCursor = 0;
   public cameraTrauma = 0;
   public hitstopTimer = 0;
   public roundCycleIndex = 0;
@@ -755,7 +759,11 @@ export class WorldState {
     this.bAwake[idx] = (flags & BF_DYNAMIC) ? 1 : 0;
     this.bTagIdx[idx] = 0;
     this.bPromptIdx[idx] = 0;
-    this.physicsDirty = true;
+    if (this.physicsBackend?.isReady() && !this.physicsDirty && this.physicsBackend.addBrickToBackend) {
+      this.physicsBackend.addBrickToBackend(this, idx);
+    } else {
+      this.physicsDirty = true;
+    }
     return idx;
   }
 
@@ -1085,18 +1093,22 @@ export class WorldState {
     let outCount = 0;
     const maxOut = this.queryOut.length;
 
-    // 1. Dynamic / moving / ultra-large bricks
+    // 1. Dynamic / moving / ultra-large bricks (use bounding radius for rotated dynamic bodies)
     const dynLen = this.largeBricks.length;
     for (let i = 0; i < dynLen; i++) {
       const b = this.largeBricks[i];
       if (!this.bActive[b]) continue;
-      const whx = this.brickWorldHalfX(b);
-      const whz = this.brickWorldHalfZ(b);
-      const hy = this.bHalfY[b];
+      let ex = this.brickWorldHalfX(b);
+      let ey = this.bHalfY[b];
+      let ez = this.brickWorldHalfZ(b);
+      if (this.bFlags[b] & BF_DYNAMIC) {
+        const rad = Math.hypot(this.bHalfX[b], ey, this.bHalfZ[b]);
+        ex = rad; ey = rad; ez = rad;
+      }
       if (
-        this.bPosX[b] + whx < minX || this.bPosX[b] - whx > maxX ||
-        this.bPosY[b] + hy < minY || this.bPosY[b] - hy > maxY ||
-        this.bPosZ[b] + whz < minZ || this.bPosZ[b] - whz > maxZ
+        this.bPosX[b] + ex < minX || this.bPosX[b] - ex > maxX ||
+        this.bPosY[b] + ey < minY || this.bPosY[b] - ey > maxY ||
+        this.bPosZ[b] + ez < minZ || this.bPosZ[b] - ez > maxZ
       ) continue;
       if (this.queryStamp[b] !== token) {
         this.queryStamp[b] = token;
@@ -1691,12 +1703,7 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
     return;
   }
 
-  // 0. Step Rapier3D WASM rigid-body & constraint simulation (dynamic blocks, welds, hinges, buoyancy)
-  if (!isClient && world.physicsBackend?.isReady()) {
-    world.physicsBackend.step(world, dt, cb, isClient);
-  }
-
-  // 1. Update kinematic/moving, vanishing, and spleef bricks
+  // 1. Update kinematic/moving, vanishing, and spleef bricks BEFORE Rapier step (eliminates 1-tick kinematic lag)
   const t = world.simTime;
   for (let i = 0; i < world.brickCount; i++) {
     if (!world.bActive[i]) {
@@ -1746,6 +1753,11 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
         }
       }
     }
+  }
+
+  // 1b. Step Rapier3D WASM rigid-body & constraint simulation (dynamic blocks, welds, hinges, buoyancy)
+  if (!isClient && world.physicsBackend?.isReady()) {
+    world.physicsBackend.step(world, dt, cb, isClient);
   }
 
   // 2. Natural Disaster active physics (host/solo authoritative; clients receive snapshots)
@@ -1923,9 +1935,9 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
   let pz = world.pPosZ[i];
   const wasGrounded = world.pGrounded[i] !== 0;
 
-  // Carry by moving platform BEFORE horizontal/vertical collision (using brick stood on last tick)
+  // Carry by moving or dynamic platform BEFORE horizontal/vertical collision (using brick stood on last tick)
   const prevStand = world.pStandingBrick[i];
-  if (prevStand >= 0 && prevStand < world.brickCount && world.bActive[prevStand] && (world.bFlags[prevStand] & BF_MOVING)) {
+  if (prevStand >= 0 && prevStand < world.brickCount && world.bActive[prevStand] && (world.bFlags[prevStand] & (BF_MOVING | BF_DYNAMIC))) {
     px += world.bVelX[prevStand] * dt;
     py += world.bVelY[prevStand] * dt;
     pz += world.bVelZ[prevStand] * dt;

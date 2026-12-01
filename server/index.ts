@@ -565,6 +565,7 @@ export async function startServer(
         ? body.scripts.slice(0, 24).filter((sc: any) => sc && typeof sc.id === 'string' && typeof sc.name === 'string' && Array.isArray(sc.stacks))
         : [],
       customSfx: Array.isArray(body.customSfx) ? body.customSfx.slice(0, 32) : [],
+      joints: Array.isArray(body.joints) ? body.joints.slice(0, 256) : [],
       killPlaneY: typeof body.killPlaneY === 'number' && Number.isFinite(body.killPlaneY) ? Math.max(-256, Math.min(256, body.killPlaneY)) : -28,
       thumbCamera: body.thumbCamera &&
         Array.isArray(body.thumbCamera.eye) && body.thumbCamera.eye.length === 3 && body.thumbCamera.eye.every((v: unknown) => typeof v === 'number' && Number.isFinite(v)) &&
