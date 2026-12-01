@@ -12,6 +12,7 @@ import {
   MAX_PROJECTILES,
   MAX_DEBRIS,
   MODE_DISASTER,
+  BF_DYNAMIC,
 } from './physics';
 import { lerpAngle } from './math';
 import { AVATAR_BYTES, type AvatarConfig, defaultAvatar, packAvatarBytes, unpackAvatarBytes } from './avatar';
@@ -198,7 +199,7 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
   }
   v.setUint8(debCountOffset, dCount);
 
-  // Scalable changed/destroyed brick delta sync (works for up to 12,000 bricks!)
+  // Scalable changed/destroyed brick delta sync (works for up to 12,000 bricks, including color/alpha visual deltas!)
   const deltaCountOffset = o;
   o += 2;
   let dSent = 0;
@@ -206,11 +207,15 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
     const total = world.bChangedCount;
     const cap = Math.min(total, MAX_BRICK_DELTAS);
     const start = total > MAX_BRICK_DELTAS ? (world.bChangedCursor % total) : 0;
-    for (let k = 0; k < cap && o + 5 <= TX_SNAP_BUF.byteLength; k++) {
+    for (let k = 0; k < cap && o + 9 <= TX_SNAP_BUF.byteLength; k++) {
       const idx = world.bChangedList[(start + k) % total];
       v.setUint16(o, idx, true); o += 2;
       v.setUint8(o++, world.bActive[idx]);
       v.setUint16(o, world.bFlags[idx], true); o += 2;
+      v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColR[idx] * 255))));
+      v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColG[idx] * 255))));
+      v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColB[idx] * 255))));
+      v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bAlpha[idx] * 255))));
       dSent++;
     }
     if (total > MAX_BRICK_DELTAS) {
@@ -218,18 +223,99 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
     }
   } else {
     const scanCap = Math.min(world.brickCount, 1024);
-    for (let idx = 0; idx < scanCap && dSent < MAX_BRICK_DELTAS && o + 5 <= TX_SNAP_BUF.byteLength; idx++) {
+    for (let idx = 0; idx < scanCap && dSent < MAX_BRICK_DELTAS && o + 9 <= TX_SNAP_BUF.byteLength; idx++) {
       if (!world.bActive[idx]) {
         v.setUint16(o, idx, true); o += 2;
         v.setUint8(o++, 0);
         v.setUint16(o, world.bFlags[idx], true); o += 2;
+        v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColR[idx] * 255))));
+        v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColG[idx] * 255))));
+        v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColB[idx] * 255))));
+        v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bAlpha[idx] * 255))));
         dSent++;
       }
     }
   }
   v.setUint16(deltaCountOffset, dSent, true);
 
+  // Awake Dynamic Rigid-Body replication (14 bytes each: uint16 idx + 3x int16 pos/32 + 6-byte smallest-three quat)
+  const dynCountOffset = o;
+  if (o + 2 <= TX_SNAP_BUF.byteLength) {
+    o += 2;
+    let dynSent = 0;
+    const maxDyn = 128;
+    for (let idx = 0; idx < world.brickCount && dynSent < maxDyn && o + 14 <= TX_SNAP_BUF.byteLength; idx++) {
+      if (!world.bActive[idx] || !(world.bFlags[idx] & BF_DYNAMIC) || !world.bAwake[idx]) continue;
+      v.setUint16(o, idx, true); o += 2;
+      v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosX[idx] * 32))), true); o += 2;
+      v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosY[idx] * 32))), true); o += 2;
+      v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosZ[idx] * 32))), true); o += 2;
+      const qo = idx * 4;
+      o = packSmallestThreeQuat(v, o, world.bQuat[qo], world.bQuat[qo + 1], world.bQuat[qo + 2], world.bQuat[qo + 3]);
+      dynSent++;
+    }
+    v.setUint16(dynCountOffset, dynSent, true);
+  }
+
   return TX_SNAP_U8.subarray(0, o);
+}
+
+// Smallest-three quaternion compression (6 bytes: 2-bit largest index + three signed 15-bit components in [-1/sqrt2, +1/sqrt2])
+const INV_SQRT2 = Math.SQRT1_2;
+export function packSmallestThreeQuat(
+  view: DataView,
+  offset: number,
+  qx: number, qy: number, qz: number, qw: number
+): number {
+  const len = Math.hypot(qx, qy, qz, qw) || 1;
+  const q = [qx / len, qy / len, qz / len, qw / len];
+  let maxIdx = 0;
+  let maxAbs = Math.abs(q[0]);
+  for (let i = 1; i < 4; i++) {
+    const a = Math.abs(q[i]);
+    if (a > maxAbs) { maxAbs = a; maxIdx = i; }
+  }
+  const sign = q[maxIdx] < 0 ? -1 : 1;
+  let c0 = 0, c1 = 0, c2 = 0;
+  let k = 0;
+  for (let i = 0; i < 4; i++) {
+    if (i === maxIdx) continue;
+    const v = Math.max(-INV_SQRT2, Math.min(INV_SQRT2, q[i] * sign));
+    const q15 = Math.round(((v / INV_SQRT2) * 0.5 + 0.5) * 16383); // 14-bit unsigned [0..16383]
+    if (k === 0) c0 = q15;
+    else if (k === 1) c1 = q15;
+    else c2 = q15;
+    k++;
+  }
+  // Pack 2-bit maxIdx + 14-bit c0 into uint16, c1 into uint16, c2 into uint16 (6 bytes total)
+  view.setUint16(offset, ((maxIdx & 3) << 14) | (c0 & 0x3fff), true);
+  view.setUint16(offset + 2, c1 & 0x3fff, true);
+  view.setUint16(offset + 4, c2 & 0x3fff, true);
+  return offset + 6;
+}
+
+export function unpackSmallestThreeQuat(
+  view: DataView,
+  offset: number,
+  out: Float32Array,
+  outOffset: number
+): number {
+  const w0 = view.getUint16(offset, true);
+  const w1 = view.getUint16(offset + 2, true);
+  const w2 = view.getUint16(offset + 4, true);
+  const maxIdx = (w0 >>> 14) & 3;
+  const vals = [
+    (((w0 & 0x3fff) / 16383) * 2 - 1) * INV_SQRT2,
+    (((w1 & 0x3fff) / 16383) * 2 - 1) * INV_SQRT2,
+    (((w2 & 0x3fff) / 16383) * 2 - 1) * INV_SQRT2,
+  ];
+  const sumSq = vals[0] * vals[0] + vals[1] * vals[1] + vals[2] * vals[2];
+  const largest = Math.sqrt(Math.max(0, 1 - sumSq));
+  let k = 0;
+  for (let i = 0; i < 4; i++) {
+    out[outOffset + i] = i === maxIdx ? largest : vals[k++];
+  }
+  return offset + 6;
 }
 
 export function encodeChatPacket(slot: number, text: string): Uint8Array<ArrayBuffer> {
@@ -607,16 +693,44 @@ export function applySnapshotPacket(
     }
   }
 
-  // Scalable changed/destroyed brick delta sync (uint16 flags so BF_BURNING replicates!)
+  // Scalable changed/destroyed brick delta sync (uint16 flags + RGBA visual delta)
   if (o + 2 <= view.byteLength) {
     const dCount = view.getUint16(o, true); o += 2;
-    for (let k = 0; k < dCount && o + 5 <= view.byteLength; k++) {
+    for (let k = 0; k < dCount && o + 9 <= view.byteLength; k++) {
       const idx = view.getUint16(o, true); o += 2;
       const active = view.getUint8(o++);
       const flagsFull = view.getUint16(o, true); o += 2;
+      const cr = view.getUint8(o++) / 255;
+      const cg = view.getUint8(o++) / 255;
+      const cb = view.getUint8(o++) / 255;
+      const ca = view.getUint8(o++) / 255;
       if (idx < world.brickCount) {
         world.bActive[idx] = active;
         world.bFlags[idx] = flagsFull;
+        world.bColR[idx] = cr;
+        world.bColG[idx] = cg;
+        world.bColB[idx] = cb;
+        world.bAlpha[idx] = ca;
+      }
+    }
+  }
+
+  // Awake Dynamic Rigid-Body replication (smallest-three 6-byte quaternion)
+  if (o + 2 <= view.byteLength) {
+    const dynCount = view.getUint16(o, true); o += 2;
+    for (let k = 0; k < dynCount && o + 14 <= view.byteLength; k++) {
+      const idx = view.getUint16(o, true); o += 2;
+      const dx = view.getInt16(o, true) / 32; o += 2;
+      const dy = view.getInt16(o, true) / 32; o += 2;
+      const dz = view.getInt16(o, true) / 32; o += 2;
+      if (idx < world.brickCount) {
+        world.bPosX[idx] = dx;
+        world.bPosY[idx] = dy;
+        world.bPosZ[idx] = dz;
+        world.bFlags[idx] |= BF_DYNAMIC;
+        o = unpackSmallestThreeQuat(view, o, world.bQuat, idx * 4);
+      } else {
+        o += 6;
       }
     }
   }

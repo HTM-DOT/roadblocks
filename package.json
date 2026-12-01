@@ -17,6 +17,7 @@
     "deploy:neon": "node scripts/deploy-neon.mjs"
   },
   "dependencies": {
+    "@dimforge/rapier3d-compat": "^0.21.0",
     "@google/genai": "^2.4.0",
     "@neon/functions": "^0.11.0",
     "@tailwindcss/vite": "4.0.17",

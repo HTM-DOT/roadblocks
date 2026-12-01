@@ -844,3 +844,136 @@ test('Engine Upgrade Regressions: Jumping on wedge, walking DOWN wedge, client p
   // Player at x=15 (2 studs from surface, 15 studs from center > 9.0) must still detect prompt!
   assert.equal(w3.findNearestPromptBrick(15, 2, 0, 9.0), wideDoor, 'P2-7: Large brick prompt must be detectable near its surface');
 });
+
+
+// --- Phase 1 Engine Stabilization & Structural Bug Tests ---
+
+import { loadCustomPlace } from './maps';
+import { BlockScriptRuntime } from './scriptRuntime';
+import { encodeSnapshotPacket, applySnapshotPacket } from './netcode';
+import { RenderBatches, INSTANCE_FLOATS } from './instanceBuilder';
+
+test('Phase 1.1: 2,000+ large bricks never overflow spatial grid & decorative bricks are skipped', () => {
+  const w = new WorldState();
+  w.resetPools();
+  // Add 1,000 purely decorative (flags=0, no tag) bricks
+  for (let i = 0; i < 1000; i++) {
+    w.addBrick(i * 2, 10, 0, 2, 2, 2, 1, 1, 1, 0, 0, 0.5);
+  }
+  // Add 2,100 large solid bricks (each spans > 24 small cells at 8-stud grid!)
+  const firstLarge = w.brickCount;
+  for (let i = 0; i < 2100; i++) {
+    const gx = (i % 50) * 40;
+    const gz = Math.floor(i / 50) * 40;
+    w.addBrick(gx, 0, gz, 36, 4, 36, 0.5, 0.5, 0.5, 0, BF_SOLID);
+  }
+  w.rebuildSpatialGrid();
+
+  // Verify the 2,099th large brick (way past old LARGE_BRICK_CAP=512!) is found by querySpatialAABB
+  const lastIdx = firstLarge + 2099;
+  const lx = w.bPosX[lastIdx];
+  const lz = w.bPosZ[lastIdx];
+  const hits = w.querySpatialAABB(lx - 1, -2, lz - 1, lx + 1, 2, lz + 1);
+  let foundLast = false;
+  for (let i = 0; i < hits; i++) {
+    if (w.queryOut[i] === lastIdx) foundLast = true;
+  }
+  assert.equal(foundLast, true, '2,100th large brick must still have collision');
+
+  // Verify decorative bricks (flags=0, no tag) are NOT returned by spatial query
+  const decHits = w.querySpatialAABB(-1, 8, -1, 5, 12, 1);
+  for (let i = 0; i < decHits; i++) {
+    assert.ok(w.queryOut[i] >= firstLarge, 'purely decorative brick should not be in spatial grid');
+  }
+});
+
+test('Phase 1.2: loadCustomPlace respects movePhase=0 sync and empty tools=[]', () => {
+  const w = new WorldState();
+  loadCustomPlace(
+    w,
+    [
+      { x: 0, y: 2, z: 0, sx: 4, sy: 1, sz: 4, colorIdx: 0, mat: 0, flags: BF_SOLID, moveAxis: 1, moveAmp: 8, moveFreq: 2, movePhase: 0 },
+      { x: 0, y: 3, z: 0, sx: 4, sy: 1, sz: 4, colorIdx: 1, mat: 0, flags: BF_SOLID, moveAxis: 1, moveAmp: 8, moveFreq: 2, movePhase: 0 },
+    ],
+    []
+  );
+  assert.deepEqual(w.customTools, [], 'tools: [] must stay empty');
+  assert.equal(w.bMovePhase[0], 0);
+  assert.equal(w.bMovePhase[1], 0);
+  stepWorld(w, 1 / 30);
+  assert.equal(w.bPosX[0], w.bPosX[1], 'multi-brick moving group with movePhase=0 must stay synchronized');
+});
+
+test('Phase 1.3 & 1.4: tagToBricks incremental grid update, color/alpha netcode delta, pvar, ui_sound_at_tag, and back-to-front transp sort', () => {
+  const host = new WorldState();
+  host.resetPools();
+  const b0 = host.addBrick(0, 0, 0, 4, 2, 4, 1, 1, 1, 0, BF_SOLID, 1.0);
+  host.setBrickTag(b0, 'door');
+  const b1 = host.addBrick(30, 5, -10, 2, 2, 2, 1, 1, 1, 0, BF_SOLID, 1.0);
+  host.setBrickTag(b1, 'bell');
+  host.rebuildSpatialGrid();
+
+  // Client mirror
+  const client = new WorldState();
+  client.resetPools();
+  client.addBrick(0, 0, 0, 4, 2, 4, 1, 1, 1, 0, BF_SOLID, 1.0);
+  client.addBrick(30, 5, -10, 2, 2, 2, 1, 1, 1, 0, BF_SOLID, 1.0);
+
+  let lastSfxPos: [number, number, number] | null = null;
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: () => {},
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: () => {},
+  });
+  rt.loadScripts([
+    {
+      id: 's1',
+      name: 'test',
+      enabled: true,
+      stacks: [
+        [
+          { id: 'e1', op: 'ev_game_start', fields: {} },
+          { id: 'm1', op: 'w_move_bricks', fields: { tag: 'door', dx: 12, dy: 0, dz: 0 } },
+          { id: 'c1', op: 'w_set_color', fields: { tag: 'door', colorIdx: 2 } },
+          { id: 'a1', op: 'w_set_alpha', fields: { tag: 'door', alpha: 0.5 } },
+          { id: 'p1', op: 'pvar_set', fields: { name: 'keys', val: 3 } },
+          { id: 'u1', op: 'ui_sound_at_tag', fields: { tag: 'bell', sound: 'Chime' } },
+        ],
+      ],
+    },
+  ]);
+  rt.triggerGameStart();
+  rt.tick(host, 1 / 30, {
+    onSfx: (_id, x, y, z) => { lastSfxPos = [x, y, z]; },
+  });
+
+  // Incremental grid update found moved brick at x=12
+  assert.equal(host.bPosX[b0], 12);
+  const hits = host.querySpatialAABB(11, -1, -1, 13, 1, 1);
+  let foundMoved = false;
+  for (let i = 0; i < hits; i++) if (host.queryOut[i] === b0) foundMoved = true;
+  assert.equal(foundMoved, true);
+
+  // ui_sound_at_tag played at bell's world coordinates (30, 5, -10)
+  assert.deepEqual(lastSfxPos, [30, 5, -10]);
+
+  // Color & alpha delta replicate through binary snapshot
+  const snap = encodeSnapshotPacket(host, 1);
+  applySnapshotPacket(new DataView(snap.buffer, snap.byteOffset, snap.byteLength), client, 1);
+  assert.ok(Math.abs(client.bAlpha[0] - 0.5) < 0.02, 'alpha delta must replicate');
+  assert.ok(Math.abs(client.bColR[0] - host.bColR[0]) < 0.02, 'color delta must replicate');
+
+  // Back-to-front transparent sort places farthest brick first
+  const tw = new WorldState();
+  tw.resetPools();
+  tw.addBrick(0, 0, -5, 2, 2, 2, 1, 0, 0, 0, BF_SOLID, 0.4);   // near (dist 5)
+  tw.addBrick(0, 0, -30, 2, 2, 2, 0, 1, 0, 0, BF_SOLID, 0.4);  // far (dist 30)
+  tw.addBrick(0, 0, -15, 2, 2, 2, 0, 0, 1, 0, BF_SOLID, 0.4);  // mid (dist 15)
+  const batches = new RenderBatches();
+  batches.buildFromWorld(tw, -1, undefined, 0, 0, 0);
+  assert.equal(batches.brickTranspCount, 3);
+  assert.equal(batches.brickTransp[14], -30, 'farthest transparent brick must be drawn first');
+  assert.equal(batches.brickTransp[INSTANCE_FLOATS + 14], -15);
+  assert.equal(batches.brickTransp[2 * INSTANCE_FLOATS + 14], -5, 'nearest transparent brick must be drawn last');
+});

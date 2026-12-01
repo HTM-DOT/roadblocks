@@ -172,3 +172,46 @@ test('Engine Upgrade: binary snapshot replicates atmospherePreset cleanly', () =
   applySnapshotPacket(new DataView(pkt2.buffer, pkt2.byteOffset, pkt2.byteLength), client, 0);
   assert.equal(client.atmospherePreset, '');
 });
+
+
+import { packSmallestThreeQuat, unpackSmallestThreeQuat } from './netcode';
+import { BF_SOLID, BF_DYNAMIC } from './physics';
+
+test('Phase 4: smallest-three 6-byte quaternion compression & awake dynamic rigid-body replication', () => {
+  const buf = new ArrayBuffer(8);
+  const view = new DataView(buf);
+  const out = new Float32Array(4);
+
+  // Test arbitrary normalized quaternion
+  const raw = [0.27, -0.65, 0.38, 0.60];
+  const len = Math.hypot(...raw);
+  const q = raw.map((v) => v / len);
+  packSmallestThreeQuat(view, 0, q[0], q[1], q[2], q[3]);
+  unpackSmallestThreeQuat(view, 0, out, 0);
+
+  // Quaternions q and -q represent the same orientation (dot product near ±1)
+  const dot = Math.abs(q[0] * out[0] + q[1] * out[1] + q[2] * out[2] + q[3] * out[3]);
+  assert.ok(dot > 0.9999, `quaternion dot accuracy too low: ${dot}`);
+
+  // Test full snapshot replication of an awake BF_DYNAMIC brick
+  const host = new WorldState();
+  host.resetPools();
+  const b = host.addBrick(12.5, 8.25, -4.5, 2, 2, 2, 1, 0.5, 0.2, 0, BF_SOLID | BF_DYNAMIC);
+  host.bAwake[b] = 1;
+  host.setBrickQuat(b, q[0], q[1], q[2], q[3]);
+
+  const client = new WorldState();
+  client.resetPools();
+  client.addBrick(0, 0, 0, 2, 2, 2, 1, 0.5, 0.2, 0, BF_SOLID | BF_DYNAMIC);
+
+  const snap = encodeSnapshotPacket(host, 1);
+  applySnapshotPacket(new DataView(snap.buffer, snap.byteOffset, snap.byteLength), client, 1);
+
+  assert.ok(Math.abs(client.bPosX[0] - 12.5) < 0.05);
+  assert.ok(Math.abs(client.bPosY[0] - 8.25) < 0.05);
+  assert.ok(Math.abs(client.bPosZ[0] - -4.5) < 0.05);
+  const cdot = Math.abs(
+    q[0] * client.bQuat[0] + q[1] * client.bQuat[1] + q[2] * client.bQuat[2] + q[3] * client.bQuat[3]
+  );
+  assert.ok(cdot > 0.999, `replicated dynamic brick quaternion diverged: dot=${cdot}`);
+});

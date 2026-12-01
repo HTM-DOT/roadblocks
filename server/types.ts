@@ -22,9 +22,29 @@ export interface SerializedBrick {
   moveFreq?: number;
   movePhase?: number;
   tag?: string;
-  shape?: number; // 0 = box, 1 = wedge ramp
+  shape?: number; // 0 = box, 1 = wedge, 2 = cylinder, 3 = sphere, 4 = corner wedge
   rotY?: number;  // 0..3 (0/90/180/270 deg around Y)
+  quat?: [number, number, number, number]; // v2 full quaternion [x, y, z, w]
+  anchored?: boolean; // v2: default true; false => BF_DYNAMIC rigid body
+  density?: number;
+  friction?: number;
+  restitution?: number;
   prompt?: string; // ProximityPrompt [E] label
+}
+
+export interface JointDef {
+  id?: string;
+  type: 'weld' | 'hinge' | 'spring' | 'rope';
+  brickA: number;
+  brickB: number;
+  anchorA?: [number, number, number];
+  anchorB?: [number, number, number];
+  axis?: [number, number, number];
+  breakForce?: number;
+  motorSpeed?: number;
+  stiffness?: number;
+  damping?: number;
+  restLength?: number;
 }
 
 // Compact packed tuple format for fast storage & transmission of up to 12,000 bricks:
@@ -133,6 +153,7 @@ export interface PublishedPlaceRecord {
   bricks?: SerializedBrick[]; // legacy compatibility when small
   scripts?: BlockScriptDoc[];
   customSfx?: CustomSfxAsset[];
+  joints?: JointDef[];
   killPlaneY?: number;
   thumbCamera: StudioCameraPose;
   thumbDataUrl: string;

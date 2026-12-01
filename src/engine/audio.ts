@@ -431,7 +431,10 @@ export class SoundEngine {
     });
   }
 
-  public playFallThud(x?: number, y?: number, z?: number): void {
+  private lastFoleyMs = 0;
+  private ambientNodes = new Map<string, { src: AudioScheduledSourceNode; gain: GainNode; filter: BiquadFilterNode }>();
+
+  public playFallThud(x?: number, y?: number, z?: number, pitch = 1, gainScale = 1): void {
     const ctx = this.ready();
     if (!ctx) return;
     const out = this.getOutput(ctx, x, y, z, 90);
@@ -440,13 +443,130 @@ export class SoundEngine {
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
     osc.type = 'sine';
-    osc.frequency.setValueAtTime(140, now);
-    osc.frequency.exponentialRampToValueAtTime(48, now + 0.16);
-    g.gain.setValueAtTime(0.24, now);
+    osc.frequency.setValueAtTime(140 * pitch, now);
+    osc.frequency.exponentialRampToValueAtTime(48 * pitch, now + 0.16);
+    g.gain.setValueAtTime(0.24 * gainScale, now);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
     osc.connect(g);
     g.connect(out);
     osc.start(now);
     osc.stop(now + 0.19);
+  }
+
+  /**
+   * Velocity-proportional dynamic physical foley (plastic, concrete/stone, metal truss, neon).
+   */
+  public playImpactFoley(speed: number, mat: number, x?: number, y?: number, z?: number): void {
+    const ctx = this.ready();
+    if (!ctx || !this.noiseBuf) return;
+    const nowMs = performance.now();
+    if (nowMs - this.lastFoleyMs < 45) return;
+    this.lastFoleyMs = nowMs;
+
+    const out = this.getOutput(ctx, x, y, z, 110);
+    if (!out) return;
+    const intensity = Math.max(0.08, Math.min(1.0, (speed - 5) / 28));
+    const now = ctx.currentTime;
+
+    // Material-dependent resonant body hit
+    const osc = ctx.createOscillator();
+    const og = ctx.createGain();
+    const isMetal = mat === 4;
+    const isStone = mat === 1;
+    osc.type = isMetal ? 'triangle' : isStone ? 'sine' : 'square';
+    const baseFreq = isMetal ? 520 : isStone ? 145 : 280;
+    const jitter = 0.9 + Math.random() * 0.22;
+    osc.frequency.setValueAtTime(baseFreq * jitter, now);
+    osc.frequency.exponentialRampToValueAtTime(baseFreq * (isMetal ? 0.85 : 0.45) * jitter, now + (isMetal ? 0.22 : 0.11));
+    og.gain.setValueAtTime(intensity * (isMetal ? 0.14 : 0.18), now);
+    og.gain.exponentialRampToValueAtTime(0.001, now + (isMetal ? 0.24 : 0.12));
+    osc.connect(og);
+    og.connect(out);
+    osc.start(now);
+    osc.stop(now + (isMetal ? 0.26 : 0.13));
+
+    // Short filtered noise transient
+    const nsrc = ctx.createBufferSource();
+    nsrc.buffer = this.noiseBuf;
+    const flt = ctx.createBiquadFilter();
+    flt.type = 'bandpass';
+    flt.frequency.setValueAtTime(isMetal ? 3400 : isStone ? 900 : 1850, now);
+    flt.Q.value = isMetal ? 4.0 : 1.5;
+    const ng = ctx.createGain();
+    ng.gain.setValueAtTime(intensity * 0.16, now);
+    ng.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+    nsrc.connect(flt);
+    flt.connect(ng);
+    ng.connect(out);
+    nsrc.start(now);
+    nsrc.stop(now + 0.09);
+  }
+
+  /**
+   * Continuous crossfaded procedural ambient soundscape loops ('wind' | 'rain' | 'water' | 'neon' | 'cave').
+   */
+  public setAmbientLayer(kind: 'wind' | 'rain' | 'water' | 'neon' | 'cave', targetGain: number, fadeSec = 0.6): void {
+    const ctx = this.ready();
+    if (!ctx) return;
+    const clamped = Math.max(0, Math.min(0.45, targetGain));
+    const now = ctx.currentTime;
+    let entry = this.ambientNodes.get(kind);
+
+    if (clamped <= 0.002) {
+      if (entry) {
+        entry.gain.gain.cancelScheduledValues(now);
+        entry.gain.gain.setValueAtTime(Math.max(0.0001, entry.gain.gain.value), now);
+        entry.gain.gain.linearRampToValueAtTime(0.0001, now + fadeSec);
+        const old = entry;
+        this.ambientNodes.delete(kind);
+        setTimeout(() => {
+          try { old.src.stop(); old.src.disconnect(); old.gain.disconnect(); } catch { /* ignore */ }
+        }, Math.ceil((fadeSec + 0.1) * 1000));
+      }
+      return;
+    }
+
+    if (!entry) {
+      const filter = ctx.createBiquadFilter();
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.0001, now);
+      let src: AudioScheduledSourceNode;
+      if (kind === 'neon') {
+        const osc = ctx.createOscillator();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(118, now);
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(260, now);
+        src = osc;
+      } else {
+        if (!this.noiseBuf) return;
+        const nsrc = ctx.createBufferSource();
+        nsrc.buffer = this.noiseBuf;
+        nsrc.loop = true;
+        filter.type = kind === 'rain' ? 'highpass' : 'bandpass';
+        filter.frequency.setValueAtTime(
+          kind === 'wind' ? 380 : kind === 'rain' ? 2400 : kind === 'water' ? 680 : 190,
+          now
+        );
+        filter.Q.value = kind === 'wind' ? 2.4 : kind === 'cave' ? 3.5 : 1.0;
+        src = nsrc;
+      }
+      src.connect(filter);
+      filter.connect(gain);
+      gain.connect(this.master || ctx.destination);
+      src.start(now);
+      entry = { src, gain, filter };
+      this.ambientNodes.set(kind, entry);
+    }
+
+    entry.gain.gain.cancelScheduledValues(now);
+    entry.gain.gain.setValueAtTime(Math.max(0.0001, entry.gain.gain.value), now);
+    entry.gain.gain.linearRampToValueAtTime(clamped, now + fadeSec);
+  }
+
+  public stopAllAmbient(): void {
+    for (const k of Array.from(this.ambientNodes.keys())) {
+      this.setAmbientLayer(k as 'wind' | 'rain' | 'water' | 'neon' | 'cave', 0, 0.15);
+    }
   }
 }

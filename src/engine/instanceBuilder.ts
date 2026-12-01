@@ -21,7 +21,11 @@ import {
   BF_VANISHING,
   BF_SPLEEF,
   BF_BURNING,
+  BF_DYNAMIC,
   SHAPE_WEDGE,
+  SHAPE_CYLINDER,
+  SHAPE_SPHERE,
+  SHAPE_CORNER_WEDGE,
   MODE_DISASTER,
   DISASTER_NONE,
   DISASTER_ACID,
@@ -140,6 +144,11 @@ export class RenderBatches {
   public readonly spheres = new Float32Array(MAX_SPHERE_INST * INSTANCE_FLOATS);
   public sphereCount = 0;
 
+  // Preallocated scratch buffers for zero-allocation back-to-front transparent sorting
+  private readonly sortOrder = new Int32Array(MAX_TRANSP_INST);
+  private readonly sortDistSq = new Float32Array(MAX_TRANSP_INST);
+  private readonly sortScratch = new Float32Array(MAX_TRANSP_INST * INSTANCE_FLOATS);
+
   public readonly swords = new Float32Array(MAX_SWORD_INST * INSTANCE_FLOATS);
   public swordCount = 0;
 
@@ -250,20 +259,25 @@ export class RenderBatches {
     qx: number, qy: number, qz: number, qw: number,
     sx: number, sy: number, sz: number,
     r: number, g: number, b: number, a: number,
-    mat: number
+    mat: number,
+    opaque = true
   ): void {
-    if (this.brickOpaqueCount >= MAX_BRICK_INST) return;
-    const o = this.brickOpaqueCount * INSTANCE_FLOATS;
-    mat4FromPosQuatScale(this.brickOpaque, o, px, py, pz, qx, qy, qz, qw, sx, sy, sz);
-    this.brickOpaque[o + 16] = r;
-    this.brickOpaque[o + 17] = g;
-    this.brickOpaque[o + 18] = b;
-    this.brickOpaque[o + 19] = a;
-    this.brickOpaque[o + 20] = mat;
-    this.brickOpaque[o + 21] = sx;
-    this.brickOpaque[o + 22] = sy;
-    this.brickOpaque[o + 23] = sz;
-    this.brickOpaqueCount++;
+    const buf = opaque ? this.brickOpaque : this.brickTransp;
+    const max = opaque ? MAX_BRICK_INST : MAX_TRANSP_INST;
+    const count = opaque ? this.brickOpaqueCount : this.brickTranspCount;
+    if (count >= max) return;
+    const o = count * INSTANCE_FLOATS;
+    mat4FromPosQuatScale(buf, o, px, py, pz, qx, qy, qz, qw, sx, sy, sz);
+    buf[o + 16] = r;
+    buf[o + 17] = g;
+    buf[o + 18] = b;
+    buf[o + 19] = a;
+    buf[o + 20] = mat;
+    buf[o + 21] = sx;
+    buf[o + 22] = sy;
+    buf[o + 23] = sz;
+    if (opaque) this.brickOpaqueCount = count + 1;
+    else this.brickTranspCount = count + 1;
   }
 
   private pushHead(
@@ -692,7 +706,71 @@ export class RenderBatches {
     }
   }
 
-  public buildFromWorld(world: WorldState, hideLocalSlot = -1, viewProj?: Float32Array): void {
+  private sortBatchBackToFront(buf: Float32Array, count: number, camX: number, camY: number, camZ: number): void {
+    if (count <= 1) return;
+    const dist = this.sortDistSq;
+    const order = this.sortOrder;
+    for (let i = 0; i < count; i++) {
+      const o = i * INSTANCE_FLOATS;
+      const dx = buf[o + 12] - camX;
+      const dy = buf[o + 13] - camY;
+      const dz = buf[o + 14] - camZ;
+      dist[i] = dx * dx + dy * dy + dz * dz;
+      order[i] = i;
+    }
+    // In-place insertion / quicksort hybrid on index array (descending = farthest first)
+    const sortRange = (lo: number, hi: number): void => {
+      if (hi - lo <= 16) {
+        for (let i = lo + 1; i <= hi; i++) {
+          const idx = order[i];
+          const d = dist[idx];
+          let j = i - 1;
+          while (j >= lo && dist[order[j]] < d) {
+            order[j + 1] = order[j];
+            j--;
+          }
+          order[j + 1] = idx;
+        }
+        return;
+      }
+      const pivot = dist[order[(lo + hi) >> 1]];
+      let i = lo;
+      let j = hi;
+      while (i <= j) {
+        while (dist[order[i]] > pivot) i++;
+        while (dist[order[j]] < pivot) j--;
+        if (i <= j) {
+          const tmp = order[i];
+          order[i] = order[j];
+          order[j] = tmp;
+          i++;
+          j--;
+        }
+      }
+      if (lo < j) sortRange(lo, j);
+      if (i < hi) sortRange(i, hi);
+    };
+    sortRange(0, count - 1);
+
+    const scratch = this.sortScratch;
+    for (let i = 0; i < count; i++) {
+      const src = order[i] * INSTANCE_FLOATS;
+      const dst = i * INSTANCE_FLOATS;
+      for (let k = 0; k < INSTANCE_FLOATS; k++) {
+        scratch[dst + k] = buf[src + k];
+      }
+    }
+    buf.set(scratch.subarray(0, count * INSTANCE_FLOATS), 0);
+  }
+
+  public buildFromWorld(
+    world: WorldState,
+    hideLocalSlot = -1,
+    viewProj?: Float32Array,
+    camX?: number,
+    camY?: number,
+    camZ?: number
+  ): void {
     this.brickOpaqueCount = 0;
     this.brickTranspCount = 0;
     this.wedgeOpaqueCount = 0;
@@ -703,7 +781,7 @@ export class RenderBatches {
     this.propCount.fill(0);
     this.lastCulledCount = 0;
 
-    const doCull = !!viewProj && world.brickCount > 256;
+    const doCull = !!viewProj && world.brickCount > 64;
     if (doCull && viewProj) {
       this.extractFrustumPlanes(viewProj);
     }
@@ -748,13 +826,30 @@ export class RenderBatches {
       }
 
       const rot = world.bRotY[i] & 3;
-      if (world.bShape[i] === SHAPE_WEDGE) {
+      const shape = world.bShape[i];
+      const isDyn = (world.bFlags[i] & BF_DYNAMIC) !== 0;
+      const qo = i * 4;
+      const hasQuat = isDyn || Math.abs(world.bQuat[qo]) > 1e-4 || Math.abs(world.bQuat[qo + 2]) > 1e-4;
+
+      if (shape === SHAPE_SPHERE) {
+        this.pushSphere(cx, cy, cz, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
+      } else if (shape === SHAPE_CYLINDER) {
+        this.pushProp(PROP_CYL, cx, cy, cz, 0, rot * (Math.PI * 0.5), 0, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
+      } else if (shape === SHAPE_WEDGE || shape === SHAPE_CORNER_WEDGE) {
         this.pushWedge(
           a >= 0.99,
           cx, cy, cz,
           rot * (Math.PI * 0.5),
           hx * 2, hy * 2, hz * 2,
           r, g, b, a, mat
+        );
+      } else if (hasQuat) {
+        this.pushBrickQuat(
+          cx, cy, cz,
+          world.bQuat[qo], world.bQuat[qo + 1], world.bQuat[qo + 2], world.bQuat[qo + 3] || 1,
+          hx * 2, hy * 2, hz * 2,
+          r, g, b, a, mat,
+          a >= 0.99
         );
       } else if (rot !== 0) {
         this.pushBrick(
@@ -1019,6 +1114,16 @@ export class RenderBatches {
         world.ptColR[i], world.ptColG[i], world.ptColB[i], ratio * 0.88,
         MAT_NEON
       );
+    }
+
+    // 7. Sort transparent batches back-to-front relative to camera (eliminates alpha overlap artifacts)
+    if (camX !== undefined && camY !== undefined && camZ !== undefined) {
+      if (this.brickTranspCount > 1) {
+        this.sortBatchBackToFront(this.brickTransp, this.brickTranspCount, camX, camY, camZ);
+      }
+      if (this.wedgeTranspCount > 1) {
+        this.sortBatchBackToFront(this.wedgeTransp, this.wedgeTranspCount, camX, camY, camZ);
+      }
     }
   }
 }

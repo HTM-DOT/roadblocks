@@ -59,6 +59,7 @@ import {
 import { loadMap, loadCustomPlace, DISASTER_MAPS } from './maps';
 import type { SerializedBrick, BlockScriptDoc, CustomSfxAsset } from '../../server/types';
 import { CustomSfxPlayer } from '../studio/sfxSynth';
+import { initRapierPhysics, RapierPhysicsBackend } from './physicsBackend';
 import { BlockScriptRuntime } from './scriptRuntime';
 import { BotController } from './bots';
 import { NetworkManager, encodeChatPacket, encodeAvatarPacket, encodeScriptHudPacket } from './netcode';
@@ -276,6 +277,9 @@ export class BloxGameEngine {
         const found = list.find((a) => a.name.toLowerCase() === key || a.id === name);
         if (found) this.customSfxPlayer.playAsset(found, false);
       },
+      onAmbientLayer: (kind, vol) => {
+        this.sound.setAmbientLayer(kind, vol);
+      },
       onPromptSync: (tag, label) => {
         if (this.net.role === 'host') this.net.broadcastRaw(encodeScriptHudPacket(4, tag, label));
       },
@@ -333,6 +337,11 @@ export class BloxGameEngine {
     });
 
     this.initPlayersAndHub();
+    const rapierBackend = new RapierPhysicsBackend();
+    this.world.physicsBackend = rapierBackend;
+    void initRapierPhysics().then((ok) => {
+      if (ok && !this.disposed) this.world.physicsDirty = true;
+    });
     this.bindEvents();
     this.exposeAutomationAPI();
   }
@@ -933,6 +942,10 @@ export class BloxGameEngine {
     onPlayerToolUse: (playerSlot: number, _toolId: number) => {
       if (this.net.role !== 'client') this.scriptRuntime.triggerToolUsed(playerSlot, _toolId);
     },
+    onBrickImpact: (brickIdx: number, speed: number, x: number, y: number, z: number, mat: number) => {
+      this.sound.playImpactFoley(speed, mat, x, y, z);
+      if (this.net.role !== 'client') this.scriptRuntime.triggerBrickImpact(this.world, brickIdx, speed);
+    },
     onDisasterPhaseChange: (phase: number, mapId: number) => {
       const mapName = DISASTER_MAPS[mapId]?.name || 'Classic Island';
       if (phase === DISASTER_PHASE_GRACE) {
@@ -1109,15 +1122,17 @@ export class BloxGameEngine {
     mat4Multiply(this.viewProjMat, this.projMat, this.viewMat);
     mat4Invert(this.invViewProjMat, this.viewProjMat);
 
-    // Directional Sun Shadow Matrix centered tightly around active play area
-    const focusX = this.world.mode === MODE_OBBY ? 0 : tx * 0.4;
-    const focusZ = this.world.mode === MODE_OBBY ? clamp(tz, -160, 0) : tz * 0.4;
+    // Directional Sun Shadow Matrix texel-snapped around the active player (crisp shadows across 800+ stud worlds)
+    const snapStep = 2.0;
+    const focusX = Math.round(tx / snapStep) * snapStep;
+    const focusY = Math.round(clamp(ty, -20, 120) / snapStep) * snapStep;
+    const focusZ = Math.round(tz / snapStep) * snapStep;
     const sunX = focusX + 55;
-    const sunY = 95;
+    const sunY = focusY + 95;
     const sunZ = focusZ + 50;
-    mat4LookAt(this.lightViewMat, sunX, sunY, sunZ, focusX, 4, focusZ, 0, 1, 0);
-    const orthoSpan = 72;
-    mat4Ortho(this.lightProjMat, -orthoSpan, orthoSpan, -orthoSpan, orthoSpan, 5, 210, z01);
+    mat4LookAt(this.lightViewMat, sunX, sunY, sunZ, focusX, focusY, focusZ, 0, 1, 0);
+    const orthoSpan = 80;
+    mat4Ortho(this.lightProjMat, -orthoSpan, orthoSpan, -orthoSpan, orthoSpan, 5, 240, z01);
     mat4Multiply(this.lightViewProjMat, this.lightProjMat, this.lightViewMat);
   }
 
@@ -1214,7 +1229,14 @@ export class BloxGameEngine {
     this.updateCamera(dt);
 
     const firstPerson = this.phase === 'playing' && !this.fixedCamActive && this.camDist < 1.2;
-    this.batches.buildFromWorld(this.world, firstPerson ? this.net.localSlot : -1, this.viewProjMat);
+    this.batches.buildFromWorld(
+      this.world,
+      firstPerson ? this.net.localSlot : -1,
+      this.viewProjMat,
+      this.camPosX,
+      this.camPosY,
+      this.camPosZ
+    );
 
     // Smoothly interpolate dynamic sky/fog/lighting atmosphere toward active preset
     const presetName = resolveAtmospherePresetName(this.world);
@@ -1427,8 +1449,11 @@ export class BloxGameEngine {
     this.net.disconnectAll();
     this.renderer?.dispose();
     this.renderer = null;
+    this.sound.stopAllAmbient();
     this.sound.dispose();
     this.customSfxPlayer.dispose();
+    this.world.physicsBackend?.dispose();
+    this.world.physicsBackend = null;
     window.removeEventListener('resize', this.onResize);
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);

@@ -9,6 +9,8 @@ import {
   TOOL_BOMB,
   TOOL_SNOWBALL,
   BF_SOLID,
+  BF_DYNAMIC,
+  BF_WATER,
 } from '../engine/physics';
 import {
   RoadblocksStudioEngine,
@@ -494,8 +496,52 @@ export function mountBloxStudioView(
           Alpha: <input id="st-prop-alpha" type="range" min="0.2" max="1" step="0.1" value="${alpha}" class="w-16" />
         </label>
       </div>
+      <div class="flex items-center justify-between gap-2">
+        <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer" title="Uncheck for real Rapier3D dynamic physics">
+          <input id="st-prop-anchored" type="checkbox" ${b.anchored !== false && !(b.flags & BF_DYNAMIC) ? 'checked' : ''} /> Anchored
+        </label>
+        <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer" title="Fluid volume with Archimedes buoyancy">
+          <input id="st-prop-water" type="checkbox" ${b.flags & BF_WATER ? 'checked' : ''} /> Water
+        </label>
+        <select id="st-prop-shape" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5 text-[10px] font-bold">
+          <option value="0" ${(b.shape || 0) === 0 ? 'selected' : ''}>Box</option>
+          <option value="1" ${b.shape === 1 ? 'selected' : ''}>Wedge</option>
+          <option value="2" ${b.shape === 2 ? 'selected' : ''}>Cylinder</option>
+          <option value="3" ${b.shape === 3 ? 'selected' : ''}>Sphere</option>
+          <option value="4" ${b.shape === 4 ? 'selected' : ''}>Corner</option>
+        </select>
+      </div>
       <div class="text-[10px] text-[#556375]">Tip: use the <strong>Move</strong> (2) and <strong>Scale</strong> (3) tools to drag arrows and handles in 3D.</div>
     `;
+    inspectorEl.querySelector('#st-prop-anchored')?.addEventListener('change', (e) => {
+      const anc = (e.target as HTMLInputElement).checked;
+      for (const idx of studio.selectedIndices) {
+        const br = studio.bricks[idx];
+        if (!br) continue;
+        br.anchored = anc;
+        if (anc) br.flags &= ~BF_DYNAMIC;
+        else br.flags |= BF_DYNAMIC | BF_SOLID;
+      }
+      updateInspector();
+    });
+    inspectorEl.querySelector('#st-prop-water')?.addEventListener('change', (e) => {
+      const isW = (e.target as HTMLInputElement).checked;
+      for (const idx of studio.selectedIndices) {
+        const br = studio.bricks[idx];
+        if (!br) continue;
+        if (isW) { br.flags = (br.flags | BF_WATER) & ~BF_SOLID; br.alpha = 0.55; }
+        else { br.flags &= ~BF_WATER; }
+      }
+      updateInspector();
+    });
+    inspectorEl.querySelector('#st-prop-shape')?.addEventListener('change', (e) => {
+      const sh = Number((e.target as HTMLSelectElement).value) || 0;
+      for (const idx of studio.selectedIndices) {
+        const br = studio.bricks[idx];
+        if (br) br.shape = sh;
+      }
+      updateInspector();
+    });
     inspectorEl.querySelector('#st-prop-tag')?.addEventListener('change', (e) => {
       studio.setSelectedTag((e.target as HTMLInputElement).value);
       blockEditor?.render();

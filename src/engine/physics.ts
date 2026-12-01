@@ -64,10 +64,45 @@ export const BF_TEAM_SPAWN = 1 << 11;
 export const BF_BURNING = 1 << 12;
 export const BF_FOLIAGE = 1 << 13;
 export const BF_INTERACT = 1 << 14;
+export const BF_DYNAMIC = 1 << 15; // Unanchored rigid body simulated by Rapier3D
+export const BF_WATER = 1 << 16;   // Buoyancy / fluid volume
+export const BF_SEAT = 1 << 17;    // Driveable VehicleSeat
 
 // Brick geometric shapes
 export const SHAPE_BOX = 0;
 export const SHAPE_WEDGE = 1;
+export const SHAPE_CYLINDER = 2;
+export const SHAPE_SPHERE = 3;
+export const SHAPE_CORNER_WEDGE = 4;
+
+export type JointType = 'weld' | 'hinge' | 'spring' | 'rope';
+
+export interface JointRecord {
+  id: string;
+  type: JointType;
+  brickA: number;
+  brickB: number;
+  anchorA?: [number, number, number];
+  anchorB?: [number, number, number];
+  axis?: [number, number, number];
+  breakForce?: number;
+  motorSpeed?: number;
+  stiffness?: number;
+  damping?: number;
+  restLength?: number;
+  broken?: boolean;
+}
+
+export interface PhysicsBackendLike {
+  isReady(): boolean;
+  syncWorld(world: WorldState): void;
+  step(world: WorldState, dt: number, cb?: SimCallbacks, isClient?: boolean): void;
+  setBrickAnchored(world: WorldState, idx: number, anchored: boolean): void;
+  applyImpulse(brickIdx: number, ix: number, iy: number, iz: number): void;
+  breakJointsForBrick(world: WorldState, brickIdx: number): number;
+  applyExplosion(world: WorldState, ex: number, ey: number, ez: number, radius: number, force: number, cb?: SimCallbacks): number;
+  dispose(): void;
+}
 
 // Projectile types
 export const PROJ_ROCKET = 1;
@@ -241,6 +276,7 @@ export interface SimCallbacks {
   onKillFeed?: (victimIdx: number, attackerIdx: number) => void;
   onBrickTouch?: (playerSlot: number, brickIdx: number) => void;
   onBrickInteract?: (playerSlot: number, brickIdx: number) => void;
+  onBrickImpact?: (brickIdx: number, speed: number, x: number, y: number, z: number, mat: number) => void;
   onBrickDestroyed?: (brickIdx: number, attackerSlot: number) => void;
   onPlayerSpawn?: (playerSlot: number) => void;
   onPlayerDied?: (playerSlot: number, attackerSlot: number) => void;
@@ -254,7 +290,18 @@ const GRID_INV_CELL = 1.0 / GRID_CELL;
 const GRID_BUCKETS = 4096;
 const GRID_MASK = GRID_BUCKETS - 1;
 const GRID_MAX_NODES = 65536;
-const LARGE_BRICK_CAP = 512;
+
+// Two-level spatial grid: Level 1 handles large bricks (cell = 32 studs) before dynamic fallback
+const GRID_CELL_LARGE = 32.0;
+const GRID_INV_CELL_LARGE = 1.0 / GRID_CELL_LARGE;
+const GRID_LARGE_BUCKETS = 2048;
+const GRID_LARGE_MASK = GRID_LARGE_BUCKETS - 1;
+const GRID_LARGE_MAX_NODES = 32768;
+
+const GRID_INTERACT_MASK =
+  BF_SOLID | BF_KILL | BF_BOUNCE | BF_TRUSS | BF_PORTAL | BF_CHECKPOINT |
+  BF_FINISH | BF_INTERACT | BF_SPLEEF | BF_VANISHING | BF_DESTRUCTIBLE | BF_MOVING |
+  BF_DYNAMIC | BF_WATER | BF_SEAT;
 
 export class WorldState {
   public mode = MODE_HUB;
@@ -332,7 +379,7 @@ export class WorldState {
   public bColB = new Float32Array(MAX_BRICKS);
   public bAlpha = new Float32Array(MAX_BRICKS);
   public bMat = new Uint8Array(MAX_BRICKS);
-  public bFlags = new Uint16Array(MAX_BRICKS);
+  public bFlags = new Uint32Array(MAX_BRICKS);
   public bActive = new Uint8Array(MAX_BRICKS);
   public bParam = new Int16Array(MAX_BRICKS); // portal target, checkpoint id, team id (0..3)
   public bMoveAxis = new Uint8Array(MAX_BRICKS); // 0=none, 1=X, 2=Y, 3=Z
@@ -340,30 +387,43 @@ export class WorldState {
   public bMoveFreq = new Float32Array(MAX_BRICKS);
   public bMovePhase = new Float32Array(MAX_BRICKS);
   public bTimer = new Float32Array(MAX_BRICKS); // vanish / spleef countdown
-  public bShape = new Uint8Array(MAX_BRICKS); // SHAPE_BOX=0, SHAPE_WEDGE=1
-  public bRotY = new Uint8Array(MAX_BRICKS); // 0=0deg, 1=90deg, 2=180deg, 3=270deg
+  public bShape = new Uint8Array(MAX_BRICKS); // SHAPE_BOX=0, WEDGE=1, CYLINDER=2, SPHERE=3, CORNER_WEDGE=4
+  public bRotY = new Uint8Array(MAX_BRICKS); // legacy 0..3 quarter-turns (kept in sync with bQuat)
+  public bQuat = new Float32Array(MAX_BRICKS * 4); // Full 3D orientation quaternion (x,y,z,w)
+  public bDensity = new Float32Array(MAX_BRICKS);
+  public bFriction = new Float32Array(MAX_BRICKS);
+  public bRestitution = new Float32Array(MAX_BRICKS);
+  public bAwake = new Uint8Array(MAX_BRICKS);
+  public joints: JointRecord[] = [];
+  public physicsBackend: PhysicsBackendLike | null = null;
+  public physicsDirty = true;
   public bTagIdx = new Uint16Array(MAX_BRICKS);
   public bTags: string[] = [''];
   private bTagMap = new Map<string, number>();
   public bPromptIdx = new Uint16Array(MAX_BRICKS);
   public bPrompts: string[] = [''];
   private bPromptMap = new Map<string, number>();
+  private tagToBricks = new Map<string, number[]>();
 
   // Scalable changed-brick delta tracking for netcode (zero allocations)
   public bChangedFlag = new Uint8Array(MAX_BRICKS);
   public bChangedList = new Uint16Array(MAX_BRICKS);
   public bChangedCount = 0;
 
-  // Zero-allocation 3D Spatial Hash Grid broadphase (cell size = 8 studs)
+  // Two-level 3D Spatial Hash Grid broadphase (Level 0: 8 studs, Level 1: 32 studs, + dynamic fallback)
   private gridHead = new Int32Array(GRID_BUCKETS);
   private gridNext = new Int32Array(GRID_MAX_NODES);
   private gridBrick = new Uint16Array(GRID_MAX_NODES);
   private gridNodeCount = 0;
-  private largeBricks = new Uint16Array(LARGE_BRICK_CAP);
-  private largeBrickCount = 0;
+  private gridLargeHead = new Int32Array(GRID_LARGE_BUCKETS);
+  private gridLargeNext = new Int32Array(GRID_LARGE_MAX_NODES);
+  private gridLargeBrick = new Uint16Array(GRID_LARGE_MAX_NODES);
+  private gridLargeNodeCount = 0;
+  private largeBricks: number[] = [];
+  private brickGridTier = new Uint8Array(MAX_BRICKS); // 0=none, 1=small, 2=large, 3=dynamic list
   private queryStamp = new Uint32Array(MAX_BRICKS);
   private queryToken = 0;
-  public readonly queryOut = new Uint16Array(1024);
+  public readonly queryOut = new Uint16Array(2048);
 
   // Dynamic rigid-body debris pool (ring buffer)
   public debrisCursor = 0;
@@ -561,9 +621,18 @@ export class WorldState {
     this.bMoveAxis.fill(0);
     this.bShape.fill(SHAPE_BOX);
     this.bRotY.fill(0);
+    this.bQuat.fill(0);
+    for (let i = 0; i < MAX_BRICKS; i++) this.bQuat[i * 4 + 3] = 1;
+    this.bDensity.fill(1.0);
+    this.bFriction.fill(0.5);
+    this.bRestitution.fill(0.15);
+    this.bAwake.fill(0);
+    this.joints = [];
+    this.physicsDirty = true;
     this.bTagIdx.fill(0);
     this.bTags = [''];
     this.bTagMap.clear();
+    this.tagToBricks.clear();
     this.bPromptIdx.fill(0);
     this.bPrompts = [''];
     this.bPromptMap.clear();
@@ -575,7 +644,10 @@ export class WorldState {
     this.bChangedCount = 0;
     this.gridHead.fill(-1);
     this.gridNodeCount = 0;
-    this.largeBrickCount = 0;
+    this.gridLargeHead.fill(-1);
+    this.gridLargeNodeCount = 0;
+    this.largeBricks.length = 0;
+    this.brickGridTier.fill(0);
     this.gravity = GRAVITY;
     this.killPlaneY = VOID_Y;
     this.hazardFluidActive = false;
@@ -672,8 +744,18 @@ export class WorldState {
     this.bTimer[idx] = 0;
     this.bShape[idx] = SHAPE_BOX;
     this.bRotY[idx] = 0;
+    const qo = idx * 4;
+    this.bQuat[qo] = 0;
+    this.bQuat[qo + 1] = 0;
+    this.bQuat[qo + 2] = 0;
+    this.bQuat[qo + 3] = 1;
+    this.bDensity[idx] = mat === MAT_TRUSS ? 2.4 : mat === MAT_SMOOTH ? 1.8 : 1.0;
+    this.bFriction[idx] = mat === MAT_SMOOTH ? 0.45 : 0.55;
+    this.bRestitution[idx] = 0.15;
+    this.bAwake[idx] = (flags & BF_DYNAMIC) ? 1 : 0;
     this.bTagIdx[idx] = 0;
     this.bPromptIdx[idx] = 0;
+    this.physicsDirty = true;
     return idx;
   }
 
@@ -690,14 +772,76 @@ export class WorldState {
     const idx = this.addBrick(x, y, z, sx, sy, sz, r, g, b, mat, flags, alpha, param);
     if (idx >= 0) {
       this.bShape[idx] = SHAPE_WEDGE;
-      this.bRotY[idx] = ((rotY % 4) + 4) & 3;
+      this.setBrickRotation(idx, rotY);
     }
     return idx;
   }
 
   public setBrickRotation(idx: number, rotY: number): void {
     if (idx < 0 || idx >= this.brickCount) return;
-    this.bRotY[idx] = ((rotY % 4) + 4) & 3;
+    const r = ((rotY % 4) + 4) & 3;
+    this.bRotY[idx] = r;
+    const half = (r * Math.PI * 0.5) * 0.5;
+    const qo = idx * 4;
+    this.bQuat[qo] = 0;
+    this.bQuat[qo + 1] = Math.sin(half);
+    this.bQuat[qo + 2] = 0;
+    this.bQuat[qo + 3] = Math.cos(half);
+    this.physicsDirty = true;
+  }
+
+  public setBrickQuat(idx: number, qx: number, qy: number, qz: number, qw: number): void {
+    if (idx < 0 || idx >= this.brickCount) return;
+    const len = Math.hypot(qx, qy, qz, qw) || 1;
+    const qo = idx * 4;
+    this.bQuat[qo] = qx / len;
+    this.bQuat[qo + 1] = qy / len;
+    this.bQuat[qo + 2] = qz / len;
+    this.bQuat[qo + 3] = qw / len;
+    this.physicsDirty = true;
+  }
+
+  public setBrickAnchored(idx: number, anchored: boolean): void {
+    if (idx < 0 || idx >= this.brickCount) return;
+    if (anchored) {
+      this.bFlags[idx] &= ~BF_DYNAMIC;
+      this.bAwake[idx] = 0;
+      this.bVelX[idx] = 0;
+      this.bVelY[idx] = 0;
+      this.bVelZ[idx] = 0;
+    } else {
+      this.bFlags[idx] |= BF_DYNAMIC | BF_SOLID;
+      this.bAwake[idx] = 1;
+      this.updateBrickInGrid(idx);
+    }
+    this.markBrickChanged(idx);
+    this.physicsBackend?.setBrickAnchored(this, idx, anchored);
+  }
+
+  public addJoint(def: Omit<JointRecord, 'id'> & { id?: string }): JointRecord {
+    const rec: JointRecord = {
+      ...def,
+      id: def.id || `jnt-${this.joints.length + 1}`,
+      broken: false,
+    };
+    this.joints.push(rec);
+    this.physicsDirty = true;
+    return rec;
+  }
+
+  public breakJointsForBrick(idx: number): number {
+    if (this.physicsBackend?.isReady()) {
+      return this.physicsBackend.breakJointsForBrick(this, idx);
+    }
+    let broken = 0;
+    for (let i = 0; i < this.joints.length; i++) {
+      const j = this.joints[i];
+      if (!j.broken && (j.brickA === idx || j.brickB === idx)) {
+        j.broken = true;
+        broken++;
+      }
+    }
+    return broken;
   }
 
   public brickWorldHalfX(idx: number): number {
@@ -762,7 +906,16 @@ export class WorldState {
 
   public setBrickTag(idx: number, tag: string): void {
     if (idx < 0 || idx >= this.brickCount) return;
+    const prevTag = this.bTags[this.bTagIdx[idx]] || '';
     const clean = tag.trim().slice(0, 32);
+    if (prevTag === clean) return;
+    if (prevTag) {
+      const prevList = this.tagToBricks.get(prevTag);
+      if (prevList) {
+        const pos = prevList.indexOf(idx);
+        if (pos >= 0) prevList.splice(pos, 1);
+      }
+    }
     if (!clean) {
       this.bTagIdx[idx] = 0;
       return;
@@ -774,6 +927,17 @@ export class WorldState {
       this.bTagMap.set(clean, id);
     }
     this.bTagIdx[idx] = id;
+    let list = this.tagToBricks.get(clean);
+    if (!list) {
+      list = [];
+      this.tagToBricks.set(clean, list);
+    }
+    list.push(idx);
+  }
+
+  public getBricksByTag(tag: string): readonly number[] {
+    if (!tag) return [];
+    return this.tagToBricks.get(tag) || [];
   }
 
   public getBrickTag(idx: number): string {
@@ -804,12 +968,26 @@ export class WorldState {
     return ((Math.imul(cx, 73856093) ^ Math.imul(cy, 19349663) ^ Math.imul(cz, 83492791)) >>> 0) & GRID_MASK;
   }
 
+  private hashLargeCell(cx: number, cy: number, cz: number): number {
+    return ((Math.imul(cx, 73856093) ^ Math.imul(cy, 19349663) ^ Math.imul(cz, 83492791)) >>> 0) & GRID_LARGE_MASK;
+  }
+
+  private addToDynamicGridList(b: number): void {
+    if (this.brickGridTier[b] === 3) return;
+    this.brickGridTier[b] = 3;
+    this.largeBricks.push(b);
+  }
+
   public insertBrickIntoGrid(b: number): void {
     if (b < 0 || b >= this.brickCount) return;
-    if (this.bFlags[b] & BF_MOVING) {
-      if (this.largeBrickCount < LARGE_BRICK_CAP) {
-        this.largeBricks[this.largeBrickCount++] = b;
-      }
+    const flags = this.bFlags[b];
+    // Skip purely decorative bricks (no collision/interaction flags and no script tag)
+    if (!(flags & GRID_INTERACT_MASK) && this.bTagIdx[b] === 0) {
+      this.brickGridTier[b] = 0;
+      return;
+    }
+    if (flags & BF_MOVING) {
+      this.addToDynamicGridList(b);
       return;
     }
     const whx = this.brickWorldHalfX(b);
@@ -821,29 +999,70 @@ export class WorldState {
     const minZ = Math.floor((this.bPosZ[b] - whz) * GRID_INV_CELL);
     const maxZ = Math.floor((this.bPosZ[b] + whz) * GRID_INV_CELL);
     const cellCount = (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
-    if (cellCount > 24 || this.gridNodeCount + cellCount >= GRID_MAX_NODES) {
-      if (this.largeBrickCount < LARGE_BRICK_CAP) {
-        this.largeBricks[this.largeBrickCount++] = b;
+
+    if (cellCount <= 24 && this.gridNodeCount + cellCount < GRID_MAX_NODES) {
+      this.brickGridTier[b] = 1;
+      for (let cx = minX; cx <= maxX; cx++) {
+        for (let cy = minY; cy <= maxY; cy++) {
+          for (let cz = minZ; cz <= maxZ; cz++) {
+            const h = this.hashCell(cx, cy, cz);
+            const node = this.gridNodeCount++;
+            this.gridBrick[node] = b;
+            this.gridNext[node] = this.gridHead[h];
+            this.gridHead[h] = node;
+          }
+        }
       }
       return;
     }
-    for (let cx = minX; cx <= maxX; cx++) {
-      for (let cy = minY; cy <= maxY; cy++) {
-        for (let cz = minZ; cz <= maxZ; cz++) {
-          const h = this.hashCell(cx, cy, cz);
-          const node = this.gridNodeCount++;
-          this.gridBrick[node] = b;
-          this.gridNext[node] = this.gridHead[h];
-          this.gridHead[h] = node;
+
+    // Level 1: Coarse 32-stud grid for large terrain/building bricks (eliminates 512 silent drop)
+    const lMinX = Math.floor((this.bPosX[b] - whx) * GRID_INV_CELL_LARGE);
+    const lMaxX = Math.floor((this.bPosX[b] + whx) * GRID_INV_CELL_LARGE);
+    const lMinY = Math.floor((this.bPosY[b] - this.bHalfY[b]) * GRID_INV_CELL_LARGE);
+    const lMaxY = Math.floor((this.bPosY[b] + this.bHalfY[b]) * GRID_INV_CELL_LARGE);
+    const lMinZ = Math.floor((this.bPosZ[b] - whz) * GRID_INV_CELL_LARGE);
+    const lMaxZ = Math.floor((this.bPosZ[b] + whz) * GRID_INV_CELL_LARGE);
+    const lCount = (lMaxX - lMinX + 1) * (lMaxY - lMinY + 1) * (lMaxZ - lMinZ + 1);
+
+    if (lCount <= 24 && this.gridLargeNodeCount + lCount < GRID_LARGE_MAX_NODES) {
+      this.brickGridTier[b] = 2;
+      for (let cx = lMinX; cx <= lMaxX; cx++) {
+        for (let cy = lMinY; cy <= lMaxY; cy++) {
+          for (let cz = lMinZ; cz <= lMaxZ; cz++) {
+            const h = this.hashLargeCell(cx, cy, cz);
+            const node = this.gridLargeNodeCount++;
+            this.gridLargeBrick[node] = b;
+            this.gridLargeNext[node] = this.gridLargeHead[h];
+            this.gridLargeHead[h] = node;
+          }
         }
       }
+      return;
     }
+
+    // Unbounded dynamic fallback (never silently drops a brick)
+    this.addToDynamicGridList(b);
+  }
+
+  /**
+   * O(1) incremental spatial grid update when a brick moves or changes flags via scripts/physics.
+   * Promotes moved static bricks to the dynamic list without rebuilding the full O(N) grid.
+   */
+  public updateBrickInGrid(b: number): void {
+    if (b < 0 || b >= this.brickCount) return;
+    const flags = this.bFlags[b];
+    if (!(flags & GRID_INTERACT_MASK) && this.bTagIdx[b] === 0) return;
+    this.addToDynamicGridList(b);
   }
 
   public rebuildSpatialGrid(): void {
     this.gridHead.fill(-1);
     this.gridNodeCount = 0;
-    this.largeBrickCount = 0;
+    this.gridLargeHead.fill(-1);
+    this.gridLargeNodeCount = 0;
+    this.largeBricks.length = 0;
+    this.brickGridTier.fill(0);
     for (let b = 0; b < this.brickCount; b++) {
       this.insertBrickIntoGrid(b);
     }
@@ -854,7 +1073,7 @@ export class WorldState {
     maxX: number, maxY: number, maxZ: number
   ): number {
     // Fallback if grid was not built yet (e.g. direct unit tests calling addBrick without rebuildSpatialGrid)
-    if (this.gridNodeCount === 0 && this.largeBrickCount === 0 && this.brickCount > 0) {
+    if (this.gridNodeCount === 0 && this.gridLargeNodeCount === 0 && this.largeBricks.length === 0 && this.brickCount > 0) {
       this.rebuildSpatialGrid();
     }
     let token = ++this.queryToken;
@@ -866,16 +1085,26 @@ export class WorldState {
     let outCount = 0;
     const maxOut = this.queryOut.length;
 
-    // Always include large / moving bricks
-    for (let i = 0; i < this.largeBrickCount; i++) {
+    // 1. Dynamic / moving / ultra-large bricks
+    const dynLen = this.largeBricks.length;
+    for (let i = 0; i < dynLen; i++) {
       const b = this.largeBricks[i];
       if (!this.bActive[b]) continue;
+      const whx = this.brickWorldHalfX(b);
+      const whz = this.brickWorldHalfZ(b);
+      const hy = this.bHalfY[b];
+      if (
+        this.bPosX[b] + whx < minX || this.bPosX[b] - whx > maxX ||
+        this.bPosY[b] + hy < minY || this.bPosY[b] - hy > maxY ||
+        this.bPosZ[b] + whz < minZ || this.bPosZ[b] - whz > maxZ
+      ) continue;
       if (this.queryStamp[b] !== token) {
         this.queryStamp[b] = token;
         if (outCount < maxOut) this.queryOut[outCount++] = b;
       }
     }
 
+    // 2. Level 0: Fine 8-stud grid
     const cMinX = Math.floor(minX * GRID_INV_CELL);
     const cMaxX = Math.floor(maxX * GRID_INV_CELL);
     const cMinY = Math.floor(minY * GRID_INV_CELL);
@@ -894,6 +1123,32 @@ export class WorldState {
               if (outCount < maxOut) this.queryOut[outCount++] = b;
             }
             node = this.gridNext[node];
+          }
+        }
+      }
+    }
+
+    // 3. Level 1: Coarse 32-stud grid
+    if (this.gridLargeNodeCount > 0) {
+      const lMinX = Math.floor(minX * GRID_INV_CELL_LARGE);
+      const lMaxX = Math.floor(maxX * GRID_INV_CELL_LARGE);
+      const lMinY = Math.floor(minY * GRID_INV_CELL_LARGE);
+      const lMaxY = Math.floor(maxY * GRID_INV_CELL_LARGE);
+      const lMinZ = Math.floor(minZ * GRID_INV_CELL_LARGE);
+      const lMaxZ = Math.floor(maxZ * GRID_INV_CELL_LARGE);
+
+      for (let cx = lMinX; cx <= lMaxX; cx++) {
+        for (let cy = lMinY; cy <= lMaxY; cy++) {
+          for (let cz = lMinZ; cz <= lMaxZ; cz++) {
+            let node = this.gridLargeHead[this.hashLargeCell(cx, cy, cz)];
+            while (node !== -1) {
+              const b = this.gridLargeBrick[node];
+              if (this.bActive[b] && this.queryStamp[b] !== token) {
+                this.queryStamp[b] = token;
+                if (outCount < maxOut) this.queryOut[outCount++] = b;
+              }
+              node = this.gridLargeNext[node];
+            }
           }
         }
       }
@@ -1215,6 +1470,9 @@ export class WorldState {
     const r2 = radius * radius;
     this.cameraTrauma = Math.min(1.0, this.cameraTrauma + 0.45);
     cb?.onSfx?.(SFX_EXPLOSION, ex, ey, ez);
+    if (this.physicsBackend?.isReady()) {
+      this.physicsBackend.applyExplosion(this, ex, ey, ez, radius, 650, cb);
+    }
 
     // Bright orange/yellow classic explosion burst particles
     for (let i = 0; i < 24; i++) {
@@ -1431,6 +1689,11 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
   if (world.hitstopTimer > 0) {
     world.hitstopTimer = Math.max(0, world.hitstopTimer - dt);
     return;
+  }
+
+  // 0. Step Rapier3D WASM rigid-body & constraint simulation (dynamic blocks, welds, hinges, buoyancy)
+  if (!isClient && world.physicsBackend?.isReady()) {
+    world.physicsBackend.step(world, dt, cb, isClient);
   }
 
   // 1. Update kinematic/moving, vanishing, and spleef bricks

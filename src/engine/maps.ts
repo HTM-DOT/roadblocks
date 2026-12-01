@@ -29,7 +29,12 @@ import {
   BF_FINISH,
   BF_TEAM_SPAWN,
   BF_FOLIAGE,
+  BF_DYNAMIC,
   SHAPE_WEDGE,
+  SHAPE_CYLINDER,
+  SHAPE_SPHERE,
+  SHAPE_CORNER_WEDGE,
+  type JointRecord,
   DISASTER_NONE,
   DISASTER_METEOR,
   DISASTER_ACID,
@@ -952,13 +957,14 @@ function buildSpleef(w: WorldState): void {
 export function loadCustomPlace(
   world: WorldState,
   bricks: readonly SerializedBrick[],
-  tools: readonly number[] = [1],
-  killPlaneY = -28
+  tools?: readonly number[],
+  killPlaneY = -28,
+  joints?: readonly Omit<JointRecord, 'id'>[]
 ): void {
   world.resetPools();
   world.mode = MODE_HUB;
   world.standalonePlace = true;
-  world.customTools = tools.length > 0 ? [...tools] : [1];
+  world.customTools = tools !== undefined ? [...tools] : [1];
   world.killPlaneY = killPlaneY;
   world.winnerSlot = -1;
   world.winnerText = '';
@@ -978,22 +984,32 @@ export function loadCustomPlace(
   for (let i = 0; i < maxLoad; i++) {
     const b = bricks[i];
     const rgb = getBrickRGB(b.colorIdx || 0);
+    const baseFlags = (b.flags ?? BF_SOLID) | (b.anchored === false ? (BF_DYNAMIC | BF_SOLID) : 0);
     const idx = world.addBrick(
       b.x, b.y, b.z,
       Math.max(0.5, b.sx), Math.max(0.2, b.sy), Math.max(0.5, b.sz),
       rgb[0], rgb[1], rgb[2],
       b.mat ?? MAT_STUDDED,
-      b.flags ?? BF_SOLID,
+      baseFlags,
       b.alpha ?? 1.0,
       b.param ?? 0
     );
     if (idx >= 0) {
-      if (b.shape === SHAPE_WEDGE) world.bShape[idx] = SHAPE_WEDGE;
+      if (b.shape === SHAPE_WEDGE || b.shape === SHAPE_CYLINDER || b.shape === SHAPE_SPHERE || b.shape === SHAPE_CORNER_WEDGE) {
+        world.bShape[idx] = b.shape;
+      }
       if (b.rotY) world.setBrickRotation(idx, b.rotY);
+      if (Array.isArray(b.quat) && b.quat.length === 4) {
+        world.setBrickQuat(idx, b.quat[0], b.quat[1], b.quat[2], b.quat[3]);
+      }
+      if (typeof b.density === 'number' && Number.isFinite(b.density)) world.bDensity[idx] = Math.max(0.1, b.density);
+      if (typeof b.friction === 'number' && Number.isFinite(b.friction)) world.bFriction[idx] = Math.max(0.02, b.friction);
+      if (typeof b.restitution === 'number' && Number.isFinite(b.restitution)) world.bRestitution[idx] = Math.max(0, Math.min(0.95, b.restitution));
       if (b.tag) world.setBrickTag(idx, b.tag);
       if (b.prompt) world.setBrickPrompt(idx, b.prompt);
       if (b.moveAxis && b.moveAxis > 0) {
-        world.setBrickMotion(idx, b.moveAxis, b.moveAmp || 6, b.moveFreq || 1.5, i * 0.7);
+        const phase = typeof b.movePhase === 'number' && Number.isFinite(b.movePhase) ? b.movePhase : 0;
+        world.setBrickMotion(idx, b.moveAxis, b.moveAmp || 6, b.moveFreq || 1.5, phase);
       }
     }
     if (b.mat === MAT_SPAWN || (b.flags & BF_TEAM_SPAWN)) {
@@ -1009,6 +1025,12 @@ export function loadCustomPlace(
     for (let i = 0; i < 8; i++) {
       const a = (i / 8) * Math.PI * 2;
       world.addSpawn(Math.cos(a) * 6, 3.0, Math.sin(a) * 6, i % 4);
+    }
+  }
+
+  if (Array.isArray(joints)) {
+    for (let j = 0; j < joints.length; j++) {
+      world.addJoint(joints[j]);
     }
   }
 

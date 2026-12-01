@@ -69,6 +69,7 @@ export interface ScriptRuntimeHooks {
   onHudStat: (label: string, value: string) => void;
   onAwardTix: (playerSlot: number, amount: number) => void;
   onCustomSfx?: (name: string) => void;
+  onAmbientLayer?: (kind: 'wind' | 'rain' | 'water' | 'neon' | 'cave', vol: number) => void;
   onPromptSync?: (tag: string, label: string) => void;
   onLog?: (entry: string) => void;
 }
@@ -98,6 +99,7 @@ export class BlockScriptRuntime {
   private scripts: BlockScriptDoc[] = [];
   private threads: ScriptThread[] = [];
   private globals = new Map<string, number | string>();
+  private playerVars: Array<Map<string, number | string>> = Array.from({ length: MAX_PLAYERS }, () => new Map());
   private everyTimers = new Map<string, number>();
   private touchCooldowns = new Map<string, number>();
   private tempBricks: Array<{ idx: number; life: number }> = [];
@@ -116,6 +118,7 @@ export class BlockScriptRuntime {
     this.scripts = docs.filter((d) => d && d.enabled);
     this.threads = [];
     this.globals.clear();
+    for (let i = 0; i < this.playerVars.length; i++) this.playerVars[i].clear();
     this.everyTimers.clear();
     this.touchCooldowns.clear();
     this.tempBricks = [];
@@ -177,6 +180,15 @@ export class BlockScriptRuntime {
     const tag = world.getBrickTag(brickIdx);
     if (!tag) return;
     this.triggerHat('ev_brick_destroyed', (hat) => String(hat.fields.tag || '').trim() === tag, 0, brickIdx);
+  }
+
+  public triggerBrickImpact(world: WorldState, brickIdx: number, speed: number): void {
+    const tag = world.getBrickTag(brickIdx);
+    this.triggerHat('ev_brick_impact', (hat) => {
+      const reqTag = String(hat.fields.tag || '').trim();
+      const minSpd = Number(hat.fields.minSpeed) || 0;
+      return speed >= minSpd && (!reqTag || reqTag === tag);
+    }, 0, brickIdx);
   }
 
   public triggerPlayerSpawn(slot: number): void {
@@ -359,6 +371,10 @@ export class BlockScriptRuntime {
         const k = String(node.fields.name || '');
         return this.globals.get(k) ?? 0;
       }
+      case 'pvar_get': {
+        const k = String(node.fields.name || '');
+        return this.playerVars[s]?.get(k) ?? 0;
+      }
       case 'op_math': {
         const a = this.evalNum(node, 'a', world, th);
         const b = this.evalNum(node, 'b', world, th);
@@ -403,8 +419,9 @@ export class BlockScriptRuntime {
     const forTagBricks = (tag: string, fn: (idx: number) => void) => {
       const clean = tag.trim();
       if (!clean) return;
-      for (let i = 0; i < world.brickCount; i++) {
-        if (world.getBrickTag(i) === clean) fn(i);
+      const list = world.getBricksByTag(clean);
+      for (let k = 0; k < list.length; k++) {
+        fn(list[k]);
       }
     };
 
@@ -461,8 +478,8 @@ export class BlockScriptRuntime {
         forTagBricks(String(node.fields.tag || ''), (i) => {
           world.bPosX[i] += dx; world.bPosY[i] += dy; world.bPosZ[i] += dz;
           world.markBrickChanged(i);
+          world.updateBrickInGrid(i);
         });
-        world.rebuildSpatialGrid();
         return;
       }
       case 'w_set_pos': {
@@ -472,20 +489,24 @@ export class BlockScriptRuntime {
         forTagBricks(String(node.fields.tag || ''), (i) => {
           world.bPosX[i] = x; world.bPosY[i] = y; world.bPosZ[i] = z;
           world.markBrickChanged(i);
+          world.updateBrickInGrid(i);
         });
-        world.rebuildSpatialGrid();
         return;
       }
       case 'w_set_color': {
         const rgb = getBrickRGB(Number(node.fields.colorIdx) || 0);
         forTagBricks(String(node.fields.tag || ''), (i) => {
           world.bColR[i] = rgb[0]; world.bColG[i] = rgb[1]; world.bColB[i] = rgb[2];
+          world.markBrickChanged(i);
         });
         return;
       }
       case 'w_set_alpha': {
         const a = Math.max(0.05, Math.min(1, 1 - this.evalNum(node, 'alpha', world, th)));
-        forTagBricks(String(node.fields.tag || ''), (i) => { world.bAlpha[i] = a; });
+        forTagBricks(String(node.fields.tag || ''), (i) => {
+          world.bAlpha[i] = a;
+          world.markBrickChanged(i);
+        });
         return;
       }
       case 'w_set_active': {
@@ -498,6 +519,30 @@ export class BlockScriptRuntime {
         forTagBricks(String(node.fields.tag || ''), (i) => {
           if (on) world.bFlags[i] |= BF_SOLID;
           else world.bFlags[i] &= ~BF_SOLID;
+          world.markBrickChanged(i);
+          world.updateBrickInGrid(i);
+        });
+        return;
+      }
+      case 'w_set_anchored': {
+        const anchored = String(node.fields.val) === 'True';
+        forTagBricks(String(node.fields.tag || ''), (i) => {
+          world.setBrickAnchored(i, anchored);
+        });
+        return;
+      }
+      case 'w_apply_impulse': {
+        const ix = this.evalNum(node, 'ix', world, th);
+        const iy = this.evalNum(node, 'iy', world, th);
+        const iz = this.evalNum(node, 'iz', world, th);
+        forTagBricks(String(node.fields.tag || ''), (i) => {
+          world.physicsBackend?.applyImpulse(i, ix, iy, iz);
+        });
+        return;
+      }
+      case 'w_break_joints': {
+        forTagBricks(String(node.fields.tag || ''), (i) => {
+          world.breakJointsForBrick(i);
         });
         return;
       }
@@ -650,6 +695,12 @@ export class BlockScriptRuntime {
         this.globals.set(k, cur + this.evalNum(node, 'by', world, th));
         return;
       }
+      case 'pvar_set': {
+        const k = String(node.fields.name || 'x');
+        const v = this.evalValue(node, 'val', world, th);
+        this.playerVars[s].set(k, typeof v === 'boolean' ? (v ? 1 : 0) : v);
+        return;
+      }
 
       // UI, Audio & Rounds
       case 'ui_banner':
@@ -663,9 +714,31 @@ export class BlockScriptRuntime {
         simCb?.onSfx?.(sid, world.pPosX[s], world.pPosY[s], world.pPosZ[s]);
         return;
       }
+      case 'ui_sound_at_tag': {
+        const sid = SOUND_MAP[String(node.fields.sound || 'Chime')] || SFX_CHIME;
+        const list = world.getBricksByTag(String(node.fields.tag || '').trim());
+        if (list.length > 0) {
+          let sx = 0, sy = 0, sz = 0;
+          for (let k = 0; k < list.length; k++) {
+            const bi = list[k];
+            sx += world.bPosX[bi]; sy += world.bPosY[bi]; sz += world.bPosZ[bi];
+          }
+          const inv = 1 / list.length;
+          simCb?.onSfx?.(sid, sx * inv, sy * inv, sz * inv);
+        } else {
+          simCb?.onSfx?.(sid, world.pPosX[s], world.pPosY[s], world.pPosZ[s]);
+        }
+        return;
+      }
       case 'ui_custom_sfx': {
         const name = this.evalStr(node, 'name', world, th).trim();
         if (name) this.hooks.onCustomSfx?.(name);
+        return;
+      }
+      case 'ui_ambient': {
+        const kind = String(node.fields.kind || 'wind') as 'wind' | 'rain' | 'water' | 'neon' | 'cave';
+        const vol = Math.max(0, Math.min(1, this.evalNum(node, 'vol', world, th)));
+        this.hooks.onAmbientLayer?.(kind, vol);
         return;
       }
       case 'ui_hud_stat': {
