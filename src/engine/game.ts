@@ -270,6 +270,7 @@ export class BloxGameEngine {
         }
       },
       onCustomSfx: (name) => {
+        if (this.net.role === 'host') this.net.broadcastScriptFx(2, 0, 0, 0, 0, name);
         if (this.sound.isMuted()) return;
         const list = this.opts.customPlace?.customSfx;
         if (!list || list.length === 0) return;
@@ -278,10 +279,26 @@ export class BloxGameEngine {
         if (found) this.customSfxPlayer.playAsset(found, false);
       },
       onAmbientLayer: (kind, vol) => {
+        const AMBIENT_KINDS = ['wind', 'rain', 'water', 'neon', 'cave'] as const;
+        if (this.net.role === 'host') {
+          const idx = AMBIENT_KINDS.indexOf(kind);
+          if (idx >= 0) this.net.broadcastScriptFx(3, idx, vol, 0, 0);
+        }
         this.sound.setAmbientLayer(kind, vol);
       },
       onPromptSync: (tag, label) => {
         if (this.net.role === 'host') this.net.broadcastRaw(encodeScriptHudPacket(4, tag, label));
+      },
+      onFireServer: (name, payload) => {
+        this.net.sendRemoteEvent(name, payload);
+      },
+      onFireClient: (targetSlot, name, payload) => {
+        if (this.net.role === 'host') {
+          this.net.broadcastRemoteEvent(targetSlot, name, payload);
+          if (targetSlot === 0xff || targetSlot === this.net.localSlot) {
+            this.scriptRuntime.triggerClientEvent(this.net.localSlot, name, payload);
+          }
+        }
       },
       onLog: (line) => this.opts.onScriptLog?.(line),
     });
@@ -307,6 +324,27 @@ export class BloxGameEngine {
               this.world.setBrickPrompt(i, textB);
             }
           }
+        }
+      },
+      onRemoteEvent: (senderSlot, name, payload) => {
+        if (this.net.role === 'client') {
+          this.scriptRuntime.triggerClientEvent(this.net.localSlot, name, payload);
+        } else {
+          this.scriptRuntime.triggerServerEvent(senderSlot, name, payload);
+        }
+      },
+      onScriptFx: (fxKind, a, b, c, d, text) => {
+        if (fxKind === 1) {
+          this.simCallbacks.onSfx?.(Math.round(a), b, c, d);
+        } else if (fxKind === 2 && text && !this.sound.isMuted()) {
+          const list = this.opts.customPlace?.customSfx;
+          const key = text.toLowerCase();
+          const found = list?.find((item) => item.name.toLowerCase() === key || item.id === text);
+          if (found) this.customSfxPlayer.playAsset(found, false);
+        } else if (fxKind === 3) {
+          const AMBIENT_KINDS = ['wind', 'rain', 'water', 'neon', 'cave'] as const;
+          const k = AMBIENT_KINDS[Math.round(a)];
+          if (k) this.sound.setAmbientLayer(k, b);
         }
       },
       onRoundSync: (mode, disaster, winnerText, mapId, roundId, disaster2, event) => {
@@ -1001,6 +1039,9 @@ export class BloxGameEngine {
       }
     } else {
       // Client-side prediction for local slot + 100ms snapshot interpolation for remote peers
+      if (this.scriptRuntime.mode !== 'client') {
+        this.scriptRuntime.setMode('client');
+      }
       stepWorld(this.world, dt, this.simCallbacks, true);
       this.scriptRuntime.tick(this.world, dt, this.simCallbacks);
       this.net.interp.sampleRemotePlayers(nowMs, this.net.localSlot, this.world);

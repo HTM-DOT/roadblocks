@@ -106,6 +106,7 @@ export class VisualBlockEditor {
         id: 'sc-' + Math.random().toString(36).slice(2, 7),
         name: `Script ${scripts.length + 1}`,
         enabled: true,
+        runContext: 'server',
         stacks: [[makeBlock('ev_game_start')]],
       }];
       this.activeScriptIdx = next.length - 1;
@@ -160,6 +161,19 @@ export class VisualBlockEditor {
       nm.className = 'rb-blocks-script-name';
       nm.textContent = sc.name;
 
+      const ctxBtn = document.createElement('button');
+      const isClient = sc.runContext === 'client';
+      ctxBtn.textContent = isClient ? 'CLI' : 'SRV';
+      ctxBtn.style.cssText = `font-size:9px;font-weight:800;padding:1px 4px;border-radius:3px;border:1px solid rgba(0,0,0,.25);cursor:pointer;background:${isClient ? '#dbeafe' : '#dcfce7'};color:${isClient ? '#1d4ed8' : '#15803d'};`;
+      ctxBtn.title = isClient
+        ? 'Client Script (LocalScript): runs on each player device for UI/FX. Click to switch to Server.'
+        : 'Server Script (Protected): runs only on authoritative server & hidden from players. Click to switch to Client.';
+      ctxBtn.onclick = (e) => {
+        e.stopPropagation();
+        sc.runContext = isClient ? 'server' : 'client';
+        this.commit(scripts);
+      };
+
       const del = document.createElement('button');
       del.className = 'rb-blocks-mini-x';
       del.textContent = '×';
@@ -171,7 +185,7 @@ export class VisualBlockEditor {
         this.commit(next);
       };
 
-      row.append(chk, nm, del);
+      row.append(chk, nm, ctxBtn, del);
       scList.appendChild(row);
     });
     scriptCol.appendChild(scList);

@@ -124,6 +124,8 @@ export class PlatformClient {
 
   private ws: WebSocket | null = null;
   private reconnectTimer = 0;
+  private wsHeartbeatTimer = 0;
+  private activeRoomSession: { serverId: string; sessionToken: string } | null = null;
   private listeners = new Set<Listener>();
   private binaryHandler: BinaryHandler | null = null;
   private roomEventHandler: RoomEventHandler | null = null;
@@ -407,6 +409,18 @@ export class PlatformClient {
           username: this.getActiveUsername(),
           avatar: this.getActiveAvatar(),
         });
+        window.clearInterval(this.wsHeartbeatTimer);
+        this.wsHeartbeatTimer = window.setInterval(() => {
+          this.sendWsJson({ type: 'ping', ts: Date.now() });
+        }, 10_000);
+        // Seamless mid-game room rejoin if socket dropped while playing!
+        if (this.activeRoomSession) {
+          this.sendWsJson({
+            type: 'rejoin_room',
+            serverId: this.activeRoomSession.serverId,
+            sessionToken: this.activeRoomSession.sessionToken,
+          });
+        }
       };
       ws.onmessage = (ev) => {
         if (ev.data instanceof ArrayBuffer) {
@@ -431,18 +445,30 @@ export class PlatformClient {
             this.emit();
           } else if (msg.type === 'presence_list') {
             if (this.currentUser) this.refreshSocial();
-          } else if (msg.type === 'room_joined' || msg.type === 'room_error' || msg.type === 'host_migrated') {
-            this.roomEventHandler?.(msg);
+          } else if (msg.type === 'room_joined' || msg.type === 'room_error' || msg.type === 'host_migrated' || msg.type === 'room_rejoined') {
+            if ((msg.type === 'room_joined' || msg.type === 'room_rejoined') && typeof msg.serverId === 'string' && typeof msg.sessionToken === 'string') {
+              this.activeRoomSession = { serverId: msg.serverId, sessionToken: msg.sessionToken };
+            }
+            if (msg.type === 'room_rejoined' && this.ws) {
+              this.roomEventHandler?.({ ...msg, type: 'ws_reconnected', ws: this.ws });
+            } else {
+              this.roomEventHandler?.(msg);
+            }
           }
         } catch { /* ignore */ }
       };
       ws.onclose = () => {
         this.ws = null;
+        window.clearInterval(this.wsHeartbeatTimer);
+        this.wsHeartbeatTimer = 0;
+        if (this.activeRoomSession) {
+          this.roomEventHandler?.({ type: 'ws_disconnected' });
+        }
         if (this.appMode === 'online' && this.mode === 'online') {
           window.clearTimeout(this.reconnectTimer);
           this.reconnectTimer = window.setTimeout(() => {
-            this.connect();
-          }, 1500);
+            this.openWebSocket();
+          }, 1200);
         }
       };
     } catch {
@@ -453,14 +479,35 @@ export class PlatformClient {
   private closeWebSocket(): void {
     window.clearTimeout(this.reconnectTimer);
     this.reconnectTimer = 0;
+    window.clearInterval(this.wsHeartbeatTimer);
+    this.wsHeartbeatTimer = 0;
     if (this.ws) {
       try { this.ws.onclose = null; this.ws.close(); } catch { /* ignore */ }
       this.ws = null;
     }
   }
 
+  public clearActiveRoomSession(): void {
+    this.activeRoomSession = null;
+  }
+
   public getWebSocket(): WebSocket | null {
     return this.ws && this.ws.readyState === WebSocket.OPEN ? this.ws : null;
+  }
+
+  public async waitForWebSocket(timeoutMs = 5000): Promise<WebSocket> {
+    const existing = this.getWebSocket();
+    if (existing) return existing;
+    if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
+      this.openWebSocket();
+    }
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const open = this.getWebSocket();
+      if (open) return open;
+      await new Promise((r) => setTimeout(r, 60));
+    }
+    throw new Error('Timed out connecting to Roadblocks Online WebSocket.');
   }
 
   public sendWsJson(obj: Record<string, unknown>): void {
@@ -474,23 +521,24 @@ export class PlatformClient {
     this.roomEventHandler = onEvent;
   }
 
-  public createOrJoinWsRoom(
+  public async createOrJoinWsRoom(
     action: 'create_room' | 'join_room',
     params: Record<string, unknown>
-  ): Promise<{ serverId: string; placeId: string; isHost: boolean; slot: number; serverName: string }> {
+  ): Promise<{ serverId: string; placeId: string; isHost: boolean; authoritativeServer?: boolean; slot: number; serverName: string; sessionToken?: string }> {
+    await this.waitForWebSocket(5000);
     return new Promise((resolve, reject) => {
       const ws = this.getWebSocket();
       if (!ws) { reject(new Error('WebSocket not connected')); return; }
       const timer = window.setTimeout(() => {
         this.roomEventHandler = null;
         reject(new Error('Timed out joining Online Server'));
-      }, 5000);
+      }, 6000);
       const prevHandler = this.roomEventHandler;
       this.roomEventHandler = (ev) => {
         if (ev.type === 'room_joined') {
           window.clearTimeout(timer);
           this.roomEventHandler = prevHandler;
-          resolve(ev as unknown as { serverId: string; placeId: string; isHost: boolean; slot: number; serverName: string });
+          resolve(ev as unknown as { serverId: string; placeId: string; isHost: boolean; authoritativeServer?: boolean; slot: number; serverName: string; sessionToken?: string });
         } else if (ev.type === 'room_error') {
           window.clearTimeout(timer);
           this.roomEventHandler = prevHandler;

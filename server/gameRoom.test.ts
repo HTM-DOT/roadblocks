@@ -1,0 +1,216 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import os from 'node:os';
+import path from 'node:path';
+import fs from 'node:fs';
+import {
+  packBricks,
+  sanitizePlaceForPublicSummary,
+  sanitizePlaceForPlay,
+  type PublishedPlaceRecord,
+} from './types';
+import { RoadblocksRepository } from './db';
+import { ServerGameRoom } from './gameRoom';
+import {
+  encodeInputPacket,
+  encodeRemoteEventPacket,
+  encodePingPacket,
+  PKT_PONG,
+  PKT_REMOTE_EVENT,
+  PKT_WELCOME,
+} from '../src/engine/netcode';
+import { WorldState, BF_SOLID } from '../src/engine/physics';
+import { BlockScriptRuntime } from '../src/engine/scriptRuntime';
+import { defaultAvatar } from '../src/engine/avatar';
+
+function makeSamplePlace(): PublishedPlaceRecord {
+  return {
+    id: 'comm-sec-test',
+    creatorId: 'user-creator',
+    creatorName: 'BuilderPro',
+    title: 'Secret Obby',
+    description: 'Protected place',
+    genre: 'Obby',
+    maxPlayers: 8,
+    tools: [1],
+    brickCount: 1,
+    packedBricks: packBricks([
+      { x: 0, y: 0, z: 0, sx: 20, sy: 2, sz: 20, colorIdx: 1, mat: 0, flags: BF_SOLID, tag: 'gate' },
+    ]),
+    scripts: [
+      {
+        id: 'sc-srv',
+        name: 'ServerLogic',
+        enabled: true,
+        runContext: 'server',
+        stacks: [
+          [
+            { id: 'h1', op: 'ev_server_event', fields: { name: 'open_gate' } },
+            { id: 'm1', op: 'w_move_bricks', fields: { tag: 'gate', dx: 0, dy: 10, dz: 0 } },
+            { id: 't1', op: 'p_award_tix', fields: { amt: 5 } },
+            { id: 'f1', op: 'net_fire_client', fields: { target: 'Player', name: 'gate_opened', data: 'ok' } },
+          ],
+        ],
+      },
+      {
+        id: 'sc-cli',
+        name: 'LocalHUD',
+        enabled: true,
+        runContext: 'client',
+        stacks: [
+          [
+            { id: 'h2', op: 'ev_client_event', fields: { name: 'gate_opened' } },
+            { id: 'u2', op: 'ui_banner', fields: { text: 'Gate Opened!' } },
+          ],
+        ],
+      },
+    ],
+    joints: [{ type: 'weld', brickA: 0, brickB: 0, breakForce: 50 }],
+    copyLocked: true,
+    thumbCamera: { eye: [20, 15, 20], target: [0, 0, 0] },
+    thumbDataUrl: '',
+    visits: 10,
+    likes: 5,
+    dislikes: 0,
+    favorites: 2,
+    createdAt: 1000,
+    updatedAt: 2000,
+  };
+}
+
+test('Anti-Theft: public summaries & non-creator play responses strip server scripts and joints', () => {
+  const place = makeSamplePlace();
+
+  // 1. Public summary leaks NO bricks, scripts, joints, or customSfx
+  const summary = sanitizePlaceForPublicSummary(place) as unknown as Record<string, unknown>;
+  assert.equal(summary.packedBricks, undefined);
+  assert.equal(summary.scripts, undefined);
+  assert.equal(summary.joints, undefined);
+  assert.equal(summary.copyLocked, true);
+  assert.equal(summary.scriptCount, 2);
+
+  // 2. Non-creator playing the place NEVER receives server scripts or joints
+  const forStranger = sanitizePlaceForPlay(place, 'user-stranger', false);
+  assert.equal(forStranger.scripts?.length, 1);
+  assert.equal(forStranger.scripts?.[0].runContext, 'client');
+  assert.equal(forStranger.joints?.length, 0);
+
+  // 3. Creator receives full place (both server & client scripts + joints)
+  const forCreator = sanitizePlaceForPlay(place, 'user-creator', false);
+  assert.equal(forCreator.scripts?.length, 2);
+  assert.equal(forCreator.joints?.length, 1);
+
+  // 4. Official admin also receives full place
+  const forAdmin = sanitizePlaceForPlay(place, 'user-admin', true);
+  assert.equal(forAdmin.scripts?.length, 2);
+});
+
+test('ServerGameRoom: anti-exploit input clamping, rate limiting, secret server script execution & RemoteEvent roundtrip', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-gameroom-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  const repo = await RoadblocksRepository.init();
+  try {
+  const user = repo.createUser('TesterOne', 'secret1234', 0);
+  const startTix = user.tix;
+  const place = makeSamplePlace();
+  repo.upsertPlace(place);
+
+  const unicastLog: Array<{ cid: string; data: Uint8Array }> = [];
+  const broadcastLog: Uint8Array[] = [];
+
+  const room = new ServerGameRoom(
+    'wsrv-test',
+    place.id,
+    repo,
+    {
+      sendBinaryToClient: (cid, data) => unicastLog.push({ cid, data: new Uint8Array(data) }),
+      broadcastBinaryToRoom: (data) => broadcastLog.push(new Uint8Array(data)),
+    },
+    false // manual stepping for deterministic test
+  );
+
+  room.addPlayer('c1', 0, user.id, user.username, defaultAvatar());
+  assert.ok(unicastLog.some((m) => m.cid === 'c1' && m.data[0] === PKT_WELCOME), 'Player must receive PKT_WELCOME');
+
+  // 1. Anti-exploit: speedhack moveX=999, moveZ=999 & illegal toolSlot=99
+  const evilInput = encodeInputPacket(1, 999, 999, Number.NaN, 50, 0, 99);
+  room.handleClientBinary('c1', evilInput);
+  assert.ok(Math.hypot(room.world.inMoveX[0], room.world.inMoveZ[0]) <= 1.002, 'Movement vector must be clamped to unit circle');
+  assert.ok(Number.isFinite(room.world.inYaw[0]), 'NaN yaw must be rejected');
+  assert.ok(room.world.pToolSlot[0] <= 1, 'Illegal toolSlot must be clamped to place allowed tools');
+
+  // 2. Binary PING -> PONG RTT handshake
+  unicastLog.length = 0;
+  room.handleClientBinary('c1', encodePingPacket(12345.5));
+  assert.ok(unicastLog.some((m) => m.data[0] === PKT_PONG), 'ServerGameRoom must reply with PKT_PONG');
+
+  // 3. Client fires RemoteEvent -> secret server script moves gate, awards Tix on server, and fires client event back!
+  unicastLog.length = 0;
+  room.handleClientBinary('c1', encodeRemoteEventPacket(0, 'open_gate', 'please'));
+  room.stepServerTick();
+
+  assert.equal(room.world.bPosY[0], 10, 'Secret server script must move gate brick authoritatively');
+  assert.equal(user.tix, startTix + 5, 'Server script p_award_tix must credit authenticated user on server');
+  assert.ok(
+    unicastLog.some((m) => m.cid === 'c1' && m.data[0] === PKT_REMOTE_EVENT),
+    'Server script net_fire_client must send PKT_REMOTE_EVENT back to player'
+  );
+
+  room.dispose();
+  } finally {
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});
+
+test('FilteringEnabled Sandbox: client mode BlockScriptRuntime blocks all server-only mutations', () => {
+  const w = new WorldState();
+  w.resetPools();
+  const b = w.addBrick(0, 0, 0, 4, 2, 4, 1, 1, 1, 0, BF_SOLID);
+  w.setBrickTag(b, 'door');
+  w.pConnected[0] = 1;
+  w.pAlive[0] = 1;
+  w.pHp[0] = 100;
+
+  let awarded = 0;
+  let banner = '';
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: (t) => { banner = t; },
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: (_s, amt) => { awarded += amt; },
+  });
+
+  rt.loadScripts(
+    [
+      {
+        id: 'evil-cli',
+        name: 'EvilClientScript',
+        enabled: true,
+        runContext: 'client',
+        stacks: [
+          [
+            { id: 'e1', op: 'ev_game_start', fields: {} },
+            { id: 'x1', op: 'p_damage', fields: { amt: 90 } },
+            { id: 'x2', op: 'p_award_tix', fields: { amt: 10 } },
+            { id: 'x3', op: 'w_move_bricks', fields: { tag: 'door', dx: 50, dy: 0, dz: 0 } },
+            { id: 'ok1', op: 'ui_banner', fields: { text: 'UI Allowed' } },
+          ],
+        ],
+      },
+    ],
+    'client'
+  );
+
+  rt.triggerGameStart();
+  rt.tick(w, 1 / 30);
+
+  assert.equal(w.pHp[0], 100, 'Client script must NOT damage players');
+  assert.equal(awarded, 0, 'Client script must NOT award Tix');
+  assert.equal(w.bPosX[b], 0, 'Client script must NOT move authoritative bricks');
+  assert.equal(banner, 'UI Allowed', 'Client script MUST still allow local UI opcodes');
+});

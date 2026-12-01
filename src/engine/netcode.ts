@@ -28,6 +28,10 @@ export const PKT_LEAVE = 8;
 export const PKT_AVATAR = 9;
 export const PKT_CUSTOM_TSHIRT = 10;
 export const PKT_SCRIPT_HUD = 11;
+export const PKT_REMOTE_EVENT = 12;
+export const PKT_SCRIPT_FX = 13;
+export const PKT_PING = 14;
+export const PKT_PONG = 15;
 
 export const INTERP_DELAY_MS = 100;
 const SNAP_RING_SIZE = 16;
@@ -199,7 +203,7 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
   }
   v.setUint8(debCountOffset, dCount);
 
-  // Scalable changed/destroyed brick delta sync (uint32 flags + RGBA visual delta, 11 bytes each)
+  // Scalable changed/destroyed brick delta sync (uint32 flags + RGBA visual + int16*32 position, 17 bytes each)
   const deltaCountOffset = o;
   o += 2;
   let dSent = 0;
@@ -207,7 +211,7 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
     const total = world.bChangedCount;
     const cap = Math.min(total, MAX_BRICK_DELTAS);
     const start = total > MAX_BRICK_DELTAS ? (world.bChangedCursor % total) : 0;
-    for (let k = 0; k < cap && o + 11 <= TX_SNAP_BUF.byteLength; k++) {
+    for (let k = 0; k < cap && o + 17 <= TX_SNAP_BUF.byteLength; k++) {
       const idx = world.bChangedList[(start + k) % total];
       v.setUint16(o, idx, true); o += 2;
       v.setUint8(o++, world.bActive[idx]);
@@ -216,6 +220,9 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
       v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColG[idx] * 255))));
       v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColB[idx] * 255))));
       v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bAlpha[idx] * 255))));
+      v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosX[idx] * 32))), true); o += 2;
+      v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosY[idx] * 32))), true); o += 2;
+      v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosZ[idx] * 32))), true); o += 2;
       dSent++;
     }
     if (total > MAX_BRICK_DELTAS) {
@@ -223,7 +230,7 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
     }
   } else {
     const scanCap = Math.min(world.brickCount, 1024);
-    for (let idx = 0; idx < scanCap && dSent < MAX_BRICK_DELTAS && o + 11 <= TX_SNAP_BUF.byteLength; idx++) {
+    for (let idx = 0; idx < scanCap && dSent < MAX_BRICK_DELTAS && o + 17 <= TX_SNAP_BUF.byteLength; idx++) {
       if (!world.bActive[idx]) {
         v.setUint16(o, idx, true); o += 2;
         v.setUint8(o++, 0);
@@ -232,6 +239,9 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
         v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColG[idx] * 255))));
         v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColB[idx] * 255))));
         v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bAlpha[idx] * 255))));
+        v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosX[idx] * 32))), true); o += 2;
+        v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosY[idx] * 32))), true); o += 2;
+        v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosZ[idx] * 32))), true); o += 2;
         dSent++;
       }
     }
@@ -262,6 +272,20 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
       world.bDynCursor = (start + scanned) % nBricks;
     }
     v.setUint16(dynCountOffset, dynSent, true);
+  }
+
+  // Optional seated-player sync (1 byte count + 3 bytes per seated player)
+  if (o + 1 <= TX_SNAP_BUF.byteLength) {
+    const seatCountOffset = o++;
+    let seatSent = 0;
+    for (let i = 0; i < MAX_PLAYERS && o + 3 <= TX_SNAP_BUF.byteLength; i++) {
+      if (world.pConnected[i] && world.pSeatedBrick[i] >= 0) {
+        v.setUint8(o++, i);
+        v.setInt16(o, world.pSeatedBrick[i], true); o += 2;
+        seatSent++;
+      }
+    }
+    v.setUint8(seatCountOffset, seatSent);
   }
 
   return TX_SNAP_U8.subarray(0, o);
@@ -442,6 +466,60 @@ export function encodeScriptHudPacket(kind: number, textA: string, textB = ''): 
   TX_EVENT_VIEW.setUint8(o++, bB.length);
   TX_EVENT_U8.set(bB, o); o += bB.length;
   return TX_EVENT_U8.subarray(0, o);
+}
+
+/**
+ * Bidirectional RemoteEvent packet (Client -> Server or Server -> Client).
+ * targetSlot: 0xff = broadcast to all clients; 0..7 = specific player slot.
+ */
+export function encodeRemoteEventPacket(targetSlot: number, name: string, payload: string): Uint8Array<ArrayBuffer> {
+  const bName = TEXT_ENC.encode(name.slice(0, 48));
+  const bPay = TEXT_ENC.encode(payload.slice(0, 160));
+  let o = 0;
+  TX_EVENT_VIEW.setUint8(o++, PKT_REMOTE_EVENT);
+  TX_EVENT_VIEW.setUint8(o++, targetSlot & 0xff);
+  TX_EVENT_VIEW.setUint8(o++, bName.length);
+  TX_EVENT_U8.set(bName, o); o += bName.length;
+  TX_EVENT_VIEW.setUint8(o++, bPay.length);
+  TX_EVENT_U8.set(bPay, o); o += bPay.length;
+  return TX_EVENT_U8.subarray(0, o);
+}
+
+/**
+ * Server -> Client replicated audio/fx packet:
+ * fxKind: 1 = 3D built-in SFX (id, x, y, z), 2 = custom SFX (name), 3 = ambient layer (kindIdx, vol)
+ */
+export function encodeScriptFxPacket(
+  fxKind: number,
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+  text = ''
+): Uint8Array<ArrayBuffer> {
+  const bText = TEXT_ENC.encode(text.slice(0, 48));
+  let o = 0;
+  TX_EVENT_VIEW.setUint8(o++, PKT_SCRIPT_FX);
+  TX_EVENT_VIEW.setUint8(o++, fxKind & 0xff);
+  TX_EVENT_VIEW.setFloat32(o, a, true); o += 4;
+  TX_EVENT_VIEW.setFloat32(o, b, true); o += 4;
+  TX_EVENT_VIEW.setFloat32(o, c, true); o += 4;
+  TX_EVENT_VIEW.setFloat32(o, d, true); o += 4;
+  TX_EVENT_VIEW.setUint8(o++, bText.length);
+  TX_EVENT_U8.set(bText, o); o += bText.length;
+  return TX_EVENT_U8.subarray(0, o);
+}
+
+export function encodePingPacket(tsMs: number): Uint8Array<ArrayBuffer> {
+  TX_EVENT_VIEW.setUint8(0, PKT_PING);
+  TX_EVENT_VIEW.setFloat64(1, tsMs, true);
+  return TX_EVENT_U8.subarray(0, 9);
+}
+
+export function encodePongPacket(tsMs: number): Uint8Array<ArrayBuffer> {
+  TX_EVENT_VIEW.setUint8(0, PKT_PONG);
+  TX_EVENT_VIEW.setFloat64(1, tsMs, true);
+  return TX_EVENT_U8.subarray(0, 9);
 }
 
 /**
@@ -700,10 +778,10 @@ export function applySnapshotPacket(
     }
   }
 
-  // Scalable changed/destroyed brick delta sync (uint32 flags + RGBA visual delta, 11 bytes each)
+  // Scalable changed/destroyed brick delta sync (uint32 flags + RGBA visual + int16*32 position, 17 bytes each)
   if (o + 2 <= view.byteLength) {
     const dCount = view.getUint16(o, true); o += 2;
-    for (let k = 0; k < dCount && o + 11 <= view.byteLength; k++) {
+    for (let k = 0; k < dCount && o + 17 <= view.byteLength; k++) {
       const idx = view.getUint16(o, true); o += 2;
       const active = view.getUint8(o++);
       const flagsFull = view.getUint32(o, true); o += 4;
@@ -711,13 +789,23 @@ export function applySnapshotPacket(
       const cg = view.getUint8(o++) / 255;
       const cb = view.getUint8(o++) / 255;
       const ca = view.getUint8(o++) / 255;
+      const bx = view.getInt16(o, true) / 32; o += 2;
+      const by = view.getInt16(o, true) / 32; o += 2;
+      const bz = view.getInt16(o, true) / 32; o += 2;
       if (idx < world.brickCount) {
+        const moved = Math.abs(world.bPosX[idx] - bx) > 0.04 || Math.abs(world.bPosY[idx] - by) > 0.04 || Math.abs(world.bPosZ[idx] - bz) > 0.04;
         world.bActive[idx] = active;
         world.bFlags[idx] = flagsFull;
         world.bColR[idx] = cr;
         world.bColG[idx] = cg;
         world.bColB[idx] = cb;
         world.bAlpha[idx] = ca;
+        if (moved) {
+          world.bPosX[idx] = bx;
+          world.bPosY[idx] = by;
+          world.bPosZ[idx] = bz;
+          world.updateBrickInGrid(idx);
+        }
       }
     }
   }
@@ -740,6 +828,17 @@ export function applySnapshotPacket(
       } else {
         o += 6;
       }
+    }
+  }
+
+  // Optional seated-player sync
+  if (o + 1 <= view.byteLength) {
+    world.pSeatedBrick.fill(-1);
+    const seatCount = view.getUint8(o++);
+    for (let k = 0; k < seatCount && o + 3 <= view.byteLength; k++) {
+      const slot = view.getUint8(o++);
+      const bIdx = view.getInt16(o, true); o += 2;
+      if (slot < MAX_PLAYERS) world.pSeatedBrick[slot] = bIdx;
     }
   }
 
@@ -812,6 +911,8 @@ export interface NetCallbacks {
   onStatusChange: (status: string) => void;
   onPeerCountChange: (count: number) => void;
   onScriptHud?: (kind: number, textA: string, textB: string) => void;
+  onRemoteEvent?: (senderSlot: number, name: string, payload: string) => void;
+  onScriptFx?: (fxKind: number, a: number, b: number, c: number, d: number, text: string) => void;
 }
 
 export class NetworkManager {
@@ -825,6 +926,8 @@ export class NetworkManager {
   public rxBytesPerSec = 0;
   public peakKBpsPerPeer = 0;
   public inputSeq = 0;
+  public pingMs = 0;
+  private lastPingSendMs = 0;
 
   private peers: PeerConn[] = [];
   private bc: BroadcastChannel | null = null;
@@ -1323,6 +1426,59 @@ export class NetworkManager {
     }
   }
 
+  /**
+   * Seamlessly rebinds the active WebSocket after an automatic mid-game reconnect
+   * without tearing down the local WorldState or kicking the player back to the lobby.
+   */
+  public rebindWebSocket(ws: WebSocket, slot?: number): void {
+    if (this.transport !== 'ws') return;
+    this.wsRoom = ws;
+    if (typeof slot === 'number' && slot >= 0 && slot < MAX_PLAYERS) {
+      this.localSlot = slot;
+    }
+    this.clientWelcomed = this.role === 'host';
+    this.lastSnapSimTime = -1;
+    if (this.role === 'client' && ws.readyState === WebSocket.OPEN) {
+      const joinPkt = encodeJoinPacket(this.clientJoinName, 0, this.clientJoinAvatar);
+      this.txBytesWindow += joinPkt.byteLength;
+      ws.send(joinPkt);
+      if (this.clientCustomPixels) {
+        const tp = encodeCustomTShirtPacket(this.localSlot, this.clientCustomPixels);
+        this.txBytesWindow += tp.byteLength;
+        ws.send(tp);
+      }
+      this.lastJoinSendMs = performance.now();
+    }
+    this.setStatus(this.role === 'host' ? 'Online Server (Host)' : `Reconnected (Slot #${this.localSlot + 1})`);
+  }
+
+  public sendRemoteEvent(name: string, payload: string): void {
+    if (this.role === 'solo') return;
+    const pkt = encodeRemoteEventPacket(this.localSlot, name, payload);
+    if (this.role === 'host') {
+      this.cb.onRemoteEvent?.(this.localSlot, name, payload);
+    } else if (this.transport === 'ws' && this.wsRoom && this.wsRoom.readyState === WebSocket.OPEN) {
+      this.txBytesWindow += pkt.byteLength;
+      this.wsRoom.send(pkt);
+    } else if (this.transport === 'broadcast' && this.bc && this.peers[0]) {
+      this.txBytesWindow += pkt.byteLength;
+      this.bc.postMessage({ from: this.peers[0].id, to: 'host', data: pkt.slice() });
+    } else if (this.clientDC && this.clientDC.readyState === 'open') {
+      this.txBytesWindow += pkt.byteLength;
+      this.clientDC.send(pkt);
+    }
+  }
+
+  public broadcastRemoteEvent(targetSlot: number, name: string, payload: string): void {
+    if (this.role !== 'host') return;
+    this.broadcastRaw(encodeRemoteEventPacket(targetSlot, name, payload));
+  }
+
+  public broadcastScriptFx(fxKind: number, a: number, b: number, c: number, d: number, text = ''): void {
+    if (this.role !== 'host') return;
+    this.broadcastRaw(encodeScriptFxPacket(fxKind, a, b, c, d, text));
+  }
+
   public promoteToWebSocketHost(): void {
     if (this.transport !== 'ws') return;
     this.role = 'host';
@@ -1481,6 +1637,17 @@ export class NetworkManager {
       const txt = TEXT_DEC.decode(u8.subarray(3, 3 + len));
       this.cb.onChat(slot, txt);
       this.broadcastRaw(encodeChatPacket(slot, txt));
+    } else if (kind === PKT_REMOTE_EVENT) {
+      const peer = this.peers.find((p) => p.id === peerId);
+      const slot = peer ? peer.slot : view.getUint8(1);
+      let o = 2;
+      const nLen = o < u8.length ? view.getUint8(o++) : 0;
+      const evName = nLen > 0 ? TEXT_DEC.decode(u8.subarray(o, o + nLen)) : ''; o += nLen;
+      const pLen = o < u8.length ? view.getUint8(o++) : 0;
+      const payload = pLen > 0 ? TEXT_DEC.decode(u8.subarray(o, o + pLen)) : '';
+      if (evName) this.cb.onRemoteEvent?.(slot, evName, payload);
+    } else if (kind === PKT_PING && u8.length >= 9) {
+      reply(encodePongPacket(view.getFloat64(1, true)));
     }
   }
 
@@ -1551,6 +1718,29 @@ export class NetworkManager {
       const lenB = o < u8.length ? view.getUint8(o++) : 0;
       const textB = lenB > 0 ? TEXT_DEC.decode(u8.subarray(o, o + lenB)) : '';
       this.cb.onScriptHud?.(hudKind, textA, textB);
+    } else if (kind === PKT_REMOTE_EVENT) {
+      let o = 1;
+      const targetSlot = view.getUint8(o++);
+      if (targetSlot !== 0xff && targetSlot !== this.localSlot) return;
+      const nLen = o < u8.length ? view.getUint8(o++) : 0;
+      const evName = nLen > 0 ? TEXT_DEC.decode(u8.subarray(o, o + nLen)) : ''; o += nLen;
+      const pLen = o < u8.length ? view.getUint8(o++) : 0;
+      const payload = pLen > 0 ? TEXT_DEC.decode(u8.subarray(o, o + pLen)) : '';
+      if (evName) this.cb.onRemoteEvent?.(targetSlot, evName, payload);
+    } else if (kind === PKT_SCRIPT_FX && u8.length >= 19) {
+      let o = 1;
+      const fxKind = view.getUint8(o++);
+      const a = view.getFloat32(o, true); o += 4;
+      const b = view.getFloat32(o, true); o += 4;
+      const c = view.getFloat32(o, true); o += 4;
+      const d = view.getFloat32(o, true); o += 4;
+      const tLen = o < u8.length ? view.getUint8(o++) : 0;
+      const text = tLen > 0 ? TEXT_DEC.decode(u8.subarray(o, o + tLen)) : '';
+      this.cb.onScriptFx?.(fxKind, a, b, c, d, text);
+    } else if (kind === PKT_PONG && u8.length >= 9) {
+      const sentTs = view.getFloat64(1, true);
+      const rtt = Math.max(1, Math.min(9999, performance.now() - sentTs));
+      this.pingMs = this.pingMs > 0 ? this.pingMs * 0.7 + rtt * 0.3 : rtt;
     }
   }
 
@@ -1665,6 +1855,17 @@ export class NetworkManager {
       } else if (this.clientDC && this.clientDC.readyState === 'open') {
         this.txBytesWindow += pkt.byteLength;
         this.clientDC.send(pkt);
+      }
+
+      // Send binary RTT ping every 2 seconds
+      if (this.clientWelcomed && nowMs - this.lastPingSendMs >= 2000) {
+        this.lastPingSendMs = nowMs;
+        const pingPkt = encodePingPacket(nowMs);
+        if (this.transport === 'ws' && this.wsRoom && this.wsRoom.readyState === WebSocket.OPEN) {
+          this.wsRoom.send(pingPkt);
+        } else if (this.clientDC && this.clientDC.readyState === 'open') {
+          this.clientDC.send(pingPkt);
+        }
       }
     }
 

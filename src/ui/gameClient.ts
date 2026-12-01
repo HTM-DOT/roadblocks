@@ -272,8 +272,7 @@ export class InPageGameClient implements HudBridge {
     this.serverId = 'srv-' + this.roomCode + '-' + Math.random().toString(36).slice(2, 6);
 
     if (this.req.mode === 'ws-host' || this.req.mode === 'ws-join') {
-      const ws = platformApi.getWebSocket();
-      if (!ws) throw new Error('Online WebSocket server is not connected.');
+      const ws = await platformApi.waitForWebSocket(5000);
       const roomRes = this.req.mode === 'ws-host'
         ? await platformApi.createOrJoinWsRoom('create_room', {
             placeId: this.currentPlaceId,
@@ -294,6 +293,11 @@ export class InPageGameClient implements HudBridge {
           if (ev.type === 'host_migrated' && ev.isHost) {
             this.engine.net.promoteToWebSocketHost();
             this.onAnnouncement('Host migrated — you are now the room host!');
+          } else if (ev.type === 'ws_disconnected') {
+            this.onAnnouncement('Connection interrupted — reconnecting...');
+          } else if (ev.type === 'ws_reconnected' && ev.ws) {
+            this.engine.net.rebindWebSocket(ev.ws as WebSocket, typeof ev.slot === 'number' ? ev.slot : undefined);
+            this.onAnnouncement('Reconnected to Online Server!');
           }
         }
       );
@@ -1245,6 +1249,7 @@ export class InPageGameClient implements HudBridge {
     window.removeEventListener('keydown', this.globalKeyHandler);
     window.removeEventListener('blur', this.resetTouchTracking);
     if (this.req.mode === 'ws-host' || this.req.mode === 'ws-join') {
+      platformApi.clearActiveRoomSession();
       platformApi.setRoomHandlers(null, null);
       platformApi.sendWsJson({ type: 'leave_room' });
     } else if (this.req.mode === 'host') {

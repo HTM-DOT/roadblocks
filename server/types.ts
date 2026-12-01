@@ -86,6 +86,7 @@ export interface BlockScriptDoc {
   id: string;
   name: string;
   enabled: boolean;
+  runContext?: 'server' | 'client'; // default 'server' (hidden from non-creator clients; runs only on authoritative server)
   targetTag?: string; // optional brick tag filter or empty for global
   stacks: BlockNode[][];
 }
@@ -131,6 +132,7 @@ export interface PublishedPlaceSummary {
   tools: number[];
   brickCount: number;
   scriptCount: number;
+  copyLocked?: boolean;
   thumbDataUrl: string;
   visits: number;
   likes: number;
@@ -156,6 +158,7 @@ export interface PublishedPlaceRecord {
   customSfx?: CustomSfxAsset[];
   joints?: JointDef[];
   killPlaneY?: number;
+  copyLocked?: boolean; // default true: prevents other users from opening/copying in Studio or viewing server scripts
   thumbCamera: StudioCameraPose;
   thumbDataUrl: string;
   visits: number;
@@ -444,4 +447,56 @@ export function unpackBricks(packed: PackedPlaceBricks | undefined, fallback?: S
     };
   }
   return out;
+}
+
+/**
+ * Strips bricks, scripts, joints, and customSfx so public catalog & profile endpoints
+ * NEVER leak a creator's game assets or server logic.
+ */
+export function sanitizePlaceForPublicSummary(p: PublishedPlaceRecord): PublishedPlaceSummary {
+  return {
+    id: p.id,
+    creatorId: p.creatorId,
+    creatorName: p.creatorName,
+    title: p.title,
+    description: p.description,
+    genre: p.genre,
+    maxPlayers: p.maxPlayers,
+    tools: p.tools,
+    brickCount: p.brickCount ?? p.packedBricks?.rows?.length ?? p.bricks?.length ?? 0,
+    scriptCount: p.scripts?.length ?? 0,
+    copyLocked: p.copyLocked !== false,
+    thumbDataUrl: p.thumbDataUrl,
+    visits: p.visits,
+    likes: p.likes,
+    dislikes: p.dislikes,
+    favorites: p.favorites,
+    createdAt: p.createdAt,
+    updatedAt: p.updatedAt,
+  };
+}
+
+/**
+ * Protects creator IP on GET /api/places/:id:
+ * - Creator or Official Admin receives the full place (server + client scripts, joints).
+ * - Non-creators NEVER receive server-context scripts (only `runContext === 'client'`),
+ *   and if `copyLocked !== false` (the default), joints are also omitted because physics
+ *   joints run authoritatively on the server.
+ */
+export function sanitizePlaceForPlay(
+  p: PublishedPlaceRecord,
+  viewerUserId: string | null | undefined,
+  isAdmin = false
+): PublishedPlaceRecord {
+  const isOwner = !!viewerUserId && viewerUserId === p.creatorId;
+  const isCopyLocked = p.copyLocked !== false;
+  if (isOwner || isAdmin || !isCopyLocked) {
+    return { ...p, copyLocked: isCopyLocked };
+  }
+  return {
+    ...p,
+    copyLocked: true,
+    scripts: (p.scripts || []).filter((s) => s && s.runContext === 'client'),
+    joints: [],
+  };
 }

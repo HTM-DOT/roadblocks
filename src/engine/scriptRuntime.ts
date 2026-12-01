@@ -71,8 +71,23 @@ export interface ScriptRuntimeHooks {
   onCustomSfx?: (name: string) => void;
   onAmbientLayer?: (kind: 'wind' | 'rain' | 'water' | 'neon' | 'cave', vol: number) => void;
   onPromptSync?: (tag: string, label: string) => void;
+  onFireServer?: (name: string, payload: string) => void;
+  onFireClient?: (targetSlot: number, name: string, payload: string) => void;
   onLog?: (entry: string) => void;
 }
+
+export type ScriptRuntimeMode = 'solo' | 'server' | 'client';
+
+// Security sandbox: opcodes that mutate authoritative world, physics, combat, or economy.
+// Blocked unconditionally when BlockScriptRuntime runs in 'client' mode (FilteringEnabled).
+const SERVER_ONLY_OPS = new Set<string>([
+  'w_move_bricks', 'w_set_pos', 'w_set_color', 'w_set_alpha', 'w_set_active',
+  'w_set_solid', 'w_set_anchored', 'w_apply_impulse', 'w_break_joints', 'w_set_kill',
+  'w_spawn_brick', 'w_explosion', 'w_gravity', 'w_fluid_level', 'w_disaster', 'w_set_prompt',
+  'p_tp_pos', 'p_tp_tag', 'p_launch', 'p_damage', 'p_heal', 'p_max_hp', 'p_speed',
+  'p_jump', 'p_give_tool', 'p_clear_tools', 'p_set_team', 'p_add_score', 'p_award_tix',
+  'p_respawn', 'p_eliminate', 'pvar_set', 'ui_round_timer', 'ui_end_round', 'net_fire_client',
+]);
 
 const SOUND_MAP: Record<string, number> = {
   Jump: SFX_JUMP, Bounce: SFX_BOUNCE, Slash: SFX_SLASH, Lunge: SFX_LUNGE,
@@ -96,6 +111,8 @@ const DISASTER_MAP: Record<string, number> = {
 const TEAM_MAP: Record<string, number> = { Red: 0, Blue: 1, Yellow: 2, Green: 3 };
 
 export class BlockScriptRuntime {
+  public mode: ScriptRuntimeMode = 'solo';
+  private allScripts: BlockScriptDoc[] = [];
   private scripts: BlockScriptDoc[] = [];
   private threads: ScriptThread[] = [];
   private globals = new Map<string, number | string>();
@@ -114,8 +131,27 @@ export class BlockScriptRuntime {
     this.hooks = hooks;
   }
 
-  public loadScripts(docs: readonly BlockScriptDoc[]): void {
-    this.scripts = docs.filter((d) => d && d.enabled);
+  public setMode(mode: ScriptRuntimeMode): void {
+    this.mode = mode;
+    this.scripts = this.filterScriptsForMode(this.allScripts, mode);
+    this.threads = [];
+    this.everyTimers.clear();
+  }
+
+  private filterScriptsForMode(docs: readonly BlockScriptDoc[], mode: ScriptRuntimeMode): BlockScriptDoc[] {
+    return docs.filter((d) => {
+      if (!d || !d.enabled) return false;
+      const ctx = d.runContext === 'client' ? 'client' : 'server';
+      if (mode === 'server') return ctx === 'server';
+      if (mode === 'client') return ctx === 'client';
+      return true; // 'solo' runs both server and client scripts locally
+    });
+  }
+
+  public loadScripts(docs: readonly BlockScriptDoc[], mode?: ScriptRuntimeMode): void {
+    if (mode) this.mode = mode;
+    this.allScripts = docs.filter((d) => d && d.enabled);
+    this.scripts = this.filterScriptsForMode(this.allScripts, this.mode);
     this.threads = [];
     this.globals.clear();
     for (let i = 0; i < this.playerVars.length; i++) this.playerVars[i].clear();
@@ -216,6 +252,22 @@ export class BlockScriptRuntime {
 
   private triggerBroadcast(msg: string, playerSlot: number): void {
     this.triggerHat('ev_broadcast', (hat) => String(hat.fields.msg || '') === msg, playerSlot, -1);
+  }
+
+  public triggerServerEvent(slot: number, name: string, payload: string): void {
+    if (this.mode === 'client') return;
+    const s = Math.max(0, Math.min(MAX_PLAYERS - 1, slot));
+    this.globals.set('event_data', payload);
+    this.playerVars[s].set('event_data', payload);
+    this.triggerHat('ev_server_event', (hat) => String(hat.fields.name || '').trim() === name, s, -1);
+  }
+
+  public triggerClientEvent(slot: number, name: string, payload: string): void {
+    if (this.mode === 'server') return;
+    const s = Math.max(0, Math.min(MAX_PLAYERS - 1, slot));
+    this.globals.set('event_data', payload);
+    this.playerVars[s].set('event_data', payload);
+    this.triggerHat('ev_client_event', (hat) => String(hat.fields.name || '').trim() === name, s, -1);
   }
 
   private triggerHat(
@@ -415,6 +467,11 @@ export class BlockScriptRuntime {
   }
 
   private execStatement(node: BlockNode, world: WorldState, th: ScriptThread, simCb?: SimCallbacks): void {
+    // FilteringEnabled sandbox: client scripts can NEVER run authoritative server-only opcodes
+    if (this.mode === 'client' && SERVER_ONLY_OPS.has(node.op)) {
+      this.log(`[Sandbox] Blocked server-only op '${node.op}' in client script '${th.scriptName}'`);
+      return;
+    }
     const s = Math.max(0, Math.min(MAX_PLAYERS - 1, th.playerSlot));
     const forTagBricks = (tag: string, fn: (idx: number) => void) => {
       const clean = tag.trim();
@@ -763,6 +820,29 @@ export class BlockScriptRuntime {
         world.winnerSlot = s;
         world.pWins[s]++;
         simCb?.onRoundEnd?.(world.pNames[s] || 'Player', world.mode);
+        return;
+      }
+      case 'net_fire_server': {
+        const evName = String(node.fields.name || 'action').trim().slice(0, 48);
+        const payload = this.evalStr(node, 'data', world, th).slice(0, 160);
+        if (!evName) return;
+        if (this.mode === 'solo') {
+          this.triggerServerEvent(s, evName, payload);
+        } else {
+          this.hooks.onFireServer?.(evName, payload);
+        }
+        return;
+      }
+      case 'net_fire_client': {
+        const evName = String(node.fields.name || 'notify').trim().slice(0, 48);
+        const payload = this.evalStr(node, 'data', world, th).slice(0, 160);
+        const target = String(node.fields.target || 'Player') === 'All' ? 0xff : s;
+        if (!evName) return;
+        if (this.mode === 'solo') {
+          this.triggerClientEvent(s, evName, payload);
+        } else {
+          this.hooks.onFireClient?.(target, evName, payload);
+        }
         return;
       }
     }

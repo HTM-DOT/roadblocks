@@ -10,6 +10,8 @@ import { RoadblocksRepository, verifyPassword } from './db';
 import { WsRoomHub } from './rooms';
 import {
   packBricks,
+  sanitizePlaceForPublicSummary,
+  sanitizePlaceForPlay,
   type UserRecord,
   type UserPublicSummary,
   type PublishedPlaceRecord,
@@ -313,9 +315,10 @@ export async function startServer(
     }
     lastSessionSubmit.set(user.id, nowMs);
     const { placeId, deltaKos = 0, deltaWins = 0, roundsPlayed = 1, sentChat = false, obbySec } = req.body || {};
-    const kos = Math.max(0, Math.min(50, Number(deltaKos) || 0));
-    const wins = Math.max(0, Math.min(10, Number(deltaWins) || 0));
-    const rounds = Math.max(0, Math.min(10, Number(roundsPlayed) || 0));
+    // Anti-exploit: cap unverified client-submitted session deltas conservatively
+    const kos = Math.max(0, Math.min(20, Math.floor(Number(deltaKos) || 0)));
+    const wins = Math.max(0, Math.min(3, Math.floor(Number(deltaWins) || 0)));
+    const rounds = Math.max(0, Math.min(3, Math.floor(Number(roundsPlayed) || 0)));
 
     const earnedTix = kos * 5 + wins * 20 + rounds * 10;
     const earnedBux = wins * 5;
@@ -350,7 +353,7 @@ export async function startServer(
     if (placeId === 'disaster' && wins >= 1) unlock('dis_survivor');
     if (placeId === 'spleef' && wins >= 1) unlock('spleef_win');
     if (user.stats.totalWins >= 3) unlock('spleef_champ');
-    if (placeId === 'obby' && typeof obbySec === 'number' && obbySec > 1) {
+    if (placeId === 'obby' && typeof obbySec === 'number' && Number.isFinite(obbySec) && obbySec >= 8 && obbySec <= 3600) {
       unlock('obby_finisher');
       if (obbySec < 45) unlock('obby_speed');
       if (user.stats.obbyBestSec === null || obbySec < user.stats.obbyBestSec) {
@@ -387,7 +390,9 @@ export async function startServer(
     const target = repo.findUserByUsername(req.params.username);
     if (!target) { res.status(404).json({ error: 'User not found.' }); return; }
     const summary = toPublicSummary(target, repo, hub);
-    const createdPlaces = Object.values(repo.state.places).filter((p) => p.creatorId === target.id);
+    const createdPlaces = Object.values(repo.state.places)
+      .filter((p) => p.creatorId === target.id)
+      .map((p) => sanitizePlaceForPublicSummary(p));
     const createdItems = Object.values(repo.state.customCatalog).filter((i) => i.creatorId === target.id);
     const frs = repo.getFriendshipsFor(target.id).filter((f) => f.status === 'accepted');
     const friends = frs
@@ -489,18 +494,15 @@ export async function startServer(
     // Return lightweight catalog summaries (without sending 12,000 brick rows in list view!)
     const community = Object.values(repo.state.places)
       .sort((a, b) => b.updatedAt - a.updatedAt)
-      .map((p) => ({
-        ...p,
-        packedBricks: undefined,
-        bricks: undefined,
-      }));
+      .map((p) => sanitizePlaceForPublicSummary(p));
     res.json({ communityPlaces: community, officialCounters: repo.state.officialCounters });
   });
 
   app.get('/api/places/:id', (req, res) => {
     const p = repo.state.places[req.params.id];
     if (!p) { res.status(404).json({ error: 'Place not found.' }); return; }
-    res.json({ place: p });
+    const user = authUser(req);
+    res.json({ place: sanitizePlaceForPlay(p, user?.id, !!user?.isOfficial) });
   });
 
   app.post('/api/places', rateLimit('publish', 15, 60_000), (req, res) => {
@@ -525,9 +527,30 @@ export async function startServer(
           r[3] > 0 && r[4] > 0 && r[5] > 0
         )
         .map((r: number[]) => r.slice(0, 19));
-      packed = cleanPrompts
-        ? { v: 1 as const, tags: cleanTags, prompts: cleanPrompts, rows: cleanRows }
-        : { v: 1 as const, tags: cleanTags, rows: cleanRows };
+      const cleanPhys: NonNullable<typeof packed.phys> = {};
+      if (packed.phys && typeof packed.phys === 'object') {
+        for (const [kStr, val] of Object.entries(packed.phys)) {
+          const idx = Number(kStr);
+          if (!Number.isInteger(idx) || idx < 0 || idx >= cleanRows.length || !val || typeof val !== 'object') continue;
+          const v = val as Record<string, unknown>;
+          const entry: NonNullable<typeof packed.phys>[number] = {};
+          if (v.a === false) entry.a = false;
+          if (Array.isArray(v.q) && v.q.length === 4 && v.q.every((n) => typeof n === 'number' && Number.isFinite(n))) {
+            entry.q = [v.q[0], v.q[1], v.q[2], v.q[3]];
+          }
+          if (typeof v.d === 'number' && Number.isFinite(v.d)) entry.d = Math.max(0.05, Math.min(50, v.d));
+          if (typeof v.f === 'number' && Number.isFinite(v.f)) entry.f = Math.max(0, Math.min(2, v.f));
+          if (typeof v.r === 'number' && Number.isFinite(v.r)) entry.r = Math.max(0, Math.min(1.5, v.r));
+          if (Object.keys(entry).length > 0) cleanPhys[idx] = entry;
+        }
+      }
+      packed = {
+        v: 1 as const,
+        tags: cleanTags,
+        ...(cleanPrompts ? { prompts: cleanPrompts } : {}),
+        rows: cleanRows,
+        ...(Object.keys(cleanPhys).length > 0 ? { phys: cleanPhys } : {}),
+      };
     } else if (Array.isArray(body.bricks)) {
       const cleanBricks = body.bricks.slice(0, MAX_STUDIO_BRICKS).filter((b: any) =>
         b && Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.z) &&
@@ -562,11 +585,18 @@ export async function startServer(
       brickCount: packed.rows.length,
       packedBricks: packed,
       scripts: Array.isArray(body.scripts)
-        ? body.scripts.slice(0, 24).filter((sc: any) => sc && typeof sc.id === 'string' && typeof sc.name === 'string' && Array.isArray(sc.stacks))
+        ? body.scripts
+            .slice(0, 24)
+            .filter((sc: any) => sc && typeof sc.id === 'string' && typeof sc.name === 'string' && Array.isArray(sc.stacks))
+            .map((sc: any) => ({
+              ...sc,
+              runContext: sc.runContext === 'client' ? 'client' : 'server',
+            }))
         : [],
       customSfx: Array.isArray(body.customSfx) ? body.customSfx.slice(0, 32) : [],
       joints: Array.isArray(body.joints) ? body.joints.slice(0, 256) : [],
       killPlaneY: typeof body.killPlaneY === 'number' && Number.isFinite(body.killPlaneY) ? Math.max(-256, Math.min(256, body.killPlaneY)) : -28,
+      copyLocked: body.copyLocked === false ? false : true,
       thumbCamera: body.thumbCamera &&
         Array.isArray(body.thumbCamera.eye) && body.thumbCamera.eye.length === 3 && body.thumbCamera.eye.every((v: unknown) => typeof v === 'number' && Number.isFinite(v)) &&
         Array.isArray(body.thumbCamera.target) && body.thumbCamera.target.length === 3 && body.thumbCamera.target.every((v: unknown) => typeof v === 'number' && Number.isFinite(v))

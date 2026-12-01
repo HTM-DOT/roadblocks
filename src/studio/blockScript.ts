@@ -151,6 +151,12 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 'ui_hud_stat',        category: 'ui', shape: 'stack', label: 'Set HUD Stat', fields: [{ name: 'label', kind: 'text', default: 'Score' }, { name: 'val', label: 'to', kind: 'text', default: '0', socket: true }] },
   { op: 'ui_round_timer',     category: 'ui', shape: 'stack', label: 'Set Round Timer', fields: [{ name: 'sec', kind: 'number', default: 60, socket: true }] },
   { op: 'ui_end_round',       category: 'ui', shape: 'stack', label: 'End Round Winner', fields: [{ name: 'text', kind: 'text', default: 'Round Complete!', socket: true }] },
+
+  // --- NETWORK / REMOTE EVENTS (Roblox-style Server <-> Client) ---
+  { op: 'ev_server_event',    category: 'events', shape: 'hat', label: 'When Server Event', fields: [{ name: 'name', kind: 'text', default: 'buy_item' }] },
+  { op: 'ev_client_event',    category: 'events', shape: 'hat', label: 'When Client Event', fields: [{ name: 'name', kind: 'text', default: 'show_fx' }] },
+  { op: 'net_fire_server',    category: 'ui', shape: 'stack', label: 'Fire Server Event', fields: [{ name: 'name', kind: 'text', default: 'buy_item' }, { name: 'data', label: 'data', kind: 'text', default: '', socket: true }] },
+  { op: 'net_fire_client',    category: 'ui', shape: 'stack', label: 'Fire Client Event', fields: [{ name: 'target', kind: 'select', default: 'Player', options: ['Player', 'All'] }, { name: 'name', kind: 'text', default: 'show_fx' }, { name: 'data', label: 'data', kind: 'text', default: '', socket: true }] },
 ];
 
 export const BLOCK_SPEC_MAP: Record<string, BlockSpec> = Object.fromEntries(
