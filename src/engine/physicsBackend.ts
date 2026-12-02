@@ -695,7 +695,27 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
 
       const awake = !rb.isSleeping();
       world.bAwake[b] = awake ? 1 : 0;
-      if (!awake) continue;
+      if (awake) {
+        world.bSleepSync[b] = 3;
+      } else if (world.bSleepSync[b] > 0) {
+        world.bSleepSync[b]--;
+        const t = rb.translation();
+        const r = rb.rotation();
+        world.bPosX[b] = t.x;
+        world.bPosY[b] = t.y;
+        world.bPosZ[b] = t.z;
+        world.bVelX[b] = 0;
+        world.bVelY[b] = 0;
+        world.bVelZ[b] = 0;
+        const qo = b * 4;
+        world.bQuat[qo] = r.x;
+        world.bQuat[qo + 1] = r.y;
+        world.bQuat[qo + 2] = r.z;
+        world.bQuat[qo + 3] = r.w;
+        continue;
+      } else {
+        continue;
+      }
 
       const t = rb.translation();
       const r = rb.rotation();

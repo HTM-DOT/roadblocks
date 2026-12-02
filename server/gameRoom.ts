@@ -259,6 +259,7 @@ export class ServerGameRoom {
       const modeTools = MODE_TOOLS[mode];
       this.allowedToolCount = modeTools ? modeTools.length : 0;
       this.scriptRuntime.loadScripts([], 'server');
+      this.maybeInitRapier();
     }
     // Clear default slot 0 until real clients join
     this.world.pConnected.fill(0);
@@ -370,6 +371,7 @@ export class ServerGameRoom {
       this.world.spawnPlayerAtMapSpawn(slot, this.simCallbacks);
     }
 
+    this.world.bSyncAllDynTicks = 6;
     this.sendWelcomeToClient(clientId, slot);
     this.transport.broadcastBinaryToRoom(Buffer.from(encodeAvatarPacket(slot, safeAv)));
     if (customTShirtPixels && customTShirtPixels.length === 256) {
@@ -635,17 +637,15 @@ export class ServerGameRoom {
       }
     }
 
-    // Broadcast snapshots at 20 Hz (2 out of every 3 ticks):
+    // Broadcast snapshots at steady 30 Hz (every fixed tick):
     // Encode ONCE per tick (so bChangedCursor / bDynCursor never split across players),
     // then patch only the 4-byte ackSeq at byte offset 8 per player!
     this.tickCounter++;
-    if (this.tickCounter % 3 !== 0) {
-      const baseSnap = Buffer.from(encodeSnapshotPacket(this.world, 0));
-      for (const p of this.players.values()) {
-        const pkt = Buffer.from(baseSnap);
-        pkt.writeUInt32LE(p.lastSeq >>> 0, 8);
-        this.transport.sendBinaryToClient(p.clientId, pkt);
-      }
+    const baseSnap = Buffer.from(encodeSnapshotPacket(this.world, 0));
+    for (const p of this.players.values()) {
+      const pkt = Buffer.from(baseSnap);
+      pkt.writeUInt32LE(p.lastSeq >>> 0, 8);
+      this.transport.sendBinaryToClient(p.clientId, pkt);
     }
   }
 

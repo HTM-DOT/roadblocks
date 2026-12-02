@@ -6,19 +6,28 @@ import {
   encodeSnapshotPacket,
   applySnapshotPacket,
   SnapshotInterpolator,
+  DebrisInterpolator,
+  ProjectileInterpolator,
   INTERP_DELAY_MS,
 } from './netcode';
 import {
   WorldState,
+  stepWorld,
   MODE_DOOMSPIRE,
   MODE_DISASTER,
+  MODE_SFOTH,
+  TOOL_ROCKET,
+  TOOL_SWORD,
   PROJ_ROCKET,
+  PROJ_PELLET,
   DISASTER_TSUNAMI,
   DISASTER_LIGHTNING,
   EVENT_DOUBLE_DISASTER,
   EVENT_LOW_GRAVITY,
   DISASTER_PHASE_ACTIVE,
   BF_BURNING,
+  MAX_PROJECTILES,
+  MAX_DEBRIS,
 } from './physics';
 import { loadMap } from './maps';
 import { encodeQR } from './qrcode';
@@ -214,4 +223,172 @@ test('Phase 4: smallest-three 6-byte quaternion compression & awake dynamic rigi
     q[0] * client.bQuat[0] + q[1] * client.bQuat[1] + q[2] * client.bQuat[2] + q[3] * client.bQuat[3]
   );
   assert.ok(cdot > 0.999, `replicated dynamic brick quaternion diverged: dot=${cdot}`);
+});
+
+test('Debris survival, quaternion replication & DebrisInterpolator 60-144Hz smoothing', () => {
+  const host = new WorldState();
+  host.resetPools();
+  host.pConnected[0] = 1;
+  host.pConnected[1] = 1;
+  const dId = host.spawnDebris(4, 10, -6, 2, 5, -1, 1.5, 1.5, 1.5, 0.9, 0.3, 0.2, 0, 6.0);
+  const s30 = Math.sin(Math.PI / 6);
+  const c30 = Math.cos(Math.PI / 6);
+  host.dQuat[dId * 4] = s30;
+  host.dQuat[dId * 4 + 1] = 0;
+  host.dQuat[dId * 4 + 2] = 0;
+  host.dQuat[dId * 4 + 3] = c30;
+
+  const client = new WorldState();
+  client.resetPools();
+  client.pConnected[0] = 1; client.pAlive[0] = 1;
+  client.pConnected[1] = 1; client.pAlive[1] = 1;
+  const dInterp = new DebrisInterpolator();
+
+  dInterp.beginSnapshot();
+  const snap1 = encodeSnapshotPacket(host, 1);
+  applySnapshotPacket(
+    new DataView(snap1.buffer, snap1.byteOffset, snap1.byteLength),
+    client,
+    1,
+    undefined, false, false, null, undefined, undefined, undefined,
+    (id, x, y, z, qx, qy, qz, qw) => dInterp.pushDebris(id, 1000, x, y, z, qx, qy, qz, qw)
+  );
+  dInterp.endSnapshot();
+
+  assert.equal(client.dActive[dId], 1);
+  assert.ok(client.dLife[dId] >= 1.5, 'Replicated debris must have valid dLife so it does not blink/expire');
+  const dDot = Math.abs(
+    s30 * client.dQuat[dId * 4] + 0 * client.dQuat[dId * 4 + 1] + 0 * client.dQuat[dId * 4 + 2] + c30 * client.dQuat[dId * 4 + 3]
+  );
+  assert.ok(dDot > 0.999, `Replicated debris quaternion must match host: dot=${dDot}`);
+
+  // Run multiple 30 Hz client simulation ticks — replicated debris MUST stay alive (no blinking/vanishing!)
+  for (let t = 0; t < 15; t++) {
+    stepWorld(client, 1 / 30, undefined, true, 1);
+  }
+  assert.equal(client.dActive[dId], 1, 'Client stepWorld must NOT kill or drop replicated debris');
+
+  // Second snapshot moves debris to x=14 -> verify midpoint interpolation & clean restore
+  host.dPosX[dId] = 14;
+  dInterp.beginSnapshot();
+  const snap2 = encodeSnapshotPacket(host, 2);
+  applySnapshotPacket(
+    new DataView(snap2.buffer, snap2.byteOffset, snap2.byteLength),
+    client,
+    1,
+    undefined, false, false, null, undefined, undefined, undefined,
+    (id, x, y, z, qx, qy, qz, qw) => dInterp.pushDebris(id, 1050, x, y, z, qx, qy, qz, qw)
+  );
+  dInterp.endSnapshot();
+
+  const applied = dInterp.applyForRender(1075, client);
+  assert.equal(applied, true);
+  assert.ok(Math.abs(client.dPosX[dId] - 9.0) < 0.05, `DebrisInterpolator midpoint expected ~9.0, got ${client.dPosX[dId]}`);
+  dInterp.restoreAfterRender(client);
+  assert.ok(Math.abs(client.dPosX[dId] - 14.0) < 0.05, 'Debris position must restore cleanly after render');
+});
+
+test('Projectile velocity replication, client tool safety & ProjectileInterpolator seamless local handoff', () => {
+  const host = new WorldState();
+  host.resetPools();
+  host.pConnected[0] = 1; host.pAlive[0] = 1;
+  host.pConnected[1] = 1; host.pAlive[1] = 1;
+  // Rocket spawned at (10, 5, 0) traveling +X at 56 studs/s; after 100ms it is at x = 15.6
+  host.spawnProjectile(PROJ_ROCKET, 1, 15.6, 5, 0, 56, 0, 0, 4.0);
+
+  const client = new WorldState();
+  client.resetPools();
+  loadMap(client, MODE_DOOMSPIRE);
+  client.pConnected[0] = 1; client.pAlive[0] = 1; client.pHp[0] = 100;
+  client.pConnected[1] = 1; client.pAlive[1] = 1; client.pHp[1] = 100;
+  // Aim player 1 along +X (yaw = pi/2, pitch = 0) from (7.8, 2, 0) -> muzzle at (10, 5, 0)
+  client.pPosX[1] = 7.8;
+  client.pPosY[1] = 2.0;
+  client.pPosZ[1] = 0;
+  client.pYaw[1] = Math.PI * 0.5;
+  client.pPitch[1] = 0;
+
+  // Client firing Rocket Launcher must call onLocalProjectilePred instead of polluting world.prActive
+  client.pToolSlot[1] = 1; // TOOL_ROCKET in MODE_DOOMSPIRE
+  assert.equal(client.getEquippedToolId(1), TOOL_ROCKET);
+  const pInterp = new ProjectileInterpolator();
+  let localPredCount = 0;
+  client.usePlayerTool(1, false, {
+    onLocalProjectilePred: (type, owner, x, y, z, vx, vy, vz) => {
+      localPredCount++;
+      pInterp.spawnLocalPredicted(type, owner, x, y, z, vx, vy, vz, 1000);
+    },
+  }, true);
+  assert.equal(localPredCount, 1, 'Client ranged tool use must invoke onLocalProjectilePred');
+  assert.equal(client.prActive.reduce((a, b) => a + b, 0), 0, 'Client ranged tool use must NOT inject ghost projectiles into world.prActive');
+
+  // Verify local predicted bullet renders immediately in an unused slot and cleans up on restore
+  assert.equal(pInterp.applyForRender(1050, client), true);
+  let visibleCount = 0;
+  for (let i = 0; i < MAX_PROJECTILES; i++) visibleCount += client.prActive[i];
+  assert.equal(visibleCount, 1, 'Local predicted tracer must render at 0ms before server snapshot arrives');
+  pInterp.restoreAfterRender(client);
+  visibleCount = 0;
+  for (let i = 0; i < MAX_PROJECTILES; i++) visibleCount += client.prActive[i];
+  assert.equal(visibleCount, 0, 'Temporary local predicted slot must clear cleanly in restoreAfterRender');
+
+  // Server snapshot arrives containing authoritative projectile for owner=1 -> hands off cleanly (only 1 visible bullet)
+  const snap = encodeSnapshotPacket(host, 5);
+  applySnapshotPacket(new DataView(snap.buffer, snap.byteOffset, snap.byteLength), client, 1);
+  assert.equal(client.prActive[0], 1);
+  assert.equal(client.prOwner[0], 1);
+  assert.ok(Math.abs(client.prVelX[0] - 56) < 0.1, `Projectile velocity must replicate (got ${client.prVelX[0]})`);
+
+  pInterp.onSnapshot(1100, client, 1);
+  pInterp.applyForRender(1125, client);
+  visibleCount = 0;
+  for (let i = 0; i < MAX_PROJECTILES; i++) visibleCount += client.prActive[i];
+  assert.equal(visibleCount, 1, 'Handoff must render exactly 1 bullet (no double bullet / blink)');
+  assert.ok(client.prPosX[0] > 16.5, `Projectile must smoothly extrapolate at 60-144Hz (got x=${client.prPosX[0]})`);
+  pInterp.restoreAfterRender(client);
+  assert.ok(Math.abs(client.prPosX[0] - 15.6) < 0.05, 'Server projectile pos must restore after render');
+
+  // Client sword attack must NOT deal fake damage
+  client.mode = MODE_SFOTH;
+  client.pToolSlot[1] = 1;
+  assert.equal(client.getEquippedToolId(1), TOOL_SWORD);
+  client.pPosX[0] = 0; client.pPosY[0] = 2; client.pPosZ[0] = 2.0;
+  client.pPosX[1] = 0; client.pPosY[1] = 2; client.pPosZ[1] = 0;
+  client.pYaw[1] = 0;
+  client.pCooldown[1] = 0;
+  client.usePlayerTool(1, true, undefined, true);
+  assert.equal(client.pHp[0], 100, 'Client-predicted sword swing must never deal damage');
+});
+
+test('Large snapshot stress: 160 deltas + 48 debris + 24 projectiles + 32 awake dynamic bodies never truncates dynCount or gravity', () => {
+  const host = new WorldState();
+  host.resetPools();
+  host.gravity = 42.5;
+  for (let p = 0; p < 8; p++) {
+    host.pConnected[p] = 1;
+    host.pAlive[p] = 1;
+  }
+  for (let i = 0; i < 200; i++) {
+    const idx = host.addBrick(i * 2, 5, 0, 2, 2, 2, 0.5, 0.5, 0.5, 0, BF_SOLID | BF_DYNAMIC);
+    if (i < 160) host.markBrickChanged(idx);
+    host.bAwake[idx] = (i >= 160 && i < 192) ? 1 : 0;
+  }
+  for (let i = 0; i < 24; i++) {
+    host.spawnProjectile(PROJ_PELLET, 0, i, 4, 0, 10, 2, -5, 2);
+  }
+  for (let i = 0; i < MAX_DEBRIS; i++) {
+    host.spawnDebris(i, 3, 1, 1, 2, 3, 0.5, 0.5, 0.5, 1, 0, 0);
+  }
+
+  const pkt = encodeSnapshotPacket(host, 77);
+  assert.ok(pkt.byteLength < 8192, `Large snapshot must fit inside 8192B buffer (got ${pkt.byteLength}B)`);
+
+  const client = new WorldState();
+  client.resetPools();
+  for (let i = 0; i < 200; i++) {
+    client.addBrick(0, 0, 0, 2, 2, 2, 0.5, 0.5, 0.5, 0, BF_SOLID | BF_DYNAMIC);
+  }
+  applySnapshotPacket(new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength), client, 0);
+  assert.ok(Math.abs(client.bPosX[191] - 191 * 2) < 0.05, 'All 32 awake dynamic bricks must replicate without truncation');
+  assert.ok(Math.abs(client.gravity - 42.5) < 1e-4, 'Trailing world.gravity must never be truncated');
 });

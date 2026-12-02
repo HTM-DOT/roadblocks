@@ -547,3 +547,66 @@ test('P2 Cross-Isolate Bus Compression: encodeBusBinary/decodeBusBinary shrinks 
   const decoded = decodeBusBinary(enc.b64, enc.z);
   assert.equal(Buffer.compare(decoded, snap), 0, 'Decoded snapshot must match original byte-for-byte');
 });
+
+test('ServerGameRoom emits steady 30 Hz snapshots (every tick) and syncs sleeping dynamic bodies to new joiners', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-30hz-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  const repo = await RoadblocksRepository.init();
+  try {
+    const place: PublishedPlaceRecord = {
+      ...makeSamplePlace(),
+      id: 'comm-30hz-dyn',
+      packedBricks: packBricks([
+        { x: 0, y: 0, z: 0, sx: 40, sy: 2, sz: 40, colorIdx: 1, mat: 0, flags: BF_SOLID },
+        { x: 6, y: 4, z: -3, sx: 2, sy: 2, sz: 2, colorIdx: 2, mat: 0, flags: BF_SOLID | BF_DYNAMIC },
+      ]),
+      scripts: [],
+      joints: [],
+    };
+    repo.upsertPlace(place);
+
+    const snaps: Uint8Array[] = [];
+    const room = new ServerGameRoom(
+      'wsrv-30hz',
+      place.id,
+      repo,
+      {
+        sendBinaryToClient: (_cid, data) => {
+          if (data[0] === 2) snaps.push(new Uint8Array(data));
+        },
+        broadcastBinaryToRoom: () => {},
+      },
+      false
+    );
+
+    // Put the dynamic brick at a non-initial resting pose while sleeping
+    room.world.bPosX[1] = 11.5;
+    room.world.bPosY[1] = 2.0;
+    room.world.bPosZ[1] = 4.25;
+    room.world.bAwake[1] = 0;
+
+    room.addPlayer('c1', 0, null, 'Runner', defaultAvatar());
+    for (let t = 0; t < 4; t++) room.stepServerTick();
+
+    assert.equal(snaps.length, 4, 'ServerGameRoom must emit one snapshot on every single 30 Hz tick (no 20 Hz skip gaps)');
+
+    // Late joiner client world starts with default initial position (6,4,-3) -> snapshot MUST sync resting (11.5, 2, 4.25)
+    const lateClient = new WorldState();
+    lateClient.resetPools();
+    lateClient.addBrick(0, 0, 0, 40, 2, 40, 1, 1, 1, 0, BF_SOLID);
+    lateClient.addBrick(6, 4, -3, 2, 2, 2, 1, 1, 1, 0, BF_SOLID | BF_DYNAMIC);
+    const v = new DataView(snaps[0].buffer, snaps[0].byteOffset, snaps[0].byteLength);
+    applySnapshotPacket(v, lateClient, 0);
+    assert.ok(Math.abs(lateClient.bPosX[1] - 11.5) < 0.05, 'Late joiner must receive sleeping dynamic brick X');
+    assert.ok(Math.abs(lateClient.bPosZ[1] - 4.25) < 0.05, 'Late joiner must receive sleeping dynamic brick Z');
+
+    room.dispose();
+  } finally {
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});

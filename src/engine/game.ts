@@ -52,6 +52,13 @@ import {
   SFX_INTERACT,
   SFX_FALL_THUD,
   MAX_PLAYERS,
+  MAX_PROJECTILES,
+  GRAVITY,
+  PROJ_PELLET,
+  PROJ_BOMB,
+  PROJ_SNOWBALL,
+  PROJ_METEOR,
+  PROJ_LAVA,
   BF_SOLID,
   SHAPE_WEDGE,
   getWedgeSurfaceY,
@@ -192,6 +199,7 @@ export class BloxGameEngine {
   private mouseLeftDown = false;
   private lastClickMs = 0;
   private pendingJump = false;
+  private pendingUse = false;
   private pendingLunge = false;
   private pendingReset = false;
   private chatFocused = false;
@@ -224,6 +232,10 @@ export class BloxGameEngine {
   private readonly currPosY = new Float32Array(MAX_PLAYERS);
   private readonly currPosZ = new Float32Array(MAX_PLAYERS);
   private hasPrevPos = false;
+  private readonly soloProjSavedX = new Float32Array(MAX_PROJECTILES);
+  private readonly soloProjSavedY = new Float32Array(MAX_PROJECTILES);
+  private readonly soloProjSavedZ = new Float32Array(MAX_PROJECTILES);
+  private readonly soloProjSavedMask = new Uint8Array(MAX_PROJECTILES);
 
   // Fixed camera override for visual critic pose verification
   private fixedCamActive = false;
@@ -629,6 +641,7 @@ export class BloxGameEngine {
     this.virtualMoveFwd = 0;
     this.virtualButtons = 0;
     this.pendingInteract = false;
+    this.pendingUse = false;
   }
 
   public setVirtualMove(right: number, fwd: number): void {
@@ -698,6 +711,7 @@ export class BloxGameEngine {
   private onWindowBlur = (): void => {
     this.keys.clear();
     this.mouseLeftDown = false;
+    this.pendingUse = false;
     this.rightDragging = false;
     this.clearVirtualInputs();
   };
@@ -774,6 +788,7 @@ export class BloxGameEngine {
       }
       this.lastClickMs = now;
       this.mouseLeftDown = true;
+      this.pendingUse = true;
     }
   };
 
@@ -823,7 +838,10 @@ export class BloxGameEngine {
       this.pendingJump = false;
     }
     if (this.keys.has('KeyE')) btns |= BTN_INTERACT;
-    if (this.mouseLeftDown) btns |= BTN_USE;
+    if (this.mouseLeftDown || this.pendingUse) {
+      btns |= BTN_USE;
+      this.pendingUse = false;
+    }
     if (this.pendingLunge) {
       btns |= BTN_LUNGE;
       this.pendingLunge = false;
@@ -1023,6 +1041,16 @@ export class BloxGameEngine {
         system: true,
       });
       this.syncHudNow();
+    },
+    onLocalProjectilePred: (
+      type: number,
+      owner: number,
+      x: number, y: number, z: number,
+      vx: number, vy: number, vz: number
+    ) => {
+      if (this.net.role === 'client') {
+        this.net.projInterp.spawnLocalPredicted(type, owner, x, y, z, vx, vy, vz, performance.now());
+      }
     },
   };
 
@@ -1299,6 +1327,36 @@ export class BloxGameEngine {
       this.net.role === 'client' &&
       this.phase !== 'paused' &&
       this.net.dynInterp.applyForRender(nowMs, this.world, this.net.localSlot);
+    const debrisInterpApplied =
+      this.net.role === 'client' &&
+      this.phase !== 'paused' &&
+      this.net.debrisInterp.applyForRender(nowMs, this.world);
+    const projInterpApplied =
+      this.net.role === 'client' &&
+      this.phase !== 'paused' &&
+      this.net.projInterp.applyForRender(nowMs, this.world);
+    let soloProjExtrapolated = false;
+    if (this.net.role !== 'client' && this.phase !== 'paused' && this.simAccum > 0) {
+      const extrapDt = Math.min(this.simAccum, FIXED_DT);
+      this.soloProjSavedMask.fill(0);
+      for (let i = 0; i < MAX_PROJECTILES; i++) {
+        if (!this.world.prActive[i]) continue;
+        soloProjExtrapolated = true;
+        this.soloProjSavedMask[i] = 1;
+        this.soloProjSavedX[i] = this.world.prPosX[i];
+        this.soloProjSavedY[i] = this.world.prPosY[i];
+        this.soloProjSavedZ[i] = this.world.prPosZ[i];
+        const pt = this.world.prType[i];
+        const pg = pt === PROJ_BOMB ? GRAVITY * 0.7
+          : (pt === PROJ_PELLET || pt === PROJ_SNOWBALL) ? GRAVITY * 0.45
+          : pt === PROJ_METEOR ? 18
+          : pt === PROJ_LAVA ? GRAVITY * 0.55
+          : 0;
+        this.world.prPosX[i] += this.world.prVelX[i] * extrapDt;
+        this.world.prPosY[i] += this.world.prVelY[i] * extrapDt - 0.5 * pg * extrapDt * extrapDt;
+        this.world.prPosZ[i] += this.world.prVelZ[i] * extrapDt;
+      }
+    }
 
     this.updateCamera(dt);
 
@@ -1348,6 +1406,19 @@ export class BloxGameEngine {
       firstPerson
     );
 
+    if (projInterpApplied) {
+      this.net.projInterp.restoreAfterRender(this.world);
+    } else if (soloProjExtrapolated) {
+      for (let i = 0; i < MAX_PROJECTILES; i++) {
+        if (!this.soloProjSavedMask[i]) continue;
+        this.world.prPosX[i] = this.soloProjSavedX[i];
+        this.world.prPosY[i] = this.soloProjSavedY[i];
+        this.world.prPosZ[i] = this.soloProjSavedZ[i];
+      }
+    }
+    if (debrisInterpApplied) {
+      this.net.debrisInterp.restoreAfterRender(this.world);
+    }
     if (dynInterpApplied) {
       this.net.dynInterp.restoreAfterRender(this.world);
     }

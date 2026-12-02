@@ -168,7 +168,7 @@ export class WsRoomHub {
       this.snapFlushTimer = setTimeout(() => {
         this.snapFlushTimer = null;
         this.flushBusSnapshots();
-      }, 25);
+      }, 10);
       this.snapFlushTimer.unref?.();
     }
   }
@@ -857,7 +857,7 @@ export class WsRoomHub {
     const room = this.rooms.get(sender.roomId);
     if (!room) return;
     const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
-    if (buf.length === 0 || buf.length > 4096) return;
+    if (buf.length === 0 || buf.length > 8192) return;
 
     // Authoritative ServerGameRoom path (no browser host!)
     if (room.hostClientId === 'server') {

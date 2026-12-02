@@ -287,6 +287,13 @@ export interface SimCallbacks {
   onPlayerToolUse?: (playerSlot: number, toolId: number) => void;
   onDisasterStart?: (primary: number, secondary: number, event: number, mapId: number) => void;
   onDisasterPhaseChange?: (phase: number, mapId: number) => void;
+  onLocalProjectilePred?: (
+    type: number,
+    owner: number,
+    x: number, y: number, z: number,
+    vx: number, vy: number, vz: number,
+    life: number
+  ) => void;
 }
 
 const GRID_CELL = 8.0;
@@ -399,6 +406,8 @@ export class WorldState {
   public bFriction = new Float32Array(MAX_BRICKS);
   public bRestitution = new Float32Array(MAX_BRICKS);
   public bAwake = new Uint8Array(MAX_BRICKS);
+  public readonly bSleepSync = new Uint8Array(MAX_BRICKS);
+  public bSyncAllDynTicks = 0;
   public joints: JointRecord[] = [];
   public physicsBackend: PhysicsBackendLike | null = null;
   public physicsDirty = true;
@@ -635,6 +644,8 @@ export class WorldState {
     this.bFriction.fill(0.5);
     this.bRestitution.fill(0.15);
     this.bAwake.fill(0);
+    this.bSleepSync.fill(0);
+    this.bSyncAllDynTicks = 0;
     this.joints = [];
     this.physicsDirty = true;
     this.bTagIdx.fill(0);
@@ -1588,7 +1599,7 @@ export class WorldState {
     return detached;
   }
 
-  public usePlayerTool(slot: number, isLunge: boolean, cb?: SimCallbacks): void {
+  public usePlayerTool(slot: number, isLunge: boolean, cb?: SimCallbacks, isClient = false): void {
     if (!this.pAlive[slot] || this.pCooldown[slot] > 0) return;
     const tool = this.getEquippedToolId(slot);
     if (tool === TOOL_NONE) return;
@@ -1619,38 +1630,40 @@ export class WorldState {
         this.pCooldown[slot] = 0.24;
         cb?.onSfx?.(SFX_SLASH, px, py + 2.5, pz);
       }
-      // Melee hitbox check in front of player
-      const reach = isLunge ? 5.6 : 4.4;
-      const dmg = isLunge ? 48 : 26;
-      const hx = px + Math.sin(yaw) * 2.1;
-      const hy = py + 2.4;
-      const hz = pz + Math.cos(yaw) * 2.1;
-      for (let j = 0; j < MAX_PLAYERS; j++) {
-        if (this.mode === MODE_DISASTER) break;
-        if (j === slot || !this.pConnected[j] || !this.pAlive[j]) continue;
-        if (this.mode === MODE_DOOMSPIRE && this.pTeam[j] === this.pTeam[slot]) continue;
-        const dx = this.pPosX[j] - hx;
-        const dy = (this.pPosY[j] + 2.2) - hy;
-        const dz = this.pPosZ[j] - hz;
-        if (dx * dx + dy * dy + dz * dz <= reach * reach) {
-          this.pHitFlash[j] = 0.18;
-          this.pLastAttacker[j] = slot;
-          this.pLastHitTime[j] = this.simTime;
-          this.pVelX[j] += Math.sin(yaw) * (isLunge ? 18 : 11);
-          this.pVelY[j] += isLunge ? 11 : 6;
-          this.pVelZ[j] += Math.cos(yaw) * (isLunge ? 18 : 11);
-          this.hitstopTimer = Math.max(this.hitstopTimer, isLunge ? 0.045 : 0.025);
-          for (let k = 0; k < 6; k++) {
-            this.spawnParticle(
-              this.pPosX[j], this.pPosY[j] + 2.6, this.pPosZ[j],
-              (this.rand() - 0.5) * 14, 4 + this.rand() * 8, (this.rand() - 0.5) * 14,
-              1.0, 0.92, 0.35, 0.32, 0.32
-            );
-          }
-          if (this.mode !== MODE_HUB) {
-            this.pHp[j] -= dmg;
-            if (this.pHp[j] <= 0) {
-              this.killPlayer(j, slot, cb);
+      // Melee hitbox check in front of player (authoritative server/solo only)
+      if (!isClient) {
+        const reach = isLunge ? 5.6 : 4.4;
+        const dmg = isLunge ? 48 : 26;
+        const hx = px + Math.sin(yaw) * 2.1;
+        const hy = py + 2.4;
+        const hz = pz + Math.cos(yaw) * 2.1;
+        for (let j = 0; j < MAX_PLAYERS; j++) {
+          if (this.mode === MODE_DISASTER) break;
+          if (j === slot || !this.pConnected[j] || !this.pAlive[j]) continue;
+          if (this.mode === MODE_DOOMSPIRE && this.pTeam[j] === this.pTeam[slot]) continue;
+          const dx = this.pPosX[j] - hx;
+          const dy = (this.pPosY[j] + 2.2) - hy;
+          const dz = this.pPosZ[j] - hz;
+          if (dx * dx + dy * dy + dz * dz <= reach * reach) {
+            this.pHitFlash[j] = 0.18;
+            this.pLastAttacker[j] = slot;
+            this.pLastHitTime[j] = this.simTime;
+            this.pVelX[j] += Math.sin(yaw) * (isLunge ? 18 : 11);
+            this.pVelY[j] += isLunge ? 11 : 6;
+            this.pVelZ[j] += Math.cos(yaw) * (isLunge ? 18 : 11);
+            this.hitstopTimer = Math.max(this.hitstopTimer, isLunge ? 0.045 : 0.025);
+            for (let k = 0; k < 6; k++) {
+              this.spawnParticle(
+                this.pPosX[j], this.pPosY[j] + 2.6, this.pPosZ[j],
+                (this.rand() - 0.5) * 14, 4 + this.rand() * 8, (this.rand() - 0.5) * 14,
+                1.0, 0.92, 0.35, 0.32, 0.32
+              );
+            }
+            if (this.mode !== MODE_HUB) {
+              this.pHp[j] -= dmg;
+              if (this.pHp[j] <= 0) {
+                this.killPlayer(j, slot, cb);
+              }
             }
           }
         }
@@ -1659,44 +1672,48 @@ export class WorldState {
       this.pCooldown[slot] = 1.15;
       this.pSwingTimer[slot] = 0.2;
       const spd = 56;
-      this.spawnProjectile(
-        PROJ_ROCKET, slot,
-        px + fx * 2.2, py + 3.0 + fy * 1.2, pz + fz * 2.2,
-        fx * spd, fy * spd, fz * spd,
-        4.0
-      );
+      const sx = px + fx * 2.2, sy = py + 3.0 + fy * 1.2, sz = pz + fz * 2.2;
+      const vx = fx * spd, vy = fy * spd, vz = fz * spd;
+      if (isClient) {
+        cb?.onLocalProjectilePred?.(PROJ_ROCKET, slot, sx, sy, sz, vx, vy, vz, 4.0);
+      } else {
+        this.spawnProjectile(PROJ_ROCKET, slot, sx, sy, sz, vx, vy, vz, 4.0);
+      }
       cb?.onSfx?.(SFX_ROCKET, px, py + 2.8, pz);
     } else if (tool === TOOL_SLINGSHOT) {
       this.pCooldown[slot] = 0.28;
       this.pSwingTimer[slot] = 0.15;
       const spd = 62;
-      this.spawnProjectile(
-        PROJ_PELLET, slot,
-        px + fx * 1.8, py + 3.0 + fy * 1.0, pz + fz * 1.8,
-        fx * spd, fy * spd + 6.5, fz * spd,
-        3.0
-      );
+      const sx = px + fx * 1.8, sy = py + 3.0 + fy * 1.0, sz = pz + fz * 1.8;
+      const vx = fx * spd, vy = fy * spd + 6.5, vz = fz * spd;
+      if (isClient) {
+        cb?.onLocalProjectilePred?.(PROJ_PELLET, slot, sx, sy, sz, vx, vy, vz, 3.0);
+      } else {
+        this.spawnProjectile(PROJ_PELLET, slot, sx, sy, sz, vx, vy, vz, 3.0);
+      }
       cb?.onSfx?.(SFX_SLINGSHOT, px, py + 2.8, pz);
     } else if (tool === TOOL_BOMB) {
       this.pCooldown[slot] = 2.0;
       this.pSwingTimer[slot] = 0.2;
-      this.spawnProjectile(
-        PROJ_BOMB, slot,
-        px + fx * 1.8, py + 2.4, pz + fz * 1.8,
-        fx * 16, 11, fz * 16,
-        2.1
-      );
+      const sx = px + fx * 1.8, sy = py + 2.4, sz = pz + fz * 1.8;
+      const vx = fx * 16, vy = 11, vz = fz * 16;
+      if (isClient) {
+        cb?.onLocalProjectilePred?.(PROJ_BOMB, slot, sx, sy, sz, vx, vy, vz, 2.1);
+      } else {
+        this.spawnProjectile(PROJ_BOMB, slot, sx, sy, sz, vx, vy, vz, 2.1);
+      }
       cb?.onSfx?.(SFX_SLINGSHOT, px, py + 2.4, pz);
     } else if (tool === TOOL_SNOWBALL) {
       this.pCooldown[slot] = 0.25;
       this.pSwingTimer[slot] = 0.16;
       const spd = 68;
-      this.spawnProjectile(
-        PROJ_SNOWBALL, slot,
-        px + fx * 1.8, py + 3.0 + fy * 1.0, pz + fz * 1.8,
-        fx * spd, fy * spd + 4.0, fz * spd,
-        2.6
-      );
+      const sx = px + fx * 1.8, sy = py + 3.0 + fy * 1.0, sz = pz + fz * 1.8;
+      const vx = fx * spd, vy = fy * spd + 4.0, vz = fz * spd;
+      if (isClient) {
+        cb?.onLocalProjectilePred?.(PROJ_SNOWBALL, slot, sx, sy, sz, vx, vy, vz, 2.6);
+      } else {
+        this.spawnProjectile(PROJ_SNOWBALL, slot, sx, sy, sz, vx, vy, vz, 2.6);
+      }
       cb?.onSfx?.(SFX_SLINGSHOT, px, py + 2.8, pz);
     }
   }
@@ -1710,6 +1727,9 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
   world.simTime += dt;
   world.tick++;
   world.cameraTrauma = Math.max(0, world.cameraTrauma - dt * 1.8);
+  if (!isClient && world.bSyncAllDynTicks > 0) {
+    world.bSyncAllDynTicks--;
+  }
 
   if (world.hitstopTimer > 0) {
     world.hitstopTimer = Math.max(0, world.hitstopTimer - dt);
@@ -1850,13 +1870,17 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
     }
   }
 
-  // 4. Step projectiles (authoritative server/solo only; clients receive replicated projectiles via snapshots)
+  // 4. Step projectiles (authoritative server/solo; clients spawn purely visual smoke/fire trails)
   if (!isClient) {
     stepProjectiles(world, dt, cb);
+  } else {
+    stepClientProjectileTrails(world);
   }
 
-  // 5. Step rigid-body debris pool
-  stepDebris(world, dt, cb, isClient);
+  // 5. Step rigid-body debris pool (authoritative server/solo only; client debris lives via snapshots)
+  if (!isClient) {
+    stepDebris(world, dt, cb, false);
+  }
 
   // 6. Step particle ring buffer
   stepParticles(world, dt);
@@ -1871,7 +1895,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
   if ((btns & BTN_RESET) && !(prevBtns & BTN_RESET)) {
     if (world.mode === MODE_DISASTER && world.lobbySpawnCount > 0 && (world.roundPhase !== 'active' || world.pEliminated[i] === 1)) {
       world.spawnPlayerAtLobby(i);
-    } else {
+    } else if (!isClient) {
       world.killPlayer(i, -1, cb);
     }
     return;
@@ -1879,9 +1903,9 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
 
   // Tool use / lunge
   if (btns & BTN_LUNGE) {
-    world.usePlayerTool(i, true, cb);
+    world.usePlayerTool(i, true, cb, isClient);
   } else if (btns & BTN_USE) {
-    world.usePlayerTool(i, false, cb);
+    world.usePlayerTool(i, false, cb, isClient);
   }
 
   const mx = world.inMoveX[i];
@@ -2414,6 +2438,24 @@ function overlapPlayerBrickExpanded(
     py + PLAYER_HEIGHT > by - hy &&
     py < by + hy
   );
+}
+
+function stepClientProjectileTrails(world: WorldState): void {
+  if ((world.tick & 1) !== 0) return;
+  for (let i = 0; i < MAX_PROJECTILES; i++) {
+    if (!world.prActive[i]) continue;
+    const type = world.prType[i];
+    if (type !== PROJ_ROCKET && type !== PROJ_METEOR && type !== PROJ_LAVA) continue;
+    const fiery = type === PROJ_METEOR || type === PROJ_LAVA;
+    world.spawnParticle(
+      world.prPosX[i], world.prPosY[i], world.prPosZ[i],
+      (world.rand() - 0.5) * 2, 1.8, (world.rand() - 0.5) * 2,
+      fiery ? 1.0 : 0.85,
+      type === PROJ_LAVA ? 0.25 : fiery ? 0.45 : 0.85,
+      fiery ? 0.08 : 0.85,
+      fiery ? 0.85 : 0.42, 0.35, fiery ? -3.0 : 6.0
+    );
+  }
 }
 
 function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void {

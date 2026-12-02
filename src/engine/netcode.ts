@@ -15,6 +15,12 @@ import {
   MAX_DEBRIS,
   MODE_DISASTER,
   BF_DYNAMIC,
+  GRAVITY,
+  PROJ_PELLET,
+  PROJ_BOMB,
+  PROJ_SNOWBALL,
+  PROJ_METEOR,
+  PROJ_LAVA,
 } from './physics';
 import { lerpAngle } from './math';
 import { AVATAR_BYTES, type AvatarConfig, defaultAvatar, packAvatarBytes, unpackAvatarBytes } from './avatar';
@@ -46,7 +52,7 @@ const TX_INPUT_BUF = new ArrayBuffer(28);
 const TX_INPUT_VIEW = new DataView(TX_INPUT_BUF);
 const TX_INPUT_U8 = new Uint8Array(TX_INPUT_BUF);
 
-const TX_SNAP_BUF = new ArrayBuffer(4096);
+const TX_SNAP_BUF = new ArrayBuffer(8192);
 const TX_SNAP_VIEW = new DataView(TX_SNAP_BUF);
 const TX_SNAP_U8 = new Uint8Array(TX_SNAP_BUF);
 
@@ -172,36 +178,44 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
     v.setUint8(o++, Math.min(255, Math.round(world.pLungeTimer[i] * 200)));
   }
 
-  // Active projectiles (up to MAX_SNAP_PROJ, 14 bytes each)
+  // Active projectiles (up to MAX_SNAP_PROJ, 21 bytes each: id + type + owner + pos + vel)
   const projCountOffset = o++;
   let prCount = 0;
-  for (let i = 0; i < MAX_PROJECTILES && prCount < MAX_SNAP_PROJ; i++) {
+  for (let i = 0; i < MAX_PROJECTILES && prCount < MAX_SNAP_PROJ && o + 21 <= TX_SNAP_BUF.byteLength; i++) {
     if (!world.prActive[i]) continue;
     v.setUint8(o++, i);
     v.setUint8(o++, world.prType[i]);
+    v.setUint8(o++, world.prOwner[i] & 0xff);
     v.setFloat32(o, world.prPosX[i], true); o += 4;
     v.setFloat32(o, world.prPosY[i], true); o += 4;
     v.setFloat32(o, world.prPosZ[i], true); o += 4;
+    v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.prVelX[i] * 32))), true); o += 2;
+    v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.prVelY[i] * 32))), true); o += 2;
+    v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.prVelZ[i] * 32))), true); o += 2;
     prCount++;
   }
   v.setUint8(projCountOffset, prCount);
 
-  // Active debris (up to MAX_SNAP_DEBRIS, 16 bytes each)
+  // Active debris (up to MAX_SNAP_DEBRIS, 22 bytes each: id + pos + half + rgb + smallest-three quat)
   const debCountOffset = o++;
   let dCount = 0;
-  for (let i = 0; i < MAX_DEBRIS && dCount < MAX_SNAP_DEBRIS; i++) {
+  for (let i = 0; i < MAX_DEBRIS && dCount < MAX_SNAP_DEBRIS && o + 22 <= TX_SNAP_BUF.byteLength; i++) {
     if (!world.dActive[i]) continue;
     v.setUint8(o++, i & 255);
     v.setUint8(o++, (i >>> 8) & 3);
-    v.setInt16(o, Math.round(world.dPosX[i] * 32), true); o += 2;
-    v.setInt16(o, Math.round(world.dPosY[i] * 32), true); o += 2;
-    v.setInt16(o, Math.round(world.dPosZ[i] * 32), true); o += 2;
+    v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.dPosX[i] * 32))), true); o += 2;
+    v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.dPosY[i] * 32))), true); o += 2;
+    v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.dPosZ[i] * 32))), true); o += 2;
     v.setUint8(o++, Math.min(255, Math.round(world.dHalfX[i] * 24)));
     v.setUint8(o++, Math.min(255, Math.round(world.dHalfY[i] * 24)));
     v.setUint8(o++, Math.min(255, Math.round(world.dHalfZ[i] * 24)));
     v.setUint8(o++, Math.min(255, Math.round(world.dColR[i] * 255)));
     v.setUint8(o++, Math.min(255, Math.round(world.dColG[i] * 255)));
     v.setUint8(o++, Math.min(255, Math.round(world.dColB[i] * 255)));
+    const qo = i * 4;
+    const qx = world.dQuat[qo], qy = world.dQuat[qo + 1], qz = world.dQuat[qo + 2];
+    const qw = (qx === 0 && qy === 0 && qz === 0 && world.dQuat[qo + 3] === 0) ? 1 : world.dQuat[qo + 3];
+    o = packSmallestThreeQuat(v, o, qx, qy, qz, qw);
     dCount++;
   }
   v.setUint8(debCountOffset, dCount);
@@ -263,7 +277,8 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
       let scanned = 0;
       for (; scanned < nBricks && dynSent < maxDyn && o + 14 <= TX_SNAP_BUF.byteLength; scanned++) {
         const idx = (start + scanned) % nBricks;
-        if (!world.bActive[idx] || !(world.bFlags[idx] & BF_DYNAMIC) || !world.bAwake[idx]) continue;
+        if (!world.bActive[idx] || !(world.bFlags[idx] & BF_DYNAMIC)) continue;
+        if (!world.bAwake[idx] && world.bSleepSync[idx] === 0 && world.bSyncAllDynTicks === 0) continue;
         v.setUint16(o, idx, true); o += 2;
         v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosX[idx] * 32))), true); o += 2;
         v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosY[idx] * 32))), true); o += 2;
@@ -628,6 +643,7 @@ export class DynamicBodyInterpolator {
   private readonly savedPos = new Float32Array(MAX_INTERP_DYN * 3);
   private readonly savedQuat = new Float32Array(MAX_INTERP_DYN * 4);
   private readonly savedValid = new Uint8Array(MAX_INTERP_DYN);
+  private readonly spanMs = new Float32Array(MAX_INTERP_DYN);
   public count = 0;
   private applied = false;
   private seatedSlot = -1;
@@ -665,6 +681,7 @@ export class DynamicBodyInterpolator {
       this.currQuat[q4] = qx; this.currQuat[q4 + 1] = qy; this.currQuat[q4 + 2] = qz; this.currQuat[q4 + 3] = qw;
       this.tPrev[slot] = nowMs;
       this.tCurr[slot] = nowMs;
+      this.spanMs[slot] = 0;
       return;
     }
 
@@ -680,6 +697,21 @@ export class DynamicBodyInterpolator {
       this.currQuat[q4] = qx; this.currQuat[q4 + 1] = qy; this.currQuat[q4 + 2] = qz; this.currQuat[q4 + 3] = qw;
       this.tPrev[slot] = nowMs;
       this.tCurr[slot] = nowMs;
+      this.spanMs[slot] = 0;
+      return;
+    }
+
+    // TCP burst coalescing guard: never collapse prev -> curr into a zero-length snap when two snapshots arrive in <8ms
+    const dtMs = nowMs - this.tCurr[slot];
+    if (dtMs < 8) {
+      this.currPos[p3] = x;
+      this.currPos[p3 + 1] = y;
+      this.currPos[p3 + 2] = z;
+      this.currQuat[q4] = qx;
+      this.currQuat[q4 + 1] = qy;
+      this.currQuat[q4 + 2] = qz;
+      this.currQuat[q4 + 3] = qw;
+      this.tCurr[slot] = Math.max(nowMs, this.tPrev[slot] + 16);
       return;
     }
 
@@ -700,6 +732,8 @@ export class DynamicBodyInterpolator {
     this.currQuat[q4 + 2] = qz;
     this.currQuat[q4 + 3] = qw;
     this.tCurr[slot] = nowMs;
+    const clampedDt = Math.max(20, Math.min(120, dtMs));
+    this.spanMs[slot] = this.spanMs[slot] > 0 ? this.spanMs[slot] * 0.7 + clampedDt * 0.3 : clampedDt;
   }
 
   public applyForRender(nowMs: number, world: WorldState, localSlot = -1): boolean {
@@ -730,8 +764,23 @@ export class DynamicBodyInterpolator {
       this.savedQuat[q4 + 2] = world.bQuat[qo + 2];
       this.savedQuat[q4 + 3] = world.bQuat[qo + 3];
 
-      const rawDt = this.tCurr[k] - this.tPrev[k];
-      const span = Math.max(25, Math.min(160, rawDt > 0 ? rawDt : 50));
+      const span = Math.max(20, Math.min(140, this.spanMs[k] || 34));
+      if (nowMs - this.tCurr[k] > span + 50) {
+        // Sleeping body: if moved via brick delta / script while asleep, yield to authoritative pose
+        if (
+          Math.abs(authX - this.currPos[p3]) > 0.05 ||
+          Math.abs(authY - this.currPos[p3 + 1]) > 0.05 ||
+          Math.abs(authZ - this.currPos[p3 + 2]) > 0.05
+        ) {
+          this.prevPos[p3] = authX; this.prevPos[p3 + 1] = authY; this.prevPos[p3 + 2] = authZ;
+          this.currPos[p3] = authX; this.currPos[p3 + 1] = authY; this.currPos[p3 + 2] = authZ;
+          this.prevQuat[q4] = this.savedQuat[q4]; this.prevQuat[q4 + 1] = this.savedQuat[q4 + 1];
+          this.prevQuat[q4 + 2] = this.savedQuat[q4 + 2]; this.prevQuat[q4 + 3] = this.savedQuat[q4 + 3];
+          this.currQuat[q4] = this.savedQuat[q4]; this.currQuat[q4 + 1] = this.savedQuat[q4 + 1];
+          this.currQuat[q4 + 2] = this.savedQuat[q4 + 2]; this.currQuat[q4 + 3] = this.savedQuat[q4 + 3];
+        }
+      }
+
       const alpha = Math.max(0, Math.min(1, (nowMs - this.tCurr[k]) / span));
 
       const ix = this.prevPos[p3] + (this.currPos[p3] - this.prevPos[p3]) * alpha;
@@ -803,6 +852,398 @@ export class DynamicBodyInterpolator {
 }
 
 /**
+ * Zero-allocation client-side interpolator for rigid-body debris & ragdoll limbs (30 Hz -> 60-144+ Hz).
+ */
+export class DebrisInterpolator {
+  private readonly active = new Uint8Array(MAX_DEBRIS);
+  private readonly seen = new Uint8Array(MAX_DEBRIS);
+  private readonly tPrev = new Float64Array(MAX_DEBRIS);
+  private readonly tCurr = new Float64Array(MAX_DEBRIS);
+  private readonly spanMs = new Float32Array(MAX_DEBRIS);
+  private readonly prevPos = new Float32Array(MAX_DEBRIS * 3);
+  private readonly currPos = new Float32Array(MAX_DEBRIS * 3);
+  private readonly prevQuat = new Float32Array(MAX_DEBRIS * 4);
+  private readonly currQuat = new Float32Array(MAX_DEBRIS * 4);
+  private readonly savedPos = new Float32Array(MAX_DEBRIS * 3);
+  private readonly savedQuat = new Float32Array(MAX_DEBRIS * 4);
+  private readonly savedValid = new Uint8Array(MAX_DEBRIS);
+  private applied = false;
+
+  public clear(): void {
+    this.active.fill(0);
+    this.seen.fill(0);
+    this.savedValid.fill(0);
+    this.applied = false;
+  }
+
+  public beginSnapshot(): void {
+    this.seen.fill(0);
+  }
+
+  public pushDebris(
+    id: number,
+    nowMs: number,
+    x: number, y: number, z: number,
+    qx: number, qy: number, qz: number, qw: number
+  ): void {
+    if (id < 0 || id >= MAX_DEBRIS) return;
+    this.seen[id] = 1;
+    const p3 = id * 3;
+    const q4 = id * 4;
+    if (!this.active[id]) {
+      this.active[id] = 1;
+      this.prevPos[p3] = x; this.prevPos[p3 + 1] = y; this.prevPos[p3 + 2] = z;
+      this.currPos[p3] = x; this.currPos[p3 + 1] = y; this.currPos[p3 + 2] = z;
+      this.prevQuat[q4] = qx; this.prevQuat[q4 + 1] = qy; this.prevQuat[q4 + 2] = qz; this.prevQuat[q4 + 3] = qw;
+      this.currQuat[q4] = qx; this.currQuat[q4 + 1] = qy; this.currQuat[q4 + 2] = qz; this.currQuat[q4 + 3] = qw;
+      this.tPrev[id] = nowMs;
+      this.tCurr[id] = nowMs;
+      this.spanMs[id] = 0;
+      return;
+    }
+
+    const dx = x - this.currPos[p3];
+    const dy = y - this.currPos[p3 + 1];
+    const dz = z - this.currPos[p3 + 2];
+    if (dx * dx + dy * dy + dz * dz > 400) {
+      this.prevPos[p3] = x; this.prevPos[p3 + 1] = y; this.prevPos[p3 + 2] = z;
+      this.currPos[p3] = x; this.currPos[p3 + 1] = y; this.currPos[p3 + 2] = z;
+      this.prevQuat[q4] = qx; this.prevQuat[q4 + 1] = qy; this.prevQuat[q4 + 2] = qz; this.prevQuat[q4 + 3] = qw;
+      this.currQuat[q4] = qx; this.currQuat[q4 + 1] = qy; this.currQuat[q4 + 2] = qz; this.currQuat[q4 + 3] = qw;
+      this.tPrev[id] = nowMs;
+      this.tCurr[id] = nowMs;
+      this.spanMs[id] = 0;
+      return;
+    }
+
+    const dtMs = nowMs - this.tCurr[id];
+    if (dtMs < 8) {
+      this.currPos[p3] = x;
+      this.currPos[p3 + 1] = y;
+      this.currPos[p3 + 2] = z;
+      this.currQuat[q4] = qx;
+      this.currQuat[q4 + 1] = qy;
+      this.currQuat[q4 + 2] = qz;
+      this.currQuat[q4 + 3] = qw;
+      this.tCurr[id] = Math.max(nowMs, this.tPrev[id] + 16);
+      return;
+    }
+
+    this.prevPos[p3] = this.currPos[p3];
+    this.prevPos[p3 + 1] = this.currPos[p3 + 1];
+    this.prevPos[p3 + 2] = this.currPos[p3 + 2];
+    this.prevQuat[q4] = this.currQuat[q4];
+    this.prevQuat[q4 + 1] = this.currQuat[q4 + 1];
+    this.prevQuat[q4 + 2] = this.currQuat[q4 + 2];
+    this.prevQuat[q4 + 3] = this.currQuat[q4 + 3];
+    this.tPrev[id] = this.tCurr[id];
+
+    this.currPos[p3] = x;
+    this.currPos[p3 + 1] = y;
+    this.currPos[p3 + 2] = z;
+    this.currQuat[q4] = qx;
+    this.currQuat[q4 + 1] = qy;
+    this.currQuat[q4 + 2] = qz;
+    this.currQuat[q4 + 3] = qw;
+    this.tCurr[id] = nowMs;
+    const clampedDt = Math.max(20, Math.min(120, dtMs));
+    this.spanMs[id] = this.spanMs[id] > 0 ? this.spanMs[id] * 0.7 + clampedDt * 0.3 : clampedDt;
+  }
+
+  public endSnapshot(): void {
+    for (let i = 0; i < MAX_DEBRIS; i++) {
+      if (this.active[i] && !this.seen[i]) {
+        this.active[i] = 0;
+      }
+    }
+  }
+
+  public applyForRender(nowMs: number, world: WorldState): boolean {
+    let any = false;
+    this.savedValid.fill(0);
+    for (let i = 0; i < MAX_DEBRIS; i++) {
+      if (!world.dActive[i] || !this.active[i]) continue;
+      any = true;
+      this.applied = true;
+      this.savedValid[i] = 1;
+      const p3 = i * 3;
+      const q4 = i * 4;
+      this.savedPos[p3] = world.dPosX[i];
+      this.savedPos[p3 + 1] = world.dPosY[i];
+      this.savedPos[p3 + 2] = world.dPosZ[i];
+      this.savedQuat[q4] = world.dQuat[q4];
+      this.savedQuat[q4 + 1] = world.dQuat[q4 + 1];
+      this.savedQuat[q4 + 2] = world.dQuat[q4 + 2];
+      this.savedQuat[q4 + 3] = world.dQuat[q4 + 3];
+
+      const span = Math.max(20, Math.min(140, this.spanMs[i] || 34));
+      const alpha = Math.max(0, Math.min(1, (nowMs - this.tCurr[i]) / span));
+      world.dPosX[i] = this.prevPos[p3] + (this.currPos[p3] - this.prevPos[p3]) * alpha;
+      world.dPosY[i] = this.prevPos[p3 + 1] + (this.currPos[p3 + 1] - this.prevPos[p3 + 1]) * alpha;
+      world.dPosZ[i] = this.prevPos[p3 + 2] + (this.currPos[p3 + 2] - this.prevPos[p3 + 2]) * alpha;
+
+      const ax = this.prevQuat[q4];
+      const ay = this.prevQuat[q4 + 1];
+      const az = this.prevQuat[q4 + 2];
+      const aw = this.prevQuat[q4 + 3];
+      let bx = this.currQuat[q4];
+      let by = this.currQuat[q4 + 1];
+      let bz = this.currQuat[q4 + 2];
+      let bw = this.currQuat[q4 + 3];
+      if (ax * bx + ay * by + az * bz + aw * bw < 0) {
+        bx = -bx; by = -by; bz = -bz; bw = -bw;
+      }
+      const rx = ax + (bx - ax) * alpha;
+      const ry = ay + (by - ay) * alpha;
+      const rz = az + (bz - az) * alpha;
+      const rw = aw + (bw - aw) * alpha;
+      const invLen = 1 / (Math.hypot(rx, ry, rz, rw) || 1);
+      world.dQuat[q4] = rx * invLen;
+      world.dQuat[q4 + 1] = ry * invLen;
+      world.dQuat[q4 + 2] = rz * invLen;
+      world.dQuat[q4 + 3] = rw * invLen;
+    }
+    return any;
+  }
+
+  public restoreAfterRender(world: WorldState): void {
+    if (!this.applied) return;
+    this.applied = false;
+    for (let i = 0; i < MAX_DEBRIS; i++) {
+      if (!this.savedValid[i]) continue;
+      const p3 = i * 3;
+      const q4 = i * 4;
+      world.dPosX[i] = this.savedPos[p3];
+      world.dPosY[i] = this.savedPos[p3 + 1];
+      world.dPosZ[i] = this.savedPos[p3 + 2];
+      world.dQuat[q4] = this.savedQuat[q4];
+      world.dQuat[q4 + 1] = this.savedQuat[q4 + 1];
+      world.dQuat[q4 + 2] = this.savedQuat[q4 + 2];
+      world.dQuat[q4 + 3] = this.savedQuat[q4 + 3];
+    }
+    this.savedValid.fill(0);
+  }
+}
+
+function projGravity(type: number): number {
+  if (type === PROJ_BOMB) return GRAVITY * 0.7;
+  if (type === PROJ_PELLET || type === PROJ_SNOWBALL) return GRAVITY * 0.45;
+  if (type === PROJ_METEOR) return 18;
+  if (type === PROJ_LAVA) return GRAVITY * 0.55;
+  return 0;
+}
+
+const MAX_LOCAL_PRED_PROJ = 16;
+
+/**
+ * Zero-allocation 60-144+ Hz dead-reckoning & local-shot prediction handoff for projectiles.
+ * Renders instant local tracer bullets on click without fighting snapshots, then smoothly hands off
+ * to the authoritative server projectile once it arrives in PKT_SNAPSHOT.
+ */
+export class ProjectileInterpolator {
+  private readonly srvActive = new Uint8Array(MAX_PROJECTILES);
+  private readonly srvType = new Uint8Array(MAX_PROJECTILES);
+  private readonly srvPos = new Float32Array(MAX_PROJECTILES * 3);
+  private readonly srvVel = new Float32Array(MAX_PROJECTILES * 3);
+  private readonly srvTimeMs = new Float64Array(MAX_PROJECTILES);
+  private readonly srvErr = new Float32Array(MAX_PROJECTILES * 3);
+  private readonly savedPos = new Float32Array(MAX_PROJECTILES * 3);
+  private readonly savedValid = new Uint8Array(MAX_PROJECTILES);
+
+  private readonly predActive = new Uint8Array(MAX_LOCAL_PRED_PROJ);
+  private readonly predType = new Uint8Array(MAX_LOCAL_PRED_PROJ);
+  private readonly predPos = new Float32Array(MAX_LOCAL_PRED_PROJ * 3);
+  private readonly predVel = new Float32Array(MAX_LOCAL_PRED_PROJ * 3);
+  private readonly predSpawnMs = new Float64Array(MAX_LOCAL_PRED_PROJ);
+  private predCursor = 0;
+
+  private readonly tempSlots = new Uint8Array(MAX_LOCAL_PRED_PROJ);
+  private tempSlotCount = 0;
+  private applied = false;
+
+  public clear(): void {
+    this.srvActive.fill(0);
+    this.srvErr.fill(0);
+    this.savedValid.fill(0);
+    this.predActive.fill(0);
+    this.predCursor = 0;
+    this.tempSlotCount = 0;
+    this.applied = false;
+  }
+
+  public spawnLocalPredicted(
+    type: number,
+    _owner: number,
+    x: number, y: number, z: number,
+    vx: number, vy: number, vz: number,
+    nowMs: number
+  ): void {
+    const k = this.predCursor;
+    this.predCursor = (k + 1) % MAX_LOCAL_PRED_PROJ;
+    this.predActive[k] = 1;
+    this.predType[k] = type;
+    const p3 = k * 3;
+    this.predPos[p3] = x; this.predPos[p3 + 1] = y; this.predPos[p3 + 2] = z;
+    this.predVel[p3] = vx; this.predVel[p3 + 1] = vy; this.predVel[p3 + 2] = vz;
+    this.predSpawnMs[k] = nowMs;
+  }
+
+  public onSnapshot(nowMs: number, world: WorldState, localSlot = -1): void {
+    for (let id = 0; id < MAX_PROJECTILES; id++) {
+      if (!world.prActive[id]) {
+        this.srvActive[id] = 0;
+        continue;
+      }
+      const p3 = id * 3;
+      const type = world.prType[id];
+      const nx = world.prPosX[id];
+      const ny = world.prPosY[id];
+      const nz = world.prPosZ[id];
+      const g = projGravity(type);
+
+      if (this.srvActive[id] && this.srvType[id] === type) {
+        const dtPrev = Math.max(0, Math.min(0.14, (nowMs - this.srvTimeMs[id]) / 1000));
+        const decay = Math.exp(-18 * dtPrev);
+        const vxOld = this.srvPos[p3] + this.srvVel[p3] * dtPrev + this.srvErr[p3] * decay;
+        const vyOld = this.srvPos[p3 + 1] + this.srvVel[p3 + 1] * dtPrev - 0.5 * g * dtPrev * dtPrev + this.srvErr[p3 + 1] * decay;
+        const vzOld = this.srvPos[p3 + 2] + this.srvVel[p3 + 2] * dtPrev + this.srvErr[p3 + 2] * decay;
+        let ex = vxOld - nx;
+        let ey = vyOld - ny;
+        let ez = vzOld - nz;
+        const mag = Math.hypot(ex, ey, ez);
+        if (mag > 15) {
+          ex = 0; ey = 0; ez = 0;
+        } else if (mag > 12) {
+          const s = 12 / mag;
+          ex *= s; ey *= s; ez *= s;
+        }
+        this.srvErr[p3] = ex;
+        this.srvErr[p3 + 1] = ey;
+        this.srvErr[p3 + 2] = ez;
+      } else {
+        let ex = 0, ey = 0, ez = 0;
+        if (localSlot >= 0 && world.prOwner[id] === localSlot) {
+          // Match oldest local predicted projectile of the same type within 450ms for zero-blink handoff
+          let bestK = -1;
+          let bestSpawn = Infinity;
+          for (let k = 0; k < MAX_LOCAL_PRED_PROJ; k++) {
+            if (!this.predActive[k] || this.predType[k] !== type) continue;
+            const ageMs = nowMs - this.predSpawnMs[k];
+            if (ageMs < 0 || ageMs >= 450) continue;
+            if (this.predSpawnMs[k] < bestSpawn) {
+              bestSpawn = this.predSpawnMs[k];
+              bestK = k;
+            }
+          }
+          if (bestK >= 0) {
+            const kp3 = bestK * 3;
+            const pdt = Math.max(0, (nowMs - this.predSpawnMs[bestK]) / 1000);
+            const px = this.predPos[kp3] + this.predVel[kp3] * pdt;
+            const py = this.predPos[kp3 + 1] + this.predVel[kp3 + 1] * pdt - 0.5 * g * pdt * pdt;
+            const pz = this.predPos[kp3 + 2] + this.predVel[kp3 + 2] * pdt;
+            const dx = px - nx;
+            const dy = py - ny;
+            const dz = pz - nz;
+            const dist = Math.hypot(dx, dy, dz);
+            if (dist <= 20) {
+              const scale = dist > 12 ? 12 / dist : 1;
+              ex = dx * scale;
+              ey = dy * scale;
+              ez = dz * scale;
+            }
+            this.predActive[bestK] = 0;
+          }
+        }
+        this.srvErr[p3] = ex;
+        this.srvErr[p3 + 1] = ey;
+        this.srvErr[p3 + 2] = ez;
+      }
+
+      this.srvActive[id] = 1;
+      this.srvType[id] = type;
+      this.srvPos[p3] = nx;
+      this.srvPos[p3 + 1] = ny;
+      this.srvPos[p3 + 2] = nz;
+      this.srvVel[p3] = world.prVelX[id];
+      this.srvVel[p3 + 1] = world.prVelY[id];
+      this.srvVel[p3 + 2] = world.prVelZ[id];
+      this.srvTimeMs[id] = nowMs;
+    }
+  }
+
+  public applyForRender(nowMs: number, world: WorldState): boolean {
+    let any = false;
+    this.savedValid.fill(0);
+    this.tempSlotCount = 0;
+
+    for (let id = 0; id < MAX_PROJECTILES; id++) {
+      if (!world.prActive[id] || !this.srvActive[id]) continue;
+      any = true;
+      this.applied = true;
+      this.savedValid[id] = 1;
+      const p3 = id * 3;
+      this.savedPos[p3] = world.prPosX[id];
+      this.savedPos[p3 + 1] = world.prPosY[id];
+      this.savedPos[p3 + 2] = world.prPosZ[id];
+
+      const dt = Math.max(0, Math.min(0.14, (nowMs - this.srvTimeMs[id]) / 1000));
+      const decay = Math.exp(-18 * dt);
+      const g = projGravity(world.prType[id]);
+      world.prPosX[id] = this.srvPos[p3] + this.srvVel[p3] * dt + this.srvErr[p3] * decay;
+      world.prPosY[id] = this.srvPos[p3 + 1] + this.srvVel[p3 + 1] * dt - 0.5 * g * dt * dt + this.srvErr[p3 + 1] * decay;
+      world.prPosZ[id] = this.srvPos[p3 + 2] + this.srvVel[p3 + 2] * dt + this.srvErr[p3 + 2] * decay;
+    }
+
+    for (let k = 0; k < MAX_LOCAL_PRED_PROJ; k++) {
+      if (!this.predActive[k]) continue;
+      const pdt = (nowMs - this.predSpawnMs[k]) / 1000;
+      if (pdt < 0 || pdt >= 0.45) {
+        this.predActive[k] = 0;
+        continue;
+      }
+      let freeSlot = -1;
+      for (let s = MAX_PROJECTILES - 1; s >= 0; s--) {
+        if (!world.prActive[s]) {
+          freeSlot = s;
+          break;
+        }
+      }
+      if (freeSlot < 0) continue;
+      any = true;
+      this.applied = true;
+      const kp3 = k * 3;
+      const type = this.predType[k];
+      const g = projGravity(type);
+      world.prActive[freeSlot] = 1;
+      world.prType[freeSlot] = type;
+      world.prPosX[freeSlot] = this.predPos[kp3] + this.predVel[kp3] * pdt;
+      world.prPosY[freeSlot] = this.predPos[kp3 + 1] + this.predVel[kp3 + 1] * pdt - 0.5 * g * pdt * pdt;
+      world.prPosZ[freeSlot] = this.predPos[kp3 + 2] + this.predVel[kp3 + 2] * pdt;
+      this.tempSlots[this.tempSlotCount++] = freeSlot;
+    }
+
+    return any;
+  }
+
+  public restoreAfterRender(world: WorldState): void {
+    if (!this.applied) return;
+    this.applied = false;
+    for (let id = 0; id < MAX_PROJECTILES; id++) {
+      if (!this.savedValid[id]) continue;
+      const p3 = id * 3;
+      world.prPosX[id] = this.savedPos[p3];
+      world.prPosY[id] = this.savedPos[p3 + 1];
+      world.prPosZ[id] = this.savedPos[p3 + 2];
+    }
+    this.savedValid.fill(0);
+    for (let t = 0; t < this.tempSlotCount; t++) {
+      world.prActive[this.tempSlots[t]] = 0;
+    }
+    this.tempSlotCount = 0;
+  }
+}
+
+/**
  * Applies a received binary snapshot to a client WorldState (zero allocations).
  */
 export function applySnapshotPacket(
@@ -815,7 +1256,8 @@ export function applySnapshotPacket(
   histPos?: readonly [number, number, number] | null,
   appliedCorrOut?: [number, number, number],
   serverLocalStateOut?: Float32Array,
-  onDynBody?: (idx: number, x: number, y: number, z: number, qx: number, qy: number, qz: number, qw: number) => void
+  onDynBody?: (idx: number, x: number, y: number, z: number, qx: number, qy: number, qz: number, qw: number) => void,
+  onDebris?: (id: number, x: number, y: number, z: number, qx: number, qy: number, qz: number, qw: number) => void
 ): number {
   let o = 1;
   const mode = view.getUint8(o++);
@@ -1012,18 +1454,26 @@ export function applySnapshotPacket(
   // Projectiles
   const prCount = view.getUint8(o++);
   world.prActive.fill(0);
-  for (let k = 0; k < prCount; k++) {
+  for (let k = 0; k < prCount && o + 21 <= view.byteLength; k++) {
     const id = view.getUint8(o++);
     const type = view.getUint8(o++);
+    const owner = view.getInt8(o++);
     const x = view.getFloat32(o, true); o += 4;
     const y = view.getFloat32(o, true); o += 4;
     const z = view.getFloat32(o, true); o += 4;
+    const vx = view.getInt16(o, true) / 32; o += 2;
+    const vy = view.getInt16(o, true) / 32; o += 2;
+    const vz = view.getInt16(o, true) / 32; o += 2;
     if (id < MAX_PROJECTILES) {
       world.prActive[id] = 1;
       world.prType[id] = type;
+      world.prOwner[id] = owner;
       world.prPosX[id] = x;
       world.prPosY[id] = y;
       world.prPosZ[id] = z;
+      world.prVelX[id] = vx;
+      world.prVelY[id] = vy;
+      world.prVelZ[id] = vz;
     }
   }
 
@@ -1031,7 +1481,7 @@ export function applySnapshotPacket(
   const dCount = view.getUint8(o++);
   world.dActive.fill(0);
   world.debrisActiveCount = dCount;
-  for (let k = 0; k < dCount; k++) {
+  for (let k = 0; k < dCount && o + 22 <= view.byteLength; k++) {
     const lo = view.getUint8(o++);
     const hi = view.getUint8(o++);
     const id = lo | (hi << 8);
@@ -1046,6 +1496,7 @@ export function applySnapshotPacket(
     const b = view.getUint8(o++) / 255;
     if (id < MAX_DEBRIS) {
       world.dActive[id] = 1;
+      world.dLife[id] = 2.0;
       world.dPosX[id] = x;
       world.dPosY[id] = y;
       world.dPosZ[id] = z;
@@ -1056,7 +1507,10 @@ export function applySnapshotPacket(
       world.dColG[id] = g;
       world.dColB[id] = b;
       const qo = id * 4;
-      world.dQuat[qo + 3] = 1;
+      o = unpackSmallestThreeQuat(view, o, world.dQuat, qo);
+      onDebris?.(id, x, y, z, world.dQuat[qo], world.dQuat[qo + 1], world.dQuat[qo + 2], world.dQuat[qo + 3]);
+    } else {
+      o += 6;
     }
   }
 
@@ -1421,6 +1875,8 @@ export class NetworkManager {
 
   public readonly interp = new SnapshotInterpolator();
   public readonly dynInterp = new DynamicBodyInterpolator();
+  public readonly debrisInterp = new DebrisInterpolator();
+  public readonly projInterp = new ProjectileInterpolator();
   private cb: NetCallbacks;
   private world: WorldState;
 
@@ -1527,6 +1983,8 @@ export class NetworkManager {
     this.renderErrZ = 0;
     this.interp.clear();
     this.dynInterp.clear();
+    this.debrisInterp.clear();
+    this.projInterp.clear();
     this.cb.onPeerCountChange(0);
     this.setStatus('Offline / Solo');
   }
@@ -2189,6 +2647,8 @@ export class NetworkManager {
       this.renderErrZ = 0;
       this.lastSnapSimTime = -1;
       this.dynInterp.clear();
+      this.debrisInterp.clear();
+      this.projInterp.clear();
       this.setStatus(`Connected (Slot #${this.localSlot + 1})`);
       this.cb.onRoundSync(mode, disaster, '', mapId, roundId);
     } else if (kind === PKT_SNAPSHOT) {
@@ -2203,6 +2663,7 @@ export class NetworkManager {
       this.appliedCorrScratch[1] = 0;
       this.appliedCorrScratch[2] = 0;
       const now = performance.now();
+      this.debrisInterp.beginSnapshot();
       applySnapshotPacket(
         view,
         this.world,
@@ -2215,6 +2676,8 @@ export class NetworkManager {
           this.renderErrY = 0;
           this.renderErrZ = 0;
           this.dynInterp.clear();
+          this.debrisInterp.clear();
+          this.projInterp.clear();
           this.cb.onRoundSync(m, d, '', mapId, roundId);
         },
         this.localNeedsSnap,
@@ -2222,8 +2685,11 @@ export class NetworkManager {
         null,
         this.appliedCorrScratch,
         this.srvLocalStateScratch,
-        (idx, x, y, z, qx, qy, qz, qw) => this.dynInterp.pushDynamicBody(idx, now, x, y, z, qx, qy, qz, qw)
+        (idx, x, y, z, qx, qy, qz, qw) => this.dynInterp.pushDynamicBody(idx, now, x, y, z, qx, qy, qz, qw),
+        (id, x, y, z, qx, qy, qz, qw) => this.debrisInterp.pushDebris(id, now, x, y, z, qx, qy, qz, qw)
       );
+      this.debrisInterp.endSnapshot();
+      this.projInterp.onSnapshot(now, this.world, this.localSlot);
       if (this.localNeedsSnap || Number.isNaN(this.appliedCorrScratch[0])) {
         this.predSeq.fill(0);
         this.renderErrX = 0;
