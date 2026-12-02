@@ -70,9 +70,13 @@ const RAW: Record<ToyKitId, unknown> = {
       { kind: 'body', material: 'rubber', baseFreq: 160, decay: 0.08, gain: 0.12 },
     ],
   },
+  // A soft breathy "shh": sibilant-band noise that swells in and fades (user-tuned 2026-12-02).
   respawn: {
-    duration: 0.4, volume: 0.6, variation: { pitch: 0.03 }, fx: { reverb: 0.25 },
-    layers: chime([784, 988, 1319], 0.07, 0.2, 0.13),
+    duration: 0.55, volume: 0.6, variation: { pitch: 0.05, gain: 0.1 }, fx: { reverb: 0.2 },
+    layers: [
+      { kind: 'noise', filter: 'bandpass', cutoff: 2600, cutoffEnd: 5200, q: 0.8, gain: 0.32, offset: 0, env: env(0.36, 0.13) },
+      { kind: 'noise', filter: 'highpass', cutoff: 6500, q: 0.7, gain: 0.08, offset: 0.02, env: env(0.25, 0.1) },
+    ],
   },
   equip: {
     duration: 0.1, volume: 0.6, variation: { pitch: 0.06, gain: 0.1 },
