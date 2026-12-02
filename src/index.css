@@ -98,9 +98,9 @@
   border-radius: 2px;
   background: #1d4ed8;
   color: #ffffff;
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 800;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
   vertical-align: middle;
 }
 
@@ -206,6 +206,8 @@
   border-bottom: 3px solid transparent;
   cursor: pointer;
 }
+.rbx-tab-btn:hover { color: var(--color-rb-text); }
+.rbx-tab-strip { display: flex; flex-wrap: wrap; border-bottom: 1px solid var(--color-rb-border); }
 .rbx-tab-btn-active {
   color: #135ca8;
   border-bottom-color: var(--color-rb-blue);
@@ -462,12 +464,12 @@
   padding: 2px 8px;
   border-radius: 4px;
   color: #ffffff;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 800;
 }
 
 .rb-block-drop-hint {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--color-rb-text-3);
   font-style: italic;
   padding: 3px 6px;
@@ -575,7 +577,7 @@
   border-radius: 5px;
   background: transparent;
   color: #1d3554;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1.1;
   cursor: pointer;
@@ -609,7 +611,7 @@
   border: 1px solid #9db8d8;
   border-radius: 4px;
   padding: 1px 4px;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   color: #1d3554;
 }
@@ -650,4 +652,55 @@
 }
 .aero-axis { display: inline-block; width: 14px; text-align: center; border-radius: 3px; color: #fff; font-weight: 800; font-size: 10px; }
 .aero-keys { background: rgba(14, 24, 38, 0.86); border: 1px solid rgba(140, 190, 255, 0.45); border-radius: 6px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35); backdrop-filter: blur(4px); }
-.aero-keys kbd { display: inline-block; min-width: 18px; padding: 0 4px; border-radius: 3px; background: linear-gradient(180deg, #ffffff, #cfd9e6); color: #142235; font-size: 10px; font-weight: 800; line-height: 16px; text-align: center; box-shadow: 0 1px 0 #6b7f99; }
+.aero-keys kbd { display: inline-block; min-width: 18px; padding: 0 4px; border-radius: 3px; background: linear-gradient(180deg, #ffffff, #cfd9e6); color: #142235; font-size: 11px; font-weight: 800; line-height: 16px; text-align: center; box-shadow: 0 1px 0 #6b7f99; }
+
+/* Studio page: full-viewport workspace on desktop (no footer, no page scroll; panes scroll on their own) */
+@media (min-width: 1024px) {
+  #portal-shell[data-page="studio"] { height: 100vh; min-height: 0; overflow: hidden; }
+  #portal-shell[data-page="studio"] > footer { display: none; }
+  #portal-shell[data-page="studio"] #portal-main { max-width: none; min-height: 0; padding: 8px; display: flex; flex-direction: column; }
+  #portal-shell[data-page="studio"] .st-root { flex: 1; min-height: 0; }
+}
+.aero-btn.is-cta { min-width: 52px; border-color: #7fb4ea; background: linear-gradient(180deg, #ffffff 0%, #e4f1e0 48%, #c9e6c0 52%, #eef8ea 100%); }
+.aero-btn.is-primary { border-color: #2f6fb8; color: #08223f; background: linear-gradient(180deg, #e9f5ff 0%, #b8dcff 48%, #8cc4fa 52%, #c4e4ff 100%); }
+.aero-menu > summary { list-style: none; }
+.aero-menu > summary::-webkit-details-marker { display: none; }
+.aero-menu[open] > summary { border-color: #2f6fb8; background: linear-gradient(180deg, #d9eeff 0%, #9dcfff 48%, #6fb2f5 52%, #a8d7ff 100%); }
+.aero-menu-list { position: absolute; right: 0; top: calc(100% + 4px); z-index: 40; min-width: 170px; padding: 4px; display: flex; flex-direction: column; gap: 2px; background: #f6fbff; border: 1px solid #8fb0d6; border-radius: 6px; box-shadow: 0 6px 18px rgba(20, 60, 110, 0.28); }
+.aero-menu-list > * { display: block; padding: 6px 10px; border-radius: 4px; font-size: 12px; font-weight: 700; color: #1d3554; text-align: left; cursor: pointer; }
+.aero-menu-list > *:hover { background: #ddefff; }
+.st-part-grid .aero-part { flex-direction: column; justify-content: center; gap: 2px; padding: 5px 3px; font-size: 11px; line-height: 1.15; text-align: center; }
+.st-part-grid .aero-part span { white-space: normal; }
+
+/* Filter chips (genre etc.): one style everywhere; tabs use .rbx-tab-btn */
+.rb-chip { padding: 4px 11px; border-radius: 999px; border: 1px solid var(--color-rb-border); background: var(--color-rb-surface); color: var(--color-rb-text-2); font-size: 12px; font-weight: 700; cursor: pointer; }
+.rb-chip:hover { background: var(--color-rb-surface-2); color: var(--color-rb-text); }
+.rb-chip-active, .rb-chip-active:hover { background: var(--color-rb-blue); border-color: #0e4682; color: #ffffff; }
+
+/* ---------- Cartoon pass (classic-Roblox, toy-like): chunky borders, rounder corners, glossy top + bottom lip ---------- */
+.rbx-btn-play, .rbx-btn-blue, .rb-btn-blue, .rbx-btn-amber, .rbx-btn-red, .rbx-btn-grey { border-width: 2px; border-radius: 6px; }
+.rbx-btn-play  { background: linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.04) 50%, rgba(255,255,255,0) 50%), linear-gradient(180deg, #27993e 0%, #1a7f2e 55%, #146a26 100%); border-color: #0f4f1c; }
+.rbx-btn-blue, .rb-btn-blue { background: linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.04) 50%, rgba(255,255,255,0) 50%), linear-gradient(180deg, #2580d8 0%, #1866b8 55%, #12539a 100%); border-color: #0b3d72; }
+.rbx-btn-amber { background: linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.04) 50%, rgba(255,255,255,0) 50%), linear-gradient(180deg, #d97706 0%, #b45309 55%, #92400e 100%); border-color: #6b2f0a; }
+.rbx-btn-red   { background: linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.04) 50%, rgba(255,255,255,0) 50%), linear-gradient(180deg, #e0463a 0%, #c0281c 55%, #9e1d13 100%); border-color: #6e130c; }
+.rbx-btn-play, .rbx-btn-blue, .rb-btn-blue, .rbx-btn-amber, .rbx-btn-red { box-shadow: inset 0 2px 0 rgba(255,255,255,0.4), inset 0 -3px 0 rgba(0,0,0,0.2), 0 2px 3px rgba(0,0,0,0.22); }
+.rbx-btn-grey  { border-color: #9aa5b4; box-shadow: inset 0 2px 0 #ffffff, inset 0 -3px 0 rgba(0,0,0,0.08), 0 1px 2px rgba(0,0,0,0.12); }
+.rbx-btn-play:active, .rbx-btn-blue:active, .rb-btn-blue:active, .rbx-btn-amber:active, .rbx-btn-red:active, .rbx-btn-grey:active { transform: translateY(1px); box-shadow: inset 0 2px 4px rgba(0,0,0,0.3); }
+.rbx-panel, .rbx-card { border-width: 2px; border-radius: 6px; }
+.rbx-panel > .rbx-panel-header:first-child { border-radius: 4px 4px 0 0; }
+.rbx-subpanel { border-radius: 6px; }
+.rbx-card:hover { transform: translateY(-2px); box-shadow: 0 5px 0 rgba(17, 68, 128, 0.12), 0 6px 14px rgba(17, 68, 128, 0.18); }
+.rb-input { border-width: 2px; border-radius: 5px; }
+
+/* Studio ribbon hints legible (single-key only, see aeroBtn) */
+.aero-btn kbd { font-size: 11px; top: -1px; right: 2px; }
+.aero-axis { width: 16px; font-size: 11px; }
+
+/* Studio Scripts pane fills the full-height workspace */
+@media (min-width: 1024px) {
+  #portal-shell[data-page="studio"] #st-scripts-pane:not(.hidden) { display: flex; flex-direction: column; }
+  #portal-shell[data-page="studio"] #st-blocks-host { flex: 1; min-height: 0; }
+  #portal-shell[data-page="studio"] #st-blocks-host > .rb-blocks-ide { height: 100%; min-height: 0; }
+  #portal-shell[data-page="studio"] .rb-blocks-palette { max-height: none; }
+  #portal-shell[data-page="studio"] .rb-blocks-workspace { min-height: 0; }
+}

@@ -7,6 +7,7 @@ import { ALL_BADGES, PLACES } from '../platform/places';
 import { platformApi } from '../platform/api';
 import { drawPixels16 } from './studioViews';
 import type { UserPublicSummary, PublishedPlaceSummary, CustomCatalogItem } from '../../server/types';
+import { uiIcon } from './uiIcons';
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -132,12 +133,12 @@ export async function renderPeopleDirectoryView(
 function renderPersonCard(u: UserPublicSummary, selfId: string | undefined, isFriend: boolean): string {
   const img = renderAvatarPortrait(u.avatar, 'bust', u.customTShirtPixels);
   const badge = u.isOfficial
-    ? `<span class="text-[10px] font-bold text-[#134a8a]">Official Account</span>`
+    ? `<span class="text-rb-sm font-bold text-[#134a8a]">Official Account</span>`
     : u.presence.status === 'playing'
-      ? `<span class="text-[10px] font-bold text-[#15803d]">&#9679; Playing ${esc(u.presence.placeTitle || u.presence.placeId || 'Place')}</span>`
+      ? `<span class="text-rb-sm font-bold text-[#15803d] inline-flex items-center gap-1"><span class="rb-dot"></span>Playing ${esc(u.presence.placeTitle || u.presence.placeId || 'Place')}</span>`
       : u.presence.status === 'online'
-        ? `<span class="text-[10px] font-bold text-[#196ec7]">&#9679; Online</span>`
-        : `<span class="text-[10px] font-bold text-[#64748b]">&#9675; Offline</span>`;
+        ? `<span class="text-rb-sm font-bold text-[#196ec7] inline-flex items-center gap-1"><span class="rb-dot"></span>Online</span>`
+        : `<span class="text-rb-sm font-bold text-[#64748b] inline-flex items-center gap-1"><span class="rb-dot rb-dot-hollow"></span>Offline</span>`;
 
   return `
     <div class="rbx-subpanel p-3 flex items-center justify-between gap-2.5 cursor-pointer hover:border-[#196ec7]" data-open-user="${esc(u.username)}">
@@ -159,7 +160,7 @@ function renderPersonCard(u: UserPublicSummary, selfId: string | undefined, isFr
         }
         ${!u.isOfficial && selfId !== u.id && !isFriend
           ? `<button data-add-friend="${esc(u.username)}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-[11px]">+ Friend</button>`
-          : isFriend ? `<span class="text-[10px] font-bold text-rb-success text-center">Friends &#10003;</span>` : ''
+          : isFriend ? `<span class="text-rb-sm font-bold text-rb-success text-center inline-flex items-center justify-center gap-1">Friends ${uiIcon('check', 'w-3.5 h-3.5')}</span>` : ''
         }
       </div>
     </div>
@@ -235,12 +236,12 @@ export async function renderUserProfileView(
     ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#dbeafe] border border-[#2563eb] text-[#1e40af] text-xs font-extrabold">OFFICIAL ROADBLOCKS ACCOUNT</span>`
     : user.presence.status === 'playing'
       ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#dcfce7] border border-[#22c55e] text-[#15803d] text-xs font-extrabold">
-           &#9679; Playing ${esc(user.presence.placeTitle || user.presence.placeId || 'Place')}
+           <span class="rb-dot"></span>Playing ${esc(user.presence.placeTitle || user.presence.placeId || 'Place')}
          </span>
          ${user.presence.roomId ? `<button id="up-join-game" type="button" class="rbx-btn-play px-4 py-1 rounded text-xs">Join Game</button>` : ''}`
       : user.presence.status === 'online'
-        ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#dbeafe] border border-[#3b82f6] text-[#1d4ed8] text-xs font-bold">&#9679; Online</span>`
-        : `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#e2e8f0] text-[#475569] text-xs font-bold">&#9675; Offline</span>`;
+        ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#dbeafe] border border-[#3b82f6] text-[#1d4ed8] text-xs font-bold"><span class="rb-dot"></span>Online</span>`
+        : `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#e2e8f0] text-[#475569] text-xs font-bold"><span class="rb-dot rb-dot-hollow"></span>Offline</span>`;
 
   container.innerHTML = `
     <div class="space-y-4">
@@ -262,8 +263,8 @@ export async function renderUserProfileView(
               <div class="flex flex-wrap items-center gap-2">
                 ${statusHtml}
                 ${!user.isOfficial && !isSelf && !isFriend && platformApi.isOnline() ? `<button id="up-add-fr" type="button" class="rbx-btn-blue px-3.5 py-1 rounded text-xs">+ Add Friend</button>` : ''}
-                ${isFriend ? `<span class="text-xs font-bold text-rb-success px-2">Friends &#10003;</span><button id="up-unfriend" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs text-[#b91c1c]">Unfriend</button>` : ''}
-                ${!user.isOfficial && !isSelf && platformApi.isOnline() ? `<button id="up-msg-user" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs">&#9993; Message</button>` : ''}
+                ${isFriend ? `<span class="text-xs font-bold text-rb-success px-2 inline-flex items-center gap-1">Friends ${uiIcon('check', 'w-3.5 h-3.5')}</span><button id="up-unfriend" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs text-[#b91c1c]">Unfriend</button>` : ''}
+                ${!user.isOfficial && !isSelf && platformApi.isOnline() ? `<button id="up-msg-user" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs inline-flex items-center gap-1">${uiIcon('mail')} Message</button>` : ''}
               </div>
             </div>
 
@@ -281,10 +282,10 @@ export async function renderUserProfileView(
           </div>
 
           <div class="grid grid-cols-4 border-t border-[#cfd6e0] pt-3 text-center">
-            <div><div class="text-[10px] font-bold uppercase text-[#5c6a7c]">Joined</div><div class="text-xs font-extrabold">${new Date(user.createdAt).toLocaleDateString()}</div></div>
-            <div><div class="text-[10px] font-bold uppercase text-[#5c6a7c]">Place Visits</div><div class="text-xs font-extrabold">${totalVisits}</div></div>
-            <div><div class="text-[10px] font-bold uppercase text-[#5c6a7c]">Total Wins</div><div class="text-xs font-extrabold text-[#134a8a]">${user.stats.totalWins}</div></div>
-            <div><div class="text-[10px] font-bold uppercase text-[#5c6a7c]">Total KOs</div><div class="text-xs font-extrabold text-[#c4281c]">${user.stats.totalKos}</div></div>
+            <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Joined</div><div class="text-xs font-extrabold">${new Date(user.createdAt).toLocaleDateString()}</div></div>
+            <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Place Visits</div><div class="text-xs font-extrabold">${totalVisits}</div></div>
+            <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Total Wins</div><div class="text-xs font-extrabold text-[#134a8a]">${user.stats.totalWins}</div></div>
+            <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Total KOs</div><div class="text-xs font-extrabold text-[#c4281c]">${user.stats.totalKos}</div></div>
           </div>
         </div>
       </section>
@@ -319,7 +320,7 @@ export async function renderUserProfileView(
               <div class="rbx-subpanel p-2 text-center cursor-pointer hover:border-[#196ec7]" data-open-item="${esc(it.key)}">
                 <img src="${renderAvatarPortrait(it.avatar, it.mode)}" class="w-16 h-16 mx-auto rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] object-cover" />
                 <div class="text-[11px] font-bold text-[#143d70] truncate mt-1">${esc(it.name)}</div>
-                <div class="text-[10px] font-bold text-[#b45309]">${esc(it.priceLabel)}</div>
+                <div class="text-rb-sm font-bold text-[#b45309]">${esc(it.priceLabel)}</div>
               </div>
             `).join('')}
           </div>
@@ -351,7 +352,7 @@ export async function renderUserProfileView(
                 : unlockedBadges.map((b) => `
                     <div class="rbx-subpanel p-2 text-center">
                       <img src="${generateBadgeIcon(b, true)}" class="w-11 h-11 mx-auto" />
-                      <div class="text-[10px] font-bold text-[#16202c] truncate mt-1">${esc(b.name)}</div>
+                      <div class="text-rb-sm font-bold text-[#16202c] truncate mt-1">${esc(b.name)}</div>
                     </div>
                   `).join('')
               }
@@ -384,7 +385,7 @@ export async function renderUserProfileView(
                     <div class="rbx-subpanel p-2 text-center cursor-pointer hover:border-[#196ec7]" data-open-item="custom-tshirt:${esc(it.id)}">
                       <canvas data-up-px="${esc(it.id)}" width="56" height="56" class="w-14 h-14 mx-auto border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas>
                       <div class="text-[11px] font-bold text-[#143d70] truncate mt-1">${esc(it.name)}</div>
-                      <div class="text-[10px] font-bold text-[#b45309]">${it.priceTix} Tix</div>
+                      <div class="text-rb-sm font-bold text-[#b45309]">${it.priceTix} Tix</div>
                     </div>
                   `).join('')
               }

@@ -40,6 +40,7 @@ import { platformApi } from '../platform/api';
 import type { PublishedPlaceRecord } from '../../server/types';
 import { store } from '../platform/store';
 import type { DiscoveredServer, ServerDiscovery } from '../platform/discovery';
+import { uiIcon } from './uiIcons';
 
 export interface LaunchRequest {
   placeId: string;
@@ -366,7 +367,7 @@ export class InPageGameClient implements HudBridge {
           <div class="flex items-center gap-2.5 min-w-0">
             <button id="gc-btn-menu" type="button" tabindex="-1"
               class="classic-btn-blue text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer flex items-center gap-1.5 whitespace-nowrap">
-              <span>&#9776;</span><span>Menu [Esc]</span>
+              ${uiIcon('menu')}<span>Menu [Esc]</span>
             </button>
             <span class="font-black tracking-wide text-xs bg-[#cc2419] text-white px-1.5 py-0.5 rounded-xs border border-black/40 whitespace-nowrap">ROADBLOCKS</span>
             <span class="text-white/30">|</span>
@@ -375,7 +376,7 @@ export class InPageGameClient implements HudBridge {
             <span id="gc-timer" class="text-xs sm:text-sm font-mono font-bold text-[#ffdf33] tabular-nums whitespace-nowrap">0:00</span>
             <span id="gc-disaster-phase" class="hidden text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 rounded-xs whitespace-nowrap"></span>
             <span id="gc-disaster" class="hidden text-xs font-bold text-[#ffd180] bg-[#7c2d12]/85 px-1.5 py-0.5 rounded-xs whitespace-nowrap"></span>
-            <span id="gc-disaster-event" class="hidden text-[11px] font-extrabold text-[#f3e8ff] bg-[#6b21a8]/90 border border-purple-300/40 px-1.5 py-0.5 rounded-xs whitespace-nowrap"></span>
+            <span id="gc-disaster-event" class="hidden text-[11px] font-extrabold text-[#f3e8ff] bg-[#6b21a8]/90 border border-purple-300/40 px-1.5 py-0.5 rounded-xs whitespace-nowrap">${uiIcon('star', 'w-3.5 h-3.5 mr-1')}<span></span></span>
             <span id="gc-script-hud" class="hidden text-xs font-bold text-[#93c5fd] bg-[#1e3a8a]/80 border border-blue-400/40 px-2 py-0.5 rounded-xs whitespace-nowrap"></span>
           </div>
 
@@ -461,20 +462,20 @@ export class InPageGameClient implements HudBridge {
 
         <!-- ESC / CLASSIC PLATFORM MENU OVERLAY -->
         <div id="gc-menu-overlay" class="fixed inset-0 z-40 bg-black/60 flex items-center justify-center p-4 hidden">
-          <div class="w-full max-w-lg bg-[#232830] border-2 border-[#475261] rounded-md classic-bevel overflow-hidden text-white">
-            <div class="bg-[#184b88] px-4 py-2.5 border-b border-black/60 flex items-center justify-between">
+          <div class="w-full max-w-lg rbx-panel overflow-hidden text-rb-text shadow-2xl">
+            <div class="rbx-topbar px-4 py-2.5 flex items-center justify-between">
               <div class="flex items-center gap-2">
                 <span class="font-black text-sm tracking-wide text-white">ROADBLOCKS MENU</span>
                 <span class="text-xs text-blue-200">· ${escapeHtml(displayTitle)}</span>
               </div>
               <button id="gc-menu-x" type="button" class="text-xs text-blue-100 hover:text-white font-bold cursor-pointer">Close [Esc]</button>
             </div>
-            <div class="flex bg-[#1b2027] border-b border-white/10 text-xs font-bold">
-              <button data-mtab="main" type="button" class="gc-mtab flex-1 py-2.5 cursor-pointer bg-[#232830] text-white border-b-2 border-[#5bb6ff]">Game Menu</button>
-              <button data-mtab="players" type="button" class="gc-mtab flex-1 py-2.5 cursor-pointer text-slate-300 hover:text-white">Players</button>
-              <button data-mtab="settings" type="button" class="gc-mtab flex-1 py-2.5 cursor-pointer text-slate-300 hover:text-white">Settings</button>
+            <div class="rbx-tab-strip bg-rb-surface-2">
+              <button data-mtab="main" type="button" class="gc-mtab rbx-tab-btn rbx-tab-btn-active flex-1">Game Menu</button>
+              <button data-mtab="players" type="button" class="gc-mtab rbx-tab-btn flex-1">Players</button>
+              <button data-mtab="settings" type="button" class="gc-mtab rbx-tab-btn flex-1">Settings</button>
             </div>
-            <div id="gc-menu-body" class="p-4 min-h-[250px]"></div>
+            <div id="gc-menu-body" class="p-4"></div>
           </div>
         </div>
 
@@ -761,20 +762,20 @@ export class InPageGameClient implements HudBridge {
     this.container.querySelectorAll<HTMLButtonElement>('.gc-mtab').forEach((btn) => {
       const active = btn.dataset.mtab === this.menuTab;
       btn.className = active
-        ? 'gc-mtab flex-1 py-2.5 cursor-pointer bg-[#232830] text-white border-b-2 border-[#5bb6ff]'
-        : 'gc-mtab flex-1 py-2.5 cursor-pointer text-slate-300 hover:text-white';
+        ? 'gc-mtab rbx-tab-btn rbx-tab-btn-active flex-1'
+        : 'gc-mtab rbx-tab-btn flex-1';
     });
 
     if (this.menuTab === 'main') {
       const status = this.engine.net.statusText;
       this.menuBodyEl.innerHTML = `
         <div class="flex flex-col gap-2.5">
-          <div class="bg-[#181c22] border border-white/10 rounded px-3 py-2 flex items-center justify-between text-xs">
-            <span class="text-slate-300">Server Status: <strong class="text-white">${escapeHtml(status)}</strong></span>
-            ${this.roomCode ? `<span class="font-mono text-[#ffdf33] font-bold">Room: ${escapeHtml(this.roomCode)}</span>` : ''}
+          <div class="rbx-subpanel px-3 py-2 flex items-center justify-between text-xs">
+            <span class="text-rb-text-2">Server Status: <strong class="text-rb-text">${escapeHtml(status)}</strong></span>
+            ${this.roomCode ? `<span class="font-mono text-rb-warning font-bold">Room: ${escapeHtml(this.roomCode)}</span>` : ''}
           </div>
-          <button id="m-resume" type="button" class="classic-btn-green text-white font-extrabold py-2.5 rounded cursor-pointer text-sm">Resume Game</button>
-          <button id="m-reset" type="button" class="classic-btn text-white font-bold py-2 rounded cursor-pointer text-sm">Reset Character (R)</button>
+          <button id="m-resume" type="button" class="rbx-btn-play font-extrabold py-2.5 rounded cursor-pointer text-sm">Resume Game</button>
+          <button id="m-reset" type="button" class="rbx-btn-grey font-bold py-2 rounded cursor-pointer text-sm">Reset Character (R)</button>
           <button id="m-leave" type="button" class="rbx-btn-red py-2.5 rounded cursor-pointer text-sm font-extrabold mt-2">Leave Game & Return to Place Page</button>
         </div>
       `;
@@ -789,21 +790,21 @@ export class InPageGameClient implements HudBridge {
       const rows = roster.map((p) => {
         const img = renderAvatarPortrait(p.avatar, 'bust');
         return `
-          <div class="flex items-center justify-between bg-[#1a1f26] border border-white/10 rounded px-2.5 py-1.5">
+          <div class="flex items-center justify-between rbx-subpanel px-2.5 py-1.5">
             <div class="flex items-center gap-2">
-              <img src="${img}" alt="" class="w-7 h-7 rounded border border-white/20 bg-[#9ec5eb] object-cover" />
-              <span class="text-xs font-bold text-white">${escapeHtml(p.name)}</span>
-              ${p.isBot ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-700 text-slate-300">BOT</span>' : '<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-700 text-emerald-100">PLAYER</span>'}
+              <img src="${img}" alt="" class="w-7 h-7 rounded border border-rb-border bg-[#9ec5eb] object-cover" />
+              <span class="text-xs font-bold text-rb-text">${escapeHtml(p.name)}</span>
+              ${p.isBot ? '<span class="text-rb-sm px-1.5 py-0.5 rounded bg-[#e2e8f0] text-rb-text-2 font-bold">BOT</span>' : '<span class="text-rb-sm px-1.5 py-0.5 rounded bg-[#dcfce7] text-rb-success font-bold">PLAYER</span>'}
             </div>
           </div>
         `;
       }).join('');
       this.menuBodyEl.innerHTML = `
-        <div class="space-y-2 max-h-48 overflow-y-auto mb-3">${rows}</div>
-        <div class="flex flex-wrap gap-2 pt-2 border-t border-white/10">
-          <button id="m-copy-code" type="button" class="classic-btn-blue text-white text-xs font-bold px-3 py-1.5 rounded cursor-pointer">Copy Room Code (${escapeHtml(this.roomCode || 'SOLO')})</button>
-          <button id="m-mute-sfx" type="button" class="classic-btn text-white text-xs font-bold px-3 py-1.5 rounded cursor-pointer">${this.engine.sound.isMuted() ? 'Unmute Audio' : 'Mute Audio'}</button>
-          <button id="m-reset2" type="button" class="classic-btn text-white text-xs font-bold px-3 py-1.5 rounded cursor-pointer">Reset Character</button>
+        <div class="space-y-2 max-h-[min(60vh,420px)] overflow-y-auto mb-3">${rows}</div>
+        <div class="flex flex-wrap gap-2 pt-2 border-t border-rb-border-soft">
+          <button id="m-copy-code" type="button" class="rbx-btn-blue text-xs font-bold px-3 py-1.5 rounded cursor-pointer">Copy Room Code (${escapeHtml(this.roomCode || 'SOLO')})</button>
+          <button id="m-mute-sfx" type="button" class="rbx-btn-grey text-xs font-bold px-3 py-1.5 rounded cursor-pointer">${this.engine.sound.isMuted() ? 'Unmute Audio' : 'Mute Audio'}</button>
+          <button id="m-reset2" type="button" class="rbx-btn-grey text-xs font-bold px-3 py-1.5 rounded cursor-pointer">Reset Character</button>
         </div>
       `;
       this.menuBodyEl.querySelector('#m-copy-code')?.addEventListener('click', (e) => {
@@ -824,8 +825,8 @@ export class InPageGameClient implements HudBridge {
       this.menuBodyEl.innerHTML = `
         <div class="space-y-3 text-xs">
           <div class="flex items-center justify-between">
-            <label class="font-bold text-slate-200">Graphics Resolution Scale</label>
-            <select id="set-quality" class="bg-[#14181e] border border-white/25 rounded px-2 py-1 text-white">
+            <label class="font-bold text-rb-text">Graphics Resolution Scale</label>
+            <select id="set-quality" class="rb-input font-bold">
               <option value="0.75" ${s.qualityScale === 0.75 ? 'selected' : ''}>0.75x (Performance)</option>
               <option value="1" ${s.qualityScale === 1 ? 'selected' : ''}>1.0x (Native)</option>
               <option value="1.5" ${s.qualityScale === 1.5 ? 'selected' : ''}>1.5x (High)</option>
@@ -833,19 +834,19 @@ export class InPageGameClient implements HudBridge {
             </select>
           </div>
           <div class="flex items-center justify-between">
-            <label class="font-bold text-slate-200">Audio Volume</label>
+            <label class="font-bold text-rb-text">Audio Volume</label>
             <input id="set-vol" type="range" min="0" max="1" step="0.05" value="${s.volume}" class="w-36 accent-[#5bb6ff]" />
           </div>
           <label class="flex items-center justify-between cursor-pointer">
-            <span class="font-bold text-slate-200">Shift-Lock Mode</span>
+            <span class="font-bold text-rb-text">Shift-Lock Mode</span>
             <input id="set-shift" type="checkbox" ${this.engine.shiftLock ? 'checked' : ''} class="w-4 h-4 accent-[#5bb6ff]" />
           </label>
           <label class="flex items-center justify-between cursor-pointer">
-            <span class="font-bold text-slate-200">Show FPS / Perf HUD</span>
+            <span class="font-bold text-rb-text">Show FPS / Perf HUD</span>
             <input id="set-perf" type="checkbox" ${s.showPerfHud ? 'checked' : ''} class="w-4 h-4 accent-[#5bb6ff]" />
           </label>
           <label class="flex items-center justify-between cursor-pointer">
-            <span class="font-bold text-slate-200">On-Screen Touch Controls</span>
+            <span class="font-bold text-rb-text">On-Screen Touch Controls</span>
             <input id="set-touch" type="checkbox" ${this.touchEnabled ? 'checked' : ''} class="w-4 h-4 accent-[#5bb6ff]" />
           </label>
         </div>
@@ -973,11 +974,11 @@ export class InPageGameClient implements HudBridge {
     const title = sMeta ? `${pMeta.name} + ${sMeta.name}` : pMeta.name;
     this.disasterCardEl.style.borderColor = pMeta.accentColor;
     this.disasterCardEl.innerHTML = `
-      <div class="text-[10px] font-black uppercase tracking-widest text-amber-300">DISASTER WARNING · ${escapeHtml(mapName)}</div>
+      <div class="text-rb-sm font-black uppercase tracking-widest text-amber-300">DISASTER WARNING · ${escapeHtml(mapName)}</div>
       <div class="text-base font-black text-white mt-0.5">${escapeHtml(title)}</div>
       <div class="text-xs text-slate-200 mt-0.5">${escapeHtml(pMeta.warning)}</div>
       <div class="text-[11px] font-bold text-[#ffdf33] mt-1">Tip: ${escapeHtml(pMeta.tip)}</div>
-      ${eMeta ? `<div class="mt-1.5 inline-block px-2 py-0.5 rounded bg-[#6b21a8] border border-purple-300/40 text-[10px] font-black text-purple-100">EVENT: ${escapeHtml(eMeta.name)} — ${escapeHtml(eMeta.desc)}</div>` : ''}
+      ${eMeta ? `<div class="mt-1.5 inline-block px-2 py-0.5 rounded bg-[#6b21a8] border border-purple-300/40 text-rb-sm font-black text-purple-100">EVENT: ${escapeHtml(eMeta.name)} — ${escapeHtml(eMeta.desc)}</div>` : ''}
     `;
     this.disasterCardEl.classList.remove('hidden');
     this.disasterAlertActive = true;
@@ -1054,7 +1055,7 @@ export class InPageGameClient implements HudBridge {
 
       if (world.disasterPhase === DISASTER_PHASE_ACTIVE && world.disasterEvent !== EVENT_NONE) {
         const evMeta = DISASTER_EVENT_META[world.disasterEvent];
-        this.disasterEventEl.textContent = evMeta ? `★ ${evMeta.name}` : '';
+        (this.disasterEventEl.lastElementChild as HTMLElement).textContent = evMeta ? evMeta.name : '';
         this.disasterEventEl.classList.toggle('hidden', !evMeta);
       } else {
         this.disasterEventEl.classList.add('hidden');
@@ -1064,7 +1065,7 @@ export class InPageGameClient implements HudBridge {
         if (world.disasterPhase === DISASTER_PHASE_INTERMISSION) {
           this.disasterCardEl.style.borderColor = '#38bdf8';
           this.disasterCardEl.innerHTML = `
-            <div class="text-[10px] font-black uppercase tracking-widest text-sky-300">LOBBY INTERMISSION</div>
+            <div class="text-rb-sm font-black uppercase tracking-widest text-sky-300">LOBBY INTERMISSION</div>
             <div class="text-sm font-black text-white mt-0.5">Next Map: ${escapeHtml(mapMeta.name)}</div>
             <div class="text-[11px] text-slate-300 mt-0.5">${escapeHtml(mapMeta.tagline)}</div>
             <div class="text-xs font-mono font-bold text-[#ffdf33] mt-1">Deploying in ${sec}s...</div>
@@ -1073,7 +1074,7 @@ export class InPageGameClient implements HudBridge {
         } else if (world.disasterPhase === DISASTER_PHASE_GRACE) {
           this.disasterCardEl.style.borderColor = '#f59e0b';
           this.disasterCardEl.innerHTML = `
-            <div class="text-[10px] font-black uppercase tracking-widest text-amber-300">GET READY · ${escapeHtml(mapMeta.name)}</div>
+            <div class="text-rb-sm font-black uppercase tracking-widest text-amber-300">GET READY · ${escapeHtml(mapMeta.name)}</div>
             <div class="text-xs font-bold text-white mt-0.5">Explore the map — disaster hits in ${Math.max(1, Math.ceil(world.disasterGraceTimer))}s!</div>
           `;
           this.disasterCardEl.classList.remove('hidden');
@@ -1120,9 +1121,9 @@ export class InPageGameClient implements HudBridge {
           return `
             <button data-slot="${t.key}" type="button" tabindex="-1"
               class="${active ? 'classic-slot-active' : 'classic-slot'} w-16 h-16 rounded flex flex-col items-center justify-center relative cursor-pointer">
-              <span class="absolute top-0.5 left-1.5 text-[10px] font-mono font-bold text-slate-300">${t.key}</span>
+              <span class="absolute top-0.5 left-1.5 text-rb-sm font-mono font-bold text-slate-300">${t.key}</span>
               ${toolSvg(t.id)}
-              <span class="text-[9px] font-bold text-white truncate max-w-[58px] mt-0.5">${t.name.split(' ')[0]}</span>
+              <span class="text-rb-sm font-bold text-white truncate max-w-[58px] mt-0.5">${t.name.split(' ')[0]}</span>
             </button>
           `;
         })

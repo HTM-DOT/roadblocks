@@ -23,6 +23,7 @@ import {
   midiNoteToName,
   CustomSfxPlayer,
 } from './sfxSynth';
+import { uiIcon } from '../ui/uiIcons';
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -221,19 +222,19 @@ export class CustomSfxEditor {
           </div>
           <input id="sfx-midi-file" type="file" accept=".mid,.midi" class="hidden" />
 
-          <div class="space-y-1 flex-1 overflow-y-auto max-h-[260px]">
+          <div class="space-y-1 overflow-y-auto max-h-[260px]">
             ${this.assets.map((a) => `
               <div data-sfx-select="${esc(a.id)}" class="flex items-center gap-1.5 px-2 py-1.5 rounded border cursor-pointer ${
                 a.id === asset.id
                   ? 'bg-[#dbeafe] border-[#196ec7] text-[#0f3b70]'
                   : 'bg-white border-[#c8d0db] text-[#243040] hover:bg-[#f8fafc]'
               }">
-                <button data-sfx-quickplay="${esc(a.id)}" type="button" class="px-1.5 py-0.5 rounded bg-[#196ec7] text-white font-bold text-[10px]" title="Audition">▶</button>
+                <button data-sfx-quickplay="${esc(a.id)}" type="button" class="px-1.5 py-0.5 rounded bg-[#196ec7] text-white font-bold text-rb-sm" title="Audition" aria-label="Audition">${uiIcon('play', 'w-3 h-3')}</button>
                 <div class="min-w-0 flex-1">
                   <div class="font-bold truncate">${esc(a.name)}</div>
-                  <div class="text-[10px] text-[#556375]">${a.kind === 'midi' ? `MIDI · ${a.midiNotes?.length || 0} notes` : `WAVE · ${a.duration.toFixed(2)}s`}</div>
+                  <div class="text-rb-sm text-[#556375]">${a.kind === 'midi' ? `MIDI · ${a.midiNotes?.length || 0} notes` : `WAVE · ${a.duration.toFixed(2)}s`}</div>
                 </div>
-                ${this.assets.length > 1 ? `<button data-sfx-del="${esc(a.id)}" type="button" class="text-[#b91c1c] font-bold px-1 hover:bg-[#fee2e2] rounded" title="Delete">✕</button>` : ''}
+                ${this.assets.length > 1 ? `<button data-sfx-del="${esc(a.id)}" type="button" class="text-[#b91c1c] font-bold px-1 hover:bg-[#fee2e2] rounded" title="Delete" aria-label="Delete">${uiIcon('close', 'w-3.5 h-3.5')}</button>` : ''}
               </div>
             `).join('')}
           </div>
@@ -243,19 +244,19 @@ export class CustomSfxEditor {
             <div class="font-extrabold text-[#16202c] text-[11px]">Quick Starter Presets</div>
             <div class="flex flex-wrap gap-1">
               ${WAVE_SFX_PRESETS.map((p) => `
-                <button data-sfx-preset="${p.id}" type="button" class="px-2 py-1 rounded bg-white border border-[#aeb7c4] hover:border-[#196ec7] font-bold text-[10px] cursor-pointer">${esc(p.label)}</button>
+                <button data-sfx-preset="${p.id}" type="button" class="rb-chip">${esc(p.label)}</button>
               `).join('')}
             </div>
             <div class="font-extrabold text-[#16202c] text-[11px] pt-1">Built-in MIDI Motifs</div>
             <div class="flex flex-wrap gap-1">
-              <button data-midi-motif="fanfare" type="button" class="px-2 py-1 rounded bg-[#ecfdf5] border border-[#6ee7b7] text-[#065f46] font-bold text-[10px] cursor-pointer">Victory Fanfare</button>
-              <button data-midi-motif="boss" type="button" class="px-2 py-1 rounded bg-[#fef2f2] border border-[#fca5a5] text-[#991b1b] font-bold text-[10px] cursor-pointer">Boss Alert</button>
-              <button data-midi-motif="chime" type="button" class="px-2 py-1 rounded bg-[#eff6ff] border border-[#93c5fd] text-[#1e40af] font-bold text-[10px] cursor-pointer">Level Chime</button>
-              <button data-midi-motif="arp" type="button" class="px-2 py-1 rounded bg-[#faf5ff] border border-[#d8b4fe] text-[#6b21a8] font-bold text-[10px] cursor-pointer">Retro Arp</button>
+              <button data-midi-motif="fanfare" type="button" class="rb-chip">Victory Fanfare</button>
+              <button data-midi-motif="boss" type="button" class="rb-chip">Boss Alert</button>
+              <button data-midi-motif="chime" type="button" class="rb-chip">Level Chime</button>
+              <button data-midi-motif="arp" type="button" class="rb-chip">Retro Arp</button>
             </div>
           </div>
 
-          <div class="rbx-subpanel p-2 text-[10px] text-[#354354] bg-white">
+          <div class="rbx-subpanel p-2 text-rb-sm text-[#354354] bg-white">
             <strong class="text-[#134a8a]">Use in Scripts:</strong><br/>
             Open <strong>Scripts</strong> → add <code>Play Custom SFX</code> and type <code>${esc(asset.name)}</code>.
           </div>
@@ -278,36 +279,36 @@ export class CustomSfxEditor {
                 <input id="sfx-live-aud" type="checkbox" ${this.liveAudition ? 'checked' : ''} />
                 <span>Live Audition</span>
               </label>
-              <button id="sfx-play" type="button" class="rbx-btn-play px-3.5 py-1 rounded font-bold">▶ Play</button>
-              <button id="sfx-stop" type="button" class="rbx-btn-grey px-2.5 py-1 rounded font-bold">■ Stop</button>
+              <button id="sfx-play" type="button" class="rbx-btn-play px-3.5 py-1 rounded font-bold inline-flex items-center gap-1">${uiIcon('play', 'w-3.5 h-3.5')} Play</button>
+              <button id="sfx-stop" type="button" class="rbx-btn-grey px-2.5 py-1 rounded font-bold inline-flex items-center gap-1">${uiIcon('stop', 'w-3.5 h-3.5')} Stop</button>
             </div>
           </div>
 
           <!-- Real-Time Audio Monitor (Oscilloscope + FFT Spectrum + Clip Meter) -->
-          <div class="grid grid-cols-1 md:grid-cols-12 gap-2 rbx-subpanel p-2.5 bg-[#0f172a] text-white">
+          <div class="grid grid-cols-1 md:grid-cols-12 gap-2 rounded-md border-2 border-[#334155] p-2.5 bg-[#0f172a] text-white">
             <div class="md:col-span-5 space-y-1">
-              <div class="flex justify-between text-[10px] text-[#94a3b8] font-bold">
+              <div class="flex justify-between text-rb-sm text-[#94a3b8] font-bold">
                 <span>LIVE OSCILLOSCOPE</span>
                 <span id="sfx-time-lbl" class="font-mono text-[#38bdf8]">Ready</span>
               </div>
               <canvas id="sfx-scope" width="320" height="64" class="w-full h-16 rounded border border-[#334155] block"></canvas>
             </div>
             <div class="md:col-span-5 space-y-1">
-              <div class="flex justify-between text-[10px] text-[#94a3b8] font-bold">
+              <div class="flex justify-between text-rb-sm text-[#94a3b8] font-bold">
                 <span>HARMONIC SPECTRUM (FFT)</span>
                 <span class="text-[#86efac]">Bass → Treble</span>
               </div>
               <canvas id="sfx-fft" width="320" height="64" class="w-full h-16 rounded border border-[#334155] block"></canvas>
             </div>
             <div class="md:col-span-2 flex flex-col justify-between">
-              <div class="flex items-center justify-between text-[10px] font-bold text-[#94a3b8]">
+              <div class="flex items-center justify-between text-rb-sm font-bold text-[#94a3b8]">
                 <span>OUTPUT</span>
-                <span id="sfx-clip" class="hidden px-1 rounded bg-[#ef4444] text-white text-[9px]">CLIP!</span>
+                <span id="sfx-clip" class="hidden px-1 rounded bg-[#ef4444] text-white text-rb-sm">CLIP!</span>
               </div>
               <div class="h-4 bg-[#1e293b] rounded overflow-hidden border border-[#334155]">
                 <div id="sfx-peak-fill" class="h-full transition-all duration-75" style="width:0%;background:#22c55e"></div>
               </div>
-              <div class="text-[10px] text-[#cbd5e1] leading-tight">
+              <div class="text-rb-sm text-[#cbd5e1] leading-tight">
                 Hear &amp; see every edit live — zero guesswork.
               </div>
             </div>
@@ -321,24 +322,24 @@ export class CustomSfxEditor {
               </span>
               <div class="flex flex-wrap gap-1">
                 ${(['sine', 'square', 'saw', 'triangle', 'organ', 'bell', 'bass'] as const).map((sh) => `
-                  <button data-wshape="${sh}" type="button" class="px-1.5 py-0.5 rounded bg-[#f1f5f9] border border-[#cbd5e1] hover:border-[#196ec7] font-bold text-[10px] capitalize cursor-pointer">${sh}</button>
+                  <button data-wshape="${sh}" type="button" class="px-1.5 py-0.5 rounded bg-[#f1f5f9] border border-[#cbd5e1] hover:border-[#196ec7] font-bold text-rb-sm capitalize cursor-pointer">${sh}</button>
                 `).join('')}
-                <button id="sfx-w-smooth" type="button" class="px-1.5 py-0.5 rounded bg-[#eff6ff] border border-[#93c5fd] text-[#1d4ed8] font-bold text-[10px] cursor-pointer">Smooth</button>
-                <button id="sfx-w-norm" type="button" class="px-1.5 py-0.5 rounded bg-[#eff6ff] border border-[#93c5fd] text-[#1d4ed8] font-bold text-[10px] cursor-pointer">Normalize</button>
-                <button id="sfx-w-mirror" type="button" class="px-1.5 py-0.5 rounded bg-[#eff6ff] border border-[#93c5fd] text-[#1d4ed8] font-bold text-[10px] cursor-pointer">Mirror</button>
+                <button id="sfx-w-smooth" type="button" class="px-1.5 py-0.5 rounded bg-[#eff6ff] border border-[#93c5fd] text-[#1d4ed8] font-bold text-rb-sm cursor-pointer">Smooth</button>
+                <button id="sfx-w-norm" type="button" class="px-1.5 py-0.5 rounded bg-[#eff6ff] border border-[#93c5fd] text-[#1d4ed8] font-bold text-rb-sm cursor-pointer">Normalize</button>
+                <button id="sfx-w-mirror" type="button" class="px-1.5 py-0.5 rounded bg-[#eff6ff] border border-[#93c5fd] text-[#1d4ed8] font-bold text-rb-sm cursor-pointer">Mirror</button>
               </div>
             </div>
             <canvas id="sfx-wave-canvas" width="640" height="128" class="w-full h-32 rounded border border-[#94a3b8] bg-[#0b1220] cursor-crosshair block touch-none"></canvas>
 
             <!-- Interactive 2-Octave Mini Piano (C4 - B5) -->
             <div class="space-y-1">
-              <div class="text-[10px] font-bold text-[#556375]">Test Drawn Wave on Mini Piano (click keys):</div>
+              <div class="text-rb-sm font-bold text-[#556375]">Test Drawn Wave on Mini Piano (click keys):</div>
               <div id="sfx-piano" class="flex gap-0.5 h-10 select-none">
                 ${[60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84].map((midi) => {
                   const name = midiNoteToName(midi);
                   const isBlack = name.includes('#');
                   return `<button data-piano-note="${midi}" type="button" title="${name}"
-                    class="flex-1 rounded-b border text-[9px] font-bold flex items-end justify-center pb-0.5 cursor-pointer active:translate-y-0.5 ${
+                    class="flex-1 rounded-b border text-rb-sm font-bold flex items-end justify-center pb-0.5 cursor-pointer active:translate-y-0.5 ${
                       isBlack
                         ? 'bg-[#1e293b] text-[#94a3b8] border-[#0f172a] h-7'
                         : 'bg-white text-[#334155] border-[#94a3b8] h-10 hover:bg-[#e0f2fe]'
@@ -353,10 +354,10 @@ export class CustomSfxEditor {
             <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div class="rbx-subpanel p-2.5 bg-white space-y-1.5">
                 <div class="flex items-center justify-between">
-                  <span class="font-extrabold text-[#134a8a]">Pitch Curve (-24 to +24 st)</span>
+                  <span class="font-extrabold text-[#134a8a]">Pitch (±24 st)</span>
                   <div class="flex gap-1">
                     ${(['flat', 'rise', 'drop', 'laser', 'coin', 'wobble'] as const).map((p) => `
-                      <button data-pcurve="${p}" type="button" class="px-1.5 py-0.5 rounded bg-[#f1f5f9] border border-[#cbd5e1] font-bold text-[10px] capitalize cursor-pointer">${p}</button>
+                      <button data-pcurve="${p}" type="button" class="px-1.5 py-0.5 rounded bg-[#f1f5f9] border border-[#cbd5e1] font-bold text-rb-sm capitalize cursor-pointer">${p}</button>
                     `).join('')}
                   </div>
                 </div>
@@ -367,7 +368,7 @@ export class CustomSfxEditor {
                   <span class="font-extrabold text-[#134a8a]">Volume Envelope (0–100%)</span>
                   <div class="flex gap-1">
                     ${(['pluck', 'punch', 'pad', 'coin', 'boom'] as const).map((p) => `
-                      <button data-acurve="${p}" type="button" class="px-1.5 py-0.5 rounded bg-[#f1f5f9] border border-[#cbd5e1] font-bold text-[10px] capitalize cursor-pointer">${p}</button>
+                      <button data-acurve="${p}" type="button" class="px-1.5 py-0.5 rounded bg-[#f1f5f9] border border-[#cbd5e1] font-bold text-rb-sm capitalize cursor-pointer">${p}</button>
                     `).join('')}
                   </div>
                 </div>
@@ -377,23 +378,23 @@ export class CustomSfxEditor {
 
             <div class="rbx-subpanel p-2.5 bg-white grid grid-cols-2 sm:grid-cols-5 gap-3">
               <label class="space-y-0.5">
-                <div class="flex justify-between font-bold text-[10px]"><span>Base Freq</span><span id="sfx-v-freq">${Math.round(asset.baseFreq)} Hz (${midiNoteToName(approxNote)})</span></div>
+                <div class="flex justify-between font-bold text-rb-sm"><span>Base Freq</span><span id="sfx-v-freq">${Math.round(asset.baseFreq)} Hz (${midiNoteToName(approxNote)})</span></div>
                 <input id="sfx-p-freq" type="range" min="60" max="2000" step="5" value="${Math.round(asset.baseFreq)}" class="w-full" />
               </label>
               <label class="space-y-0.5">
-                <div class="flex justify-between font-bold text-[10px]"><span>Duration</span><span id="sfx-v-dur">${asset.duration.toFixed(2)}s</span></div>
+                <div class="flex justify-between font-bold text-rb-sm"><span>Duration</span><span id="sfx-v-dur">${asset.duration.toFixed(2)}s</span></div>
                 <input id="sfx-p-dur" type="range" min="0.06" max="3.0" step="0.02" value="${asset.duration.toFixed(2)}" class="w-full" />
               </label>
               <label class="space-y-0.5">
-                <div class="flex justify-between font-bold text-[10px]"><span>Noise Mix</span><span id="sfx-v-noise">${Math.round(asset.noiseMix * 100)}%</span></div>
+                <div class="flex justify-between font-bold text-rb-sm"><span>Noise Mix</span><span id="sfx-v-noise">${Math.round(asset.noiseMix * 100)}%</span></div>
                 <input id="sfx-p-noise" type="range" min="0" max="1" step="0.02" value="${asset.noiseMix.toFixed(2)}" class="w-full" />
               </label>
               <label class="space-y-0.5">
-                <div class="flex justify-between font-bold text-[10px]"><span>Lowpass</span><span id="sfx-v-flt">${Math.round(asset.filterHz)} Hz</span></div>
+                <div class="flex justify-between font-bold text-rb-sm"><span>Lowpass</span><span id="sfx-v-flt">${Math.round(asset.filterHz)} Hz</span></div>
                 <input id="sfx-p-flt" type="range" min="300" max="14000" step="100" value="${Math.round(asset.filterHz)}" class="w-full" />
               </label>
               <label class="space-y-0.5">
-                <div class="flex justify-between font-bold text-[10px]"><span>Volume</span><span id="sfx-v-vol">${Math.round(asset.volume * 100)}%</span></div>
+                <div class="flex justify-between font-bold text-rb-sm"><span>Volume</span><span id="sfx-v-vol">${Math.round(asset.volume * 100)}%</span></div>
                 <input id="sfx-p-vol" type="range" min="0.05" max="1" step="0.05" value="${asset.volume.toFixed(2)}" class="w-full" />
               </label>
             </div>
@@ -411,11 +412,11 @@ export class CustomSfxEditor {
 
               ${midiTracks.length > 0 ? `
                 <div class="flex flex-wrap items-center gap-2 pt-1">
-                  <span class="font-bold text-[10px] text-[#556375]">Tracks:</span>
+                  <span class="font-bold text-rb-sm text-[#556375]">Tracks:</span>
                   ${midiTracks.map((tr) => {
                     const muted = (asset.midiMutedTracks || []).includes(tr);
                     const color = TRACK_COLORS[tr % TRACK_COLORS.length];
-                    return `<label class="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#cbd5e1] bg-[#f8fafc] cursor-pointer text-[10px] font-bold">
+                    return `<label class="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[#cbd5e1] bg-[#f8fafc] cursor-pointer text-rb-sm font-bold">
                       <input type="checkbox" data-midi-track="${tr}" ${muted ? '' : 'checked'} />
                       <span class="inline-block w-2 h-2 rounded-full" style="background:${color}"></span>
                       <span>Track ${tr + 1}</span>
@@ -426,7 +427,7 @@ export class CustomSfxEditor {
 
               <div class="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-1">
                 <label class="space-y-0.5">
-                  <div class="font-bold text-[10px]">Timbre</div>
+                  <div class="font-bold text-rb-sm">Timbre</div>
                   <select id="sfx-m-timbre" class="w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5 text-[11px] font-bold">
                     <option value="custom" ${(asset.midiTimbre || 'custom') === 'custom' ? 'selected' : ''}>My Drawn Wave</option>
                     <option value="chiptune" ${asset.midiTimbre === 'chiptune' ? 'selected' : ''}>Chiptune 8-bit</option>
@@ -436,19 +437,19 @@ export class CustomSfxEditor {
                   </select>
                 </label>
                 <label class="space-y-0.5">
-                  <div class="flex justify-between font-bold text-[10px]"><span>Speed</span><span id="sfx-v-spd">${(asset.midiSpeed || 1).toFixed(2)}x</span></div>
+                  <div class="flex justify-between font-bold text-rb-sm"><span>Speed</span><span id="sfx-v-spd">${(asset.midiSpeed || 1).toFixed(2)}x</span></div>
                   <input id="sfx-m-spd" type="range" min="0.25" max="3.0" step="0.05" value="${(asset.midiSpeed || 1).toFixed(2)}" class="w-full" />
                 </label>
                 <label class="space-y-0.5">
-                  <div class="flex justify-between font-bold text-[10px]"><span>Trim Start</span><span id="sfx-v-t0">${(asset.midiTrimStart || 0).toFixed(2)}s</span></div>
+                  <div class="flex justify-between font-bold text-rb-sm"><span>Trim Start</span><span id="sfx-v-t0">${(asset.midiTrimStart || 0).toFixed(2)}s</span></div>
                   <input id="sfx-m-t0" type="range" min="0" max="${Math.max(0.2, midiTotalDur - 0.1).toFixed(2)}" step="0.05" value="${(asset.midiTrimStart || 0).toFixed(2)}" class="w-full" />
                 </label>
                 <label class="space-y-0.5">
-                  <div class="flex justify-between font-bold text-[10px]"><span>Trim End</span><span id="sfx-v-t1">${(asset.midiTrimEnd ?? midiTotalDur).toFixed(2)}s</span></div>
+                  <div class="flex justify-between font-bold text-rb-sm"><span>Trim End</span><span id="sfx-v-t1">${(asset.midiTrimEnd ?? midiTotalDur).toFixed(2)}s</span></div>
                   <input id="sfx-m-t1" type="range" min="0.1" max="${midiTotalDur.toFixed(2)}" step="0.05" value="${(asset.midiTrimEnd ?? midiTotalDur).toFixed(2)}" class="w-full" />
                 </label>
                 <label class="space-y-0.5">
-                  <div class="flex justify-between font-bold text-[10px]"><span>Volume</span><span id="sfx-v-mvol">${Math.round(asset.volume * 100)}%</span></div>
+                  <div class="flex justify-between font-bold text-rb-sm"><span>Volume</span><span id="sfx-v-mvol">${Math.round(asset.volume * 100)}%</span></div>
                   <input id="sfx-m-vol" type="range" min="0.05" max="1" step="0.05" value="${asset.volume.toFixed(2)}" class="w-full" />
                 </label>
               </div>

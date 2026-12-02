@@ -24,6 +24,7 @@ import {
 } from '../studio/studio';
 import { VisualBlockEditor } from '../studio/blockEditor';
 import { STUDIO_ICONS, STUDIO_ICON_DEFS } from './studioIcons';
+import { uiIcon } from './uiIcons';
 import { CustomSfxEditor } from '../studio/sfxEditor';
 import { AvatarViewport } from './avatarViewport';
 import { platformApi } from '../platform/api';
@@ -59,7 +60,7 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
           <h1 class="text-xl font-extrabold text-[#16202c]">Create on Roadblocks ${isOffline ? '<span class="text-xs font-bold px-2 py-0.5 rounded bg-[#fef3c7] text-[#92400e] border border-[#f59e0b] ml-1">Offline Sandbox</span>' : ''}</h1>
           <p class="text-xs text-[#556375]">Build up to 12,000-brick 3D Places with visual block scripting in Roadblocks Studio, or design 16×16 pixel-art T-Shirts.</p>
         </div>
-        <div class="flex flex-wrap gap-2">
+        <div class="flex flex-col gap-2 sm:w-60 shrink-0">
           <button id="cr-new-place" type="button" class="rbx-btn-play px-4 py-2 rounded text-xs">+ Open Roadblocks Studio</button>
           <button id="cr-new-tshirt" type="button" class="rbx-btn-blue px-4 py-2 rounded text-xs">+ Create 16×16 T-Shirt</button>
         </div>
@@ -219,7 +220,7 @@ const TOOL_UI: Record<StudioTool, { label: string; tip: string; hint: string }> 
 
 /** Aero ribbon button: icon first (the global language), short label second, shortcut badge in the corner. */
 function aeroBtn(attrs: string, icon: string, label: string, tip: string, kbd = '', extra = ''): string {
-  return `<button ${attrs} type="button" class="aero-btn ${extra}" title="${esc(tip)}${kbd ? ` (${kbd})` : ''}">${kbd ? `<kbd>${kbd}</kbd>` : ''}${STUDIO_ICONS[icon]}<span>${esc(label)}</span></button>`;
+  return `<button ${attrs} type="button" class="aero-btn ${extra}" title="${esc(tip)}${kbd ? ` (${kbd})` : ''}">${kbd.length === 1 ? `<kbd>${kbd}</kbd>` : ''}${STUDIO_ICONS[icon]}<span>${esc(label)}</span></button>`;
 }
 
 export interface StudioMountHandle {
@@ -245,10 +246,10 @@ export function mountBloxStudioView(
   let customSfxList: CustomSfxAsset[] = existingPlace?.customSfx ? [...existingPlace.customSfx] : [];
 
   container.innerHTML = `
-    <div class="space-y-3">
+    <div class="st-root flex flex-col gap-2">
       ${STUDIO_ICON_DEFS}
       <!-- Studio Top Toolbar (Aero ribbon: icons are the primary language, labels secondary) -->
-      <div class="aero-bar p-1.5 flex flex-wrap items-stretch justify-between gap-y-1.5 text-xs">
+      <div class="aero-bar p-1.5 flex flex-wrap items-stretch justify-between gap-y-1.5 text-xs shrink-0">
         <div class="flex flex-wrap items-stretch gap-y-1.5">
           <div class="aero-group items-center gap-1.5">
             <div class="inline-flex rounded border border-[#8fb0d6] overflow-hidden self-center">
@@ -269,7 +270,7 @@ export function mountBloxStudioView(
             ${aeroBtn('id="st-focus"', 'focus', 'Focus', 'Focus camera on selection', 'F')}
           </div>
           <div class="aero-group items-center gap-2">
-            <label class="flex flex-col items-center gap-0.5 text-[10px] font-bold text-[#1d3554]" title="Grid snap for placing, moving and scaling">
+            <label class="flex flex-col items-center gap-0.5 text-rb-sm font-bold text-[#1d3554]" title="Grid snap for placing, moving and scaling">
               <span class="flex items-center gap-1"><span class="w-[18px] h-[18px] [&>svg]:w-full [&>svg]:h-full">${STUDIO_ICONS.snap}</span>
                 <select id="st-snap" class="aero-select">
                   <option value="0.5">0.5</option>
@@ -279,7 +280,7 @@ export function mountBloxStudioView(
                 </select></span>
               Snap
             </label>
-            <label class="flex flex-col items-center gap-0.5 text-[10px] font-bold text-[#1d3554]" title="Start from a template (replaces the world; Ctrl+Z to undo)">
+            <label class="flex flex-col items-center gap-0.5 text-rb-sm font-bold text-[#1d3554]" title="Start from a template (replaces the world; Ctrl+Z to undo)">
               <span class="flex items-center gap-1"><span class="w-[18px] h-[18px] [&>svg]:w-full [&>svg]:h-full">${STUDIO_ICONS.template}</span>
                 <select id="st-tpl" class="aero-select">
                   <option value="">…</option>
@@ -293,22 +294,27 @@ export function mountBloxStudioView(
           </div>
         </div>
 
-        <div class="aero-group">
-          <button id="st-export-json" type="button" class="rbx-btn-grey px-2 py-1 rounded text-[11px]" title="Export Place JSON backup">Export JSON</button>
-          <label class="rbx-btn-grey px-2 py-1 rounded text-[11px] cursor-pointer" title="Import Place JSON backup">Import JSON<input id="st-import-json" type="file" accept=".json,application/json" class="hidden" /></label>
-          ${aeroBtn('id="st-thumb"', 'thumb', 'Thumbnail', 'Capture the place thumbnail from this camera')}
-          ${aeroBtn('id="st-test"', 'play', 'Test', 'Test play this place', '', 'is-go')}
-          ${aeroBtn('id="st-publish"', isOffline ? 'save' : 'publish', isOffline ? 'Save' : 'Publish', isOffline ? 'Save Offline Place' : 'Publish Online')}
+        <div class="aero-group items-center gap-1.5">
+          <details id="st-file-menu" class="aero-menu relative">
+            <summary class="aero-btn" title="Export, import and thumbnail">${STUDIO_ICONS.template}<span class="inline-flex items-center">File${uiIcon('caret', 'w-3 h-3')}</span></summary>
+            <div class="aero-menu-list">
+              <button id="st-export-json" type="button" title="Download a JSON backup of this place">Export JSON</button>
+              <label title="Load a place from a JSON backup">Import JSON<input id="st-import-json" type="file" accept=".json,application/json" class="hidden" /></label>
+              <button id="st-thumb" type="button" title="Capture the place thumbnail from this camera">Capture Thumbnail</button>
+            </div>
+          </details>
+          ${aeroBtn('id="st-test"', 'play', 'Test', 'Test play this place', '', 'is-go is-cta')}
+          ${aeroBtn('id="st-publish"', isOffline ? 'save' : 'publish', isOffline ? 'Save' : 'Publish', isOffline ? 'Save Offline Place' : 'Publish Online', '', 'is-cta is-primary')}
         </div>
       </div>
 
       <!-- Main Studio Body -->
-      <div id="st-main-grid" class="grid grid-cols-1 lg:grid-cols-12 gap-3">
+      <div id="st-main-grid" class="grid grid-cols-1 lg:grid-cols-12 gap-2 lg:flex-1 lg:min-h-0 lg:grid-rows-[minmax(0,1fr)]">
         <!-- Left 2 Cols: Part Palette & BrickColor -->
-        <aside id="st-left-pane" class="lg:col-span-2 rbx-panel p-2.5 space-y-3 text-xs">
+        <aside id="st-left-pane" class="lg:col-span-2 rbx-panel p-2.5 space-y-3 text-xs lg:overflow-y-auto">
           <div>
             <div class="font-extrabold text-[#16202c] mb-1.5">Part Palette</div>
-            <div class="grid grid-cols-2 lg:grid-cols-1 gap-1 max-h-[300px] overflow-y-auto pr-0.5">
+            <div class="st-part-grid grid grid-cols-3 lg:grid-cols-2 gap-1">
               ${STUDIO_PARTS.map((p) => `
                 <button data-spart="${p.id}" type="button" title="${esc(p.label)}" class="aero-part ${p.id === 'brick' ? 'is-active' : ''}">${STUDIO_ICONS[p.id] || ''}<span class="truncate">${esc(p.label)}</span></button>
               `).join('')}
@@ -328,13 +334,13 @@ export function mountBloxStudioView(
         <!-- Center 3D Viewport -->
         <section id="st-3d-pane" class="lg:col-span-7 rbx-panel overflow-hidden flex flex-col">
           <div class="aero-hint text-white px-3 py-1.5 text-[11px] flex items-center justify-between gap-2">
-            <span class="flex items-center gap-2 min-w-0"><span id="st-drag" class="aero-chip hidden"></span><span id="st-hint" class="truncate"></span></span>
+            <span class="flex items-center gap-2 min-w-0"><span id="st-drag" class="aero-chip hidden"></span><span id="st-hint" class="line-clamp-2 leading-snug"></span></span>
             <span class="flex items-center gap-2 shrink-0">
               <span id="st-count" class="font-mono font-bold text-[#ffdf33] whitespace-nowrap">0 / 12,000 bricks</span>
               <button id="st-keys-btn" type="button" title="Keyboard & mouse shortcuts" class="w-6 h-6 rounded border border-white/25 bg-white/10 hover:bg-white/25 cursor-pointer [&>svg]:w-full [&>svg]:h-full p-0.5">${STUDIO_ICONS.keys}</button>
             </span>
           </div>
-          <div class="relative flex-1 min-h-[500px] bg-[#6eb2ee]">
+          <div class="relative flex-1 min-h-[500px] lg:min-h-0 bg-[#6eb2ee]">
             <canvas id="studio-3d-canvas" class="block w-full h-full cursor-crosshair"></canvas>
             <div id="st-keys" class="aero-keys hidden absolute top-2 right-2 p-3 text-[11px] text-white z-10 w-[250px]">
               <div class="font-extrabold mb-1.5 text-[#9fd4ff]">Shortcuts</div>
@@ -356,17 +362,17 @@ export function mountBloxStudioView(
         </section>
 
         <!-- Visual Block Scripting Pane -->
-        <section id="st-scripts-pane" class="hidden lg:col-span-12 rbx-panel overflow-hidden">
+        <section id="st-scripts-pane" class="hidden lg:col-span-12 rbx-panel overflow-hidden lg:overflow-y-auto">
           <div id="st-blocks-host" class="min-h-[520px]"></div>
         </section>
 
         <!-- Custom Audio / SFX Studio Pane -->
-        <section id="st-sfx-pane" class="hidden lg:col-span-12 rbx-panel overflow-hidden">
+        <section id="st-sfx-pane" class="hidden lg:col-span-12 rbx-panel overflow-hidden lg:overflow-y-auto">
           <div id="st-sfx-host" class="min-h-[540px]"></div>
         </section>
 
         <!-- Right 3 Cols: Selected Brick Inspector + Place Config -->
-        <aside id="st-right-pane" class="lg:col-span-3 rbx-panel p-3 space-y-3 text-xs">
+        <aside id="st-right-pane" class="lg:col-span-3 rbx-panel p-3 space-y-3 text-xs lg:overflow-y-auto">
           <div id="st-inspector" class="rbx-subpanel p-2.5 space-y-2">
             <div class="font-extrabold text-[#134a8a]">Selected Part</div>
             <div class="text-[11px] text-[#556375]">Click any brick to inspect, tag, or resize.</div>
@@ -507,7 +513,7 @@ export function mountBloxStudioView(
         <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer" title="Driveable VehicleSeat (WASD)">
           <input id="st-prop-seat" type="checkbox" ${b.flags & BF_SEAT ? 'checked' : ''} /> Seat
         </label>
-        <select id="st-prop-shape" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5 text-[10px] font-bold">
+        <select id="st-prop-shape" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5 text-rb-sm font-bold">
           <option value="0" ${(b.shape || 0) === 0 ? 'selected' : ''}>Box</option>
           <option value="1" ${b.shape === 1 ? 'selected' : ''}>Wedge</option>
           <option value="2" ${b.shape === 2 ? 'selected' : ''}>Cylinder</option>
@@ -517,11 +523,11 @@ export function mountBloxStudioView(
       </div>
       ${selCount >= 2 ? `
         <div class="grid grid-cols-2 gap-1 pt-1">
-          <button id="st-joint-weld" type="button" class="rbx-btn-blue py-1 rounded text-[10px] font-bold">Weld Selected (${selCount})</button>
-          <button id="st-joint-hinge" type="button" class="rbx-btn-grey py-1 rounded text-[10px] font-bold">Hinge Motor</button>
+          <button id="st-joint-weld" type="button" class="rbx-btn-blue py-1 rounded text-rb-sm font-bold">Weld Selected (${selCount})</button>
+          <button id="st-joint-hinge" type="button" class="rbx-btn-grey py-1 rounded text-rb-sm font-bold">Hinge Motor</button>
         </div>
       ` : ''}
-      <div class="text-[10px] text-[#556375]">Tip: Shift+Click 2 parts to Weld/Hinge · ${studio.joints.length} joint${studio.joints.length === 1 ? '' : 's'}</div>
+      <div class="text-rb-sm text-[#556375]">Tip: Shift+Click 2 parts to Weld/Hinge · ${studio.joints.length} joint${studio.joints.length === 1 ? '' : 's'}</div>
     `;
     inspectorEl.querySelector('#st-prop-anchored')?.addEventListener('change', (e) => {
       studio.setSelectedAnchored((e.target as HTMLInputElement).checked);
@@ -618,7 +624,7 @@ export function mountBloxStudioView(
       rightPane.classList.add('hidden');
       paneSfx.classList.add('hidden');
       paneScripts.classList.remove('hidden');
-      paneScripts.className = 'lg:col-span-12 rbx-panel overflow-hidden';
+      paneScripts.className = 'lg:col-span-12 rbx-panel overflow-hidden lg:overflow-y-auto';
       blockEditor?.render();
     } else if (viewMode === 'sfx') {
       leftPane.classList.add('hidden');
@@ -626,7 +632,7 @@ export function mountBloxStudioView(
       rightPane.classList.add('hidden');
       paneScripts.classList.add('hidden');
       paneSfx.classList.remove('hidden');
-      paneSfx.className = 'lg:col-span-12 rbx-panel overflow-hidden';
+      paneSfx.className = 'lg:col-span-12 rbx-panel overflow-hidden lg:overflow-y-auto';
     } else {
       leftPane.classList.add('hidden');
       rightPane.classList.add('hidden');
@@ -634,7 +640,7 @@ export function mountBloxStudioView(
       pane3d.classList.remove('hidden');
       pane3d.className = 'lg:col-span-6 rbx-panel overflow-hidden flex flex-col';
       paneScripts.classList.remove('hidden');
-      paneScripts.className = 'lg:col-span-6 rbx-panel overflow-hidden';
+      paneScripts.className = 'lg:col-span-6 rbx-panel overflow-hidden lg:overflow-y-auto';
       blockEditor?.render();
     }
     window.dispatchEvent(new Event('resize'));
@@ -712,6 +718,12 @@ export function mountBloxStudioView(
 
   container.querySelector('#st-focus')?.addEventListener('click', () => studio.focusSelected());
   container.querySelector('#st-rot')?.addEventListener('click', () => studio.rotateSelected());
+  // File menu: close after picking an item (deferred so the Import label still opens the file picker) or on outside click
+  const fileMenu = container.querySelector('#st-file-menu') as HTMLDetailsElement;
+  fileMenu.querySelector('.aero-menu-list')?.addEventListener('click', () => setTimeout(() => { fileMenu.open = false; }, 0));
+  const closeFileMenu = (e: PointerEvent) => { if (!fileMenu.contains(e.target as Node)) fileMenu.open = false; };
+  document.addEventListener('pointerdown', closeFileMenu);
+
   container.querySelector('#st-export-json')?.addEventListener('click', () => {
     const draft = getDraftPlace();
     const payload = {
@@ -888,6 +900,7 @@ export function mountBloxStudioView(
   return {
     studio,
     dispose: () => {
+      document.removeEventListener('pointerdown', closeFileMenu);
       sfxEditor.dispose();
       studio.dispose();
     },
@@ -919,7 +932,7 @@ export function mountTShirtMakerView(
 
   container.innerHTML = `
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-      <section class="lg:col-span-7 rbx-panel p-4 space-y-3">
+      <section class="lg:col-span-7 rbx-panel p-4 space-y-3 self-start">
         <div class="flex items-center justify-between">
           <div>
             <h1 class="text-lg font-extrabold text-[#16202c]">16×16 T-Shirt Designer</h1>
@@ -932,8 +945,8 @@ export function mountTShirtMakerView(
           <canvas id="tm-grid" width="320" height="320" class="w-[320px] h-[320px] border-2 border-[#134a8a] bg-white cursor-crosshair shrink-0" style="image-rendering:pixelated"></canvas>
           <div class="space-y-2.5 flex-1">
             <div class="text-xs font-extrabold text-[#16202c]">Palette (Click to Paint)</div>
-            <div class="grid grid-cols-6 gap-1.5">
-              <button data-tcol="0" type="button" title="Eraser (Transparent)" class="h-8 rounded-xs border-2 border-black/40 bg-white text-[10px] font-bold text-[#c4281c] cursor-pointer">CLR</button>
+            <div class="grid grid-cols-5 gap-1.5">
+              <button data-tcol="0" type="button" title="Eraser (Transparent)" class="h-8 rounded-xs border-2 border-black/40 bg-white text-rb-sm font-bold text-[#c4281c] cursor-pointer">CLR</button>
               ${BRICK_PALETTE.map((sw) => `
                 <button data-tcol="${sw.id + 1}" type="button" title="${esc(sw.name)}" style="background:${sw.hex}"
                   class="h-8 rounded-xs border cursor-pointer ${sw.id + 1 === activeColor ? 'border-2 border-black ring-2 ring-[#196ec7]' : 'border-black/25'}"></button>

@@ -14,6 +14,7 @@ import { AvatarViewport } from './avatarViewport';
 import { platformApi } from '../platform/api';
 import { store } from '../platform/store';
 import { drawPixels16 } from './studioViews';
+import { uiIcon } from './uiIcons';
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -241,11 +242,9 @@ export function renderCatalogBrowseView(
         </div>
       </div>
 
-      <div class="flex flex-wrap gap-1.5">
+      <div class="rbx-tab-strip">
         ${cats.map(([cid, label]) => `
-          <button data-ccat="${cid}" type="button" class="px-3 py-1 rounded text-xs font-bold border cursor-pointer ${
-            state.category === cid ? 'bg-[#196ec7] text-white border-[#0e4682]' : 'bg-white text-[#354354] border-[#bcc5d1] hover:bg-[#eef2f6]'
-          }">${label}</button>
+          <button data-ccat="${cid}" type="button" class="rbx-tab-btn ${state.category === cid ? 'rbx-tab-btn-active' : ''}">${label}</button>
         `).join('')}
       </div>
 
@@ -259,9 +258,9 @@ export function renderCatalogBrowseView(
                 <article class="rbx-card overflow-hidden flex flex-col cursor-pointer" data-open-item="${esc(item.key)}">
                   <div class="relative aspect-square bg-gradient-to-b from-[#98c8f2] to-[#d9ebfa] border-b border-[#c4ccd6] overflow-hidden">
                     <img src="${img}" alt="${esc(item.name)}" class="w-full h-full object-cover" />
-                    ${owned ? `<span class="absolute top-2 right-2 px-1.5 py-0.5 rounded-xs text-[10px] font-bold bg-[#1d8a34] text-white">Owned</span>` : ''}
-                    ${item.buxOnly ? `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-[10px] font-bold bg-[#2563eb] text-white">✦ SPECIAL</span>` : ''}
-                    ${item.kind === 'custom-tshirt' ? `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-[10px] font-bold bg-[#6b327c] text-white">Community</span>` : ''}
+                    ${owned ? `<span class="absolute top-2 right-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#1d8a34] text-white">Owned</span>` : ''}
+                    ${item.buxOnly ? `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#2563eb] text-white inline-flex items-center gap-1">${uiIcon('sparkle', 'w-3 h-3')}SPECIAL</span>` : ''}
+                    ${item.kind === 'custom-tshirt' ? `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#6b327c] text-white">Community</span>` : ''}
                   </div>
                   <div class="p-2.5 flex-1 flex flex-col justify-between gap-1">
                     <div>
@@ -322,6 +321,7 @@ export function mountCatalogItemDetailView(
 
   let tryOnMine = false;
   const owned = isItemOwned(item);
+  const moreItems = getAllCatalogItems().filter((x) => x.creator === item.creator && x.key !== item.key).slice(0, 6);
   const isOffline = platformApi.isOfflineMode();
 
   const getPreviewConfig = (): { cfg: AvatarConfig; px: number[] | null } => {
@@ -356,10 +356,10 @@ export function mountCatalogItemDetailView(
           ${item.customPixels ? `<div class="flex items-center gap-2 text-xs text-[#556375]"><span>16×16 Pixel Art Decal:</span><canvas id="cid-px" width="48" height="48" class="border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas></div>` : ''}
         </div>
 
-        <div class="lg:col-span-7 flex flex-col justify-between gap-4">
+        <div class="lg:col-span-7 flex flex-col gap-4">
           <div class="space-y-3">
             <div>
-              <span class="px-2 py-0.5 rounded-xs text-[10px] font-bold uppercase bg-[#e2e8f0] text-[#334155]">${esc(item.kind.replace('-', ' '))}</span>
+              <span class="px-2 py-0.5 rounded-xs text-rb-sm font-bold uppercase bg-[#e2e8f0] text-[#334155]">${esc(item.kind.replace('-', ' '))}</span>
               <h1 class="text-2xl font-extrabold text-[#16202c] mt-1">${esc(item.name)}</h1>
               <div class="text-xs text-[#556375] mt-0.5 flex items-center gap-1.5 flex-wrap">
                 <span>By <button id="cid-creator" type="button" class="text-[#196ec7] font-bold hover:underline cursor-pointer">${esc(item.creator)}</button></span>
@@ -402,8 +402,28 @@ export function mountCatalogItemDetailView(
           ` : `<div class="pt-3 border-t border-[#d0d7e0] text-xs text-[#556375]">Item purchases in Offline Sandbox save locally to your browser profile.</div>`}
         </div>
       </section>
+
+      ${moreItems.length ? `
+      <section class="rbx-panel overflow-hidden">
+        <div class="rbx-panel-header px-4 py-2 text-sm">More from ${esc(item.creator)}</div>
+        <div class="p-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+          ${moreItems.map((m) => `
+            <article class="rbx-card overflow-hidden cursor-pointer" data-open-item="${esc(m.key)}">
+              <div class="aspect-square bg-gradient-to-b from-[#98c8f2] to-[#d9ebfa] border-b border-[#c4ccd6]">
+                <img src="${renderAvatarPortrait(m.previewAvatar, m.kind === 'bundle' || m.kind === 'tshirt' || m.kind === 'custom-tshirt' ? 'full' : 'bust', m.customPixels)}" alt="${esc(m.name)}" class="w-full h-full object-cover" />
+              </div>
+              <div class="p-2">
+                <div class="text-xs font-extrabold text-[#143d70] truncate">${esc(m.name)}</div>
+                <div class="text-[11px] font-bold ${m.buxOnly ? 'text-[#2563eb]' : 'text-[#b45309]'}">${m.buxOnly ? `${m.priceBux} R$` : m.priceTix === 0 ? 'Free' : `${m.priceTix} Tix`}</div>
+              </div>
+            </article>`).join('')}
+        </div>
+      </section>` : ''}
     </div>
   `;
+  container.querySelectorAll<HTMLElement>('[data-open-item]').forEach((el) => {
+    el.addEventListener('click', () => cb.onOpenItem(el.dataset.openItem!));
+  });
 
   const canvas = container.querySelector('#cid-3d-canvas') as HTMLCanvasElement;
   const initPv = getPreviewConfig();

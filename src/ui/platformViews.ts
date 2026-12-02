@@ -10,6 +10,7 @@ import {
 } from '../platform/quests';
 import { renderAvatarPortrait } from '../engine/thumbnails';
 import type { SavedOutfitRecord } from '../../server/types';
+import { uiIcon } from './uiIcons';
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -36,17 +37,17 @@ export function renderDailyQuestsCardHtml(quests: DailyQuestState, streak: numbe
       <div class="rbx-subpanel px-2 py-1.5 space-y-1">
         <div class="flex items-center justify-between gap-2 text-[11px]">
           <span class="font-extrabold text-[#16202c] truncate" title="${esc(q.description)}">${esc(q.title)}</span>
-          <span class="font-mono text-[10px] font-bold text-[#134a8a] shrink-0">${cur}/${q.target}</span>
+          <span class="font-mono text-rb-sm font-bold text-[#134a8a] shrink-0">${cur}/${q.target}</span>
         </div>
         <div class="flex items-center gap-2">
           <div class="h-1 flex-1 bg-[#dbe2eb] rounded-full overflow-hidden">
             <div class="h-full ${done ? 'bg-[#16a34a]' : 'bg-[#196ec7]'}" style="width:${pct}%"></div>
           </div>
-          <span class="text-[9px] font-bold text-[#9a6700] shrink-0">+${q.rewardTix}T · +${q.rewardBux}R$</span>
+          <span class="text-rb-sm font-bold text-[#9a6700] shrink-0">+${q.rewardTix}T · +${q.rewardBux}R$</span>
           ${claimed
-            ? `<span class="px-1.5 py-0.5 rounded bg-[#dcfce7] text-[#15803d] text-[9px] font-extrabold shrink-0">&#10003;</span>`
+            ? `<span class="px-1.5 py-0.5 rounded bg-[#dcfce7] text-[#15803d] text-rb-sm font-extrabold shrink-0 inline-flex items-center" aria-label="Done">${uiIcon('check', 'w-3.5 h-3.5')}</span>`
             : done
-              ? `<button data-claim-quest="${q.id}" type="button" class="rbx-btn-play px-2 py-0.5 rounded text-[10px] shrink-0">Claim</button>`
+              ? `<button data-claim-quest="${q.id}" type="button" class="rbx-btn-play px-2 py-0.5 rounded text-rb-sm shrink-0">Claim</button>`
               : ``
           }
         </div>
@@ -59,10 +60,10 @@ export function renderDailyQuestsCardHtml(quests: DailyQuestState, streak: numbe
       <div class="rbx-panel-header px-3 py-1.5 flex items-center justify-between gap-1.5 text-xs">
         <span>Daily Quests</span>
         <div class="flex items-center gap-1.5">
-          <span class="px-1.5 py-0.5 rounded-full bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] text-[9px] font-extrabold">
-            &#128293; Day ${streak}
+          <span class="px-1.5 py-0.5 rounded-full bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] text-rb-sm font-extrabold">
+            ${uiIcon('flame', 'w-3.5 h-3.5')} Day ${streak}
           </span>
-          <button id="home-open-trade" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-[10px]">
+          <button id="home-open-trade" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-rb-sm">
             Trade
           </button>
         </div>
@@ -118,11 +119,11 @@ export function openTradeCurrencyModal(
           <div class="p-4 space-y-3 text-xs">
             <div class="grid grid-cols-2 gap-2.5">
               <div class="rbx-subpanel p-2.5 text-center">
-                <div class="text-[10px] font-bold uppercase text-[#556375]">Your Tix</div>
+                <div class="text-rb-sm font-bold uppercase text-[#556375]">Your Tix</div>
                 <div class="text-lg font-black text-[#9a6700] tabular-nums">${tix.toLocaleString()}</div>
               </div>
               <div class="rbx-subpanel p-2.5 text-center">
-                <div class="text-[10px] font-bold uppercase text-[#556375]">Your Roadbux</div>
+                <div class="text-rb-sm font-bold uppercase text-[#556375]">Your Roadbux</div>
                 <div class="text-lg font-black text-[#15803d] tabular-nums">R$ ${bux.toLocaleString()}</div>
               </div>
             </div>
@@ -203,8 +204,8 @@ export function renderSavedOutfitsPanelHtml(outfits: readonly SavedOutfitRecord[
                   <div class="font-bold text-[#16202c] truncate text-[11px]">${esc(o.name)}</div>
                 </div>
                 <div class="flex gap-1">
-                  <button data-wear-outfit="${esc(o.id)}" type="button" class="rbx-btn-play flex-1 py-0.5 rounded text-[10px]">Wear</button>
-                  <button data-del-outfit="${esc(o.id)}" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[10px] text-[#b91c1c]">&times;</button>
+                  <button data-wear-outfit="${esc(o.id)}" type="button" class="rbx-btn-play flex-1 py-0.5 rounded text-rb-sm">Wear</button>
+                  <button data-del-outfit="${esc(o.id)}" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-rb-sm text-[#b91c1c]">&times;</button>
                 </div>
               </div>
             `).join('')}
@@ -297,7 +298,7 @@ export async function renderMessagesView(
                         <div class="rbx-subpanel p-3 ${m.read ? '' : 'border-[#196ec7] bg-[#eff6ff]'} space-y-1.5" data-msg-row="${esc(m.id)}">
                           <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
                             <div class="flex items-center gap-2">
-                              ${!m.read ? `<span class="px-1.5 py-0.5 rounded bg-[#196ec7] text-white text-[10px] font-bold">NEW</span>` : ''}
+                              ${!m.read ? `<span class="px-1.5 py-0.5 rounded bg-[#196ec7] text-white text-rb-sm font-bold">NEW</span>` : ''}
                               <span class="font-extrabold text-[#16202c]">${esc(m.subject)}</span>
                               <span class="text-[#556375]">from <button data-open-user="${esc(m.fromUsername)}" type="button" class="font-bold text-[#196ec7] hover:underline cursor-pointer">${esc(m.fromUsername)}</button></span>
                             </div>
