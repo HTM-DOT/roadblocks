@@ -11,7 +11,7 @@ import {
   projectWorldToScreen,
   clamp,
 } from './math';
-import { SoundEngine } from './audio';
+import { getSoundEngine } from './audio';
 import {
   WorldState,
   stepWorld,
@@ -159,7 +159,7 @@ const PERF_CAP = 4096;
 
 export class BloxGameEngine {
   public readonly world = new WorldState();
-  public readonly sound = new SoundEngine();
+  public readonly sound = getSoundEngine();
   private readonly customSfxPlayer = new CustomSfxPlayer();
   public readonly bots = new BotController();
   public readonly batches = new RenderBatches();
@@ -1841,8 +1841,7 @@ export class BloxGameEngine {
     this.net.disconnectAll();
     this.renderer?.dispose();
     this.renderer = null;
-    this.sound.stopAllAmbient();
-    this.sound.dispose();
+    this.sound.stopAll();
     this.customSfxPlayer.dispose();
     this.world.physicsBackend?.dispose();
     this.world.physicsBackend = null;

@@ -3,14 +3,42 @@
 // jump whoosh, sword slash/lunge, rocket blast, brick clatter, reset "oof" thud,
 // round chime, bounce pad boing, tile crumble, proximity interact chime, and impact thud.
 
+import { schedulePatch, makeNoiseBuffer, type VoiceResources } from './audio/patchVoice';
+import type { SoundPatch } from './audio/patch';
+
+export type BusName = 'sfx' | 'ui' | 'music' | 'ambient';
+export const MAX_VOICES = 40;
+const BUS_NAMES: readonly BusName[] = ['sfx', 'ui', 'music', 'ambient'];
+
+export interface PlayPatchOpts {
+  bus?: BusName;
+  x?: number;
+  y?: number;
+  z?: number;
+  maxDist?: number;
+  key?: string;
+  cooldownMs?: number;
+  gain?: number;
+  pitchMul?: number;
+}
+
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private noiseBuf: AudioBuffer | null = null;
+  private buses: Record<BusName, GainNode> | null = null;
+  private busVolume: Record<BusName, number> = { sfx: 1, ui: 1, music: 1, ambient: 1 };
+  private res: VoiceResources | null = null;
   private muted = false;
   private volume = 0.8;
   private lastClatter = 0;
   private lastChimeMs = 0;
+
+  // Voice ring (preallocated): a slot is free once its end time has passed.
+  private voiceEnd = new Float64Array(MAX_VOICES);
+  private voiceStart = new Float64Array(MAX_VOICES);
+  private voiceGains: (GainNode | null)[] = new Array<GainNode | null>(MAX_VOICES).fill(null);
+  private cooldowns = new Map<string, number>();
 
   // 3D spatial listener state (updated each frame from active camera)
   private listenerX = 0;
@@ -18,21 +46,150 @@ export class SoundEngine {
   private listenerZ = 0;
   private listenerYaw = 0;
 
-  public unlock(): void {
-    if (!this.ctx) {
-      const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AC) return;
-      this.ctx = new AC();
-      this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = this.muted ? 0 : this.volume;
-      this.masterGain.connect(this.ctx.destination);
-      this.createNoiseBuffer();
+  /** Creates the shared context and bus graph on demand (does not resume it). */
+  public ensureContext(): AudioContext | null {
+    if (this.ctx) return this.ctx;
+    const w = (typeof window !== 'undefined' ? window : undefined) as
+      | (typeof globalThis & { webkitAudioContext?: typeof AudioContext })
+      | undefined;
+    const AC = w?.AudioContext || w?.webkitAudioContext;
+    if (!AC) return null;
+    const ctx = new AC();
+    this.ctx = ctx;
+
+    const limiter = ctx.createDynamicsCompressor();
+    limiter.threshold.value = -6;
+    limiter.knee.value = 0;
+    limiter.ratio.value = 20;
+    limiter.attack.value = 0.002;
+    limiter.release.value = 0.12;
+    limiter.connect(ctx.destination);
+
+    const master = ctx.createGain();
+    master.gain.value = this.muted ? 0 : this.volume;
+    master.connect(limiter);
+    this.masterGain = master;
+
+    const buses = {} as Record<BusName, GainNode>;
+    for (const name of BUS_NAMES) {
+      const g = ctx.createGain();
+      g.gain.value = this.busVolume[name];
+      g.connect(master);
+      buses[name] = g;
     }
-    if (this.ctx.state === 'suspended') {
-      this.ctx.resume().then(() => this.reconcileAmbient()).catch(() => {});
-    } else if (this.ctx.state === 'running') {
+    this.buses = buses;
+
+    const reverb = ctx.createConvolver();
+    reverb.buffer = this.makeImpulse(ctx, 1.6, 2.5);
+    const reverbReturn = ctx.createGain();
+    reverbReturn.gain.value = 0.35;
+    reverb.connect(reverbReturn);
+    reverbReturn.connect(master);
+
+    this.noiseBuf = makeNoiseBuffer(ctx);
+    this.res = { noise: this.noiseBuf, reverbIn: reverb, waves: new Map(), shapers: new Map() };
+    return ctx;
+  }
+
+  public unlock(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    if (ctx.state === 'suspended') {
+      ctx.resume().then(() => this.reconcileAmbient()).catch(() => {});
+    } else if (ctx.state === 'running') {
       this.reconcileAmbient();
     }
+  }
+
+  public getBus(name: BusName): AudioNode | null {
+    return this.buses ? this.buses[name] : null;
+  }
+
+  public getVoiceResources(): VoiceResources | null {
+    return this.res;
+  }
+
+  public setBusVolume(name: BusName, v: number): void {
+    this.busVolume[name] = Math.max(0, Math.min(1, v));
+    if (this.buses) this.buses[name].gain.value = this.busVolume[name];
+  }
+
+  public getBusVolume(name: BusName): number {
+    return this.busVolume[name];
+  }
+
+  public activeVoiceCount(): number {
+    if (!this.ctx) return 0;
+    const now = this.ctx.currentTime;
+    let n = 0;
+    for (let i = 0; i < MAX_VOICES; i++) if (this.voiceEnd[i] > now) n++;
+    return n;
+  }
+
+  /** Plays a patch; returns its scheduled duration, or 0 when skipped (muted, locked, culled, cooling down). */
+  public playPatch(patch: SoundPatch, opts: PlayPatchOpts = {}): number {
+    const ctx = this.ready();
+    if (!ctx || !this.buses || !this.res) return 0;
+    const now = ctx.currentTime;
+    if (opts.key && opts.cooldownMs) {
+      const last = this.cooldowns.get(opts.key);
+      if (last !== undefined && (now - last) * 1000 < opts.cooldownMs) return 0;
+    }
+    const bus = this.buses[opts.bus ?? 'sfx'];
+    const out = opts.x === undefined || opts.y === undefined || opts.z === undefined
+      ? bus
+      : this.spatialOut(ctx, bus, opts.x, opts.y, opts.z, opts.maxDist ?? 115, patch.duration + 0.6);
+    if (!out) return 0;
+    if (opts.key && opts.cooldownMs) this.cooldowns.set(opts.key, now);
+
+    const slot = this.claimVoice(now);
+    const { end, voiceGain } = schedulePatch(ctx, out, patch, now + 0.005, { gain: opts.gain, pitchMul: opts.pitchMul }, this.res);
+    this.voiceStart[slot] = now;
+    this.voiceEnd[slot] = end;
+    this.voiceGains[slot] = voiceGain;
+    return end - now;
+  }
+
+  /** Stops every voice and ambient layer but keeps the shared context alive. */
+  public stopAll(): void {
+    if (this.ctx) {
+      const now = this.ctx.currentTime;
+      for (let i = 0; i < MAX_VOICES; i++) {
+        const g = this.voiceGains[i];
+        if (g && this.voiceEnd[i] > now) this.fadeOut(g, now);
+        this.voiceGains[i] = null;
+        this.voiceEnd[i] = 0;
+      }
+    }
+    this.cooldowns.clear();
+    this.stopAllAmbient();
+  }
+
+  private claimVoice(now: number): number {
+    let oldest = 0;
+    for (let i = 0; i < MAX_VOICES; i++) {
+      if (this.voiceEnd[i] <= now) return i;
+      if (this.voiceStart[i] < this.voiceStart[oldest]) oldest = i;
+    }
+    const g = this.voiceGains[oldest];
+    if (g) this.fadeOut(g, now);
+    return oldest;
+  }
+
+  private fadeOut(g: GainNode, now: number): void {
+    g.gain.cancelScheduledValues(now);
+    g.gain.setValueAtTime(g.gain.value, now);
+    g.gain.linearRampToValueAtTime(0.0001, now + 0.015);
+  }
+
+  private makeImpulse(ctx: AudioContext, seconds: number, decay: number): AudioBuffer {
+    const len = Math.max(1, Math.floor(ctx.sampleRate * seconds));
+    const buf = ctx.createBuffer(2, len, ctx.sampleRate);
+    for (let c = 0; c < 2; c++) {
+      const d = buf.getChannelData(c);
+      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+    }
+    return buf;
   }
 
   public setMuted(m: boolean): void {
@@ -76,19 +233,9 @@ export class SoundEngine {
       this.ctx = null;
       this.masterGain = null;
       this.noiseBuf = null;
+      this.buses = null;
+      this.res = null;
     }
-  }
-
-  private createNoiseBuffer(): void {
-    if (!this.ctx) return;
-    const sampleRate = this.ctx.sampleRate;
-    const len = sampleRate;
-    const buf = this.ctx.createBuffer(1, len, sampleRate);
-    const data = buf.getChannelData(0);
-    for (let i = 0; i < len; i++) {
-      data[i] = Math.random() * 2 - 1;
-    }
-    this.noiseBuf = buf;
   }
 
   private ready(): AudioContext | null {
@@ -110,10 +257,12 @@ export class SoundEngine {
     maxDist = 115,
     durationSec = 0.7
   ): AudioNode | null {
-    if (!this.masterGain) return null;
-    if (x === undefined || y === undefined || z === undefined) {
-      return this.masterGain;
-    }
+    if (!this.buses) return null;
+    if (x === undefined || y === undefined || z === undefined) return this.buses.sfx;
+    return this.spatialOut(ctx, this.buses.sfx, x, y, z, maxDist, durationSec);
+  }
+
+  private spatialOut(ctx: AudioContext, dest: AudioNode, x: number, y: number, z: number, maxDist: number, durationSec: number): AudioNode | null {
     const dx = x - this.listenerX;
     const dy = y - this.listenerY;
     const dz = z - this.listenerZ;
@@ -141,7 +290,7 @@ export class SoundEngine {
       panner.pan.value = pan;
       panner.connect(spatialGain);
     }
-    spatialGain.connect(this.masterGain);
+    spatialGain.connect(dest);
 
     const cleanupMs = Math.max(120, Math.ceil((durationSec + 0.08) * 1000));
     setTimeout(() => {
@@ -396,7 +545,7 @@ export class SoundEngine {
 
   public playRoundChime(): void {
     const ctx = this.ready();
-    if (!ctx || !this.masterGain) return;
+    if (!ctx || !this.buses) return;
     const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     if (nowMs - this.lastChimeMs < 250) return;
     this.lastChimeMs = nowMs;
@@ -411,7 +560,7 @@ export class SoundEngine {
       g.gain.setValueAtTime(0.13, t);
       g.gain.exponentialRampToValueAtTime(0.001, t + 0.30);
       osc.connect(g);
-      g.connect(this.masterGain!);
+      g.connect(this.buses!.sfx);
       osc.start(t);
       osc.stop(t + 0.32);
     });
@@ -565,7 +714,7 @@ export class SoundEngine {
       }
       src.connect(filter);
       filter.connect(gain);
-      gain.connect(this.masterGain || ctx.destination);
+      gain.connect(this.buses ? this.buses.ambient : ctx.destination);
       src.start(now);
       entry = { src, gain, filter };
       this.ambientNodes.set(kind, entry);
@@ -588,4 +737,12 @@ export class SoundEngine {
       this.setAmbientLayer(k as 'wind' | 'rain' | 'water' | 'neon' | 'cave', 0, 0.15);
     }
   }
+}
+
+let sharedEngine: SoundEngine | null = null;
+
+/** The app-wide engine: one AudioContext for game, Studio and portal. */
+export function getSoundEngine(): SoundEngine {
+  if (!sharedEngine) sharedEngine = new SoundEngine();
+  return sharedEngine;
 }

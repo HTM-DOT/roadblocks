@@ -10,7 +10,8 @@ import {
   type ToneLayer,
 } from './patch';
 import { schedulePatch, type VoiceResources } from './patchVoice';
-import { FakeAudioContext, type FakeNode } from './fakeAudioContext';
+import { FakeAudioContext, installFakeAudio, type FakeNode, type FakeParam } from './fakeAudioContext';
+import { SoundEngine, MAX_VOICES } from '../audio';
 
 // --- Task 1: patch format ---
 
@@ -141,3 +142,73 @@ test('rollVariation stays in range and reuses the out object', () => {
     assert.ok(out.timeOffset >= 0 && out.timeOffset <= 0.01);
   }
 });
+
+// --- Task 3: shared SoundEngine ---
+
+function withEngine(fn: (engine: SoundEngine, contexts: FakeAudioContext[]) => void): void {
+  const fake = installFakeAudio();
+  try {
+    fn(new SoundEngine(), fake.contexts);
+  } finally {
+    fake.restore();
+  }
+}
+const simplePatch = () => sanitizePatch({ duration: 0.3, layers: [{ kind: 'tone', wave: 'sine', baseFreq: 440, gain: 0.5 }] });
+
+test('noop before unlock', () => withEngine((engine, contexts) => {
+  assert.equal(engine.playPatch(simplePatch()), 0);
+  assert.equal(contexts.length, 0);
+  engine.setAmbientLayer('wind', 0.3);
+  engine.unlock();
+  const ctx = contexts[0];
+  const ambientBus = engine.getBus('ambient');
+  assert.ok(ambientBus);
+  assert.ok(ctx.counts.createBufferSource >= 1);
+  assert.equal(ctx.connectedTo(ambientBus).length, 1, 'ambient layer feeds the ambient bus');
+}));
+
+test('one context, buses through a limiter', () => withEngine((engine, contexts) => {
+  engine.unlock();
+  assert.equal(contexts.length, 1);
+  assert.equal(contexts[0].counts.createDynamicsCompressor, 1);
+  assert.equal(contexts[0].counts.createConvolver, 1);
+  for (const b of ['sfx', 'ui', 'music', 'ambient'] as const) assert.ok(engine.getBus(b), b);
+}));
+
+test('voice cap steals oldest', () => withEngine((engine, contexts) => {
+  engine.unlock();
+  const sfx = engine.getBus('sfx');
+  for (let i = 0; i < 100; i++) engine.playPatch(simplePatch());
+  assert.ok(engine.activeVoiceCount() <= MAX_VOICES);
+  const first = contexts[0].connectedTo(sfx)[0];
+  const ramps = (first.gain as FakeParam).ramps;
+  assert.ok(ramps.some((r) => r === 'lin:0.0001'), `first voice faded out: ${ramps.join(' ')}`);
+}));
+
+test('cooldown per key', () => withEngine((engine) => {
+  engine.unlock();
+  assert.ok(engine.playPatch(simplePatch(), { key: 'clatter', cooldownMs: 50 }) > 0);
+  assert.equal(engine.playPatch(simplePatch(), { key: 'clatter', cooldownMs: 50 }), 0);
+}));
+
+test('spatial culling', () => withEngine((engine, contexts) => {
+  engine.unlock();
+  engine.setListener(0, 0, 0, 0);
+  const before = contexts[0].counts.createOscillator || 0;
+  assert.equal(engine.playPatch(simplePatch(), { x: 500, y: 0, z: 0, maxDist: 100 }), 0);
+  assert.equal(contexts[0].counts.createOscillator || 0, before);
+}));
+
+test('stopAll keeps context usable', () => withEngine((engine, contexts) => {
+  engine.unlock();
+  engine.setAmbientLayer('rain', 0.2);
+  engine.stopAll();
+  assert.equal(contexts[0].closed, false);
+  assert.ok(engine.playPatch(simplePatch()) > 0);
+}));
+
+test('mute skips scheduling', () => withEngine((engine) => {
+  engine.unlock();
+  engine.setMuted(true);
+  assert.equal(engine.playPatch(simplePatch()), 0);
+}));
