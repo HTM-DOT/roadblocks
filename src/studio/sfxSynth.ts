@@ -5,8 +5,8 @@
 
 import type { CustomSfxAsset, CustomSfxNote } from '../../server/types';
 
-export const WAVE_SAMPLES = 64;
-export const CURVE_POINTS = 32;
+import { WAVE_SAMPLES, CURVE_POINTS } from '../engine/audio/patch';
+export { WAVE_SAMPLES, CURVE_POINTS };
 export const MAX_MIDI_NOTES = 800;
 
 export function midiNoteToFreq(note: number): number {
