@@ -1,5 +1,33 @@
 @import "tailwindcss";
 
+/* Roadblocks design tokens: also generate utilities (bg-rb-surface, text-rb-text-3, rounded-rb, text-rb-sm...) */
+@theme {
+  --color-rb-brand: #cc2419;
+  --color-rb-blue: #196ec7;
+  --color-rb-blue-dark: #134a8a;
+  --color-rb-navy: #0c315e;
+  --color-rb-bg: #e3e6ea;
+  --color-rb-surface: #ffffff;
+  --color-rb-surface-2: #f3f5f8;
+  --color-rb-border: #b8c1cd;
+  --color-rb-border-soft: #c9d1dc;
+  --color-rb-text: #1d2430;
+  --color-rb-text-2: #465466;
+  --color-rb-text-3: #556375;
+  --color-rb-success: #18772c;
+  --color-rb-warning: #b45309;
+  --color-rb-danger: #b8251a;
+  --color-rb-tix: #ffdf33;
+  --color-rb-bux: #5ee872;
+  --radius-rb: 3px;
+  --radius-rb-lg: 6px;
+  --text-rb-sm: 11px;
+  --text-rb-base: 13px;
+  --text-rb-md: 15px;
+  --text-rb-lg: 18px;
+  --text-rb-xl: 24px;
+}
+
 @layer base {
   html, body {
     width: 100%;
@@ -20,8 +48,8 @@
   body[data-mode="portal"] {
     overflow-y: auto;
     overflow-x: hidden;
-    background: #e3e6ea;
-    color: #1d2430;
+    background: var(--color-rb-bg);
+    color: var(--color-rb-text);
   }
 }
 
@@ -44,7 +72,7 @@
   color: #e6f0ff;
   font-size: 13px;
   font-weight: 700;
-  padding: 6px 12px;
+  padding: 6px 10px;
   border-radius: 3px;
   border: 1px solid transparent;
   transition: background 100ms ease, color 100ms ease;
@@ -78,27 +106,27 @@
 
 .rbx-panel {
   background: #ffffff;
-  border: 1px solid #b6bec9;
+  border: 1px solid var(--color-rb-border);
   border-radius: 3px;
   box-shadow: inset 0 1px 0 #ffffff, 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
 .rbx-panel-header {
   background: linear-gradient(180deg, #f7f9fb 0%, #e4e9ef 100%);
-  border-bottom: 1px solid #c3cbd6;
+  border-bottom: 1px solid var(--color-rb-border-soft);
   color: #1f2b3a;
   font-weight: 700;
 }
 
 .rbx-subpanel {
-  background: #f3f5f8;
-  border: 1px solid #c9d1dc;
+  background: var(--color-rb-surface-2);
+  border: 1px solid var(--color-rb-border-soft);
   border-radius: 3px;
 }
 
 .rbx-card {
   background: #ffffff;
-  border: 1px solid #b8c1cd;
+  border: 1px solid var(--color-rb-border);
   border-radius: 3px;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.07);
   transition: transform 110ms ease, box-shadow 110ms ease, border-color 110ms ease;
@@ -111,7 +139,7 @@
 }
 
 .rbx-btn-play {
-  background: linear-gradient(180deg, #43c859 0%, #249a3a 55%, #1c822f 100%);
+  background: linear-gradient(180deg, #2ba543 0%, #1e8a33 55%, #176f29 100%); /* darker top: white text >= 4.5:1 mid-button */
   border: 1px solid #136122;
   color: #ffffff;
   font-weight: 800;
@@ -136,7 +164,7 @@
 .rbx-btn-amber:hover { filter: brightness(1.07); }
 
 .rbx-btn-blue, .rb-btn-blue {
-  background: linear-gradient(180deg, #3594f2 0%, #196ec7 55%, #135ca8 100%);
+  background: linear-gradient(180deg, #2580d8 0%, #1866b8 55%, #12539a 100%);
   border: 1px solid #0d4480;
   color: #ffffff;
   font-weight: 700;
@@ -148,12 +176,12 @@
 
 .rb-btn { border-radius: 3px; font-weight: 700; cursor: pointer; }
 .rb-btn-sm { padding: 4px 8px; font-size: 11px; }
-.rb-input { background: #ffffff; border: 1px solid #aeb7c4; border-radius: 3px; padding: 3px 6px; font-size: 12px; color: #16202c; }
-.rb-muted { color: #556375; }
+.rb-input { background: #ffffff; border: 1px solid var(--color-rb-border); border-radius: 3px; padding: 3px 6px; font-size: 12px; color: #16202c; }
+.rb-muted { color: var(--color-rb-text-3); }
 
 .rbx-btn-grey {
   background: linear-gradient(180deg, #fafbfc 0%, #e1e6ec 100%);
-  border: 1px solid #aeb7c4;
+  border: 1px solid var(--color-rb-border);
   color: #243040;
   font-weight: 700;
   box-shadow: inset 0 1px 0 #ffffff;
@@ -174,13 +202,13 @@
   padding: 8px 16px;
   font-size: 13px;
   font-weight: 700;
-  color: #465466;
+  color: var(--color-rb-text-2);
   border-bottom: 3px solid transparent;
   cursor: pointer;
 }
 .rbx-tab-btn-active {
   color: #135ca8;
-  border-bottom-color: #196ec7;
+  border-bottom-color: var(--color-rb-blue);
   background: #ffffff;
 }
 
@@ -208,7 +236,7 @@
 
 .rb-blocks-sidebar {
   background: #eef2f6;
-  border-right: 1px solid #c3cbd6;
+  border-right: 1px solid var(--color-rb-border-soft);
   padding: 8px;
   display: flex;
   flex-direction: column;
@@ -220,7 +248,7 @@
   font-weight: 800;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: #334155;
+  color: var(--color-rb-text-2);
 }
 
 .rb-blocks-script-list {
@@ -237,14 +265,14 @@
   gap: 5px;
   padding: 4px 6px;
   border-radius: 3px;
-  border: 1px solid #cbd5e1;
+  border: 1px solid var(--color-rb-border-soft);
   background: #ffffff;
   cursor: pointer;
   font-size: 11px;
   font-weight: 700;
 }
 .rb-blocks-script-item.active {
-  border-color: #196ec7;
+  border-color: var(--color-rb-blue);
   background: #dbeafe;
   color: #1e3a8a;
 }
@@ -252,7 +280,7 @@
 .rb-blocks-mini-x {
   background: transparent;
   border: none;
-  color: #64748b;
+  color: var(--color-rb-text-3);
   font-weight: 800;
   cursor: pointer;
   padding: 0 3px;
@@ -274,7 +302,7 @@
   background: transparent;
   font-size: 11px;
   font-weight: 700;
-  color: #334155;
+  color: var(--color-rb-text-2);
   text-align: left;
   cursor: pointer;
 }
@@ -289,7 +317,7 @@
 
 .rb-blocks-palette {
   background: #f1f5f9;
-  border-right: 1px solid #c3cbd6;
+  border-right: 1px solid var(--color-rb-border-soft);
   padding: 8px;
   display: flex;
   flex-direction: column;
@@ -320,7 +348,7 @@
   flex-direction: column;
   gap: 10px;
   background-color: #f8fafc;
-  background-image: radial-gradient(#cbd5e1 1px, transparent 1px);
+  background-image: radial-gradient(var(--color-rb-border-soft) 1px, transparent 1px);
   background-size: 16px 16px;
   min-height: 520px;
   overflow-y: auto;
@@ -334,7 +362,7 @@
   justify-content: space-between;
   gap: 8px;
   background: #ffffff;
-  border: 1px solid #cbd5e1;
+  border: 1px solid var(--color-rb-border-soft);
   border-radius: 4px;
   padding: 6px 10px;
 }
@@ -345,9 +373,9 @@
   max-width: 380px;
   padding: 20px;
   background: #ffffff;
-  border: 1px solid #cbd5e1;
+  border: 1px solid var(--color-rb-border-soft);
   border-radius: 6px;
-  color: #475569;
+  color: var(--color-rb-text-3);
 }
 
 .rb-blocks-stacks {
@@ -358,7 +386,7 @@
 
 .rb-block-stack {
   background: rgba(255, 255, 255, 0.72);
-  border: 1px solid #cbd5e1;
+  border: 1px solid var(--color-rb-border-soft);
   border-radius: 6px;
   padding: 8px;
 }
@@ -440,7 +468,7 @@
 
 .rb-block-drop-hint {
   font-size: 10px;
-  color: #64748b;
+  color: var(--color-rb-text-3);
   font-style: italic;
   padding: 3px 6px;
 }

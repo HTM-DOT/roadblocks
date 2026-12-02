@@ -390,47 +390,48 @@ export class BloxPortalApp {
       <div class="max-w-[1180px] mx-auto px-4 h-12 flex items-center justify-between gap-2">
         <div class="flex items-center gap-2 min-w-0">
           <button id="nav-brand" type="button" class="flex items-center cursor-pointer shrink-0">
-            <span class="inline-flex items-center justify-center bg-[#cc2419] border border-[#12161c] rounded-xs px-2 py-0.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.4)]">
-              <span class="font-black text-white text-sm tracking-wider">ROADBLOCKS</span>
+            <span class="inline-flex items-center justify-center bg-[#cc2419] border border-[#12161c] rounded-xs px-1.5 sm:px-2 py-0.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.4)]">
+              <span class="font-black text-white text-xs sm:text-sm tracking-wider">ROADBLOCKS</span>
             </span>
           </button>
-          <button id="nav-mobile-toggle" type="button" aria-label="Menu" class="md:hidden bg-white/15 hover:bg-white/25 border border-white/25 rounded px-2 py-1 text-white text-xs font-black cursor-pointer">&#9776;</button>
-          <nav class="hidden md:flex items-center gap-0.5 overflow-x-auto">
+          <button id="nav-mobile-toggle" type="button" aria-label="Menu" class="xl:hidden bg-white/15 hover:bg-white/25 border border-white/25 rounded px-2 py-1 text-white text-xs font-black cursor-pointer">&#9776;</button>
+          <nav class="hidden xl:flex items-center gap-0.5">
             ${navBtn('home', 'Home')}
             ${navBtn('games', 'Games')}
-            ${navBtn('catalog', isOffline ? 'Catalog (Local)' : 'Catalog')}
-            ${navBtn('create', isOffline ? 'Create (Local)' : 'Create')}
+            ${navBtn('catalog', 'Catalog')}
+            ${navBtn('create', 'Create')}
             ${!isOffline ? navBtn('people', 'People', pendingFr) : ''}
             ${navBtn('leaderboards', 'Ranks')}
             ${navBtn('avatar', 'Avatar')}
-            ${navBtn('servers', isOffline ? 'LAN / Local' : 'Servers')}
+            ${navBtn('servers', isOffline ? 'LAN' : 'Servers')}
           </nav>
-          <div class="relative hidden lg:block ml-1">
+          <button id="nav-search-toggle" type="button" aria-label="Search" title="Search" class="hidden xl:inline-flex 2xl:hidden bg-white/15 hover:bg-white/25 border border-white/25 rounded px-2 py-1 text-white text-xs cursor-pointer">&#128269;</button>
+          <div class="relative hidden 2xl:block ml-1">
             <input id="nav-global-search" type="search" placeholder="Search places, items, players..."
-              class="w-44 xl:w-52 bg-black/25 border border-white/25 rounded px-2.5 py-1 text-[11px] text-white placeholder-white/65 outline-none focus:bg-black/40 focus:border-[#7dd3fc]" />
+              class="w-52 bg-black/25 border border-white/25 rounded px-2.5 py-1 text-[11px] text-white placeholder-white/65 outline-none focus:bg-black/40 focus:border-[#7dd3fc]" />
             <div id="nav-search-results" class="hidden absolute left-0 top-full mt-1 w-72 bg-white text-[#16202c] border-2 border-[#134a8a] rounded shadow-2xl z-50 max-h-80 overflow-y-auto text-xs"></div>
           </div>
         </div>
 
         <div class="flex items-center gap-1.5 shrink-0">
           ${isOffline
-            ? `<span id="nav-mode-badge" class="hidden md:inline-flex items-center gap-1.5 bg-[#451a03] border border-[#f59e0b] rounded-full px-2.5 py-0.5 text-[10px] font-extrabold text-[#fde68a]">
+            ? `<span id="nav-mode-badge" class="hidden 2xl:inline-flex items-center gap-1.5 bg-[#451a03] border border-[#f59e0b] rounded-full px-2.5 py-0.5 text-[10px] font-extrabold text-[#fde68a]">
                  <span class="w-2 h-2 rounded-full bg-[#f59e0b]"></span>OFFLINE SANDBOX
                </span>
-               <button id="nav-go-online" type="button" class="rbx-btn-blue px-2.5 py-1 rounded text-[11px]">Go Online</button>`
+               <button id="nav-go-online" type="button" class="js-go-online hidden sm:inline-block rbx-btn-blue px-2.5 py-1 rounded text-[11px]">Go Online</button>`
             : `<button id="nav-conn-pill" type="button" title="Mode & Server Settings"
                  class="hidden md:inline-flex items-center gap-1.5 bg-[#0b2a52] hover:bg-[#0e3568] border border-white/25 rounded-full px-2.5 py-0.5 text-[10px] font-extrabold text-emerald-300 cursor-pointer">
                  <span class="w-2 h-2 rounded-full ${platformApi.mode === 'online' ? 'bg-[#2ecc40]' : 'bg-[#38bdf8] animate-pulse'}"></span>
-                 <span>${platformApi.mode === 'online' ? 'ONLINE' : 'CONNECTING'}</span>
+                 <span class="hidden 2xl:inline">${platformApi.mode === 'online' ? 'ONLINE' : 'CONNECTING'}</span>
                </button>
-               <button id="nav-switch-mode" type="button" class="bg-white/15 hover:bg-white/25 border border-white/25 text-white px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer">Switch Mode</button>`
+               <button id="nav-switch-mode" type="button" class="js-switch-mode hidden 2xl:inline-block bg-white/15 hover:bg-white/25 border border-white/25 text-white px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer">Switch Mode</button>`
           }
 
           ${!isOffline && user ? `
-            <button id="nav-msg-btn" type="button" title="Private Messages" class="relative ${pillBg} hover:bg-[#11407a] border border-white/20 rounded px-2 py-1 text-xs text-white cursor-pointer">
+            <button id="nav-msg-btn" type="button" title="Private Messages" class="hidden sm:inline-block relative ${pillBg} hover:bg-[#11407a] border border-white/20 rounded px-2 py-1 text-xs text-white cursor-pointer">
               &#9993;${unreadMsg > 0 ? `<span class="ml-1 px-1 rounded-full bg-[#e03a2a] text-[10px] font-bold">${unreadMsg}</span>` : ''}
             </button>
-            <button id="nav-ntf-btn" type="button" title="Notifications" class="relative ${pillBg} hover:bg-[#11407a] border border-white/20 rounded px-2 py-1 text-xs text-white cursor-pointer">
+            <button id="nav-ntf-btn" type="button" title="Notifications" class="hidden sm:inline-block relative ${pillBg} hover:bg-[#11407a] border border-white/20 rounded px-2 py-1 text-xs text-white cursor-pointer">
               &#128276;${unreadNtf > 0 ? `<span class="ml-1 px-1 rounded-full bg-[#e03a2a] text-[10px] font-bold">${unreadNtf}</span>` : ''}
             </button>
           ` : ''}
@@ -444,48 +445,56 @@ export class BloxPortalApp {
           ${isOffline
             ? `<div class="flex items-center gap-1.5 ${pillBg} border border-white/20 rounded pl-1 pr-2 py-0.5">
                  <img id="nav-headshot" src="${headshot}" alt="Avatar" class="w-7 h-7 rounded-xs bg-[#8ec2f0] border border-white/30 object-cover cursor-pointer" />
-                 <span class="text-xs font-bold text-amber-200 max-w-[110px] truncate">${esc(uname)}</span>
+                 <span class="hidden sm:inline text-xs font-bold text-amber-200 max-w-[110px] truncate">${esc(uname)}</span>
                </div>`
             : user
               ? `<div class="flex items-center gap-1.5 ${pillBg} border border-white/20 rounded pl-1 pr-2 py-0.5">
                    <img id="nav-headshot" src="${headshot}" alt="Avatar" class="w-7 h-7 rounded-xs bg-[#8ec2f0] border border-white/30 object-cover cursor-pointer" />
-                   <button id="nav-user-link" type="button" class="text-xs font-bold text-white hover:underline cursor-pointer max-w-[96px] truncate">${esc(user.username)}</button>
-                   <button id="nav-logout" type="button" class="text-[10px] font-bold text-white bg-white/15 hover:bg-white/25 px-1.5 py-0.5 rounded-xs ml-1 cursor-pointer">Log Out</button>
+                   <button id="nav-user-link" type="button" class="hidden sm:inline-block text-xs font-bold text-white hover:underline cursor-pointer max-w-[96px] truncate">${esc(user.username)}</button>
+                   <button id="nav-logout" type="button" class="js-logout hidden sm:inline-block text-[10px] font-bold text-white bg-white/15 hover:bg-white/25 px-1.5 py-0.5 rounded-xs ml-1 cursor-pointer">Log Out</button>
                  </div>`
               : `<div class="flex items-center gap-1.5">
                    <span class="hidden sm:inline text-[11px] text-blue-100 font-bold">${esc(uname)}</span>
-                   <button id="nav-auth-btn" type="button" class="rbx-btn-play px-3 py-1 rounded text-xs">Sign In / Sign Up</button>
+                   <button id="nav-auth-btn" type="button" class="rbx-btn-play px-3 py-1 rounded text-xs">Sign In<span class="hidden sm:inline"> / Sign Up</span></button>
                  </div>`
           }
         </div>
       </div>
       ${this.mobileMenuOpen ? `
-        <div id="nav-mobile-drawer" class="md:hidden bg-[#0f294a] border-t border-white/15 px-4 py-2.5 space-y-2 text-xs">
+        <div id="nav-mobile-drawer" class="2xl:hidden bg-[#0f294a] border-t border-white/15 px-4 py-2.5 space-y-2 text-xs">
           <div class="relative">
             <input id="nav-mobile-search" type="search" placeholder="Search places, items, players..."
               class="w-full bg-black/30 border border-white/25 rounded px-2.5 py-1.5 text-xs text-white placeholder-white/65 outline-none focus:border-[#7dd3fc]" />
             <div id="nav-mobile-search-results" class="hidden mt-1 w-full bg-white text-[#16202c] border-2 border-[#134a8a] rounded shadow-xl max-h-64 overflow-y-auto text-xs"></div>
           </div>
-          <div class="flex flex-wrap gap-1.5">
+          <div class="flex flex-wrap gap-1.5 2xl:hidden">
+            ${isOffline
+              ? `<button type="button" class="js-go-online sm:hidden rbx-btn-blue px-2.5 py-1 rounded text-[11px]">Go Online</button>`
+              : `<button type="button" class="js-switch-mode rbx-nav-tab">Switch Mode</button>`}
+            ${!isOffline && user ? `<button type="button" class="js-ntf sm:hidden rbx-nav-tab">Notifications${unreadNtf > 0 ? ` (${unreadNtf})` : ''}</button>
+            <button type="button" class="js-logout sm:hidden rbx-nav-tab">Log Out</button>` : ''}
+          </div>
+          <div class="flex flex-wrap gap-1.5 xl:hidden">
             ${navBtn('home', 'Home')}
             ${navBtn('games', 'Games')}
-            ${navBtn('catalog', isOffline ? 'Catalog (Local)' : 'Catalog')}
-            ${navBtn('create', isOffline ? 'Create (Local)' : 'Create')}
+            ${navBtn('catalog', 'Catalog')}
+            ${navBtn('create', 'Create')}
             ${!isOffline ? navBtn('people', 'People', pendingFr) : ''}
             ${!isOffline && user ? navBtn('messages', 'Messages', unreadMsg) : ''}
             ${navBtn('leaderboards', 'Ranks')}
             ${navBtn('avatar', 'Avatar')}
-            ${navBtn('servers', isOffline ? 'LAN / Local' : 'Servers')}
+            ${navBtn('servers', isOffline ? 'LAN' : 'Servers')}
           </div>
         </div>
       ` : ''}
     `;
 
     this.topbarEl.querySelector('#nav-brand')?.addEventListener('click', () => this.navigate('home'));
-    this.topbarEl.querySelector('#nav-mobile-toggle')?.addEventListener('click', () => {
+    this.topbarEl.querySelectorAll('#nav-mobile-toggle, #nav-search-toggle').forEach((b) => b.addEventListener('click', () => {
       this.mobileMenuOpen = !this.mobileMenuOpen;
       this.renderTopbar();
-    });
+      if (this.mobileMenuOpen) (this.topbarEl.querySelector('#nav-mobile-search') as HTMLInputElement | null)?.focus();
+    }));
     this.topbarEl.querySelector('#nav-msg-btn')?.addEventListener('click', () => {
       this.messageComposeTo = '';
       this.navigate('messages');
@@ -539,22 +548,22 @@ export class BloxPortalApp {
       this.topbarEl.querySelector('#nav-mobile-search-results') as HTMLElement | null
     );
     this.topbarEl.querySelector('#nav-conn-pill')?.addEventListener('click', () => this.openConnectionModal());
-    this.topbarEl.querySelector('#nav-switch-mode')?.addEventListener('click', () => platformApi.openModeChooser());
-    this.topbarEl.querySelector('#nav-go-online')?.addEventListener('click', async () => {
+    this.topbarEl.querySelectorAll('.js-switch-mode').forEach((b) => b.addEventListener('click', () => platformApi.openModeChooser()));
+    this.topbarEl.querySelectorAll('.js-go-online').forEach((b) => b.addEventListener('click', async () => {
       await platformApi.chooseMode('online');
       this.renderTopbar();
       this.renderPage();
-    });
+    }));
     this.topbarEl.querySelector('#nav-headshot')?.addEventListener('click', () => this.navigate('avatar'));
     this.topbarEl.querySelector('#nav-user-link')?.addEventListener('click', () => {
       if (user) this.navigate('user-profile', { username: user.username });
     });
-    this.topbarEl.querySelector('#nav-logout')?.addEventListener('click', async () => {
+    this.topbarEl.querySelectorAll('.js-logout').forEach((b) => b.addEventListener('click', async () => {
       await platformApi.logout();
       this.showToast('Signed out — continuing in Guest Mode.');
-    });
+    }));
     this.topbarEl.querySelector('#nav-auth-btn')?.addEventListener('click', () => this.openAuthModal());
-    this.topbarEl.querySelector('#nav-ntf-btn')?.addEventListener('click', () => this.openNotificationsModal());
+    this.topbarEl.querySelectorAll('#nav-ntf-btn, .js-ntf').forEach((b) => b.addEventListener('click', () => this.openNotificationsModal()));
     this.topbarEl.querySelectorAll<HTMLButtonElement>('[data-nav]').forEach((b) => {
       b.addEventListener('click', () => { this.mobileMenuOpen = false; const p = b.dataset.nav as PortalPage; if (p === 'messages') this.messageComposeTo = ''; this.navigate(p); });
     });
@@ -793,8 +802,8 @@ export class BloxPortalApp {
           <div class="lg:col-span-5 grid grid-cols-4 gap-2">
             <div class="rbx-subpanel p-2 text-center"><div class="text-base font-extrabold text-[#134a8a] tabular-nums">${stats.totalWins}</div><div class="text-[10px] font-bold text-[#5a6778]">Wins</div></div>
             <div class="rbx-subpanel p-2 text-center"><div class="text-base font-extrabold text-[#c4281c] tabular-nums">${stats.totalKos}</div><div class="text-[10px] font-bold text-[#5a6778]">KOs</div></div>
-            <div class="rbx-subpanel p-2 text-center"><div class="text-base font-extrabold text-[#d97706] tabular-nums">${unlockedBadges}/${ALL_BADGES.length}</div><div class="text-[10px] font-bold text-[#5a6778]">Badges</div></div>
-            <div class="rbx-subpanel p-2 text-center"><div class="text-base font-extrabold text-[#1d8a34] tabular-nums">${friends.length}</div><div class="text-[10px] font-bold text-[#5a6778]">Friends</div></div>
+            <div class="rbx-subpanel p-2 text-center"><div class="text-base font-extrabold text-rb-warning tabular-nums">${unlockedBadges}/${ALL_BADGES.length}</div><div class="text-[10px] font-bold text-[#5a6778]">Badges</div></div>
+            <div class="rbx-subpanel p-2 text-center"><div class="text-base font-extrabold text-rb-success tabular-nums">${friends.length}</div><div class="text-[10px] font-bold text-[#5a6778]">Friends</div></div>
           </div>
         </section>
 
@@ -883,7 +892,7 @@ export class BloxPortalApp {
             <section class="rbx-panel overflow-hidden">
               <div class="rbx-panel-header px-4 py-2 text-sm flex items-center justify-between">
                 <span>${isOffline ? "Local Tab & LAN Servers" : "Live Servers Right Now"}</span>
-                <span class="text-xs font-bold text-[#1d8a34]">${liveServers.length} Active</span>
+                <span class="text-xs font-bold text-rb-success">${liveServers.length} Active</span>
               </div>
               <div class="p-3 space-y-2">
                 ${liveServers.length === 0

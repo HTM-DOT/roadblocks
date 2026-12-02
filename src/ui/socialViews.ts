@@ -159,7 +159,7 @@ function renderPersonCard(u: UserPublicSummary, selfId: string | undefined, isFr
         }
         ${!u.isOfficial && selfId !== u.id && !isFriend
           ? `<button data-add-friend="${esc(u.username)}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-[11px]">+ Friend</button>`
-          : isFriend ? `<span class="text-[10px] font-bold text-[#1d8a34] text-center">Friends &#10003;</span>` : ''
+          : isFriend ? `<span class="text-[10px] font-bold text-rb-success text-center">Friends &#10003;</span>` : ''
         }
       </div>
     </div>
@@ -262,7 +262,7 @@ export async function renderUserProfileView(
               <div class="flex flex-wrap items-center gap-2">
                 ${statusHtml}
                 ${!user.isOfficial && !isSelf && !isFriend && platformApi.isOnline() ? `<button id="up-add-fr" type="button" class="rbx-btn-blue px-3.5 py-1 rounded text-xs">+ Add Friend</button>` : ''}
-                ${isFriend ? `<span class="text-xs font-bold text-[#1d8a34] px-2">Friends &#10003;</span><button id="up-unfriend" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs text-[#b91c1c]">Unfriend</button>` : ''}
+                ${isFriend ? `<span class="text-xs font-bold text-rb-success px-2">Friends &#10003;</span><button id="up-unfriend" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs text-[#b91c1c]">Unfriend</button>` : ''}
                 ${!user.isOfficial && !isSelf && platformApi.isOnline() ? `<button id="up-msg-user" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs">&#9993; Message</button>` : ''}
               </div>
             </div>
