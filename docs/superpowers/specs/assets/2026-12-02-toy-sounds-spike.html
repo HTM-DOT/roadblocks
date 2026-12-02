@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8"><title>Roadblocks — teste de sons brinquedo (descartável)</title>
+<style>
+body{font-family:Segoe UI,Tahoma,sans-serif;background:linear-gradient(#dbeafe,#f8fafc);margin:0;padding:24px;color:#16202c}
+h1{margin:0 0 4px;font-size:22px;color:#134a8a}p{margin:4px 0 14px;color:#475569}
+table{border-collapse:separate;border-spacing:8px;background:#fff;border:2px solid #94a3b8;border-radius:10px;padding:6px}
+th{font-size:13px;color:#134a8a;text-align:center}td.l{font-weight:800;padding-right:8px}
+button{font:inherit;font-weight:700;padding:10px 14px;border-radius:8px;border:2px solid #1d4ed8;background:linear-gradient(#60a5fa,#2563eb);color:#fff;cursor:pointer;min-width:120px}
+button.cur{border-color:#64748b;background:linear-gradient(#cbd5e1,#94a3b8);color:#1e293b}
+button:active{transform:translateY(1px)}label{font-weight:700}.note{font-size:12px;color:#64748b;font-weight:400}
+</style></head><body>
+<h1>Teste de sons "brinquedo"</h1>
+<p>Descartável: não mexe no jogo. Cada clique sai um pouco diferente. Marque "10x" para sentir o cansaço da repetição.</p>
+<p><label><input type="checkbox" id="rep"> Tocar 10x seguidas</label></p>
+<table id="t"><tr><th></th><th>Atual</th><th>A · Plástico</th><th>B · Borracha</th><th>C · Madeira</th></tr></table>
+<script>
+let ctx, out, noiseBuf;
+function init(){ if(ctx) return; ctx=new AudioContext();
+  const comp=ctx.createDynamicsCompressor(); comp.connect(ctx.destination);
+  out=ctx.createGain(); out.gain.value=0.9; out.connect(comp);
+  noiseBuf=ctx.createBuffer(1,ctx.sampleRate,ctx.sampleRate); const d=noiseBuf.getChannelData(0); for(let i=0;i<d.length;i++) d[i]=Math.random()*2-1; }
+const R=(a,b)=>a+Math.random()*(b-a);
+function env(t,g,dec,att=0.002){const n=ctx.createGain(); n.gain.setValueAtTime(0.0001,t); n.gain.linearRampToValueAtTime(g,t+att); n.gain.exponentialRampToValueAtTime(0.0001,t+att+dec); return n;}
+function satNode(k){const ws=ctx.createWaveShaper(); const c=new Float32Array(256); for(let i=0;i<256;i++){const x=i/127.5-1; c[i]=Math.tanh(k*x)/Math.tanh(k);} ws.curve=c; ws.connect(out); return ws;}
+function tone(t,f,dec,g,dest=out,type='sine',f1){const o=ctx.createOscillator(); o.type=type; o.frequency.setValueAtTime(f,t); if(f1) o.frequency.exponentialRampToValueAtTime(f1,t+dec); const e=env(t,g,dec); o.connect(e); e.connect(dest); o.start(t); o.stop(t+dec+0.05); return o;}
+function click(t,fc,q,dec,g,type='bandpass',dest=out,fc1){const s=ctx.createBufferSource(); s.buffer=noiseBuf; s.playbackRate.value=R(0.8,1.2); const f=ctx.createBiquadFilter(); f.type=type; f.frequency.setValueAtTime(fc,t); if(fc1) f.frequency.exponentialRampToValueAtTime(fc1,t+dec); f.Q.value=q; const e=env(t,g,dec,0.001); s.connect(f); f.connect(e); e.connect(dest); s.start(t,R(0,0.5)); s.stop(t+dec+0.05);}
+// modal "object" body: inharmonic partials, higher ones die faster
+const PLASTIC=[1,1.59,2.14,2.92,3.6], WOOD=[1,2.76,5.4,8.93];
+function body(t,base,ratios,dec,g,dest=out){ratios.forEach((r,i)=>tone(t,base*r*R(0.985,1.015),dec/(1+i*0.7),g/(1+i*0.9),dest));}
+function wobble(t,f0,f1,dur,g,rate,depth,dest){const o=ctx.createOscillator(); o.type='sine'; o.frequency.setValueAtTime(f0,t); o.frequency.exponentialRampToValueAtTime(f1,t+dur);
+  const l=ctx.createOscillator(); l.frequency.value=rate; const lg=ctx.createGain(); lg.gain.setValueAtTime(depth,t); lg.gain.exponentialRampToValueAtTime(1,t+dur); l.connect(lg); lg.connect(o.frequency);
+  const e=env(t,g,dur,0.004); o.connect(e); e.connect(dest||out); o.start(t); l.start(t); o.stop(t+dur+0.05); l.stop(t+dur+0.05);}
+
+const S={
+ jump:{label:'Pulo',
+  cur:t=>{const p=R(0.94,1.06); tone(t,190*p,0.16,0.14,out,'sine',520*p);},
+  A:t=>{const v=R(0.92,1.08); click(t,3200*v,1.3,0.012,0.35); body(t,720*v,PLASTIC,0.07,0.18); tone(t+0.01,300*v,0.1,0.07,out,'triangle',680*v);},
+  B:t=>{const v=R(0.93,1.07); wobble(t,170*v,560*v,0.2,0.22,R(24,30),60,satNode(2.2)); tone(t,110,0.05,0.12);},
+  C:t=>{const v=R(0.92,1.08); body(t,880*v,WOOD,0.06,0.2); click(t+0.01,900,0.7,0.12,0.08,'bandpass',out,3200);}},
+ death:{label:'Morrer / quebrar',
+  cur:t=>{tone(t,245,0.28,0.24,out,'triangle',112);},
+  A:t=>{body(t,R(200,240),PLASTIC,0.12,0.25); click(t,1800,0.9,0.03,0.25); const n=5+Math.floor(R(0,3)); for(let i=0;i<n;i++){const ti=t+0.04+i*R(0.035,0.07); const b=R(650,1600); body(ti,b,PLASTIC,0.04,0.12/(1+i*0.25)); click(ti,b*3,1.5,0.008,0.12/(1+i*0.3));}},
+  B:t=>{const s=satNode(1.8); body(t,R(320,350),WOOD,0.05,0.2); wobble(t+0.03,R(500,560),R(130,150),0.38,0.2,R(9,12),45,s);},
+  C:t=>{tone(t,R(130,150),0.14,0.3,out,'sine',60); click(t,600,0.8,0.05,0.2,'lowpass'); for(let i=0;i<4;i++){const ti=t+0.06+i*R(0.05,0.09); body(ti,R(500,1100),WOOD,0.05,0.12/(1+i*0.3));}}},
+ step:{label:'Passo', walk:true,
+  cur:t=>{const b=R(320,760); tone(t,b,0.05,0.06,out,'square',b*0.55);},
+  A:t=>{const v=R(0.9,1.1); click(t,2600*v,1,0.008,0.18); body(t,420*v,PLASTIC,0.035,0.12);},
+  B:t=>{const v=R(0.9,1.1); tone(t,120*v,0.06,0.2,out,'sine',75*v); click(t,600*v,2,0.04,0.07,'bandpass',out,1500*v);},
+  C:t=>{const v=R(0.9,1.1); body(t,550*v,WOOD,0.04,0.14); click(t,1200*v,0.8,0.01,0.08);}},
+ ui:{label:'Clique de interface',
+  cur:t=>{[587.33,880].forEach((f,i)=>tone(t+i*0.055,f,0.16,0.13));},
+  A:t=>{const v=R(0.96,1.04); body(t,2200*v,PLASTIC.slice(0,3),0.015,0.12); click(t,5000,1,0.004,0.12); body(t+0.035,1700*v,PLASTIC.slice(0,3),0.02,0.09);},
+  B:t=>{const v=R(0.95,1.05); tone(t,420*v,0.05,0.18,out,'sine',1250*v);},
+  C:t=>{const v=R(0.96,1.04); body(t,1800*v,WOOD,0.022,0.16);}}
+};
+const tbl=document.getElementById('t');
+for(const [id,s] of Object.entries(S)){
+  const tr=tbl.insertRow(); const l=tr.insertCell(); l.className='l'; l.innerHTML=s.label+(id==='step'?'<br><span class="note">atual: não existe (o mais próximo é o "clatter")</span>':'')+(id==='ui'?'<br><span class="note">atual: não existe (usei o "interact")</span>':'');
+  for(const k of ['cur','A','B','C']){const b=document.createElement('button'); b.textContent=k==='cur'?'▶ Atual':'▶ Tocar'; if(k==='cur') b.className='cur';
+    b.onclick=()=>{init(); ctx.resume(); const n=(s.walk?8:1)*(document.getElementById('rep').checked?10:1); const gap=s.walk?0.32:(id==='death'?0.7:0.35); const t0=ctx.currentTime+0.03; for(let i=0;i<n;i++) s[k](t0+i*gap);};
+    tr.insertCell().appendChild(b);}
+}
+</script></body></html>
