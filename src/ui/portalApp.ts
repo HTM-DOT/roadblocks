@@ -388,7 +388,7 @@ export class BloxPortalApp {
     const pillBg = isOffline ? 'bg-[#1a2029]' : 'bg-[#0c315e]';
 
     this.topbarEl.innerHTML = `
-      <div class="max-w-[1180px] mx-auto px-4 h-12 flex items-center justify-between gap-2">
+      <div class="max-w-[1440px] mx-auto px-4 h-12 flex items-center justify-between gap-2">
         <div class="flex items-center gap-2 min-w-0">
           <button id="nav-brand" type="button" class="flex items-center cursor-pointer shrink-0">
             <span class="inline-flex items-center justify-center bg-[#cc2419] border border-[#12161c] rounded-xs px-1.5 sm:px-2 py-0.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.4)]">
@@ -406,12 +406,12 @@ export class BloxPortalApp {
             ${navBtn('avatar', 'Avatar')}
             ${navBtn('servers', isOffline ? 'LAN' : 'Servers')}
           </nav>
-          <button id="nav-search-toggle" type="button" aria-label="Search" title="Search" class="hidden ${isOffline ? '' : 'xl:inline-flex 2xl:hidden'} bg-white/15 hover:bg-white/25 border border-white/25 rounded px-1.5 py-1 text-white text-xs cursor-pointer">${uiIcon('search')}</button>
-          <div class="relative hidden ${isOffline ? 'xl:block' : '2xl:block'} ml-1">
+          <button id="nav-search-toggle" type="button" aria-label="Search" title="Search" class="hidden ${isOffline ? '' : 'xl:inline-flex'} bg-white/15 hover:bg-white/25 border border-white/25 rounded px-1.5 py-1 text-white text-xs cursor-pointer">${uiIcon('search')}</button>
+          ${isOffline ? `<div class="relative hidden xl:block ml-1">
             <input id="nav-global-search" type="search" placeholder="Search games"
               class="w-36 2xl:w-52 bg-black/25 border border-white/25 rounded px-2.5 py-1 text-[11px] text-white placeholder-white/65 outline-none focus:bg-black/40 focus:border-[#7dd3fc]" />
             <div id="nav-search-results" class="hidden absolute left-0 top-full mt-1 w-72 bg-white text-[#16202c] border-2 border-[#134a8a] rounded shadow-2xl z-50 max-h-80 overflow-y-auto text-xs"></div>
-          </div>
+          </div>` : ''}
         </div>
 
         <div class="flex items-center gap-1.5 shrink-0">
@@ -424,15 +424,14 @@ export class BloxPortalApp {
                  class="hidden md:inline-flex items-center gap-1.5 bg-[#0b2a52] hover:bg-[#0e3568] border border-white/25 rounded-full px-2.5 py-0.5 text-rb-sm font-extrabold text-emerald-300 cursor-pointer">
                  <span class="w-2 h-2 rounded-full ${platformApi.mode === 'online' ? 'bg-[#2ecc40]' : 'bg-[#38bdf8] animate-pulse'}"></span>
                  <span class="hidden 2xl:inline">${platformApi.mode === 'online' ? 'ONLINE' : 'CONNECTING'}</span>
-               </button>
-               <button id="nav-switch-mode" type="button" class="js-switch-mode hidden 2xl:inline-block bg-white/15 hover:bg-white/25 border border-white/25 text-white px-2 py-0.5 rounded text-rb-sm font-bold cursor-pointer">Switch Mode</button>`
+               </button>`
           }
 
           ${!isOffline && user ? `
-            <button id="nav-msg-btn" type="button" title="Private Messages" class="hidden sm:inline-block relative ${pillBg} hover:bg-[#11407a] border border-white/20 rounded px-2 py-1 text-xs text-white cursor-pointer">
+            <button id="nav-msg-btn" type="button" title="Private Messages" class="hidden sm:inline-flex items-center whitespace-nowrap relative ${pillBg} hover:bg-[#11407a] border border-white/20 rounded px-2 py-1 text-xs text-white cursor-pointer">
               ${uiIcon('mail')}${unreadMsg > 0 ? `<span class="ml-1 px-1 rounded-full bg-[#e03a2a] text-rb-sm font-bold">${unreadMsg}</span>` : ''}
             </button>
-            <button id="nav-ntf-btn" type="button" title="Notifications" class="hidden sm:inline-block relative ${pillBg} hover:bg-[#11407a] border border-white/20 rounded px-2 py-1 text-xs text-white cursor-pointer">
+            <button id="nav-ntf-btn" type="button" title="Notifications" class="hidden sm:inline-flex items-center whitespace-nowrap relative ${pillBg} hover:bg-[#11407a] border border-white/20 rounded px-2 py-1 text-xs text-white cursor-pointer">
               ${uiIcon('bell')}${unreadNtf > 0 ? `<span class="ml-1 px-1 rounded-full bg-[#e03a2a] text-rb-sm font-bold">${unreadNtf}</span>` : ''}
             </button>
           ` : ''}
@@ -452,7 +451,7 @@ export class BloxPortalApp {
               ? `<div class="flex items-center gap-1.5 ${pillBg} border border-white/20 rounded pl-1 pr-2 py-0.5">
                    <img id="nav-headshot" src="${headshot}" alt="Avatar" class="w-7 h-7 rounded-xs bg-[#8ec2f0] border border-white/30 object-cover cursor-pointer" />
                    <button id="nav-user-link" type="button" class="hidden sm:inline-block text-xs font-bold text-white hover:underline cursor-pointer max-w-[96px] truncate">${esc(user.username)}</button>
-                   <button id="nav-logout" type="button" class="js-logout hidden sm:inline-block text-rb-sm font-bold text-white bg-white/15 hover:bg-white/25 px-1.5 py-0.5 rounded-xs ml-1 cursor-pointer">Log Out</button>
+                   <button id="nav-logout" type="button" class="js-logout hidden 2xl:inline-block text-rb-sm font-bold text-white bg-white/15 hover:bg-white/25 px-1.5 py-0.5 rounded-xs ml-1 cursor-pointer">Log Out</button>
                  </div>`
               : `<div class="flex items-center gap-1.5">
                    <span class="hidden sm:inline text-[11px] text-blue-100 font-bold">${esc(uname)}</span>
@@ -462,18 +461,18 @@ export class BloxPortalApp {
         </div>
       </div>
       ${this.mobileMenuOpen ? `
-        <div id="nav-mobile-drawer" class="2xl:hidden bg-[#0f294a] border-t border-white/15 px-4 py-2.5 space-y-2 text-xs">
+        <div id="nav-mobile-drawer" class="${isOffline ? '2xl:hidden' : ''} bg-[#0f294a] border-t border-white/15 px-4 py-2.5 space-y-2 text-xs">
           <div class="relative">
             <input id="nav-mobile-search" type="search" placeholder="Search places, items, players..."
               class="w-full bg-black/30 border border-white/25 rounded px-2.5 py-1.5 text-xs text-white placeholder-white/65 outline-none focus:border-[#7dd3fc]" />
             <div id="nav-mobile-search-results" class="hidden mt-1 w-full bg-white text-[#16202c] border-2 border-[#134a8a] rounded shadow-xl max-h-64 overflow-y-auto text-xs"></div>
           </div>
-          <div class="flex flex-wrap gap-1.5 2xl:hidden">
+          <div class="flex flex-wrap gap-1.5">
             ${isOffline
               ? `<button type="button" class="js-go-online sm:hidden rbx-btn-blue px-2.5 py-1 rounded text-[11px]">Go Online</button>`
               : `<button type="button" class="js-switch-mode rbx-nav-tab">Switch Mode</button>`}
             ${!isOffline && user ? `<button type="button" class="js-ntf sm:hidden rbx-nav-tab">Notifications${unreadNtf > 0 ? ` (${unreadNtf})` : ''}</button>
-            <button type="button" class="js-logout sm:hidden rbx-nav-tab">Log Out</button>` : ''}
+            <button type="button" class="js-logout 2xl:hidden rbx-nav-tab">Log Out</button>` : ''}
           </div>
           <div class="flex flex-wrap gap-1.5 xl:hidden">
             ${navBtn('home', 'Home')}
