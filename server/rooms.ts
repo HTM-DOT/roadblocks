@@ -38,7 +38,7 @@ interface SharedMember {
   isolateId: string;
 }
 
-interface SharedRoom {
+export interface SharedRoom {
   serverId: string;
   placeId: string;
   placeTitle: string;
@@ -49,6 +49,17 @@ interface SharedRoom {
   isPrivate: boolean;
   members: Record<string, SharedMember>;
   createdAt: number;
+}
+
+export interface BusAdapter {
+  publish: (payloads: string[]) => Promise<void>;
+  subscribe: (onPayload: (raw: string) => void) => Promise<void>;
+  close?: () => void;
+}
+
+export interface WsRoomHubOptions {
+  busAdapter?: BusAdapter;
+  sharedRoomsMap?: Map<string, SharedRoom>;
 }
 
 type BusMessage =
@@ -96,21 +107,31 @@ export class WsRoomHub {
   private listenerClient: PgClient | null = null;
   private listenerClosingTimer: ReturnType<typeof setTimeout> | null = null;
   private listenerConnecting = false;
+  private busAdapter: BusAdapter | null = null;
+  private busAdapterSubscribed = false;
+  private busAdapterSubPromise: Promise<void> | null = null;
+  private sharedRoomsMap: Map<string, SharedRoom> | null = null;
+  private busPubClient: PgClient | null = null;
+  private pubConnectingPromise: Promise<PgClient | null> | null = null;
   private hostHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private busSeq = 0;
   private lastRxBinSeq = new Map<string, number>();
   private statefulOnly = process.env.ROADBLOCKS_STATEFUL === '1';
-  private pendingBusSnaps = new Map<string, BusMessage>();
-  private snapFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  private busQueue: Array<{ coalesceKey: string | null; msg: BusMessage }> = [];
+  private busInFlight = false;
+  private lastTooBigWarnMs = 0;
+  private disposed = false;
 
-  constructor(httpServer: HttpServer | null, repo: RoadblocksRepository) {
+  constructor(httpServer: HttpServer | null, repo: RoadblocksRepository, opts?: WsRoomHubOptions) {
     this.repo = repo;
+    this.busAdapter = opts?.busAdapter ?? null;
+    this.sharedRoomsMap = opts?.sharedRoomsMap ?? null;
     if (httpServer) {
       this.wss = new WebSocketServer({ server: httpServer, path: '/ws', maxPayload: 64 * 1024, perMessageDeflate: false });
       this.wss.on('connection', (ws) => this.handleConnection(ws));
     }
     const dbUrl = process.env.DATABASE_URL?.trim();
-    if (dbUrl && !this.statefulOnly) {
+    if (dbUrl && !this.statefulOnly && !this.busAdapter) {
       this.pgPool = new Pool({
         connectionString: dbUrl,
         max: 5,
@@ -156,29 +177,134 @@ export class WsRoomHub {
   } {
     return {
       isolateId: this.isolateId,
-      transportMode: this.pgPool ? 'multi-isolate' : 'stateful',
+      transportMode: (this.pgPool || this.busAdapter) ? 'multi-isolate' : 'stateful',
       tcpNoDelay: true,
       activeGameRooms: this.gameRooms.size,
     };
   }
 
-  private enqueueBusSnapshot(key: string, msg: BusMessage): void {
-    this.pendingBusSnaps.set(key, msg);
-    if (!this.snapFlushTimer) {
-      this.snapFlushTimer = setTimeout(() => {
-        this.snapFlushTimer = null;
-        this.flushBusSnapshots();
-      }, 10);
-      this.snapFlushTimer.unref?.();
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    if (this.hostHeartbeatTimer) {
+      clearInterval(this.hostHeartbeatTimer);
+      this.hostHeartbeatTimer = null;
+    }
+    if (this.listenerClosingTimer) {
+      clearTimeout(this.listenerClosingTimer);
+      this.listenerClosingTimer = null;
+    }
+    this.busQueue.length = 0;
+    for (const gr of this.gameRooms.values()) {
+      gr.dispose();
+    }
+    this.gameRooms.clear();
+    if (this.listenerClient) {
+      const c = this.listenerClient;
+      this.listenerClient = null;
+      c.end().catch(() => {});
+    }
+    if (this.busPubClient) {
+      const p = this.busPubClient;
+      this.busPubClient = null;
+      p.end().catch(() => {});
+    }
+    this.busAdapter?.close?.();
+    if (this.pgPool) {
+      this.pgPool.end().catch(() => {});
     }
   }
 
-  private flushBusSnapshots(): void {
-    if (this.pendingBusSnaps.size === 0) return;
-    const entries = Array.from(this.pendingBusSnaps.values());
-    this.pendingBusSnaps.clear();
-    for (const msg of entries) {
-      this.publishBus(msg);
+  private async ensurePubClient(): Promise<PgClient | null> {
+    if (this.busPubClient) return this.busPubClient;
+    if (!this.pgPool || this.disposed) return null;
+    if (!this.pubConnectingPromise) {
+      this.pubConnectingPromise = (async () => {
+        const pubUrl = (process.env.DATABASE_URL_UNPOOLED || process.env.DATABASE_URL || '').trim();
+        if (!pubUrl) return null;
+        const client = new PgClient({
+          connectionString: pubUrl,
+          ssl: pubUrl.includes('localhost') || pubUrl.includes('127.0.0.1') ? false : { rejectUnauthorized: false },
+        });
+        client.on('error', () => {
+          if (this.busPubClient === client) this.busPubClient = null;
+        });
+        client.on('end', () => {
+          if (this.busPubClient === client) this.busPubClient = null;
+        });
+        await client.connect();
+        if (this.disposed) {
+          client.end().catch(() => {});
+          return null;
+        }
+        this.busPubClient = client;
+        return client;
+      })()
+        .catch(() => null)
+        .finally(() => {
+          this.pubConnectingPromise = null;
+        });
+    }
+    return this.pubConnectingPromise;
+  }
+
+  private enqueueBus(msg: BusMessage, coalesceKey: string | null = null): void {
+    if (this.disposed || (!this.pgPool && !this.busAdapter)) return;
+    if (coalesceKey !== null) {
+      for (let i = 0; i < this.busQueue.length; i++) {
+        if (this.busQueue[i].coalesceKey === coalesceKey) {
+          this.busQueue[i].msg = msg;
+          void this.drainBusQueue();
+          return;
+        }
+      }
+    }
+    this.busQueue.push({ coalesceKey, msg });
+    void this.drainBusQueue();
+  }
+
+  private async drainBusQueue(): Promise<void> {
+    if (this.busInFlight || this.disposed || this.busQueue.length === 0) return;
+    this.busInFlight = true;
+    try {
+      while (!this.disposed && this.busQueue.length > 0) {
+        const batch = this.busQueue.splice(0, 64);
+        const payloads: string[] = [];
+        for (let i = 0; i < batch.length; i++) {
+          const m = batch[i].msg;
+          m.seq = ++this.busSeq;
+          const payload = JSON.stringify(m);
+          if (payload.length > 7900) {
+            const now = Date.now();
+            if (now - this.lastTooBigWarnMs > 5000) {
+              this.lastTooBigWarnMs = now;
+              console.warn(`[WsRoomHub] Dropped oversized pg_notify payload (${payload.length} bytes)`);
+            }
+            continue;
+          }
+          payloads.push(payload);
+        }
+        if (payloads.length === 0) continue;
+
+        if (this.busAdapter) {
+          await this.busAdapter.publish(payloads);
+        } else {
+          const pub = (await this.ensurePubClient()) || this.pgPool;
+          if (!pub) continue;
+          if (payloads.length === 1) {
+            await pub.query(`SELECT pg_notify($1, $2)`, [BUS_CHANNEL, payloads[0]]);
+          } else {
+            await pub.query(`SELECT pg_notify($1, m) FROM unnest($2::text[]) AS m`, [BUS_CHANNEL, payloads]);
+          }
+        }
+      }
+    } catch {
+      // swallow transient DB disconnect errors; busPubClient error handler clears client for reconnect
+    } finally {
+      this.busInFlight = false;
+      if (!this.disposed && this.busQueue.length > 0) {
+        void this.drainBusQueue();
+      }
     }
   }
 
@@ -205,6 +331,16 @@ export class WsRoomHub {
   }
 
   private async ensureListener(): Promise<void> {
+    if (this.busAdapter) {
+      if (this.busAdapterSubscribed) return;
+      if (!this.busAdapterSubPromise) {
+        this.busAdapterSubPromise = this.busAdapter.subscribe((raw) => this.handleBusPayload(raw))
+          .then(() => { this.busAdapterSubscribed = true; })
+          .finally(() => { this.busAdapterSubPromise = null; });
+      }
+      await this.busAdapterSubPromise;
+      return;
+    }
     if (!this.pgPool) return;
     if (this.listenerClosingTimer) {
       clearTimeout(this.listenerClosingTimer);
@@ -221,13 +357,13 @@ export class WsRoomHub {
       });
       client.on('error', () => {
         if (this.listenerClient === client) this.listenerClient = null;
-        if (this.clients.size > 0) {
+        if (this.clients.size > 0 && !this.disposed) {
           setTimeout(() => void this.ensureListener(), 1000).unref?.();
         }
       });
       client.on('end', () => {
         if (this.listenerClient === client) this.listenerClient = null;
-        if (this.clients.size > 0) {
+        if (this.clients.size > 0 && !this.disposed) {
           setTimeout(() => void this.ensureListener(), 1000).unref?.();
         }
       });
@@ -246,25 +382,28 @@ export class WsRoomHub {
   }
 
   private scheduleCloseListenerIfIdle(): void {
-    if (!this.listenerClient || this.clients.size > 0) return;
+    if ((!this.listenerClient && !this.busPubClient) || this.clients.size > 0) return;
     if (this.listenerClosingTimer) return;
     this.listenerClosingTimer = setTimeout(() => {
       this.listenerClosingTimer = null;
-      if (this.clients.size === 0 && this.listenerClient) {
-        const c = this.listenerClient;
-        this.listenerClient = null;
-        c.end().catch(() => {});
+      if (this.clients.size === 0) {
+        if (this.listenerClient) {
+          const c = this.listenerClient;
+          this.listenerClient = null;
+          c.end().catch(() => {});
+        }
+        if (this.busPubClient) {
+          const p = this.busPubClient;
+          this.busPubClient = null;
+          p.end().catch(() => {});
+        }
       }
     }, 30_000);
     this.listenerClosingTimer.unref?.();
   }
 
   private publishBus(msg: BusMessage): void {
-    if (!this.pgPool) return;
-    msg.seq = ++this.busSeq;
-    const payload = JSON.stringify(msg);
-    if (payload.length > 7900) return; // Postgres NOTIFY limit is 8000 bytes
-    this.pgPool.query(`SELECT pg_notify($1, $2)`, [BUS_CHANNEL, payload]).catch(() => {});
+    this.enqueueBus(msg, null);
   }
 
   private handleBusPayload(raw: string): void {
@@ -370,6 +509,16 @@ export class WsRoomHub {
   }
 
   public async refreshRoomsFromDb(): Promise<void> {
+    if (this.sharedRoomsMap) {
+      const next = new Map<string, SharedRoom>();
+      for (const [sid, r] of this.sharedRoomsMap.entries()) {
+        if (r && r.members && Object.keys(r.members).length > 0) {
+          next.set(sid, structuredClone(r));
+        }
+      }
+      this.rooms = next;
+      return;
+    }
     if (!(await this.ensurePgSchema())) return;
     try {
       const cutoff = new Date(Date.now() - ROOM_TTL_MS).toISOString();
@@ -389,6 +538,10 @@ export class WsRoomHub {
   }
 
   private async saveRoomToDb(room: SharedRoom): Promise<void> {
+    if (this.sharedRoomsMap) {
+      this.sharedRoomsMap.set(room.serverId, structuredClone(room));
+      return;
+    }
     if (!(await this.ensurePgSchema())) return;
     try {
       await this.pgPool!.query(
@@ -403,6 +556,10 @@ export class WsRoomHub {
   }
 
   private async deleteRoomFromDb(serverId: string): Promise<void> {
+    if (this.sharedRoomsMap) {
+      this.sharedRoomsMap.delete(serverId);
+      return;
+    }
     if (!(await this.ensurePgSchema())) return;
     try {
       await this.pgPool!.query(`DELETE FROM roadblocks_live_rooms WHERE server_id = $1`, [serverId]);
@@ -412,6 +569,16 @@ export class WsRoomHub {
   }
 
   private async loadSingleRoomFromDb(serverId: string): Promise<SharedRoom | null> {
+    if (this.sharedRoomsMap) {
+      const found = this.sharedRoomsMap.get(serverId);
+      if (!found) {
+        this.rooms.delete(serverId);
+        return null;
+      }
+      const copy = structuredClone(found);
+      this.rooms.set(serverId, copy);
+      return copy;
+    }
     if (!(await this.ensurePgSchema())) return this.rooms.get(serverId) || null;
     try {
       const res = await this.pgPool!.query(`SELECT payload FROM roadblocks_live_rooms WHERE server_id = $1`, [serverId]);
@@ -449,7 +616,8 @@ export class WsRoomHub {
       this.sendJson(ws, {
         type: 'hello',
         clientId: cid,
-        transportMode: this.pgPool ? 'multi-isolate' : 'stateful',
+        isolateId: this.isolateId,
+        transportMode: (this.pgPool || this.busAdapter) ? 'multi-isolate' : 'stateful',
         servers: this.getPublicServers(),
       });
     });
@@ -497,14 +665,10 @@ export class WsRoomHub {
       if (local.ws.readyState === WebSocket.OPEN) {
         local.ws.send(buf, { binary: true });
       }
-    } else if (this.pgPool) {
+    } else if (this.pgPool || this.busAdapter) {
       const enc = encodeBusBinary(buf);
       const msg: BusMessage = { kind: 'bin', from: this.isolateId, toClientId: clientId, b64: enc.b64, ...(enc.z ? { z: 1 } : {}) };
-      if (buf[0] === 2) {
-        this.enqueueBusSnapshot(`c:${clientId}`, msg);
-      } else {
-        this.publishBus(msg);
-      }
+      this.enqueueBus(msg, buf[0] === 2 ? `c:${clientId}` : null);
     }
   }
 
@@ -743,7 +907,8 @@ export class WsRoomHub {
       if (localGameRoom) {
         localGameRoom.addPlayer(client.id, freeSlot, client.userId, client.username, client.avatar, client.customTShirtPixels);
       } else if (room.hostClientId === 'server') {
-        this.publishBus({ kind: 'room_join', from: this.isolateId, roomId: room.serverId, member });
+        await this.ensureListener();
+        this.enqueueBus({ kind: 'room_join', from: this.isolateId, roomId: room.serverId, member });
       }
       this.broadcastRooms();
       this.broadcastPresence();
@@ -802,7 +967,8 @@ export class WsRoomHub {
       if (localGameRoom) {
         localGameRoom.addPlayer(client.id, slot, client.userId, client.username, client.avatar, client.customTShirtPixels);
       } else if (room.hostClientId === 'server') {
-        this.publishBus({ kind: 'room_join', from: this.isolateId, roomId: room.serverId, member });
+        await this.ensureListener();
+        this.enqueueBus({ kind: 'room_join', from: this.isolateId, roomId: room.serverId, member });
       }
       this.broadcastRooms();
       this.broadcastPresence();
@@ -834,7 +1000,7 @@ export class WsRoomHub {
         hasRemote = true;
       }
     }
-    if (hasRemote && this.pgPool) {
+    if (hasRemote && (this.pgPool || this.busAdapter)) {
       const enc = encodeBusBinary(buf);
       const msg: BusMessage = {
         kind: 'bin',
@@ -843,11 +1009,7 @@ export class WsRoomHub {
         b64: enc.b64,
         ...(enc.z ? { z: 1 } : {}),
       };
-      if (buf[0] === 2) {
-        this.enqueueBusSnapshot(`r:${serverId}`, msg);
-      } else {
-        this.publishBus(msg);
-      }
+      this.enqueueBus(msg, buf[0] === 2 ? `r:${serverId}` : null);
     }
   }
 
@@ -864,16 +1026,16 @@ export class WsRoomHub {
       const localGameRoom = this.gameRooms.get(room.serverId);
       if (localGameRoom) {
         localGameRoom.handleClientBinary(sender.id, buf);
-      } else if (this.pgPool) {
+      } else if (this.pgPool || this.busAdapter) {
         const enc = encodeBusBinary(buf);
-        this.publishBus({
+        this.enqueueBus({
           kind: 'bin_to_room',
           from: this.isolateId,
           roomId: room.serverId,
           senderClientId: sender.id,
           b64: enc.b64,
           ...(enc.z ? { z: 1 } : {}),
-        });
+        }, null);
       }
       return;
     }
@@ -891,7 +1053,7 @@ export class WsRoomHub {
             break;
           }
         }
-        if (!found && this.pgPool) {
+        if (!found && (this.pgPool || this.busAdapter)) {
           // Race guard: joining client may have just been written to DB by another isolate
           const innerCopy = Buffer.from(inner);
           void this.loadSingleRoomFromDb(room.serverId).then((fresh) => {
@@ -917,8 +1079,8 @@ export class WsRoomHub {
             hasRemote = true;
           }
         }
-        // Always publish to bus when pgPool is active and room has >1 member (or remote member)
-        if (hasRemote && this.pgPool) {
+        // Always publish to bus when multi-isolate bus is active and room has >1 member (or remote member)
+        if (hasRemote && (this.pgPool || this.busAdapter)) {
           const enc = encodeBusBinary(buf);
           this.publishBus({
             kind: 'bin',

@@ -472,8 +472,10 @@ export class ServerGameRoom {
     }
 
     if (kind === PKT_JOIN) {
-      // Re-send welcome on join retry / reconnect
-      this.sendWelcomeToClient(clientId, s);
+      // Re-send welcome on join retry / reconnect (only if client hasn't simulated inputs yet)
+      if (p.lastSeq === 0) {
+        this.sendWelcomeToClient(clientId, s);
+      }
       return;
     }
 
@@ -610,6 +612,10 @@ export class ServerGameRoom {
         this.world.inButtons[s] = cmd.btns;
         this.world.pToolSlot[s] = cmd.tool;
         p.lastSeq = cmd.seq;
+        if (this.world.pHitFlash[s] > 0) this.world.pHitFlash[s] = Math.max(0, this.world.pHitFlash[s] - FIXED_DT);
+        if (this.world.pCooldown[s] > 0) this.world.pCooldown[s] = Math.max(0, this.world.pCooldown[s] - FIXED_DT);
+        if (this.world.pSwingTimer[s] > 0) this.world.pSwingTimer[s] = Math.max(0, this.world.pSwingTimer[s] - FIXED_DT);
+        if (this.world.pLungeTimer[s] > 0) this.world.pLungeTimer[s] = Math.max(0, this.world.pLungeTimer[s] - FIXED_DT);
         stepSinglePlayer(this.world, s, FIXED_DT, this.simCallbacks, false);
       }
     }

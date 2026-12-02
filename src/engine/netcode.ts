@@ -2371,9 +2371,8 @@ export class NetworkManager {
     this.setStatus(isHost ? 'Online Server (Host)' : 'Online Server (Joining...)');
 
     if (!isHost && ws.readyState === WebSocket.OPEN) {
-      const joinPkt = encodeJoinPacket(playerName, 0, this.clientJoinAvatar);
-      this.txBytesWindow += joinPkt.byteLength;
-      ws.send(joinPkt);
+      // Room control create_room/join_room already emits PKT_WELCOME; only send custom T-shirt here.
+      // If PKT_WELCOME hasn't arrived within 250ms, tickNetwork will automatically send PKT_JOIN retry.
       if (this.clientCustomPixels) {
         const tp = encodeCustomTShirtPacket(slot, this.clientCustomPixels);
         this.txBytesWindow += tp.byteLength;
@@ -2624,11 +2623,17 @@ export class NetworkManager {
     const kind = view.getUint8(0);
     if (kind === PKT_WELCOME) {
       let o = 1;
-      this.localSlot = view.getUint8(o++);
+      const nextSlot = view.getUint8(o++);
       const mode = view.getUint8(o++);
       const disaster = view.getUint8(o++);
       const mapId = view.getUint8(o++);
       const roundId = view.getUint8(o++);
+      const alreadyActive =
+        this.clientWelcomed &&
+        this.localHasFirstSnap &&
+        this.localSlot === nextSlot &&
+        mode === this.world.mode;
+      this.localSlot = nextSlot;
       for (let i = 0; i < MAX_PLAYERS && o < u8.length; i++) {
         const len = view.getUint8(o++);
         this.world.pNames[i] = TEXT_DEC.decode(u8.subarray(o, o + len));
@@ -2636,6 +2641,9 @@ export class NetworkManager {
       }
       if (o < u8.length && u8[o] === 1 && o + 1 + MAX_PLAYERS * AVATAR_BYTES <= u8.length) {
         this.world.pAvatar.set(u8.subarray(o + 1, o + 1 + MAX_PLAYERS * AVATAR_BYTES), 0);
+      }
+      if (alreadyActive) {
+        return;
       }
       this.clientWelcomed = true;
       this.localNeedsSnap = true;
