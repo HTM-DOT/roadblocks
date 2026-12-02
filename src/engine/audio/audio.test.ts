@@ -12,6 +12,7 @@ import {
 import { schedulePatch, type VoiceResources } from './patchVoice';
 import { FakeAudioContext, installFakeAudio, type FakeNode, type FakeParam } from './fakeAudioContext';
 import { SoundEngine, MAX_VOICES } from '../audio';
+import { TOY_KIT, type ToyKitId } from './toyKit';
 
 // --- Task 1: patch format ---
 
@@ -242,4 +243,38 @@ test('engine mute silences custom player', () => withEngine((engine) => {
   engine.unlock();
   engine.setMuted(true);
   assert.equal(new CustomSfxPlayer(engine).playAsset(waveAsset()), 0);
+}));
+
+// --- Task 5: toy kit ---
+
+const toyIds = Object.keys(TOY_KIT) as ToyKitId[];
+
+test('every toy preset is already sanitized', () => {
+  for (const id of toyIds) assert.deepEqual(sanitizePatch(TOY_KIT[id]), TOY_KIT[id], id);
+});
+
+test('every toy preset schedules', () => {
+  for (const id of toyIds) {
+    const ctx = new FakeAudioContext();
+    const { end } = schedulePatch(asCtx(ctx), asNode(ctx.destination), TOY_KIT[id], 1, {}, makeRes(ctx));
+    assert.ok(end > 1, id);
+  }
+});
+
+test('frequent sounds are short, quiet and varied', () => {
+  for (const id of ['step', 'stepMetal', 'uiClick', 'clatter'] as const) {
+    assert.ok(TOY_KIT[id].duration <= 0.12, id);
+    assert.ok(TOY_KIT[id].volume <= 0.6, id);
+    assert.ok(TOY_KIT[id].variation.pitch >= 0.04, id);
+  }
+});
+
+test('every built-in sound varies', () => {
+  for (const id of toyIds) assert.ok(TOY_KIT[id].variation.pitch > 0 || TOY_KIT[id].scatter, id);
+});
+
+test('playPreset routes through the engine', () => withEngine((engine) => {
+  engine.unlock();
+  assert.ok(engine.playPreset('jump', 0, 0, 0) > 0);
+  assert.ok(engine.playPreset('uiClick', undefined, undefined, undefined, { bus: 'ui' }) > 0);
 }));

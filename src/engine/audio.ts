@@ -5,6 +5,7 @@
 
 import { schedulePatch, makeNoiseBuffer, type VoiceResources } from './audio/patchVoice';
 import type { SoundPatch } from './audio/patch';
+import { TOY_KIT, impactPresetForMaterial, type ToyKitId } from './audio/toyKit';
 
 export type BusName = 'sfx' | 'ui' | 'music' | 'ambient';
 export const MAX_VOICES = 40;
@@ -31,8 +32,6 @@ export class SoundEngine {
   private res: VoiceResources | null = null;
   private muted = false;
   private volume = 0.8;
-  private lastClatter = 0;
-  private lastChimeMs = 0;
 
   // Voice ring (preallocated): a slot is free once its end time has passed.
   private voiceEnd = new Float64Array(MAX_VOICES);
@@ -245,23 +244,9 @@ export class SoundEngine {
   }
 
   /**
-   * Returns a destination AudioNode routed through masterGain, with optional
-   * 3D distance attenuation and stereo panning relative to the camera listener.
+   * Routes a positional sound into dest with 3D distance attenuation and stereo panning relative to the camera listener.
    * Returns null when the source is beyond maxDist so caller skips allocating nodes.
    */
-  private getOutput(
-    ctx: AudioContext,
-    x?: number,
-    y?: number,
-    z?: number,
-    maxDist = 115,
-    durationSec = 0.7
-  ): AudioNode | null {
-    if (!this.buses) return null;
-    if (x === undefined || y === undefined || z === undefined) return this.buses.sfx;
-    return this.spatialOut(ctx, this.buses.sfx, x, y, z, maxDist, durationSec);
-  }
-
   private spatialOut(ctx: AudioContext, dest: AudioNode, x: number, y: number, z: number, maxDist: number, durationSec: number): AudioNode | null {
     const dx = x - this.listenerX;
     const dy = y - this.listenerY;
@@ -301,363 +286,40 @@ export class SoundEngine {
     return panner ?? spatialGain;
   }
 
-  public playJump(x?: number, y?: number, z?: number): void {
-    const ctx = this.ready();
-    if (!ctx) return;
-    const out = this.getOutput(ctx, x, y, z, 75);
-    if (!out) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sine';
-    const pitch = 0.94 + Math.random() * 0.12;
-    osc.frequency.setValueAtTime(190 * pitch, now);
-    osc.frequency.exponentialRampToValueAtTime(520 * pitch, now + 0.13);
-    gain.gain.setValueAtTime(0.14, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
-    osc.connect(gain);
-    gain.connect(out);
-    osc.start(now);
-    osc.stop(now + 0.17);
+  /** Plays a toy-kit preset; positional when x/y/z are given. */
+  public playPreset(id: ToyKitId, x?: number, y?: number, z?: number, opts: Omit<PlayPatchOpts, 'x' | 'y' | 'z'> = {}): number {
+    return this.playPatch(TOY_KIT[id], { ...opts, x, y, z });
   }
 
-  public playBounce(x?: number, y?: number, z?: number): void {
-    const ctx = this.ready();
-    if (!ctx) return;
-    const out = this.getOutput(ctx, x, y, z, 90);
-    if (!out) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(160, now);
-    osc.frequency.exponentialRampToValueAtTime(740, now + 0.22);
-    gain.gain.setValueAtTime(0.20, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
-    osc.connect(gain);
-    gain.connect(out);
-    osc.start(now);
-    osc.stop(now + 0.29);
-  }
-
-  public playSwordSlash(x?: number, y?: number, z?: number): void {
-    const ctx = this.ready();
-    if (!ctx || !this.noiseBuf) return;
-    const out = this.getOutput(ctx, x, y, z, 80);
-    if (!out) return;
-    const now = ctx.currentTime;
-    const src = ctx.createBufferSource();
-    src.buffer = this.noiseBuf;
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(2600, now);
-    filter.frequency.exponentialRampToValueAtTime(750, now + 0.14);
-    filter.Q.value = 2.4;
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.22, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
-    src.connect(filter);
-    filter.connect(gain);
-    gain.connect(out);
-    src.start(now);
-    src.stop(now + 0.16);
-  }
-
-  public playSwordLunge(x?: number, y?: number, z?: number): void {
-    const ctx = this.ready();
-    if (!ctx) return;
-    const out = this.getOutput(ctx, x, y, z, 85);
-    if (!out) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(980, now);
-    osc.frequency.exponentialRampToValueAtTime(280, now + 0.19);
-    gain.gain.setValueAtTime(0.11, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.21);
-    osc.connect(gain);
-    gain.connect(out);
-    osc.start(now);
-    osc.stop(now + 0.22);
-    this.playSwordSlash(x, y, z);
-  }
-
-  public playRocketLaunch(x?: number, y?: number, z?: number): void {
-    const ctx = this.ready();
-    if (!ctx || !this.noiseBuf) return;
-    const out = this.getOutput(ctx, x, y, z, 110);
-    if (!out) return;
-    const now = ctx.currentTime;
-    const src = ctx.createBufferSource();
-    src.buffer = this.noiseBuf;
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(1400, now);
-    filter.frequency.exponentialRampToValueAtTime(300, now + 0.28);
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.22, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.30);
-    src.connect(filter);
-    filter.connect(gain);
-    gain.connect(out);
-    src.start(now);
-    src.stop(now + 0.31);
-  }
-
-  public playSlingshot(x?: number, y?: number, z?: number): void {
-    const ctx = this.ready();
-    if (!ctx) return;
-    const out = this.getOutput(ctx, x, y, z, 80);
-    if (!out) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(640, now);
-    osc.frequency.exponentialRampToValueAtTime(240, now + 0.08);
-    gain.gain.setValueAtTime(0.15, now);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
-    osc.connect(gain);
-    gain.connect(out);
-    osc.start(now);
-    osc.stop(now + 0.10);
-  }
-
+  public playJump(x?: number, y?: number, z?: number): void { this.playPreset('jump', x, y, z, { maxDist: 75 }); }
+  public playBounce(x?: number, y?: number, z?: number): void { this.playPreset('bounce', x, y, z, { maxDist: 90 }); }
+  public playSwordSlash(x?: number, y?: number, z?: number): void { this.playPreset('slash', x, y, z, { maxDist: 80 }); }
+  public playSwordLunge(x?: number, y?: number, z?: number): void { this.playPreset('lunge', x, y, z, { maxDist: 85 }); }
+  public playRocketLaunch(x?: number, y?: number, z?: number): void { this.playPreset('rocket', x, y, z, { maxDist: 110 }); }
+  public playSlingshot(x?: number, y?: number, z?: number): void { this.playPreset('slingshot', x, y, z, { maxDist: 80 }); }
   public playExplosion(intensity = 1.0, x?: number, y?: number, z?: number): void {
-    const ctx = this.ready();
-    if (!ctx || !this.noiseBuf) return;
-    const out = this.getOutput(ctx, x, y, z, 165);
-    if (!out) return;
-    const now = ctx.currentTime;
-    const vol = Math.min(1.0, intensity) * 0.34;
-
-    const src = ctx.createBufferSource();
-    src.buffer = this.noiseBuf;
-    const lp = ctx.createBiquadFilter();
-    lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(920, now);
-    lp.frequency.exponentialRampToValueAtTime(95, now + 0.55);
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(vol, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.58);
-    src.connect(lp);
-    lp.connect(g);
-    g.connect(out);
-    src.start(now);
-    src.stop(now + 0.60);
-
-    const sub = ctx.createOscillator();
-    const sg = ctx.createGain();
-    sub.type = 'sine';
-    sub.frequency.setValueAtTime(118, now);
-    sub.frequency.exponentialRampToValueAtTime(34, now + 0.38);
-    sg.gain.setValueAtTime(vol * 0.85, now);
-    sg.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
-    sub.connect(sg);
-    sg.connect(out);
-    sub.start(now);
-    sub.stop(now + 0.43);
+    this.playPreset('explosion', x, y, z, { maxDist: 165, gain: Math.min(1, intensity) });
   }
-
   public playBrickClatter(x?: number, y?: number, z?: number): void {
-    const ctx = this.ready();
-    if (!ctx) return;
-    const now = ctx.currentTime;
-    if (now - this.lastClatter < 0.05) return;
-    const out = this.getOutput(ctx, x, y, z, 85);
-    if (!out) return;
-    this.lastClatter = now;
-
-    const osc = ctx.createOscillator();
-    const g = ctx.createGain();
-    osc.type = 'square';
-    const base = 320 + Math.random() * 440;
-    osc.frequency.setValueAtTime(base, now);
-    osc.frequency.exponentialRampToValueAtTime(base * 0.55, now + 0.045);
-    g.gain.setValueAtTime(0.06, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
-    osc.connect(g);
-    g.connect(out);
-    osc.start(now);
-    osc.stop(now + 0.055);
+    this.playPreset('clatter', x, y, z, { maxDist: 85, key: 'clatter', cooldownMs: 50 });
   }
+  public playOof(x?: number, y?: number, z?: number): void { this.playPreset('death', x, y, z, { maxDist: 95 }); }
+  public playTileDrop(x?: number, y?: number, z?: number): void { this.playPreset('tileDrop', x, y, z, { maxDist: 75 }); }
+  public playCheckpoint(x?: number, y?: number, z?: number): void { this.playPreset('checkpoint', x, y, z, { maxDist: 110 }); }
+  public playRoundChime(): void { this.playPreset('roundChime', undefined, undefined, undefined, { key: 'chime', cooldownMs: 250 }); }
+  public playInteract(x?: number, y?: number, z?: number): void { this.playPreset('interact', x, y, z, { maxDist: 90 }); }
 
-  public playOof(x?: number, y?: number, z?: number): void {
-    const ctx = this.ready();
-    if (!ctx) return;
-    const out = this.getOutput(ctx, x, y, z, 95);
-    if (!out) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const g = ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(245, now);
-    osc.frequency.exponentialRampToValueAtTime(112, now + 0.24);
-    g.gain.setValueAtTime(0.24, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
-    osc.connect(g);
-    g.connect(out);
-    osc.start(now);
-    osc.stop(now + 0.30);
-  }
-
-  public playTileDrop(x?: number, y?: number, z?: number): void {
-    const ctx = this.ready();
-    if (!ctx) return;
-    const out = this.getOutput(ctx, x, y, z, 75);
-    if (!out) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const g = ctx.createGain();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(520, now);
-    osc.frequency.exponentialRampToValueAtTime(180, now + 0.11);
-    g.gain.setValueAtTime(0.10, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
-    osc.connect(g);
-    g.connect(out);
-    osc.start(now);
-    osc.stop(now + 0.13);
-  }
-
-  public playCheckpoint(x?: number, y?: number, z?: number): void {
-    const ctx = this.ready();
-    if (!ctx) return;
-    const out = this.getOutput(ctx, x, y, z, 110);
-    if (!out) return;
-    const now = ctx.currentTime;
-    const notes = [523.25, 659.25, 783.99];
-    notes.forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = 'sine';
-      const t = now + i * 0.065;
-      osc.frequency.setValueAtTime(freq, t);
-      g.gain.setValueAtTime(0.14, t);
-      g.gain.exponentialRampToValueAtTime(0.001, t + 0.22);
-      osc.connect(g);
-      g.connect(out);
-      osc.start(t);
-      osc.stop(t + 0.24);
-    });
-  }
-
-  public playRoundChime(): void {
-    const ctx = this.ready();
-    if (!ctx || !this.buses) return;
-    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (nowMs - this.lastChimeMs < 250) return;
-    this.lastChimeMs = nowMs;
-    const now = ctx.currentTime;
-    const notes = [440, 554.37, 659.25, 880];
-    notes.forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = 'triangle';
-      const t = now + i * 0.08;
-      osc.frequency.setValueAtTime(freq, t);
-      g.gain.setValueAtTime(0.13, t);
-      g.gain.exponentialRampToValueAtTime(0.001, t + 0.30);
-      osc.connect(g);
-      g.connect(this.buses!.sfx);
-      osc.start(t);
-      osc.stop(t + 0.32);
-    });
-  }
-
-  public playInteract(x?: number, y?: number, z?: number): void {
-    const ctx = this.ready();
-    if (!ctx) return;
-    const out = this.getOutput(ctx, x, y, z, 90);
-    if (!out) return;
-    const now = ctx.currentTime;
-    const notes = [587.33, 880];
-    notes.forEach((freq, i) => {
-      const osc = ctx.createOscillator();
-      const g = ctx.createGain();
-      osc.type = 'sine';
-      const t = now + i * 0.055;
-      osc.frequency.setValueAtTime(freq, t);
-      g.gain.setValueAtTime(0.13, t);
-      g.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
-      osc.connect(g);
-      g.connect(out);
-      osc.start(t);
-      osc.stop(t + 0.17);
-    });
-  }
-
-  private lastFoleyMs = 0;
   private ambientNodes = new Map<string, { src: AudioScheduledSourceNode; gain: GainNode; filter: BiquadFilterNode }>();
   private desiredAmbient = new Map<'wind' | 'rain' | 'water' | 'neon' | 'cave', number>();
 
   public playFallThud(x?: number, y?: number, z?: number, pitch = 1, gainScale = 1): void {
-    const ctx = this.ready();
-    if (!ctx) return;
-    const out = this.getOutput(ctx, x, y, z, 90);
-    if (!out) return;
-    const now = ctx.currentTime;
-    const osc = ctx.createOscillator();
-    const g = ctx.createGain();
-    osc.type = 'sine';
-    osc.frequency.setValueAtTime(140 * pitch, now);
-    osc.frequency.exponentialRampToValueAtTime(48 * pitch, now + 0.16);
-    g.gain.setValueAtTime(0.24 * gainScale, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
-    osc.connect(g);
-    g.connect(out);
-    osc.start(now);
-    osc.stop(now + 0.19);
+    this.playPreset('fallThud', x, y, z, { maxDist: 90, pitchMul: pitch, gain: gainScale });
   }
 
-  /**
-   * Velocity-proportional dynamic physical foley (plastic, concrete/stone, metal truss, neon).
-   */
+  /** Velocity-proportional physical foley; the floor material picks the toy body. */
   public playImpactFoley(speed: number, mat: number, x?: number, y?: number, z?: number): void {
-    const ctx = this.ready();
-    if (!ctx || !this.noiseBuf) return;
-    const nowMs = performance.now();
-    if (nowMs - this.lastFoleyMs < 45) return;
-    this.lastFoleyMs = nowMs;
-
-    const out = this.getOutput(ctx, x, y, z, 110);
-    if (!out) return;
-    const intensity = Math.max(0.08, Math.min(1.0, (speed - 5) / 28));
-    const now = ctx.currentTime;
-
-    // Material-dependent resonant body hit
-    const osc = ctx.createOscillator();
-    const og = ctx.createGain();
-    const isMetal = mat === 4;
-    const isStone = mat === 1;
-    osc.type = isMetal ? 'triangle' : isStone ? 'sine' : 'square';
-    const baseFreq = isMetal ? 520 : isStone ? 145 : 280;
-    const jitter = 0.9 + Math.random() * 0.22;
-    osc.frequency.setValueAtTime(baseFreq * jitter, now);
-    osc.frequency.exponentialRampToValueAtTime(baseFreq * (isMetal ? 0.85 : 0.45) * jitter, now + (isMetal ? 0.22 : 0.11));
-    og.gain.setValueAtTime(intensity * (isMetal ? 0.14 : 0.18), now);
-    og.gain.exponentialRampToValueAtTime(0.001, now + (isMetal ? 0.24 : 0.12));
-    osc.connect(og);
-    og.connect(out);
-    osc.start(now);
-    osc.stop(now + (isMetal ? 0.26 : 0.13));
-
-    // Short filtered noise transient
-    const nsrc = ctx.createBufferSource();
-    nsrc.buffer = this.noiseBuf;
-    const flt = ctx.createBiquadFilter();
-    flt.type = 'bandpass';
-    flt.frequency.setValueAtTime(isMetal ? 3400 : isStone ? 900 : 1850, now);
-    flt.Q.value = isMetal ? 4.0 : 1.5;
-    const ng = ctx.createGain();
-    ng.gain.setValueAtTime(intensity * 0.16, now);
-    ng.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
-    nsrc.connect(flt);
-    flt.connect(ng);
-    ng.connect(out);
-    nsrc.start(now);
-    nsrc.stop(now + 0.09);
+    const gain = Math.max(0.08, Math.min(1.0, (speed - 5) / 28));
+    this.playPreset(impactPresetForMaterial(mat), x, y, z, { maxDist: 110, gain, key: 'foley', cooldownMs: 45 });
   }
 
   /**
