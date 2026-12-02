@@ -13,6 +13,8 @@ import { schedulePatch, type VoiceResources } from './patchVoice';
 import { FakeAudioContext, installFakeAudio, type FakeNode, type FakeParam } from './fakeAudioContext';
 import { SoundEngine, MAX_VOICES } from '../audio';
 import { TOY_KIT, type ToyKitId } from './toyKit';
+import { JUMP_VEL } from '../physics';
+import { detectMovementSounds, MovementAudioState, MOVE_STEP, MOVE_LAND, MOVE_RESPAWN, type MovementAudioWorld } from './movementAudio';
 
 // --- Task 1: patch format ---
 
@@ -278,3 +280,76 @@ test('playPreset routes through the engine', () => withEngine((engine) => {
   assert.ok(engine.playPreset('jump', 0, 0, 0) > 0);
   assert.ok(engine.playPreset('uiClick', undefined, undefined, undefined, { bus: 'ui' }) > 0);
 }));
+
+// --- Task 6: movement audio detection ---
+
+function mkMoveWorld(n = 4): MovementAudioWorld {
+  return {
+    pConnected: new Uint8Array(n), pAlive: new Uint8Array(n), pGrounded: new Uint8Array(n),
+    pVelX: new Float32Array(n), pVelY: new Float32Array(n), pVelZ: new Float32Array(n),
+    pAnimPhase: new Float32Array(n), pStandingBrick: new Int16Array(n).fill(-1), bMat: new Uint8Array(16),
+  };
+}
+function moveHarness() {
+  const w = mkMoveWorld();
+  const s = new MovementAudioState(4);
+  const events: [number, number, number][] = [];
+  const run = () => detectMovementSounds(w, s, 4, (k, slot, v) => events.push([k, slot, v]));
+  w.pConnected[0] = 1; w.pAlive[0] = 1; w.pGrounded[0] = 1; w.pVelX[0] = 8;
+  return { w, events, run };
+}
+const steps = (ev: [number, number, number][]) => ev.filter((e) => e[0] === MOVE_STEP);
+
+test('a step fires each time the walk phase crosses a multiple of PI while grounded and moving', () => {
+  const { w, events, run } = moveHarness();
+  run(); // first sight primes state, emits nothing
+  w.pAnimPhase[0] = 3.3; run();
+  assert.equal(steps(events).length, 1);
+  w.pAnimPhase[0] = 6.4; run();
+  assert.equal(steps(events).length, 2);
+});
+
+test('no steps when airborne or slow', () => {
+  const air = moveHarness();
+  air.w.pGrounded[0] = 0; air.run(); air.w.pAnimPhase[0] = 3.3; air.run();
+  assert.equal(steps(air.events).length, 0);
+  const slow = moveHarness();
+  slow.w.pVelX[0] = 1; slow.run(); slow.w.pAnimPhase[0] = 3.3; slow.run();
+  assert.equal(steps(slow.events).length, 0);
+});
+
+test('a remote player at the top of a jump does not step (replicated pGrounded is the only truth)', () => {
+  const { w, events, run } = moveHarness();
+  w.pGrounded[0] = 0; w.pVelY[0] = 0.5;
+  run(); w.pAnimPhase[0] = 3.3; run();
+  assert.equal(steps(events).length, 0);
+});
+
+test('landing fires once on grounded 0->1 after falling faster than a normal jump', () => {
+  const fast = moveHarness();
+  fast.w.pGrounded[0] = 0; fast.w.pVelY[0] = -40; fast.run();
+  fast.w.pGrounded[0] = 1; fast.w.pVelY[0] = 0; fast.run(); fast.run();
+  const lands = fast.events.filter((e) => e[0] === MOVE_LAND);
+  assert.equal(lands.length, 1);
+  assert.ok(Math.abs(lands[0][2] - 40) < 1e-6);
+  const soft = moveHarness();
+  soft.w.pGrounded[0] = 0; soft.w.pVelY[0] = -JUMP_VEL; soft.run(); // landing from an ordinary jump stays quiet
+  soft.w.pGrounded[0] = 1; soft.w.pVelY[0] = 0; soft.run();
+  assert.equal(soft.events.filter((e) => e[0] === MOVE_LAND).length, 0);
+});
+
+test('respawn fires on alive 0->1', () => {
+  const { w, events, run } = moveHarness();
+  w.pAlive[0] = 0; run();
+  w.pAlive[0] = 1; run();
+  assert.equal(events.filter((e) => e[0] === MOVE_RESPAWN).length, 1);
+});
+
+test('step value is the standing brick material', () => {
+  const { w, events, run } = moveHarness();
+  w.pStandingBrick[0] = 3; w.bMat[3] = 4;
+  run(); w.pAnimPhase[0] = 3.3; run();
+  assert.equal(steps(events)[0][2], 4);
+  w.pStandingBrick[0] = -1; w.pAnimPhase[0] = 6.4; run();
+  assert.equal(steps(events)[1][2], 0);
+});

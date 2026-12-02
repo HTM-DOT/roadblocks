@@ -12,6 +12,7 @@ import {
   clamp,
 } from './math';
 import { getSoundEngine } from './audio';
+import { detectMovementSounds, MovementAudioState, MOVE_STEP, MOVE_LAND, LAND_MIN_FALL } from './audio/movementAudio';
 import {
   WorldState,
   stepWorld,
@@ -161,6 +162,25 @@ export class BloxGameEngine {
   public readonly world = new WorldState();
   public readonly sound = getSoundEngine();
   private readonly customSfxPlayer = new CustomSfxPlayer();
+  private readonly moveAudio = new MovementAudioState(MAX_PLAYERS);
+  // Bound once: called from the per-frame movement-audio scan, must not allocate.
+  private readonly onMoveSound = (kind: number, slot: number, value: number): void => {
+    const w = this.world;
+    const x = w.pPosX[slot], y = w.pPosY[slot], z = w.pPosZ[slot];
+    if (kind === MOVE_STEP) {
+      const local = slot === this.net.localSlot;
+      // value is the floor material: 4 truss, 2 neon, 1 smooth (MAT_* in physics.ts)
+      this.sound.playPreset(value === 4 ? 'stepMetal' : 'step', x, y, z, {
+        maxDist: 45,
+        gain: local ? 0.8 : 0.6,
+        pitchMul: value === 1 ? 1.08 : value === 2 ? 1.15 : 1,
+      });
+    } else if (kind === MOVE_LAND) {
+      this.sound.playPreset('land', x, y, z, { maxDist: 70, gain: Math.max(0.25, Math.min(1, (value - LAND_MIN_FALL) / 30)) });
+    } else {
+      this.sound.playPreset('respawn', x, y, z, { maxDist: 90 });
+    }
+  };
   public readonly bots = new BotController();
   public readonly batches = new RenderBatches();
   public readonly atmosphere: AtmosphereState = cloneAtmosphere();
@@ -647,6 +667,7 @@ export class BloxGameEngine {
     } else {
       this.world.pToolSlot[s] = slotNum;
     }
+    if (this.world.pToolSlot[s] !== 0) this.sound.playPreset('equip', undefined, undefined, undefined, { bus: 'ui' });
     this.net.markLocalToolChanged();
     this.syncHudNow();
   }
@@ -1423,6 +1444,7 @@ export class BloxGameEngine {
     this.camPosY = ey;
     this.camPosZ = ez;
     this.sound.setListener(ex, ey, ez, this.camYaw);
+    detectMovementSounds(this.world, this.moveAudio, MAX_PLAYERS, this.onMoveSound);
 
     mat4LookAt(this.viewMat, ex, ey, ez, tx, ty, tz, 0, 1, 0);
     mat4Multiply(this.viewProjMat, this.projMat, this.viewMat);
