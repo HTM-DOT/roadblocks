@@ -1,3 +1,4 @@
+import { uiSound } from './uiSounds';
 // Roadblocks Catalog (Marketplace) Browse Page & Item Detail Page.
 // Zero fake sales counters; Klautthe owns Hats/T-Shirts/Bundles, Jemni owns Faces.
 
@@ -472,6 +473,7 @@ export function mountCatalogItemDetailView(
     }
     try {
       await platformApi.buyCatalogItem(item.kind, item.rawId, currency);
+      uiSound('uiPurchase');
       await equipItem();
       cb.onOpenItem(item.key);
     } catch (err) {

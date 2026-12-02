@@ -467,7 +467,7 @@ export class InPageGameClient implements HudBridge {
         </div>
 
         <!-- Bottom-Center 1-3 Tool Hotbar -->
-        <div id="gc-hotbar" class="fixed bottom-4 left-1/2 -translate-x-1/2 flex items-end gap-2 z-20"></div>
+        <div id="gc-hotbar" data-no-click-sound class="fixed bottom-4 left-1/2 -translate-x-1/2 flex items-end gap-2 z-20"></div>
 
         <!-- ESC / CLASSIC PLATFORM MENU OVERLAY -->
         <div id="gc-menu-overlay" class="fixed inset-0 z-40 bg-black/60 flex items-center justify-center p-4 hidden">

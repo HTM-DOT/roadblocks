@@ -1,3 +1,4 @@
+import { installUiSounds, uiSound } from './uiSounds';
 // Roadblocks Platform Web Portal Shell.
 // Unmistakable Online Platform Mode (Cobalt Blue) vs. Offline Sandbox Mode (Charcoal + Amber),
 // Auth, Official Accounts (Roadblocks, Klautthe, Jemni), Catalog, 12k-Brick Studio + Visual Scripting.
@@ -137,6 +138,8 @@ export class BloxPortalApp {
 
   constructor(root: HTMLElement) {
     this.root = root;
+    // body, not root: rbConfirm dialogs and the game client mount outside the portal root.
+    installUiSounds(document.body);
     this.discovery = new ServerDiscovery(store.get().settings.lanSignalUrl);
 
     this.buildShell();
@@ -239,6 +242,7 @@ export class BloxPortalApp {
 
   private showToast(msg: string): void {
     const icon = /fail|could not|not found|no longer|error|invalid/i.test(msg) ? 'close' : /\+\d/.test(msg) ? 'star' : 'check';
+    uiSound(icon === 'close' ? 'uiError' : 'uiNotify');
     this.toastEl.innerHTML = `${uiIcon(icon, 'w-5 h-5')}<span>${esc(msg)}</span>`;
     this.toastEl.classList.remove('hidden');
     window.clearTimeout(this.toastTimer);
