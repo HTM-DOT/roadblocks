@@ -312,9 +312,9 @@ test('R6 avatar limbs pivot from hip/shoulder sockets (never upside down) across
   w.pGrounded[0] = 1;
   w.pToolSlot[0] = 1;
   batches.buildFromWorld(w);
-  assert.equal(batches.swordCount, 1);
+  // The sword is built from parts; its blade is the first brick pushed after the right arm (index 4)
   const rArmSwordHand = xform(batches.brickOpaque, 4, 0, -0.5, 0);
-  const swordTip = xform(batches.swords, 0, 0, 0, 2.0);
+  const swordTip = xform(batches.brickOpaque, 5, 0, 0, 0.5);
   assert.ok(rArmSwordHand[2] > 1.5, `Sword hand should reach forward (+Z), got z=${rArmSwordHand[2]}`);
   assert.ok(swordTip[2] > rArmSwordHand[2] + 1.5, `Sword blade should extend forward (+Z), got tip z=${swordTip[2]}`);
 });

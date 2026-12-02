@@ -117,6 +117,15 @@ const C_GUNMETAL: RGB = [0.30, 0.32, 0.36];
 const C_VIOLET: RGB = [0.36, 0.16, 0.62];
 const C_TOPHAT: RGB = [0.15, 0.16, 0.20];
 const C_FEDORA: RGB = [0.42, 0.44, 0.48];
+// Held tool palette
+const C_TOOL_GLOW: RGB = [0.55, 0.85, 1.0];
+const C_OLIVE: RGB = [0.36, 0.45, 0.20];
+const C_WARN: RGB = [0.98, 0.80, 0.15];
+const C_WOOD: RGB = [0.66, 0.43, 0.22];
+const C_WOOD_D: RGB = [0.48, 0.29, 0.13];
+const C_FUSE: RGB = [0.78, 0.62, 0.36];
+const C_SNOW: RGB = [0.92, 0.96, 1.0];
+const C_SNOW_L: RGB = [0.98, 0.99, 1.0];
 const C_FEDORA_D: RGB = [0.30, 0.32, 0.36];
 const C_ICE: RGB = [0.62, 0.85, 1.0];
 const C_ICE_L: RGB = [0.88, 0.96, 1.0];
@@ -413,6 +422,107 @@ export class RenderBatches {
     this.swords[o + 22] = 1.0;
     this.swords[o + 23] = 1.0;
     this.swordCount++;
+  }
+
+  // ---- Held tools: multi-part models built in the fist's frame (no per-frame allocation) ----
+  private tfX = 0; private tfY = 0; private tfZ = 0;
+  private tfT = 0; private tfCt = 1; private tfSt = 0;
+  private tfYaw = 0; private tfCy = 1; private tfSy = 0;
+
+  /** Sets the tool frame: origin at the fist, R = Ry(yaw)·Rx(t). */
+  private beginTool(x: number, y: number, z: number, t: number, yaw: number): void {
+    this.tfX = x; this.tfY = y; this.tfZ = z;
+    this.tfT = t; this.tfCt = Math.cos(t); this.tfSt = Math.sin(t);
+    this.tfYaw = yaw; this.tfCy = Math.cos(yaw); this.tfSy = Math.sin(yaw);
+  }
+
+  /** One part in the tool frame. kind < 0 = brick, else a PROP_* mesh. Local rotation is Rx(prx)·Rz(prz). */
+  private tp(kind: number, lx: number, ly: number, lz: number, w: number, h: number, d: number, c: RGB, mat = MAT_SMOOTH, prx = 0, prz = 0): void {
+    const y1 = ly * this.tfCt - lz * this.tfSt;
+    const z1 = ly * this.tfSt + lz * this.tfCt;
+    const px = this.tfX + lx * this.tfCy + z1 * this.tfSy;
+    const pz = this.tfZ - lx * this.tfSy + z1 * this.tfCy;
+    const py = this.tfY + y1;
+    if (kind < 0) this.pushBrick(true, px, py, pz, this.tfT + prx, this.tfYaw, prz, w, h, d, c[0], c[1], c[2], 1, mat);
+    else this.pushProp(kind, px, py, pz, this.tfT + prx, this.tfYaw, prz, w, h, d, c[0], c[1], c[2], mat);
+  }
+
+  /** Cylinder/cone segment whose local +y runs from point 0 to point 1 (tool frame). */
+  private tseg(kind: number, x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, dia: number, c: RGB, mat = MAT_SMOOTH): void {
+    const dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
+    const L = Math.hypot(dx, dy, dz) || 1;
+    this.tp(kind, (x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5, dia, L, dia, c, mat, Math.atan2(dz, dy), Math.asin(-dx / L));
+  }
+
+  /** Linked Sword: steel blade with a darker fuller and bright edge, gunmetal crossguard with gold caps and a ruby, leather grip. */
+  private pushToolSword(lunging: boolean): void {
+    const HP = Math.PI * 0.5;
+    const blade = lunging ? C_TOOL_GLOW : C_SILVER;
+    const mat = lunging ? MAT_NEON : MAT_SMOOTH;
+    this.tp(-1, 0, 0, 3.25, 0.18, 0.7, 3.8, blade, mat); // blade first: physics.test reads it as the brick after the arm
+    this.tp(-1, 0, 0, 3.05, 0.2, 0.2, 3.2, C_STEEL, mat);
+    this.tp(-1, 0, 0.33, 3.25, 0.19, 0.06, 3.8, C_WHITE, mat);
+    this.tp(-1, 0, -0.33, 3.25, 0.19, 0.06, 3.8, C_STEEL_L, mat);
+    this.tp(PROP_CONE, 0, 0, 5.5, 0.18, 0.7, 0.7, blade, mat, HP);
+    this.tp(-1, 0, 0, 1.22, 1.8, 0.44, 0.44, C_GUNMETAL); // dark guard reads against the default yellow arm
+    this.tp(PROP_SPHERE, -0.92, 0, 1.22, 0.46, 0.46, 0.46, C_GOLD_L);
+    this.tp(PROP_SPHERE, 0.92, 0, 1.22, 0.46, 0.46, 0.46, C_GOLD_L);
+    this.tp(PROP_SPHERE, 0, 0, 1.22, 0.5, 0.42, 0.5, C_RUBY);
+    this.tp(PROP_CYL, 0, 0, 0.6, 0.34, 1.0, 0.34, C_LEATHER, MAT_SMOOTH, HP);
+    this.tp(PROP_CYL, 0, 0, 0.9, 0.38, 0.08, 0.38, C_GOLD_D, MAT_SMOOTH, HP);
+  }
+
+  /** Rocket launcher: olive tube with gunmetal muzzle and flare, yellow warning band, red warhead, scope. */
+  private pushToolRocket(): void {
+    const HP = Math.PI * 0.5;
+    const ty = 0.8;
+    this.tp(PROP_CYL, 0, ty, 0.7, 0.72, 3.4, 0.72, C_OLIVE, MAT_SMOOTH, HP);
+    this.tp(PROP_CYL, 0, ty, 2.35, 0.86, 0.24, 0.86, C_GUNMETAL, MAT_SMOOTH, HP);
+    this.tp(PROP_CYL, 0, ty, -0.95, 0.88, 0.32, 0.88, C_GUNMETAL, MAT_SMOOTH, HP);
+    this.tp(PROP_CYL, 0, ty, 1.75, 0.76, 0.18, 0.76, C_WARN, MAT_SMOOTH, HP);
+    this.tp(PROP_CYL, 0, ty, 2.52, 0.48, 0.16, 0.48, C_RED, MAT_SMOOTH, HP);
+    this.tp(PROP_CONE, 0, ty, 2.85, 0.48, 0.52, 0.48, C_RED, MAT_SMOOTH, HP);
+    this.tp(-1, 0, 0.3, 0.05, 0.26, 0.7, 0.34, C_GUNMETAL, MAT_SMOOTH, -0.25);
+    this.tp(-1, 0, ty + 0.42, 0.75, 0.12, 0.16, 0.28, C_INK);
+    this.tp(PROP_CYL, 0, ty + 0.56, 0.75, 0.22, 0.8, 0.22, C_INK, MAT_SMOOTH, HP);
+    this.tp(PROP_SPHERE, 0, ty + 0.56, 1.16, 0.18, 0.18, 0.06, C_CYAN, MAT_NEON);
+  }
+
+  /** Slingshot: wooden Y fork with a leather grip wrap, red band and a stone in the pouch. */
+  private pushToolSlingshot(): void {
+    const z = 0.15;
+    this.tp(PROP_CYL, 0, 0.5, z, 0.38, 1.4, 0.38, C_WOOD);
+    this.tp(PROP_CYL, 0, 0.8, z, 0.44, 0.4, 0.44, C_LEATHER);
+    this.tseg(PROP_CYL, 0, 1.1, z, -0.6, 2.05, z, 0.32, C_WOOD);
+    this.tseg(PROP_CYL, 0, 1.1, z, 0.6, 2.05, z, 0.32, C_WOOD);
+    this.tp(PROP_SPHERE, 0, 1.14, z, 0.4, 0.4, 0.4, C_WOOD);
+    this.tp(PROP_SPHERE, -0.6, 2.05, z, 0.4, 0.4, 0.4, C_WOOD_D);
+    this.tp(PROP_SPHERE, 0.6, 2.05, z, 0.4, 0.4, 0.4, C_WOOD_D);
+    this.tseg(PROP_CYL, -0.6, 2.05, z, 0, 1.8, -0.42, 0.11, C_RED);
+    this.tseg(PROP_CYL, 0.6, 2.05, z, 0, 1.8, -0.42, 0.11, C_RED);
+    this.tp(PROP_SPHERE, 0, 1.8, -0.44, 0.44, 0.3, 0.24, C_LEATHER_D);
+    this.tp(PROP_SPHERE, 0, 1.82, -0.5, 0.26, 0.26, 0.26, C_STEEL_L);
+  }
+
+  /** Bomb: glossy black ball, steel cap, curved fuse with a flickering spark and a blinking arm light. */
+  private pushToolBomb(simTime: number): void {
+    const blink = Math.sin(simTime * 16) > 0;
+    const flick = 0.85 + 0.3 * Math.abs(Math.sin(simTime * 23));
+    this.tp(PROP_SPHERE, 0, 0.35, 0.55, 1.15, 1.15, 1.15, C_BLACK_HI);
+    this.tp(PROP_CYL, 0, 0.95, 0.46, 0.42, 0.22, 0.42, C_STEEL, MAT_SMOOTH, -0.3);
+    this.tseg(PROP_CYL, 0, 1.04, 0.43, 0.08, 1.34, 0.28, 0.08, C_FUSE);
+    this.tseg(PROP_CYL, 0.08, 1.34, 0.28, 0.2, 1.5, 0.36, 0.08, C_FUSE);
+    this.tp(PROP_SPHERE, 0.2, 1.53, 0.37, 0.26 * flick, 0.26 * flick, 0.26 * flick, C_ORANGE, MAT_NEON);
+    this.tp(PROP_SPHERE, 0.2, 1.53, 0.37, 0.12, 0.12, 0.12, C_LAMP, MAT_NEON);
+    this.tp(PROP_SPHERE, 0, 0.5, 1.12, 0.2, 0.2, 0.08, blink ? C_RUBY : C_RED_D, blink ? MAT_NEON : MAT_SMOOTH);
+  }
+
+  /** Snowball: packed white ball with a few lumps. */
+  private pushToolSnowball(): void {
+    this.tp(PROP_SPHERE, 0, 0.3, 0.7, 1.2, 1.15, 1.2, C_SNOW);
+    this.tp(PROP_SPHERE, 0.3, 0.6, 0.85, 0.46, 0.4, 0.46, C_SNOW_L);
+    this.tp(PROP_SPHERE, -0.34, 0.2, 1.05, 0.44, 0.38, 0.44, C_SNOW_L);
+    this.tp(PROP_SPHERE, 0.16, 0.0, 0.5, 0.42, 0.36, 0.42, C_SNOW_L);
   }
 
   /**
@@ -1183,20 +1293,13 @@ export class RenderBatches {
           const hy = py + (3.85 + handY) * sy;
           const hz = wz(1.50, handZ);
 
-          if (tool === TOOL_SWORD) {
-            const isLunging = world.pLungeTimer[i] > 0;
-            this.pushSword(hx, hy, hz, a + Math.PI * 0.5, yaw, isLunging ? 0.5 : 0, isLunging ? 0.65 : 0.84, isLunging ? 0.92 : 0.87, isLunging ? 1.0 : 0.91, isLunging ? MAT_NEON : MAT_SMOOTH);
-          } else if (tool === TOOL_ROCKET) {
-            this.pushBrick(true, hx, hy + 0.15, hz, 0, yaw, 0, 0.65, 0.65, 2.8, 0.22, 0.26, 0.22, 1.0, MAT_SMOOTH);
-            this.pushBrick(true, wx(1.50, handZ + 1.45), hy + 0.15, wz(1.50, handZ + 1.45), 0, yaw, 0, 0.78, 0.78, 0.38, 0.92, 0.24, 0.12, 1.0, MAT_NEON);
-          } else if (tool === TOOL_SLINGSHOT) {
-            this.pushBrick(true, hx, hy + 0.1, hz, 0, yaw, 0, 0.42, 0.95, 0.42, 0.94, 0.74, 0.14, 1.0, MAT_SMOOTH);
-          } else if (tool === TOOL_BOMB) {
-            const blink = Math.sin(world.simTime * 16) > 0;
-            this.pushSphere(hx, hy, hz, 1.1, 1.1, 1.1, blink ? 0.95 : 0.10, blink ? 0.20 : 0.10, blink ? 0.12 : 0.12, 1.0, blink ? MAT_NEON : MAT_SMOOTH);
-          } else if (tool === TOOL_SNOWBALL) {
-            this.pushBrick(true, hx, hy + 0.1, hz, 0, yaw, 0, 0.55, 0.55, 1.8, 0.22, 0.76, 0.96, 1.0, MAT_SMOOTH);
-          }
+          // Tool frame = the fist, rotated with the arm: +y up, +z forward when the arm points forward.
+          this.beginTool(hx, hy, hz, a + Math.PI * 0.5, yaw);
+          if (tool === TOOL_SWORD) this.pushToolSword(world.pLungeTimer[i] > 0);
+          else if (tool === TOOL_ROCKET) this.pushToolRocket();
+          else if (tool === TOOL_SLINGSHOT) this.pushToolSlingshot();
+          else if (tool === TOOL_BOMB) this.pushToolBomb(world.simTime);
+          else if (tool === TOOL_SNOWBALL) this.pushToolSnowball();
         }
       }
 
