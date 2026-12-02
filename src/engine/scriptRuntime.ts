@@ -8,7 +8,16 @@ import {
   MAX_PLAYERS,
   BF_SOLID,
   BF_KILL,
+  BF_DYNAMIC,
   MAT_STUDDED,
+  TAG_OP_ACTIVE,
+  TAG_OP_COLOR,
+  TAG_OP_ALPHA,
+  TAG_OP_SOLID,
+  TAG_OP_MOVE,
+  TAG_OP_POS,
+  TAG_OP_ANCHORED,
+  TAG_OP_KILL,
   SFX_JUMP,
   SFX_BOUNCE,
   SFX_SLASH,
@@ -74,6 +83,7 @@ export interface ScriptRuntimeHooks {
   onFireServer?: (name: string, payload: string) => void;
   onFireClient?: (targetSlot: number, name: string, payload: string) => void;
   onLog?: (entry: string) => void;
+  onTagOp?: (op: number, tag: string, a: number, b: number, c: number) => void;
 }
 
 export type ScriptRuntimeMode = 'solo' | 'server' | 'client';
@@ -529,66 +539,115 @@ export class BlockScriptRuntime {
 
       // World & Bricks
       case 'w_move_bricks': {
+        const tag = String(node.fields.tag || '').trim();
         const dx = this.evalNum(node, 'dx', world, th);
         const dy = this.evalNum(node, 'dy', world, th);
         const dz = this.evalNum(node, 'dz', world, th);
-        forTagBricks(String(node.fields.tag || ''), (i) => {
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        let count = 0;
+        forTagBricks(tag, (i) => {
           world.bPosX[i] += dx; world.bPosY[i] += dy; world.bPosZ[i] += dz;
           world.markBrickChanged(i);
           world.updateBrickInGrid(i);
           world.physicsBackend?.setBrickTransform?.(i, world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
+          count++;
         });
+        if (useTagOp && count > 0) this.hooks.onTagOp!(TAG_OP_MOVE, tag, dx, dy, dz);
         return;
       }
       case 'w_set_pos': {
+        const tag = String(node.fields.tag || '').trim();
         const x = this.evalNum(node, 'x', world, th);
         const y = this.evalNum(node, 'y', world, th);
         const z = this.evalNum(node, 'z', world, th);
-        forTagBricks(String(node.fields.tag || ''), (i) => {
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        let count = 0;
+        forTagBricks(tag, (i) => {
           world.bPosX[i] = x; world.bPosY[i] = y; world.bPosZ[i] = z;
           world.markBrickChanged(i);
           world.updateBrickInGrid(i);
           world.physicsBackend?.setBrickTransform?.(i, x, y, z);
+          count++;
         });
+        if (useTagOp && count > 0) this.hooks.onTagOp!(TAG_OP_POS, tag, x, y, z);
         return;
       }
       case 'w_set_color': {
+        const tag = String(node.fields.tag || '').trim();
         const rgb = getBrickRGB(Number(node.fields.colorIdx) || 0);
-        forTagBricks(String(node.fields.tag || ''), (i) => {
-          world.bColR[i] = rgb[0]; world.bColG[i] = rgb[1]; world.bColB[i] = rgb[2];
-          world.markBrickChanged(i);
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        let changed = false;
+        forTagBricks(tag, (i) => {
+          if (Math.abs(world.bColR[i] - rgb[0]) > 1e-3 || Math.abs(world.bColG[i] - rgb[1]) > 1e-3 || Math.abs(world.bColB[i] - rgb[2]) > 1e-3) {
+            changed = true;
+            world.bColR[i] = rgb[0]; world.bColG[i] = rgb[1]; world.bColB[i] = rgb[2];
+            if (!useTagOp) world.markBrickChanged(i);
+          }
         });
+        if (useTagOp && changed) this.hooks.onTagOp!(TAG_OP_COLOR, tag, rgb[0], rgb[1], rgb[2]);
         return;
       }
       case 'w_set_alpha': {
+        const tag = String(node.fields.tag || '').trim();
         const a = Math.max(0.05, Math.min(1, 1 - this.evalNum(node, 'alpha', world, th)));
-        forTagBricks(String(node.fields.tag || ''), (i) => {
-          world.bAlpha[i] = a;
-          world.markBrickChanged(i);
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        let changed = false;
+        forTagBricks(tag, (i) => {
+          if (Math.abs(world.bAlpha[i] - a) > 1e-3) {
+            changed = true;
+            world.bAlpha[i] = a;
+            if (!useTagOp) world.markBrickChanged(i);
+          }
         });
+        if (useTagOp && changed) this.hooks.onTagOp!(TAG_OP_ALPHA, tag, a, 0, 0);
         return;
       }
       case 'w_set_active': {
+        const tag = String(node.fields.tag || '').trim();
         const on = String(node.fields.val) === 'True' ? 1 : 0;
-        forTagBricks(String(node.fields.tag || ''), (i) => world.setBrickActive(i, on));
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        let changed = false;
+        forTagBricks(tag, (i) => {
+          if (world.bActive[i] !== on) {
+            changed = true;
+            world.setBrickActive(i, on, useTagOp);
+          }
+        });
+        if (useTagOp && changed) this.hooks.onTagOp!(TAG_OP_ACTIVE, tag, on, 0, 0);
         return;
       }
       case 'w_set_solid': {
+        const tag = String(node.fields.tag || '').trim();
         const on = String(node.fields.val) === 'True';
-        forTagBricks(String(node.fields.tag || ''), (i) => {
-          if (on) world.bFlags[i] |= BF_SOLID;
-          else world.bFlags[i] &= ~BF_SOLID;
-          world.markBrickChanged(i);
-          world.updateBrickInGrid(i);
-          world.physicsBackend?.setBrickSolid?.(i, on);
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        let changed = false;
+        forTagBricks(tag, (i) => {
+          const was = (world.bFlags[i] & BF_SOLID) !== 0;
+          if (was !== on) {
+            changed = true;
+            if (on) world.bFlags[i] |= BF_SOLID;
+            else world.bFlags[i] &= ~BF_SOLID;
+            if (!useTagOp) world.markBrickChanged(i);
+            world.updateBrickInGrid(i);
+            world.physicsBackend?.setBrickSolid?.(i, on);
+          }
         });
+        if (useTagOp && changed) this.hooks.onTagOp!(TAG_OP_SOLID, tag, on ? 1 : 0, 0, 0);
         return;
       }
       case 'w_set_anchored': {
+        const tag = String(node.fields.tag || '').trim();
         const anchored = String(node.fields.val) === 'True';
-        forTagBricks(String(node.fields.tag || ''), (i) => {
-          world.setBrickAnchored(i, anchored);
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        let changed = false;
+        forTagBricks(tag, (i) => {
+          const wasAnchored = (world.bFlags[i] & BF_DYNAMIC) === 0;
+          if (wasAnchored !== anchored) {
+            changed = true;
+            world.setBrickAnchored(i, anchored, useTagOp);
+          }
         });
+        if (useTagOp && changed) this.hooks.onTagOp!(TAG_OP_ANCHORED, tag, anchored ? 1 : 0, 0, 0);
         return;
       }
       case 'w_apply_impulse': {
@@ -607,11 +666,19 @@ export class BlockScriptRuntime {
         return;
       }
       case 'w_set_kill': {
+        const tag = String(node.fields.tag || '').trim();
         const on = String(node.fields.val) === 'True';
-        forTagBricks(String(node.fields.tag || ''), (i) => {
-          if (on) world.bFlags[i] |= BF_KILL;
-          else world.bFlags[i] &= ~BF_KILL;
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        let changed = false;
+        forTagBricks(tag, (i) => {
+          const was = (world.bFlags[i] & BF_KILL) !== 0;
+          if (was !== on) {
+            changed = true;
+            if (on) world.bFlags[i] |= BF_KILL;
+            else world.bFlags[i] &= ~BF_KILL;
+          }
         });
+        if (useTagOp && changed) this.hooks.onTagOp!(TAG_OP_KILL, tag, on ? 1 : 0, 0, 0);
         return;
       }
       case 'w_spawn_brick': {

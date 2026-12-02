@@ -69,7 +69,7 @@ import { CustomSfxPlayer } from '../studio/sfxSynth';
 import { initRapierPhysics, RapierPhysicsBackend } from './physicsBackend';
 import { BlockScriptRuntime } from './scriptRuntime';
 import { BotController } from './bots';
-import { NetworkManager, encodeChatPacket, encodeAvatarPacket, encodeScriptHudPacket } from './netcode';
+import { NetworkManager, encodeChatPacket, encodeAvatarPacket, encodeScriptHudPacket, encodeTagOpsPacket } from './netcode';
 import { type AvatarConfig, CLASSIC_AVATAR_PRESETS, defaultAvatar, sanitizeAvatar } from './avatar';
 import { RenderBatches } from './instanceBuilder';
 import { type IRenderer, type GraphicsTier } from './rendererWebGPU';
@@ -314,6 +314,11 @@ export class BloxGameEngine {
         }
       },
       onLog: (line) => this.opts.onScriptLog?.(line),
+      onTagOp: (op, tag, a, b, c) => {
+        if (this.net.role === 'host') {
+          this.net.broadcastRaw(encodeTagOpsPacket([{ op, tag, a, b, c }]));
+        }
+      },
     });
 
     this.net = new NetworkManager(this.world, {

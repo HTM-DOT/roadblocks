@@ -68,6 +68,16 @@ export const BF_DYNAMIC = 1 << 15; // Unanchored rigid body simulated by Rapier3
 export const BF_WATER = 1 << 16;   // Buoyancy / fluid volume
 export const BF_SEAT = 1 << 17;    // Driveable VehicleSeat
 
+// Atomic tag-level script replication opcodes (used by BlockScriptRuntime & netcode)
+export const TAG_OP_ACTIVE = 1;
+export const TAG_OP_COLOR = 2;
+export const TAG_OP_ALPHA = 3;
+export const TAG_OP_SOLID = 4;
+export const TAG_OP_MOVE = 5;
+export const TAG_OP_POS = 6;
+export const TAG_OP_ANCHORED = 7;
+export const TAG_OP_KILL = 8;
+
 // Brick geometric shapes
 export const SHAPE_BOX = 0;
 export const SHAPE_WEDGE = 1;
@@ -423,6 +433,10 @@ export class WorldState {
   public bChangedFlag = new Uint8Array(MAX_BRICKS);
   public bChangedList = new Uint16Array(MAX_BRICKS);
   public bChangedCount = 0;
+  public readonly bDirtyFlag = new Uint8Array(MAX_BRICKS);
+  public readonly bDirtyList = new Uint16Array(MAX_BRICKS);
+  public bDirtyCount = 0;
+  public bSyncAllBricksTicks = 0;
 
   // Two-level 3D Spatial Hash Grid broadphase (Level 0: 8 studs, Level 1: 32 studs, + dynamic fallback)
   private gridHead = new Int32Array(GRID_BUCKETS);
@@ -661,6 +675,9 @@ export class WorldState {
     this.pDebrisHitCooldown.fill(0);
     this.bChangedFlag.fill(0);
     this.bChangedCount = 0;
+    this.bDirtyFlag.fill(0);
+    this.bDirtyCount = 0;
+    this.bSyncAllBricksTicks = 0;
     this.gridHead.fill(-1);
     this.gridNodeCount = 0;
     this.gridLargeHead.fill(-1);
@@ -826,7 +843,7 @@ export class WorldState {
     this.physicsDirty = true;
   }
 
-  public setBrickAnchored(idx: number, anchored: boolean): void {
+  public setBrickAnchored(idx: number, anchored: boolean, skipNetMark = false): void {
     if (idx < 0 || idx >= this.brickCount) return;
     if (anchored) {
       this.bFlags[idx] &= ~BF_DYNAMIC;
@@ -839,7 +856,7 @@ export class WorldState {
       this.bAwake[idx] = 1;
       this.updateBrickInGrid(idx);
     }
-    this.markBrickChanged(idx);
+    if (!skipNetMark) this.markBrickChanged(idx);
     this.physicsBackend?.setBrickAnchored(this, idx, anchored);
   }
 
@@ -978,14 +995,20 @@ export class WorldState {
         this.bChangedList[this.bChangedCount++] = idx;
       }
     }
+    if (!this.bDirtyFlag[idx]) {
+      this.bDirtyFlag[idx] = 1;
+      if (this.bDirtyCount < MAX_BRICKS) {
+        this.bDirtyList[this.bDirtyCount++] = idx;
+      }
+    }
   }
 
-  public setBrickActive(idx: number, active: number): void {
+  public setBrickActive(idx: number, active: number, skipNetMark = false): void {
     if (idx < 0 || idx >= this.brickCount) return;
     const v = active ? 1 : 0;
     if (this.bActive[idx] !== v) {
       this.bActive[idx] = v;
-      this.markBrickChanged(idx);
+      if (!skipNetMark) this.markBrickChanged(idx);
     }
   }
 
@@ -1729,6 +1752,9 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
   world.cameraTrauma = Math.max(0, world.cameraTrauma - dt * 1.8);
   if (!isClient && world.bSyncAllDynTicks > 0) {
     world.bSyncAllDynTicks--;
+  }
+  if (!isClient && world.bSyncAllBricksTicks > 0) {
+    world.bSyncAllBricksTicks--;
   }
 
   if (world.hitstopTimer > 0) {

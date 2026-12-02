@@ -15,6 +15,16 @@ import {
   MAX_DEBRIS,
   MODE_DISASTER,
   BF_DYNAMIC,
+  BF_SOLID,
+  BF_KILL,
+  TAG_OP_ACTIVE,
+  TAG_OP_COLOR,
+  TAG_OP_ALPHA,
+  TAG_OP_SOLID,
+  TAG_OP_MOVE,
+  TAG_OP_POS,
+  TAG_OP_ANCHORED,
+  TAG_OP_KILL,
   GRAVITY,
   PROJ_PELLET,
   PROJ_BOMB,
@@ -22,6 +32,16 @@ import {
   PROJ_METEOR,
   PROJ_LAVA,
 } from './physics';
+export {
+  TAG_OP_ACTIVE,
+  TAG_OP_COLOR,
+  TAG_OP_ALPHA,
+  TAG_OP_SOLID,
+  TAG_OP_MOVE,
+  TAG_OP_POS,
+  TAG_OP_ANCHORED,
+  TAG_OP_KILL,
+};
 import { lerpAngle } from './math';
 import { AVATAR_BYTES, type AvatarConfig, defaultAvatar, packAvatarBytes, unpackAvatarBytes } from './avatar';
 
@@ -40,6 +60,7 @@ export const PKT_REMOTE_EVENT = 12;
 export const PKT_SCRIPT_FX = 13;
 export const PKT_PING = 14;
 export const PKT_PONG = 15;
+export const PKT_TAG_OP = 16;
 
 export const INTERP_DELAY_MS = 100;
 const SNAP_RING_SIZE = 16;
@@ -59,6 +80,10 @@ const TX_SNAP_U8 = new Uint8Array(TX_SNAP_BUF);
 const TX_EVENT_BUF = new ArrayBuffer(1024);
 const TX_EVENT_VIEW = new DataView(TX_EVENT_BUF);
 const TX_EVENT_U8 = new Uint8Array(TX_EVENT_BUF);
+
+const TX_TAG_OP_BUF = new ArrayBuffer(4096);
+const TX_TAG_OP_VIEW = new DataView(TX_TAG_OP_BUF);
+const TX_TAG_OP_U8 = new Uint8Array(TX_TAG_OP_BUF);
 
 const TEXT_ENC = new TextEncoder();
 const ATMOS_NET_LIST: readonly string[] = ['', 'day', 'sunset', 'night', 'storm', 'blizzard', 'volcano', 'sandstorm', 'acid'];
@@ -224,10 +249,39 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
   const deltaCountOffset = o;
   o += 2;
   let dSent = 0;
-  if (world.bChangedCount > 0) {
+  // Priority 1: Freshly mutated bricks this tick (instant delivery ahead of any backlog!)
+  if (world.bDirtyCount > 0) {
+    const cap = Math.min(world.bDirtyCount, MAX_BRICK_DELTAS);
+    let taken = 0;
+    for (; taken < cap && o + 17 <= TX_SNAP_BUF.byteLength; taken++) {
+      const idx = world.bDirtyList[taken];
+      world.bDirtyFlag[idx] = 0;
+      v.setUint16(o, idx, true); o += 2;
+      v.setUint8(o++, world.bActive[idx]);
+      v.setUint32(o, world.bFlags[idx], true); o += 4;
+      v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColR[idx] * 255))));
+      v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColG[idx] * 255))));
+      v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColB[idx] * 255))));
+      v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bAlpha[idx] * 255))));
+      v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosX[idx] * 32))), true); o += 2;
+      v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosY[idx] * 32))), true); o += 2;
+      v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosZ[idx] * 32))), true); o += 2;
+      dSent++;
+    }
+    if (taken < world.bDirtyCount) {
+      world.bDirtyList.copyWithin(0, taken, world.bDirtyCount);
+      world.bDirtyCount -= taken;
+    } else {
+      world.bDirtyCount = 0;
+    }
+  }
+  // Priority 2: Background reconciliation / late-joiner catch-up
+  if (world.bChangedCount > 0 && dSent < MAX_BRICK_DELTAS) {
     const total = world.bChangedCount;
-    const cap = Math.min(total, MAX_BRICK_DELTAS);
-    const start = total > MAX_BRICK_DELTAS ? (world.bChangedCursor % total) : 0;
+    const bgBudget = world.bSyncAllBricksTicks > 0 ? (MAX_BRICK_DELTAS - dSent) : Math.min(24, MAX_BRICK_DELTAS - dSent);
+    const cap = Math.min(total, bgBudget);
+    const start = total > cap ? (world.bChangedCursor % total) : 0;
+    let bgSent = 0;
     for (let k = 0; k < cap && o + 17 <= TX_SNAP_BUF.byteLength; k++) {
       const idx = world.bChangedList[(start + k) % total];
       v.setUint16(o, idx, true); o += 2;
@@ -241,14 +295,15 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
       v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosY[idx] * 32))), true); o += 2;
       v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosZ[idx] * 32))), true); o += 2;
       dSent++;
+      bgSent++;
     }
-    if (total > MAX_BRICK_DELTAS) {
-      world.bChangedCursor = (start + dSent) % total;
+    if (total > bgBudget) {
+      world.bChangedCursor = (start + bgSent) % total;
     }
-  } else {
+  } else if (world.bChangedCount === 0 && dSent === 0) {
     const scanCap = Math.min(world.brickCount, 1024);
     for (let idx = 0; idx < scanCap && dSent < MAX_BRICK_DELTAS && o + 17 <= TX_SNAP_BUF.byteLength; idx++) {
-      if (!world.bActive[idx]) {
+      if (!world.bActive[idx] && world.bTagIdx[idx] === 0) {
         v.setUint16(o, idx, true); o += 2;
         v.setUint8(o++, 0);
         v.setUint32(o, world.bFlags[idx], true); o += 4;
@@ -548,6 +603,139 @@ export function encodePongPacket(tsMs: number): Uint8Array<ArrayBuffer> {
   TX_EVENT_VIEW.setUint8(0, PKT_PONG);
   TX_EVENT_VIEW.setFloat64(1, tsMs, true);
   return TX_EVENT_U8.subarray(0, 9);
+}
+
+export interface TagOpEntry {
+  op: number;
+  tag: string;
+  a: number;
+  b: number;
+  c: number;
+}
+
+/**
+ * Encodes batched atomic tag operations (e.g. toggling 360+ GIF/video frame bricks in ~10 bytes)
+ * into <= 4096-byte PKT_TAG_OP packets so multi-thousand-brick animations run at full script FPS online.
+ */
+export function encodeTagOpsPackets(ops: readonly TagOpEntry[]): Uint8Array<ArrayBuffer>[] {
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  if (ops.length === 0) return chunks;
+  let o = 3;
+  let count = 0;
+  TX_TAG_OP_VIEW.setUint8(0, PKT_TAG_OP);
+
+  for (let i = 0; i < ops.length; i++) {
+    const e = ops[i];
+    const tb = TEXT_ENC.encode(e.tag.slice(0, 32));
+    const payloadLen = e.op === TAG_OP_COLOR ? 3 : (e.op === TAG_OP_MOVE || e.op === TAG_OP_POS) ? 12 : 1;
+    const entryLen = 2 + tb.length + payloadLen;
+    if (count > 0 && o + entryLen > TX_TAG_OP_BUF.byteLength) {
+      TX_TAG_OP_VIEW.setUint16(1, count, true);
+      chunks.push(TX_TAG_OP_U8.slice(0, o));
+      o = 3;
+      count = 0;
+      TX_TAG_OP_VIEW.setUint8(0, PKT_TAG_OP);
+    }
+    TX_TAG_OP_VIEW.setUint8(o++, e.op & 0xff);
+    TX_TAG_OP_VIEW.setUint8(o++, tb.length);
+    TX_TAG_OP_U8.set(tb, o);
+    o += tb.length;
+    if (e.op === TAG_OP_COLOR) {
+      TX_TAG_OP_VIEW.setUint8(o++, Math.max(0, Math.min(255, Math.round(e.a * 255))));
+      TX_TAG_OP_VIEW.setUint8(o++, Math.max(0, Math.min(255, Math.round(e.b * 255))));
+      TX_TAG_OP_VIEW.setUint8(o++, Math.max(0, Math.min(255, Math.round(e.c * 255))));
+    } else if (e.op === TAG_OP_MOVE || e.op === TAG_OP_POS) {
+      TX_TAG_OP_VIEW.setFloat32(o, e.a, true); o += 4;
+      TX_TAG_OP_VIEW.setFloat32(o, e.b, true); o += 4;
+      TX_TAG_OP_VIEW.setFloat32(o, e.c, true); o += 4;
+    } else if (e.op === TAG_OP_ALPHA) {
+      TX_TAG_OP_VIEW.setUint8(o++, Math.max(1, Math.min(255, Math.round(e.a * 255))));
+    } else {
+      TX_TAG_OP_VIEW.setUint8(o++, e.a ? 1 : 0);
+    }
+    count++;
+  }
+
+  if (count > 0) {
+    TX_TAG_OP_VIEW.setUint16(1, count, true);
+    chunks.push(TX_TAG_OP_U8.slice(0, o));
+  }
+  return chunks;
+}
+
+export function encodeTagOpsPacket(ops: readonly TagOpEntry[]): Uint8Array<ArrayBuffer> {
+  const chunks = encodeTagOpsPackets(ops);
+  return chunks.length > 0 ? chunks[0] : TX_TAG_OP_U8.subarray(0, 0);
+}
+
+export function applyTagOpsPacket(view: DataView, u8: Uint8Array, world: WorldState): number {
+  if (u8.length < 3 || view.getUint8(0) !== PKT_TAG_OP) return 0;
+  const count = view.getUint16(1, true);
+  let o = 3;
+  let applied = 0;
+
+  for (let k = 0; k < count && o + 2 <= u8.length; k++) {
+    const op = view.getUint8(o++);
+    const tagLen = view.getUint8(o++);
+    if (o + tagLen > u8.length) break;
+    const tag = TEXT_DEC.decode(u8.subarray(o, o + tagLen));
+    o += tagLen;
+
+    let a = 0, b = 0, c = 0;
+    if (op === TAG_OP_COLOR) {
+      if (o + 3 > u8.length) break;
+      a = view.getUint8(o++) / 255;
+      b = view.getUint8(o++) / 255;
+      c = view.getUint8(o++) / 255;
+    } else if (op === TAG_OP_MOVE || op === TAG_OP_POS) {
+      if (o + 12 > u8.length) break;
+      a = view.getFloat32(o, true); o += 4;
+      b = view.getFloat32(o, true); o += 4;
+      c = view.getFloat32(o, true); o += 4;
+    } else if (op === TAG_OP_ALPHA) {
+      if (o + 1 > u8.length) break;
+      a = view.getUint8(o++) / 255;
+    } else {
+      if (o + 1 > u8.length) break;
+      a = view.getUint8(o++) ? 1 : 0;
+    }
+
+    const list = world.getBricksByTag(tag);
+    for (let i = 0; i < list.length; i++) {
+      const idx = list[i];
+      if (op === TAG_OP_ACTIVE) {
+        world.bActive[idx] = a ? 1 : 0;
+      } else if (op === TAG_OP_COLOR) {
+        world.bColR[idx] = a; world.bColG[idx] = b; world.bColB[idx] = c;
+      } else if (op === TAG_OP_ALPHA) {
+        world.bAlpha[idx] = a;
+      } else if (op === TAG_OP_SOLID) {
+        if (a) world.bFlags[idx] |= BF_SOLID;
+        else world.bFlags[idx] &= ~BF_SOLID;
+        world.updateBrickInGrid(idx);
+      } else if (op === TAG_OP_MOVE) {
+        world.bPosX[idx] += a; world.bPosY[idx] += b; world.bPosZ[idx] += c;
+        world.updateBrickInGrid(idx);
+      } else if (op === TAG_OP_POS) {
+        world.bPosX[idx] = a; world.bPosY[idx] = b; world.bPosZ[idx] = c;
+        world.updateBrickInGrid(idx);
+      } else if (op === TAG_OP_ANCHORED) {
+        if (a) {
+          world.bFlags[idx] &= ~BF_DYNAMIC;
+          world.bAwake[idx] = 0;
+          world.bVelX[idx] = 0; world.bVelY[idx] = 0; world.bVelZ[idx] = 0;
+        } else {
+          world.bFlags[idx] |= BF_DYNAMIC | BF_SOLID;
+          world.updateBrickInGrid(idx);
+        }
+      } else if (op === TAG_OP_KILL) {
+        if (a) world.bFlags[idx] |= BF_KILL;
+        else world.bFlags[idx] &= ~BF_KILL;
+      }
+    }
+    applied++;
+  }
+  return applied;
 }
 
 /**
@@ -2783,6 +2971,8 @@ export class NetworkManager {
       const sentTs = view.getFloat64(1, true);
       const rtt = Math.max(1, Math.min(9999, performance.now() - sentTs));
       this.pingMs = this.pingMs > 0 ? this.pingMs * 0.7 + rtt * 0.3 : rtt;
+    } else if (kind === PKT_TAG_OP && u8.length >= 3) {
+      applyTagOpsPacket(view, u8, this.world);
     }
   }
 

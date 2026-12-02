@@ -38,6 +38,14 @@ import {
   encodeRemoteEventPacket,
   encodeScriptFxPacket,
   encodePongPacket,
+  encodeTagOpsPackets,
+  TAG_OP_ACTIVE,
+  TAG_OP_COLOR,
+  TAG_OP_ALPHA,
+  TAG_OP_SOLID,
+  TAG_OP_ANCHORED,
+  TAG_OP_KILL,
+  type TagOpEntry,
 } from '../src/engine/netcode';
 import {
   AVATAR_BYTES,
@@ -109,6 +117,11 @@ export class ServerGameRoom {
   private simAccum = 0;
   private disposed = false;
   private allowedToolCount = 3;
+  private pendingTagOps: TagOpEntry[] = [];
+  private readonly latestTagState = new Map<
+    string,
+    { active?: number; color?: [number, number, number]; alpha?: number; solid?: number; anchored?: number; kill?: number }
+  >();
 
   private readonly simCallbacks: SimCallbacks;
 
@@ -177,6 +190,37 @@ export class ServerGameRoom {
           const cid = this.slotToClient.get(targetSlot);
           if (cid) this.transport.sendBinaryToClient(cid, pkt);
         }
+      },
+      onTagOp: (op, tag, a, b, c) => {
+        if (
+          op === TAG_OP_ACTIVE ||
+          op === TAG_OP_COLOR ||
+          op === TAG_OP_ALPHA ||
+          op === TAG_OP_SOLID ||
+          op === TAG_OP_ANCHORED ||
+          op === TAG_OP_KILL
+        ) {
+          let rec = this.latestTagState.get(tag);
+          if (!rec) {
+            rec = {};
+            this.latestTagState.set(tag, rec);
+          }
+          if (op === TAG_OP_ACTIVE) rec.active = a ? 1 : 0;
+          else if (op === TAG_OP_COLOR) rec.color = [a, b, c];
+          else if (op === TAG_OP_ALPHA) rec.alpha = a;
+          else if (op === TAG_OP_SOLID) rec.solid = a ? 1 : 0;
+          else if (op === TAG_OP_ANCHORED) rec.anchored = a ? 1 : 0;
+          else if (op === TAG_OP_KILL) rec.kill = a ? 1 : 0;
+
+          for (let i = 0; i < this.pendingTagOps.length; i++) {
+            const p = this.pendingTagOps[i];
+            if (p.op === op && p.tag === tag) {
+              p.a = a; p.b = b; p.c = c;
+              return;
+            }
+          }
+        }
+        this.pendingTagOps.push({ op, tag, a, b, c });
       },
     });
 
@@ -372,6 +416,7 @@ export class ServerGameRoom {
     }
 
     this.world.bSyncAllDynTicks = 6;
+    this.world.bSyncAllBricksTicks = Math.min(30, Math.ceil(this.world.bChangedCount / 160) + 2);
     this.sendWelcomeToClient(clientId, slot);
     this.transport.broadcastBinaryToRoom(Buffer.from(encodeAvatarPacket(slot, safeAv)));
     if (customTShirtPixels && customTShirtPixels.length === 256) {
@@ -397,6 +442,20 @@ export class ServerGameRoom {
       if (this.world.pConnected[i] && this.world.pHasCustomTShirt[i]) {
         const tp = Buffer.from(encodeCustomTShirtPacket(i, this.world.pCustomTShirt.subarray(i * 256, (i + 1) * 256)));
         this.transport.sendBinaryToClient(clientId, tp);
+      }
+    }
+    if (this.latestTagState.size > 0) {
+      const syncOps: TagOpEntry[] = [];
+      for (const [tag, st] of this.latestTagState.entries()) {
+        if (st.active !== undefined) syncOps.push({ op: TAG_OP_ACTIVE, tag, a: st.active, b: 0, c: 0 });
+        if (st.color !== undefined) syncOps.push({ op: TAG_OP_COLOR, tag, a: st.color[0], b: st.color[1], c: st.color[2] });
+        if (st.alpha !== undefined) syncOps.push({ op: TAG_OP_ALPHA, tag, a: st.alpha, b: 0, c: 0 });
+        if (st.solid !== undefined) syncOps.push({ op: TAG_OP_SOLID, tag, a: st.solid, b: 0, c: 0 });
+        if (st.anchored !== undefined) syncOps.push({ op: TAG_OP_ANCHORED, tag, a: st.anchored, b: 0, c: 0 });
+        if (st.kill !== undefined) syncOps.push({ op: TAG_OP_KILL, tag, a: st.kill, b: 0, c: 0 });
+      }
+      for (const chunk of encodeTagOpsPackets(syncOps)) {
+        this.transport.sendBinaryToClient(clientId, Buffer.from(chunk));
       }
     }
   }
@@ -621,6 +680,13 @@ export class ServerGameRoom {
     }
 
     this.scriptRuntime.tick(this.world, FIXED_DT, this.simCallbacks);
+    if (this.pendingTagOps.length > 0) {
+      const chunks = encodeTagOpsPackets(this.pendingTagOps);
+      this.pendingTagOps.length = 0;
+      for (const chunk of chunks) {
+        this.transport.broadcastBinaryToRoom(Buffer.from(chunk));
+      }
+    }
 
     // Run official round logic (Obby/SFOTH/Doomspire/Disaster/Spleef)
     if (!this.repo.state.places[this.placeId]) {
@@ -666,5 +732,7 @@ export class ServerGameRoom {
     this.rapierBackend = null;
     this.players.clear();
     this.slotToClient.clear();
+    this.pendingTagOps.length = 0;
+    this.latestTagState.clear();
   }
 }

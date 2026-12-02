@@ -6,6 +6,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { WebSocket } from 'ws';
 import { RoadblocksRepository } from './db';
+import { packBricks, type PublishedPlaceRecord } from './types';
 import { WsRoomHub, type BusAdapter, type SharedRoom } from './rooms';
 import {
   WorldState,
@@ -13,6 +14,7 @@ import {
   BTN_JUMP,
   BTN_USE,
   MODE_DOOMSPIRE,
+  BF_SOLID,
   MAX_PROJECTILES,
   MAX_DEBRIS,
 } from '../src/engine/physics';
@@ -455,6 +457,163 @@ test('Multi-Isolate Bus Guarantee: in-flight queue preserves 100% of PKT_INPUT s
     assert.deepEqual(inputSeqs, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10], 'Inputs must arrive in exact FIFO seq order 1..10');
   } finally {
     hub.dispose();
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});
+
+test('High-FPS 3,240-brick 9-frame Jumbotron animation (Cutie Mew Mew benchmark): atomic 10 FPS with zero half-frame tearing & late-joiner sync', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-mew-bench-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  const repo = await RoadblocksRepository.init();
+
+  // Build 9 GIF frame tags (gif_f0..gif_f8) * 360 bricks = 3,240 animated bricks + 1 floor
+  const bricks: Array<{ x: number; y: number; z: number; sx: number; sy: number; sz: number; colorIdx: number; mat: number; flags: number; tag?: string }> = [
+    { x: 0, y: 0, z: 0, sx: 40, sy: 2, sz: 40, colorIdx: 1, mat: 0, flags: BF_SOLID },
+  ];
+  for (let f = 0; f < 9; f++) {
+    for (let k = 0; k < 360; k++) {
+      bricks.push({ x: (k % 20) - 10, y: 6 + Math.floor(k / 20), z: -15, sx: 1, sy: 1, sz: 0.5, colorIdx: (f % 8) + 1, mat: 0, flags: BF_SOLID, tag: `gif_f${f}` });
+    }
+  }
+  const stacks: any[] = [];
+  // Main loop switching active frame every 0.1s (10 FPS) using var 'f'
+  const loopBody: any[] = [
+    {
+      id: 's0',
+      op: 'var_set',
+      fields: { name: 'f', val: 0 },
+      inputs: {
+        val: {
+          id: 'mod1',
+          op: 'op_math',
+          fields: { fn: 'mod', b: 9 },
+          inputs: {
+            a: {
+              id: 'add1',
+              op: 'op_math',
+              fields: { fn: '+', b: 1 },
+              inputs: { a: { id: 'vg1', op: 'var_get', fields: { name: 'f' } } },
+            },
+          },
+        },
+      },
+    },
+  ];
+  for (let f = 0; f < 9; f++) {
+    loopBody.push({
+      id: `if_${f}`,
+      op: 'ctrl_if_else',
+      fields: {},
+      inputs: {
+        cond: {
+          id: `cmp_${f}`,
+          op: 'op_cmp',
+          fields: { fn: '=', b: f },
+          inputs: { a: { id: `vg_${f}`, op: 'var_get', fields: { name: 'f' } } },
+        },
+      },
+      body: [{ id: `on_${f}`, op: 'w_set_active', fields: { tag: `gif_f${f}`, val: 'True' } }],
+      elseBody: [{ id: `off_${f}`, op: 'w_set_active', fields: { tag: `gif_f${f}`, val: 'False' } }],
+    });
+  }
+  loopBody.push({ id: 'w1', op: 'ctrl_wait', fields: { sec: 0.095 } });
+  stacks.push([
+    { id: 'ev', op: 'ev_game_start', fields: {} },
+    { id: 'initf', op: 'var_set', fields: { name: 'f', val: 0 } },
+    { id: 'wh', op: 'ctrl_while', fields: { cond: 1 }, body: loopBody },
+  ]);
+
+  const place: PublishedPlaceRecord = {
+    id: 'comm-mew-bench',
+    creatorId: 'u1',
+    creatorName: 'Creator',
+    title: 'Cutie Mew Mew Bench',
+    description: 'Benchmark',
+    genre: 'Social',
+    maxPlayers: 8,
+    tools: [],
+    brickCount: bricks.length,
+    packedBricks: packBricks(bricks),
+    scripts: [{ id: 'sc1', name: 'Anim', enabled: true, runContext: 'server', stacks }],
+    copyLocked: true,
+    thumbCamera: { eye: [0, 10, 20], target: [0, 10, -15] },
+    thumbDataUrl: '',
+    visits: 0, likes: 0, dislikes: 0, favorites: 0, createdAt: 1000, updatedAt: 1000,
+  };
+  repo.upsertPlace(place);
+
+  const httpServer = http.createServer();
+  const hub = new WsRoomHub(httpServer, repo);
+  await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', r));
+  const port = (httpServer.address() as { port: number }).port;
+  const url = `ws://127.0.0.1:${port}/ws`;
+
+  // Helper to inspect which gif_f* frames are currently active on a client WorldState
+  function inspectFrames(world: WorldState): { fullFrames: number[]; partialFrames: number } {
+    const fullFrames: number[] = [];
+    let partialFrames = 0;
+    for (let f = 0; f < 9; f++) {
+      let on = 0;
+      const base = 1 + f * 360;
+      for (let k = 0; k < 360; k++) on += world.bActive[base + k];
+      if (on === 360) fullFrames.push(f);
+      else if (on > 0) partialFrames++;
+    }
+    return { fullFrames, partialFrames };
+  }
+
+  const clients: ConnectedTestClient[] = [];
+  try {
+    const c1 = await createWsGameClient(url, 'StageViewer1', 0);
+    clients.push(c1);
+    const { loadCustomPlace } = await import('../src/engine/maps');
+    loadCustomPlace(c1.world, bricks, [], -28);
+    const r1 = await c1.reqRoom('create_room', { placeId: place.id, placeTitle: place.title, serverName: 'Stage', maxPlayers: 8, isPrivate: true });
+    c1.attach(r1);
+
+    let lastFullFrame = -1;
+    let uniqueFrameFlips = 0;
+    let tearingCount = 0;
+    const snapBytes: number[] = [];
+    const origHandle = c1.net.handleWebSocketBinary.bind(c1.net);
+    c1.net.handleWebSocketBinary = (ab: ArrayBuffer) => {
+      if (new Uint8Array(ab)[0] === PKT_SNAPSHOT) snapBytes.push(ab.byteLength);
+      origHandle(ab);
+      const { fullFrames, partialFrames } = inspectFrames(c1.world);
+      if (partialFrames > 0) tearingCount++;
+      if (fullFrames.length === 1 && fullFrames[0] !== lastFullFrame) {
+        lastFullFrame = fullFrames[0];
+        uniqueFrameFlips++;
+      }
+    };
+
+    // Run ~1.2 seconds of live animation -> expect ~9-12 atomic frame flips and 0 tearing
+    await new Promise((r) => setTimeout(r, 1200));
+
+    assert.equal(tearingCount, 0, 'Must have ZERO half-frame tearing on 3,240-brick Jumbotron animation');
+    assert.ok(uniqueFrameFlips >= 8, `Expected >= 8 full frame flips in 1.2s (~10 FPS), got ${uniqueFrameFlips}`);
+    const avgSnap = snapBytes.reduce((a, b) => a + b, 0) / Math.max(1, snapBytes.length);
+    assert.ok(avgSnap < 600, `Expected compact snapshot size < 600B after PKT_TAG_OP offloading, got ${avgSnap.toFixed(0)}B`);
+
+    // Late joiner connects mid-animation -> must immediately receive exact single active frame via latestTagState!
+    const c2 = await createWsGameClient(url, 'LateViewer2', 0);
+    clients.push(c2);
+    loadCustomPlace(c2.world, bricks, [], -28);
+    const r2 = await c2.reqRoom('join_room', { serverId: r1.serverId });
+    c2.attach(r2);
+    await new Promise((r) => setTimeout(r, 120));
+    const p2State = inspectFrames(c2.world);
+    assert.equal(p2State.partialFrames, 0, 'Late joiner must have 0 torn frames');
+    assert.equal(p2State.fullFrames.length, 1, 'Late joiner must immediately show exactly 1 complete active frame');
+  } finally {
+    await Promise.all(clients.map((c) => c.close()));
+    hub.dispose();
+    await new Promise<void>((r) => httpServer.close(() => r()));
     if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
     if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
     try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }

@@ -9,6 +9,16 @@ import {
   DebrisInterpolator,
   ProjectileInterpolator,
   INTERP_DELAY_MS,
+  encodeTagOpsPackets,
+  applyTagOpsPacket,
+  TAG_OP_ACTIVE,
+  TAG_OP_COLOR,
+  TAG_OP_ALPHA,
+  TAG_OP_SOLID,
+  TAG_OP_MOVE,
+  TAG_OP_POS,
+  TAG_OP_ANCHORED,
+  TAG_OP_KILL,
 } from './netcode';
 import {
   WorldState,
@@ -26,6 +36,7 @@ import {
   EVENT_LOW_GRAVITY,
   DISASTER_PHASE_ACTIVE,
   BF_BURNING,
+  BF_KILL,
   MAX_PROJECTILES,
   MAX_DEBRIS,
 } from './physics';
@@ -391,4 +402,59 @@ test('Large snapshot stress: 160 deltas + 48 debris + 24 projectiles + 32 awake 
   applySnapshotPacket(new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength), client, 0);
   assert.ok(Math.abs(client.bPosX[191] - 191 * 2) < 0.05, 'All 32 awake dynamic bricks must replicate without truncation');
   assert.ok(Math.abs(client.gravity - 42.5) < 1e-4, 'Trailing world.gravity must never be truncated');
+});
+
+test('PKT_TAG_OP roundtrip & bDirtyList priority jumps ahead of 500-brick backlog', () => {
+  const host = new WorldState();
+  host.resetPools();
+  for (let i = 0; i < 600; i++) {
+    const idx = host.addBrick(i, 2, 0, 2, 2, 2, 0.5, 0.5, 0.5, 0, BF_SOLID);
+    if (i < 10) host.setBrickTag(idx, 'led_panel');
+    if (i >= 10 && i < 15) host.setBrickTag(idx, 'moving_gate');
+  }
+  // Saturate bChangedList with 500 previously changed bricks and drain their initial dirty flags
+  for (let i = 100; i < 600; i++) {
+    host.markBrickChanged(i);
+  }
+  while (host.bDirtyCount > 0) encodeSnapshotPacket(host, 1);
+
+  // Now mutate 5 brand-new bricks at indices 20..24 -> NEXT single snapshot MUST deliver all 5 immediately!
+  for (let i = 20; i < 25; i++) {
+    host.setBrickActive(i, 0);
+  }
+  const client = new WorldState();
+  client.resetPools();
+  for (let i = 0; i < 600; i++) {
+    const idx = client.addBrick(i, 2, 0, 2, 2, 2, 0.5, 0.5, 0.5, 0, BF_SOLID);
+    if (i < 10) client.setBrickTag(idx, 'led_panel');
+    if (i >= 10 && i < 15) client.setBrickTag(idx, 'moving_gate');
+  }
+  const snap = encodeSnapshotPacket(host, 2);
+  applySnapshotPacket(new DataView(snap.buffer, snap.byteOffset, snap.byteLength), client, 0);
+  for (let i = 20; i < 25; i++) {
+    assert.equal(client.bActive[i], 0, `Freshly dirty brick ${i} must replicate on very next snapshot despite 500-brick backlog`);
+  }
+
+  // Test all 8 PKT_TAG_OP mutations
+  const chunks = encodeTagOpsPackets([
+    { op: TAG_OP_ACTIVE, tag: 'led_panel', a: 0, b: 0, c: 0 },
+    { op: TAG_OP_COLOR, tag: 'led_panel', a: 1, b: 0.2, c: 0.4 },
+    { op: TAG_OP_ALPHA, tag: 'led_panel', a: 0.5, b: 0, c: 0 },
+    { op: TAG_OP_SOLID, tag: 'led_panel', a: 0, b: 0, c: 0 },
+    { op: TAG_OP_KILL, tag: 'led_panel', a: 1, b: 0, c: 0 },
+    { op: TAG_OP_ANCHORED, tag: 'led_panel', a: 0, b: 0, c: 0 },
+    { op: TAG_OP_POS, tag: 'moving_gate', a: 25, b: 12, c: -4 },
+    { op: TAG_OP_MOVE, tag: 'moving_gate', a: 1.5, b: -2, c: 0.5 },
+  ]);
+  assert.equal(chunks.length, 1);
+  const v = new DataView(chunks[0].buffer, chunks[0].byteOffset, chunks[0].byteLength);
+  const applied = applyTagOpsPacket(v, chunks[0], client);
+  assert.equal(applied, 8);
+  assert.equal(client.bActive[0], 0);
+  assert.ok(Math.abs(client.bColR[0] - 1.0) < 0.01);
+  assert.ok(Math.abs(client.bAlpha[0] - 0.5) < 0.02);
+  assert.ok((client.bFlags[0] & BF_KILL) !== 0);
+  assert.ok((client.bFlags[0] & BF_DYNAMIC) !== 0);
+  assert.ok(Math.abs(client.bPosX[10] - 26.5) < 0.01);
+  assert.ok(Math.abs(client.bPosY[10] - 10.0) < 0.01);
 });
