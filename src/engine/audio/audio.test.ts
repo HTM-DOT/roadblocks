@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createSfxAsset } from '../../studio/sfxSynth';
+import { createSfxAsset, CustomSfxPlayer } from '../../studio/sfxSynth';
 import {
   assetToPatch,
   sanitizePatch,
@@ -211,4 +211,35 @@ test('mute skips scheduling', () => withEngine((engine) => {
   engine.unlock();
   engine.setMuted(true);
   assert.equal(engine.playPatch(simplePatch()), 0);
+}));
+
+// --- Task 4: CustomSfxPlayer on the shared engine ---
+
+function waveAsset() {
+  const a = createSfxAsset('Blip', 'wave');
+  a.noiseMix = 0;
+  return a;
+}
+
+test('custom player shares the engine context', () => withEngine((engine, contexts) => {
+  engine.unlock();
+  const player = new CustomSfxPlayer(engine);
+  assert.ok(player.playAsset(waveAsset()) > 0);
+  assert.equal(contexts.length, 1);
+}));
+
+test('wave assets play through assetToPatch', () => withEngine((engine, contexts) => {
+  engine.unlock();
+  const ctx = contexts[0];
+  const osc0 = ctx.counts.createOscillator || 0;
+  const src0 = ctx.counts.createBufferSource || 0;
+  new CustomSfxPlayer(engine).playAsset(waveAsset());
+  assert.equal((ctx.counts.createOscillator || 0) - osc0, 1);
+  assert.equal((ctx.counts.createBufferSource || 0) - src0, 0);
+}));
+
+test('engine mute silences custom player', () => withEngine((engine) => {
+  engine.unlock();
+  engine.setMuted(true);
+  assert.equal(new CustomSfxPlayer(engine).playAsset(waveAsset()), 0);
 }));

@@ -275,7 +275,6 @@ export class BloxGameEngine {
     if (typeof opts.shiftLock === 'boolean') this.shiftLock = opts.shiftLock;
     if (typeof opts.volume === 'number') {
       this.sound.setVolume(opts.volume);
-      this.customSfxPlayer.setVolume(opts.volume);
     }
     if (typeof opts.botCount === 'number') this.world.botCount = clamp(Math.round(opts.botCount), 0, MAX_PLAYERS - 1);
 
@@ -301,7 +300,6 @@ export class BloxGameEngine {
       },
       onCustomSfx: (name) => {
         if (this.net.role === 'host') this.net.broadcastScriptFx(2, 0, 0, 0, 0, name);
-        this.syncCustomAudioState();
         if (this.sound.isMuted()) return;
         const list = this.opts.customPlace?.customSfx;
         if (!list || list.length === 0) return;
@@ -373,7 +371,6 @@ export class BloxGameEngine {
         if (fxKind === 1) {
           this.simCallbacks.onSfx?.(Math.round(a), b, c, d);
         } else if (fxKind === 2 && text) {
-          this.syncCustomAudioState();
           if (this.sound.isMuted()) return;
           const list = this.opts.customPlace?.customSfx;
           const key = text.toLowerCase();
@@ -796,7 +793,6 @@ export class BloxGameEngine {
     if (e.code === 'KeyR' && !e.repeat) { this.triggerResetCharacter(); return; }
     if (e.code === 'KeyM' && !e.repeat) {
       this.sound.setMuted(!this.sound.isMuted());
-      this.syncCustomAudioState();
       this.syncHudNow();
       return;
     }
@@ -1117,14 +1113,6 @@ export class BloxGameEngine {
       this.net.sendBrickClick(b);
     } else {
       this.scriptRuntime.triggerBrickClicked(this.world, this.net.localSlot, b);
-    }
-  }
-
-  private syncCustomAudioState(): void {
-    const muted = this.sound.isMuted();
-    this.customSfxPlayer.setMuted(muted);
-    if (!muted) {
-      this.customSfxPlayer.setVolume(this.sound.getVolume());
     }
   }
 
@@ -1478,7 +1466,6 @@ export class BloxGameEngine {
   }
 
   private syncHudNow(): void {
-    this.syncCustomAudioState();
     this.hud.onSyncHud(
       this.world,
       this.net.localSlot,

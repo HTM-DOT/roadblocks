@@ -6,7 +6,9 @@
 import type { CustomSfxAsset, CustomSfxNote } from '../../server/types';
 
 import { WAVE_SAMPLES, CURVE_POINTS } from '../engine/audio/patch';
-import { createPeriodicWaveFromSamples } from '../engine/audio/patchVoice';
+import { createPeriodicWaveFromSamples, schedulePatch } from '../engine/audio/patchVoice';
+import { assetToPatch } from '../engine/audio/patch';
+import { getSoundEngine, type SoundEngine } from '../engine/audio';
 export { createPeriodicWaveFromSamples };
 export { WAVE_SAMPLES, CURVE_POINTS };
 export const MAX_MIDI_NOTES = 800;
@@ -502,29 +504,25 @@ export class CustomSfxPlayer {
   private timeBuf = new Float32Array(256);
   private freqBuf = new Uint8Array(128);
 
+  constructor(private readonly engine: SoundEngine = getSoundEngine()) {}
+
   private ensureAudio(): AudioContext | null {
-    if (!this.ctx) {
-      const AC = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      if (!AC) return null;
-      this.ctx = new AC();
-      this.masterGain = this.ctx.createGain();
+    const ctx = this.engine.ensureContext();
+    const bus = this.engine.getBus('sfx');
+    if (!ctx || !bus) return null;
+    if (this.ctx !== ctx || !this.masterGain) {
+      this.ctx = ctx;
+      this.masterGain = ctx.createGain();
       this.masterGain.gain.value = this.muted ? 0 : this.volume;
-      this.analyser = this.ctx.createAnalyser();
+      this.analyser = ctx.createAnalyser();
       this.analyser.fftSize = 256;
       this.analyser.smoothingTimeConstant = 0.72;
       this.masterGain.connect(this.analyser);
-      this.analyser.connect(this.ctx.destination);
-
-      const sr = this.ctx.sampleRate;
-      const buf = this.ctx.createBuffer(1, sr, sr);
-      const ch = buf.getChannelData(0);
-      for (let i = 0; i < sr; i++) ch[i] = Math.random() * 2 - 1;
-      this.noiseBuf = buf;
+      this.analyser.connect(bus);
+      this.noiseBuf = this.engine.getVoiceResources()?.noise ?? null;
     }
-    if (this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
-    }
-    return this.ctx;
+    if (ctx.state === 'suspended') this.engine.unlock();
+    return ctx;
   }
 
   public setVolume(v: number): void {
@@ -576,7 +574,8 @@ export class CustomSfxPlayer {
   public dispose(): void {
     this.stop();
     if (this.ctx) {
-      this.ctx.close().catch(() => {});
+      // The context is shared with the whole app: disconnect our chain, never close it.
+      try { this.masterGain?.disconnect(); this.analyser?.disconnect(); } catch { /* ignore */ }
       this.ctx = null;
       this.analyser = null;
       this.masterGain = null;
@@ -613,6 +612,7 @@ export class CustomSfxPlayer {
 
   /** Plays a full CustomSfxAsset (either hand-drawn 'wave' SFX or imported 'midi' sequence). */
   public playAsset(asset: CustomSfxAsset, stopPrevious = true): number {
+    if (this.engine.isMuted()) return 0;
     const ctx = this.ensureAudio();
     if (!ctx || !this.masterGain) return 0;
     const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -634,65 +634,15 @@ export class CustomSfxPlayer {
   }
 
   private playWaveAsset(ctx: AudioContext, asset: CustomSfxAsset, now: number): number {
-    const dur = Math.max(0.05, Math.min(5.0, asset.duration || 0.35));
-    const baseFreq = Math.max(30, Math.min(4000, asset.baseFreq || 440));
-    const vol = Math.max(0.02, Math.min(1, asset.volume ?? 0.75)) * 0.5;
-    const noiseMix = Math.max(0, Math.min(1, asset.noiseMix || 0));
-
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(Math.max(200, Math.min(18000, asset.filterHz || 10000)), now);
-    filter.connect(this.masterGain!);
-
-    const envGain = ctx.createGain();
-    const ampCurve = asset.ampCurve?.length ? asset.ampCurve : makeDefaultAmpCurve('pluck');
-    const curveVals = new Float32Array(ampCurve.length);
-    for (let i = 0; i < ampCurve.length; i++) {
-      curveVals[i] = Math.max(0.0001, Math.min(1, ampCurve[i])) * vol;
-    }
-    envGain.gain.setValueCurveAtTime(curveVals, now, dur);
-    envGain.gain.setValueAtTime(0.0001, now + dur);
-    envGain.connect(filter);
-
-    // Custom drawn waveform oscillator
-    if (noiseMix < 0.99) {
-      const osc = ctx.createOscillator();
-      const oscGain = ctx.createGain();
-      oscGain.gain.setValueAtTime(1 - noiseMix * 0.85, now);
-      osc.setPeriodicWave(createPeriodicWaveFromSamples(ctx, asset.wave));
-
-      const pitchCurve = asset.pitchCurve?.length ? asset.pitchCurve : makeDefaultPitchCurve('flat');
-      const freqVals = new Float32Array(pitchCurve.length);
-      for (let i = 0; i < pitchCurve.length; i++) {
-        freqVals[i] = Math.max(20, Math.min(12000, baseFreq * Math.pow(2, (pitchCurve[i] || 0) / 12)));
-      }
-      osc.frequency.setValueCurveAtTime(freqVals, now, dur);
-      osc.connect(oscGain);
-      oscGain.connect(envGain);
-      osc.start(now);
-      osc.stop(now + dur + 0.03);
-      this.activeNodes.push(osc, oscGain);
-    }
-
-    // Optional noise layer
-    if (noiseMix > 0.01 && this.noiseBuf) {
-      const nsrc = ctx.createBufferSource();
-      nsrc.buffer = this.noiseBuf;
-      nsrc.loop = true;
-      const nGain = ctx.createGain();
-      nGain.gain.setValueAtTime(noiseMix * 0.9, now);
-      nsrc.connect(nGain);
-      nGain.connect(envGain);
-      nsrc.start(now);
-      nsrc.stop(now + dur + 0.03);
-      this.activeNodes.push(nsrc, nGain);
-    }
-
-    this.activeNodes.push(envGain, filter);
+    const res = this.engine.getVoiceResources();
+    if (!res || !this.masterGain) return 0;
+    // gain 0.5 keeps the loudness of the old hand-built wave graph
+    const { end, voiceGain } = schedulePatch(ctx, this.masterGain, assetToPatch(asset), now, { gain: 0.5 }, res);
+    this.activeNodes.push(voiceGain);
     this.playStartCtxTime = now;
-    this.playDuration = dur;
+    this.playDuration = end - now;
     this.isPlayingFlag = true;
-    return dur;
+    return this.playDuration;
   }
 
   private playMidiAsset(ctx: AudioContext, asset: CustomSfxAsset, now: number): number {
