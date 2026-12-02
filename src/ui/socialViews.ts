@@ -1,6 +1,7 @@
 // People Directory, Friends System & User Profile Pages (#/user/<username>).
 // Supports official verified accounts: Roadblocks (Places), Klautthe (Catalog Hats/T-Shirts/Bundles), Jemni (Catalog Faces).
 
+import { rbConfirm } from './rbDialog';
 import { renderAvatarPortrait, generateBadgeIcon, getCachedPlaceThumb } from '../engine/thumbnails';
 import { OFFICIAL_ACCOUNTS, HAT_DEFS, hatPriceLabel, FACE_DEFS, TSHIRT_DEFS, BUNDLE_DEFS, defaultAvatar } from '../engine/avatar';
 import { ALL_BADGES, PLACES } from '../platform/places';
@@ -408,7 +409,7 @@ export async function renderUserProfileView(
   });
   container.querySelector('#up-unfriend')?.addEventListener('click', async () => {
     if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
-    if (!window.confirm(`Remove ${user!.username} from your Friends list?`)) return;
+    if (!(await rbConfirm('Unfriend', `Remove ${user!.username} from your Friends list?`, 'Unfriend', true))) return;
     await platformApi.removeFriend(user!.username);
     cb.onToast(`Removed ${user!.username} from Friends.`);
     renderUserProfileView(container, username, cb);

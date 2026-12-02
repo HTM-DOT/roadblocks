@@ -225,7 +225,7 @@ export class BloxPortalApp {
           <p class="rbx-footer-meta">ROADBLOCKS · classic bricks, 3D Studio and visual block scripting</p>
         </footer>
         <div id="portal-modal-host"></div>
-        <div id="portal-toast" class="fixed bottom-5 right-5 z-50 bg-[#1a222d] text-white border border-[#5bb6ff] rounded px-4 py-2.5 text-xs font-bold shadow-xl hidden"></div>
+        <div id="portal-toast" role="status" aria-live="polite" class="rbx-toast hidden"></div>
       </div>
     `;
     this.topbarEl = this.root.querySelector('#portal-topbar') as HTMLElement;
@@ -238,7 +238,8 @@ export class BloxPortalApp {
   }
 
   private showToast(msg: string): void {
-    this.toastEl.textContent = msg;
+    const icon = /fail|could not|not found|no longer|error|invalid/i.test(msg) ? 'close' : /\+\d/.test(msg) ? 'star' : 'check';
+    this.toastEl.innerHTML = `${uiIcon(icon, 'w-5 h-5')}<span>${esc(msg)}</span>`;
     this.toastEl.classList.remove('hidden');
     window.clearTimeout(this.toastTimer);
     this.toastTimer = window.setTimeout(() => this.toastEl.classList.add('hidden'), 3400);

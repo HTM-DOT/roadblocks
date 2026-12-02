@@ -87,11 +87,52 @@ const ICONS: Record<UiIconName, (p: string) => string> = {
     `<path d="M3.4 10.4l2.4-2.3 2.6 2.6 6-6.4 2.4 2.3-8.4 8.8z" fill="url(#${p}k)" ${line('#0d5a18')}/>` +
     `<path d="M5.6 9.3l2.8 2.8" stroke="#fff" stroke-opacity=".7" stroke-width=".9" stroke-linecap="round"/>`,
   caret: () => `<path d="M5 7.5l5 5.5 5-5.5z" fill="#1d3554" stroke="#1d3554" stroke-width="1.2" stroke-linejoin="round"/>`,
+
+  // ---- Weapons (hotbar). Same recipe: shaded fill, tinted outline, white gloss. ----
+  sword: (p) =>
+    `<defs>${linear(p + 'b', [[0, '#ffffff'], [0.5, '#d4dde8'], [1, '#8d9aab']])}${radial(p + 'g', GOLD)}${linear(p + 'h', [[0, '#a8683a'], [1, '#5a3214']])}</defs>` +
+    `<g transform="rotate(45 10 10)">` +
+    `<path d="M10 .8l1.7 2.2v9.2H8.3V3z" fill="url(#${p}b)" ${line('#3f4a5a', 0.9)}/>` +
+    `<path d="M10 2.2v9.4" stroke="#fff" stroke-width=".7" stroke-opacity=".9"/>` +
+    `<rect x="9" y="14" width="2" height="3.4" rx=".6" fill="url(#${p}h)" ${line('#3d1f08', 0.8)}/>` +
+    `<rect x="5.6" y="12" width="8.8" height="2.2" rx="1.1" fill="url(#${p}g)" ${line(GOLD_LINE, 0.9)}/>` +
+    `<circle cx="10" cy="18.3" r="1.3" fill="url(#${p}g)" ${line(GOLD_LINE, 0.8)}/>` +
+    `</g>`,
+  rocket: (p) =>
+    `<defs>${linear(p + 't', [[0, '#c6d98a'], [0.5, '#7f9a3e'], [1, '#4a5e1c']])}${radial(p + 'r', [[0, '#ffb3a8'], [0.5, '#e8402f'], [1, '#a8170c']], 0.3, 0.3, 0.9)}${linear(p + 'k', [[0, '#5d6878'], [1, '#2b323c']])}</defs>` +
+    `<g transform="rotate(-12 10 10)">` +
+    `<rect x="6.4" y="11.8" width="2.6" height="4.8" rx=".7" fill="url(#${p}k)" ${line('#161b22', 0.8)}/>` +
+    `<path d="M14.6 7.2h1.6c1.8 0 3 1.3 3 2.8s-1.2 2.8-3 2.8h-1.6z" fill="url(#${p}r)" ${line('#6e0d06', 0.9)}/>` +
+    `<rect x="1.4" y="6.6" width="13.6" height="6.8" rx="1.6" fill="url(#${p}t)" ${line('#2f3d0e', 1)}/>` +
+    `<rect x="1.4" y="6.6" width="2.2" height="6.8" rx=".8" fill="#2f3d0e"/>` +
+    `<rect x="9.6" y="4.6" width="3" height="2" rx=".5" fill="url(#${p}k)" ${line('#161b22', 0.7)}/>` +
+    gloss(p + 'g', 'M4.2 7.4h10v2.2h-10z') +
+    `</g>`,
+  slingshot: (p) =>
+    `<defs>${radial(p + 's', [[0, '#e8edf2'], [1, '#7a8594']])}</defs>` +
+    `<path d="M5 3.2L10 10.6L15 3.2M10 10.6V18.4" fill="none" stroke="#4a2608" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round"/>` +
+    `<path d="M5 3.2L10 10.6L15 3.2M10 10.6V18.4" fill="none" stroke="#c98b4a" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>` +
+    `<path d="M5.4 3.6L9.6 9.8M9.6 11.4v6" fill="none" stroke="#f3c78f" stroke-width=".8" stroke-linecap="round"/>` +
+    `<path d="M5 4.2Q10 10 15 4.2" fill="none" stroke="#c62a1c" stroke-width="1.3" stroke-linecap="round"/>` +
+    `<circle cx="10" cy="7.3" r="1.7" fill="url(#${p}s)" ${line('#3f4a5a', 0.8)}/>`,
+  bomb: (p) =>
+    `<defs>${radial(p + 'b', [[0, '#7c8794'], [0.45, '#2e353f'], [1, '#0b0e12']], 0.35, 0.3, 0.8)}${linear(p + 'c', [[0, '#c3ccd6'], [1, '#5d6878']])}${radial(p + 'f', [[0, '#ffffff'], [0.4, '#fff07a'], [1, '#ff8a1f']], 0.5, 0.5, 0.6)}</defs>` +
+    `<path d="M13.6 5.4c1-1.8 2.2-2.4 3.4-2" fill="none" stroke="#5a3214" stroke-width="1.6" stroke-linecap="round"/>` +
+    `<circle cx="9.4" cy="12" r="6.4" fill="url(#${p}b)" ${line('#000', 1)}/>` +
+    `<rect x="11.2" y="4.6" width="3.6" height="2.8" rx=".6" transform="rotate(40 13 6)" fill="url(#${p}c)" ${line('#20262e', 0.8)}/>` +
+    `<path d="M17.4 .8l.7 1.6 1.6.7-1.6.7-.7 1.6-.7-1.6-1.6-.7 1.6-.7z" fill="url(#${p}f)" ${line('#b4500a', 0.6)}/>` +
+    gloss(p + 'g', 'M5.4 10.6a4.2 3.4 0 0 1 6.4-3.2 5 5 0 0 0-6.4 3.2z'),
+  snowball: (p) =>
+    `<defs>${radial(p + 's', [[0, '#ffffff'], [0.55, '#e6f5ff'], [1, '#8fc4ea']], 0.38, 0.32, 0.8)}</defs>` +
+    `<circle cx="10" cy="10.6" r="7.4" fill="url(#${p}s)" ${line('#3d78a8', 1)}/>` +
+    `<path d="M6.6 13.6c.8.4 1.4.4 2 0M11.6 15c.6.2 1.2.1 1.6-.3M12.8 9.6c.5.3 1 .3 1.4 0" fill="none" stroke="#a9d2f0" stroke-width=".8" stroke-linecap="round"/>` +
+    gloss(p + 'g', 'M5.4 8.4a4.8 3.6 0 0 1 8.4-1.6 6 6 0 0 0-8.4 1.6z'),
 };
 
 export type UiIconName =
   | 'menu' | 'search' | 'bell' | 'mail' | 'thumbUp' | 'thumbDown' | 'flame' | 'party'
-  | 'play' | 'star' | 'sparkle' | 'close' | 'stop' | 'check' | 'caret';
+  | 'play' | 'star' | 'sparkle' | 'close' | 'stop' | 'check' | 'caret'
+  | 'sword' | 'rocket' | 'slingshot' | 'bomb' | 'snowball';
 
 /** Inline SVG icon; decorative (aria-hidden) — give the parent button its own label. */
 export function uiIcon(name: UiIconName, cls = 'w-4 h-4'): string {

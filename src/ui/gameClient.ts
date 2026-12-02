@@ -40,7 +40,7 @@ import { platformApi } from '../platform/api';
 import type { PublishedPlaceRecord } from '../../server/types';
 import { store } from '../platform/store';
 import type { DiscoveredServer, ServerDiscovery } from '../platform/discovery';
-import { uiIcon } from './uiIcons';
+import { uiIcon, type UiIconName } from './uiIcons';
 
 export interface LaunchRequest {
   placeId: string;
@@ -64,21 +64,17 @@ export interface SessionSummary {
   newBadges: string[];
 }
 
+const TOOL_ICON: Record<number, UiIconName> = {
+  [TOOL_SWORD]: 'sword',
+  [TOOL_ROCKET]: 'rocket',
+  [TOOL_SLINGSHOT]: 'slingshot',
+  [TOOL_BOMB]: 'bomb',
+  [TOOL_SNOWBALL]: 'snowball',
+};
+
 function toolSvg(toolId: number): string {
-  switch (toolId) {
-    case TOOL_SWORD:
-      return `<svg viewBox="0 0 24 24" class="w-7 h-7" fill="none"><path d="M19.5 4.5L10 14M10 14L6.5 10.5M10 14L13.5 17.5M8.2 15.8L4.5 19.5" stroke="#111" stroke-width="3.2" stroke-linecap="round"/><path d="M19.5 4.5L10 14" stroke="#dce6f2" stroke-width="2" stroke-linecap="round"/><path d="M7 11L13 17" stroke="#f5c933" stroke-width="2" stroke-linecap="round"/><path d="M8.2 15.8L4.5 19.5" stroke="#6c4d35" stroke-width="2" stroke-linecap="round"/></svg>`;
-    case TOOL_ROCKET:
-      return `<svg viewBox="0 0 24 24" class="w-7 h-7" fill="none"><rect x="3" y="8" width="15" height="8" rx="1.5" fill="#4b5563" stroke="#111" stroke-width="1.6"/><rect x="17" y="7" width="4" height="10" rx="1" fill="#e03a2a" stroke="#111" stroke-width="1.5"/><rect x="7" y="15" width="3" height="5" fill="#272c33" stroke="#111" stroke-width="1.4"/></svg>`;
-    case TOOL_SLINGSHOT:
-      return `<svg viewBox="0 0 24 24" class="w-7 h-7" fill="none"><path d="M7 4L12 12L17 4M12 12V20" stroke="#111" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/><path d="M7 4L12 12L17 4M12 12V20" stroke="#f5c933" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M7 5Q12 8 17 5" stroke="#e03a2a" stroke-width="1.5"/></svg>`;
-    case TOOL_BOMB:
-      return `<svg viewBox="0 0 24 24" class="w-7 h-7" fill="none"><circle cx="11" cy="14" r="7" fill="#1e2228" stroke="#000" stroke-width="1.8"/><circle cx="9" cy="12" r="2" fill="#e03a2a"/><path d="M15 8L18 4" stroke="#d9a13b" stroke-width="2" stroke-linecap="round"/><circle cx="19" cy="4" r="2" fill="#ffdf33"/></svg>`;
-    case TOOL_SNOWBALL:
-      return `<svg viewBox="0 0 24 24" class="w-7 h-7" fill="none"><circle cx="12" cy="12" r="7.5" fill="#e6f7ff" stroke="#1c5c8c" stroke-width="1.8"/><circle cx="9.5" cy="9.5" r="2.2" fill="#ffffff"/></svg>`;
-    default:
-      return '';
-  }
+  const name = TOOL_ICON[toolId];
+  return name ? uiIcon(name, 'w-8 h-8') : '';
 }
 
 function escapeHtml(s: string): string {
@@ -363,25 +359,25 @@ export class InPageGameClient implements HudBridge {
         </div>
 
         <!-- Classic In-Game Top Bar -->
-        <div class="fixed top-0 left-0 right-0 h-10 bg-[#1e232ae0] border-b border-black/80 px-2.5 flex items-center justify-between gap-3 z-20">
+        <div class="fixed top-0 left-0 right-0 h-10 hud-topbar px-2.5 flex items-center justify-between gap-3 z-20">
           <div class="flex items-center gap-2.5 min-w-0">
             <button id="gc-btn-menu" type="button" tabindex="-1"
               class="classic-btn-blue text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer flex items-center gap-1.5 whitespace-nowrap">
               ${uiIcon('menu')}<span>Menu [Esc]</span>
             </button>
-            <span class="font-black tracking-wide text-xs bg-[#cc2419] text-white px-1.5 py-0.5 rounded-xs border border-black/40 whitespace-nowrap">ROADBLOCKS</span>
-            <span class="text-white/30">|</span>
+            <span class="font-black tracking-wide text-xs bg-[#cc2419] text-white px-1.5 py-0.5 hud-tag whitespace-nowrap">ROADBLOCKS</span>
+            <span class="text-white/50">|</span>
             <span id="gc-mode" class="text-xs sm:text-sm font-bold text-white truncate">${escapeHtml(displayTitle)}</span>
-            <span class="text-white/30">·</span>
+            <span class="text-white/50">·</span>
             <span id="gc-timer" class="text-xs sm:text-sm font-mono font-bold text-[#ffdf33] tabular-nums whitespace-nowrap">0:00</span>
             <span id="gc-disaster-phase" class="hidden text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 rounded-xs whitespace-nowrap"></span>
-            <span id="gc-disaster" class="hidden text-xs font-bold text-[#ffd180] bg-[#7c2d12]/85 px-1.5 py-0.5 rounded-xs whitespace-nowrap"></span>
-            <span id="gc-disaster-event" class="hidden text-[11px] font-extrabold text-[#f3e8ff] bg-[#6b21a8]/90 border border-purple-300/40 px-1.5 py-0.5 rounded-xs whitespace-nowrap">${uiIcon('star', 'w-3.5 h-3.5 mr-1')}<span></span></span>
-            <span id="gc-script-hud" class="hidden text-xs font-bold text-[#93c5fd] bg-[#1e3a8a]/80 border border-blue-400/40 px-2 py-0.5 rounded-xs whitespace-nowrap"></span>
+            <span id="gc-disaster" class="hidden text-xs font-bold text-white bg-[#b45309] hud-tag px-1.5 py-0.5 whitespace-nowrap"></span>
+            <span id="gc-disaster-event" class="hidden text-[11px] font-extrabold text-white bg-[#7e22ce] hud-tag px-1.5 py-0.5 whitespace-nowrap">${uiIcon('star', 'w-3.5 h-3.5 mr-1')}<span></span></span>
+            <span id="gc-script-hud" class="hidden text-xs font-bold text-white bg-[#0c315e] hud-tag px-2 py-0.5 whitespace-nowrap"></span>
           </div>
 
           <div class="flex items-center gap-1.5 shrink-0">
-            <span id="gc-perf" class="hidden text-[11px] font-mono bg-black/50 border border-white/15 px-2 py-0.5 rounded text-[#86efac]"></span>
+            <span id="gc-perf" class="hidden text-[11px] font-mono bg-[#0c315e] hud-tag px-2 py-0.5 text-[#bbf7d0]"></span>
             <button id="gc-shiftlock" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Shift-Lock</button>
             <button id="gc-audio" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">SFX On</button>
             ${this.req.isStudioTest ? `<button id="gc-stop-test" type="button" tabindex="-1" class="rbx-btn-red text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer">Stop Testing</button>` : ""}<button id="gc-reset" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Reset [R]</button>
@@ -389,54 +385,57 @@ export class InPageGameClient implements HudBridge {
         </div>
 
         <!-- Center Top Announcement Banner -->
-        <div id="gc-announce" class="fixed top-12 left-1/2 -translate-x-1/2 max-w-md text-center bg-[#1c2026eb] border border-white/25 rounded px-4 py-1.5 text-xs sm:text-sm font-extrabold text-[#ffdf33] hud-text-shadow hidden pointer-events-none z-30"></div>
+        <div id="gc-announce" class="fixed top-12 left-1/2 -translate-x-1/2 max-w-md text-center hud-card px-4 py-1.5 text-xs sm:text-sm font-extrabold hidden pointer-events-none z-30"></div>
 
         <!-- Natural Disaster Alert / Intermission Card -->
-        <div id="gc-disaster-card" class="fixed top-[108px] left-1/2 -translate-x-1/2 w-[340px] max-w-[calc(100vw-24px)] bg-[#14181ff0] border-2 border-white/25 rounded-md px-3.5 py-2.5 text-center shadow-2xl hidden pointer-events-none z-30"></div>
+        <div id="gc-disaster-card" class="fixed top-[108px] left-1/2 -translate-x-1/2 w-[340px] max-w-[calc(100vw-24px)] hud-card px-3.5 py-2.5 text-center hidden pointer-events-none z-30"></div>
 
         <!-- Spectator in Lobby Pill -->
-        <div id="gc-spectator-pill" class="fixed bottom-24 left-1/2 -translate-x-1/2 bg-[#14181fe6] border border-sky-400/50 rounded-full px-4 py-1 text-xs font-extrabold text-sky-200 shadow-lg hidden pointer-events-none z-20"></div>
+        <div id="gc-spectator-pill" class="fixed bottom-24 left-1/2 -translate-x-1/2 hud-card px-4 py-1 text-xs font-extrabold hidden pointer-events-none z-20"></div>
 
         <!-- Top-Left Classic Chat Box -->
         <div class="fixed top-12 left-3 w-72 sm:w-80 z-20">
-          <div id="gc-chat-list" class="bg-[#1b1f25b8] border border-white/15 rounded-t px-2.5 py-2 h-32 overflow-y-auto text-xs space-y-1"></div>
-          <form id="gc-chat-form" class="flex bg-[#14171cd9] border border-t-0 border-white/15 rounded-b">
+          <div class="hud-panel overflow-hidden">
+          <div id="gc-chat-list" class="px-2.5 py-2 h-32 overflow-y-auto text-xs space-y-1 hud-text-shadow"></div>
+          <form id="gc-chat-form" class="flex bg-[#09264a]/70 border-t border-[#09264a]">
             <input id="gc-chat-input" type="text" maxlength="140" placeholder="Press / to chat..."
-              class="flex-1 bg-transparent px-2.5 py-1.5 text-xs text-white placeholder-slate-400 outline-none" />
-            <button type="submit" tabindex="-1" class="px-2.5 py-1 text-xs font-bold text-[#5bb6ff] hover:text-white cursor-pointer">Send</button>
+              class="flex-1 bg-transparent px-2.5 py-1.5 text-xs text-white placeholder-white/60 outline-none" />
+            <button type="submit" tabindex="-1" class="px-2.5 py-1 text-xs font-bold text-[#ffdf33] hover:text-white cursor-pointer">Send</button>
           </form>
+          </div>
         </div>
 
         <!-- Top-Right Classic Player Leaderboard -->
-        <div id="gc-leaderboard" class="fixed top-12 right-3 w-56 bg-[#1b1f25cc] border border-white/20 rounded classic-bevel z-20">
-          <div class="px-2.5 py-1.5 bg-[#292f38e0] border-b border-white/15 flex items-center justify-between text-[11px] font-bold text-slate-200">
+        <div id="gc-leaderboard" class="fixed top-12 right-3 w-56 hud-panel z-20">
+          <div class="px-2.5 py-1.5 hud-panel-cap flex items-center justify-between text-[11px] font-bold text-white hud-text-shadow">
             <span>Players [Tab]</span>
             <span class="flex gap-3 tabular-nums"><span>Wins</span><span>KOs</span></span>
           </div>
-          <div id="gc-lb-body" class="divide-y divide-white/10 text-xs max-h-56 overflow-y-auto"></div>
+          <div id="gc-lb-body" class="divide-y divide-white/15 text-xs max-h-56 overflow-y-auto"></div>
         </div>
 
         <!-- Bottom-Left Classic Health Bar -->
-        <div class="fixed bottom-4 left-3 w-52 bg-[#1b1f25d4] border border-white/20 rounded-sm px-2.5 py-1.5 classic-bevel pointer-events-none z-20">
+        <div class="fixed bottom-4 left-3 w-52 hud-panel px-2.5 py-1.5 pointer-events-none z-20">
           <div class="flex items-center justify-between text-[11px] font-bold text-white hud-text-shadow mb-1">
             <span>Health</span>
             <span id="gc-hp-text" class="font-mono tabular-nums">100</span>
           </div>
-          <div class="h-3 bg-[#101318] border border-black/80 rounded-xs overflow-hidden relative">
+          <div class="hud-hp-track">
             <div id="gc-hp-ghost" class="absolute inset-y-0 left-0 bg-[#ff5252] transition-all duration-300" style="width:100%"></div>
             <div id="gc-hp-fill" class="absolute inset-y-0 left-0 bg-[#2ecc40]" style="width:100%"></div>
+            <div class="hud-hp-gloss"></div>
           </div>
         </div>
 
         ${this.req.isStudioTest ? `
-        <div id="gc-script-debug" class="fixed bottom-4 right-3 w-72 max-h-36 overflow-y-auto bg-[#0f172ae6] border border-cyan-400/40 rounded px-2.5 py-1.5 text-[11px] font-mono text-cyan-200 z-20 hidden">
-          <div class="font-bold text-cyan-400 mb-0.5">Script Debug Console</div>
+        <div id="gc-script-debug" class="fixed bottom-4 right-3 w-72 max-h-36 overflow-y-auto hud-panel px-2.5 py-1.5 text-[11px] font-mono text-[#dbeafe] z-20 hidden">
+          <div class="font-bold text-[#ffdf33] mb-0.5">Script Debug Console</div>
           <div id="gc-script-debug-lines" class="space-y-0.5"></div>
         </div>` : ''}
         <!-- Projected 3D ProximityPrompt [E] Badge -->
         <button id="gc-prompt-badge" type="button" tabindex="-1"
-          class="fixed top-0 left-0 z-[25] hidden px-3 py-1.5 rounded-md bg-[#111827eb] border-2 border-[#38bdf8] text-white text-xs font-extrabold shadow-xl flex items-center gap-2 cursor-pointer active:scale-95">
-          <span class="px-1.5 py-0.5 rounded bg-[#38bdf8] text-[#0f172a] font-mono text-[11px] font-black">E</span>
+          class="fixed top-0 left-0 z-[25] hidden px-3 py-1.5 hud-card text-xs font-extrabold flex items-center gap-2 cursor-pointer active:scale-95">
+          <span class="px-1.5 py-0.5 rounded bg-[#ffd426] border-2 border-[#7a4b00] text-[#3d2600] font-mono text-[11px] font-black">E</span>
           <span id="gc-prompt-text">Interact</span>
         </button>
 
@@ -448,7 +447,7 @@ export class InPageGameClient implements HudBridge {
           </div>
           <!-- Bottom-Right Tactile Action Buttons -->
           <div class="pointer-events-auto fixed bottom-20 right-5 flex flex-col items-end gap-2.5 touch-none select-none">
-            <button id="gc-t-interact" type="button" class="hidden px-3.5 py-2 rounded-full bg-[#0284c7e6] border-2 border-[#7dd3fc] text-white text-xs font-black shadow-lg active:scale-95">E · INTERACT</button>
+            <button id="gc-t-interact" type="button" class="hidden px-3.5 py-2 rounded-full bg-[#ffd426] border-2 border-[#7a4b00] text-[#3d2600] text-xs font-black shadow-lg active:scale-95">E · INTERACT</button>
             <div class="flex items-center gap-2.5">
               <button id="gc-t-lunge" type="button" class="w-14 h-14 rounded-full bg-[#f59e0bd9] border-2 border-white/50 text-white text-[11px] font-black shadow-lg active:scale-95">LUNGE</button>
               <button id="gc-t-use" type="button" class="w-16 h-16 rounded-full bg-[#ef4444d9] border-2 border-white/50 text-white text-xs font-black shadow-lg active:scale-95">USE</button>
@@ -482,7 +481,7 @@ export class InPageGameClient implements HudBridge {
         <!-- CROSSROADS TELEPORT PROMPT -->
         <div id="gc-teleport-overlay" class="fixed inset-0 z-40 bg-black/55 flex items-center justify-center p-4 hidden">
           <div class="w-full max-w-sm bg-[#ffffff] text-[#1d2430] border-2 border-[#134a8a] rounded shadow-2xl overflow-hidden">
-            <div class="bg-[#18569c] text-white px-4 py-2 font-bold text-sm">Place Teleporter</div>
+            <div class="rbx-topbar text-white px-4 py-2 font-bold text-sm">Place Teleporter</div>
             <div class="p-5 text-center">
               <div id="gc-tp-title" class="font-bold text-base mb-2">Teleport to Doomspire Brickbattle?</div>
               <p class="text-xs text-[#526072] mb-4">You will leave Crossroads and launch directly into the selected Place.</p>
@@ -544,7 +543,7 @@ export class InPageGameClient implements HudBridge {
       const speech = document.createElement('div');
       speech.className = 'speech-bubble px-2 py-0.5 text-[11px] font-bold mb-1 max-w-[180px] truncate hidden';
       const name = document.createElement('div');
-      name.className = 'px-1.5 py-0.5 rounded bg-black/55 text-[11px] font-bold text-white hud-text-shadow whitespace-nowrap';
+      name.className = 'px-1 text-[12px] font-extrabold text-white hud-text-shadow whitespace-nowrap';
       wrap.appendChild(speech);
       wrap.appendChild(name);
       labelsHost.appendChild(wrap);
@@ -557,7 +556,7 @@ export class InPageGameClient implements HudBridge {
     const portalTitles = ['Mega Fun Obby', 'SFOTH', 'Doomspire', 'Disaster Island', 'Spleef Arena'];
     for (let i = 0; i < 5; i++) {
       const sign = document.createElement('div');
-      sign.className = 'nametag-label hidden px-2 py-0.5 rounded bg-[#14171cd9] border border-white/30 text-[11px] font-extrabold text-white hud-text-shadow whitespace-nowrap';
+      sign.className = 'nametag-label hidden px-2 py-0.5 hud-card text-[11px] font-extrabold whitespace-nowrap';
       sign.textContent = portalTitles[i];
       labelsHost.appendChild(sign);
       this.portalNodes.push(sign);
@@ -949,7 +948,7 @@ export class InPageGameClient implements HudBridge {
       row.textContent = `[${msg.sender}] ${msg.text}`;
     } else {
       const s = document.createElement('span');
-      s.className = 'font-bold text-[#7cc4ff]';
+      s.className = 'font-bold text-[#9fd8ff]';
       s.textContent = `${msg.sender}: `;
       row.appendChild(s);
       row.appendChild(document.createTextNode(msg.text));
@@ -974,11 +973,11 @@ export class InPageGameClient implements HudBridge {
     const title = sMeta ? `${pMeta.name} + ${sMeta.name}` : pMeta.name;
     this.disasterCardEl.style.borderColor = pMeta.accentColor;
     this.disasterCardEl.innerHTML = `
-      <div class="text-rb-sm font-black uppercase tracking-widest text-amber-300">DISASTER WARNING · ${escapeHtml(mapName)}</div>
-      <div class="text-base font-black text-white mt-0.5">${escapeHtml(title)}</div>
-      <div class="text-xs text-slate-200 mt-0.5">${escapeHtml(pMeta.warning)}</div>
-      <div class="text-[11px] font-bold text-[#ffdf33] mt-1">Tip: ${escapeHtml(pMeta.tip)}</div>
-      ${eMeta ? `<div class="mt-1.5 inline-block px-2 py-0.5 rounded bg-[#6b21a8] border border-purple-300/40 text-rb-sm font-black text-purple-100">EVENT: ${escapeHtml(eMeta.name)} — ${escapeHtml(eMeta.desc)}</div>` : ''}
+      <div class="text-rb-sm font-black uppercase tracking-widest text-rb-danger">DISASTER WARNING · ${escapeHtml(mapName)}</div>
+      <div class="text-base font-black text-rb-text mt-0.5">${escapeHtml(title)}</div>
+      <div class="text-xs text-rb-text-2 mt-0.5">${escapeHtml(pMeta.warning)}</div>
+      <div class="text-[11px] font-bold text-rb-warning mt-1">Tip: ${escapeHtml(pMeta.tip)}</div>
+      ${eMeta ? `<div class="mt-1.5 inline-block px-2 py-0.5 bg-[#7e22ce] hud-tag text-rb-sm font-black text-white">EVENT: ${escapeHtml(eMeta.name)} — ${escapeHtml(eMeta.desc)}</div>` : ''}
     `;
     this.disasterCardEl.classList.remove('hidden');
     this.disasterAlertActive = true;
@@ -1024,16 +1023,16 @@ export class InPageGameClient implements HudBridge {
       this.disasterPhaseEl.classList.remove('hidden');
       if (world.disasterPhase === DISASTER_PHASE_INTERMISSION) {
         this.disasterPhaseEl.textContent = 'INTERMISSION';
-        this.disasterPhaseEl.className = 'text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 rounded-xs whitespace-nowrap bg-[#1e3a8a] text-sky-200';
+        this.disasterPhaseEl.className = 'text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 hud-tag whitespace-nowrap bg-[#0c315e] text-white';
       } else if (world.disasterPhase === DISASTER_PHASE_GRACE) {
         this.disasterPhaseEl.textContent = 'EXPLORE';
-        this.disasterPhaseEl.className = 'text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 rounded-xs whitespace-nowrap bg-[#854d0e] text-amber-200';
+        this.disasterPhaseEl.className = 'text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 hud-tag whitespace-nowrap bg-[#b45309] text-white';
       } else if (world.disasterPhase === DISASTER_PHASE_ACTIVE) {
         this.disasterPhaseEl.textContent = 'SURVIVE';
-        this.disasterPhaseEl.className = 'text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 rounded-xs whitespace-nowrap bg-[#991b1b] text-red-100';
+        this.disasterPhaseEl.className = 'text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 hud-tag whitespace-nowrap bg-[#c0281c] text-white';
       } else {
         this.disasterPhaseEl.textContent = 'RECAP';
-        this.disasterPhaseEl.className = 'text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 rounded-xs whitespace-nowrap bg-[#14532d] text-emerald-200';
+        this.disasterPhaseEl.className = 'text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 hud-tag whitespace-nowrap bg-[#1a7f2e] text-white';
       }
 
       if (world.disasterPhase === DISASTER_PHASE_ACTIVE && world.disasterType > 0) {
@@ -1063,19 +1062,19 @@ export class InPageGameClient implements HudBridge {
 
       if (!this.disasterAlertActive) {
         if (world.disasterPhase === DISASTER_PHASE_INTERMISSION) {
-          this.disasterCardEl.style.borderColor = '#38bdf8';
+          this.disasterCardEl.style.borderColor = '#134a8a';
           this.disasterCardEl.innerHTML = `
-            <div class="text-rb-sm font-black uppercase tracking-widest text-sky-300">LOBBY INTERMISSION</div>
-            <div class="text-sm font-black text-white mt-0.5">Next Map: ${escapeHtml(mapMeta.name)}</div>
-            <div class="text-[11px] text-slate-300 mt-0.5">${escapeHtml(mapMeta.tagline)}</div>
-            <div class="text-xs font-mono font-bold text-[#ffdf33] mt-1">Deploying in ${sec}s...</div>
+            <div class="text-rb-sm font-black uppercase tracking-widest text-rb-blue">LOBBY INTERMISSION</div>
+            <div class="text-sm font-black text-rb-text mt-0.5">Next Map: ${escapeHtml(mapMeta.name)}</div>
+            <div class="text-[11px] text-rb-text-2 mt-0.5">${escapeHtml(mapMeta.tagline)}</div>
+            <div class="text-xs font-mono font-bold text-rb-success mt-1">Deploying in ${sec}s...</div>
           `;
           this.disasterCardEl.classList.remove('hidden');
         } else if (world.disasterPhase === DISASTER_PHASE_GRACE) {
-          this.disasterCardEl.style.borderColor = '#f59e0b';
+          this.disasterCardEl.style.borderColor = '#b45309';
           this.disasterCardEl.innerHTML = `
-            <div class="text-rb-sm font-black uppercase tracking-widest text-amber-300">GET READY · ${escapeHtml(mapMeta.name)}</div>
-            <div class="text-xs font-bold text-white mt-0.5">Explore the map — disaster hits in ${Math.max(1, Math.ceil(world.disasterGraceTimer))}s!</div>
+            <div class="text-rb-sm font-black uppercase tracking-widest text-rb-warning">GET READY · ${escapeHtml(mapMeta.name)}</div>
+            <div class="text-xs font-bold text-rb-text mt-0.5">Explore the map — disaster hits in ${Math.max(1, Math.ceil(world.disasterGraceTimer))}s!</div>
           `;
           this.disasterCardEl.classList.remove('hidden');
         } else {
@@ -1121,9 +1120,9 @@ export class InPageGameClient implements HudBridge {
           return `
             <button data-slot="${t.key}" type="button" tabindex="-1"
               class="${active ? 'classic-slot-active' : 'classic-slot'} w-16 h-16 rounded flex flex-col items-center justify-center relative cursor-pointer">
-              <span class="absolute top-0.5 left-1.5 text-rb-sm font-mono font-bold text-slate-300">${t.key}</span>
+              <span class="hud-slot-key absolute top-0.5 left-1.5 text-rb-sm font-mono font-bold text-white/80">${t.key}</span>
               ${toolSvg(t.id)}
-              <span class="text-rb-sm font-bold text-white truncate max-w-[58px] mt-0.5">${t.name.split(' ')[0]}</span>
+              <span class="hud-slot-label text-rb-sm font-bold text-white hud-text-shadow truncate max-w-[58px] mt-0.5">${t.name.split(' ')[0]}</span>
             </button>
           `;
         })
@@ -1145,7 +1144,7 @@ export class InPageGameClient implements HudBridge {
       this.lastLbKey = lbKey;
       this.lbBody.innerHTML = rows
         .map((r) => `
-          <div class="px-2.5 py-1 flex items-center justify-between ${r.slot === localSlot ? 'bg-[#2163b355] text-white font-bold' : 'text-slate-200'}">
+          <div class="px-2.5 py-1 flex items-center justify-between ${r.slot === localSlot ? 'bg-[#ffd426] text-[#3d2600] font-bold' : 'text-white hud-text-shadow'}">
             <span class="truncate max-w-[118px]">${escapeHtml(r.name)}</span>
             <span class="flex gap-4 font-mono tabular-nums"><span>${r.wins}</span><span>${r.kos}</span></span>
           </div>

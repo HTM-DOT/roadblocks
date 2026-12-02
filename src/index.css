@@ -60,6 +60,31 @@
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 2px 6px rgba(0, 0, 0, 0.25);
 }
 
+/* Portal toast: white cartoon card with a blue cap, slides up from the corner */
+.rbx-toast {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 50;
+  max-width: min(360px, calc(100vw - 40px));
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  background: linear-gradient(180deg, #ffffff 0%, var(--color-rb-surface-2) 100%);
+  border: 2px solid var(--color-rb-blue-dark);
+  border-top-width: 5px;
+  border-radius: 6px;
+  color: var(--color-rb-text);
+  font-size: 13px;
+  font-weight: 700;
+  box-shadow: inset 0 1px 0 #fff, 0 4px 12px rgba(12, 49, 94, 0.3);
+  animation: rbx-toast-in 0.18s ease-out;
+}
+.rbx-toast.hidden { display: none; }
+@keyframes rbx-toast-in { from { transform: translateY(12px); opacity: 0; } to { transform: none; opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { .rbx-toast { animation: none; } }
+
 /* Portal footer: navy band mirroring the topbar, centered link row */
 .rbx-footer {
   background: linear-gradient(180deg, #134a8a 0%, var(--color-rb-navy) 100%);
@@ -523,45 +548,96 @@
 .rb-blocks-debug-title { font-weight: 800; color: #38bdf8; margin-bottom: 3px; }
 .rb-blocks-debug-line { white-space: pre-wrap; }
 
-/* In-game HUD Styles */
-.classic-bevel {
-  box-shadow:
-    inset 1px 1px 0 rgba(255, 255, 255, 0.28),
-    inset -1px -1px 0 rgba(0, 0, 0, 0.45),
-    0 2px 6px rgba(0, 0, 0, 0.35);
+/* In-game HUD: cartoon panels in the site's navy, white cards for messages */
+.hud-panel {
+  background: linear-gradient(180deg, rgba(29, 100, 179, 0.9) 0%, rgba(19, 74, 138, 0.9) 50%, rgba(12, 49, 94, 0.92) 100%);
+  border: 2px solid #09264a;
+  border-radius: 6px;
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 3px 8px rgba(0, 0, 0, 0.35);
+}
+.hud-panel-cap {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.06) 100%);
+  border-bottom: 1px solid rgba(9, 38, 74, 0.8);
+  border-radius: 4px 4px 0 0;
+}
+.hud-card {
+  background: linear-gradient(180deg, #ffffff 0%, var(--color-rb-surface-2) 100%);
+  border: 2px solid var(--color-rb-blue-dark);
+  border-top-width: 5px;
+  border-radius: 6px;
+  color: var(--color-rb-text);
+  box-shadow: inset 0 1px 0 #ffffff, 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+.hud-topbar {
+  background: linear-gradient(180deg, rgba(29, 100, 179, 0.94) 0%, rgba(19, 74, 138, 0.94) 52%, rgba(14, 59, 112, 0.95) 100%);
+  border-bottom: 2px solid #09264a;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 2px 6px rgba(0, 0, 0, 0.3);
+}
+.hud-tag {
+  border: 2px solid rgba(0, 0, 0, 0.35);
+  border-radius: 5px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3);
+}
+.hud-hp-track {
+  height: 14px;
+  background: #3a0d0a;
+  border: 2px solid #09264a;
+  border-radius: 5px;
+  overflow: hidden;
+  position: relative;
+}
+.hud-hp-gloss {
+  position: absolute;
+  inset: 0 0 50% 0;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.45), rgba(255, 255, 255, 0.08));
+  pointer-events: none;
 }
 
+.classic-bevel { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 3px 8px rgba(0, 0, 0, 0.35); }
+
+/* Topbar buttons: frosted white on the navy bar, same 2px cartoon border as the site buttons */
 .classic-btn {
-  background: linear-gradient(180deg, #545b66 0%, #3a404a 100%);
-  border: 1px solid #22262c;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 1px 3px rgba(0, 0, 0, 0.4);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.3) 0%, rgba(255, 255, 255, 0.12) 50%, rgba(255, 255, 255, 0.06) 100%);
+  border: 2px solid rgba(9, 38, 74, 0.85);
+  border-radius: 6px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.4);
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
   transition: transform 80ms ease, filter 100ms ease;
 }
-.classic-btn:hover { filter: brightness(1.12); }
+.classic-btn:hover { filter: brightness(1.15); }
 .classic-btn:active { transform: translateY(1px); filter: brightness(0.95); }
 
 .classic-btn-green {
-  background: linear-gradient(180deg, #32b54a 0%, #1f8c34 100%);
-  border: 1px solid #145e22;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 3px 8px rgba(0, 0, 0, 0.42);
+  background: linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.04) 50%, rgba(255,255,255,0) 50%), linear-gradient(180deg, #27993e 0%, #1a7f2e 55%, #146a26 100%);
+  border: 2px solid #0f4f1c;
+  border-radius: 6px;
+  box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.35), 0 3px 8px rgba(0, 0, 0, 0.42);
 }
 
 .classic-btn-blue {
-  background: linear-gradient(180deg, #2d8cf0 0%, #1968bd 100%);
-  border: 1px solid #0e4682;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 2px 6px rgba(0, 0, 0, 0.38);
+  background: linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.04) 50%, rgba(255,255,255,0) 50%), linear-gradient(180deg, #2580d8 0%, #1866b8 55%, #12539a 100%);
+  border: 2px solid #072a52;
+  border-radius: 6px;
+  box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.35), 0 2px 6px rgba(0, 0, 0, 0.38);
 }
 
+/* Tool hotbar slots: navy cartoon tiles; the equipped one turns gold like a selected backpack slot */
 .classic-slot {
-  background: rgba(30, 34, 40, 0.84);
-  border: 2px solid rgba(185, 195, 210, 0.42);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 2px 6px rgba(0, 0, 0, 0.4);
+  background: linear-gradient(180deg, rgba(29, 100, 179, 0.88) 0%, rgba(12, 49, 94, 0.9) 100%);
+  border: 2px solid #09264a;
+  border-radius: 8px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 3px 6px rgba(0, 0, 0, 0.4);
 }
 .classic-slot-active {
-  background: rgba(25, 62, 112, 0.92);
-  border: 2px solid #5bb6ff;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35), 0 0 10px rgba(64, 169, 255, 0.55);
+  background: linear-gradient(180deg, #fff3a6 0%, #ffd426 55%, #e9a400 100%);
+  border: 2px solid #7a4b00;
+  border-radius: 8px;
+  box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.6), 0 0 10px rgba(255, 212, 38, 0.6), 0 3px 6px rgba(0, 0, 0, 0.4);
+  transform: translateY(-3px);
 }
+.classic-slot-active .hud-slot-label { color: #3d2600; text-shadow: none; }
+.classic-slot-active .hud-slot-key { color: #6b4300; }
 
 .hud-text-shadow {
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9), 0 0 1px rgba(0, 0, 0, 0.95);
@@ -600,6 +676,39 @@
   box-shadow: 1px 0 0 rgba(255, 255, 255, 0.85);
 }
 .aero-group:last-child { border-right: 0; box-shadow: none; }
+/* Narrow desktops: tighten the ribbon so it stays on one row */
+@media (max-width: 1279px) {
+  .aero-group { padding: 0 3px; }
+  .aero-btn { min-width: 34px; padding: 3px 2px 2px; }
+  .aero-group [data-vmode] { padding-left: 6px; padding-right: 6px; }
+  /* Undo/Redo/Rotate/Clone/Focus go icon-only (the tooltip and group caption still name them) */
+  .aero-group[data-cap="History"] .aero-btn > span,
+  .aero-group[data-cap="Selection"] .aero-btn > span { display: none; }
+  .aero-group[data-cap="History"] .aero-btn,
+  .aero-group[data-cap="Selection"] .aero-btn { min-width: 30px; }
+  /* Split view is too cramped below 1280px anyway */
+  .aero-group [data-vmode="split"] { display: none; }
+  #st-tpl { max-width: 70px; }
+  #st-snap { max-width: 42px; }
+  .aero-group[data-cap="World"], .aero-group[data-cap="Place"] { gap: 3px; }
+  .aero-group[data-cap="Tools"] { gap: 0; }
+  .aero-bar { padding-left: 3px; padding-right: 3px; }
+}
+/* Ribbon group caption ("Tools", "Selection"...) so related buttons read as one set */
+.aero-group[data-cap] { position: relative; padding-bottom: 15px; }
+.aero-group[data-cap]::after {
+  content: attr(data-cap);
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 13px;
+  color: #4f6a8c;
+  white-space: nowrap;
+}
 .aero-btn {
   position: relative;
   display: flex;

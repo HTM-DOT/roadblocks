@@ -1,6 +1,7 @@
 // Create / Roadblocks Studio (12,000-Brick 3D Editor + Scratch-Style Visual Block Scripting)
 // & 16x16 Pixel-Art T-Shirt Publisher Views.
 
+import { rbConfirm } from './rbDialog';
 import { BRICK_PALETTE } from '../engine/avatar';
 import {
   TOOL_SWORD,
@@ -158,7 +159,7 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
   container.querySelectorAll<HTMLButtonElement>('[data-del-place]').forEach((b) => {
     b.addEventListener('click', async () => {
       const title = b.dataset.delTitle || 'this Place';
-      if (!window.confirm(`Permanently delete "${title}"?`)) return;
+      if (!(await rbConfirm('Delete Place', `Permanently delete "${title}"? This cannot be undone.`, 'Delete', true))) return;
       try {
         await platformApi.deletePlace(b.dataset.delPlace!);
         cb.onToast(`Deleted "${title}".`);
@@ -214,7 +215,7 @@ const TOOL_UI: Record<StudioTool, { label: string; tip: string; hint: string }> 
   resize: { label: 'Scale', tip: 'Scale — drag a face handle to resize that side', hint: 'Drag a colored face handle to grow or shrink that side of the part' },
   place: { label: 'Place', tip: 'Place — click the world to build the chosen part', hint: 'Click to place the chosen part · R rotates it · pick another part on the left' },
   paint: { label: 'Paint', tip: 'Paint — click parts to apply the BrickColor', hint: 'Click parts to paint them with the selected BrickColor' },
-  boxfill: { label: 'Fill', tip: 'Box Fill — repeat the selected part as a grid or wall', hint: 'Select a part, set the X / Y / Z counts on the right, then press Generate' },
+  boxfill: { label: 'Fill', tip: 'Box Fill — repeat the selected part as a grid or wall', hint: 'Select a part, choose how many copies on the right, then press Generate copies' },
   delete: { label: 'Delete', tip: 'Delete — click a part to remove it', hint: 'Click a part to delete it (Ctrl+Z to undo)' },
 };
 
@@ -251,7 +252,7 @@ export function mountBloxStudioView(
       <!-- Studio Top Toolbar (Aero ribbon: icons are the primary language, labels secondary) -->
       <div class="aero-bar p-1.5 flex flex-wrap items-stretch justify-between gap-y-1.5 text-xs shrink-0">
         <div class="flex flex-wrap items-stretch gap-y-1.5">
-          <div class="aero-group items-center gap-1.5">
+          <div class="aero-group items-center gap-1.5" data-cap="View">
             <div class="inline-flex rounded border border-[#8fb0d6] overflow-hidden self-center">
               <button data-vmode="3d" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-[#196ec7] text-white">3D</button>
               <button data-vmode="scripts" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Scripts</button>
@@ -259,17 +260,19 @@ export function mountBloxStudioView(
               <button data-vmode="split" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Split</button>
             </div>
           </div>
-          <div class="aero-group">
-            ${STUDIO_TOOL_KEYS.map((t, i) => aeroBtn(`data-stool="${t}"`, t, TOOL_UI[t].label, TOOL_UI[t].tip, String(i + 1), t === 'place' ? 'is-active' : '')).join('')}
-          </div>
-          <div class="aero-group">
-            ${aeroBtn('id="st-rot"', 'rotate', 'Rotate', 'Rotate 90°', 'R')}
-            ${aeroBtn('id="st-dup"', 'clone', 'Clone', 'Clone selection', 'Ctrl+D')}
+          <div class="aero-group" data-cap="History">
             ${aeroBtn('id="st-undo"', 'undo', 'Undo', 'Undo', 'Ctrl+Z')}
             ${aeroBtn('id="st-redo"', 'redo', 'Redo', 'Redo', 'Ctrl+Y')}
+          </div>
+          <div class="aero-group" data-cap="Tools">
+            ${STUDIO_TOOL_KEYS.map((t, i) => aeroBtn(`data-stool="${t}"`, t, TOOL_UI[t].label, TOOL_UI[t].tip, String(i + 1), t === 'place' ? 'is-active' : '')).join('')}
+          </div>
+          <div class="aero-group" data-cap="Selection">
+            ${aeroBtn('id="st-rot"', 'rotate', 'Rotate', 'Rotate 90°', 'R')}
+            ${aeroBtn('id="st-dup"', 'clone', 'Clone', 'Clone selection', 'Ctrl+D')}
             ${aeroBtn('id="st-focus"', 'focus', 'Focus', 'Focus camera on selection', 'F')}
           </div>
-          <div class="aero-group items-center gap-2">
+          <div class="aero-group items-center gap-2" data-cap="World">
             <label class="flex flex-col items-center gap-0.5 text-rb-sm font-bold text-[#1d3554]" title="Grid snap for placing, moving and scaling">
               <span class="flex items-center gap-1"><span class="w-[18px] h-[18px] [&>svg]:w-full [&>svg]:h-full">${STUDIO_ICONS.snap}</span>
                 <select id="st-snap" class="aero-select">
@@ -283,7 +286,7 @@ export function mountBloxStudioView(
             <label class="flex flex-col items-center gap-0.5 text-rb-sm font-bold text-[#1d3554]" title="Start from a template (replaces the world; Ctrl+Z to undo)">
               <span class="flex items-center gap-1"><span class="w-[18px] h-[18px] [&>svg]:w-full [&>svg]:h-full">${STUDIO_ICONS.template}</span>
                 <select id="st-tpl" class="aero-select">
-                  <option value="">…</option>
+                  <option value="">Pick…</option>
                   <option value="baseplate">Baseplate</option>
                   <option value="island">Island</option>
                   <option value="obby">Obby</option>
@@ -294,7 +297,7 @@ export function mountBloxStudioView(
           </div>
         </div>
 
-        <div class="aero-group items-center gap-1.5">
+        <div class="aero-group items-center gap-1.5" data-cap="Place">
           <details id="st-file-menu" class="aero-menu relative">
             <summary class="aero-btn" title="Export, import and thumbnail">${STUDIO_ICONS.template}<span class="inline-flex items-center">File${uiIcon('caret', 'w-3 h-3')}</span></summary>
             <div class="aero-menu-list">
@@ -379,14 +382,16 @@ export function mountBloxStudioView(
           </div>
 
           <!-- Box Fill / Wall Extrude -->
-          <div class="rbx-subpanel p-2.5 space-y-1.5">
-            <div class="font-extrabold text-[#134a8a]">Box Fill / Wall Extrude</div>
+          <div id="st-bf-panel" class="rbx-subpanel p-2.5 space-y-1.5 hidden">
+            <div class="font-extrabold text-[#134a8a]">Fill: copy the selected part</div>
+            <p class="text-[11px] text-[#556375]">How many copies in each direction. 4 × 3 × 1 builds a wall 4 wide and 3 tall.</p>
             <div class="grid grid-cols-3 gap-1">
-              <input id="st-bf-x" type="number" min="1" max="40" value="4" title="Count X" class="bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5 text-xs" />
-              <input id="st-bf-y" type="number" min="1" max="40" value="3" title="Count Y" class="bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5 text-xs" />
-              <input id="st-bf-z" type="number" min="1" max="40" value="1" title="Count Z" class="bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5 text-xs" />
+              ${([['x', 'Across', 4], ['y', 'Up', 3], ['z', 'Deep', 1]] as const).map(([k, lbl, v]) => `
+                <label class="flex flex-col gap-0.5 font-bold text-[#354354] text-[11px]">${lbl}
+                  <input id="st-bf-${k}" type="number" min="1" max="40" value="${v}" class="bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5 text-xs font-normal" />
+                </label>`).join('')}
             </div>
-            <button id="st-bf-run" type="button" class="rbx-btn-blue w-full py-1 rounded text-[11px]">Generate Grid / Wall</button>
+            <button id="st-bf-run" type="button" class="rbx-btn-blue w-full py-1 rounded text-[11px]">Generate copies</button>
           </div>
 
           <div class="space-y-2 pt-2 border-t border-[#d0d7e0]">
@@ -459,6 +464,7 @@ export function mountBloxStudioView(
     hintEl.textContent = studio.orbitTarget
       ? 'Orbiting the focused part · right-drag to circle it · wheel to zoom · WASD returns to free fly'
       : `${TOOL_UI[studio.tool].hint} · Snap ${studio.snapGrid}`;
+    container.querySelector('#st-bf-panel')?.classList.toggle('hidden', studio.tool !== 'boxfill');
     const chip = studio.dragInfo || (studio.orbitTarget ? 'Orbit' : '');
     dragEl.textContent = chip;
     dragEl.classList.toggle('hidden', !chip);
