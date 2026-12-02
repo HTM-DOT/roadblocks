@@ -6,6 +6,8 @@
 import type { CustomSfxAsset, CustomSfxNote } from '../../server/types';
 
 import { WAVE_SAMPLES, CURVE_POINTS } from '../engine/audio/patch';
+import { createPeriodicWaveFromSamples } from '../engine/audio/patchVoice';
+export { createPeriodicWaveFromSamples };
 export { WAVE_SAMPLES, CURVE_POINTS };
 export const MAX_MIDI_NOTES = 800;
 
@@ -471,36 +473,6 @@ export function parseMidiFile(buffer: ArrayBuffer): ParsedMidiResult {
     trackNames,
     trackCount: trackNames.length,
   };
-}
-
-// --- Bandlimited PeriodicWave DFT Builder ---
-
-export function createPeriodicWaveFromSamples(ctx: BaseAudioContext, samples: number[]): PeriodicWave {
-  const n = Math.max(8, samples.length);
-  const harmonics = Math.min(32, Math.floor(n / 2));
-  const real = new Float32Array(harmonics + 1);
-  const imag = new Float32Array(harmonics + 1);
-  real[0] = 0;
-  imag[0] = 0;
-
-  let energy = 0;
-  for (let k = 1; k <= harmonics; k++) {
-    let re = 0;
-    let im = 0;
-    for (let i = 0; i < n; i++) {
-      const angle = (2 * Math.PI * k * i) / n;
-      const v = samples[i] || 0;
-      re += v * Math.cos(angle);
-      im -= v * Math.sin(angle);
-    }
-    real[k] = (2 / n) * re;
-    imag[k] = (2 / n) * im;
-    energy += real[k] * real[k] + imag[k] * imag[k];
-  }
-  if (energy < 1e-6) {
-    imag[1] = 1; // Fallback sine if user erased entire wave
-  }
-  return ctx.createPeriodicWave(real, imag, { disableNormalization: false });
 }
 
 // --- Real-Time Custom SFX Player with Live Analyser Telemetry ---
