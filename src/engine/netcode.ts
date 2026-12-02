@@ -1636,6 +1636,7 @@ export function applySnapshotPacket(
       world.pVelX[slot] = vx;
       world.pVelY[slot] = vy;
       world.pVelZ[slot] = vz;
+      world.pGrounded[slot] = (flags & 128) ? 1 : 0;
     }
   }
 

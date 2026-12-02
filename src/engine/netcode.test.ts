@@ -458,3 +458,29 @@ test('PKT_TAG_OP roundtrip & bDirtyList priority jumps ahead of 500-brick backlo
   assert.ok(Math.abs(client.bPosX[10] - 26.5) < 0.01);
   assert.ok(Math.abs(client.bPosY[10] - 10.0) < 0.01);
 });
+
+test('remote player pGrounded replicates in snapshot and advances remote pAnimPhase during client stepWorld', () => {
+  const host = new WorldState();
+  host.resetPools();
+  host.mode = MODE_SFOTH;
+  host.pConnected[0] = 1;
+  host.pAlive[0] = 1;
+  host.pGrounded[0] = 1;
+  host.pVelX[0] = 12.0;
+  host.pVelZ[0] = 0;
+
+  host.pConnected[1] = 1;
+  host.pAlive[1] = 1;
+  host.pGrounded[1] = 1;
+
+  const snap = encodeSnapshotPacket(host, 5);
+  const client = new WorldState();
+  client.resetPools();
+  client.mode = MODE_SFOTH;
+  applySnapshotPacket(new DataView(snap.buffer, snap.byteOffset, snap.byteLength), client, 1);
+
+  assert.equal(client.pGrounded[0], 1, 'Remote slot 0 pGrounded must replicate to client');
+  assert.equal(client.pAnimPhase[0], 0);
+  stepWorld(client, 1 / 30, undefined, true, 1);
+  assert.ok(client.pAnimPhase[0] > 0.1, `Remote walking player pAnimPhase must advance on client, got ${client.pAnimPhase[0]}`);
+});

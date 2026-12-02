@@ -520,6 +520,10 @@ export class CustomSfxPlayer {
   private masterGain: GainNode | null = null;
   private noiseBuf: AudioBuffer | null = null;
   private activeNodes: AudioNode[] = [];
+  private activeMidiNodes: AudioNode[] = [];
+  private lastAssetPlayMs = new Map<string, number>();
+  private muted = false;
+  private volume = 0.85;
   private playStartCtxTime = 0;
   private playDuration = 0;
   private isPlayingFlag = false;
@@ -532,7 +536,7 @@ export class CustomSfxPlayer {
       if (!AC) return null;
       this.ctx = new AC();
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = 0.85;
+      this.masterGain.gain.value = this.muted ? 0 : this.volume;
       this.analyser = this.ctx.createAnalyser();
       this.analyser.fftSize = 256;
       this.analyser.smoothingTimeConstant = 0.72;
@@ -551,6 +555,36 @@ export class CustomSfxPlayer {
     return this.ctx;
   }
 
+  public setVolume(v: number): void {
+    this.volume = Math.max(0, Math.min(1, v));
+    this.muted = this.volume <= 0.001;
+    if (this.masterGain) {
+      this.masterGain.gain.value = this.muted ? 0 : this.volume;
+    }
+  }
+
+  public setMuted(m: boolean): void {
+    this.muted = m;
+    if (!m && this.volume <= 0.001) {
+      this.volume = 0.5;
+    }
+    if (this.masterGain) {
+      this.masterGain.gain.value = this.muted ? 0 : this.volume;
+    }
+  }
+
+  public stopMidi(): void {
+    for (const node of this.activeMidiNodes) {
+      try {
+        if ('stop' in node && typeof (node as AudioScheduledSourceNode).stop === 'function') {
+          (node as AudioScheduledSourceNode).stop();
+        }
+        node.disconnect();
+      } catch { /* ignore */ }
+    }
+    this.activeMidiNodes = [];
+  }
+
   public stop(): void {
     for (const node of this.activeNodes) {
       try {
@@ -561,6 +595,8 @@ export class CustomSfxPlayer {
       } catch { /* ignore */ }
     }
     this.activeNodes = [];
+    this.stopMidi();
+    this.lastAssetPlayMs.clear();
     this.isPlayingFlag = false;
     this.playDuration = 0;
   }
@@ -607,7 +643,16 @@ export class CustomSfxPlayer {
   public playAsset(asset: CustomSfxAsset, stopPrevious = true): number {
     const ctx = this.ensureAudio();
     if (!ctx || !this.masterGain) return 0;
-    if (stopPrevious) this.stop();
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const key = asset.id || asset.name.toLowerCase();
+    const prevMs = this.lastAssetPlayMs.get(key);
+    if (prevMs !== undefined && nowMs - prevMs < 150) return 0;
+    if (stopPrevious) {
+      this.stop();
+    } else if (asset.kind === 'midi') {
+      this.stopMidi();
+    }
+    this.lastAssetPlayMs.set(key, nowMs);
 
     const now = ctx.currentTime + 0.01;
     if (asset.kind === 'midi') {
@@ -692,7 +737,7 @@ export class CustomSfxPlayer {
     filter.type = 'lowpass';
     filter.frequency.setValueAtTime(Math.max(300, Math.min(18000, asset.filterHz || 11000)), now);
     filter.connect(this.masterGain!);
-    this.activeNodes.push(filter);
+    this.activeMidiNodes.push(filter);
 
     const customWave = timbre === 'custom' ? createPeriodicWaveFromSamples(ctx, asset.wave) : null;
     let maxPlayEnd = 0;
@@ -744,7 +789,7 @@ export class CustomSfxPlayer {
       g.connect(filter);
       osc.start(t0);
       osc.stop(t1 + release + 0.02);
-      this.activeNodes.push(osc, g);
+      this.activeMidiNodes.push(osc, g);
     }
 
     const totalDur = Math.max(0.15, maxPlayEnd + 0.08);
@@ -768,7 +813,7 @@ export class CustomSfxPlayer {
       g.connect(dest);
       osc.start(t0);
       osc.stop(t0 + 0.14);
-      this.activeNodes.push(osc, g);
+      this.activeMidiNodes.push(osc, g);
     } else if (this.noiseBuf) {
       // Snare / Hi-hat
       const src = ctx.createBufferSource();
@@ -785,7 +830,7 @@ export class CustomSfxPlayer {
       g.connect(dest);
       src.start(t0);
       src.stop(t0 + dur + 0.02);
-      this.activeNodes.push(src, bp, g);
+      this.activeMidiNodes.push(src, bp, g);
     }
   }
 

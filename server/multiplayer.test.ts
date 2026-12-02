@@ -15,6 +15,9 @@ import {
   BTN_USE,
   MODE_DOOMSPIRE,
   BF_SOLID,
+  SFX_JUMP,
+  SFX_ROCKET,
+  SFX_EXPLOSION,
   MAX_PROJECTILES,
   MAX_DEBRIS,
 } from '../src/engine/physics';
@@ -40,6 +43,7 @@ interface ConnectedTestClient {
   welcomes: number;
   ackGaps: string[];
   snapsRx: number;
+  sfxRx: number[];
   sendJson: (obj: Record<string, unknown>) => void;
   reqRoom: (type: 'create_room' | 'join_room', params: Record<string, unknown>) => Promise<{ serverId: string; isHost: boolean; slot: number }>;
   attach: (roomRes: { isHost: boolean; slot: number }) => void;
@@ -51,6 +55,7 @@ async function createWsGameClient(url: string, label: string, initialMode = MODE
   world.botCount = 0;
   loadMap(world, initialMode);
 
+  const sfxRx: number[] = [];
   const net = new NetworkManager(world, {
     onChat: () => {},
     onRoundSync: (m, d, _w, mapId) => {
@@ -58,6 +63,9 @@ async function createWsGameClient(url: string, label: string, initialMode = MODE
     },
     onStatusChange: () => {},
     onPeerCountChange: () => {},
+    onScriptFx: (fxKind, a) => {
+      if (fxKind === 1) sfxRx.push(Math.round(a));
+    },
   });
 
   const ws = new WebSocket(url);
@@ -149,6 +157,7 @@ async function createWsGameClient(url: string, label: string, initialMode = MODE
     get welcomes() { return welcomes; },
     ackGaps,
     get snapsRx() { return snapsRx; },
+    sfxRx,
     sendJson,
     reqRoom,
     attach,
@@ -610,6 +619,95 @@ test('High-FPS 3,240-brick 9-frame Jumbotron animation (Cutie Mew Mew benchmark)
     const p2State = inspectFrames(c2.world);
     assert.equal(p2State.partialFrames, 0, 'Late joiner must have 0 torn frames');
     assert.equal(p2State.fullFrames.length, 1, 'Late joiner must immediately show exactly 1 complete active frame');
+  } finally {
+    await Promise.all(clients.map((c) => c.close()));
+    hub.dispose();
+    await new Promise<void>((r) => httpServer.close(() => r()));
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});
+
+test('Real Multiplayer E2E (SFX Self-Echo Exclusion & Remote Walk Animation): P1 jumps/slashes without self echo while P2 hears P1 and sees pGrounded/pAnimPhase', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-sfx-anim-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  const repo = await RoadblocksRepository.init();
+  const httpServer = http.createServer();
+  const hub = new WsRoomHub(httpServer, repo);
+  await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', r));
+  const port = (httpServer.address() as { port: number }).port;
+  const url = `ws://127.0.0.1:${port}/ws`;
+
+  const clients: ConnectedTestClient[] = [];
+  try {
+    const c1 = await createWsGameClient(url, 'Actor1');
+    const c2 = await createWsGameClient(url, 'Observer2');
+    clients.push(c1, c2);
+
+    const r1 = await c1.reqRoom('create_room', {
+      placeId: 'doomspire', placeTitle: 'Doomspire', serverName: 'SfxAnimTest', maxPlayers: 8, isPrivate: true,
+    });
+    c1.attach(r1);
+    const r2 = await c2.reqRoom('join_room', { serverId: r1.serverId });
+    c2.attach(r2);
+
+    await new Promise((r) => setTimeout(r, 120));
+    // Clear any initial join/spawn SFX before action window
+    c1.sfxRx.length = 0;
+    c2.sfxRx.length = 0;
+
+    const FIXED_DT = 1 / 30;
+    let p2SawP1Grounded = false;
+    // P1 runs horizontally on ground (ticks 0..14), jumps (tick 16), and fires rocket (tick 20)
+    for (let tick = 0; tick < 30; tick++) {
+      const now = performance.now();
+      for (let i = 0; i < 2; i++) {
+        const c = clients[i];
+        const s = c.net.localSlot;
+        if (c.net.isReadyForPrediction()) {
+          if (i === 0) {
+            c.world.inMoveX[s] = tick < 14 ? 0.5 : 0;
+            c.world.inMoveZ[s] = 0;
+            c.world.pToolSlot[s] = 1; // Rocket Launcher in Doomspire slot 1
+            c.world.inButtons[s] = (tick === 16 ? BTN_JUMP : 0) | (tick === 20 ? BTN_USE : 0);
+          } else {
+            c.world.inMoveX[s] = 0;
+            c.world.inMoveZ[s] = 0;
+            c.world.inButtons[s] = 0;
+          }
+          stepWorld(c.world, FIXED_DT, undefined, true, s);
+          c.net.interp.sampleRemotePlayers(now, s, c.world);
+        }
+        c.net.tickNetwork(now);
+      }
+      if (c2.world.pGrounded[0] === 1) p2SawP1Grounded = true;
+      await new Promise((r) => setTimeout(r, 33));
+    }
+
+    assert.equal(c1.sfxRx.length, 0, `P1 must NEVER receive any server SFX echo for own jump/rocket (got ${c1.sfxRx.join(',')})`);
+    assert.ok(c2.sfxRx.includes(SFX_JUMP), `P2 must receive 3D SFX_JUMP from P1 (got ${c2.sfxRx.join(',')})`);
+    assert.ok(c2.sfxRx.includes(SFX_ROCKET), `P2 must receive 3D SFX_ROCKET from P1 (got ${c2.sfxRx.join(',')})`);
+
+    // P2 must observe P1 grounded & walking animation phase advancing
+    assert.ok(p2SawP1Grounded, 'P2 must see P1 pGrounded=1 while P1 stands/walks on ground');
+    assert.ok(c2.world.pAnimPhase[0] > 0.2, `P2 must advance P1 remote pAnimPhase while walking (got ${c2.world.pAnimPhase[0]})`);
+
+    // Server-originated world SFX (explosion) must be delivered to BOTH P1 and P2
+    c1.sfxRx.length = 0;
+    c2.sfxRx.length = 0;
+    const hubAny = hub as unknown as {
+      gameRooms: Map<string, { world: WorldState; simCallbacks: unknown }>;
+    };
+    const gr = hubAny.gameRooms.get(r1.serverId)!;
+    gr.world.triggerExplosion(0, 12, 0, 8, -1, gr.simCallbacks as never);
+    await new Promise((r) => setTimeout(r, 80));
+
+    assert.ok(c1.sfxRx.includes(SFX_EXPLOSION), 'Server-originated SFX_EXPLOSION must still reach P1');
+    assert.ok(c2.sfxRx.includes(SFX_EXPLOSION), 'Server-originated SFX_EXPLOSION must reach P2');
   } finally {
     await Promise.all(clients.map((c) => c.close()));
     hub.dispose();

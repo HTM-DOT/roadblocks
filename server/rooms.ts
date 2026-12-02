@@ -821,7 +821,7 @@ export class WsRoomHub {
       // Spawn authoritative ServerGameRoom on this isolate (runs physics + server-only scripts!)
       const gameRoom = new ServerGameRoom(serverId, placeId, this.repo, {
         sendBinaryToClient: (cid, data) => this.deliverBinaryToClient(cid, Buffer.from(data)),
-        broadcastBinaryToRoom: (data) => this.broadcastBinaryToRoom(serverId, Buffer.from(data)),
+        broadcastBinaryToRoom: (data, excludeClientId) => this.broadcastBinaryToRoom(serverId, Buffer.from(data), excludeClientId),
       });
       this.gameRooms.set(serverId, gameRoom);
       this.sessionTokens.set(sessionToken, {
@@ -986,11 +986,12 @@ export class WsRoomHub {
     }
   }
 
-  private broadcastBinaryToRoom(serverId: string, buf: Buffer): void {
+  private broadcastBinaryToRoom(serverId: string, buf: Buffer, excludeClientId?: string): void {
     const room = this.rooms.get(serverId);
     if (!room) return;
     let hasRemote = false;
     for (const m of Object.values(room.members)) {
+      if (excludeClientId && m.id === excludeClientId) continue;
       const local = this.clients.get(m.id);
       if (local) {
         if (local.ws.readyState === WebSocket.OPEN) {
@@ -1006,6 +1007,7 @@ export class WsRoomHub {
         kind: 'bin',
         from: this.isolateId,
         roomId: serverId,
+        ...(excludeClientId ? { excludeClientId } : {}),
         b64: enc.b64,
         ...(enc.z ? { z: 1 } : {}),
       };

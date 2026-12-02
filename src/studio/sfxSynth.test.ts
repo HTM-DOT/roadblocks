@@ -10,6 +10,8 @@ import {
   midiNoteToFreq,
   midiNoteToName,
   makeBuiltInMidiNotes,
+  createSfxAsset,
+  CustomSfxPlayer,
 } from './sfxSynth';
 
 function buildTestMidiBuffer(): ArrayBuffer {
@@ -86,4 +88,96 @@ test('parseMidiFile decodes SMF Format 1 tempo, running status, track names, and
 test('parseMidiFile rejects non-MIDI binary buffers cleanly', () => {
   const bad = new Uint8Array(32).buffer;
   assert.throws(() => parseMidiFile(bad), /Invalid MIDI header/);
+});
+
+test('CustomSfxPlayer stops overlapping MIDI tracks, debounces duplicate triggers, and honors mute', () => {
+  let oscCreated = 0;
+  let oscStopped = 0;
+  let masterGainValue = -1;
+
+  class FakeAudioContext {
+    sampleRate = 48000;
+    currentTime = 1.0;
+    state = 'running';
+    destination = {};
+    createGain() {
+      const g = {
+        gain: {
+          _val: 1,
+          set value(v: number) {
+            this._val = v;
+            masterGainValue = v;
+          },
+          get value() { return this._val; },
+          setValueAtTime() {},
+          linearRampToValueAtTime() {},
+          exponentialRampToValueAtTime() {},
+          setValueCurveAtTime() {},
+        },
+        connect() {},
+        disconnect() {},
+      };
+      return g;
+    }
+    createAnalyser() {
+      return { fftSize: 256, smoothingTimeConstant: 0.72, connect() {}, disconnect() {}, getFloatTimeDomainData() {}, getByteFrequencyData() {} };
+    }
+    createBuffer(_ch: number, len: number) {
+      const arr = new Float32Array(len);
+      return { getChannelData: () => arr };
+    }
+    createBiquadFilter() {
+      return { type: 'lowpass', frequency: { setValueAtTime() {} }, connect() {}, disconnect() {} };
+    }
+    createPeriodicWave() { return {}; }
+    createOscillator() {
+      oscCreated++;
+      return {
+        type: 'sine',
+        frequency: { setValueAtTime() {}, exponentialRampToValueAtTime() {}, setValueCurveAtTime() {} },
+        setPeriodicWave() {},
+        connect() {},
+        disconnect() {},
+        start() {},
+        stop() { oscStopped++; },
+      };
+    }
+    resume() { return Promise.resolve(); }
+    close() { return Promise.resolve(); }
+  }
+
+  const prevWindow = (globalThis as unknown as { window?: unknown }).window;
+  (globalThis as unknown as { window: { AudioContext: typeof FakeAudioContext } }).window = { AudioContext: FakeAudioContext };
+  try {
+    const player = new CustomSfxPlayer();
+    const m1 = createSfxAsset('TrackOne', 'midi');
+    m1.id = 'midi-1';
+    const m2 = createSfxAsset('TrackTwo', 'midi');
+    m2.id = 'midi-2';
+
+    const dur1 = player.playAsset(m1, false);
+    assert.ok(dur1 > 0);
+    const createdAfterM1 = oscCreated;
+    assert.ok(createdAfterM1 > 0);
+
+    // Duplicate trigger of same asset within 150ms must debounce cleanly
+    const dur1Dup = player.playAsset(m1, false);
+    assert.equal(dur1Dup, 0);
+    assert.equal(oscCreated, createdAfterM1, 'Duplicate trigger within 150ms must not spawn duplicate oscillators');
+
+    // Switching to another MIDI track even with stopPrevious=false must stop previous MIDI nodes
+    const dur2 = player.playAsset(m2, false);
+    assert.ok(dur2 > 0);
+    assert.ok(oscStopped >= createdAfterM1, `Previous MIDI oscillators (${createdAfterM1}) must be stopped when new MIDI starts (stopped=${oscStopped})`);
+
+    player.setMuted(true);
+    assert.equal(masterGainValue, 0);
+    player.dispose();
+  } finally {
+    if (prevWindow === undefined) {
+      delete (globalThis as unknown as { window?: unknown }).window;
+    } else {
+      (globalThis as unknown as { window?: unknown }).window = prevWindow;
+    }
+  }
 });

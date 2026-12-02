@@ -97,7 +97,7 @@ interface RoomPlayerState {
 
 export interface ServerGameRoomTransport {
   sendBinaryToClient: (clientId: string, data: Uint8Array) => void;
-  broadcastBinaryToRoom: (data: Uint8Array) => void;
+  broadcastBinaryToRoom: (data: Uint8Array, excludeClientId?: string) => void;
 }
 
 export class ServerGameRoom {
@@ -225,8 +225,11 @@ export class ServerGameRoom {
     });
 
     this.simCallbacks = {
-      onSfx: (id, x, y, z) => {
-        this.transport.broadcastBinaryToRoom(Buffer.from(encodeScriptFxPacket(1, id, x, y, z)));
+      onSfx: (id, x, y, z, sourceSlot) => {
+        const excludeCid = typeof sourceSlot === 'number' && sourceSlot >= 0
+          ? this.slotToClient.get(sourceSlot)
+          : undefined;
+        this.transport.broadcastBinaryToRoom(Buffer.from(encodeScriptFxPacket(1, id, x, y, z)), excludeCid);
       },
       onBrickTouch: (slot: number, bIdx: number) => this.scriptRuntime.triggerBrickTouched(this.world, slot, bIdx),
       onBrickInteract: (slot: number, bIdx: number) => this.scriptRuntime.triggerBrickInteract(this.world, slot, bIdx),

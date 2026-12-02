@@ -10,6 +10,7 @@ export class SoundEngine {
   private muted = false;
   private volume = 0.8;
   private lastClatter = 0;
+  private lastChimeMs = 0;
 
   // 3D spatial listener state (updated each frame from active camera)
   private listenerX = 0;
@@ -396,6 +397,9 @@ export class SoundEngine {
   public playRoundChime(): void {
     const ctx = this.ready();
     if (!ctx || !this.masterGain) return;
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (nowMs - this.lastChimeMs < 250) return;
+    this.lastChimeMs = nowMs;
     const now = ctx.currentTime;
     const notes = [440, 554.37, 659.25, 880];
     notes.forEach((freq, i) => {

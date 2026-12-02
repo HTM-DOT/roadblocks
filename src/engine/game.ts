@@ -184,6 +184,7 @@ export class BloxGameEngine {
   private prevGamepadStart = false;
   private hubWeatherIdx = 0;
   private roundStartMs = performance.now();
+  private readonly lastSfxMs = new Float64Array(24);
 
   private canvas: HTMLCanvasElement;
   private renderer: IRenderer | null = null;
@@ -259,7 +260,10 @@ export class BloxGameEngine {
     if (opts.localAvatar) this.localAvatar = sanitizeAvatar(opts.localAvatar);
     if (typeof opts.qualityScale === 'number') this.qualityScale = clamp(opts.qualityScale, 0.5, 2.0);
     if (typeof opts.shiftLock === 'boolean') this.shiftLock = opts.shiftLock;
-    if (typeof opts.volume === 'number') this.sound.setVolume(opts.volume);
+    if (typeof opts.volume === 'number') {
+      this.sound.setVolume(opts.volume);
+      this.customSfxPlayer.setVolume(opts.volume);
+    }
     if (typeof opts.botCount === 'number') this.world.botCount = clamp(Math.round(opts.botCount), 0, MAX_PLAYERS - 1);
 
     this.scriptRuntime = new BlockScriptRuntime({
@@ -284,6 +288,7 @@ export class BloxGameEngine {
       },
       onCustomSfx: (name) => {
         if (this.net.role === 'host') this.net.broadcastScriptFx(2, 0, 0, 0, 0, name);
+        this.syncCustomAudioState();
         if (this.sound.isMuted()) return;
         const list = this.opts.customPlace?.customSfx;
         if (!list || list.length === 0) return;
@@ -354,7 +359,9 @@ export class BloxGameEngine {
       onScriptFx: (fxKind, a, b, c, d, text) => {
         if (fxKind === 1) {
           this.simCallbacks.onSfx?.(Math.round(a), b, c, d);
-        } else if (fxKind === 2 && text && !this.sound.isMuted()) {
+        } else if (fxKind === 2 && text) {
+          this.syncCustomAudioState();
+          if (this.sound.isMuted()) return;
           const list = this.opts.customPlace?.customSfx;
           const key = text.toLowerCase();
           const found = list?.find((item) => item.name.toLowerCase() === key || item.id === text);
@@ -765,6 +772,7 @@ export class BloxGameEngine {
     if (e.code === 'KeyR' && !e.repeat) { this.triggerResetCharacter(); return; }
     if (e.code === 'KeyM' && !e.repeat) {
       this.sound.setMuted(!this.sound.isMuted());
+      this.syncCustomAudioState();
       this.syncHudNow();
       return;
     }
@@ -912,8 +920,21 @@ export class BloxGameEngine {
     this.world.inButtons[s] = btns;
   }
 
+  private syncCustomAudioState(): void {
+    const muted = this.sound.isMuted();
+    this.customSfxPlayer.setMuted(muted);
+    if (!muted) {
+      this.customSfxPlayer.setVolume(this.sound.getVolume());
+    }
+  }
+
   private simCallbacks = {
     onSfx: (id: number, x: number, y: number, z: number) => {
+      if (id >= 0 && id < this.lastSfxMs.length && id !== SFX_CLATTER && id !== SFX_TILE_DROP) {
+        const now = performance.now();
+        if (now - this.lastSfxMs[id] < 65) return;
+        this.lastSfxMs[id] = now;
+      }
       switch (id) {
         case SFX_JUMP: this.sound.playJump(x, y, z); break;
         case SFX_BOUNCE: this.sound.playBounce(x, y, z); break;
@@ -1072,9 +1093,9 @@ export class BloxGameEngine {
         this.net.broadcastRaw(encodeChatPacket(slot, txt));
       });
       stepWorld(this.world, dt, this.simCallbacks);
-      this.scriptRuntime.tick(this.world, dt, this.simCallbacks);
 
       if (this.phase === 'playing') {
+        this.scriptRuntime.tick(this.world, dt, this.simCallbacks);
         const next = stepRoundLogic(this.world, dt, this.simCallbacks);
         if (next >= 0) {
           this.selectMinigame(next);
@@ -1083,13 +1104,16 @@ export class BloxGameEngine {
     } else {
       // Client-side prediction for local slot ONLY + 100ms snapshot interpolation for remote peers
       if (this.scriptRuntime.mode !== 'client') {
+        this.customSfxPlayer.stop();
         this.scriptRuntime.setMode('client');
         this.scriptRuntime.triggerGameStart();
       }
       if (this.net.isReadyForPrediction()) {
         stepWorld(this.world, dt, this.simCallbacks, true, this.net.localSlot);
       }
-      this.scriptRuntime.tick(this.world, dt, this.simCallbacks);
+      if (this.phase === 'playing') {
+        this.scriptRuntime.tick(this.world, dt, this.simCallbacks);
+      }
       this.net.interp.sampleRemotePlayers(nowMs, this.net.localSlot, this.world);
     }
 
@@ -1247,6 +1271,7 @@ export class BloxGameEngine {
   }
 
   private syncHudNow(): void {
+    this.syncCustomAudioState();
     this.hud.onSyncHud(
       this.world,
       this.net.localSlot,

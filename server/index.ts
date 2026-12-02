@@ -1167,17 +1167,29 @@ export async function startServer(
     app.get('*', (req, res, next) => {
       if (req.path.startsWith('/api/') || req.path === '/ws') { next(); return; }
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache');
       res.send(html);
     });
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
     if (fs.existsSync(distDir)) {
-      app.use(express.static(distDir, { index: 'index.html' }));
+      app.use(express.static(distDir, {
+        index: 'index.html',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      }));
       app.get('*', (req, res, next) => {
         if (req.path.startsWith('/api/') || req.path === '/ws') { next(); return; }
         const idx = path.join(distDir, 'index.html');
-        if (fs.existsSync(idx)) res.sendFile(idx);
-        else res.status(404).send('Run npm run build first.');
+        if (fs.existsSync(idx)) {
+          res.setHeader('Cache-Control', 'no-cache');
+          res.sendFile(idx);
+        } else {
+          res.status(404).send('Run npm run build first.');
+        }
       });
     }
   }

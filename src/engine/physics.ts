@@ -283,7 +283,7 @@ export const BOUNCE_VEL = 44.0;
 export const VOID_Y = -28.0;
 
 export interface SimCallbacks {
-  onSfx?: (sfxId: number, x: number, y: number, z: number) => void;
+  onSfx?: (sfxId: number, x: number, y: number, z: number, sourceSlot?: number) => void;
   onAnnouncement?: (text: string) => void;
   onRoundEnd?: (winnerName: string, mode: number) => void;
   onPortalEnter?: (targetMode: number, playerId: number) => void;
@@ -1648,10 +1648,10 @@ export class WorldState {
         if (!this.pGrounded[slot]) {
           this.pVelY[slot] = Math.max(this.pVelY[slot], 11);
         }
-        cb?.onSfx?.(SFX_LUNGE, px, py + 2.5, pz);
+        cb?.onSfx?.(SFX_LUNGE, px, py + 2.5, pz, slot);
       } else {
         this.pCooldown[slot] = 0.24;
-        cb?.onSfx?.(SFX_SLASH, px, py + 2.5, pz);
+        cb?.onSfx?.(SFX_SLASH, px, py + 2.5, pz, slot);
       }
       // Melee hitbox check in front of player (authoritative server/solo only)
       if (!isClient) {
@@ -1702,7 +1702,7 @@ export class WorldState {
       } else {
         this.spawnProjectile(PROJ_ROCKET, slot, sx, sy, sz, vx, vy, vz, 4.0);
       }
-      cb?.onSfx?.(SFX_ROCKET, px, py + 2.8, pz);
+      cb?.onSfx?.(SFX_ROCKET, px, py + 2.8, pz, slot);
     } else if (tool === TOOL_SLINGSHOT) {
       this.pCooldown[slot] = 0.28;
       this.pSwingTimer[slot] = 0.15;
@@ -1714,7 +1714,7 @@ export class WorldState {
       } else {
         this.spawnProjectile(PROJ_PELLET, slot, sx, sy, sz, vx, vy, vz, 3.0);
       }
-      cb?.onSfx?.(SFX_SLINGSHOT, px, py + 2.8, pz);
+      cb?.onSfx?.(SFX_SLINGSHOT, px, py + 2.8, pz, slot);
     } else if (tool === TOOL_BOMB) {
       this.pCooldown[slot] = 2.0;
       this.pSwingTimer[slot] = 0.2;
@@ -1725,7 +1725,7 @@ export class WorldState {
       } else {
         this.spawnProjectile(PROJ_BOMB, slot, sx, sy, sz, vx, vy, vz, 2.1);
       }
-      cb?.onSfx?.(SFX_SLINGSHOT, px, py + 2.4, pz);
+      cb?.onSfx?.(SFX_SLINGSHOT, px, py + 2.4, pz, slot);
     } else if (tool === TOOL_SNOWBALL) {
       this.pCooldown[slot] = 0.25;
       this.pSwingTimer[slot] = 0.16;
@@ -1737,7 +1737,7 @@ export class WorldState {
       } else {
         this.spawnProjectile(PROJ_SNOWBALL, slot, sx, sy, sz, vx, vy, vz, 2.6);
       }
-      cb?.onSfx?.(SFX_SLINGSHOT, px, py + 2.8, pz);
+      cb?.onSfx?.(SFX_SLINGSHOT, px, py + 2.8, pz, slot);
     }
   }
 }
@@ -1808,7 +1808,7 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
             world.bColR[i], world.bColG[i], world.bColB[i],
             MAT_STUDDED, 2.5
           );
-          cb?.onSfx?.(SFX_TILE_DROP, world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
+          if (!isClient) cb?.onSfx?.(SFX_TILE_DROP, world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
         }
       }
     }
@@ -1852,6 +1852,12 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
 
     // On online clients, ONLY predict the local player; remote players are driven strictly by SnapshotInterpolator!
     if (isClient && localSlot >= 0 && i !== localSlot) {
+      if (world.pAlive[i]) {
+        const rHoriz = Math.hypot(world.pVelX[i], world.pVelZ[i]);
+        if (world.pGrounded[i] && rHoriz > 0.6) {
+          world.pAnimPhase[i] += rHoriz * dt * 0.58;
+        }
+      }
       continue;
     }
 
@@ -1959,7 +1965,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
   if ((btns & BTN_INTERACT) && !(prevBtns & BTN_INTERACT)) {
     const promptBrick = world.findNearestPromptBrick(world.pPosX[i], world.pPosY[i] + 2.2, world.pPosZ[i], 9.0);
     if (promptBrick >= 0) {
-      cb?.onSfx?.(SFX_INTERACT, world.bPosX[promptBrick], world.bPosY[promptBrick], world.bPosZ[promptBrick]);
+      cb?.onSfx?.(SFX_INTERACT, world.bPosX[promptBrick], world.bPosY[promptBrick], world.bPosZ[promptBrick], i);
       cb?.onBrickInteract?.(i, promptBrick);
     }
   }
@@ -1993,7 +1999,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     world.pCoyote[i] = 0;
     world.pJumpBuf[i] = 0;
     world.pSquashY[i] = 1.18;
-    cb?.onSfx?.(SFX_JUMP, world.pPosX[i], world.pPosY[i], world.pPosZ[i]);
+    cb?.onSfx?.(SFX_JUMP, world.pPosX[i], world.pPosY[i], world.pPosZ[i], i);
   }
 
   // Gravity (suspended while climbing truss)
@@ -2243,10 +2249,10 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
       const dmg = Math.min(85, Math.round((impact - 46) * 1.8));
       world.pHp[i] -= dmg;
       world.pHitFlash[i] = 0.24;
-      cb?.onSfx?.(SFX_FALL_THUD, px, py, pz);
+      cb?.onSfx?.(SFX_FALL_THUD, px, py, pz, i);
       if (world.pHp[i] <= 0) {
         world.pPosX[i] = px; world.pPosY[i] = py; world.pPosZ[i] = pz;
-        world.killPlayer(i, -1, cb);
+        world.killPlayer(i, -1, isClient ? undefined : cb);
         return;
       }
     }
@@ -2261,7 +2267,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
       world.pGrounded[i] = 0;
       world.pStandingBrick[i] = -1;
       world.pSquashY[i] = 1.28;
-      cb?.onSfx?.(SFX_BOUNCE, px, py, pz);
+      cb?.onSfx?.(SFX_BOUNCE, px, py, pz, i);
     }
     if ((sf & BF_VANISHING) && world.bTimer[stoodBrick] <= 0) {
       world.bTimer[stoodBrick] = 0.65;
@@ -2273,7 +2279,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
       const cp = world.bParam[stoodBrick];
       if (cp > world.pCheckpoint[i]) {
         world.pCheckpoint[i] = cp;
-        cb?.onSfx?.(SFX_CHECKPOINT, px, py, pz);
+        cb?.onSfx?.(SFX_CHECKPOINT, px, py, pz, i);
       }
     }
     if ((sf & BF_FINISH) && world.mode === MODE_OBBY && world.roundPhase === 'active') {
@@ -2282,7 +2288,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
       world.roundPhase = 'ended';
       world.roundTimer = 5.5;
       world.winnerText = `${world.pNames[i]} finished the Obby first!`;
-      cb?.onSfx?.(SFX_CHIME, px, py, pz);
+      cb?.onSfx?.(SFX_CHIME, px, py, pz, i);
       cb?.onRoundEnd?.(world.pNames[i], world.mode);
     }
   }
@@ -2303,7 +2309,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     }
     if (flags & BF_KILL) {
       world.pPosX[i] = px; world.pPosY[i] = py; world.pPosZ[i] = pz;
-      world.killPlayer(i, -1, cb);
+      world.killPlayer(i, -1, isClient ? undefined : cb);
       return;
     }
     if ((flags & BF_PORTAL) && world.mode === MODE_HUB && !world.pIsBot[i]) {
@@ -2324,7 +2330,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     world.pHitFlash[i] = 0.15;
     if (world.pHp[i] <= 0) {
       world.pPosX[i] = px; world.pPosY[i] = py; world.pPosZ[i] = pz;
-      world.killPlayer(i, -1, cb);
+      world.killPlayer(i, -1, isClient ? undefined : cb);
       return;
     }
   }
@@ -2332,7 +2338,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
   // Void fall death
   if (py < world.killPlaneY) {
     world.pPosX[i] = px; world.pPosY[i] = py; world.pPosZ[i] = pz;
-    world.killPlayer(i, -1, cb);
+    world.killPlayer(i, -1, isClient ? undefined : cb);
     return;
   }
 
