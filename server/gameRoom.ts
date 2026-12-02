@@ -13,6 +13,8 @@ import {
   DISASTER_PHASE_ACTIVE,
   MODE_TOOLS,
   BF_DYNAMIC,
+  BF_CLICKABLE,
+  SFX_INTERACT,
   type SimCallbacks,
 } from '../src/engine/physics';
 import { initRapierPhysics, RapierPhysicsBackend } from '../src/engine/physicsBackend';
@@ -27,6 +29,7 @@ import {
   PKT_CUSTOM_TSHIRT,
   PKT_REMOTE_EVENT,
   PKT_PING,
+  PKT_CLICK_BRICK,
   decodeInputPacket,
   encodeSnapshotPacket,
   encodeWelcomePacket,
@@ -258,6 +261,8 @@ export class ServerGameRoom {
       },
       onBrickTouch: (slot: number, bIdx: number) => this.scriptRuntime.triggerBrickTouched(this.world, slot, bIdx),
       onBrickInteract: (slot: number, bIdx: number) => this.scriptRuntime.triggerBrickInteract(this.world, slot, bIdx),
+      onBrickClick: (slot: number, bIdx: number) => this.scriptRuntime.triggerBrickClicked(this.world, slot, bIdx),
+      onCustomToolUse: (slot: number, name: string, ev?: string) => this.scriptRuntime.triggerCustomToolUsed(slot, name, ev),
       onBrickDestroyed: (bIdx: number) => this.scriptRuntime.triggerBrickDestroyed(this.world, bIdx),
       onBrickImpact: (bIdx: number, speed: number) => this.scriptRuntime.triggerBrickImpact(this.world, bIdx, speed),
       onPlayerSpawn: (slot: number) => this.scriptRuntime.triggerPlayerSpawn(slot),
@@ -318,9 +323,10 @@ export class ServerGameRoom {
         bricks,
         community.tools,
         community.killPlaneY ?? -28,
-        community.joints
+        community.joints,
+        community.customTools
       );
-      this.allowedToolCount = this.world.customTools ? this.world.customTools.length : 1;
+      this.allowedToolCount = Math.min(6, this.world.customTools ? this.world.customTools.length : 0);
       // Load ONLY 'server'-context scripts on the authoritative server
       this.scriptRuntime.loadScripts(community.scripts || [], 'server');
       this.scriptRuntime.triggerGameStart();
@@ -543,7 +549,8 @@ export class ServerGameRoom {
 
       const yaw = Number.isFinite(inp.yaw) ? inp.yaw : this.world.inYaw[s];
       const pitch = Number.isFinite(inp.pitch) ? Math.max(-1.55, Math.min(1.55, inp.pitch)) : this.world.inPitch[s];
-      const safeTool = Math.max(0, Math.min(this.allowedToolCount, inp.toolSlot));
+      const maxTools = Math.max(this.allowedToolCount, this.world.customTools ? this.world.customTools.length : 0);
+      const safeTool = Math.max(0, Math.min(maxTools, inp.toolSlot));
 
       p.lastQueuedSeq = inp.seq;
       p.lastInputMs = now;
@@ -610,6 +617,36 @@ export class ServerGameRoom {
     if (kind === PKT_PING && buf.byteLength >= 9) {
       const ts = view.getFloat64(1, true);
       this.transport.sendBinaryToClient(clientId, Buffer.from(encodePongPacket(ts)));
+      return;
+    }
+
+    if (kind === PKT_CLICK_BRICK && buf.byteLength >= 3) {
+      if (now - p.remoteWindowStart >= 1000) {
+        p.remoteWindowStart = now;
+        p.remoteCount = 0;
+      }
+      if (++p.remoteCount > 15) return;
+      const bIdx = view.getUint16(1, true);
+      if (bIdx < this.world.brickCount && this.world.bActive[bIdx] && (this.world.bFlags[bIdx] & BF_CLICKABLE)) {
+        const px = this.world.pPosX[s];
+        const py = this.world.pPosY[s] + 2.5;
+        const pz = this.world.pPosZ[s];
+        const whx = this.world.brickWorldHalfX(bIdx);
+        const hy = this.world.bHalfY[bIdx];
+        const whz = this.world.brickWorldHalfZ(bIdx);
+        const cx = Math.max(this.world.bPosX[bIdx] - whx, Math.min(this.world.bPosX[bIdx] + whx, px));
+        const cy = Math.max(this.world.bPosY[bIdx] - hy, Math.min(this.world.bPosY[bIdx] + hy, py));
+        const cz = Math.max(this.world.bPosZ[bIdx] - whz, Math.min(this.world.bPosZ[bIdx] + whz, pz));
+        const maxD = (this.world.bClickDist[bIdx] || 32) + 4.0;
+        const dx = cx - px, dy = cy - py, dz = cz - pz;
+        if (dx * dx + dy * dy + dz * dz <= maxD * maxD) {
+          this.scriptRuntime.triggerBrickClicked(this.world, s, bIdx);
+          this.transport.broadcastBinaryToRoom(
+            Buffer.from(encodeScriptFxPacket(1, SFX_INTERACT, this.world.bPosX[bIdx], this.world.bPosY[bIdx], this.world.bPosZ[bIdx])),
+            clientId
+          );
+        }
+      }
       return;
     }
 

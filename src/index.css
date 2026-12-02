@@ -536,6 +536,78 @@
   padding: 3px 6px;
 }
 
+.rb-block-pill.rb-shape-reporter {
+  border-radius: 999px;
+  padding-left: 11px;
+  padding-right: 11px;
+}
+.rb-block-pill.rb-shape-boolean {
+  clip-path: polygon(8px 0, calc(100% - 8px) 0, 100% 50%, calc(100% - 8px) 100%, 8px 100%, 0 50%);
+  padding-left: 14px;
+  padding-right: 14px;
+  border-radius: 0;
+}
+
+.rb-block-socket {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 2px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.16);
+  border: 1px dashed rgba(255, 255, 255, 0.35);
+}
+.rb-block-socket.rb-socket-bool {
+  border-radius: 4px;
+}
+.rb-block-socket.is-filled {
+  padding: 0;
+  border-style: solid;
+  border-color: rgba(255, 255, 255, 0.45);
+}
+.rb-block-socket.drag-over {
+  outline: 2px solid #ffdf33;
+  background: rgba(255, 223, 51, 0.28);
+}
+
+.rb-socket-pick {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  background: rgba(0, 0, 0, 0.35);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 800;
+  text-align: center;
+  cursor: pointer;
+}
+.rb-socket-pick option {
+  color: #16202c;
+  background: #ffffff;
+}
+
+.rb-reporter-pill {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid rgba(0, 0, 0, 0.25);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+.rb-reporter-pill.rb-shape-boolean {
+  border-radius: 5px;
+}
+.rb-reporter-lbl {
+  white-space: nowrap;
+}
+
 .rb-blocks-debug {
   margin-top: auto;
   background: #0f172a;

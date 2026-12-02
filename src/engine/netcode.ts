@@ -67,6 +67,7 @@ export const PKT_SCRIPT_FX = 13;
 export const PKT_PING = 14;
 export const PKT_PONG = 15;
 export const PKT_TAG_OP = 16;
+export const PKT_CLICK_BRICK = 17;
 
 export const INTERP_DELAY_MS = 100;
 const SNAP_RING_SIZE = 16;
@@ -194,7 +195,7 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
       ((world.pTeam[i] & 3) << 5) |
       (world.pGrounded[i] ? 128 : 0);
     v.setUint8(o++, flags);
-    v.setUint8(o++, world.pPreset[i]);
+    v.setUint8(o++, (world.pPreset[i] & 15) | ((world.pToolSlot[i] & 15) << 4));
     v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.pHp[i]))));
     v.setFloat32(o, world.pPosX[i], true); o += 4;
     v.setFloat32(o, world.pPosY[i], true); o += 4;
@@ -609,6 +610,12 @@ export function encodePongPacket(tsMs: number): Uint8Array<ArrayBuffer> {
   TX_EVENT_VIEW.setUint8(0, PKT_PONG);
   TX_EVENT_VIEW.setFloat64(1, tsMs, true);
   return TX_EVENT_U8.subarray(0, 9);
+}
+
+export function encodeClickBrickPacket(brickIdx: number): Uint8Array<ArrayBuffer> {
+  TX_EVENT_VIEW.setUint8(0, PKT_CLICK_BRICK);
+  TX_EVENT_VIEW.setUint16(1, Math.max(0, Math.min(65535, brickIdx | 0)), true);
+  return TX_EVENT_U8.subarray(0, 3);
 }
 
 export interface TagOpEntry {
@@ -1559,10 +1566,10 @@ export function applySnapshotPacket(
     world.pIsBot[slot] = (flags & 2) ? 1 : 0;
     world.pEliminated[slot] = (flags & 4) ? 1 : 0;
     if (!(slot === localSlot && preserveLocalTool)) {
-      world.pToolSlot[slot] = (flags >>> 3) & 3;
+      world.pToolSlot[slot] = (preset >>> 4) & 15 || ((flags >>> 3) & 3);
     }
     world.pTeam[slot] = (flags >>> 5) & 3;
-    world.pPreset[slot] = preset;
+    world.pPreset[slot] = preset & 15;
     world.pHp[slot] = hp;
     world.pKos[slot] = kos;
     world.pWins[slot] = wins;
@@ -2637,6 +2644,21 @@ export class NetworkManager {
     if (this.role === 'host') {
       this.cb.onRemoteEvent?.(this.localSlot, name, payload);
     } else if (this.transport === 'ws' && this.wsRoom && this.wsRoom.readyState === WebSocket.OPEN) {
+      this.txBytesWindow += pkt.byteLength;
+      this.wsRoom.send(pkt);
+    } else if (this.transport === 'broadcast' && this.bc && this.peers[0]) {
+      this.txBytesWindow += pkt.byteLength;
+      this.bc.postMessage({ from: this.peers[0].id, to: 'host', data: pkt.slice() });
+    } else if (this.clientDC && this.clientDC.readyState === 'open') {
+      this.txBytesWindow += pkt.byteLength;
+      this.clientDC.send(pkt);
+    }
+  }
+
+  public sendBrickClick(brickIdx: number): void {
+    if (this.role !== 'client') return;
+    const pkt = encodeClickBrickPacket(brickIdx);
+    if (this.transport === 'ws' && this.wsRoom && this.wsRoom.readyState === WebSocket.OPEN) {
       this.txBytesWindow += pkt.byteLength;
       this.wsRoom.send(pkt);
     } else if (this.transport === 'broadcast' && this.bc && this.peers[0]) {

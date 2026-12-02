@@ -19,6 +19,7 @@ import {
   BF_DYNAMIC,
   BF_WATER,
   BF_SEAT,
+  BF_CLICKABLE,
 } from '../engine/physics';
 import {
   RoadblocksStudioEngine,
@@ -33,9 +34,10 @@ import { VisualBlockEditor } from '../studio/blockEditor';
 import { STUDIO_ICONS, STUDIO_ICON_DEFS } from './studioIcons';
 import { uiIcon } from './uiIcons';
 import { CustomSfxEditor } from '../studio/sfxEditor';
+import { CustomToolEditor } from '../studio/toolEditor';
 import { AvatarViewport } from './avatarViewport';
 import { platformApi } from '../platform/api';
-import type { PublishedPlaceRecord, CustomSfxAsset } from '../../server/types';
+import type { PublishedPlaceRecord, CustomSfxAsset, CustomToolDef } from '../../server/types';
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -234,7 +236,7 @@ export interface StudioMountHandle {
   studio: RoadblocksStudioEngine;
   dispose: () => void;
   getDraftPlace: () => PublishedPlaceRecord;
-  setViewMode: (mode: '3d' | 'scripts' | 'sfx' | 'split') => void;
+  setViewMode: (mode: '3d' | 'scripts' | 'tools' | 'sfx' | 'split') => void;
 }
 
 export function mountBloxStudioView(
@@ -249,8 +251,9 @@ export function mountBloxStudioView(
   let maxPlayers = existingPlace?.maxPlayers || 8;
   let tools: number[] = existingPlace?.tools ? [...existingPlace.tools] : [TOOL_SWORD, TOOL_ROCKET];
   let thumbDataUrl = existingPlace?.thumbDataUrl || '';
-  let viewMode: '3d' | 'scripts' | 'sfx' | 'split' = '3d';
+  let viewMode: '3d' | 'scripts' | 'tools' | 'sfx' | 'split' = '3d';
   let customSfxList: CustomSfxAsset[] = existingPlace?.customSfx ? [...existingPlace.customSfx] : [];
+  let customToolsList: CustomToolDef[] = existingPlace?.customTools ? existingPlace.customTools.map((t) => ({ ...t })) : [];
 
   container.innerHTML = `
     <div class="st-root flex flex-col gap-2">
@@ -262,6 +265,7 @@ export function mountBloxStudioView(
             <div class="inline-flex rounded border border-[#8fb0d6] overflow-hidden self-center">
               <button data-vmode="3d" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-[#196ec7] text-white">3D</button>
               <button data-vmode="scripts" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Scripts</button>
+              <button data-vmode="tools" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Tools</button>
               <button data-vmode="sfx" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Audio</button>
               <button data-vmode="split" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Split</button>
             </div>
@@ -410,6 +414,11 @@ export function mountBloxStudioView(
           <div id="st-blocks-host" class="min-h-[520px]"></div>
         </section>
 
+        <!-- Custom Tool Creator Pane -->
+        <section id="st-tools-pane" class="hidden lg:col-span-12 rbx-panel overflow-hidden lg:overflow-y-auto">
+          <div id="st-tools-host" class="min-h-[540px]"></div>
+        </section>
+
         <!-- Custom Audio / SFX Studio Pane -->
         <section id="st-sfx-pane" class="hidden lg:col-span-12 rbx-panel overflow-hidden lg:overflow-y-auto">
           <div id="st-sfx-host" class="min-h-[540px]"></div>
@@ -507,9 +516,11 @@ export function mountBloxStudioView(
   const leftPane = container.querySelector('#st-left-pane') as HTMLElement;
   const pane3d = container.querySelector('#st-3d-pane') as HTMLElement;
   const paneScripts = container.querySelector('#st-scripts-pane') as HTMLElement;
+  const paneTools = container.querySelector('#st-tools-pane') as HTMLElement;
   const paneSfx = container.querySelector('#st-sfx-pane') as HTMLElement;
   const rightPane = container.querySelector('#st-right-pane') as HTMLElement;
   const blocksHost = container.querySelector('#st-blocks-host') as HTMLElement;
+  const toolsHost = container.querySelector('#st-tools-host') as HTMLElement;
   const sfxHost = container.querySelector('#st-sfx-host') as HTMLElement;
 
   let blockEditor: VisualBlockEditor | null = null;
@@ -606,6 +617,12 @@ export function mountBloxStudioView(
       <div>
         <label class="block text-[11px] font-bold text-[#354354] mb-0.5">ProximityPrompt [E] Label</label>
         <input id="st-prop-prompt" type="text" maxlength="48" value="${esc(b.prompt || '')}" placeholder="e.g. Open Door, Activate" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-0.5 text-xs" />
+      </div>
+      <div class="flex items-center justify-between gap-2 text-[11px]">
+        <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer" title="Trigger When Brick Clicked on mouse click">
+          <input id="st-prop-click" type="checkbox" ${b.flags & BF_CLICKABLE ? 'checked' : ''} /> ClickDetector
+        </label>
+        ${b.flags & BF_CLICKABLE ? `<label class="flex items-center gap-1 font-bold text-[#354354]">Dist<input id="st-prop-clickdist" type="number" min="2" max="256" value="${b.clickDist ?? 32}" class="w-14 bg-white border border-[#aeb7c4] rounded px-1 py-0.5 font-mono" /></label>` : ''}
       </div>
       <div class="flex items-center justify-between gap-2">
         <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer">
@@ -800,6 +817,13 @@ export function mountBloxStudioView(
     inspectorEl.querySelector('#st-prop-prompt')?.addEventListener('change', (e) => {
       studio.setSelectedPrompt((e.target as HTMLInputElement).value);
     });
+    const readClickDetector = () => {
+      const en = !!(inspectorEl.querySelector('#st-prop-click') as HTMLInputElement | null)?.checked;
+      const dist = Number((inspectorEl.querySelector('#st-prop-clickdist') as HTMLInputElement | null)?.value) || 32;
+      studio.setSelectedClickable(en, dist);
+    };
+    inspectorEl.querySelector('#st-prop-click')?.addEventListener('change', readClickDetector);
+    inspectorEl.querySelector('#st-prop-clickdist')?.addEventListener('change', readClickDetector);
     inspectorEl.querySelector('#st-prop-solid')?.addEventListener('change', (e) => {
       studio.setSelectedSolid((e.target as HTMLInputElement).checked);
     });
@@ -832,6 +856,15 @@ export function mountBloxStudioView(
     getBrickTags: () => studio.getNamedTags(),
   });
 
+  const toolEditor = new CustomToolEditor(
+    toolsHost,
+    customToolsList,
+    (next) => {
+      customToolsList = next;
+    },
+    cb.onToast
+  );
+
   const sfxEditor = new CustomSfxEditor(
     sfxHost,
     customSfxList,
@@ -841,7 +874,7 @@ export function mountBloxStudioView(
     cb.onToast
   );
 
-  const setViewMode = (mode: '3d' | 'scripts' | 'sfx' | 'split') => {
+  const setViewMode = (mode: '3d' | 'scripts' | 'tools' | 'sfx' | 'split') => {
     viewMode = mode;
     container.querySelectorAll<HTMLButtonElement>('[data-vmode]').forEach((b) => {
       const active = b.dataset.vmode === viewMode;
@@ -855,25 +888,38 @@ export function mountBloxStudioView(
       pane3d.className = 'lg:col-span-7 rbx-panel overflow-hidden flex flex-col';
       rightPane.classList.remove('hidden');
       paneScripts.classList.add('hidden');
+      paneTools.classList.add('hidden');
       paneSfx.classList.add('hidden');
     } else if (viewMode === 'scripts') {
       leftPane.classList.add('hidden');
       pane3d.classList.add('hidden');
       rightPane.classList.add('hidden');
+      paneTools.classList.add('hidden');
       paneSfx.classList.add('hidden');
       paneScripts.classList.remove('hidden');
       paneScripts.className = 'lg:col-span-12 rbx-panel overflow-hidden lg:overflow-y-auto';
       blockEditor?.render();
+    } else if (viewMode === 'tools') {
+      leftPane.classList.add('hidden');
+      pane3d.classList.add('hidden');
+      rightPane.classList.add('hidden');
+      paneScripts.classList.add('hidden');
+      paneSfx.classList.add('hidden');
+      paneTools.classList.remove('hidden');
+      paneTools.className = 'lg:col-span-12 rbx-panel overflow-hidden lg:overflow-y-auto';
+      toolEditor.render();
     } else if (viewMode === 'sfx') {
       leftPane.classList.add('hidden');
       pane3d.classList.add('hidden');
       rightPane.classList.add('hidden');
       paneScripts.classList.add('hidden');
+      paneTools.classList.add('hidden');
       paneSfx.classList.remove('hidden');
       paneSfx.className = 'lg:col-span-12 rbx-panel overflow-hidden lg:overflow-y-auto';
     } else {
       leftPane.classList.add('hidden');
       rightPane.classList.add('hidden');
+      paneTools.classList.add('hidden');
       paneSfx.classList.add('hidden');
       pane3d.classList.remove('hidden');
       pane3d.className = 'lg:col-span-6 rbx-panel overflow-hidden flex flex-col';
@@ -885,7 +931,7 @@ export function mountBloxStudioView(
   };
 
   container.querySelectorAll<HTMLButtonElement>('[data-vmode]').forEach((b) => {
-    b.addEventListener('click', () => setViewMode(b.dataset.vmode as '3d' | 'scripts' | 'sfx' | 'split'));
+    b.addEventListener('click', () => setViewMode(b.dataset.vmode as '3d' | 'scripts' | 'tools' | 'sfx' | 'split'));
   });
 
   const readConfig = () => {
@@ -897,7 +943,7 @@ export function mountBloxStudioView(
     if (Number.isFinite(kp)) studio.killPlaneY = Math.max(-256, Math.min(256, kp));
     tools = Array.from(container.querySelectorAll<HTMLInputElement>('input[data-sttool]:checked'))
       .map((el) => Number(el.dataset.sttool))
-      .slice(0, 3);
+      .slice(0, 5);
   };
 
   const getDraftPlace = (): PublishedPlaceRecord => {
@@ -918,6 +964,7 @@ export function mountBloxStudioView(
       brickCount: studio.bricks.length,
       scripts: JSON.parse(JSON.stringify(studio.scripts)),
       customSfx: sfxEditor.getAssets(),
+      customTools: toolEditor.getTools(),
       joints: studio.joints.map((j) => ({ ...j })),
       killPlaneY: studio.killPlaneY,
       thumbCamera: studio.thumbCamera,
@@ -1029,6 +1076,7 @@ export function mountBloxStudioView(
       bricks: draft.bricks || [],
       scripts: draft.scripts || [],
       customSfx: draft.customSfx || [],
+      customTools: draft.customTools || [],
       joints: draft.joints || [],
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -1080,6 +1128,7 @@ export function mountBloxStudioView(
           restitution: typeof b.restitution === 'number' && Number.isFinite(b.restitution) ? Math.max(0, Math.min(0.95, b.restitution)) : undefined,
           tag: typeof b.tag === 'string' && b.tag.trim() ? b.tag.trim().slice(0, 32) : undefined,
           prompt: typeof b.prompt === 'string' && b.prompt.trim() ? b.prompt.trim().slice(0, 48) : undefined,
+          clickDist: typeof b.clickDist === 'number' && Number.isFinite(b.clickDist) ? Math.max(2, Math.min(256, b.clickDist)) : undefined,
           moveAxis: typeof b.moveAxis === 'number' ? Math.max(0, Math.min(3, Math.floor(b.moveAxis))) : undefined,
           moveAmp: typeof b.moveAmp === 'number' && Number.isFinite(b.moveAmp) ? b.moveAmp : undefined,
           moveFreq: typeof b.moveFreq === 'number' && Number.isFinite(b.moveFreq) ? b.moveFreq : undefined,
@@ -1089,6 +1138,7 @@ export function mountBloxStudioView(
       studio.replaceAllBricks(cleanBricks);
       if (Array.isArray(parsed.scripts)) studio.scripts = parsed.scripts.filter((sc: any) => sc && typeof sc.id === 'string' && typeof sc.name === 'string' && Array.isArray(sc.stacks)).slice(0, 24);
       if (Array.isArray(parsed.customSfx) && parsed.customSfx.length > 0) sfxEditor.setAssets(parsed.customSfx);
+      if (Array.isArray(parsed.customTools)) toolEditor.setTools(parsed.customTools);
       if (Array.isArray(parsed.joints)) studio.joints = parsed.joints.slice(0, 256);
       if (typeof parsed.killPlaneY === 'number' && Number.isFinite(parsed.killPlaneY)) {
         studio.killPlaneY = Math.max(-256, Math.min(256, parsed.killPlaneY));
@@ -1177,6 +1227,7 @@ export function mountBloxStudioView(
         bricks: draft.bricks || [],
         scripts: draft.scripts,
         customSfx: draft.customSfx,
+        customTools: draft.customTools,
         joints: draft.joints,
         killPlaneY: draft.killPlaneY,
         thumbCamera: draft.thumbCamera,

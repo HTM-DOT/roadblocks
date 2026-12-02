@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import os from 'node:os';
+import path from 'node:path';
+import fs from 'node:fs';
 import { RoadblocksStudioEngine, STUDIO_PARTS } from './studio';
 import {
   WorldState,
+  stepWorld,
   MAT_STUDDED,
   MAT_NEON,
   MAT_SMOOTH,
@@ -10,6 +14,11 @@ import {
   BF_KILL,
   BF_MOVING,
   BF_WATER,
+  BF_CLICKABLE,
+  BTN_USE,
+  BTN_AIM,
+  TOOL_ROCKET,
+  TOOL_CUSTOM_BASE,
   SHAPE_WEDGE,
   SHAPE_CYLINDER,
   SHAPE_SPHERE,
@@ -18,8 +27,22 @@ import {
   TAG_OP_SCALE,
   TAG_OP_ROTATE,
 } from '../engine/physics';
+import { loadCustomPlace } from '../engine/maps';
 import { BlockScriptRuntime } from '../engine/scriptRuntime';
-import { encodeTagOpsPacket, applyTagOpsPacket } from '../engine/netcode';
+import { defaultAvatar } from '../engine/avatar';
+import {
+  PKT_CLICK_BRICK,
+  encodeTagOpsPacket,
+  applyTagOpsPacket,
+  encodeClickBrickPacket,
+  encodeSnapshotPacket,
+  applySnapshotPacket,
+} from '../engine/netcode';
+import { CUSTOM_TOOL_PRESETS } from './toolEditor';
+import { BLOCK_SPECS, SCRIPT_TEMPLATES } from './blockScript';
+import { packBricks, unpackBricks, type PublishedPlaceRecord } from '../../server/types';
+import { RoadblocksRepository } from '../../server/db';
+import { ServerGameRoom } from '../../server/gameRoom';
 
 function makeHeadlessStudio(): RoadblocksStudioEngine {
   return new RoadblocksStudioEngine(null as unknown as HTMLCanvasElement, [], () => {}, []);
@@ -219,4 +242,339 @@ test('ScriptRuntime: new World/Sensing/Operator blocks execute cleanly in Solo &
   assert.equal(client.bHalfY[cb], 4);
   assert.equal(client.bHalfZ[cb], 3);
   assert.equal(client.bRotY[cb], 2);
+});
+
+test('Sensing & Operators: all 17 new blocks + nested expression evaluation + click shop template', () => {
+  const ops = new Set(BLOCK_SPECS.map((s) => s.op));
+  for (const req of [
+    's_player_speed', 's_player_grounded', 's_player_team', 's_player_tool',
+    's_player_count', 's_sim_time', 's_tag_count', 's_brick_coord',
+    's_player_near_tag', 's_last_clicked_tag', 's_last_event_data',
+    'op_trig', 'op_minmax', 'op_lerp', 'op_str_cmp', 'op_str_len', 'op_random_float',
+    'ev_brick_clicked', 'ev_custom_tool', 'p_give_custom_tool',
+  ]) {
+    assert.ok(ops.has(req), `Missing block spec ${req}`);
+  }
+  assert.ok(SCRIPT_TEMPLATES.some((t) => t.id === 'tpl_click_shop'), 'Missing tpl_click_shop template');
+
+  const w = new WorldState();
+  w.resetPools();
+  const b1 = w.addBrick(12, 4, -8, 2, 2, 2, 1, 1, 1, MAT_STUDDED, BF_SOLID);
+  w.setBrickTag(b1, 'crate');
+  const b2 = w.addBrick(14, 4, -8, 2, 2, 2, 1, 1, 1, MAT_STUDDED, BF_SOLID);
+  w.setBrickTag(b2, 'crate');
+  w.pConnected[0] = 1;
+  w.pAlive[0] = 1;
+  w.pPosX[0] = 11; w.pPosY[0] = 4; w.pPosZ[0] = -8;
+  w.pVelX[0] = 3; w.pVelZ[0] = 4;
+  w.pGrounded[0] = 1;
+  w.pTeam[0] = 2;
+  w.pToolSlot[0] = 1;
+  w.customTools = [TOOL_ROCKET];
+  w.pConnected[1] = 1;
+  w.pAlive[1] = 0;
+  w.simTime = 12.5;
+
+  const stats: Record<string, string> = {};
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: () => {},
+    onSystemChat: () => {},
+    onHudStat: (l, v) => { stats[l] = v; },
+    onAwardTix: () => {},
+  });
+
+  rt.loadScripts([
+    {
+      id: 'sense-ops',
+      name: 'sense-ops',
+      enabled: true,
+      stacks: [[
+        { id: 'h1', op: 'ev_game_start', fields: {} },
+        { id: 'u1', op: 'ui_hud_stat', fields: { label: 'speed', val: '0' }, inputs: { val: { id: 'e1', op: 's_player_speed', fields: {} } } },
+        { id: 'u2', op: 'ui_hud_stat', fields: { label: 'grounded', val: '0' }, inputs: { val: { id: 'e2', op: 's_player_grounded', fields: {} } } },
+        { id: 'u3', op: 'ui_hud_stat', fields: { label: 'team', val: '0' }, inputs: { val: { id: 'e3', op: 's_player_team', fields: {} } } },
+        { id: 'u4', op: 'ui_hud_stat', fields: { label: 'tool', val: '' }, inputs: { val: { id: 'e4', op: 's_player_tool', fields: {} } } },
+        { id: 'u5', op: 'ui_hud_stat', fields: { label: 'pcount', val: '0' }, inputs: { val: { id: 'e5', op: 's_player_count', fields: {} } } },
+        { id: 'u6', op: 'ui_hud_stat', fields: { label: 'alive', val: '0' }, inputs: { val: { id: 'e6', op: 's_alive_count', fields: {} } } },
+        { id: 'u7', op: 'ui_hud_stat', fields: { label: 'simt', val: '0' }, inputs: { val: { id: 'e7', op: 's_sim_time', fields: {} } } },
+        { id: 'u8', op: 'ui_hud_stat', fields: { label: 'tagc', val: '0' }, inputs: { val: { id: 'e8', op: 's_tag_count', fields: { tag: 'crate' } } } },
+        { id: 'u9', op: 'ui_hud_stat', fields: { label: 'coord', val: '0' }, inputs: { val: { id: 'e9', op: 's_brick_coord', fields: { tag: 'crate', axis: 'x' } } } },
+        { id: 'u10', op: 'ui_hud_stat', fields: { label: 'near', val: '0' }, inputs: { val: { id: 'e10', op: 's_player_near_tag', fields: { tag: 'crate', dist: 5 } } } },
+        {
+          id: 'u11',
+          op: 'ui_hud_stat',
+          fields: { label: 'nested', val: '0' },
+          inputs: {
+            val: {
+              id: 'n1',
+              op: 'op_lerp',
+              fields: { a: 0, b: 100, t: 0.5 },
+              inputs: {
+                a: { id: 'n2', op: 'op_minmax', fields: { fn: 'min', a: 20, b: 50 } },
+                b: { id: 'n3', op: 'op_minmax', fields: { fn: 'max', a: 40, b: 80 } },
+              },
+            },
+          },
+        },
+        { id: 'u12', op: 'ui_hud_stat', fields: { label: 'trig', val: '0' }, inputs: { val: { id: 'e12', op: 'op_trig', fields: { fn: 'cos', a: 0 } } } },
+        { id: 'u13', op: 'ui_hud_stat', fields: { label: 'strcmp', val: '0' }, inputs: { val: { id: 'e13', op: 'op_str_cmp', fields: { fn: 'contains', a: 'Roadblocks', b: 'block' } } } },
+        { id: 'u14', op: 'ui_hud_stat', fields: { label: 'strlen', val: '0' }, inputs: { val: { id: 'e14', op: 'op_str_len', fields: { a: 'Studio' } } } },
+        { id: 'u15', op: 'ui_hud_stat', fields: { label: 'rng', val: '0' }, inputs: { val: { id: 'e15', op: 'op_random_float', fields: { min: 10, max: 20 } } } },
+      ]],
+    },
+  ]);
+
+  rt.triggerGameStart();
+  rt.tick(w, 1 / 30);
+
+  assert.equal(stats.speed, '5');
+  assert.equal(stats.grounded, 'true');
+  assert.equal(stats.team, 'Yellow');
+  assert.equal(stats.tool, 'Rocket');
+  assert.equal(stats.pcount, '2');
+  assert.equal(stats.alive, '1');
+  assert.equal(stats.simt, '12.5');
+  assert.equal(stats.tagc, '2');
+  assert.equal(stats.coord, '12');
+  assert.equal(stats.near, 'true');
+  assert.equal(stats.nested, '50'); // lerp(min(20,50)=20, max(40,80)=80, 0.5) = 50
+  assert.equal(stats.trig, '1');
+  assert.equal(stats.strcmp, 'true');
+  assert.equal(stats.strlen, '6');
+  const rngVal = Number(stats.rng);
+  assert.ok(rngVal >= 10 && rngVal <= 20);
+});
+
+test('ClickDetector: Studio command, packBricks persistence, raycast, PKT_CLICK_BRICK server validation & ev_brick_clicked', async () => {
+  const st = makeHeadlessStudio();
+  assert.ok(STUDIO_PARTS.some((p) => p.id === 'clicker'));
+  st.addBrickDirect({ x: 0, y: 2, z: 12, sx: 4, sy: 4, sz: 4, colorIdx: 2, mat: MAT_STUDDED, flags: BF_SOLID });
+  st.selectedIdx = 2;
+  st.selectedIndices = new Set([2]);
+  const res = st.runCommand('clickable on 24');
+  assert.equal(res.ok, true);
+  assert.ok((st.bricks[2].flags & BF_CLICKABLE) !== 0);
+  assert.equal(st.bricks[2].clickDist, 24);
+
+  const packed = packBricks(st.bricks);
+  const unpacked = unpackBricks(packed);
+  assert.ok((unpacked[2].flags & BF_CLICKABLE) !== 0);
+  assert.equal(unpacked[2].clickDist, 24);
+  st.dispose();
+
+  // Packet roundtrip
+  const pkt = encodeClickBrickPacket(7);
+  assert.equal(pkt[0], PKT_CLICK_BRICK);
+  assert.equal(new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength).getUint16(1, true), 7);
+
+  // World raycast + ScriptRuntime click event
+  const w = new WorldState();
+  w.resetPools();
+  const btn = w.addBrick(0, 3, -10, 4, 4, 4, 2, 1, 1, MAT_NEON, BF_SOLID);
+  w.setBrickTag(btn, 'shop_btn');
+  w.setBrickClickable(btn, true, 24);
+
+  const hit = w.raycastBricks(0, 3, 0, 0, 0, -1, 100, true);
+  assert.ok(hit !== null);
+  assert.equal(hit.brickIdx, btn);
+
+  let clickedTag = '';
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: () => {},
+    onSystemChat: () => {},
+    onHudStat: (_l, v) => { clickedTag = v; },
+    onAwardTix: () => {},
+  });
+  rt.loadScripts([
+    {
+      id: 'click-test',
+      name: 'click-test',
+      enabled: true,
+      stacks: [[
+        { id: 'hc', op: 'ev_brick_clicked', fields: { tag: 'shop_btn' } },
+        { id: 'uc', op: 'ui_hud_stat', fields: { label: 'clicked', val: '' }, inputs: { val: { id: 'sc', op: 's_last_clicked_tag', fields: {} } } },
+      ]],
+    },
+  ]);
+  rt.triggerBrickClicked(w, 0, btn);
+  rt.tick(w, 1 / 30);
+  assert.equal(clickedTag, 'shop_btn');
+
+  // ServerGameRoom validates distance & fires server script onClick
+  const tmpDb = path.join(os.tmpdir(), `rb-click-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  const repo = await RoadblocksRepository.init();
+  try {
+    const user = repo.createUser('ClickTester', 'secret1234', 0);
+    const startTix = user.tix;
+    const place: PublishedPlaceRecord = {
+      id: 'click-place',
+      creatorId: user.id,
+      creatorName: 'ClickTester',
+      title: 'Click Place',
+      description: '',
+      genre: 'Obby',
+      maxPlayers: 8,
+      tools: [1],
+      brickCount: 3,
+      packedBricks: packBricks([
+        { x: 0, y: 0, z: 0, sx: 64, sy: 2, sz: 64, colorIdx: 1, mat: MAT_STUDDED, flags: BF_SOLID },
+        { x: 0, y: 3, z: -8, sx: 4, sy: 4, sz: 4, colorIdx: 3, mat: MAT_NEON, flags: BF_SOLID | BF_CLICKABLE, clickDist: 20, tag: 'btn' },
+        { x: 0, y: 3, z: -80, sx: 4, sy: 4, sz: 4, colorIdx: 3, mat: MAT_NEON, flags: BF_SOLID | BF_CLICKABLE, clickDist: 10, tag: 'far' },
+      ]),
+      scripts: [
+        {
+          id: 'srv-click',
+          name: 'SrvClick',
+          enabled: true,
+          runContext: 'server',
+          stacks: [[
+            { id: 'hb', op: 'ev_brick_clicked', fields: { tag: 'btn' } },
+            { id: 'at', op: 'p_award_tix', fields: { amt: 4 } },
+          ]],
+        },
+      ],
+      joints: [],
+      copyLocked: false,
+      thumbCamera: { eye: [20, 15, 20], target: [0, 0, 0] },
+      thumbDataUrl: '',
+      visits: 0,
+      likes: 0,
+      dislikes: 0,
+      favorites: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    repo.upsertPlace(place);
+
+    const room = new ServerGameRoom(
+      'wsrv-click',
+      place.id,
+      repo,
+      { sendBinaryToClient: () => {}, broadcastBinaryToRoom: () => {} },
+      false
+    );
+    room.addPlayer('c1', 0, user.id, user.username, defaultAvatar());
+    room.world.pPosX[0] = 0;
+    room.world.pPosY[0] = 3;
+    room.world.pPosZ[0] = 0;
+
+    // Out-of-range click must be rejected
+    room.handleClientBinary('c1', encodeClickBrickPacket(2));
+    room.stepServerTick();
+    assert.equal(user.tix, startTix);
+
+    // In-range click must succeed
+    room.handleClientBinary('c1', encodeClickBrickPacket(1));
+    room.stepServerTick();
+    assert.equal(user.tix, startTix + 4);
+    room.dispose();
+  } finally {
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});
+
+test('Weapon Aiming: stepWorld snaps pYaw/pPitch before firing Rocket on the exact tick', () => {
+  const w = new WorldState();
+  w.resetPools();
+  w.addBrick(0, 0, 0, 128, 2, 128, 1, 1, 1, MAT_STUDDED, BF_SOLID);
+  w.pConnected[0] = 1;
+  w.pAlive[0] = 1;
+  w.pPosX[0] = 0; w.pPosY[0] = 2; w.pPosZ[0] = 0;
+  w.pYaw[0] = 0;
+  w.customTools = [TOOL_ROCKET];
+  w.pToolSlot[0] = 1;
+
+  w.inMoveX[0] = 0;
+  w.inMoveZ[0] = 0;
+  w.inYaw[0] = Math.PI / 2;
+  w.inPitch[0] = 0.15;
+  w.inButtons[0] = BTN_AIM | BTN_USE;
+  stepWorld(w, 1 / 30);
+
+  assert.ok(Math.abs(w.pYaw[0] - Math.PI / 2) < 0.01, `Expected pYaw ~ PI/2, got ${w.pYaw[0]}`);
+  const activeProj = w.prActive.reduce((s, v) => s + v, 0);
+  assert.equal(activeProj, 1, 'Rocket should spawn on the same tick');
+  assert.ok(Math.abs(w.prVelX[0]) > 20, `Expected strong X velocity, got ${w.prVelX[0]}`);
+});
+
+test('Custom Tool Creator: loadCustomPlace, execution categories, p_give_custom_tool, ev_custom_tool & 4-bit slot sync', () => {
+  const w = new WorldState();
+  const defs = CUSTOM_TOOL_PRESETS.slice(0, 5).map((p) => p.make());
+  assert.equal(defs.length, 5);
+
+  loadCustomPlace(
+    w,
+    [{ x: 0, y: 0, z: 0, sx: 64, sy: 2, sz: 64, colorIdx: 1, mat: MAT_STUDDED, flags: BF_SOLID }],
+    [],
+    -28,
+    [],
+    defs
+  );
+  assert.equal(w.customToolDefs.length, 5);
+  assert.ok(w.customTools !== null && w.customTools.length === 5);
+  assert.equal(w.customTools[0], TOOL_CUSTOM_BASE);
+
+  w.pConnected[0] = 1;
+  w.pAlive[0] = 1;
+  w.pPosX[0] = 0; w.pPosY[0] = 2; w.pPosZ[0] = 0;
+  w.pToolSlot[0] = 5;
+
+  const snap = encodeSnapshotPacket(w, 42);
+  const client = new WorldState();
+  client.resetPools();
+  client.pConnected[0] = 1;
+  applySnapshotPacket(new DataView(snap.buffer, snap.byteOffset, snap.byteLength), client, 1);
+  assert.equal(client.pToolSlot[0], 5, '4-bit pToolSlot (slot 5) must survive binary snapshot roundtrip');
+
+  let toolData = '';
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: () => {},
+    onSystemChat: () => {},
+    onHudStat: (_l, v) => { toolData = v; },
+    onAwardTix: () => {},
+  });
+  rt.loadScripts([
+    {
+      id: 'tool-script',
+      name: 'tool-script',
+      enabled: true,
+      stacks: [[
+        { id: 'ht', op: 'ev_custom_tool', fields: { event: 'fire_laser' } },
+        { id: 'pg', op: 'p_give_custom_tool', fields: { name: defs[0].name } },
+        { id: 'ut', op: 'ui_hud_stat', fields: { label: 'evt', val: '' }, inputs: { val: { id: 'ed', op: 's_last_event_data', fields: {} } } },
+      ]],
+    },
+  ]);
+
+  w.pToolSlot[0] = 0;
+  rt.triggerCustomToolUsed(0, defs[0].name, 'fire_laser');
+  rt.tick(w, 1 / 30);
+  assert.equal(toolData, 'fire_laser');
+  assert.equal(w.pToolSlot[0], 1, 'p_give_custom_tool should equip matching custom tool slot');
+
+  w.pYaw[0] = 0;
+  w.pPitch[0] = 0;
+  let customFired = '';
+  const callbacks = {
+    onCustomToolUse: (_slot: number, toolName: string) => { customFired = toolName; },
+  };
+  const projIdx = defs.findIndex((d) => d.kind === 'projectile' || d.kind === 'explosive');
+  assert.ok(projIdx >= 0);
+  w.pToolSlot[0] = projIdx + 1;
+  w.pCooldown[0] = 0;
+  w.inMoveX[0] = 0;
+  w.inMoveZ[0] = 0;
+  w.inYaw[0] = 0;
+  w.inPitch[0] = 0;
+  w.inButtons[0] = BTN_USE;
+  stepWorld(w, 1 / 30, callbacks);
+  assert.equal(customFired, defs[projIdx].name);
+  const activeProj = w.prActive.reduce((s, v) => s + v, 0);
+  assert.ok(activeProj >= 1, 'Custom projectile/explosive tool should spawn a projectile');
 });

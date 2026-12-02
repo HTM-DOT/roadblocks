@@ -643,6 +643,29 @@ export async function startServer(
           });
       })(),
       customSfx: Array.isArray(body.customSfx) ? body.customSfx.slice(0, 32) : [],
+      customTools: (() => {
+        if (!Array.isArray(body.customTools)) return [];
+        const validKinds = new Set(['melee', 'projectile', 'explosive', 'beam', 'utility']);
+        const validShapes = new Set(['sword', 'blaster', 'staff', 'hammer', 'wand', 'launcher']);
+        const validSfx = new Set(['Slash', 'Lunge', 'Rocket', 'Slingshot', 'Chime', 'Interact']);
+        return body.customTools.slice(0, 16).filter((t: any) => t && typeof t.name === 'string').map((t: any, idx: number) => ({
+          id: typeof t.id === 'string' ? t.id.slice(0, 32) : `tool-${idx + 1}`,
+          name: String(t.name).trim().slice(0, 28) || `Tool ${idx + 1}`,
+          kind: validKinds.has(t.kind) ? t.kind : 'projectile',
+          shape: validShapes.has(t.shape) ? t.shape : 'blaster',
+          colorIdx: Math.max(0, Math.min(23, Math.floor(Number(t.colorIdx) || 0))),
+          accentColorIdx: Math.max(0, Math.min(23, Math.floor(Number(t.accentColorIdx) || 6))),
+          damage: Math.max(0, Math.min(200, Number(t.damage) || 0)),
+          cooldown: Math.max(0.1, Math.min(10, Number(t.cooldown) || 0.5)),
+          speed: Math.max(10, Math.min(140, Number(t.speed) || 60)),
+          range: Math.max(2, Math.min(400, Number(t.range) || 80)),
+          blastRadius: Math.max(0, Math.min(24, Number(t.blastRadius) || 0)),
+          gravityScale: Math.max(0, Math.min(2, Number(t.gravityScale) ?? 0.3)),
+          sfx: validSfx.has(t.sfx) ? t.sfx : 'Slingshot',
+          giveByDefault: t.giveByDefault !== false,
+          ...(typeof t.scriptEvent === 'string' && t.scriptEvent.trim() ? { scriptEvent: t.scriptEvent.trim().slice(0, 48) } : {}),
+        }));
+      })(),
       joints: (() => {
         if (!Array.isArray(body.joints)) return [];
         const maxB = packed.rows.length;

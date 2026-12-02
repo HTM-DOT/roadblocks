@@ -37,6 +37,7 @@ import {
   BTN_RESET,
   BTN_SHIFTLOCK,
   BTN_INTERACT,
+  BTN_AIM,
   SFX_JUMP,
   SFX_BOUNCE,
   SFX_SLASH,
@@ -60,11 +61,12 @@ import {
   PROJ_METEOR,
   PROJ_LAVA,
   BF_SOLID,
+  BF_CLICKABLE,
   SHAPE_WEDGE,
   getWedgeSurfaceY,
 } from './physics';
 import { loadMap, loadCustomPlace, DISASTER_MAPS } from './maps';
-import type { SerializedBrick, BlockScriptDoc, CustomSfxAsset } from '../../server/types';
+import type { SerializedBrick, BlockScriptDoc, CustomSfxAsset, CustomToolDef } from '../../server/types';
 import { CustomSfxPlayer } from '../studio/sfxSynth';
 import { initRapierPhysics, RapierPhysicsBackend } from './physicsBackend';
 import { BlockScriptRuntime } from './scriptRuntime';
@@ -96,7 +98,7 @@ export interface EngineOptions {
   localName?: string;
   localAvatar?: AvatarConfig;
   localCustomTShirt?: number[] | null;
-  customPlace?: { title: string; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; customSfx?: CustomSfxAsset[]; joints?: import('../../server/types').JointDef[]; killPlaneY?: number };
+  customPlace?: { title: string; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; customSfx?: CustomSfxAsset[]; customTools?: CustomToolDef[]; joints?: import('../../server/types').JointDef[]; killPlaneY?: number };
   onScriptLog?: (line: string) => void;
   onAwardTix?: (amount: number) => void;
   qualityScale?: number;
@@ -167,6 +169,13 @@ export class BloxGameEngine {
 
   public phase: AppPhase = 'title';
   public shiftLock = false;
+  public aiming = false;
+  private aimToggled = false;
+  public aimOverEnemy = false;
+  public hoveredClickBrick = -1;
+  public hoveredClickScreenX = 0;
+  public hoveredClickScreenY = 0;
+  private currentFovDeg = 65;
   public camYaw = Math.PI; // facing North toward the 5 Hub Portals & Central Tower!
   public camPitch = 0.24;
   public camDist = 14.5;
@@ -197,6 +206,10 @@ export class BloxGameEngine {
   private rightDragging = false;
   private lastPointerX = 0;
   private lastPointerY = 0;
+  private lastMouseClientX = 0;
+  private lastMouseClientY = 0;
+  private hasMousePos = false;
+  private readonly rayScratch = { ox: 0, oy: 0, oz: 0, dx: 0, dy: 0, dz: 0 };
   private mouseLeftDown = false;
   private lastClickMs = 0;
   private pendingJump = false;
@@ -426,7 +439,8 @@ export class BloxGameEngine {
         this.opts.customPlace.bricks,
         this.opts.customPlace.tools,
         this.opts.customPlace.killPlaneY ?? -28,
-        this.opts.customPlace.joints
+        this.opts.customPlace.joints,
+        this.opts.customPlace.customTools
       );
       this.scriptRuntime.loadScripts(this.opts.customPlace.scripts || []);
       this.scriptRuntime.triggerGameStart();
@@ -766,9 +780,19 @@ export class BloxGameEngine {
       if (!e.repeat) this.toggleShiftLock();
       return;
     }
-    if (e.code === 'Digit1') { this.equipToolSlot(1); return; }
-    if (e.code === 'Digit2') { this.equipToolSlot(2); return; }
-    if (e.code === 'Digit3') { this.equipToolSlot(3); return; }
+    if (e.code === 'KeyV' && !e.repeat) {
+      const s = this.net.localSlot;
+      if (this.world.isRangedTool(this.world.getEquippedToolId(s))) {
+        this.aimToggled = !this.aimToggled;
+        this.aiming = this.aimToggled || this.rightDragging;
+        this.syncHudNow();
+      }
+      return;
+    }
+    if (/^Digit[1-6]$/.test(e.code)) {
+      this.equipToolSlot(Number(e.code.slice(5)));
+      return;
+    }
     if (e.code === 'KeyR' && !e.repeat) { this.triggerResetCharacter(); return; }
     if (e.code === 'KeyM' && !e.repeat) {
       this.sound.setMuted(!this.sound.isMuted());
@@ -787,11 +811,24 @@ export class BloxGameEngine {
   private onMouseDown = (e: MouseEvent): void => {
     this.sound.unlock();
     if (this.phase !== 'playing') return;
+    this.lastMouseClientX = e.clientX;
+    this.lastMouseClientY = e.clientY;
+    this.hasMousePos = true;
+    const s = this.net.localSlot;
+    const eqTool = this.world.getEquippedToolId(s);
     if (e.button === 2) {
       this.rightDragging = true;
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
+      if (this.world.isRangedTool(eqTool)) {
+        this.aiming = true;
+        this.syncHudNow();
+      }
     } else if (e.button === 0) {
+      if (!this.aiming && this.hoveredClickBrick >= 0) {
+        this.triggerLocalBrickClick(this.hoveredClickBrick);
+        return;
+      }
       if (this.shiftLock && document.pointerLockElement !== this.canvas) {
         this.canvas.requestPointerLock?.();
       }
@@ -806,11 +843,18 @@ export class BloxGameEngine {
   };
 
   private onMouseUp = (e: MouseEvent): void => {
-    if (e.button === 2) this.rightDragging = false;
+    if (e.button === 2) {
+      this.rightDragging = false;
+      this.aiming = this.aimToggled;
+      this.syncHudNow();
+    }
     if (e.button === 0) this.mouseLeftDown = false;
   };
 
   private onMouseMove = (e: MouseEvent): void => {
+    this.lastMouseClientX = e.clientX;
+    this.lastMouseClientY = e.clientY;
+    this.hasMousePos = true;
     if (this.phase !== 'playing') return;
     const locked = document.pointerLockElement === this.canvas;
     if (locked || this.rightDragging) {
@@ -818,8 +862,9 @@ export class BloxGameEngine {
       const dy = locked ? e.movementY : e.clientY - this.lastPointerY;
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
-      this.camYaw -= dx * 0.0055;
-      this.camPitch = clamp(this.camPitch + dy * 0.0045, -1.15, 1.25);
+      const sens = this.aiming ? 0.62 : 1.0;
+      this.camYaw -= dx * 0.0055 * sens;
+      this.camPitch = clamp(this.camPitch + dy * 0.0045 * sens, -1.15, 1.25);
     }
   };
 
@@ -868,8 +913,16 @@ export class BloxGameEngine {
       this.pendingInteract = false;
     }
     if (this.shiftLock || this.camDist < 1.2) btns |= BTN_SHIFTLOCK;
+    const eqTool = this.world.getEquippedToolId(s);
+    const hasRanged = this.world.isRangedTool(eqTool);
+    if (!hasRanged) {
+      this.aiming = false;
+      this.aimToggled = false;
+      this.aimOverEnemy = false;
+    }
+    let gpAim = false;
 
-    // Poll standard Gamepad API (left stick move, right stick camera, A=Jump, RT/X=Use, RB=Lunge, Y=Interact, LB=Cycle Tool)
+    // Poll standard Gamepad API (left stick move, right stick camera, A=Jump, RT/X=Use, LT=Aim, RB=Lunge, Y=Interact, LB=Cycle Tool)
     const pads = typeof navigator !== 'undefined' && navigator.getGamepads ? navigator.getGamepads() : null;
     if (pads) {
       for (let gi = 0; gi < pads.length; gi++) {
@@ -882,6 +935,7 @@ export class BloxGameEngine {
         fwd -= ly;
         if (gp.buttons[0]?.pressed) btns |= BTN_JUMP;
         if (gp.buttons[2]?.pressed || (gp.buttons[7]?.value ?? 0) > 0.35) btns |= BTN_USE;
+        if ((gp.buttons[6]?.value ?? 0) > 0.35 && hasRanged) gpAim = true;
         if (gp.buttons[5]?.pressed) btns |= BTN_LUNGE;
         if (gp.buttons[3]?.pressed) btns |= BTN_INTERACT;
         const lbDown = !!gp.buttons[4]?.pressed;
@@ -899,6 +953,11 @@ export class BloxGameEngine {
       }
     }
 
+    if (hasRanged) {
+      this.aiming = this.rightDragging || this.aimToggled || gpAim;
+    }
+    if (this.aiming) btns |= BTN_AIM;
+
     // Camera forward vector in XZ plane: camera looks along (-sin(camYaw), -cos(camYaw))
     const sinY = Math.sin(this.camYaw);
     const cosY = Math.cos(this.camYaw);
@@ -914,10 +973,151 @@ export class BloxGameEngine {
 
     this.world.inMoveX[s] = mx;
     this.world.inMoveZ[s] = mz;
-    // Character aim yaw faces away from camera (along camera look vector)
-    this.world.inYaw[s] = Math.atan2(fX, fZ);
-    this.world.inPitch[s] = -this.camPitch;
+
+    if (hasRanged) {
+      this.computeAimTarget(s, fX, fZ);
+    } else {
+      this.aimOverEnemy = false;
+      this.world.inYaw[s] = Math.atan2(fX, fZ);
+      this.world.inPitch[s] = -this.camPitch;
+    }
     this.world.inButtons[s] = btns;
+  }
+
+  public getCrosshairScreenPos(): { x: number; y: number; freeCursor: boolean } {
+    const locked = typeof document !== 'undefined' && document.pointerLockElement === this.canvas;
+    const center = locked || this.shiftLock || this.aiming || this.camDist < 1.2 || !this.hasMousePos;
+    if (center) {
+      const rect = this.canvas.getBoundingClientRect();
+      return { x: rect.left + rect.width * 0.5, y: rect.top + rect.height * 0.5, freeCursor: false };
+    }
+    return { x: this.lastMouseClientX, y: this.lastMouseClientY, freeCursor: true };
+  }
+
+  private screenToWorldRay(clientX: number, clientY: number): typeof this.rayScratch {
+    const rect = this.canvas.getBoundingClientRect();
+    const nx = ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
+    const ny = 1 - ((clientY - rect.top) / Math.max(1, rect.height)) * 2;
+    const inv = this.invViewProjMat;
+    const tx = inv[0] * nx + inv[4] * ny + inv[8] + inv[12];
+    const ty = inv[1] * nx + inv[5] * ny + inv[9] + inv[13];
+    const tz = inv[2] * nx + inv[6] * ny + inv[10] + inv[14];
+    const tw = inv[3] * nx + inv[7] * ny + inv[11] + inv[15] || 1;
+    const fx = tx / tw - this.camPosX;
+    const fy = ty / tw - this.camPosY;
+    const fz = tz / tw - this.camPosZ;
+    const len = Math.hypot(fx, fy, fz) || 1;
+    this.rayScratch.ox = this.camPosX;
+    this.rayScratch.oy = this.camPosY;
+    this.rayScratch.oz = this.camPosZ;
+    this.rayScratch.dx = fx / len;
+    this.rayScratch.dy = fy / len;
+    this.rayScratch.dz = fz / len;
+    return this.rayScratch;
+  }
+
+  private computeAimTarget(s: number, fallbackFx: number, fallbackFz: number): void {
+    const pos = this.getCrosshairScreenPos();
+    const ray = this.screenToWorldRay(pos.x, pos.y);
+    const bHit = this.world.raycastBricks(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, 400, false);
+    let bestD = bHit ? bHit.dist : 320;
+    let hitPlayer = -1;
+    for (let j = 0; j < MAX_PLAYERS; j++) {
+      if (j === s || !this.world.pConnected[j] || !this.world.pAlive[j]) continue;
+      const vx = this.world.pPosX[j] - ray.ox;
+      const vy = (this.world.pPosY[j] + 2.6) - ray.oy;
+      const vz = this.world.pPosZ[j] - ray.oz;
+      const t = vx * ray.dx + vy * ray.dy + vz * ray.dz;
+      if (t <= 2 || t >= bestD) continue;
+      const d2 = (vx - ray.dx * t) ** 2 + (vy - ray.dy * t) ** 2 + (vz - ray.dz * t) ** 2;
+      if (d2 <= 3.24) {
+        bestD = t;
+        hitPlayer = j;
+      }
+    }
+    this.aimOverEnemy = hitPlayer >= 0;
+
+    const tx = hitPlayer >= 0 ? this.world.pPosX[hitPlayer] : bHit ? bHit.hx : ray.ox + ray.dx * 260;
+    const ty = hitPlayer >= 0 ? this.world.pPosY[hitPlayer] + 2.6 : bHit ? bHit.hy : ray.oy + ray.dy * 260;
+    const tz = hitPlayer >= 0 ? this.world.pPosZ[hitPlayer] : bHit ? bHit.hz : ray.oz + ray.dz * 260;
+
+    const mx = this.world.pPosX[s];
+    const my = this.world.pPosY[s] + 3.0;
+    const mz = this.world.pPosZ[s];
+    const dx = tx - mx;
+    const dy = ty - my;
+    const dz = tz - mz;
+    const h = Math.hypot(dx, dz);
+    if (h > 0.2) {
+      this.world.inYaw[s] = Math.atan2(dx, dz);
+      this.world.inPitch[s] = clamp(Math.atan2(dy, h), -1.25, 1.25);
+    } else {
+      this.world.inYaw[s] = Math.atan2(fallbackFx, fallbackFz);
+      this.world.inPitch[s] = -this.camPitch;
+    }
+  }
+
+  private updateHoverClick(): void {
+    if (this.phase !== 'playing' || this.aiming) {
+      this.hoveredClickBrick = -1;
+      if (this.canvas.style.cursor) this.canvas.style.cursor = '';
+      return;
+    }
+    const locked = typeof document !== 'undefined' && document.pointerLockElement === this.canvas;
+    const rect = this.canvas.getBoundingClientRect();
+    const cx = (locked || !this.hasMousePos) ? rect.left + rect.width * 0.5 : this.lastMouseClientX;
+    const cy = (locked || !this.hasMousePos) ? rect.top + rect.height * 0.5 : this.lastMouseClientY;
+    const ray = this.screenToWorldRay(cx, cy);
+    const hit = this.world.raycastBricks(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, 160, true);
+    if (hit && (this.world.bFlags[hit.brickIdx] & BF_CLICKABLE)) {
+      const s = this.net.localSlot;
+      const b = hit.brickIdx;
+      const px = this.world.pPosX[s], py = this.world.pPosY[s] + 2.5, pz = this.world.pPosZ[s];
+      const whx = this.world.brickWorldHalfX(b), hy = this.world.bHalfY[b], whz = this.world.brickWorldHalfZ(b);
+      const sx = clamp(px, this.world.bPosX[b] - whx, this.world.bPosX[b] + whx);
+      const sy = clamp(py, this.world.bPosY[b] - hy, this.world.bPosY[b] + hy);
+      const sz = clamp(pz, this.world.bPosZ[b] - whz, this.world.bPosZ[b] + whz);
+      const maxD = this.world.bClickDist[b] || 32;
+      if ((sx - px) ** 2 + (sy - py) ** 2 + (sz - pz) ** 2 <= maxD * maxD) {
+        this.hoveredClickBrick = b;
+        if (!locked) this.canvas.style.cursor = 'pointer';
+        if (projectWorldToScreen(this.projScratch, this.viewProjMat, this.world.bPosX[b], this.world.bPosY[b] + hy + 0.8, this.world.bPosZ[b], rect.width || window.innerWidth, rect.height || window.innerHeight)) {
+          this.hoveredClickScreenX = this.projScratch[0];
+          this.hoveredClickScreenY = this.projScratch[1];
+        } else {
+          this.hoveredClickScreenX = cx - rect.left;
+          this.hoveredClickScreenY = cy - rect.top - 24;
+        }
+        return;
+      }
+    }
+    this.hoveredClickBrick = -1;
+    if (this.canvas.style.cursor) this.canvas.style.cursor = '';
+  }
+
+  public getHoveredClickInfo(): { brickIdx: number; label: string; x: number; y: number } | null {
+    if (this.hoveredClickBrick < 0) return null;
+    const b = this.hoveredClickBrick;
+    const label = this.world.getBrickPrompt(b) || this.world.getBrickTag(b) || 'Click';
+    return { brickIdx: b, label, x: this.hoveredClickScreenX, y: this.hoveredClickScreenY };
+  }
+
+  private triggerLocalBrickClick(brickIdx: number): void {
+    const b = brickIdx;
+    if (b < 0 || b >= this.world.brickCount || !this.world.bActive[b]) return;
+    this.sound.playInteract(this.world.bPosX[b], this.world.bPosY[b], this.world.bPosZ[b]);
+    for (let k = 0; k < 6; k++) {
+      const a = (k / 6) * Math.PI * 2;
+      this.world.spawnParticle(
+        this.world.bPosX[b], this.world.bPosY[b] + this.world.bHalfY[b] + 0.3, this.world.bPosZ[b],
+        Math.cos(a) * 5, 5, Math.sin(a) * 5, 0.25, 0.9, 1.0, 0.28, 0.35
+      );
+    }
+    if (this.net.role === 'client') {
+      this.net.sendBrickClick(b);
+    } else {
+      this.scriptRuntime.triggerBrickClicked(this.world, this.net.localSlot, b);
+    }
   }
 
   private syncCustomAudioState(): void {
@@ -1035,6 +1235,9 @@ export class BloxGameEngine {
     onPlayerToolUse: (playerSlot: number, _toolId: number) => {
       if (this.net.role !== 'client') this.scriptRuntime.triggerToolUsed(playerSlot, _toolId);
     },
+    onCustomToolUse: (playerSlot: number, toolName: string, scriptEvent?: string) => {
+      if (this.net.role !== 'client') this.scriptRuntime.triggerCustomToolUsed(playerSlot, toolName, scriptEvent);
+    },
     onBrickImpact: (brickIdx: number, speed: number, x: number, y: number, z: number, mat: number) => {
       this.sound.playImpactFoley(speed, mat, x, y, z);
       if (this.net.role !== 'client') this.scriptRuntime.triggerBrickImpact(this.world, brickIdx, speed);
@@ -1123,7 +1326,9 @@ export class BloxGameEngine {
   private updateCamera(dt: number): void {
     const aspect = (this.canvas.width || 1280) / Math.max(1, this.canvas.height || 720);
     const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
-    mat4Perspective(this.projMat, (65 * Math.PI) / 180, aspect, 0.4, 1800.0, z01);
+    const targetFov = this.aiming && this.phase === 'playing' ? 46 : 65;
+    this.currentFovDeg += (targetFov - this.currentFovDeg) * Math.min(1, dt * 14);
+    mat4Perspective(this.projMat, (this.currentFovDeg * Math.PI) / 180, aspect, 0.4, 1800.0, z01);
 
     let ex = 0, ey = 16, ez = 36;
     let tx = 0, ty = 6, tz = 0;
@@ -1147,7 +1352,8 @@ export class BloxGameEngine {
       const pz = this.world.pPosZ[s];
 
       this.camDist += (this.targetCamDist - this.camDist) * Math.min(1, dt * 14);
-      const shoulderOff = this.shiftLock && this.camDist >= 1.2 ? 1.5 : 0;
+      const effectiveCamDist = this.aiming ? Math.min(this.camDist, 9.5) : this.camDist;
+      const shoulderOff = this.aiming && effectiveCamDist >= 1.2 ? 1.65 : (this.shiftLock && effectiveCamDist >= 1.2 ? 1.5 : 0);
       const cosY = Math.cos(this.camYaw);
       const sinY = Math.sin(this.camYaw);
       const cosP = Math.cos(this.camPitch);
@@ -1158,7 +1364,7 @@ export class BloxGameEngine {
       tz = pz - sinY * shoulderOff;
 
       // Desired third-person offset with basic brick pull-in so camera never clips inside walls
-      let dist = this.camDist;
+      let dist = effectiveCamDist;
       const dirX = sinY * cosP;
       const dirY = sinP;
       const dirZ = cosY * cosP;
@@ -1233,6 +1439,7 @@ export class BloxGameEngine {
     mat4LookAt(this.viewMat, ex, ey, ez, tx, ty, tz, 0, 1, 0);
     mat4Multiply(this.viewProjMat, this.projMat, this.viewMat);
     mat4Invert(this.invViewProjMat, this.viewProjMat);
+    this.updateHoverClick();
 
     // Directional Sun Shadow Matrix texel-snapped around the active player (crisp shadows across 800+ stud worlds)
     const snapStep = 2.0;
@@ -1377,7 +1584,9 @@ export class BloxGameEngine {
         this.soloProjSavedY[i] = this.world.prPosY[i];
         this.soloProjSavedZ[i] = this.world.prPosZ[i];
         const pt = this.world.prType[i];
-        const pg = pt === PROJ_BOMB ? GRAVITY * 0.7
+        const pg = this.world.prGravity[i] >= 0
+          ? GRAVITY * this.world.prGravity[i]
+          : pt === PROJ_BOMB ? GRAVITY * 0.7
           : (pt === PROJ_PELLET || pt === PROJ_SNOWBALL) ? GRAVITY * 0.45
           : pt === PROJ_METEOR ? 18
           : pt === PROJ_LAVA ? GRAVITY * 0.55

@@ -5,9 +5,10 @@
 //   [16..19] r, g, b, alpha
 //   [20..23] materialType, paramX (scaleX or faceStyle/tshirtId), paramY (scaleY or flash), paramZ (scaleZ)
 
-import { mat4FromPosEulerScale, mat4FromPosQuatScale } from './math';
+import { mat4FromPosEulerScale, mat4FromPosQuatScale, clamp } from './math';
 import { BRICK_COLOR } from './colors';
 import { AVATAR_BYTES, getBrickRGB } from './avatar';
+import type { CustomToolDef } from '../../server/types';
 import {
   WorldState,
   MAX_PLAYERS,
@@ -45,6 +46,7 @@ import {
   TOOL_SLINGSHOT,
   TOOL_BOMB,
   TOOL_SNOWBALL,
+  TOOL_CUSTOM_BASE,
 } from './physics';
 
 export const INSTANCE_FLOATS = 24;
@@ -523,6 +525,43 @@ export class RenderBatches {
     this.tp(PROP_SPHERE, 0.3, 0.6, 0.85, 0.46, 0.4, 0.46, C_SNOW_L);
     this.tp(PROP_SPHERE, -0.34, 0.2, 1.05, 0.44, 0.38, 0.44, C_SNOW_L);
     this.tp(PROP_SPHERE, 0.16, 0.0, 0.5, 0.42, 0.36, 0.42, C_SNOW_L);
+  }
+
+  /** Studio Custom Tool: procedural 3D weapon/item from creator's shape & BrickColors. */
+  private pushCustomTool(def: CustomToolDef, lunging: boolean, simTime: number): void {
+    const HP = Math.PI * 0.5;
+    const c1 = getBrickRGB(def.colorIdx);
+    const c2 = getBrickRGB(def.accentColorIdx);
+    const bladeMat = lunging ? MAT_NEON : MAT_SMOOTH;
+    if (def.shape === 'blaster') {
+      this.tp(-1, 0, 0.25, 0.05, 0.28, 0.72, 0.36, C_GUNMETAL);
+      this.tp(-1, 0, 0.72, 0.85, 0.38, 0.46, 2.2, c1, MAT_SMOOTH);
+      this.tp(PROP_CYL, 0, 0.72, 2.1, 0.24, 0.65, 0.24, c2, MAT_NEON, HP);
+      this.tp(PROP_SPHERE, 0, 1.02, 0.75, 0.22, 0.22, 0.45, c2, MAT_NEON);
+    } else if (def.shape === 'launcher') {
+      this.tp(PROP_CYL, 0, 0.8, 0.75, 0.76, 3.2, 0.76, c1, MAT_SMOOTH, HP);
+      this.tp(PROP_CYL, 0, 0.8, 2.35, 0.88, 0.26, 0.88, C_GUNMETAL, MAT_SMOOTH, HP);
+      this.tp(PROP_CYL, 0, 0.8, 1.75, 0.8, 0.2, 0.8, c2, MAT_NEON, HP);
+      this.tp(-1, 0, 0.3, 0.05, 0.26, 0.7, 0.34, C_GUNMETAL, MAT_SMOOTH, -0.25);
+    } else if (def.shape === 'staff') {
+      this.tp(PROP_CYL, 0, 0, 1.9, 0.24, 4.2, 0.24, c1, MAT_SMOOTH, HP);
+      const pulse = 0.85 + 0.15 * Math.sin(simTime * 10);
+      this.tp(PROP_SPHERE, 0, 0, 4.2, 0.72 * pulse, 0.72 * pulse, 0.72 * pulse, c2, MAT_NEON);
+      this.tp(PROP_TORUS, 0, 0, 3.9, 0.9, 0.9, 0.9, c1, MAT_SMOOTH, HP);
+    } else if (def.shape === 'wand') {
+      this.tp(PROP_CYL, 0, 0, 1.1, 0.18, 2.2, 0.18, c1, MAT_SMOOTH, HP);
+      this.tp(PROP_SPHERE, 0, 0, 2.35, 0.45, 0.45, 0.45, c2, MAT_NEON);
+    } else if (def.shape === 'hammer') {
+      this.tp(PROP_CYL, 0, 0, 1.8, 0.24, 3.6, 0.24, C_WOOD, MAT_SMOOTH, HP);
+      this.tp(-1, 0, 0, 3.55, 1.9, 1.0, 1.0, c1, MAT_SMOOTH);
+      this.tp(-1, 0, 0, 3.55, 1.96, 0.72, 0.72, c2, MAT_NEON);
+    } else {
+      // sword
+      this.tp(-1, 0, 0, 3.15, 0.2, 0.68, 3.7, c1, bladeMat);
+      this.tp(PROP_CONE, 0, 0, 5.3, 0.2, 0.68, 0.68, c2, MAT_NEON, HP);
+      this.tp(-1, 0, 0, 1.2, 1.7, 0.4, 0.4, c2, MAT_SMOOTH);
+      this.tp(PROP_CYL, 0, 0, 0.6, 0.32, 1.0, 0.32, C_LEATHER, MAT_SMOOTH, HP);
+    }
   }
 
   /**
@@ -1210,6 +1249,9 @@ export class RenderBatches {
       const tool = world.getEquippedToolId(i);
       if (tool !== 0) {
         rightArmRot = -1.48;
+        if (world.isRangedTool(tool)) {
+          rightArmRot -= clamp(world.pPitch[i], -0.9, 0.9);
+        }
         if (world.pLungeTimer[i] > 0) {
           rightArmRot = -1.56;
         } else if (world.pSwingTimer[i] > 0) {
@@ -1301,6 +1343,10 @@ export class RenderBatches {
           else if (tool === TOOL_SLINGSHOT) this.pushToolSlingshot();
           else if (tool === TOOL_BOMB) this.pushToolBomb(world.simTime);
           else if (tool === TOOL_SNOWBALL) this.pushToolSnowball();
+          else if (tool >= TOOL_CUSTOM_BASE) {
+            const cdef = world.getCustomToolDef(tool);
+            if (cdef) this.pushCustomTool(cdef, world.pLungeTimer[i] > 0, world.simTime);
+          }
         }
       }
 
@@ -1328,7 +1374,10 @@ export class RenderBatches {
       if (!world.prActive[i]) continue;
       const t = world.prType[i];
       const x = world.prPosX[i], y = world.prPosY[i], z = world.prPosZ[i];
-      if (t === PROJ_ROCKET) {
+      if (world.prColorIdx[i] > 0) {
+        const col = getBrickRGB(world.prColorIdx[i] - 1);
+        this.pushSphere(x, y, z, t === PROJ_ROCKET ? 1.35 : 0.9, t === PROJ_ROCKET ? 1.35 : 0.9, t === PROJ_ROCKET ? 1.35 : 0.9, col[0], col[1], col[2], 1.0, MAT_NEON);
+      } else if (t === PROJ_ROCKET) {
         this.pushSphere(x, y, z, 1.25, 1.25, 1.25, 0.98, 0.35, 0.10, 1.0, MAT_NEON);
       } else if (t === PROJ_PELLET) {
         this.pushSphere(x, y, z, 0.75, 0.75, 0.75, 0.95, 0.88, 0.25, 1.0, MAT_SMOOTH);

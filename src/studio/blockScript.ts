@@ -57,6 +57,9 @@ const BOOL_OPT = ['True', 'False'];
 const MAT_OPT = ['Studded', 'Smooth', 'Neon', 'Truss', 'Spawn'];
 const AXIS_OPT = ['X', 'Y', 'Z'];
 const ROUND_OPT = ['round', 'floor', 'ceil', 'abs'];
+const TRIG_OPT = ['sin', 'cos', 'sqrt', 'sign', 'pow2'];
+const MINMAX_OPT = ['min', 'max'];
+const STRCMP_OPT = ['equals', 'contains', 'starts with'];
 
 export const BLOCK_SPECS: readonly BlockSpec[] = [
   // --- EVENTS (Hat blocks) ---
@@ -64,11 +67,13 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 'ev_round_start',     category: 'events', shape: 'hat', label: 'When Round Starts', fields: [] },
   { op: 'ev_brick_touched',   category: 'events', shape: 'hat', label: 'When Brick Touched', fields: [{ name: 'tag', label: 'tag', kind: 'text', default: 'button' }] },
   { op: 'ev_brick_interact',  category: 'events', shape: 'hat', label: 'When Brick Interacted [E]', fields: [{ name: 'tag', label: 'tag', kind: 'text', default: 'terminal' }] },
+  { op: 'ev_brick_clicked',   category: 'events', shape: 'hat', label: 'When Brick Clicked', fields: [{ name: 'tag', label: 'tag', kind: 'text', default: 'clicker' }] },
   { op: 'ev_brick_destroyed', category: 'events', shape: 'hat', label: 'When Brick Destroyed', fields: [{ name: 'tag', label: 'tag', kind: 'text', default: 'target' }] },
   { op: 'ev_brick_impact',    category: 'events', shape: 'hat', label: 'When Brick Impacts', fields: [{ name: 'tag', label: 'tag', kind: 'text', default: 'crate' }, { name: 'minSpeed', label: 'spd >=', kind: 'number', default: 10 }] },
   { op: 'ev_player_spawn',    category: 'events', shape: 'hat', label: 'When Player Spawns', fields: [] },
   { op: 'ev_player_died',     category: 'events', shape: 'hat', label: 'When Player Dies', fields: [] },
   { op: 'ev_tool_used',       category: 'events', shape: 'hat', label: 'When Tool Used', fields: [{ name: 'tool', kind: 'select', default: 'Any', options: TOOLS_OPT }] },
+  { op: 'ev_custom_tool',     category: 'events', shape: 'hat', label: 'When Custom Tool Used', fields: [{ name: 'name', label: 'tool/ev', kind: 'text', default: 'Laser Blaster' }] },
   { op: 'ev_player_chat',     category: 'events', shape: 'hat', label: 'When Chat Contains', fields: [{ name: 'text', kind: 'text', default: '!open' }] },
   { op: 'ev_every_sec',       category: 'events', shape: 'hat', label: 'Every', fields: [{ name: 'sec', label: 'sec', kind: 'number', default: 1 }] },
   { op: 'ev_broadcast',       category: 'events', shape: 'hat', label: 'When Broadcast Received', fields: [{ name: 'msg', kind: 'text', default: 'go' }] },
@@ -115,6 +120,7 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 'p_speed',            category: 'player', shape: 'stack', label: 'Set Player Walk Speed', fields: [{ name: 'spd', kind: 'number', default: 28, socket: true }] },
   { op: 'p_jump',             category: 'player', shape: 'stack', label: 'Set Player Jump Power', fields: [{ name: 'jmp', kind: 'number', default: 38, socket: true }] },
   { op: 'p_give_tool',        category: 'player', shape: 'stack', label: 'Give Player Tool', fields: [{ name: 'tool', kind: 'select', default: 'Sword', options: TOOLS_OPT.slice(1) }] },
+  { op: 'p_give_custom_tool', category: 'player', shape: 'stack', label: 'Give Custom Tool', fields: [{ name: 'name', label: 'name', kind: 'text', default: 'Laser Blaster', socket: true }] },
   { op: 'p_clear_tools',      category: 'player', shape: 'stack', label: 'Clear Player Tools', fields: [] },
   { op: 'p_set_team',         category: 'player', shape: 'stack', label: 'Set Player Team', fields: [{ name: 'team', kind: 'select', default: 'Red', options: TEAMS_OPT }] },
   { op: 'p_add_score',        category: 'player', shape: 'stack', label: 'Add Player Score', fields: [{ name: 'amt', kind: 'number', default: 1, socket: true }] },
@@ -127,22 +133,39 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 's_player_hp',        category: 'sensing', shape: 'reporter', label: 'Player HP', fields: [] },
   { op: 's_player_score',     category: 'sensing', shape: 'reporter', label: 'Player Score', fields: [] },
   { op: 's_player_coord',     category: 'sensing', shape: 'reporter', label: 'Player Coord', fields: [{ name: 'axis', kind: 'select', default: 'Y', options: AXIS_OPT }] },
-  { op: 's_dist_to_tag',      category: 'sensing', shape: 'reporter', label: 'Distance to Brick', fields: [{ name: 'tag', kind: 'text', default: 'target' }] },
+  { op: 's_player_speed',     category: 'sensing', shape: 'reporter', label: 'Player Speed', fields: [] },
+  { op: 's_player_grounded',  category: 'sensing', shape: 'boolean',  label: 'Player On Ground?', fields: [] },
+  { op: 's_player_team',      category: 'sensing', shape: 'reporter', label: 'Player Team', fields: [] },
+  { op: 's_player_tool',      category: 'sensing', shape: 'reporter', label: 'Equipped Tool Name', fields: [] },
   { op: 's_player_alive',     category: 'sensing', shape: 'boolean',  label: 'Player Alive?', fields: [] },
   { op: 's_player_touching',  category: 'sensing', shape: 'boolean',  label: 'Player Touching', fields: [{ name: 'tag', kind: 'text', default: 'hill' }] },
+  { op: 's_player_near_tag',  category: 'sensing', shape: 'boolean',  label: 'Player Near Brick', fields: [{ name: 'tag', kind: 'text', default: 'target' }, { name: 'dist', label: '<=', kind: 'number', default: 12, socket: true }] },
+  { op: 's_dist_to_tag',      category: 'sensing', shape: 'reporter', label: 'Distance to Brick', fields: [{ name: 'tag', kind: 'text', default: 'target' }] },
+  { op: 's_brick_coord',      category: 'sensing', shape: 'reporter', label: 'Brick Coord', fields: [{ name: 'tag', kind: 'text', default: 'target' }, { name: 'axis', kind: 'select', default: 'Y', options: AXIS_OPT }] },
+  { op: 's_tag_count',        category: 'sensing', shape: 'reporter', label: 'Active Bricks Count', fields: [{ name: 'tag', kind: 'text', default: 'coin' }] },
   { op: 's_alive_count',      category: 'sensing', shape: 'reporter', label: 'Alive Players Count', fields: [] },
+  { op: 's_player_count',     category: 'sensing', shape: 'reporter', label: 'Total Players', fields: [] },
   { op: 's_round_time',       category: 'sensing', shape: 'reporter', label: 'Round Time Left', fields: [] },
+  { op: 's_sim_time',         category: 'sensing', shape: 'reporter', label: 'Game Time (sec)', fields: [] },
   { op: 's_brick_active',     category: 'sensing', shape: 'boolean',  label: 'Brick Active?', fields: [{ name: 'tag', kind: 'text', default: 'door' }] },
+  { op: 's_last_clicked_tag', category: 'sensing', shape: 'reporter', label: 'Last Clicked Tag', fields: [] },
+  { op: 's_last_event_data',  category: 'sensing', shape: 'reporter', label: 'Last Event Data', fields: [] },
 
   // --- OPERATORS ---
   { op: 'op_math',            category: 'operators', shape: 'reporter', label: 'Math', fields: [{ name: 'a', kind: 'number', default: 1, socket: true }, { name: 'fn', kind: 'select', default: '+', options: ['+', '-', '*', '/', 'mod'] }, { name: 'b', kind: 'number', default: 1, socket: true }] },
   { op: 'op_random',          category: 'operators', shape: 'reporter', label: 'Random', fields: [{ name: 'min', kind: 'number', default: 1, socket: true }, { name: 'max', label: 'to', kind: 'number', default: 10, socket: true }] },
+  { op: 'op_random_float',    category: 'operators', shape: 'reporter', label: 'Random Decimal', fields: [{ name: 'min', kind: 'number', default: 0, socket: true }, { name: 'max', label: 'to', kind: 'number', default: 1, socket: true }] },
   { op: 'op_cmp',             category: 'operators', shape: 'boolean',  label: 'Compare', fields: [{ name: 'a', kind: 'number', default: 0, socket: true }, { name: 'fn', kind: 'select', default: '>=', options: ['=', '!=', '<', '>', '<=', '>='] }, { name: 'b', kind: 'number', default: 10, socket: true }] },
   { op: 'op_logic',           category: 'operators', shape: 'boolean',  label: 'Logic', fields: [{ name: 'a', kind: 'bool', default: true, socket: true }, { name: 'fn', kind: 'select', default: 'and', options: ['and', 'or'] }, { name: 'b', kind: 'bool', default: true, socket: true }] },
   { op: 'op_not',             category: 'operators', shape: 'boolean',  label: 'Not', fields: [{ name: 'a', kind: 'bool', default: false, socket: true }] },
   { op: 'op_join',            category: 'operators', shape: 'reporter', label: 'Join Text', fields: [{ name: 'a', kind: 'text', default: 'Score: ', socket: true }, { name: 'b', kind: 'text', default: '0', socket: true }] },
+  { op: 'op_str_cmp',         category: 'operators', shape: 'boolean',  label: 'Text Check', fields: [{ name: 'a', kind: 'text', default: '', socket: true }, { name: 'fn', kind: 'select', default: 'equals', options: STRCMP_OPT }, { name: 'b', kind: 'text', default: '', socket: true }] },
+  { op: 'op_str_len',         category: 'operators', shape: 'reporter', label: 'Text Length', fields: [{ name: 'a', kind: 'text', default: 'hello', socket: true }] },
   { op: 'op_round',           category: 'operators', shape: 'reporter', label: 'Math Fn', fields: [{ name: 'fn', kind: 'select', default: 'round', options: ROUND_OPT }, { name: 'a', kind: 'number', default: 3.7, socket: true }] },
-  { op: 'op_clamp',           category: 'operators', shape: 'reporter', label: 'Clamp', fields: [{ name: 'val', label: 'v', kind: 'number', default: 5, socket: true }, { name: 'min', label: 'min', kind: 'number', default: 0, socket: true }, { name: 'max', label: 'max', kind: 'number', default: 10, socket: true }] },
+  { op: 'op_trig',            category: 'operators', shape: 'reporter', label: 'Trig / Sci', fields: [{ name: 'fn', kind: 'select', default: 'sin', options: TRIG_OPT }, { name: 'a', kind: 'number', default: 45, socket: true }] },
+  { op: 'op_minmax',          category: 'operators', shape: 'reporter', label: 'Min / Max', fields: [{ name: 'fn', kind: 'select', default: 'min', options: MINMAX_OPT }, { name: 'a', kind: 'number', default: 0, socket: true }, { name: 'b', kind: 'number', default: 10, socket: true }] },
+  { op: 'op_lerp',            category: 'operators', shape: 'reporter', label: 'Lerp', fields: [{ name: 'a', label: 'from', kind: 'number', default: 0, socket: true }, { name: 'b', label: 'to', kind: 'number', default: 10, socket: true }, { name: 't', label: 't', kind: 'number', default: 0.5, socket: true }] },
+  { op: 'op_clamp',           category: 'operators', shape: 'reporter', label: 'Clamp', fields: [{ name: 'val', label: 'v', kind: 'number', default: 5, socket: true }, { name: 'min', kind: 'number', default: 0, socket: true }, { name: 'max', label: 'max', kind: 'number', default: 10, socket: true }] },
 
   // --- VARIABLES ---
   { op: 'var_set',            category: 'variables', shape: 'stack',    label: 'Set Var', fields: [{ name: 'name', kind: 'text', default: 'score' }, { name: 'val', label: 'to', kind: 'number', default: 0, socket: true }] },
@@ -308,6 +331,23 @@ export const SCRIPT_TEMPLATES: readonly ScriptTemplateDef[] = [
             ]),
           ]),
         ]),
+      ]],
+    }),
+  },
+  {
+    id: 'tpl_click_shop',
+    name: 'ClickDetector Tool Dispenser',
+    desc: 'Click brick tagged "clicker" → give Custom Tool "Laser Blaster", announce & chime.',
+    build: () => ({
+      id: 'scr-' + Math.random().toString(36).slice(2, 8),
+      name: 'ClickDetector Tool Dispenser',
+      enabled: true,
+      targetTag: 'clicker',
+      stacks: [[
+        makeBlock('ev_brick_clicked', { tag: 'clicker' }),
+        makeBlock('p_give_custom_tool', { name: 'Laser Blaster' }),
+        makeBlock('ui_banner', { text: 'Equipped Laser Blaster!' }),
+        makeBlock('ui_sound', { sound: 'Chime' }),
       ]],
     }),
   },

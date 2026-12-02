@@ -3,7 +3,7 @@
 
 import { BRICK_COLOR, type RGB } from './colors';
 import { getBrickRGB } from './avatar';
-import type { SerializedBrick } from '../../server/types';
+import type { SerializedBrick, JointDef, CustomToolDef } from '../../server/types';
 import {
   WorldState,
   MODE_HUB,
@@ -959,12 +959,20 @@ export function loadCustomPlace(
   bricks: readonly SerializedBrick[],
   tools?: readonly number[],
   killPlaneY = -28,
-  joints?: readonly Omit<JointRecord, 'id'>[]
+  joints?: readonly Omit<JointRecord, 'id'>[],
+  customToolDefs?: readonly CustomToolDef[]
 ): void {
   world.resetPools();
   world.mode = MODE_HUB;
   world.standalonePlace = true;
-  world.customTools = tools !== undefined ? [...tools] : [1];
+  const baseTools = tools !== undefined ? [...tools] : [1];
+  world.customToolDefs = Array.isArray(customToolDefs) ? customToolDefs.slice(0, 16) : [];
+  for (let i = 0; i < world.customToolDefs.length && baseTools.length < 6; i++) {
+    if (world.customToolDefs[i].giveByDefault !== false) {
+      baseTools.push(100 + i);
+    }
+  }
+  world.customTools = baseTools.slice(0, 6);
   world.killPlaneY = killPlaneY;
   world.winnerSlot = -1;
   world.winnerText = '';
@@ -1007,6 +1015,9 @@ export function loadCustomPlace(
       if (typeof b.restitution === 'number' && Number.isFinite(b.restitution)) world.bRestitution[idx] = Math.max(0, Math.min(0.95, b.restitution));
       if (b.tag) world.setBrickTag(idx, b.tag);
       if (b.prompt) world.setBrickPrompt(idx, b.prompt);
+      if (typeof b.clickDist === 'number' && Number.isFinite(b.clickDist)) {
+        world.bClickDist[idx] = Math.max(2, Math.min(256, b.clickDist));
+      }
       if (b.moveAxis && b.moveAxis > 0) {
         const phase = typeof b.movePhase === 'number' && Number.isFinite(b.movePhase) ? b.movePhase : 0;
         world.setBrickMotion(idx, b.moveAxis, b.moveAmp || 6, b.moveFreq || 1.5, phase);

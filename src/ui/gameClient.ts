@@ -27,6 +27,7 @@ import {
   TOOL_SLINGSHOT,
   TOOL_BOMB,
   TOOL_SNOWBALL,
+  TOOL_CUSTOM_BASE,
   BTN_JUMP,
   BTN_USE,
   BTN_LUNGE,
@@ -40,6 +41,7 @@ import { platformApi } from '../platform/api';
 import type { PublishedPlaceRecord } from '../../server/types';
 import { store } from '../platform/store';
 import type { DiscoveredServer, ServerDiscovery } from '../platform/discovery';
+import { BRICK_PALETTE } from '../engine/avatar';
 import { uiIcon, type UiIconName } from './uiIcons';
 
 export interface LaunchRequest {
@@ -156,6 +158,8 @@ export class InPageGameClient implements HudBridge {
   private readonly portalNodes: HTMLElement[] = [];
   private promptBadgeEl!: HTMLButtonElement;
   private promptBadgeTextEl!: HTMLElement;
+  private clickBadgeEl!: HTMLElement;
+  private clickBadgeTextEl!: HTMLElement;
   private touchHudEl!: HTMLElement;
   private touchInteractBtn!: HTMLButtonElement;
   private touchEnabled = false;
@@ -205,7 +209,7 @@ export class InPageGameClient implements HudBridge {
       localName: platformApi.getActiveUsername(),
       localAvatar: platformApi.getActiveAvatar(),
       localCustomTShirt: platformApi.getActiveCustomTShirtPixels(),
-      customPlace: req.customPlace ? { title: req.customPlace.title, bricks: req.customPlace.bricks || [], tools: req.customPlace.tools, scripts: req.customPlace.scripts, customSfx: req.customPlace.customSfx, joints: req.customPlace.joints, killPlaneY: req.customPlace.killPlaneY } : undefined,
+      customPlace: req.customPlace ? { title: req.customPlace.title, bricks: req.customPlace.bricks || [], tools: req.customPlace.tools, scripts: req.customPlace.scripts, customSfx: req.customPlace.customSfx, customTools: req.customPlace.customTools, joints: req.customPlace.joints, killPlaneY: req.customPlace.killPlaneY } : undefined,
       onScriptLog: (line) => this.appendScriptLog(line),
       qualityScale: prof.settings.qualityScale,
       volume: prof.settings.volume,
@@ -350,12 +354,18 @@ export class InPageGameClient implements HudBridge {
         <canvas id="blox-canvas" data-testid="game-canvas" tabindex="0" class="block w-full h-full outline-none"></canvas>
         <div id="blox-labels" class="fixed inset-0 pointer-events-none z-10 overflow-hidden"></div>
 
-        <!-- Shift-Lock Crosshair -->
-        <div id="blox-crosshair" class="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none z-20 hidden">
-          <svg width="24" height="24" viewBox="0 0 24 24">
-            <circle cx="12" cy="12" r="2.2" fill="#fff" stroke="#000" stroke-width="1.2"/>
-            <path d="M12 2V7M12 17V22M2 12H7M17 12H22" stroke="#fff" stroke-width="1.8" stroke-linecap="round"/>
+        <!-- Shift-Lock / Weapon Aim Crosshair -->
+        <div id="blox-crosshair" class="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none z-20 hidden transition-transform duration-75">
+          <svg width="26" height="26" viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="#000" stroke-width="1.2"/>
+            <path d="M12 2V7M12 17V22M2 12H7M17 12H22" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
           </svg>
+        </div>
+
+        <!-- ClickDetector Hover Badge -->
+        <div id="gc-click-hint" class="fixed top-0 left-0 z-[25] hidden px-2.5 py-1 hud-card text-[11px] font-extrabold flex items-center gap-1.5 pointer-events-none">
+          <span class="px-1 py-0.5 rounded bg-[#38bdf8] text-[#082f49] font-mono text-[10px] font-black">CLICK</span>
+          <span id="gc-click-text">Interact</span>
         </div>
 
         <!-- Classic In-Game Top Bar -->
@@ -498,6 +508,8 @@ export class InPageGameClient implements HudBridge {
     this.canvas = this.container.querySelector('#blox-canvas') as HTMLCanvasElement;
     this.promptBadgeEl = this.container.querySelector('#gc-prompt-badge') as HTMLButtonElement;
     this.promptBadgeTextEl = this.container.querySelector('#gc-prompt-text') as HTMLElement;
+    this.clickBadgeEl = this.container.querySelector('#gc-click-hint') as HTMLElement;
+    this.clickBadgeTextEl = this.container.querySelector('#gc-click-text') as HTMLElement;
     this.touchHudEl = this.container.querySelector('#gc-touch-hud') as HTMLElement;
     this.touchInteractBtn = this.container.querySelector('#gc-t-interact') as HTMLButtonElement;
     const savedTouch = store.get().settings.touchControls;
@@ -1098,7 +1110,16 @@ export class InPageGameClient implements HudBridge {
     }
 
     this.shiftBtn.textContent = shiftLock ? 'Shift-Lock: ON' : 'Shift-Lock';
-    this.crosshairEl.classList.toggle('hidden', !(this.engine.phase === 'playing' && (shiftLock || this.engine.camDist < 1.2)));
+    const eqToolId = world.getEquippedToolId(localSlot);
+    const showAim = this.engine.phase === 'playing' && (shiftLock || this.engine.camDist < 1.2 || this.engine.aiming || world.isRangedTool(eqToolId));
+    this.crosshairEl.classList.toggle('hidden', !showAim);
+    if (showAim) {
+      const ch = this.engine.getCrosshairScreenPos();
+      this.crosshairEl.style.left = `${Math.round(ch.x)}px`;
+      this.crosshairEl.style.top = `${Math.round(ch.y)}px`;
+      this.crosshairEl.style.color = this.engine.aimOverEnemy ? '#ff4757' : (this.engine.aiming ? '#ffdf33' : '#ffffff');
+      this.crosshairEl.style.transform = `translate(-50%, -50%) scale(${this.engine.aiming ? 0.8 : 1.0})`;
+    }
 
     // Health bar
     const hp = Math.max(0, Math.round(world.pHp[localSlot]));
@@ -1108,21 +1129,37 @@ export class InPageGameClient implements HudBridge {
     this.hpGhostEl.style.width = `${pct}%`;
     this.hpFillEl.style.backgroundColor = pct > 50 ? '#2ecc40' : pct > 25 ? '#f5c52b' : '#e03a2a';
 
-    // Hotbar
-    const tools = world.customTools ? world.customTools.map((id, idx) => ({ id, name: ['','Sword','Rocket','Sling','Bomb','Snow'][id] || 'Tool', key: idx + 1, role: '' })) : (MODE_TOOLS[world.mode] || []);
+    // Hotbar (up to 6 slots including Creator Custom Tools)
+    const tools = world.customTools
+      ? world.customTools.map((id, idx) => {
+          if (id >= TOOL_CUSTOM_BASE) {
+            const cdef = world.getCustomToolDef(id);
+            return { id, name: cdef?.name || 'Custom', key: idx + 1, shape: cdef?.shape || 'blaster', colorIdx: cdef?.colorIdx ?? 6 };
+          }
+          return { id, name: ['', 'Sword', 'Rocket', 'Sling', 'Bomb', 'Snow'][id] || 'Tool', key: idx + 1, shape: '', colorIdx: 0 };
+        })
+      : (MODE_TOOLS[world.mode] || []).map((t) => ({ id: t.id, name: t.name, key: t.key, shape: '', colorIdx: 0 }));
     const eq = world.pToolSlot[localSlot];
-    const hbKey = `${world.mode}:${eq}`;
+    const hbKey = `${world.mode}:${tools.map((t) => `${t.id}:${t.name}`).join(',')}:${eq}`;
     if (hbKey !== this.lastHotbarKey) {
       this.lastHotbarKey = hbKey;
       this.hotbarEl.innerHTML = tools
         .map((t) => {
           const active = eq === t.key;
+          let iconHtml = toolSvg(t.id);
+          if (!iconHtml && t.id >= TOOL_CUSTOM_BASE) {
+            const shapeToUi: Record<string, UiIconName> = {
+              sword: 'sword', hammer: 'sword', blaster: 'slingshot', launcher: 'rocket', staff: 'bomb', wand: 'star',
+            };
+            const hex = BRICK_PALETTE[t.colorIdx]?.hex || '#38bdf8';
+            iconHtml = `<span class="w-8 h-8 rounded-full flex items-center justify-center border border-white/40" style="background:${hex}">${uiIcon(shapeToUi[t.shape] || 'sword', 'w-5 h-5')}</span>`;
+          }
           return `
             <button data-slot="${t.key}" type="button" tabindex="-1"
               class="${active ? 'classic-slot-active' : 'classic-slot'} w-16 h-16 rounded flex flex-col items-center justify-center relative cursor-pointer">
               <span class="hud-slot-key absolute top-0.5 left-1.5 text-rb-sm font-mono font-bold text-white/80">${t.key}</span>
-              ${toolSvg(t.id)}
-              <span class="hud-slot-label text-rb-sm font-bold text-white hud-text-shadow truncate max-w-[58px] mt-0.5">${t.name.split(' ')[0]}</span>
+              ${iconHtml}
+              <span class="hud-slot-label text-rb-sm font-bold text-white hud-text-shadow truncate max-w-[58px] mt-0.5">${escapeHtml(t.name.split(' ')[0])}</span>
             </button>
           `;
         })
@@ -1201,6 +1238,16 @@ export class InPageGameClient implements HudBridge {
       }
       node.classList.remove('hidden');
       node.style.transform = `translate3d(${Math.round(this.projScratch[0])}px, ${Math.round(this.projScratch[1])}px, 0) translate(-50%, -100%)`;
+    }
+
+    // Update ClickDetector floating hover pill
+    const clickInfo = this.engine.getHoveredClickInfo();
+    if (clickInfo) {
+      this.clickBadgeTextEl.textContent = clickInfo.label;
+      this.clickBadgeEl.classList.remove('hidden');
+      this.clickBadgeEl.style.transform = `translate3d(${Math.round(clickInfo.x)}px, ${Math.round(clickInfo.y)}px, 0) translate(-50%, -100%)`;
+    } else {
+      this.clickBadgeEl.classList.add('hidden');
     }
 
     // Project nearest ProximityPrompt [E] brick above its top surface

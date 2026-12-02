@@ -18,6 +18,7 @@ import {
   type SerializedBrick,
   type BlockScriptDoc,
   type CustomSfxAsset,
+  type CustomToolDef,
   type JointDef,
   type StudioCameraPose,
   type SavedOutfitRecord,
@@ -741,6 +742,7 @@ export class PlatformClient {
     scripts?: BlockScriptDoc[];
     killPlaneY?: number;
     customSfx?: CustomSfxAsset[];
+    customTools?: CustomToolDef[];
     joints?: JointDef[];
     thumbCamera: StudioCameraPose;
     thumbDataUrl: string;
@@ -748,6 +750,7 @@ export class PlatformClient {
     const cleanBricks = payload.bricks.slice(0, 12000);
     const cleanScripts = payload.scripts || [];
     const cleanSfx = (payload.customSfx || []).slice(0, 32);
+    const cleanCustomTools = (payload.customTools || []).slice(0, 16);
     const cleanJoints = (payload.joints || []).slice(0, 256);
 
     if (this.isOnlineMode()) {
@@ -767,13 +770,14 @@ export class PlatformClient {
           packedBricks,
           scripts: cleanScripts,
           customSfx: cleanSfx,
+          customTools: cleanCustomTools,
           joints: cleanJoints,
           killPlaneY: payload.killPlaneY ?? -28,
           thumbCamera: payload.thumbCamera,
           thumbDataUrl: payload.thumbDataUrl,
         }),
       });
-      const full: PublishedPlaceRecord = { ...res.place, bricks: cleanBricks, scripts: cleanScripts, customSfx: cleanSfx, joints: cleanJoints };
+      const full: PublishedPlaceRecord = { ...res.place, bricks: cleanBricks, scripts: cleanScripts, customSfx: cleanSfx, customTools: cleanCustomTools, joints: cleanJoints };
       this.fullPlaceCache.set(full.id, full);
       const summary: PublishedPlaceSummary = {
         id: full.id,
@@ -816,6 +820,7 @@ export class PlatformClient {
       brickCount: cleanBricks.length,
       scripts: cleanScripts,
       customSfx: cleanSfx,
+      customTools: cleanCustomTools,
       joints: cleanJoints,
       killPlaneY: payload.killPlaneY ?? -28,
       thumbCamera: payload.thumbCamera,
@@ -854,6 +859,7 @@ export class PlatformClient {
       bricks: draft.bricks || [],
       scripts: draft.scripts || [],
       customSfx: draft.customSfx || [],
+      customTools: draft.customTools || [],
       joints: draft.joints || [],
       killPlaneY: draft.killPlaneY ?? -28,
       thumbCamera: draft.thumbCamera,

@@ -43,6 +43,7 @@ import {
   TOOL_SLINGSHOT,
   TOOL_BOMB,
   TOOL_SNOWBALL,
+  TOOL_CUSTOM_BASE,
   DISASTER_NONE,
   DISASTER_METEOR,
   DISASTER_ACID,
@@ -103,7 +104,7 @@ const SERVER_ONLY_OPS = new Set<string>([
   'w_set_material', 'w_scale_bricks', 'w_rotate_bricks',
   'w_spawn_brick', 'w_explosion', 'w_gravity', 'w_fluid_level', 'w_disaster', 'w_set_prompt',
   'p_tp_pos', 'p_tp_tag', 'p_launch', 'p_damage', 'p_heal', 'p_max_hp', 'p_speed',
-  'p_jump', 'p_give_tool', 'p_clear_tools', 'p_set_team', 'p_add_score', 'p_award_tix',
+  'p_jump', 'p_give_tool', 'p_give_custom_tool', 'p_clear_tools', 'p_set_team', 'p_add_score', 'p_award_tix',
   'p_respawn', 'p_eliminate', 'pvar_set', 'ui_round_timer', 'ui_end_round', 'net_fire_client',
 ]);
 
@@ -147,6 +148,8 @@ export class BlockScriptRuntime {
   private touchCooldowns = new Map<string, number>();
   private tempBricks: Array<{ idx: number; life: number }> = [];
   private tixAwardedThisRound = 0;
+  private lastClickedTag = '';
+  private lastEventData = '';
 
   public readonly debugLogs: string[] = [];
   public throttledLoopCount = 0;
@@ -185,6 +188,8 @@ export class BlockScriptRuntime {
     this.touchCooldowns.clear();
     this.tempBricks = [];
     this.tixAwardedThisRound = 0;
+    this.lastClickedTag = '';
+    this.lastEventData = '';
     this.throttledLoopCount = 0;
     this.debugLogs.length = 0;
   }
@@ -228,6 +233,15 @@ export class BlockScriptRuntime {
     }, playerSlot, brickIdx);
   }
 
+  public triggerBrickClicked(world: WorldState, playerSlot: number, brickIdx: number): void {
+    const tag = world.getBrickTag(brickIdx);
+    this.lastClickedTag = tag;
+    this.triggerHat('ev_brick_clicked', (hat) => {
+      const want = String(hat.fields.tag || '').trim();
+      return !want || want === '*' || want === tag;
+    }, playerSlot, brickIdx);
+  }
+
   public triggerBrickTouched(world: WorldState, playerSlot: number, brickIdx: number): void {
     const tag = world.getBrickTag(brickIdx);
     if (!tag) return;
@@ -268,6 +282,17 @@ export class BlockScriptRuntime {
     }, slot, -1);
   }
 
+  public triggerCustomToolUsed(slot: number, toolName: string, scriptEvent?: string): void {
+    const ev = (scriptEvent || '').trim();
+    this.lastEventData = ev || toolName;
+    const tnLow = toolName.toLowerCase();
+    const evLow = ev.toLowerCase();
+    this.triggerHat('ev_custom_tool', (hat) => {
+      const want = String(hat.fields.name || '').trim().toLowerCase();
+      return !want || want === '*' || want === tnLow || (evLow.length > 0 && want === evLow);
+    }, slot, -1);
+  }
+
   public triggerChat(slot: number, text: string): void {
     const low = text.toLowerCase();
     this.triggerHat('ev_player_chat', (hat) => {
@@ -283,6 +308,7 @@ export class BlockScriptRuntime {
   public triggerServerEvent(slot: number, name: string, payload: string): void {
     if (this.mode === 'client') return;
     const s = Math.max(0, Math.min(MAX_PLAYERS - 1, slot));
+    this.lastEventData = payload;
     this.globals.set('event_data', payload);
     this.playerVars[s].set('event_data', payload);
     this.triggerHat('ev_server_event', (hat) => String(hat.fields.name || '').trim() === name, s, -1);
@@ -291,6 +317,7 @@ export class BlockScriptRuntime {
   public triggerClientEvent(slot: number, name: string, payload: string): void {
     if (this.mode === 'server') return;
     const s = Math.max(0, Math.min(MAX_PLAYERS - 1, slot));
+    this.lastEventData = payload;
     this.globals.set('event_data', payload);
     this.playerVars[s].set('event_data', payload);
     this.triggerHat('ev_client_event', (hat) => String(hat.fields.name || '').trim() === name, s, -1);
@@ -448,6 +475,60 @@ export class BlockScriptRuntime {
         }
         return bestSq < Infinity ? +Math.sqrt(bestSq).toFixed(2) : 9999;
       }
+      case 's_player_speed':
+        return +Math.hypot(world.pVelX[s], world.pVelZ[s]).toFixed(2);
+      case 's_player_grounded':
+        return !!world.pGrounded[s];
+      case 's_player_team':
+        return ['Red', 'Blue', 'Yellow', 'Green'][world.pTeam[s] & 3] || 'Red';
+      case 's_player_tool': {
+        const tid = world.getEquippedToolId(s);
+        if (tid === 0) return 'None';
+        if (tid >= TOOL_CUSTOM_BASE) return world.getCustomToolDef(tid)?.name || 'Custom';
+        return ['', 'Sword', 'Rocket', 'Slingshot', 'Bomb', 'Snowball'][tid] || 'Tool';
+      }
+      case 's_player_near_tag': {
+        const tag = String(node.fields.tag || '').trim();
+        const maxD = Math.max(0, this.evalNum(node, 'dist', world, th));
+        const list = tag ? world.getBricksByTag(tag) : [];
+        const px = world.pPosX[s], py = world.pPosY[s], pz = world.pPosZ[s];
+        const maxD2 = maxD * maxD;
+        for (let i = 0; i < list.length; i++) {
+          const bi = list[i];
+          if (!world.bActive[bi]) continue;
+          const dx = world.bPosX[bi] - px, dy = world.bPosY[bi] - py, dz = world.bPosZ[bi] - pz;
+          if (dx * dx + dy * dy + dz * dz <= maxD2) return true;
+        }
+        return false;
+      }
+      case 's_brick_coord': {
+        const tag = String(node.fields.tag || '').trim();
+        const list = tag ? world.getBricksByTag(tag) : [];
+        if (list.length === 0) return 0;
+        const bi = list[0];
+        const ax = String(node.fields.axis || 'Y').toUpperCase();
+        if (ax === 'X') return +world.bPosX[bi].toFixed(2);
+        if (ax === 'Z') return +world.bPosZ[bi].toFixed(2);
+        return +world.bPosY[bi].toFixed(2);
+      }
+      case 's_tag_count': {
+        const tag = String(node.fields.tag || '').trim();
+        const list = tag ? world.getBricksByTag(tag) : [];
+        let c = 0;
+        for (let i = 0; i < list.length; i++) if (world.bActive[list[i]]) c++;
+        return c;
+      }
+      case 's_player_count': {
+        let c = 0;
+        for (let i = 0; i < MAX_PLAYERS; i++) if (world.pConnected[i]) c++;
+        return c;
+      }
+      case 's_sim_time':
+        return +world.simTime.toFixed(2);
+      case 's_last_clicked_tag':
+        return this.lastClickedTag;
+      case 's_last_event_data':
+        return this.lastEventData;
       case 's_player_touching': {
         const tag = String(node.fields.tag || '').trim();
         const standing = world.pStandingBrick[s];
@@ -524,6 +605,41 @@ export class BlockScriptRuntime {
         const minV = Math.min(lo, hi);
         const maxV = Math.max(lo, hi);
         return Math.max(minV, Math.min(maxV, v));
+      }
+      case 'op_trig': {
+        const a = this.evalNum(node, 'a', world, th);
+        const fn = String(node.fields.fn || 'sin');
+        if (fn === 'cos') return +Math.cos((a * Math.PI) / 180).toFixed(4);
+        if (fn === 'sqrt') return a >= 0 ? Math.sqrt(a) : 0;
+        if (fn === 'sign') return Math.sign(a);
+        if (fn === 'pow2') return a * a;
+        return +Math.sin((a * Math.PI) / 180).toFixed(4);
+      }
+      case 'op_minmax': {
+        const a = this.evalNum(node, 'a', world, th);
+        const b = this.evalNum(node, 'b', world, th);
+        return node.fields.fn === 'max' ? Math.max(a, b) : Math.min(a, b);
+      }
+      case 'op_lerp': {
+        const a = this.evalNum(node, 'a', world, th);
+        const b = this.evalNum(node, 'b', world, th);
+        const t = this.evalNum(node, 't', world, th);
+        return a + (b - a) * t;
+      }
+      case 'op_str_cmp': {
+        const a = this.evalStr(node, 'a', world, th);
+        const b = this.evalStr(node, 'b', world, th);
+        const fn = String(node.fields.fn || 'equals');
+        if (fn === 'contains') return a.includes(b);
+        if (fn === 'starts with') return a.startsWith(b);
+        return a === b;
+      }
+      case 'op_str_len':
+        return this.evalStr(node, 'a', world, th).length;
+      case 'op_random_float': {
+        const mn = this.evalNum(node, 'min', world, th);
+        const mx = this.evalNum(node, 'max', world, th);
+        return +(mn + world.rand() * (mx - mn)).toFixed(3);
       }
       default: return 0;
     }
@@ -881,8 +997,20 @@ export class BlockScriptRuntime {
       case 'p_give_tool': {
         const tid = TOOL_MAP[String(node.fields.tool || 'Sword')] || TOOL_SWORD;
         if (!world.customTools) world.customTools = [];
-        if (!world.customTools.includes(tid) && world.customTools.length < 3) world.customTools.push(tid);
+        if (!world.customTools.includes(tid) && world.customTools.length < 6) world.customTools.push(tid);
         world.pToolSlot[s] = world.customTools.indexOf(tid) + 1;
+        return;
+      }
+      case 'p_give_custom_tool': {
+        const want = this.evalStr(node, 'name', world, th).trim().toLowerCase();
+        if (!want || world.customToolDefs.length === 0) return;
+        const cIdx = world.customToolDefs.findIndex((d) => d.name.toLowerCase() === want || d.id.toLowerCase() === want);
+        if (cIdx < 0) return;
+        const tid = TOOL_CUSTOM_BASE + cIdx;
+        if (!world.customTools) world.customTools = [];
+        if (!world.customTools.includes(tid) && world.customTools.length < 6) world.customTools.push(tid);
+        const slotIdx = world.customTools.indexOf(tid);
+        if (slotIdx >= 0) world.pToolSlot[s] = slotIdx + 1;
         return;
       }
       case 'p_clear_tools':

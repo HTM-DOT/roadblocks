@@ -24,6 +24,7 @@ import {
   BF_DYNAMIC,
   BF_WATER,
   BF_SEAT,
+  BF_CLICKABLE,
   SHAPE_BOX,
   SHAPE_WEDGE,
   SHAPE_CYLINDER,
@@ -63,7 +64,7 @@ const HOVER_RGB = [1.0, 0.86, 0.18] as const;
 export type StudioPartKind =
   | 'brick' | 'wedge' | 'smooth' | 'neon' | 'cylinder' | 'sphere' | 'corner_wedge'
   | 'spawn' | 'kill' | 'bounce' | 'vanish' | 'truss' | 'destructible' | 'moving'
-  | 'water' | 'seat' | 'button' | 'checkpoint' | 'finish'
+  | 'water' | 'seat' | 'button' | 'clicker' | 'checkpoint' | 'finish'
   | 'prefab_tree' | 'prefab_tower';
 export type StudioTemplate = 'baseplate' | 'island' | 'obby' | 'arena';
 
@@ -79,6 +80,7 @@ export interface StudioPartDef {
   alpha?: number;
   defaultTag?: string;
   defaultPrompt?: string;
+  clickDist?: number;
 }
 
 export const STUDIO_PARTS: readonly StudioPartDef[] = [
@@ -99,6 +101,7 @@ export const STUDIO_PARTS: readonly StudioPartDef[] = [
   { id: 'water',        label: 'Water Volume',   size: [12, 6, 12],  defaultColor: 1,  mat: MAT_SMOOTH,  flags: BF_WATER, alpha: 0.55 },
   { id: 'seat',         label: 'Vehicle Seat',   size: [3, 1.5, 3],  defaultColor: 12, mat: MAT_SMOOTH,  flags: BF_SOLID | BF_SEAT },
   { id: 'button',       label: 'Prompt Button',  size: [3, 1.5, 3],  defaultColor: 2,  mat: MAT_NEON,    flags: BF_SOLID, defaultTag: 'button', defaultPrompt: 'Press' },
+  { id: 'clicker',      label: 'ClickDetector',  size: [3, 1.5, 3],  defaultColor: 6,  mat: MAT_NEON,    flags: BF_SOLID | BF_CLICKABLE, defaultTag: 'clicker', clickDist: 32 },
   { id: 'checkpoint',   label: 'Checkpoint',     size: [5, 1, 5],    defaultColor: 21, mat: MAT_SPAWN,   flags: BF_SOLID | BF_CHECKPOINT },
   { id: 'finish',       label: 'Finish Trophy',  size: [8, 1, 8],    defaultColor: 22, mat: MAT_NEON,    flags: BF_SOLID | BF_FINISH },
   { id: 'prefab_tree',  label: 'Blocky Tree',    size: [6, 10, 6],   defaultColor: 7,  mat: MAT_STUDDED, flags: BF_SOLID },
@@ -485,6 +488,28 @@ export class RoadblocksStudioEngine {
       const before = { ...this.bricks[idx] };
       if (clean) this.bricks[idx].prompt = clean;
       else delete this.bricks[idx].prompt;
+      entries.push({ idx, before, after: { ...this.bricks[idx] } });
+    }
+    if (entries.length > 0) {
+      this.pushDelta({ kind: 'modify', entries });
+      this.markDirty();
+    }
+  }
+
+  public setSelectedClickable(enabled: boolean, maxDist = 32): void {
+    if (this.selectedIndices.size === 0) return;
+    const dist = clamp(Number.isFinite(maxDist) ? maxDist : 32, 2, 256);
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length) continue;
+      const before = { ...this.bricks[idx] };
+      if (enabled) {
+        this.bricks[idx].flags |= BF_CLICKABLE;
+        this.bricks[idx].clickDist = dist;
+      } else {
+        this.bricks[idx].flags &= ~BF_CLICKABLE;
+        delete this.bricks[idx].clickDist;
+      }
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
@@ -1241,6 +1266,14 @@ export class RoadblocksStudioEngine {
         else if (cmd === 'destruct') this.setSelectedFlag(BF_DESTRUCTIBLE, toggle);
         return { ok: true, message: `Set ${cmd} = ${toggle} on ${this.selectedIndices.size} part(s).` };
       }
+      case 'clickable':
+      case 'clickdetector': {
+        if (!needSel()) return { ok: false, message: 'No parts selected.' };
+        const on = args[0] ? !['off', 'false', '0'].includes(args[0].toLowerCase()) : true;
+        const dist = num(1, 32);
+        this.setSelectedClickable(on, dist);
+        return { ok: true, message: on ? `Enabled ClickDetector (maxDist=${clamp(dist, 2, 256)}) on selection.` : 'Disabled ClickDetector on selection.' };
+      }
       case 'motion': {
         if (!needSel()) return { ok: false, message: 'No parts selected.' };
         const axMap: Record<string, number> = { off: 0, none: 0, x: 1, y: 2, z: 3 };
@@ -1743,6 +1776,7 @@ export class RoadblocksStudioEngine {
         alpha: def.alpha,
         tag: def.defaultTag,
         prompt: def.defaultPrompt,
+        clickDist: def.clickDist,
         rotY: this.placeRotY,
         moveAxis: def.moveAxis,
         moveAmp: def.moveAxis ? 6 : undefined,

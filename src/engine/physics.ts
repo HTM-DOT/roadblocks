@@ -3,7 +3,8 @@
 
 import { clamp, quatIntegrate } from './math';
 import { BRICK_COLOR, BOT_NAMES } from './colors';
-import { AVATAR_BYTES, CLASSIC_AVATAR_PRESETS, packAvatarBytes, unpackAvatarBytes, type AvatarConfig } from './avatar';
+import { AVATAR_BYTES, CLASSIC_AVATAR_PRESETS, packAvatarBytes, unpackAvatarBytes, getBrickRGB, type AvatarConfig } from './avatar';
+import type { CustomToolDef } from '../../server/types';
 
 export const MAX_BRICKS = 12288;
 export const MAX_SPAWNS = 64;
@@ -67,6 +68,7 @@ export const BF_INTERACT = 1 << 14;
 export const BF_DYNAMIC = 1 << 15; // Unanchored rigid body simulated by Rapier3D
 export const BF_WATER = 1 << 16;   // Buoyancy / fluid volume
 export const BF_SEAT = 1 << 17;    // Driveable VehicleSeat
+export const BF_CLICKABLE = 1 << 18; // ClickDetector interactive brick
 
 // Atomic tag-level script replication opcodes (used by BlockScriptRuntime & netcode)
 export const TAG_OP_ACTIVE = 1;
@@ -214,6 +216,7 @@ export const BTN_LUNGE = 1 << 2;
 export const BTN_RESET = 1 << 3;
 export const BTN_SHIFTLOCK = 1 << 4;
 export const BTN_INTERACT = 1 << 5;
+export const BTN_AIM = 1 << 6;
 
 // Sound / VFX callback events emitted without allocating event objects
 export const SFX_JUMP = 1;
@@ -244,6 +247,7 @@ export const TOOL_ROCKET = 2;
 export const TOOL_SLINGSHOT = 3;
 export const TOOL_BOMB = 4;
 export const TOOL_SNOWBALL = 5;
+export const TOOL_CUSTOM_BASE = 100;
 
 export const MODE_TOOLS: readonly (readonly ToolDef[])[] = [
   // Hub
@@ -293,11 +297,13 @@ export interface SimCallbacks {
   onKillFeed?: (victimIdx: number, attackerIdx: number) => void;
   onBrickTouch?: (playerSlot: number, brickIdx: number) => void;
   onBrickInteract?: (playerSlot: number, brickIdx: number) => void;
+  onBrickClick?: (playerSlot: number, brickIdx: number) => void;
   onBrickImpact?: (brickIdx: number, speed: number, x: number, y: number, z: number, mat: number) => void;
   onBrickDestroyed?: (brickIdx: number, attackerSlot: number) => void;
   onPlayerSpawn?: (playerSlot: number) => void;
   onPlayerDied?: (playerSlot: number, attackerSlot: number) => void;
   onPlayerToolUse?: (playerSlot: number, toolId: number) => void;
+  onCustomToolUse?: (playerSlot: number, toolName: string, scriptEvent?: string) => void;
   onDisasterStart?: (primary: number, secondary: number, event: number, mapId: number) => void;
   onDisasterPhaseChange?: (phase: number, mapId: number) => void;
   onLocalProjectilePred?: (
@@ -325,7 +331,7 @@ const GRID_LARGE_MAX_NODES = 32768;
 const GRID_INTERACT_MASK =
   BF_SOLID | BF_KILL | BF_BOUNCE | BF_TRUSS | BF_PORTAL | BF_CHECKPOINT |
   BF_FINISH | BF_INTERACT | BF_SPLEEF | BF_VANISHING | BF_DESTRUCTIBLE | BF_MOVING |
-  BF_DYNAMIC | BF_WATER | BF_SEAT;
+  BF_DYNAMIC | BF_WATER | BF_SEAT | BF_CLICKABLE;
 
 export class WorldState {
   public mode = MODE_HUB;
@@ -376,6 +382,7 @@ export class WorldState {
   public botCount = 5;
   public standalonePlace = true;
   public customTools: number[] | null = null;
+  public customToolDefs: CustomToolDef[] = [];
   public gravity = GRAVITY;
   public killPlaneY = VOID_Y;
   public hazardFluidActive = false;
@@ -412,6 +419,7 @@ export class WorldState {
   public bMoveFreq = new Float32Array(MAX_BRICKS);
   public bMovePhase = new Float32Array(MAX_BRICKS);
   public bTimer = new Float32Array(MAX_BRICKS); // vanish / spleef countdown
+  public bClickDist = new Float32Array(MAX_BRICKS); // ClickDetector max distance (studs)
   public bShape = new Uint8Array(MAX_BRICKS); // SHAPE_BOX=0, WEDGE=1, CYLINDER=2, SPHERE=3, CORNER_WEDGE=4
   public bRotY = new Uint8Array(MAX_BRICKS); // legacy 0..3 quarter-turns (kept in sync with bQuat)
   public bQuat = new Float32Array(MAX_BRICKS * 4); // Full 3D orientation quaternion (x,y,z,w)
@@ -491,6 +499,10 @@ export class WorldState {
   public prVelY = new Float32Array(MAX_PROJECTILES);
   public prVelZ = new Float32Array(MAX_PROJECTILES);
   public prTimer = new Float32Array(MAX_PROJECTILES);
+  public prDamage = new Float32Array(MAX_PROJECTILES);
+  public prGravity = new Float32Array(MAX_PROJECTILES);
+  public prBlastRadius = new Float32Array(MAX_PROJECTILES);
+  public prColorIdx = new Uint8Array(MAX_PROJECTILES);
 
   // Particles ring buffer
   public partCursor = 0;
@@ -650,8 +662,10 @@ export class WorldState {
 
   public resetPools(): void {
     this.brickCount = 0;
+    this.customToolDefs = [];
     this.bActive.fill(0);
     this.bTimer.fill(0);
+    this.bClickDist.fill(32);
     this.bMoveAxis.fill(0);
     this.bShape.fill(SHAPE_BOX);
     this.bRotY.fill(0);
@@ -783,6 +797,7 @@ export class WorldState {
     this.bMoveFreq[idx] = 0;
     this.bMovePhase[idx] = 0;
     this.bTimer[idx] = 0;
+    this.bClickDist[idx] = 32;
     this.bShape[idx] = SHAPE_BOX;
     this.bRotY[idx] = 0;
     const qo = idx * 4;
@@ -947,6 +962,71 @@ export class WorldState {
       }
     }
     return best;
+  }
+
+  public setBrickClickable(idx: number, enabled: boolean, maxDist = 32): void {
+    if (idx < 0 || idx >= this.brickCount) return;
+    if (enabled) this.bFlags[idx] |= BF_CLICKABLE;
+    else this.bFlags[idx] &= ~BF_CLICKABLE;
+    this.bClickDist[idx] = clamp(maxDist, 2, 256);
+    this.updateBrickInGrid(idx);
+  }
+
+  public raycastBricks(
+    ox: number, oy: number, oz: number,
+    dx: number, dy: number, dz: number,
+    maxDist = 400,
+    solidOrClickable = false
+  ): { brickIdx: number; dist: number; hx: number; hy: number; hz: number; nx: number; ny: number; nz: number } | null {
+    const invX = dx !== 0 ? 1 / dx : 1e9;
+    const invY = dy !== 0 ? 1 / dy : 1e9;
+    const invZ = dz !== 0 ? 1 / dz : 1e9;
+    const mask = solidOrClickable ? (BF_SOLID | BF_CLICKABLE) : BF_SOLID;
+    let bestT = maxDist;
+    let bestIdx = -1;
+    let bnx = 0, bny = 1, bnz = 0;
+
+    for (let i = 0; i < this.brickCount; i++) {
+      if (!this.bActive[i] || !(this.bFlags[i] & mask)) continue;
+      const whx = this.brickWorldHalfX(i);
+      const hy = this.bHalfY[i];
+      const whz = this.brickWorldHalfZ(i);
+      const bx = this.bPosX[i];
+      const by = this.bPosY[i];
+      const bz = this.bPosZ[i];
+
+      const t1 = (bx - whx - ox) * invX;
+      const t2 = (bx + whx - ox) * invX;
+      const t3 = (by - hy - oy) * invY;
+      const t4 = (by + hy - oy) * invY;
+      const t5 = (bz - whz - oz) * invZ;
+      const t6 = (bz + whz - oz) * invZ;
+
+      const tmin = Math.max(Math.min(t1, t2), Math.min(t3, t4), Math.min(t5, t6));
+      const tmax = Math.min(Math.max(t1, t2), Math.max(t3, t4), Math.max(t5, t6));
+      if (tmax < 0 || tmin > tmax || tmin <= 0 || tmin >= bestT) continue;
+
+      bestT = tmin;
+      bestIdx = i;
+      const hx = ox + dx * tmin;
+      const hyP = oy + dy * tmin;
+      const hz = oz + dz * tmin;
+      const rx = Math.abs((hx - bx) / Math.max(0.01, whx));
+      const ry = Math.abs((hyP - by) / Math.max(0.01, hy));
+      const rz = Math.abs((hz - bz) / Math.max(0.01, whz));
+      if (ry >= rx && ry >= rz) { bnx = 0; bny = hyP > by ? 1 : -1; bnz = 0; }
+      else if (rx >= rz) { bnx = hx > bx ? 1 : -1; bny = 0; bnz = 0; }
+      else { bnx = 0; bny = 0; bnz = hz > bz ? 1 : -1; }
+    }
+    if (bestIdx < 0) return null;
+    return {
+      brickIdx: bestIdx,
+      dist: bestT,
+      hx: ox + dx * bestT,
+      hy: oy + dy * bestT,
+      hz: oz + dz * bestT,
+      nx: bnx, ny: bny, nz: bnz,
+    };
   }
 
   public setBrickTag(idx: number, tag: string): void {
@@ -1389,7 +1469,24 @@ export class WorldState {
     this.prVelY[i] = vy;
     this.prVelZ[i] = vz;
     this.prTimer[i] = timer;
+    this.prDamage[i] = 0;
+    this.prGravity[i] = -1;
+    this.prBlastRadius[i] = 0;
+    this.prColorIdx[i] = 0;
     return i;
+  }
+
+  public getCustomToolDef(toolId: number): CustomToolDef | null {
+    if (toolId < TOOL_CUSTOM_BASE) return null;
+    return this.customToolDefs[toolId - TOOL_CUSTOM_BASE] || null;
+  }
+
+  public isRangedTool(toolId: number): boolean {
+    if (toolId === TOOL_ROCKET || toolId === TOOL_SLINGSHOT || toolId === TOOL_BOMB || toolId === TOOL_SNOWBALL) {
+      return true;
+    }
+    const cdef = this.getCustomToolDef(toolId);
+    return !!cdef && (cdef.kind === 'projectile' || cdef.kind === 'explosive' || cdef.kind === 'beam');
   }
 
   public getEquippedToolId(slotIdx: number): number {
@@ -1741,6 +1838,113 @@ export class WorldState {
         this.spawnProjectile(PROJ_SNOWBALL, slot, sx, sy, sz, vx, vy, vz, 2.6);
       }
       cb?.onSfx?.(SFX_SLINGSHOT, px, py + 2.8, pz, slot);
+    } else if (tool >= TOOL_CUSTOM_BASE) {
+      const def = this.getCustomToolDef(tool);
+      if (!def) return;
+      const customSfxMap: Record<string, number> = {
+        Slash: SFX_SLASH, Lunge: SFX_LUNGE, Rocket: SFX_ROCKET,
+        Slingshot: SFX_SLINGSHOT, Chime: SFX_CHIME, Interact: SFX_INTERACT,
+      };
+      const sfxId = customSfxMap[def.sfx] ?? SFX_SLASH;
+      const col = getBrickRGB(def.colorIdx);
+      const dmg = clamp(def.damage, 0, 200);
+      this.pCooldown[slot] = clamp(def.cooldown, 0.1, 10);
+      this.pSwingTimer[slot] = def.kind === 'melee' ? 0.28 : 0.16;
+
+      if (def.kind === 'melee') {
+        if (isLunge && this.pLungeTimer[slot] <= 0) {
+          this.pLungeTimer[slot] = 0.5;
+          this.pVelX[slot] += Math.sin(yaw) * 18;
+          this.pVelZ[slot] += Math.cos(yaw) * 18;
+        }
+        cb?.onSfx?.(sfxId, px, py + 2.5, pz, slot);
+        if (!isClient && dmg > 0) {
+          const reach = clamp(def.range, 2, 16);
+          const hx = px + Math.sin(yaw) * 2.2;
+          const hy = py + 2.4;
+          const hz = pz + Math.cos(yaw) * 2.2;
+          for (let j = 0; j < MAX_PLAYERS; j++) {
+            if (j === slot || !this.pConnected[j] || !this.pAlive[j]) continue;
+            const dx = this.pPosX[j] - hx, dy = (this.pPosY[j] + 2.2) - hy, dz = this.pPosZ[j] - hz;
+            if (dx * dx + dy * dy + dz * dz <= reach * reach) {
+              this.pHitFlash[j] = 0.18;
+              this.pLastAttacker[j] = slot;
+              this.pLastHitTime[j] = this.simTime;
+              this.pVelX[j] += Math.sin(yaw) * 14;
+              this.pVelY[j] += 7;
+              this.pVelZ[j] += Math.cos(yaw) * 14;
+              if (this.mode !== MODE_HUB || this.standalonePlace) {
+                this.pHp[j] -= dmg;
+                if (this.pHp[j] <= 0) this.killPlayer(j, slot, cb);
+              }
+            }
+          }
+        }
+      } else if (def.kind === 'beam') {
+        const range = clamp(def.range, 10, 400);
+        const mx0 = px + fx * 1.8, my0 = py + 3.0 + fy * 1.0, mz0 = pz + fz * 1.8;
+        const bHit = this.raycastBricks(mx0, my0, mz0, fx, fy, fz, range, false);
+        let bestD = bHit ? bHit.dist : range;
+        let hitP = -1;
+        for (let j = 0; j < MAX_PLAYERS; j++) {
+          if (j === slot || !this.pConnected[j] || !this.pAlive[j]) continue;
+          const vx = this.pPosX[j] - mx0, vy = (this.pPosY[j] + 2.4) - my0, vz = this.pPosZ[j] - mz0;
+          const t = vx * fx + vy * fy + vz * fz;
+          if (t <= 0 || t >= bestD) continue;
+          const d2 = (vx - fx * t) ** 2 + (vy - fy * t) ** 2 + (vz - fz * t) ** 2;
+          if (d2 <= 2.25) {
+            bestD = t;
+            hitP = j;
+          }
+        }
+        const beamSteps = Math.max(4, Math.min(20, Math.floor(bestD / 4)));
+        for (let sIdx = 1; sIdx <= beamSteps; sIdx++) {
+          const dist = (bestD * sIdx) / beamSteps;
+          this.spawnParticle(
+            mx0 + fx * dist, my0 + fy * dist, mz0 + fz * dist,
+            0, 0, 0, col[0], col[1], col[2], 0.36, 0.2, 0
+          );
+        }
+        if (!isClient) {
+          if (hitP >= 0 && dmg > 0) {
+            this.pHitFlash[hitP] = 0.2;
+            this.pLastAttacker[hitP] = slot;
+            this.pLastHitTime[hitP] = this.simTime;
+            this.pHp[hitP] -= dmg;
+            if (this.pHp[hitP] <= 0) this.killPlayer(hitP, slot, cb);
+          } else if (def.blastRadius > 0 && bHit) {
+            this.triggerExplosion(bHit.hx, bHit.hy, bHit.hz, clamp(def.blastRadius, 2, 24), slot, cb);
+          }
+        }
+        cb?.onSfx?.(sfxId, mx0, my0, mz0, slot);
+      } else if (def.kind === 'utility') {
+        cb?.onSfx?.(sfxId, px, py + 2.6, pz, slot);
+        for (let p = 0; p < 10; p++) {
+          const a = (p / 10) * Math.PI * 2;
+          this.spawnParticle(px + Math.cos(a) * 1.5, py + 2.6, pz + Math.sin(a) * 1.5, Math.cos(a) * 4, 4, Math.sin(a) * 4, col[0], col[1], col[2], 0.36, 0.45, 0);
+        }
+        if (!isClient && dmg > 0) {
+          this.pHp[slot] = Math.min(this.pMaxHp[slot], this.pHp[slot] + dmg);
+        }
+      } else {
+        // projectile or explosive
+        const spd = clamp(def.speed, 10, 140);
+        const sx = px + fx * 2.0, sy = py + 3.0 + fy * 1.1, sz = pz + fz * 2.0;
+        const vx = fx * spd, vy = fy * spd + (def.gravityScale > 0 ? 4.0 * def.gravityScale : 0), vz = fz * spd;
+        const pType = def.kind === 'explosive' ? PROJ_ROCKET : PROJ_PELLET;
+        const life = clamp(def.range / Math.max(10, spd), 0.5, 6.0);
+        if (isClient) {
+          cb?.onLocalProjectilePred?.(pType, slot, sx, sy, sz, vx, vy, vz, life);
+        } else {
+          const pi = this.spawnProjectile(pType, slot, sx, sy, sz, vx, vy, vz, life);
+          this.prDamage[pi] = dmg;
+          this.prGravity[pi] = clamp(def.gravityScale, 0, 2);
+          this.prBlastRadius[pi] = def.kind === 'explosive' ? clamp(def.blastRadius, 2, 24) : 0;
+          this.prColorIdx[pi] = def.colorIdx + 1;
+        }
+        cb?.onSfx?.(sfxId, px, py + 2.8, pz, slot);
+      }
+      cb?.onCustomToolUse?.(slot, def.name, def.scriptEvent);
     }
   }
 }
@@ -1938,21 +2142,14 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     return;
   }
 
-  // Tool use / lunge
-  if (btns & BTN_LUNGE) {
-    world.usePlayerTool(i, true, cb, isClient);
-  } else if (btns & BTN_USE) {
-    world.usePlayerTool(i, false, cb, isClient);
-  }
-
   const mx = world.inMoveX[i];
   const mz = world.inMoveZ[i];
   const inputLen = Math.hypot(mx, mz);
   const normX = inputLen > 1 ? mx / inputLen : mx;
   const normZ = inputLen > 1 ? mz / inputLen : mz;
 
-  // Update player facing yaw
-  if (btns & BTN_SHIFTLOCK) {
+  // Update player facing yaw & pitch BEFORE tool firing so aiming/shooting is exact on the same tick!
+  if (btns & (BTN_SHIFTLOCK | BTN_AIM | BTN_USE | BTN_LUNGE)) {
     world.pYaw[i] = world.inYaw[i];
   } else if (inputLen > 0.08) {
     const targetYaw = Math.atan2(normX, normZ);
@@ -1961,6 +2158,13 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     world.pYaw[i] += diff * Math.min(1, dt * 16);
   }
   world.pPitch[i] = world.inPitch[i];
+
+  // Tool use / lunge
+  if (btns & BTN_LUNGE) {
+    world.usePlayerTool(i, true, cb, isClient);
+  } else if (btns & BTN_USE) {
+    world.usePlayerTool(i, false, cb, isClient);
+  }
 
   if (world.pDebrisHitCooldown[i] > 0) {
     world.pDebrisHitCooldown[i] = Math.max(0, world.pDebrisHitCooldown[i] - dt);
@@ -2684,8 +2888,10 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
       continue;
     }
 
-    // Gravity for ballistic projectiles
-    if (type === PROJ_PELLET || type === PROJ_BOMB || type === PROJ_SNOWBALL) {
+    // Gravity for ballistic / custom projectiles
+    if (world.prGravity[i] >= 0) {
+      world.prVelY[i] -= GRAVITY * world.prGravity[i] * dt;
+    } else if (type === PROJ_PELLET || type === PROJ_BOMB || type === PROJ_SNOWBALL) {
       world.prVelY[i] -= GRAVITY * (type === PROJ_BOMB ? 0.7 : 0.45) * dt;
     } else if (type === PROJ_METEOR) {
       world.prVelY[i] -= 18 * dt;
@@ -2750,7 +2956,9 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
         continue;
       }
       if (type === PROJ_ROCKET || type === PROJ_METEOR || type === PROJ_LAVA) {
-        const rad = type === PROJ_METEOR ? 9.0 : type === PROJ_LAVA ? 7.5 : 8.0;
+        const rad = world.prBlastRadius[i] > 0
+          ? world.prBlastRadius[i]
+          : (type === PROJ_METEOR ? 9.0 : type === PROJ_LAVA ? 7.5 : 8.0);
         world.triggerExplosion(nx, ny, nz, rad, owner, cb);
       } else if (type === PROJ_SNOWBALL) {
         if (hitBrick >= 0 && (world.bFlags[hitBrick] & BF_SPLEEF)) {
@@ -2767,8 +2975,9 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
           world.pHitFlash[hitPlayer] = 0.14;
           world.pLastAttacker[hitPlayer] = owner;
           world.pLastHitTime[hitPlayer] = world.simTime;
-          if (world.mode !== MODE_HUB) {
-            world.pHp[hitPlayer] -= 18;
+          if (world.mode !== MODE_HUB || world.standalonePlace) {
+            const dmg = world.prDamage[i] > 0 ? world.prDamage[i] : 18;
+            world.pHp[hitPlayer] -= dmg;
             if (world.pHp[hitPlayer] <= 0) world.killPlayer(hitPlayer, owner, cb);
           }
         } else if (hitBrick >= 0 && (world.bFlags[hitBrick] & BF_DESTRUCTIBLE)) {

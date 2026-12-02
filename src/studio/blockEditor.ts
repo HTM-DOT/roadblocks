@@ -27,6 +27,7 @@ export class VisualBlockEditor {
   private activeCategory: BlockCategory = 'events';
   private activeStackIdx = 0;
   private dragOp: string | null = null;
+  private armedSocket: { node: BlockNode; fieldName: string; boolOnly: boolean } | null = null;
 
   constructor(host: HTMLElement, cb: BlockEditorCallbacks) {
     this.host = host;
@@ -54,6 +55,16 @@ export class VisualBlockEditor {
   private addBlockToCurrent(op: string, targetList?: BlockNode[]): void {
     const spec = BLOCK_SPEC_MAP[op];
     if (!spec) return;
+    if (spec.shape === 'reporter' || spec.shape === 'boolean') {
+      if (this.armedSocket) {
+        if (this.armedSocket.boolOnly && spec.shape !== 'boolean') return;
+        if (!this.armedSocket.node.inputs) this.armedSocket.node.inputs = {};
+        this.armedSocket.node.inputs[this.armedSocket.fieldName] = makeBlock(op);
+        this.armedSocket = null;
+        this.commit(this.getScripts());
+      }
+      return;
+    }
     const scripts = this.getScripts();
     let sc = this.getActiveScript();
     if (!sc) {
@@ -223,17 +234,22 @@ export class VisualBlockEditor {
     palHint.className = 'rb-muted';
     palHint.style.fontSize = '10px';
     palHint.style.marginBottom = '4px';
-    palHint.textContent = 'Click or drag blocks into workspace';
+    const hasExpr = this.activeCategory === 'sensing' || this.activeCategory === 'operators' || this.activeCategory === 'variables';
+    palHint.textContent = hasExpr
+      ? 'Drag Sensing/Operator pills onto any block socket (or click a socket + first)'
+      : 'Click or drag blocks into workspace';
     paletteCol.appendChild(palHint);
 
-    const specs = BLOCK_SPECS.filter((s) => s.category === this.activeCategory && (s.shape === 'hat' || s.shape === 'stack' || s.shape === 'c-block' || s.shape === 'c-else'));
+    const specs = BLOCK_SPECS.filter((s) => s.category === this.activeCategory);
     for (const spec of specs) {
       const chip = document.createElement('div');
       chip.className = `rb-block-pill rb-shape-${spec.shape}`;
       chip.style.background = activeCatMeta.color;
       chip.draggable = true;
       chip.textContent = spec.label;
-      chip.title = 'Click to add or drag into a script stack';
+      chip.title = (spec.shape === 'reporter' || spec.shape === 'boolean')
+        ? 'Drag onto any block socket (or click + in a socket to plug)'
+        : 'Click to add or drag into a script stack';
       chip.ondragstart = (e) => {
         this.dragOp = spec.op;
         e.dataTransfer?.setData('text/plain', spec.op);
@@ -357,63 +373,7 @@ export class VisualBlockEditor {
 
     if (spec) {
       for (const f of spec.fields) {
-        if (!node.fields) node.fields = {};
-        const curVal = node.fields[f.name] ?? f.default;
-        if (f.kind === 'color') {
-          const sel = document.createElement('select');
-          sel.className = 'rb-block-input';
-          sel.title = f.label || f.name;
-          BRICK_PALETTE.forEach((p, ci) => {
-            const opt = document.createElement('option');
-            opt.value = String(ci);
-            opt.textContent = p.name;
-            if (Number(curVal) === ci) opt.selected = true;
-            sel.appendChild(opt);
-          });
-          sel.onchange = () => { node.fields[f.name] = Number(sel.value); this.commit(allScripts); };
-          header.appendChild(sel);
-        } else if (f.kind === 'select' && f.options) {
-          const sel = document.createElement('select');
-          sel.className = 'rb-block-input';
-          sel.title = f.label || f.name;
-          for (const optVal of f.options) {
-            const opt = document.createElement('option');
-            opt.value = optVal;
-            opt.textContent = optVal;
-            if (String(curVal) === optVal) opt.selected = true;
-            sel.appendChild(opt);
-          }
-          sel.onchange = () => { node.fields[f.name] = sel.value; this.commit(allScripts); };
-          header.appendChild(sel);
-        } else if (f.kind === 'bool') {
-          const sel = document.createElement('select');
-          sel.className = 'rb-block-input';
-          for (const bVal of ['true', 'false']) {
-            const opt = document.createElement('option');
-            opt.value = bVal;
-            opt.textContent = bVal === 'true' ? 'True' : 'False';
-            if (String(curVal) === bVal) opt.selected = true;
-            sel.appendChild(opt);
-          }
-          sel.onchange = () => { node.fields[f.name] = sel.value === 'true'; this.commit(allScripts); };
-          header.appendChild(sel);
-        } else {
-          const el = document.createElement('input');
-          el.className = 'rb-block-input';
-          el.type = f.kind === 'number' ? 'number' : 'text';
-          el.title = f.label || f.name;
-          el.placeholder = f.label || f.name;
-          el.value = String(curVal ?? '');
-          el.style.width = f.kind === 'number' ? '56px' : '96px';
-          if (f.name === 'tag' && brickTags.length > 0) {
-            el.setAttribute('list', 'rb-brick-tags-datalist');
-          }
-          el.onchange = () => {
-            node.fields[f.name] = f.kind === 'number' ? Number(el.value) : el.value;
-            this.commit(allScripts);
-          };
-          header.appendChild(el);
-        }
+        header.appendChild(this.renderFieldOrSocket(node, f, allScripts, brickTags));
       }
     }
 
@@ -519,6 +479,189 @@ export class VisualBlockEditor {
     }
 
     return wrap;
+  }
+
+  private renderFieldOrSocket(
+    node: BlockNode,
+    f: BlockSpec['fields'][number],
+    allScripts: BlockScriptDoc[],
+    brickTags: string[]
+  ): HTMLElement {
+    if (!node.fields) node.fields = {};
+    if (!node.inputs) node.inputs = {};
+    const plugged = f.socket ? node.inputs[f.name] : null;
+    if (f.socket && plugged) {
+      const slot = document.createElement('span');
+      slot.className = `rb-block-socket is-filled${f.kind === 'bool' ? ' rb-socket-bool' : ''}`;
+      slot.ondragover = (e) => { e.preventDefault(); e.stopPropagation(); slot.classList.add('drag-over'); };
+      slot.ondragleave = () => slot.classList.remove('drag-over');
+      slot.ondrop = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        slot.classList.remove('drag-over');
+        const op = e.dataTransfer?.getData('text/plain') || this.dragOp;
+        this.dragOp = null;
+        const droppedSpec = op ? BLOCK_SPEC_MAP[op] : undefined;
+        if (!droppedSpec || (droppedSpec.shape !== 'reporter' && droppedSpec.shape !== 'boolean')) return;
+        if (f.kind === 'bool' && droppedSpec.shape !== 'boolean') return;
+        node.inputs![f.name] = makeBlock(op!);
+        this.commit(allScripts);
+      };
+      slot.appendChild(
+        this.renderReporterPill(
+          plugged,
+          () => {
+            delete node.inputs![f.name];
+            this.commit(allScripts);
+          },
+          allScripts,
+          brickTags
+        )
+      );
+      return slot;
+    }
+
+    const curVal = node.fields[f.name] ?? f.default;
+    let ctrl: HTMLElement;
+    if (f.kind === 'color') {
+      const sel = document.createElement('select');
+      sel.className = 'rb-block-input';
+      sel.title = f.label || f.name;
+      BRICK_PALETTE.forEach((p, ci) => {
+        const opt = document.createElement('option');
+        opt.value = String(ci);
+        opt.textContent = p.name;
+        if (Number(curVal) === ci) opt.selected = true;
+        sel.appendChild(opt);
+      });
+      sel.onchange = () => { node.fields[f.name] = Number(sel.value); this.commit(allScripts); };
+      ctrl = sel;
+    } else if (f.kind === 'select' && f.options) {
+      const sel = document.createElement('select');
+      sel.className = 'rb-block-input';
+      sel.title = f.label || f.name;
+      for (const optVal of f.options) {
+        const opt = document.createElement('option');
+        opt.value = optVal;
+        opt.textContent = optVal;
+        if (String(curVal) === optVal) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      sel.onchange = () => { node.fields[f.name] = sel.value; this.commit(allScripts); };
+      ctrl = sel;
+    } else if (f.kind === 'bool') {
+      const sel = document.createElement('select');
+      sel.className = 'rb-block-input';
+      for (const bVal of ['true', 'false']) {
+        const opt = document.createElement('option');
+        opt.value = bVal;
+        opt.textContent = bVal === 'true' ? 'True' : 'False';
+        if (String(curVal) === bVal) opt.selected = true;
+        sel.appendChild(opt);
+      }
+      sel.onchange = () => { node.fields[f.name] = sel.value === 'true'; this.commit(allScripts); };
+      ctrl = sel;
+    } else {
+      const el = document.createElement('input');
+      el.className = 'rb-block-input';
+      el.type = f.kind === 'number' ? 'number' : 'text';
+      el.title = f.label || f.name;
+      el.placeholder = f.label || f.name;
+      el.value = String(curVal ?? '');
+      el.style.width = f.kind === 'number' ? '52px' : '88px';
+      if (f.name === 'tag' && brickTags.length > 0) {
+        el.setAttribute('list', 'rb-brick-tags-datalist');
+      }
+      el.onchange = () => {
+        node.fields[f.name] = f.kind === 'number' ? Number(el.value) : el.value;
+        this.commit(allScripts);
+      };
+      ctrl = el;
+    }
+
+    if (!f.socket) return ctrl;
+
+    const sock = document.createElement('span');
+    sock.className = `rb-block-socket${f.kind === 'bool' ? ' rb-socket-bool' : ''}`;
+    sock.onclick = (e) => {
+      if (e.target === sock) {
+        this.armedSocket = { node, fieldName: f.name, boolOnly: f.kind === 'bool' };
+      }
+    };
+    sock.ondragover = (e) => { e.preventDefault(); e.stopPropagation(); sock.classList.add('drag-over'); };
+    sock.ondragleave = () => sock.classList.remove('drag-over');
+    sock.ondrop = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      sock.classList.remove('drag-over');
+      const op = e.dataTransfer?.getData('text/plain') || this.dragOp;
+      this.dragOp = null;
+      const droppedSpec = op ? BLOCK_SPEC_MAP[op] : undefined;
+      if (!droppedSpec || (droppedSpec.shape !== 'reporter' && droppedSpec.shape !== 'boolean')) return;
+      if (f.kind === 'bool' && droppedSpec.shape !== 'boolean') return;
+      node.inputs![f.name] = makeBlock(op!);
+      this.commit(allScripts);
+    };
+
+    const pick = document.createElement('select');
+    pick.className = 'rb-socket-pick';
+    pick.title = 'Plug Sensing / Operator / Variable block';
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent = '+';
+    pick.appendChild(placeholder);
+    for (const s of BLOCK_SPECS) {
+      if (s.shape !== 'reporter' && s.shape !== 'boolean') continue;
+      if (f.kind === 'bool' && s.shape !== 'boolean') continue;
+      const opt = document.createElement('option');
+      opt.value = s.op;
+      opt.textContent = `[${s.category[0].toUpperCase()}] ${s.label}`;
+      pick.appendChild(opt);
+    }
+    pick.onchange = () => {
+      if (!pick.value) return;
+      node.inputs![f.name] = makeBlock(pick.value);
+      this.commit(allScripts);
+    };
+
+    sock.append(ctrl, pick);
+    return sock;
+  }
+
+  private renderReporterPill(
+    exprNode: BlockNode,
+    onUnplug: () => void,
+    allScripts: BlockScriptDoc[],
+    brickTags: string[]
+  ): HTMLElement {
+    const spec = BLOCK_SPEC_MAP[exprNode.op];
+    const cat = BLOCK_CATEGORIES.find((c) => c.id === (spec?.category || 'sensing'))!;
+    const pill = document.createElement('span');
+    pill.className = `rb-reporter-pill rb-shape-${spec?.shape || 'reporter'}`;
+    pill.style.background = cat.color;
+
+    const lbl = document.createElement('span');
+    lbl.className = 'rb-reporter-lbl';
+    lbl.textContent = spec?.label || exprNode.op;
+    pill.appendChild(lbl);
+
+    if (spec) {
+      for (const f of spec.fields) {
+        pill.appendChild(this.renderFieldOrSocket(exprNode, f, allScripts, brickTags));
+      }
+    }
+
+    const x = document.createElement('button');
+    x.type = 'button';
+    x.className = 'rb-block-act';
+    x.textContent = '×';
+    x.title = 'Unplug block';
+    x.onclick = (e) => {
+      e.stopPropagation();
+      onUnplug();
+    };
+    pill.appendChild(x);
+    return pill;
   }
 
   private esc(s: string): string {

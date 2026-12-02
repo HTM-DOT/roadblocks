@@ -30,6 +30,25 @@ export interface SerializedBrick {
   friction?: number;
   restitution?: number;
   prompt?: string; // ProximityPrompt [E] label
+  clickDist?: number; // ClickDetector max activation distance (studs)
+}
+
+export interface CustomToolDef {
+  id: string;
+  name: string;
+  kind: 'melee' | 'projectile' | 'explosive' | 'beam' | 'utility';
+  shape: 'sword' | 'blaster' | 'staff' | 'hammer' | 'wand' | 'launcher';
+  colorIdx: number;
+  accentColorIdx: number;
+  damage: number;
+  cooldown: number;
+  speed: number;
+  range: number;
+  blastRadius: number;
+  gravityScale: number;
+  sfx: 'Slash' | 'Lunge' | 'Rocket' | 'Slingshot' | 'Chime' | 'Interact';
+  giveByDefault?: boolean;
+  scriptEvent?: string;
 }
 
 export interface JointDef {
@@ -64,7 +83,7 @@ export interface PackedPlaceBricks {
   tags: string[];
   prompts?: string[];
   rows: PackedBrickTuple[];
-  phys?: Record<number, { a?: boolean; q?: [number, number, number, number]; d?: number; f?: number; r?: number }>;
+  phys?: Record<number, { a?: boolean; q?: [number, number, number, number]; d?: number; f?: number; r?: number; cd?: number }>;
 }
 
 export interface StudioCameraPose {
@@ -156,6 +175,7 @@ export interface PublishedPlaceRecord {
   bricks?: SerializedBrick[]; // legacy compatibility when small
   scripts?: BlockScriptDoc[];
   customSfx?: CustomSfxAsset[];
+  customTools?: CustomToolDef[];
   joints?: JointDef[];
   killPlaneY?: number;
   copyLocked?: boolean; // default true: prevents other users from opening/copying in Studio or viewing server scripts
@@ -351,7 +371,7 @@ export function packBricks(bricks: readonly SerializedBrick[]): PackedPlaceBrick
   const promptMap = new Map<string, number>();
   const prompts: string[] = [];
   const rows: PackedBrickTuple[] = new Array(bricks.length);
-  const phys: Record<number, { a?: boolean; q?: [number, number, number, number]; d?: number; f?: number; r?: number }> = {};
+  const phys: Record<number, { a?: boolean; q?: [number, number, number, number]; d?: number; f?: number; r?: number; cd?: number }> = {};
   let hasPhys = false;
   for (let i = 0; i < bricks.length; i++) {
     const b = bricks[i];
@@ -396,14 +416,15 @@ export function packBricks(bricks: readonly SerializedBrick[]): PackedPlaceBrick
       row.push(shape, rotY, promptIdx);
     }
     rows[i] = row;
-    if (b.anchored === false || b.quat || b.density !== undefined || b.friction !== undefined || b.restitution !== undefined) {
+    if (b.anchored === false || b.quat || b.density !== undefined || b.friction !== undefined || b.restitution !== undefined || b.clickDist !== undefined) {
       hasPhys = true;
-      const entry: { a?: boolean; q?: [number, number, number, number]; d?: number; f?: number; r?: number } = {};
+      const entry: { a?: boolean; q?: [number, number, number, number]; d?: number; f?: number; r?: number; cd?: number } = {};
       if (b.anchored === false) entry.a = false;
       if (b.quat) entry.q = b.quat;
       if (b.density !== undefined) entry.d = b.density;
       if (b.friction !== undefined) entry.f = b.friction;
       if (b.restitution !== undefined) entry.r = b.restitution;
+      if (b.clickDist !== undefined) entry.cd = b.clickDist;
       phys[i] = entry;
     }
   }
@@ -444,6 +465,7 @@ export function unpackBricks(packed: PackedPlaceBricks | undefined, fallback?: S
       density: pm?.d,
       friction: pm?.f,
       restitution: pm?.r,
+      clickDist: pm?.cd,
     };
   }
   return out;
