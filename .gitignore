@@ -11,3 +11,4 @@ coverage/
 dist-server/
 data/
 server/inline-html.ts
+.claude/settings.local.json

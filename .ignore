@@ -1,0 +1,6 @@
+# Skipped by ripgrep / Claude Code searches (still tracked by git). Generated or bulky files only.
+server/inline-html.ts
+dist/
+dist-server/
+data/
+package-lock.json

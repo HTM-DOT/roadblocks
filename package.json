@@ -14,7 +14,8 @@
     "start": "node dist-server/index.mjs",
     "dev:server": "tsx server/index.ts",
     "build:inline": "node scripts/deploy-neon.mjs --no-deploy",
-    "deploy:neon": "node scripts/deploy-neon.mjs"
+    "deploy:neon": "node scripts/deploy-neon.mjs",
+    "test": "tsx --test src/engine/physics.test.ts src/engine/netcode.test.ts src/engine/physicsBackend.test.ts src/studio/sfxSynth.test.ts"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.21.0",
