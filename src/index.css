@@ -60,6 +60,42 @@
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 2px 6px rgba(0, 0, 0, 0.25);
 }
 
+/* Portal footer: navy band mirroring the topbar, centered link row */
+.rbx-footer {
+  background: linear-gradient(180deg, #134a8a 0%, var(--color-rb-navy) 100%);
+  border-top: 2px solid #09264a;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  color: #c7d6ea;
+  font-size: 11px;
+  text-align: center;
+  padding: 14px 16px 16px;
+}
+.rbx-footer-links {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 6px;
+  margin-bottom: 8px;
+}
+.rbx-footer-link {
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 6px;
+  text-shadow: 0 1px 0 rgba(0, 0, 0, 0.35);
+}
+.rbx-footer-link:hover { background: rgba(255, 255, 255, 0.14); text-decoration: underline; }
+.rbx-footer-link:focus-visible { outline: 2px solid var(--color-rb-tix); outline-offset: 1px; }
+.rbx-footer-meta { line-height: 1.6; }
+.rbx-footer-meta strong { color: #fff; }
+#portal-shell:has(.rbx-topbar-offline) .rbx-footer {
+  background: linear-gradient(180deg, #262d38 0%, #1d232c 100%);
+  border-top-color: #11151b;
+  color: #c3cad4;
+}
+#portal-shell:has(.rbx-topbar-offline) .rbx-footer-link:focus-visible { outline-color: #f59e0b; }
+
 /* Offline Sandbox Mode Navbar (Charcoal Slate + Amber Top Accent) */
 .rbx-topbar-offline {
   background: linear-gradient(180deg, #343d4b 0%, #262d38 55%, #1d232c 100%);
@@ -676,6 +712,8 @@
 .rb-chip { padding: 4px 11px; border-radius: 999px; border: 1px solid var(--color-rb-border); background: var(--color-rb-surface); color: var(--color-rb-text-2); font-size: 12px; font-weight: 700; cursor: pointer; }
 .rb-chip:hover { background: var(--color-rb-surface-2); color: var(--color-rb-text); }
 .rb-chip-active, .rb-chip-active:hover { background: var(--color-rb-blue); border-color: #0e4682; color: #ffffff; }
+/* Inline icons sit on the text baseline (Tailwind preflight makes svg display:block). */
+.rb-icon { display: inline-block; vertical-align: -0.2em; flex-shrink: 0; overflow: visible; }
 
 /* ---------- Cartoon pass (classic-Roblox, toy-like): chunky borders, rounder corners, glossy top + bottom lip ---------- */
 .rbx-btn-play, .rbx-btn-blue, .rb-btn-blue, .rbx-btn-amber, .rbx-btn-red, .rbx-btn-grey { border-width: 2px; border-radius: 6px; }

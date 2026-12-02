@@ -216,11 +216,13 @@ export class BloxPortalApp {
         <header id="portal-topbar" class="rbx-topbar sticky top-0 z-30"></header>
         <div id="portal-cold-banner" class="hidden bg-[#1e5ba8] text-white text-xs border-b border-[#0d3466] px-4 py-1.5"></div>
         <main id="portal-main" class="flex-1 w-full max-w-[1180px] mx-auto px-4 py-5"></main>
-        <footer class="border-t border-[#c4ccd6] bg-[#d8dde4] text-[#515e70] text-[11px] py-3 px-4 mt-8">
-          <div class="max-w-[1180px] mx-auto flex flex-wrap items-center justify-between gap-2">
-            <span><strong>ROADBLOCKS</strong> · Official Places · Catalog · 3D Studio &amp; Visual Block Scripting</span>
-            <span>Official Accounts: <strong>Roadblocks</strong> · <strong>Klautthe</strong> · <strong>Jemni</strong></span>
-          </div>
+        <footer id="portal-footer" class="rbx-footer mt-8">
+          <nav class="rbx-footer-links" aria-label="Footer">
+            ${(['games', 'catalog', 'create', 'avatar', 'leaderboards'] as const).map((p) =>
+              `<button type="button" data-foot-nav="${p}" class="rbx-footer-link">${{ games: 'Games', catalog: 'Catalog', create: 'Create', avatar: 'Avatar', leaderboards: 'Leaderboards' }[p]}</button>`).join('')}
+          </nav>
+          <p class="rbx-footer-meta">Official accounts: <strong>Roadblocks</strong>, <strong>Klautthe</strong> and <strong>Jemni</strong></p>
+          <p class="rbx-footer-meta">ROADBLOCKS · classic bricks, 3D Studio and visual block scripting</p>
         </footer>
         <div id="portal-modal-host"></div>
         <div id="portal-toast" class="fixed bottom-5 right-5 z-50 bg-[#1a222d] text-white border border-[#5bb6ff] rounded px-4 py-2.5 text-xs font-bold shadow-xl hidden"></div>
@@ -231,6 +233,8 @@ export class BloxPortalApp {
     this.mainEl = this.root.querySelector('#portal-main') as HTMLElement;
     this.modalHostEl = this.root.querySelector('#portal-modal-host') as HTMLElement;
     this.toastEl = this.root.querySelector('#portal-toast') as HTMLElement;
+    this.root.querySelectorAll<HTMLButtonElement>('[data-foot-nav]').forEach((b) =>
+      b.addEventListener('click', () => { this.navigate(b.dataset.footNav as PortalPage); window.scrollTo(0, 0); }));
   }
 
   private showToast(msg: string): void {
@@ -1115,7 +1119,7 @@ export class BloxPortalApp {
           <div class="pt-1.5 border-t border-[#e5e9ef] space-y-1">
             <div class="flex items-center justify-between text-[11px] font-bold">
               <span class="${activePlayers > 0 ? 'text-[#1c822f]' : 'text-[#556375]'}">${activePlayers > 0 ? `${activePlayers} Playing` : '0 Playing'}</span>
-              <span class="tabular-nums text-[#556375]">${pct === null ? 'No ratings yet' : `${pct}% ${uiIcon('thumbUp', 'w-3.5 h-3.5')}`}</span>
+              <span class="tabular-nums text-[#556375] inline-flex items-center gap-1 whitespace-nowrap">${pct === null ? 'No ratings yet' : `${pct}% ${uiIcon('thumbUp', 'w-3.5 h-3.5')}`}</span>
             </div>
             ${pct === null
               ? `<div class="h-1.5 bg-[#cbd5e1] rounded-full overflow-hidden"></div>`
@@ -1150,7 +1154,7 @@ export class BloxPortalApp {
           <div class="pt-1.5 border-t border-[#e5e9ef] space-y-1">
             <div class="flex items-center justify-between text-[11px] font-bold">
               <span class="${activePlayers > 0 ? 'text-[#1c822f]' : 'text-[#556375]'}">${activePlayers > 0 ? `${activePlayers} Playing` : `${p.brickCount.toLocaleString()} Bricks`}</span>
-              <span class="tabular-nums text-[#556375]">${pct === null ? 'No ratings yet' : `${pct}% ${uiIcon('thumbUp', 'w-3.5 h-3.5')}`}</span>
+              <span class="tabular-nums text-[#556375] inline-flex items-center gap-1 whitespace-nowrap">${pct === null ? 'No ratings yet' : `${pct}% ${uiIcon('thumbUp', 'w-3.5 h-3.5')}`}</span>
             </div>
             ${pct === null
               ? `<div class="h-1.5 bg-[#cbd5e1] rounded-full overflow-hidden"></div>`

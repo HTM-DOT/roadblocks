@@ -60,7 +60,7 @@ export function renderDailyQuestsCardHtml(quests: DailyQuestState, streak: numbe
       <div class="rbx-panel-header px-3 py-1.5 flex items-center justify-between gap-1.5 text-xs">
         <span>Daily Quests</span>
         <div class="flex items-center gap-1.5">
-          <span class="px-1.5 py-0.5 rounded-full bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] text-rb-sm font-extrabold">
+          <span class="px-1.5 py-0.5 rounded-full bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] text-rb-sm font-extrabold inline-flex items-center gap-1 whitespace-nowrap">
             ${uiIcon('flame', 'w-3.5 h-3.5')} Day ${streak}
           </span>
           <button id="home-open-trade" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-rb-sm">
