@@ -216,6 +216,34 @@ test('mute skips scheduling', () => withEngine((engine) => {
   assert.equal(engine.playPatch(simplePatch()), 0);
 }));
 
+// --- Final review fixes ---
+
+test('ambient torn down while muted does not return in the next session', () => withEngine((engine) => {
+  engine.unlock();
+  engine.setAmbientLayer('rain', 0.2);
+  engine.setMuted(true);
+  engine.stopAll();
+  engine.setMuted(false);
+  assert.equal(engine['ambientNodes'].size, 0);
+}));
+
+test('ambient requested while muted starts on unmute', () => withEngine((engine) => {
+  engine.unlock();
+  engine.setMuted(true);
+  engine.setAmbientLayer('wind', 0.3);
+  engine.setMuted(false);
+  assert.ok(engine['ambientNodes'].has('wind'));
+}));
+
+test('back-to-back explosions share a cooldown', () => withEngine((engine, contexts) => {
+  engine.unlock();
+  engine.setListener(0, 0, 0, 0);
+  engine.playExplosion(1, 0, 0, 0);
+  const after1 = contexts[0].counts.createOscillator || 0;
+  engine.playExplosion(1, 0, 0, 0);
+  assert.equal(contexts[0].counts.createOscillator || 0, after1);
+}));
+
 // --- Task 4: CustomSfxPlayer on the shared engine ---
 
 function waveAsset() {
@@ -246,6 +274,32 @@ test('engine mute silences custom player', () => withEngine((engine) => {
   engine.setMuted(true);
   assert.equal(new CustomSfxPlayer(engine).playAsset(waveAsset()), 0);
 }));
+
+test('custom SFX on a suspended context are a no-op', () => withEngine((engine, contexts) => {
+  engine.unlock();
+  const ctx = contexts[0];
+  ctx.state = 'suspended';
+  ctx.resume = () => Promise.resolve(); // gesture-less resume never succeeds
+  const osc0 = ctx.counts.createOscillator || 0;
+  assert.equal(new CustomSfxPlayer(engine).playAsset(waveAsset()), 0);
+  assert.equal(ctx.counts.createOscillator || 0, osc0);
+}));
+
+test('finished in-game custom SFX release their nodes', async () => {
+  const fake = installFakeAudio();
+  try {
+    const engine = new SoundEngine();
+    engine.unlock();
+    const player = new CustomSfxPlayer(engine);
+    const a = waveAsset(); a.duration = 0.1;
+    assert.ok(player.playAsset(a, false) > 0);
+    assert.equal(player['activeNodes'].length, 1);
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(player['activeNodes'].length, 0);
+  } finally {
+    fake.restore();
+  }
+});
 
 // --- Task 5: toy kit ---
 

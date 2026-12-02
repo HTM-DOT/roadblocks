@@ -615,6 +615,8 @@ export class CustomSfxPlayer {
     if (this.engine.isMuted()) return 0;
     const ctx = this.ensureAudio();
     if (!ctx || !this.masterGain) return 0;
+    // Before a gesture the context stays suspended: drop, like built-in sounds, instead of queueing a burst.
+    if (ctx.state !== 'running') return 0;
     const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const key = asset.id || asset.name.toLowerCase();
     const prevMs = this.lastAssetPlayMs.get(key);
@@ -639,6 +641,13 @@ export class CustomSfxPlayer {
     // gain 0.5 keeps the loudness of the old hand-built wave graph
     const { end, voiceGain } = schedulePatch(ctx, this.masterGain, assetToPatch(asset), now, { gain: 0.5 }, res);
     this.activeNodes.push(voiceGain);
+    // In-game plays never call stop(): release the voice once it has finished.
+    setTimeout(() => {
+      const i = this.activeNodes.indexOf(voiceGain);
+      if (i < 0) return;
+      this.activeNodes.splice(i, 1);
+      voiceGain.disconnect();
+    }, Math.ceil((end - ctx.currentTime) * 1000) + 100);
     this.playStartCtxTime = now;
     this.playDuration = end - now;
     this.isPlayingFlag = true;

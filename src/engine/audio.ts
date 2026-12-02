@@ -199,6 +199,7 @@ export class SoundEngine {
     if (this.masterGain) {
       this.masterGain.gain.value = this.muted ? 0 : this.volume;
     }
+    if (!this.muted) this.reconcileAmbient();
   }
 
   public isMuted(): boolean {
@@ -211,6 +212,7 @@ export class SoundEngine {
     if (this.masterGain) {
       this.masterGain.gain.value = this.muted ? 0 : this.volume;
     }
+    if (!this.muted) this.reconcileAmbient();
   }
 
   public getVolume(): number {
@@ -298,7 +300,7 @@ export class SoundEngine {
   public playRocketLaunch(x?: number, y?: number, z?: number): void { this.playPreset('rocket', x, y, z, { maxDist: 110 }); }
   public playSlingshot(x?: number, y?: number, z?: number): void { this.playPreset('slingshot', x, y, z, { maxDist: 80 }); }
   public playExplosion(intensity = 1.0, x?: number, y?: number, z?: number): void {
-    this.playPreset('explosion', x, y, z, { maxDist: 165, gain: Math.min(1, intensity) });
+    this.playPreset('explosion', x, y, z, { maxDist: 165, gain: Math.min(1, intensity), key: 'explosion', cooldownMs: 40 });
   }
   public playBrickClatter(x?: number, y?: number, z?: number): void {
     this.playPreset('clatter', x, y, z, { maxDist: 85, key: 'clatter', cooldownMs: 50 });
@@ -330,7 +332,8 @@ export class SoundEngine {
     if (clamped <= 0.002) this.desiredAmbient.delete(kind);
     else this.desiredAmbient.set(kind, clamped);
 
-    const ctx = this.ready();
+    // Teardown must run even while muted, or a stopped layer survives into the next session.
+    const ctx = this.ctx;
     if (!ctx) return;
     const now = ctx.currentTime;
     let entry = this.ambientNodes.get(kind);
@@ -348,6 +351,7 @@ export class SoundEngine {
       }
       return;
     }
+    if (!this.ready()) return; // creation waits; reconcileAmbient replays desiredAmbient on unlock/unmute
 
     if (!entry) {
       const filter = ctx.createBiquadFilter();
