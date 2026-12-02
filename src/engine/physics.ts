@@ -77,6 +77,9 @@ export const TAG_OP_MOVE = 5;
 export const TAG_OP_POS = 6;
 export const TAG_OP_ANCHORED = 7;
 export const TAG_OP_KILL = 8;
+export const TAG_OP_MAT = 9;
+export const TAG_OP_SCALE = 10;
+export const TAG_OP_ROTATE = 11;
 
 // Brick geometric shapes
 export const SHAPE_BOX = 0;
@@ -1766,13 +1769,15 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
   const t = world.simTime;
   for (let i = 0; i < world.brickCount; i++) {
     if (!world.bActive[i]) {
-      // Vanishing platforms respawn after 2.6s
-      if (world.bFlags[i] & BF_VANISHING) {
+      // Vanishing platforms respawn after 2.6s (authoritative server/solo only)
+      if (!isClient && (world.bFlags[i] & BF_VANISHING)) {
         world.bTimer[i] -= dt;
         if (world.bTimer[i] <= 0) {
           world.setBrickActive(i, 1);
           world.bTimer[i] = 0;
         }
+      } else if (isClient) {
+        world.bTimer[i] = 0;
       }
       continue;
     }
@@ -1794,7 +1799,7 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
 
     if ((flags & (BF_VANISHING | BF_SPLEEF)) && world.bTimer[i] > 0) {
       world.bTimer[i] -= dt;
-      if (world.bTimer[i] <= 0) {
+      if (!isClient && world.bTimer[i] <= 0) {
         world.setBrickActive(i, 0);
         if (flags & BF_VANISHING) {
           world.bTimer[i] = 2.6; // respawn timer
@@ -1808,7 +1813,7 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
             world.bColR[i], world.bColG[i], world.bColB[i],
             MAT_STUDDED, 2.5
           );
-          if (!isClient) cb?.onSfx?.(SFX_TILE_DROP, world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
+          cb?.onSfx?.(SFX_TILE_DROP, world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
         }
       }
     }
@@ -2057,16 +2062,80 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
   const dxStep = world.pVelX[i] * dt;
   const dyStep = world.pVelY[i] * dt;
   const dzStep = world.pVelZ[i] * dt;
-  const qMinX = Math.min(px, px + dxStep) - PLAYER_HALF_W - 0.5;
-  const qMaxX = Math.max(px, px + dxStep) + PLAYER_HALF_W + 0.5;
-  const qMinY = Math.min(py, py + dyStep) - 0.5;
-  const qMaxY = Math.max(py, py + dyStep) + PLAYER_HEIGHT + 1.5;
-  const qMinZ = Math.min(pz, pz + dzStep) - PLAYER_HALF_W - 0.5;
-  const qMaxZ = Math.max(pz, pz + dzStep) + PLAYER_HALF_W + 0.5;
+  const qMinX = Math.min(px, px + dxStep) - PLAYER_HALF_W - 1.0;
+  const qMaxX = Math.max(px, px + dxStep) + PLAYER_HALF_W + 1.0;
+  const qMinY = Math.min(py, py + dyStep) - 1.0;
+  const qMaxY = Math.max(py, py + dyStep) + PLAYER_HEIGHT + 1.8;
+  const qMinZ = Math.min(pz, pz + dzStep) - PLAYER_HALF_W - 1.0;
+  const qMaxZ = Math.max(pz, pz + dzStep) + PLAYER_HALF_W + 1.0;
   const candCount = world.querySpatialAABB(qMinX, qMinY, qMinZ, qMaxX, qMaxY, qMaxZ);
   const cands = world.queryOut;
 
+  // 0. Pre-sweep 3-pass MTV depenetration so occluded/overlapping players exit along the shallowest axis
+  for (let pass = 0; pass < 3; pass++) {
+    let fixedOverlap = false;
+    for (let c = 0; c < candCount; c++) {
+      const b = cands[c];
+      if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID) || isRotatedDynamicBrick(world, b)) continue;
+      if (world.bShape[b] === SHAPE_WEDGE) continue;
+      if (!overlapPlayerBrick(px, py, pz, world, b)) continue;
+      fixedOverlap = true;
+      const whx = world.brickWorldHalfX(b);
+      const whz = world.brickWorldHalfZ(b);
+      const bx = world.bPosX[b];
+      const by = world.bPosY[b];
+      const bz = world.bPosZ[b];
+      const hy = world.bHalfY[b];
+      const penLeft = (px + PLAYER_HALF_W) - (bx - whx);
+      const penRight = (bx + whx) - (px - PLAYER_HALF_W);
+      const penX = Math.min(penLeft, penRight);
+      const penBack = (pz + PLAYER_HALF_W) - (bz - whz);
+      const penFront = (bz + whz) - (pz - PLAYER_HALF_W);
+      const penZ = Math.min(penBack, penFront);
+      const penUp = (by + hy) - py;
+      const penDown = (py + PLAYER_HEIGHT) - (by - hy);
+      const penY = Math.min(penUp, penDown);
+
+      if ((penUp <= 0.25 && penUp <= penDown) || (penY <= penX && penY <= penZ)) {
+        if (penUp <= penDown) {
+          py = by + hy + 0.002;
+          if (world.pVelY[i] < 0) world.pVelY[i] = 0;
+        } else {
+          py = by - hy - PLAYER_HEIGHT - 0.002;
+          if (world.pVelY[i] > 0) world.pVelY[i] = 0;
+        }
+      } else if (penX <= penZ) {
+        if (penLeft < penRight) {
+          px = bx - whx - PLAYER_HALF_W - 0.002;
+          if (world.pVelX[i] > 0) world.pVelX[i] = 0;
+        } else {
+          px = bx + whx + PLAYER_HALF_W + 0.002;
+          if (world.pVelX[i] < 0) world.pVelX[i] = 0;
+        }
+      } else {
+        if (penBack < penFront) {
+          pz = bz - whz - PLAYER_HALF_W - 0.002;
+          if (world.pVelZ[i] > 0) world.pVelZ[i] = 0;
+        } else {
+          pz = bz + whz + PLAYER_HALF_W + 0.002;
+          if (world.pVelZ[i] < 0) world.pVelZ[i] = 0;
+        }
+      }
+    }
+    if (!fixedOverlap) break;
+  }
+
+  const hasStepHeadroom = (tx: number, ty: number, tz: number, skipB: number): boolean => {
+    for (let k = 0; k < candCount; k++) {
+      const ob = cands[k];
+      if (ob === skipB || !world.bActive[ob] || !(world.bFlags[ob] & BF_SOLID) || isRotatedDynamicBrick(world, ob)) continue;
+      if (overlapPlayerBrick(tx, ty, tz, world, ob)) return false;
+    }
+    return true;
+  };
+
   // X Axis
+  const prevPx = px;
   px += dxStep;
   let stoodBrick = -1;
   for (let c = 0; c < candCount; c++) {
@@ -2084,7 +2153,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     if (topY <= py + 0.04) continue;
     const maxStep = isWedge ? 1.55 : 1.15;
     if (topY - py <= maxStep) {
-      if (world.pVelY[i] <= 4) {
+      if (world.pVelY[i] <= 4 && (isWedge || hasStepHeadroom(px, topY + 0.002, pz, b))) {
         py = topY + 0.002;
         if (isWedge) {
           world.pGrounded[i] = 1;
@@ -2098,18 +2167,43 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
       }
     }
     const whx = world.brickWorldHalfX(b);
-    const penLeft = (px + PLAYER_HALF_W) - (world.bPosX[b] - whx);
-    const penRight = (world.bPosX[b] + whx) - (px - PLAYER_HALF_W);
-    if (penLeft < penRight) {
-      px = world.bPosX[b] - whx - PLAYER_HALF_W - 0.002;
-      if (world.pVelX[i] > 0) world.pVelX[i] = 0;
-    } else {
-      px = world.bPosX[b] + whx + PLAYER_HALF_W + 0.002;
-      if (world.pVelX[i] < 0) world.pVelX[i] = 0;
+    const whz = world.brickWorldHalfZ(b);
+    const bx = world.bPosX[b];
+    const by = world.bPosY[b];
+    const bz = world.bPosZ[b];
+    const hy = world.bHalfY[b];
+    const penLeft = (px + PLAYER_HALF_W) - (bx - whx);
+    const penRight = (bx + whx) - (px - PLAYER_HALF_W);
+    const penX = Math.min(penLeft, penRight);
+    const penBack = (pz + PLAYER_HALF_W) - (bz - whz);
+    const penFront = (bz + whz) - (pz - PLAYER_HALF_W);
+    const penZ = Math.min(penBack, penFront);
+    const penUp = (by + hy) - py;
+    const penDown = (py + PLAYER_HEIGHT) - (by - hy);
+    const penY = Math.min(penUp, penDown);
+
+    const wasOutsideX = (prevPx + PLAYER_HALF_W <= bx - whx + 0.02) || (prevPx - PLAYER_HALF_W >= bx + whx - 0.02);
+    if (wasOutsideX) {
+      if (prevPx <= bx) {
+        px = bx - whx - PLAYER_HALF_W - 0.002;
+        if (world.pVelX[i] > 0) world.pVelX[i] = 0;
+      } else {
+        px = bx + whx + PLAYER_HALF_W + 0.002;
+        if (world.pVelX[i] < 0) world.pVelX[i] = 0;
+      }
+    } else if (penX <= penZ && penX <= penY) {
+      if (penLeft < penRight) {
+        px = bx - whx - PLAYER_HALF_W - 0.002;
+        if (world.pVelX[i] > 0) world.pVelX[i] = 0;
+      } else {
+        px = bx + whx + PLAYER_HALF_W + 0.002;
+        if (world.pVelX[i] < 0) world.pVelX[i] = 0;
+      }
     }
   }
 
   // Z Axis
+  const prevPz = pz;
   pz += dzStep;
   for (let c = 0; c < candCount; c++) {
     const b = cands[c];
@@ -2126,7 +2220,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     if (topY <= py + 0.04) continue;
     const maxStep = isWedge ? 1.55 : 1.15;
     if (topY - py <= maxStep) {
-      if (world.pVelY[i] <= 4) {
+      if (world.pVelY[i] <= 4 && (isWedge || hasStepHeadroom(px, topY + 0.002, pz, b))) {
         py = topY + 0.002;
         if (isWedge) {
           world.pGrounded[i] = 1;
@@ -2139,15 +2233,39 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
         continue;
       }
     }
+    const whx = world.brickWorldHalfX(b);
     const whz = world.brickWorldHalfZ(b);
-    const penBack = (pz + PLAYER_HALF_W) - (world.bPosZ[b] - whz);
-    const penFront = (world.bPosZ[b] + whz) - (pz - PLAYER_HALF_W);
-    if (penBack < penFront) {
-      pz = world.bPosZ[b] - whz - PLAYER_HALF_W - 0.002;
-      if (world.pVelZ[i] > 0) world.pVelZ[i] = 0;
-    } else {
-      pz = world.bPosZ[b] + whz + PLAYER_HALF_W + 0.002;
-      if (world.pVelZ[i] < 0) world.pVelZ[i] = 0;
+    const bx = world.bPosX[b];
+    const by = world.bPosY[b];
+    const bz = world.bPosZ[b];
+    const hy = world.bHalfY[b];
+    const penLeft = (px + PLAYER_HALF_W) - (bx - whx);
+    const penRight = (bx + whx) - (px - PLAYER_HALF_W);
+    const penX = Math.min(penLeft, penRight);
+    const penBack = (pz + PLAYER_HALF_W) - (bz - whz);
+    const penFront = (bz + whz) - (pz - PLAYER_HALF_W);
+    const penZ = Math.min(penBack, penFront);
+    const penUp = (by + hy) - py;
+    const penDown = (py + PLAYER_HEIGHT) - (by - hy);
+    const penY = Math.min(penUp, penDown);
+
+    const wasOutsideZ = (prevPz + PLAYER_HALF_W <= bz - whz + 0.02) || (prevPz - PLAYER_HALF_W >= bz + whz - 0.02);
+    if (wasOutsideZ) {
+      if (prevPz <= bz) {
+        pz = bz - whz - PLAYER_HALF_W - 0.002;
+        if (world.pVelZ[i] > 0) world.pVelZ[i] = 0;
+      } else {
+        pz = bz + whz + PLAYER_HALF_W + 0.002;
+        if (world.pVelZ[i] < 0) world.pVelZ[i] = 0;
+      }
+    } else if (penZ <= penX && penZ <= penY) {
+      if (penBack < penFront) {
+        pz = bz - whz - PLAYER_HALF_W - 0.002;
+        if (world.pVelZ[i] > 0) world.pVelZ[i] = 0;
+      } else {
+        pz = bz + whz + PLAYER_HALF_W + 0.002;
+        if (world.pVelZ[i] < 0) world.pVelZ[i] = 0;
+      }
     }
   }
 
@@ -2164,12 +2282,46 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     if (!(flags & BF_SOLID)) continue;
     if (!overlapPlayerBrick(px, py, pz, world, b)) continue;
     const isWedge = world.bShape[b] === SHAPE_WEDGE;
+    const bx = world.bPosX[b];
+    const by = world.bPosY[b];
+    const bz = world.bPosZ[b];
+    const hy = world.bHalfY[b];
+    const whx = world.brickWorldHalfX(b);
+    const whz = world.brickWorldHalfZ(b);
+    const penLeft = (px + PLAYER_HALF_W) - (bx - whx);
+    const penRight = (bx + whx) - (px - PLAYER_HALF_W);
+    const penX = Math.min(penLeft, penRight);
+    const penBack = (pz + PLAYER_HALF_W) - (bz - whz);
+    const penFront = (bz + whz) - (pz - PLAYER_HALF_W);
+    const penZ = Math.min(penBack, penFront);
+
     if (world.pVelY[i] <= 0) {
-      const surfY = isWedge ? getWedgeSurfaceY(world, b, px, pz) : world.bPosY[b] + world.bHalfY[b];
+      const surfY = isWedge ? getWedgeSurfaceY(world, b, px, pz) : by + hy;
+      const penUp = surfY - py;
       if (isWedge) {
         // Snap smoothly when walking DOWN a ramp (wasGrounded & didn't jump), or landing onto slope
         const downSnap = wasGrounded && py >= surfY - 0.12 && py - surfY <= 1.25;
         if (py > surfY + 0.004 && !downSnap) continue;
+      } else if (prevPy < surfY - 0.9 && !(penUp <= penX && penUp <= penZ)) {
+        // Side-wall occlusion while falling: resolve horizontally along min(penX, penZ) instead of roof-teleporting
+        if (penX <= penZ) {
+          if (penLeft < penRight) {
+            px = bx - whx - PLAYER_HALF_W - 0.002;
+            if (world.pVelX[i] > 0) world.pVelX[i] = 0;
+          } else {
+            px = bx + whx + PLAYER_HALF_W + 0.002;
+            if (world.pVelX[i] < 0) world.pVelX[i] = 0;
+          }
+        } else {
+          if (penBack < penFront) {
+            pz = bz - whz - PLAYER_HALF_W - 0.002;
+            if (world.pVelZ[i] > 0) world.pVelZ[i] = 0;
+          } else {
+            pz = bz + whz + PLAYER_HALF_W + 0.002;
+            if (world.pVelZ[i] < 0) world.pVelZ[i] = 0;
+          }
+        }
+        continue;
       }
       if (py < surfY + 0.004 || (isWedge && wasGrounded && py - surfY <= 1.25)) {
         py = surfY + 0.002;
@@ -2186,12 +2338,37 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
         }
       }
     } else {
+      const botY = by - hy;
       // Moving upward: for wedges, ONLY collide with flat bottom if head was actually below wedge bottom
       if (isWedge) {
-        const botY = world.bPosY[b] - world.bHalfY[b];
         if (prevPy + PLAYER_HEIGHT > botY + 0.08) continue;
+      } else {
+        const penDown = (py + PLAYER_HEIGHT) - botY;
+        if (prevPy + PLAYER_HEIGHT > botY + 0.9 && !(penDown <= penX && penDown <= penZ)) {
+          // Brushing a floor/ledge below while jumping upward: never teleport beneath the floor
+          if (py < by && Math.min(penX, penZ) < 1.5) {
+            if (penX <= penZ) {
+              if (penLeft < penRight) {
+                px = bx - whx - PLAYER_HALF_W - 0.002;
+                if (world.pVelX[i] > 0) world.pVelX[i] = 0;
+              } else {
+                px = bx + whx + PLAYER_HALF_W + 0.002;
+                if (world.pVelX[i] < 0) world.pVelX[i] = 0;
+              }
+            } else {
+              if (penBack < penFront) {
+                pz = bz - whz - PLAYER_HALF_W - 0.002;
+                if (world.pVelZ[i] > 0) world.pVelZ[i] = 0;
+              } else {
+                pz = bz + whz + PLAYER_HALF_W + 0.002;
+                if (world.pVelZ[i] < 0) world.pVelZ[i] = 0;
+              }
+            }
+          }
+          continue;
+        }
       }
-      py = world.bPosY[b] - world.bHalfY[b] - PLAYER_HEIGHT - 0.002;
+      py = botY - PLAYER_HEIGHT - 0.002;
       world.pVelY[i] = 0;
     }
   }

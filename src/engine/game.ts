@@ -1123,7 +1123,7 @@ export class BloxGameEngine {
   private updateCamera(dt: number): void {
     const aspect = (this.canvas.width || 1280) / Math.max(1, this.canvas.height || 720);
     const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
-    mat4Perspective(this.projMat, (65 * Math.PI) / 180, aspect, 0.35, 520.0, z01);
+    mat4Perspective(this.projMat, (65 * Math.PI) / 180, aspect, 0.4, 1800.0, z01);
 
     let ex = 0, ey = 16, ez = 36;
     let tx = 0, ty = 6, tz = 0;
@@ -1164,7 +1164,7 @@ export class BloxGameEngine {
       const dirZ = cosY * cosP;
 
       if (dist > 1.5) {
-        const steps = 6;
+        const steps = 16;
         for (let k = 1; k <= steps; k++) {
           const d = (dist * k) / steps;
           const cx = tx + dirX * d;

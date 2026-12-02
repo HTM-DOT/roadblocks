@@ -54,6 +54,9 @@ const ATMOSPHERE_OPT = ['day', 'sunset', 'night', 'storm', 'blizzard', 'volcano'
 const DISASTERS_OPT = ['None', 'Meteor Shower', 'Rising Acid', 'Tornado', 'Earthquake', 'Tsunami', 'Blizzard', 'Volcanic Eruption', 'Thunderstorm', 'Sandstorm', 'Inferno'];
 const TEAMS_OPT = ['Red', 'Blue', 'Yellow', 'Green'];
 const BOOL_OPT = ['True', 'False'];
+const MAT_OPT = ['Studded', 'Smooth', 'Neon', 'Truss', 'Spawn'];
+const AXIS_OPT = ['X', 'Y', 'Z'];
+const ROUND_OPT = ['round', 'floor', 'ceil', 'abs'];
 
 export const BLOCK_SPECS: readonly BlockSpec[] = [
   // --- EVENTS (Hat blocks) ---
@@ -83,6 +86,9 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   // --- WORLD & BRICKS ---
   { op: 'w_move_bricks',      category: 'world', shape: 'stack', label: 'Move Bricks', fields: [{ name: 'tag', kind: 'text', default: 'door' }, { name: 'dx', label: 'X', kind: 'number', default: 0, socket: true }, { name: 'dy', label: 'Y', kind: 'number', default: 4, socket: true }, { name: 'dz', label: 'Z', kind: 'number', default: 0, socket: true }] },
   { op: 'w_set_pos',          category: 'world', shape: 'stack', label: 'Set Bricks Pos', fields: [{ name: 'tag', kind: 'text', default: 'door' }, { name: 'x', label: 'X', kind: 'number', default: 0, socket: true }, { name: 'y', label: 'Y', kind: 'number', default: 4, socket: true }, { name: 'z', label: 'Z', kind: 'number', default: 0, socket: true }] },
+  { op: 'w_set_material',     category: 'world', shape: 'stack', label: 'Set Bricks Material', fields: [{ name: 'tag', kind: 'text', default: 'door' }, { name: 'mat', kind: 'select', default: 'Neon', options: MAT_OPT }] },
+  { op: 'w_scale_bricks',     category: 'world', shape: 'stack', label: 'Set Bricks Size', fields: [{ name: 'tag', kind: 'text', default: 'door' }, { name: 'sx', label: 'SX', kind: 'number', default: 4, socket: true }, { name: 'sy', label: 'SY', kind: 'number', default: 4, socket: true }, { name: 'sz', label: 'SZ', kind: 'number', default: 4, socket: true }] },
+  { op: 'w_rotate_bricks',    category: 'world', shape: 'stack', label: 'Rotate Bricks 90°', fields: [{ name: 'tag', kind: 'text', default: 'door' }, { name: 'turns', label: 'turns', kind: 'number', default: 1, socket: true }] },
   { op: 'w_set_color',        category: 'world', shape: 'stack', label: 'Set Bricks Color', fields: [{ name: 'tag', kind: 'text', default: 'door' }, { name: 'colorIdx', kind: 'color', default: 2 }] },
   { op: 'w_set_alpha',        category: 'world', shape: 'stack', label: 'Set Bricks Transparency', fields: [{ name: 'tag', kind: 'text', default: 'door' }, { name: 'alpha', label: '0..1', kind: 'number', default: 0.5, socket: true }] },
   { op: 'w_set_active',       category: 'world', shape: 'stack', label: 'Set Bricks Active', fields: [{ name: 'tag', kind: 'text', default: 'door' }, { name: 'val', kind: 'select', default: 'False', options: BOOL_OPT }] },
@@ -120,6 +126,8 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 's_player_name',      category: 'sensing', shape: 'reporter', label: 'Player Name', fields: [] },
   { op: 's_player_hp',        category: 'sensing', shape: 'reporter', label: 'Player HP', fields: [] },
   { op: 's_player_score',     category: 'sensing', shape: 'reporter', label: 'Player Score', fields: [] },
+  { op: 's_player_coord',     category: 'sensing', shape: 'reporter', label: 'Player Coord', fields: [{ name: 'axis', kind: 'select', default: 'Y', options: AXIS_OPT }] },
+  { op: 's_dist_to_tag',      category: 'sensing', shape: 'reporter', label: 'Distance to Brick', fields: [{ name: 'tag', kind: 'text', default: 'target' }] },
   { op: 's_player_alive',     category: 'sensing', shape: 'boolean',  label: 'Player Alive?', fields: [] },
   { op: 's_player_touching',  category: 'sensing', shape: 'boolean',  label: 'Player Touching', fields: [{ name: 'tag', kind: 'text', default: 'hill' }] },
   { op: 's_alive_count',      category: 'sensing', shape: 'reporter', label: 'Alive Players Count', fields: [] },
@@ -133,6 +141,8 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 'op_logic',           category: 'operators', shape: 'boolean',  label: 'Logic', fields: [{ name: 'a', kind: 'bool', default: true, socket: true }, { name: 'fn', kind: 'select', default: 'and', options: ['and', 'or'] }, { name: 'b', kind: 'bool', default: true, socket: true }] },
   { op: 'op_not',             category: 'operators', shape: 'boolean',  label: 'Not', fields: [{ name: 'a', kind: 'bool', default: false, socket: true }] },
   { op: 'op_join',            category: 'operators', shape: 'reporter', label: 'Join Text', fields: [{ name: 'a', kind: 'text', default: 'Score: ', socket: true }, { name: 'b', kind: 'text', default: '0', socket: true }] },
+  { op: 'op_round',           category: 'operators', shape: 'reporter', label: 'Math Fn', fields: [{ name: 'fn', kind: 'select', default: 'round', options: ROUND_OPT }, { name: 'a', kind: 'number', default: 3.7, socket: true }] },
+  { op: 'op_clamp',           category: 'operators', shape: 'reporter', label: 'Clamp', fields: [{ name: 'val', label: 'v', kind: 'number', default: 5, socket: true }, { name: 'min', label: 'min', kind: 'number', default: 0, socket: true }, { name: 'max', label: 'max', kind: 'number', default: 10, socket: true }] },
 
   // --- VARIABLES ---
   { op: 'var_set',            category: 'variables', shape: 'stack',    label: 'Set Var', fields: [{ name: 'name', kind: 'text', default: 'score' }, { name: 'val', label: 'to', kind: 'number', default: 0, socket: true }] },

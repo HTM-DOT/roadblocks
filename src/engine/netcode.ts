@@ -25,6 +25,9 @@ import {
   TAG_OP_POS,
   TAG_OP_ANCHORED,
   TAG_OP_KILL,
+  TAG_OP_MAT,
+  TAG_OP_SCALE,
+  TAG_OP_ROTATE,
   GRAVITY,
   PROJ_PELLET,
   PROJ_BOMB,
@@ -41,6 +44,9 @@ export {
   TAG_OP_POS,
   TAG_OP_ANCHORED,
   TAG_OP_KILL,
+  TAG_OP_MAT,
+  TAG_OP_SCALE,
+  TAG_OP_ROTATE,
 };
 import { lerpAngle } from './math';
 import { AVATAR_BYTES, type AvatarConfig, defaultAvatar, packAvatarBytes, unpackAvatarBytes } from './avatar';
@@ -627,7 +633,7 @@ export function encodeTagOpsPackets(ops: readonly TagOpEntry[]): Uint8Array<Arra
   for (let i = 0; i < ops.length; i++) {
     const e = ops[i];
     const tb = TEXT_ENC.encode(e.tag.slice(0, 32));
-    const payloadLen = e.op === TAG_OP_COLOR ? 3 : (e.op === TAG_OP_MOVE || e.op === TAG_OP_POS) ? 12 : 1;
+    const payloadLen = e.op === TAG_OP_COLOR ? 3 : (e.op === TAG_OP_MOVE || e.op === TAG_OP_POS || e.op === TAG_OP_SCALE) ? 12 : 1;
     const entryLen = 2 + tb.length + payloadLen;
     if (count > 0 && o + entryLen > TX_TAG_OP_BUF.byteLength) {
       TX_TAG_OP_VIEW.setUint16(1, count, true);
@@ -644,12 +650,16 @@ export function encodeTagOpsPackets(ops: readonly TagOpEntry[]): Uint8Array<Arra
       TX_TAG_OP_VIEW.setUint8(o++, Math.max(0, Math.min(255, Math.round(e.a * 255))));
       TX_TAG_OP_VIEW.setUint8(o++, Math.max(0, Math.min(255, Math.round(e.b * 255))));
       TX_TAG_OP_VIEW.setUint8(o++, Math.max(0, Math.min(255, Math.round(e.c * 255))));
-    } else if (e.op === TAG_OP_MOVE || e.op === TAG_OP_POS) {
+    } else if (e.op === TAG_OP_MOVE || e.op === TAG_OP_POS || e.op === TAG_OP_SCALE) {
       TX_TAG_OP_VIEW.setFloat32(o, e.a, true); o += 4;
       TX_TAG_OP_VIEW.setFloat32(o, e.b, true); o += 4;
       TX_TAG_OP_VIEW.setFloat32(o, e.c, true); o += 4;
     } else if (e.op === TAG_OP_ALPHA) {
       TX_TAG_OP_VIEW.setUint8(o++, Math.max(1, Math.min(255, Math.round(e.a * 255))));
+    } else if (e.op === TAG_OP_MAT) {
+      TX_TAG_OP_VIEW.setUint8(o++, Math.max(0, Math.min(6, Math.round(e.a))));
+    } else if (e.op === TAG_OP_ROTATE) {
+      TX_TAG_OP_VIEW.setUint8(o++, ((Math.round(e.a) % 4) + 4) & 3);
     } else {
       TX_TAG_OP_VIEW.setUint8(o++, e.a ? 1 : 0);
     }
@@ -687,7 +697,7 @@ export function applyTagOpsPacket(view: DataView, u8: Uint8Array, world: WorldSt
       a = view.getUint8(o++) / 255;
       b = view.getUint8(o++) / 255;
       c = view.getUint8(o++) / 255;
-    } else if (op === TAG_OP_MOVE || op === TAG_OP_POS) {
+    } else if (op === TAG_OP_MOVE || op === TAG_OP_POS || op === TAG_OP_SCALE) {
       if (o + 12 > u8.length) break;
       a = view.getFloat32(o, true); o += 4;
       b = view.getFloat32(o, true); o += 4;
@@ -695,6 +705,9 @@ export function applyTagOpsPacket(view: DataView, u8: Uint8Array, world: WorldSt
     } else if (op === TAG_OP_ALPHA) {
       if (o + 1 > u8.length) break;
       a = view.getUint8(o++) / 255;
+    } else if (op === TAG_OP_MAT || op === TAG_OP_ROTATE) {
+      if (o + 1 > u8.length) break;
+      a = view.getUint8(o++);
     } else {
       if (o + 1 > u8.length) break;
       a = view.getUint8(o++) ? 1 : 0;
@@ -731,6 +744,16 @@ export function applyTagOpsPacket(view: DataView, u8: Uint8Array, world: WorldSt
       } else if (op === TAG_OP_KILL) {
         if (a) world.bFlags[idx] |= BF_KILL;
         else world.bFlags[idx] &= ~BF_KILL;
+      } else if (op === TAG_OP_MAT) {
+        world.bMat[idx] = Math.max(0, Math.min(6, a | 0));
+      } else if (op === TAG_OP_SCALE) {
+        world.bHalfX[idx] = Math.max(0.1, a * 0.5);
+        world.bHalfY[idx] = Math.max(0.1, b * 0.5);
+        world.bHalfZ[idx] = Math.max(0.1, c * 0.5);
+        world.updateBrickInGrid(idx);
+      } else if (op === TAG_OP_ROTATE) {
+        world.setBrickRotation(idx, ((world.bRotY[idx] || 0) + a) & 3);
+        world.updateBrickInGrid(idx);
       }
     }
     applied++;

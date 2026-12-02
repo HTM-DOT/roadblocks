@@ -10,6 +10,10 @@ import {
   BF_KILL,
   BF_DYNAMIC,
   MAT_STUDDED,
+  MAT_SMOOTH,
+  MAT_NEON,
+  MAT_TRUSS,
+  MAT_SPAWN,
   TAG_OP_ACTIVE,
   TAG_OP_COLOR,
   TAG_OP_ALPHA,
@@ -18,6 +22,9 @@ import {
   TAG_OP_POS,
   TAG_OP_ANCHORED,
   TAG_OP_KILL,
+  TAG_OP_MAT,
+  TAG_OP_SCALE,
+  TAG_OP_ROTATE,
   SFX_JUMP,
   SFX_BOUNCE,
   SFX_SLASH,
@@ -93,11 +100,20 @@ export type ScriptRuntimeMode = 'solo' | 'server' | 'client';
 const SERVER_ONLY_OPS = new Set<string>([
   'w_move_bricks', 'w_set_pos', 'w_set_color', 'w_set_alpha', 'w_set_active',
   'w_set_solid', 'w_set_anchored', 'w_apply_impulse', 'w_break_joints', 'w_set_kill',
+  'w_set_material', 'w_scale_bricks', 'w_rotate_bricks',
   'w_spawn_brick', 'w_explosion', 'w_gravity', 'w_fluid_level', 'w_disaster', 'w_set_prompt',
   'p_tp_pos', 'p_tp_tag', 'p_launch', 'p_damage', 'p_heal', 'p_max_hp', 'p_speed',
   'p_jump', 'p_give_tool', 'p_clear_tools', 'p_set_team', 'p_add_score', 'p_award_tix',
   'p_respawn', 'p_eliminate', 'pvar_set', 'ui_round_timer', 'ui_end_round', 'net_fire_client',
 ]);
+
+const MAT_MAP: Record<string, number> = {
+  Studded: MAT_STUDDED,
+  Smooth: MAT_SMOOTH,
+  Neon: MAT_NEON,
+  Truss: MAT_TRUSS,
+  Spawn: MAT_SPAWN,
+};
 
 const SOUND_MAP: Record<string, number> = {
   Jump: SFX_JUMP, Bounce: SFX_BOUNCE, Slash: SFX_SLASH, Lunge: SFX_LUNGE,
@@ -411,6 +427,27 @@ export class BlockScriptRuntime {
       case 's_player_hp': return Math.round(world.pHp[s]);
       case 's_player_score': return world.pCustomScore[s];
       case 's_player_alive': return !!world.pAlive[s];
+      case 's_player_coord': {
+        const ax = String(node.fields.axis || 'Y').toUpperCase();
+        if (ax === 'X') return +world.pPosX[s].toFixed(2);
+        if (ax === 'Z') return +world.pPosZ[s].toFixed(2);
+        return +world.pPosY[s].toFixed(2);
+      }
+      case 's_dist_to_tag': {
+        const tag = String(node.fields.tag || '').trim();
+        const list = tag ? world.getBricksByTag(tag) : [];
+        if (list.length === 0) return 9999;
+        let bestSq = Infinity;
+        const px = world.pPosX[s], py = world.pPosY[s], pz = world.pPosZ[s];
+        for (let i = 0; i < list.length; i++) {
+          const bi = list[i];
+          if (!world.bActive[bi]) continue;
+          const dx = world.bPosX[bi] - px, dy = world.bPosY[bi] - py, dz = world.bPosZ[bi] - pz;
+          const d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 < bestSq) bestSq = d2;
+        }
+        return bestSq < Infinity ? +Math.sqrt(bestSq).toFixed(2) : 9999;
+      }
       case 's_player_touching': {
         const tag = String(node.fields.tag || '').trim();
         const standing = world.pStandingBrick[s];
@@ -472,6 +509,22 @@ export class BlockScriptRuntime {
       }
       case 'op_not': return !this.evalBool(node, 'a', world, th);
       case 'op_join': return this.evalStr(node, 'a', world, th) + this.evalStr(node, 'b', world, th);
+      case 'op_round': {
+        const a = this.evalNum(node, 'a', world, th);
+        const fn = String(node.fields.fn || 'round');
+        if (fn === 'floor') return Math.floor(a);
+        if (fn === 'ceil') return Math.ceil(a);
+        if (fn === 'abs') return Math.abs(a);
+        return Math.round(a);
+      }
+      case 'op_clamp': {
+        const v = this.evalNum(node, 'val', world, th);
+        const lo = this.evalNum(node, 'min', world, th);
+        const hi = this.evalNum(node, 'max', world, th);
+        const minV = Math.min(lo, hi);
+        const maxV = Math.max(lo, hi);
+        return Math.max(minV, Math.min(maxV, v));
+      }
       default: return 0;
     }
   }
@@ -543,16 +596,16 @@ export class BlockScriptRuntime {
         const dx = this.evalNum(node, 'dx', world, th);
         const dy = this.evalNum(node, 'dy', world, th);
         const dz = this.evalNum(node, 'dz', world, th);
-        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
-        let count = 0;
-        forTagBricks(tag, (i) => {
+        const list = tag ? world.getBricksByTag(tag) : [];
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && list.length > 128;
+        for (let k = 0; k < list.length; k++) {
+          const i = list[k];
           world.bPosX[i] += dx; world.bPosY[i] += dy; world.bPosZ[i] += dz;
-          world.markBrickChanged(i);
+          if (!useTagOp) world.markBrickChanged(i);
           world.updateBrickInGrid(i);
           world.physicsBackend?.setBrickTransform?.(i, world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
-          count++;
-        });
-        if (useTagOp && count > 0) this.hooks.onTagOp!(TAG_OP_MOVE, tag, dx, dy, dz);
+        }
+        if (useTagOp && list.length > 0) this.hooks.onTagOp!(TAG_OP_MOVE, tag, dx, dy, dz);
         return;
       }
       case 'w_set_pos': {
@@ -564,12 +617,60 @@ export class BlockScriptRuntime {
         let count = 0;
         forTagBricks(tag, (i) => {
           world.bPosX[i] = x; world.bPosY[i] = y; world.bPosZ[i] = z;
-          world.markBrickChanged(i);
+          if (!useTagOp) world.markBrickChanged(i);
           world.updateBrickInGrid(i);
           world.physicsBackend?.setBrickTransform?.(i, x, y, z);
           count++;
         });
         if (useTagOp && count > 0) this.hooks.onTagOp!(TAG_OP_POS, tag, x, y, z);
+        return;
+      }
+      case 'w_set_material': {
+        const tag = String(node.fields.tag || '').trim();
+        const m = MAT_MAP[String(node.fields.mat || 'Studded')] ?? MAT_STUDDED;
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        let changed = false;
+        forTagBricks(tag, (i) => {
+          if (world.bMat[i] !== m) {
+            changed = true;
+            world.bMat[i] = m;
+            if (!useTagOp) world.markBrickChanged(i);
+          }
+        });
+        if (useTagOp && changed) this.hooks.onTagOp!(TAG_OP_MAT, tag, m, 0, 0);
+        return;
+      }
+      case 'w_scale_bricks': {
+        const tag = String(node.fields.tag || '').trim();
+        const sx = Math.max(0.2, Math.min(256, this.evalNum(node, 'sx', world, th)));
+        const sy = Math.max(0.2, Math.min(256, this.evalNum(node, 'sy', world, th)));
+        const sz = Math.max(0.2, Math.min(256, this.evalNum(node, 'sz', world, th)));
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        let changed = false;
+        forTagBricks(tag, (i) => {
+          changed = true;
+          world.bHalfX[i] = sx * 0.5;
+          world.bHalfY[i] = sy * 0.5;
+          world.bHalfZ[i] = sz * 0.5;
+          if (!useTagOp) world.markBrickChanged(i);
+          world.updateBrickInGrid(i);
+        });
+        if (useTagOp && changed) this.hooks.onTagOp!(TAG_OP_SCALE, tag, sx, sy, sz);
+        return;
+      }
+      case 'w_rotate_bricks': {
+        const tag = String(node.fields.tag || '').trim();
+        const turns = ((Math.round(this.evalNum(node, 'turns', world, th)) % 4) + 4) & 3;
+        if (turns === 0) return;
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        let changed = false;
+        forTagBricks(tag, (i) => {
+          changed = true;
+          world.setBrickRotation(i, ((world.bRotY[i] || 0) + turns) & 3);
+          if (!useTagOp) world.markBrickChanged(i);
+          world.updateBrickInGrid(i);
+        });
+        if (useTagOp && changed) this.hooks.onTagOp!(TAG_OP_ROTATE, tag, turns, 0, 0);
         return;
       }
       case 'w_set_color': {

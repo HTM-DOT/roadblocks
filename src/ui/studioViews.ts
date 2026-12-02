@@ -10,6 +10,12 @@ import {
   TOOL_BOMB,
   TOOL_SNOWBALL,
   BF_SOLID,
+  BF_KILL,
+  BF_BOUNCE,
+  BF_DESTRUCTIBLE,
+  BF_VANISHING,
+  BF_CHECKPOINT,
+  BF_FINISH,
   BF_DYNAMIC,
   BF_WATER,
   BF_SEAT,
@@ -269,6 +275,8 @@ export function mountBloxStudioView(
           </div>
           <div class="aero-group" data-cap="Selection">
             ${aeroBtn('id="st-rot"', 'rotate', 'Rotate', 'Rotate 90°', 'R')}
+            ${aeroBtn('id="st-mirror"', 'mirror', 'Mirror', 'Mirror across X (Shift+M for Z)', 'M')}
+            ${aeroBtn('id="st-drop"', 'drop', 'Drop', 'Drop selection onto surface below', 'G')}
             ${aeroBtn('id="st-dup"', 'clone', 'Clone', 'Clone selection', 'Ctrl+D')}
             ${aeroBtn('id="st-focus"', 'focus', 'Focus', 'Focus camera on selection', 'F')}
           </div>
@@ -282,6 +290,18 @@ export function mountBloxStudioView(
                   <option value="4">4</option>
                 </select></span>
               Snap
+            </label>
+            <label class="flex flex-col items-center gap-0.5 text-rb-sm font-bold text-[#1d3554]" title="Camera view preset">
+              <span class="flex items-center gap-1"><span class="w-[18px] h-[18px] [&>svg]:w-full [&>svg]:h-full">${STUDIO_ICONS.camera}</span>
+                <select id="st-cam-preset" class="aero-select">
+                  <option value="">View…</option>
+                  <option value="iso">Isometric</option>
+                  <option value="top">Top-Down</option>
+                  <option value="front">Front</option>
+                  <option value="side">Side</option>
+                  <option value="origin">Origin</option>
+                </select></span>
+              Camera
             </label>
             <label class="flex flex-col items-center gap-0.5 text-rb-sm font-bold text-[#1d3554]" title="Start from a template (replaces the world; Ctrl+Z to undo)">
               <span class="flex items-center gap-1"><span class="w-[18px] h-[18px] [&>svg]:w-full [&>svg]:h-full">${STUDIO_ICONS.template}</span>
@@ -354,13 +374,34 @@ export function mountBloxStudioView(
                 <span>Wheel</span><span>Zoom · Shift+Wheel fly speed</span>
                 <span><kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd></span><span>Nudge selection · Shift+↑↓ up / down</span>
                 <span><kbd>R</kbd></span><span>Rotate 90°</span>
+                <span><kbd>M</kbd> / <kbd>⇧M</kbd></span><span>Mirror X / Mirror Z</span>
+                <span><kbd>G</kbd></span><span>Drop to ground</span>
                 <span><kbd>F</kbd></span><span>Focus selection</span>
+                <span><kbd>Ctrl</kbd>+<kbd>C</kbd>/<kbd>V</kbd></span><span>Copy / Paste</span>
+                <span><kbd>Ctrl</kbd>+<kbd>A</kbd></span><span>Select All</span>
                 <span><kbd>Ctrl</kbd>+<kbd>D</kbd></span><span>Clone</span>
+                <span><kbd>Ctrl</kbd>+<kbd>K</kbd></span><span>Command Bar</span>
                 <span><kbd>Ctrl</kbd>+<kbd>Z</kbd>/<kbd>Y</kbd></span><span>Undo / Redo</span>
                 <span><kbd>Del</kbd></span><span>Delete selection</span>
                 <span><kbd>Esc</kbd></span><span>Clear selection</span>
               </div>
             </div>
+          </div>
+          <!-- Studio Command Bar -->
+          <div class="bg-[#132236] border-t border-[#2d486b] px-2.5 py-1.5 text-[11px] text-white space-y-1 shrink-0">
+            <div class="flex items-center gap-1.5">
+              <span class="font-mono font-extrabold text-[#ffdf33] select-none" title="Studio Command Bar (Ctrl+K or /)">&gt;_</span>
+              <input id="st-cmd-input" type="text" autocomplete="off" spellcheck="false"
+                placeholder="Command (Ctrl+K): drop · mirror x · align miny · stack 4 y · select tag door · mat neon · help"
+                class="flex-1 min-w-0 bg-[#0b1523] border border-[#34547d] rounded px-2 py-1 text-[11px] font-mono text-white placeholder-[#7f9bc0] focus:outline-none focus:border-[#4fa3ff]" />
+              <button id="st-cmd-run" type="button" class="rbx-btn-blue px-2.5 py-1 rounded text-[11px] font-bold">Run</button>
+              <button data-qcmd="drop" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#cfe4ff] cursor-pointer" title="Drop selection to ground">Drop</button>
+              <button data-qcmd="mirror x" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#cfe4ff] cursor-pointer" title="Mirror X">Mirror</button>
+              <button data-qcmd="align miny" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#cfe4ff] cursor-pointer" title="Align bottoms">Align Y</button>
+              <button data-qcmd="select all" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#cfe4ff] cursor-pointer" title="Select all bricks">All</button>
+              <button data-qcmd="help" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#ffdf33] cursor-pointer" title="List commands">?</button>
+            </div>
+            <div id="st-cmd-out" class="text-[10px] font-mono text-[#9fd4ff] truncate hidden"></div>
           </div>
         </section>
 
@@ -379,6 +420,15 @@ export function mountBloxStudioView(
           <div id="st-inspector" class="rbx-subpanel p-2.5 space-y-2">
             <div class="font-extrabold text-[#134a8a]">Selected Part</div>
             <div class="text-[11px] text-[#556375]">Click any brick to inspect, tag, or resize.</div>
+          </div>
+
+          <!-- Tag Explorer -->
+          <div id="st-tags-panel" class="rbx-subpanel p-2.5 space-y-1.5">
+            <div class="flex items-center justify-between">
+              <span class="font-extrabold text-[#134a8a]">Tag Explorer</span>
+              <span class="text-[10px] text-[#556375]">Click to select</span>
+            </div>
+            <div id="st-tags-list" class="flex flex-wrap gap-1 text-[11px]"></div>
           </div>
 
           <!-- Box Fill / Wall Extrude -->
@@ -404,7 +454,7 @@ export function mountBloxStudioView(
               <label class="block font-bold text-[#354354] mb-0.5">Description</label>
               <textarea id="st-desc" rows="2" maxlength="300" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1">${esc(description)}</textarea>
             </div>
-            <div class="grid grid-cols-2 gap-2">
+            <div class="grid grid-cols-3 gap-2">
               <div>
                 <label class="block font-bold text-[#354354] mb-0.5">Genre</label>
                 <select id="st-genre" class="w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-1">
@@ -412,8 +462,12 @@ export function mountBloxStudioView(
                 </select>
               </div>
               <div>
-                <label class="block font-bold text-[#354354] mb-0.5">Max Players</label>
+                <label class="block font-bold text-[#354354] mb-0.5">Max Plrs</label>
                 <input id="st-maxp" type="number" min="2" max="8" value="${maxPlayers}" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1" />
+              </div>
+              <div>
+                <label class="block font-bold text-[#354354] mb-0.5" title="Void respawn height">Kill Y</label>
+                <input id="st-killplane" type="number" min="-256" max="256" value="${existingPlace?.killPlaneY ?? -28}" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1" />
               </div>
             </div>
             <div>
@@ -446,6 +500,10 @@ export function mountBloxStudioView(
   const canvas = container.querySelector('#studio-3d-canvas') as HTMLCanvasElement;
   const countEl = container.querySelector('#st-count') as HTMLElement;
   const inspectorEl = container.querySelector('#st-inspector') as HTMLElement;
+  const tagsListEl = container.querySelector('#st-tags-list') as HTMLElement;
+  const cmdInputEl = container.querySelector('#st-cmd-input') as HTMLInputElement;
+  const cmdOutEl = container.querySelector('#st-cmd-out') as HTMLElement;
+  let cmdHistPos = 0;
   const leftPane = container.querySelector('#st-left-pane') as HTMLElement;
   const pane3d = container.querySelector('#st-3d-pane') as HTMLElement;
   const paneScripts = container.querySelector('#st-scripts-pane') as HTMLElement;
@@ -470,19 +528,62 @@ export function mountBloxStudioView(
     dragEl.classList.toggle('hidden', !chip);
   };
 
+  const updateTagExplorer = () => {
+    const tags = studio.getTagCounts();
+    if (tags.length === 0) {
+      tagsListEl.innerHTML = `<span class="text-[#556375]">No tagged parts yet. Set a Tag above to group parts or script triggers.</span>`;
+      return;
+    }
+    tagsListEl.innerHTML = tags.map((t) =>
+      `<button data-seltag="${esc(t.tag)}" type="button" class="px-1.5 py-0.5 rounded bg-[#eef3fa] hover:bg-[#d8e6f8] border border-[#b4c4d8] text-[#143d70] font-bold cursor-pointer">${esc(t.tag)} <span class="text-[#556375] font-normal">(${t.count})</span></button>`
+    ).join('');
+    tagsListEl.querySelectorAll<HTMLButtonElement>('[data-seltag]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        const tag = btn.dataset.seltag || '';
+        const n = studio.selectByTag(tag, (e as MouseEvent).shiftKey);
+        cb.onToast(`Selected ${n} part(s) tagged "${tag}".`);
+      });
+      btn.addEventListener('dblclick', () => {
+        const tag = btn.dataset.seltag || '';
+        studio.selectByTag(tag, false);
+        studio.focusSelected();
+      });
+    });
+  };
+
   const updateInspector = () => {
     syncToolUi();
     countEl.textContent = `${studio.bricks.length.toLocaleString()} / ${MAX_STUDIO_BRICKS.toLocaleString()} bricks · ${studio.scripts.length} script${studio.scripts.length === 1 ? '' : 's'}`;
+    updateTagExplorer();
     const selCount = studio.selectedIndices.size;
     const b = studio.selectedIdx >= 0 ? studio.bricks[studio.selectedIdx] : null;
     if (!b || selCount === 0) {
-      inspectorEl.innerHTML = `<div class="font-extrabold text-[#134a8a]">Selected Part</div><div class="text-[11px] text-[#556375]">No part selected. Click any brick (Shift+Click for multi-select).</div>`;
+      inspectorEl.innerHTML = `
+        <div class="flex items-center justify-between">
+          <div class="font-extrabold text-[#134a8a]">Selected Part</div>
+          ${studio.clipboardCount > 0 ? `<button id="st-act-paste" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[11px]">Paste (${studio.clipboardCount})</button>` : ''}
+        </div>
+        <div class="text-[11px] text-[#556375]">No part selected. Click any brick (Shift+Click for multi-select, Ctrl+A for all).</div>`;
+      inspectorEl.querySelector('#st-act-paste')?.addEventListener('click', () => {
+        const n = studio.pasteClipboard();
+        cb.onToast(`Pasted ${n} part(s).`);
+      });
       return;
     }
     const isSolid = !!(b.flags & BF_SOLID);
+    const isAnchored = b.anchored !== false && !(b.flags & BF_DYNAMIC);
     const alpha = b.alpha ?? 1.0;
+    const moveAxis = b.moveAxis || 0;
     inspectorEl.innerHTML = `
-      <div class="font-extrabold text-[#134a8a]">${selCount > 1 ? `${selCount} Parts Selected` : `Part #${studio.selectedIdx + 1}`}</div>
+      <div class="flex items-center justify-between gap-1">
+        <div class="font-extrabold text-[#134a8a]">${selCount > 1 ? `${selCount} Parts Selected` : `Part #${studio.selectedIdx + 1}`}</div>
+        <div class="flex items-center gap-1">
+          <button id="st-act-copy" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-[10px]" title="Copy (Ctrl+C)">Copy</button>
+          ${studio.clipboardCount > 0 ? `<button id="st-act-paste" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-[10px]" title="Paste (Ctrl+V)">Paste</button>` : ''}
+          <button id="st-act-samecol" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-[10px]" title="Select all bricks of this color">Same Col</button>
+          ${b.tag ? `<button id="st-act-sametag" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-[10px]" title="Select all bricks with this tag">Same Tag</button>` : ''}
+        </div>
+      </div>
       ${(['Position', 'Size'] as const).map((row) => `
         <div>
           <div class="text-[11px] font-bold text-[#354354] mb-0.5">${row}${row === 'Size' ? ` · Rot ${((b.rotY || 0) & 3) * 90}°` : ''}</div>
@@ -493,6 +594,11 @@ export function mountBloxStudioView(
             }).join('')}
           </div>
         </div>`).join('')}
+      <div class="grid grid-cols-3 gap-1">
+        <button id="st-act-mirrorx" type="button" class="rbx-btn-grey py-0.5 rounded text-[11px]" title="Mirror X (M)">Mirror X</button>
+        <button id="st-act-mirrorz" type="button" class="rbx-btn-grey py-0.5 rounded text-[11px]" title="Mirror Z (Shift+M)">Mirror Z</button>
+        <button id="st-act-drop" type="button" class="rbx-btn-grey py-0.5 rounded text-[11px]" title="Drop to Ground (G)">Drop Y</button>
+      </div>
       <div>
         <label class="block text-[11px] font-bold text-[#354354] mb-0.5">Brick Tag (for Scripts)</label>
         <input id="st-prop-tag" type="text" maxlength="32" value="${esc(b.tag || '')}" placeholder="e.g. button, door, coin" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-0.5 text-xs" />
@@ -506,20 +612,18 @@ export function mountBloxStudioView(
           <input id="st-prop-solid" type="checkbox" ${isSolid ? 'checked' : ''} /> Solid
         </label>
         <label class="flex items-center gap-1 font-bold text-[#354354]">
-          Alpha: <input id="st-prop-alpha" type="range" min="0.2" max="1" step="0.1" value="${alpha}" class="w-16" />
+          Alpha: <input id="st-prop-alpha" type="range" min="0.1" max="1" step="0.1" value="${alpha}" class="w-16" />
         </label>
       </div>
-      <div class="flex flex-wrap items-center justify-between gap-1.5">
-        <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer" title="Uncheck for real Rapier3D dynamic physics">
-          <input id="st-prop-anchored" type="checkbox" ${b.anchored !== false && !(b.flags & BF_DYNAMIC) ? 'checked' : ''} /> Anchored
-        </label>
-        <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer" title="Fluid volume with Archimedes buoyancy">
-          <input id="st-prop-water" type="checkbox" ${b.flags & BF_WATER ? 'checked' : ''} /> Water
-        </label>
-        <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer" title="Driveable VehicleSeat (WASD)">
-          <input id="st-prop-seat" type="checkbox" ${b.flags & BF_SEAT ? 'checked' : ''} /> Seat
-        </label>
-        <select id="st-prop-shape" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5 text-rb-sm font-bold">
+      <div class="grid grid-cols-2 gap-1.5">
+        <select id="st-prop-mat" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5 text-rb-sm font-bold" title="Material">
+          <option value="0" ${b.mat === 0 ? 'selected' : ''}>Studded</option>
+          <option value="1" ${b.mat === 1 ? 'selected' : ''}>Smooth</option>
+          <option value="2" ${b.mat === 2 ? 'selected' : ''}>Neon</option>
+          <option value="3" ${b.mat === 3 ? 'selected' : ''}>Truss</option>
+          <option value="4" ${b.mat === 4 ? 'selected' : ''}>Spawn</option>
+        </select>
+        <select id="st-prop-shape" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5 text-rb-sm font-bold" title="Shape">
           <option value="0" ${(b.shape || 0) === 0 ? 'selected' : ''}>Box</option>
           <option value="1" ${b.shape === 1 ? 'selected' : ''}>Wedge</option>
           <option value="2" ${b.shape === 2 ? 'selected' : ''}>Cylinder</option>
@@ -527,14 +631,93 @@ export function mountBloxStudioView(
           <option value="4" ${b.shape === 4 ? 'selected' : ''}>Corner</option>
         </select>
       </div>
-      ${selCount >= 2 ? `
-        <div class="grid grid-cols-2 gap-1 pt-1">
-          <button id="st-joint-weld" type="button" class="rbx-btn-blue py-1 rounded text-rb-sm font-bold">Weld Selected (${selCount})</button>
-          <button id="st-joint-hinge" type="button" class="rbx-btn-grey py-1 rounded text-rb-sm font-bold">Hinge Motor</button>
+      <div class="flex flex-wrap items-center justify-between gap-1.5">
+        <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer" title="Uncheck for real Rapier3D dynamic physics">
+          <input id="st-prop-anchored" type="checkbox" ${isAnchored ? 'checked' : ''} /> Anchored
+        </label>
+        <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer" title="Fluid volume with Archimedes buoyancy">
+          <input id="st-prop-water" type="checkbox" ${b.flags & BF_WATER ? 'checked' : ''} /> Water
+        </label>
+        <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer" title="Driveable VehicleSeat (WASD)">
+          <input id="st-prop-seat" type="checkbox" ${b.flags & BF_SEAT ? 'checked' : ''} /> Seat
+        </label>
+      </div>
+      <div class="grid grid-cols-3 gap-1 text-[11px]">
+        <label class="flex items-center gap-1 cursor-pointer"><input data-sflag="${BF_KILL}" type="checkbox" ${b.flags & BF_KILL ? 'checked' : ''} /> Kill</label>
+        <label class="flex items-center gap-1 cursor-pointer"><input data-sflag="${BF_BOUNCE}" type="checkbox" ${b.flags & BF_BOUNCE ? 'checked' : ''} /> Bounce</label>
+        <label class="flex items-center gap-1 cursor-pointer"><input data-sflag="${BF_DESTRUCTIBLE}" type="checkbox" ${b.flags & BF_DESTRUCTIBLE ? 'checked' : ''} /> Destruct</label>
+        <label class="flex items-center gap-1 cursor-pointer"><input data-sflag="${BF_VANISHING}" type="checkbox" ${b.flags & BF_VANISHING ? 'checked' : ''} /> Vanish</label>
+        <label class="flex items-center gap-1 cursor-pointer"><input data-sflag="${BF_CHECKPOINT}" type="checkbox" ${b.flags & BF_CHECKPOINT ? 'checked' : ''} /> Checkpt</label>
+        <label class="flex items-center gap-1 cursor-pointer"><input data-sflag="${BF_FINISH}" type="checkbox" ${b.flags & BF_FINISH ? 'checked' : ''} /> Finish</label>
+      </div>
+      <div class="pt-1 border-t border-[#d8e0eb] space-y-1">
+        <div class="flex items-center gap-1.5">
+          <span class="text-[11px] font-bold text-[#354354]">Motion</span>
+          <select id="st-prop-moveaxis" class="flex-1 bg-white border border-[#aeb7c4] rounded px-1 py-0.5 text-rb-sm font-bold">
+            <option value="0" ${moveAxis === 0 ? 'selected' : ''}>Static</option>
+            <option value="1" ${moveAxis === 1 ? 'selected' : ''}>Oscillate X</option>
+            <option value="2" ${moveAxis === 2 ? 'selected' : ''}>Oscillate Y</option>
+            <option value="3" ${moveAxis === 3 ? 'selected' : ''}>Oscillate Z</option>
+          </select>
+        </div>
+        ${moveAxis > 0 ? `
+          <div class="grid grid-cols-2 gap-1 text-[11px]">
+            <label class="flex items-center gap-1">Amp<input id="st-prop-moveamp" type="number" min="0.5" max="128" step="0.5" value="${b.moveAmp ?? 6}" class="w-full bg-white border border-[#aeb7c4] rounded px-1 py-0.5 font-mono" /></label>
+            <label class="flex items-center gap-1">Freq<input id="st-prop-movefreq" type="number" min="0.2" max="15" step="0.2" value="${b.moveFreq ?? 1.6}" class="w-full bg-white border border-[#aeb7c4] rounded px-1 py-0.5 font-mono" /></label>
+          </div>
+        ` : ''}
+      </div>
+      ${!isAnchored ? `
+        <div class="pt-1 border-t border-[#d8e0eb] grid grid-cols-3 gap-1 text-[10px]">
+          <label class="flex flex-col font-bold text-[#354354]">Density<input id="st-phys-dens" type="number" min="0.1" max="50" step="0.5" value="${b.density ?? 1}" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5 font-mono font-normal" /></label>
+          <label class="flex flex-col font-bold text-[#354354]">Friction<input id="st-phys-fric" type="number" min="0.05" max="2" step="0.05" value="${b.friction ?? 0.5}" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5 font-mono font-normal" /></label>
+          <label class="flex flex-col font-bold text-[#354354]">Bounce<input id="st-phys-rest" type="number" min="0" max="0.95" step="0.05" value="${b.restitution ?? 0.1}" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5 font-mono font-normal" /></label>
         </div>
       ` : ''}
-      <div class="text-rb-sm text-[#556375]">Tip: Shift+Click 2 parts to Weld/Hinge · ${studio.joints.length} joint${studio.joints.length === 1 ? '' : 's'}</div>
+      ${selCount >= 2 ? `
+        <div class="pt-1 border-t border-[#d8e0eb] space-y-1">
+          <div class="text-[10px] font-bold text-[#354354]">Align &amp; Space</div>
+          <div class="grid grid-cols-5 gap-1">
+            <button data-align="minY" type="button" class="rbx-btn-grey py-0.5 rounded text-[10px]" title="Align Bottoms">Floor</button>
+            <button data-align="centerX" type="button" class="rbx-btn-grey py-0.5 rounded text-[10px]" title="Align Center X">Ctr X</button>
+            <button data-align="centerZ" type="button" class="rbx-btn-grey py-0.5 rounded text-[10px]" title="Align Center Z">Ctr Z</button>
+            <button data-dist="x" type="button" class="rbx-btn-grey py-0.5 rounded text-[10px]" title="Distribute along X (3+)">Spc X</button>
+            <button data-dist="z" type="button" class="rbx-btn-grey py-0.5 rounded text-[10px]" title="Distribute along Z (3+)">Spc Z</button>
+          </div>
+          <div class="grid grid-cols-2 gap-1 pt-0.5">
+            <button id="st-joint-weld" type="button" class="rbx-btn-blue py-1 rounded text-[11px] font-bold">Weld (${selCount})</button>
+            <button id="st-joint-hinge" type="button" class="rbx-btn-grey py-1 rounded text-[11px] font-bold">Hinge Motor</button>
+            <button id="st-joint-spring" type="button" class="rbx-btn-grey py-1 rounded text-[11px] font-bold">Spring</button>
+            <button id="st-joint-rope" type="button" class="rbx-btn-grey py-1 rounded text-[11px] font-bold">Rope</button>
+          </div>
+          ${studio.joints.length > 0 ? `<button id="st-joint-clear" type="button" class="rbx-btn-grey w-full py-0.5 rounded text-[10px] text-[#b91c1c]">Remove Joints on Selection</button>` : ''}
+        </div>
+      ` : ''}
+      <div class="text-[11px] text-[#556375]">Tip: Shift+Click 2+ parts to Align or Joint · ${studio.joints.length} joint${studio.joints.length === 1 ? '' : 's'}</div>
     `;
+    inspectorEl.querySelector('#st-act-copy')?.addEventListener('click', () => {
+      const n = studio.copySelected();
+      cb.onToast(`Copied ${n} part(s).`);
+      updateInspector();
+    });
+    inspectorEl.querySelector('#st-act-paste')?.addEventListener('click', () => {
+      const n = studio.pasteClipboard();
+      cb.onToast(`Pasted ${n} part(s).`);
+    });
+    inspectorEl.querySelector('#st-act-samecol')?.addEventListener('click', () => {
+      const n = studio.selectByColor(b.colorIdx);
+      cb.onToast(`Selected ${n} part(s) with color #${b.colorIdx}.`);
+    });
+    inspectorEl.querySelector('#st-act-sametag')?.addEventListener('click', () => {
+      const n = studio.selectByTag(b.tag || '');
+      cb.onToast(`Selected ${n} part(s) tagged "${b.tag}".`);
+    });
+    inspectorEl.querySelector('#st-act-mirrorx')?.addEventListener('click', () => studio.mirrorSelected('x'));
+    inspectorEl.querySelector('#st-act-mirrorz')?.addEventListener('click', () => studio.mirrorSelected('z'));
+    inspectorEl.querySelector('#st-act-drop')?.addEventListener('click', () => studio.dropSelectedToGround());
+    inspectorEl.querySelector('#st-prop-mat')?.addEventListener('change', (e) => {
+      studio.setSelectedMaterial(Number((e.target as HTMLSelectElement).value) || 0);
+    });
     inspectorEl.querySelector('#st-prop-anchored')?.addEventListener('change', (e) => {
       studio.setSelectedAnchored((e.target as HTMLInputElement).checked);
       updateInspector();
@@ -551,6 +734,40 @@ export function mountBloxStudioView(
       studio.setSelectedShape(Number((e.target as HTMLSelectElement).value) || 0);
       updateInspector();
     });
+    inspectorEl.querySelectorAll<HTMLInputElement>('input[data-sflag]').forEach((inp) => {
+      inp.addEventListener('change', () => {
+        studio.setSelectedFlag(Number(inp.dataset.sflag), inp.checked);
+      });
+    });
+    const readMotion = () => {
+      const ax = Number((inspectorEl.querySelector('#st-prop-moveaxis') as HTMLSelectElement | null)?.value) || 0;
+      const amp = Number((inspectorEl.querySelector('#st-prop-moveamp') as HTMLInputElement | null)?.value) || 6;
+      const freq = Number((inspectorEl.querySelector('#st-prop-movefreq') as HTMLInputElement | null)?.value) || 1.6;
+      studio.setSelectedMotion(ax, amp, freq);
+    };
+    inspectorEl.querySelector('#st-prop-moveaxis')?.addEventListener('change', readMotion);
+    inspectorEl.querySelector('#st-prop-moveamp')?.addEventListener('change', readMotion);
+    inspectorEl.querySelector('#st-prop-movefreq')?.addEventListener('change', readMotion);
+    inspectorEl.querySelector('#st-phys-dens')?.addEventListener('change', (e) => {
+      studio.setSelectedPhysics({ density: Number((e.target as HTMLInputElement).value) });
+    });
+    inspectorEl.querySelector('#st-phys-fric')?.addEventListener('change', (e) => {
+      studio.setSelectedPhysics({ friction: Number((e.target as HTMLInputElement).value) });
+    });
+    inspectorEl.querySelector('#st-phys-rest')?.addEventListener('change', (e) => {
+      studio.setSelectedPhysics({ restitution: Number((e.target as HTMLInputElement).value) });
+    });
+    inspectorEl.querySelectorAll<HTMLButtonElement>('[data-align]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        studio.alignSelected(btn.dataset.align as Parameters<RoadblocksStudioEngine['alignSelected']>[0]);
+      });
+    });
+    inspectorEl.querySelectorAll<HTMLButtonElement>('[data-dist]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const n = studio.distributeSelected(btn.dataset.dist as 'x' | 'z');
+        if (n === 0) cb.onToast('Select 3+ spaced parts to distribute.');
+      });
+    });
     inspectorEl.querySelector('#st-joint-weld')?.addEventListener('click', () => {
       const n = studio.addJointBetweenSelected('weld', 250);
       cb.onToast(`Created ${n} breakable Weld joint${n === 1 ? '' : 's'}!`);
@@ -559,6 +776,21 @@ export function mountBloxStudioView(
     inspectorEl.querySelector('#st-joint-hinge')?.addEventListener('click', () => {
       const n = studio.addJointBetweenSelected('hinge', 6);
       cb.onToast(`Created ${n} motorized Hinge joint${n === 1 ? '' : 's'}!`);
+      updateInspector();
+    });
+    inspectorEl.querySelector('#st-joint-spring')?.addEventListener('click', () => {
+      const n = studio.addJointBetweenSelected('spring', 120);
+      cb.onToast(`Created ${n} Spring joint${n === 1 ? '' : 's'}!`);
+      updateInspector();
+    });
+    inspectorEl.querySelector('#st-joint-rope')?.addEventListener('click', () => {
+      const n = studio.addJointBetweenSelected('rope', 0);
+      cb.onToast(`Created ${n} Rope joint${n === 1 ? '' : 's'}!`);
+      updateInspector();
+    });
+    inspectorEl.querySelector('#st-joint-clear')?.addEventListener('click', () => {
+      const n = studio.removeJointsForSelected();
+      cb.onToast(`Removed ${n} joint${n === 1 ? '' : 's'}.`);
       updateInspector();
     });
     inspectorEl.querySelector('#st-prop-tag')?.addEventListener('change', (e) => {
@@ -661,6 +893,8 @@ export function mountBloxStudioView(
     description = (container.querySelector('#st-desc') as HTMLTextAreaElement).value.trim();
     genre = (container.querySelector('#st-genre') as HTMLSelectElement).value as PublishedPlaceRecord['genre'];
     maxPlayers = Math.min(8, Math.max(2, Number((container.querySelector('#st-maxp') as HTMLInputElement).value) || 8));
+    const kp = Number((container.querySelector('#st-killplane') as HTMLInputElement | null)?.value);
+    if (Number.isFinite(kp)) studio.killPlaneY = Math.max(-256, Math.min(256, kp));
     tools = Array.from(container.querySelectorAll<HTMLInputElement>('input[data-sttool]:checked'))
       .map((el) => Number(el.dataset.sttool))
       .slice(0, 3);
@@ -724,6 +958,58 @@ export function mountBloxStudioView(
 
   container.querySelector('#st-focus')?.addEventListener('click', () => studio.focusSelected());
   container.querySelector('#st-rot')?.addEventListener('click', () => studio.rotateSelected());
+  container.querySelector('#st-mirror')?.addEventListener('click', () => studio.mirrorSelected('x'));
+  container.querySelector('#st-drop')?.addEventListener('click', () => studio.dropSelectedToGround());
+  container.querySelector('#st-cam-preset')?.addEventListener('change', (e) => {
+    const sel = e.target as HTMLSelectElement;
+    if (sel.value) {
+      studio.setCameraPreset(sel.value as 'iso' | 'top' | 'front' | 'side' | 'origin');
+      sel.value = '';
+    }
+  });
+  const execStudioCmd = (raw: string) => {
+    const res = studio.runCommand(raw);
+    cmdOutEl.textContent = `${res.ok ? '✓' : '✕'} ${res.message}`;
+    cmdOutEl.className = `text-[10px] font-mono truncate ${res.ok ? 'text-[#9fd4ff]' : 'text-[#fca5a5]'}`;
+    cmdHistPos = studio.commandHistory.length;
+    blockEditor?.render();
+  };
+  container.querySelector('#st-cmd-run')?.addEventListener('click', () => {
+    execStudioCmd(cmdInputEl.value);
+    cmdInputEl.value = '';
+  });
+  cmdInputEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      execStudioCmd(cmdInputEl.value);
+      cmdInputEl.value = '';
+    } else if (e.key === 'Escape') {
+      cmdInputEl.blur();
+    } else if (e.key === 'ArrowUp' && studio.commandHistory.length > 0) {
+      e.preventDefault();
+      cmdHistPos = Math.max(0, cmdHistPos - 1);
+      cmdInputEl.value = studio.commandHistory[cmdHistPos] || '';
+    } else if (e.key === 'ArrowDown' && studio.commandHistory.length > 0) {
+      e.preventDefault();
+      cmdHistPos = Math.min(studio.commandHistory.length, cmdHistPos + 1);
+      cmdInputEl.value = studio.commandHistory[cmdHistPos] || '';
+    }
+  });
+  container.querySelectorAll<HTMLButtonElement>('[data-qcmd]').forEach((btn) => {
+    btn.addEventListener('click', () => execStudioCmd(btn.dataset.qcmd || ''));
+  });
+  const onGlobalCmdKey = (e: KeyboardEvent) => {
+    const tag = (e.target as HTMLElement | null)?.tagName;
+    if ((e.ctrlKey || e.metaKey) && e.code === 'KeyK') {
+      e.preventDefault();
+      cmdInputEl.focus();
+      cmdInputEl.select();
+    } else if (e.key === '/' && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && viewMode === '3d') {
+      e.preventDefault();
+      cmdInputEl.focus();
+    }
+  };
+  window.addEventListener('keydown', onGlobalCmdKey);
   // File menu: close after picking an item (deferred so the Import label still opens the file picker) or on outside click
   const fileMenu = container.querySelector('#st-file-menu') as HTMLDetailsElement;
   fileMenu.querySelector('.aero-menu-list')?.addEventListener('click', () => setTimeout(() => { fileMenu.open = false; }, 0));
@@ -907,6 +1193,7 @@ export function mountBloxStudioView(
     studio,
     dispose: () => {
       document.removeEventListener('pointerdown', closeFileMenu);
+      window.removeEventListener('keydown', onGlobalCmdKey);
       sfxEditor.dispose();
       studio.dispose();
     },

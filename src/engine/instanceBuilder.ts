@@ -976,12 +976,13 @@ export class RenderBatches {
       const qy = world.bQuat[qo + 1];
       const qz = world.bQuat[qo + 2];
       const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
-      const hasQuat = isDyn || Math.abs(qx) > 1e-4 || Math.abs(qz) > 1e-4;
+      const is90Y = Math.abs(qy) <= 1e-4 || Math.abs(Math.abs(qy) - Math.SQRT1_2) <= 1e-3 || Math.abs(Math.abs(qy) - 1) <= 1e-3;
+      const hasQuat = isDyn || Math.abs(qx) > 1e-4 || Math.abs(qz) > 1e-4 || (!is90Y && Math.abs(qy) > 1e-4);
       const a = world.bAlpha[i];
       if (doCull) {
-        const ex = hasQuat ? Math.hypot(hx, hy, hz) : whx;
-        const ey = hasQuat ? ex : hy;
-        const ez = hasQuat ? ex : whz;
+        const ex = (hasQuat ? Math.hypot(hx, hy, hz) : whx) + 0.25;
+        const ey = (hasQuat ? Math.hypot(hx, hy, hz) : hy) + 0.25;
+        const ez = (hasQuat ? Math.hypot(hx, hy, hz) : whz) + 0.25;
         if (!this.aabbInFrustum(cx, cy, cz, ex, ey, ez, this.frustumPlanes)) {
           // Preserve off-screen opaque bricks inside the sun shadow frustum so shadows never pop out!
           const castsVisibleShadow = a >= 0.99 && hasShadowFrustum && this.aabbInFrustum(cx, cy, cz, ex, ey, ez, this.shadowFrustumPlanes);

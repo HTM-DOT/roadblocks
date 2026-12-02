@@ -45,6 +45,10 @@ import {
   TAG_OP_SOLID,
   TAG_OP_ANCHORED,
   TAG_OP_KILL,
+  TAG_OP_POS,
+  TAG_OP_MAT,
+  TAG_OP_SCALE,
+  TAG_OP_ROTATE,
   type TagOpEntry,
 } from '../src/engine/netcode';
 import {
@@ -120,7 +124,18 @@ export class ServerGameRoom {
   private pendingTagOps: TagOpEntry[] = [];
   private readonly latestTagState = new Map<
     string,
-    { active?: number; color?: [number, number, number]; alpha?: number; solid?: number; anchored?: number; kill?: number }
+    {
+      active?: number;
+      color?: [number, number, number];
+      alpha?: number;
+      solid?: number;
+      anchored?: number;
+      kill?: number;
+      pos?: [number, number, number];
+      mat?: number;
+      scale?: [number, number, number];
+      rotDelta?: number;
+    }
   >();
 
   private readonly simCallbacks: SimCallbacks;
@@ -198,7 +213,11 @@ export class ServerGameRoom {
           op === TAG_OP_ALPHA ||
           op === TAG_OP_SOLID ||
           op === TAG_OP_ANCHORED ||
-          op === TAG_OP_KILL
+          op === TAG_OP_KILL ||
+          op === TAG_OP_POS ||
+          op === TAG_OP_MAT ||
+          op === TAG_OP_SCALE ||
+          op === TAG_OP_ROTATE
         ) {
           let rec = this.latestTagState.get(tag);
           if (!rec) {
@@ -211,12 +230,18 @@ export class ServerGameRoom {
           else if (op === TAG_OP_SOLID) rec.solid = a ? 1 : 0;
           else if (op === TAG_OP_ANCHORED) rec.anchored = a ? 1 : 0;
           else if (op === TAG_OP_KILL) rec.kill = a ? 1 : 0;
+          else if (op === TAG_OP_POS) rec.pos = [a, b, c];
+          else if (op === TAG_OP_MAT) rec.mat = a;
+          else if (op === TAG_OP_SCALE) rec.scale = [a, b, c];
+          else if (op === TAG_OP_ROTATE) rec.rotDelta = ((rec.rotDelta || 0) + a) & 3;
 
-          for (let i = 0; i < this.pendingTagOps.length; i++) {
-            const p = this.pendingTagOps[i];
-            if (p.op === op && p.tag === tag) {
-              p.a = a; p.b = b; p.c = c;
-              return;
+          if (op !== TAG_OP_ROTATE) {
+            for (let i = 0; i < this.pendingTagOps.length; i++) {
+              const p = this.pendingTagOps[i];
+              if (p.op === op && p.tag === tag) {
+                p.a = a; p.b = b; p.c = c;
+                return;
+              }
             }
           }
         }
@@ -456,6 +481,10 @@ export class ServerGameRoom {
         if (st.solid !== undefined) syncOps.push({ op: TAG_OP_SOLID, tag, a: st.solid, b: 0, c: 0 });
         if (st.anchored !== undefined) syncOps.push({ op: TAG_OP_ANCHORED, tag, a: st.anchored, b: 0, c: 0 });
         if (st.kill !== undefined) syncOps.push({ op: TAG_OP_KILL, tag, a: st.kill, b: 0, c: 0 });
+        if (st.pos !== undefined) syncOps.push({ op: TAG_OP_POS, tag, a: st.pos[0], b: st.pos[1], c: st.pos[2] });
+        if (st.mat !== undefined) syncOps.push({ op: TAG_OP_MAT, tag, a: st.mat, b: 0, c: 0 });
+        if (st.scale !== undefined) syncOps.push({ op: TAG_OP_SCALE, tag, a: st.scale[0], b: st.scale[1], c: st.scale[2] });
+        if (st.rotDelta) syncOps.push({ op: TAG_OP_ROTATE, tag, a: st.rotDelta, b: 0, c: 0 });
       }
       for (const chunk of encodeTagOpsPackets(syncOps)) {
         this.transport.sendBinaryToClient(clientId, Buffer.from(chunk));

@@ -53,6 +53,7 @@ import {
   PLAYER_HEIGHT,
   BF_SOLID,
   BF_TRUSS,
+  BF_VANISHING,
   BF_SPLEEF,
   BF_FINISH,
   BF_TEAM_SPAWN,
@@ -1061,4 +1062,87 @@ test('Shadow-caster preservation: off-screen opaque bricks inside lightViewProj 
   assert.equal(batches.brickOpaqueCount, 71, '70 visible bricks + 1 off-screen shadow-casting tower must be kept; distant brick culled');
   assert.equal(batches.brickTranspCount, 0, 'Off-screen transparent brick must be culled');
   assert.equal(batches.lastCulledCount, 2, 'Exactly 2 off-screen non-shadow-casting bricks must be culled');
+});
+
+test('Occlusion Teleport Fix: wide wall, tall falling wall, jump floor-seam, low-ceiling step-up, far plane & client vanishing guard', () => {
+  // 1. Wide wall (40 studs along X): shallow Z overlap near x=5 must resolve along Z, NOT teleport sideways!
+  const w1 = new WorldState();
+  w1.pConnected[0] = 1;
+  w1.addBrick(0, -1, 0, 80, 2, 80, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  w1.addBrick(0, 4, 0, 40, 8, 2, 0.8, 0.2, 0.2, MAT_STUDDED, BF_SOLID);
+  w1.rebuildSpatialGrid();
+  w1.pAlive[0] = 1;
+  w1.pPosX[0] = 5.0; w1.pPosY[0] = 0.05; w1.pPosZ[0] = 1.0 + PLAYER_HALF_W - 0.05;
+  w1.pVelX[0] = 0; w1.pVelY[0] = 0; w1.pVelZ[0] = 0;
+  w1.inMoveX[0] = 1; w1.inMoveZ[0] = 0;
+  stepWorld(w1, 1 / 30);
+  assert.ok(Math.abs(w1.pPosX[0] - 5.0) < 0.5, `Wide wall overlap must NOT teleport sideways (got x=${w1.pPosX[0]})`);
+  assert.ok(w1.pPosZ[0] >= 1.0 + PLAYER_HALF_W, `Wide wall overlap must push out cleanly along Z (got z=${w1.pPosZ[0]})`);
+
+  // 2. Tall wall while falling: side X overlap at y=2 must push out sideways, NOT teleport onto roof y=30!
+  const w2 = new WorldState();
+  w2.pConnected[0] = 1;
+  w2.addBrick(0, 15, 0, 4, 30, 4, 0.8, 0.2, 0.2, MAT_STUDDED, BF_SOLID);
+  w2.rebuildSpatialGrid();
+  w2.pAlive[0] = 1;
+  w2.pPosX[0] = -2.0 - PLAYER_HALF_W + 0.05; w2.pPosY[0] = 2.0; w2.pPosZ[0] = 0;
+  w2.pVelX[0] = 0; w2.pVelY[0] = -8; w2.pVelZ[0] = 0;
+  w2.pGrounded[0] = 0;
+  stepWorld(w2, 1 / 30);
+  assert.ok(w2.pPosY[0] < 4.0, `Tall wall side overlap while falling must NOT roof-teleport (got y=${w2.pPosY[0]})`);
+  assert.ok(w2.pPosX[0] <= -2.0 - PLAYER_HALF_W + 0.01, `Tall wall side overlap must push out along X (got x=${w2.pPosX[0]})`);
+
+  // 3. Jump from floor seam: upward velocity while overlapping floor top must NOT teleport beneath floor!
+  const w3 = new WorldState();
+  w3.pConnected[0] = 1;
+  w3.addBrick(0, 0, 0, 20, 2, 20, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  w3.rebuildSpatialGrid();
+  w3.pAlive[0] = 1;
+  w3.pPosX[0] = 0; w3.pPosY[0] = 0.96; w3.pPosZ[0] = 0;
+  w3.pVelY[0] = 24;
+  w3.pGrounded[0] = 0;
+  stepWorld(w3, 1 / 30);
+  assert.ok(w3.pPosY[0] > 0.9, `Jumping near floor top must never void-teleport underneath (got y=${w3.pPosY[0]})`);
+
+  // 4. Low ceiling step-up headroom check: step height 1.0 under ceiling gap 4.4 (< PLAYER_HEIGHT) must block cleanly!
+  const w4 = new WorldState();
+  w4.pConnected[0] = 1;
+  w4.addBrick(0, -1, 0, 40, 2, 40, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  w4.addBrick(3, 0.5, 0, 4, 1, 4, 0.8, 0.6, 0.2, MAT_STUDDED, BF_SOLID); // top at y=1.0
+  w4.addBrick(3, 6.4, 0, 4, 2, 4, 0.6, 0.6, 0.6, MAT_STUDDED, BF_SOLID); // bot at y=5.4, headroom above step = 4.4 < 5.0
+  w4.rebuildSpatialGrid();
+  w4.pAlive[0] = 1;
+  w4.pPosX[0] = 0.0; w4.pPosY[0] = 0.02; w4.pPosZ[0] = 0;
+  w4.pGrounded[0] = 1;
+  w4.inMoveX[0] = 1;
+  for (let t = 0; t < 10; t++) stepWorld(w4, 1 / 30);
+  assert.ok(w4.pPosY[0] < 0.5, `Step-up under low ceiling must be blocked cleanly (got y=${w4.pPosY[0]})`);
+
+  // 5. Large-map far plane (1800) preserves bricks at z=-800 without clipping
+  const w5 = new WorldState();
+  w5.resetPools();
+  for (let i = 0; i < 66; i++) {
+    w5.addBrick(0, 0, -20 - i, 1, 1, 1, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  }
+  w5.addBrick(0, 10, -800, 12, 20, 12, 0.9, 0.3, 0.2, MAT_STUDDED, BF_SOLID);
+  const view5 = new Float32Array(16);
+  const proj5 = new Float32Array(16);
+  const vp5 = new Float32Array(16);
+  mat4LookAt(view5, 0, 5, 0, 0, 5, -20, 0, 1, 0);
+  mat4Perspective(proj5, (65 * Math.PI) / 180, 16 / 9, 0.4, 1800, true);
+  mat4Multiply(vp5, proj5, view5);
+  const batches5 = new RenderBatches();
+  batches5.buildFromWorld(w5, -1, vp5, 0, 5, 0);
+  assert.equal(batches5.brickOpaqueCount, 67, 'Far plane 1800 must render distant bricks at z=-800');
+
+  // 6. Client prediction (isClient=true) never deactivates BF_VANISHING bricks locally
+  const w6 = new WorldState();
+  w6.resetPools();
+  const vb = w6.addBrick(0, 0, 0, 4, 1, 4, 0.4, 0.8, 1.0, MAT_NEON, BF_SOLID | BF_VANISHING);
+  w6.bTimer[vb] = 0.01;
+  stepWorld(w6, 1 / 30, undefined, true);
+  assert.equal(w6.bActive[vb], 1, 'isClient=true must keep BF_VANISHING brick active until server snapshot');
+  w6.bTimer[vb] = 0.01;
+  stepWorld(w6, 1 / 30, undefined, false);
+  assert.equal(w6.bActive[vb], 0, 'Authoritative server/solo must deactivate expired BF_VANISHING brick');
 });
