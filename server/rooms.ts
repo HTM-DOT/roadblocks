@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { Pool, Client as PgClient } from 'pg';
 import { pgSslOption, type RoadblocksRepository } from './db';
-import type { LiveWsServerInfo } from './types';
+import type { DataStoreBackend, LiveWsServerInfo, WorldStateDelta } from './types';
 import { defaultAvatar, sanitizeAvatar, type AvatarConfig } from '../src/engine/avatar';
 import { PLACE_BY_ID, type PlaceId } from '../src/platform/places';
 import { ServerGameRoom } from './gameRoom';
@@ -60,10 +60,13 @@ export interface BusAdapter {
 export interface WsRoomHubOptions {
   busAdapter?: BusAdapter;
   sharedRoomsMap?: Map<string, SharedRoom>;
+  datastore?: DataStoreBackend;
 }
 
 type BusMessage =
   | { kind: 'rooms_sync'; from: string; seq?: number }
+  | { kind: 'world_delta'; from: string; seq?: number; placeId: string; originRoomId: string; delta: WorldStateDelta }
+  | { kind: 'world_reset'; from: string; seq?: number; placeId: string; newVersion: number }
   | { kind: 'bin'; from: string; seq?: number; toClientId?: string; roomId?: string; excludeClientId?: string; b64: string; z?: 1 }
   | { kind: 'bin_to_room'; from: string; seq?: number; roomId: string; senderClientId: string; b64: string; z?: 1 }
   | { kind: 'room_join'; from: string; seq?: number; roomId: string; member: SharedMember }
@@ -111,6 +114,7 @@ export class WsRoomHub {
   private busAdapterSubscribed = false;
   private busAdapterSubPromise: Promise<void> | null = null;
   private sharedRoomsMap: Map<string, SharedRoom> | null = null;
+  private datastore: DataStoreBackend | undefined;
   private busPubClient: PgClient | null = null;
   private pubConnectingPromise: Promise<PgClient | null> | null = null;
   private hostHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
@@ -126,6 +130,7 @@ export class WsRoomHub {
     this.repo = repo;
     this.busAdapter = opts?.busAdapter ?? null;
     this.sharedRoomsMap = opts?.sharedRoomsMap ?? null;
+    this.datastore = opts?.datastore;
     if (httpServer) {
       this.wss = new WebSocketServer({ server: httpServer, path: '/ws', maxPayload: 64 * 1024, perMessageDeflate: false });
       this.wss.on('connection', (ws) => this.handleConnection(ws));
@@ -407,6 +412,48 @@ export class WsRoomHub {
     this.enqueueBus(msg, null);
   }
 
+  private createGameRoom(serverId: string, placeId: string): ServerGameRoom {
+    const gameRoom = new ServerGameRoom(serverId, placeId, this.repo, {
+      sendBinaryToClient: (cid, data) => this.deliverBinaryToClient(cid, Buffer.from(data)),
+      broadcastBinaryToRoom: (data, excludeClientId) => this.broadcastBinaryToRoom(serverId, Buffer.from(data), excludeClientId),
+    }, true, {
+      datastore: this.datastore,
+      onWorldDelta: (pid, originRoomId, delta) => {
+        this.deliverWorldDeltaLocal(pid, originRoomId, delta);
+        this.publishBus({ kind: 'world_delta', from: this.isolateId, placeId: pid, originRoomId, delta });
+      },
+    });
+    this.gameRooms.set(serverId, gameRoom);
+    void gameRoom.initPersistence();
+    // Without a listener this isolate would never receive world deltas or resets from its sibling rooms.
+    void this.ensureListener();
+    return gameRoom;
+  }
+
+  // Async so the player's saved data loads before spawn (hat scripts read it on spawn).
+  private addLocalPlayer(gameRoom: ServerGameRoom, client: WsClient, slot: number): void {
+    gameRoom.addPlayerAsync(client.id, slot, client.userId, client.username, client.avatar, client.customTShirtPixels)
+      .catch((err) => console.error('[WsRoomHub] addPlayer failed:', err));
+  }
+
+  /** Other rooms of the same place on this isolate. The origin room already applied its own delta. */
+  private deliverWorldDeltaLocal(placeId: string, originRoomId: string, delta: WorldStateDelta): void {
+    for (const [sid, gr] of this.gameRooms) {
+      if (sid !== originRoomId && gr.placeId === placeId) gr.applyRemoteWorldDelta(delta);
+    }
+  }
+
+  private applyWorldResetLocal(placeId: string, newVersion: number): void {
+    for (const gr of this.gameRooms.values()) {
+      if (gr.placeId === placeId) gr.applyWorldReset(newVersion);
+    }
+  }
+
+  public broadcastWorldReset(placeId: string, newVersion: number): void {
+    this.applyWorldResetLocal(placeId, newVersion);
+    this.publishBus({ kind: 'world_reset', from: this.isolateId, placeId, newVersion });
+  }
+
   private handleBusPayload(raw: string): void {
     let msg: BusMessage;
     try {
@@ -421,6 +468,16 @@ export class WsRoomHub {
         this.broadcastRoomsLocal();
         this.broadcastPresence();
       });
+      return;
+    }
+
+    if (msg.kind === 'world_delta') {
+      this.deliverWorldDeltaLocal(msg.placeId, msg.originRoomId, msg.delta);
+      return;
+    }
+
+    if (msg.kind === 'world_reset') {
+      this.applyWorldResetLocal(msg.placeId, msg.newVersion);
       return;
     }
 
@@ -820,11 +877,7 @@ export class WsRoomHub {
       await this.saveRoomToDb(room);
 
       // Spawn authoritative ServerGameRoom on this isolate (runs physics + server-only scripts!)
-      const gameRoom = new ServerGameRoom(serverId, placeId, this.repo, {
-        sendBinaryToClient: (cid, data) => this.deliverBinaryToClient(cid, Buffer.from(data)),
-        broadcastBinaryToRoom: (data, excludeClientId) => this.broadcastBinaryToRoom(serverId, Buffer.from(data), excludeClientId),
-      });
-      this.gameRooms.set(serverId, gameRoom);
+      const gameRoom = this.createGameRoom(serverId, placeId);
       this.sessionTokens.set(sessionToken, {
         serverId,
         slot: 0,
@@ -846,7 +899,7 @@ export class WsRoomHub {
         serverName,
         sessionToken,
       });
-      gameRoom.addPlayer(client.id, 0, client.userId, client.username, client.avatar, client.customTShirtPixels);
+      this.addLocalPlayer(gameRoom, client, 0);
       this.broadcastRooms();
       this.broadcastPresence();
       return;
@@ -906,7 +959,7 @@ export class WsRoomHub {
 
       const localGameRoom = this.gameRooms.get(room.serverId);
       if (localGameRoom) {
-        localGameRoom.addPlayer(client.id, freeSlot, client.userId, client.username, client.avatar, client.customTShirtPixels);
+        this.addLocalPlayer(localGameRoom, client, freeSlot);
       } else if (room.hostClientId === 'server') {
         await this.ensureListener();
         this.enqueueBus({ kind: 'room_join', from: this.isolateId, roomId: room.serverId, member });
@@ -966,7 +1019,7 @@ export class WsRoomHub {
 
       const localGameRoom = this.gameRooms.get(room.serverId);
       if (localGameRoom) {
-        localGameRoom.addPlayer(client.id, slot, client.userId, client.username, client.avatar, client.customTShirtPixels);
+        this.addLocalPlayer(localGameRoom, client, slot);
       } else if (room.hostClientId === 'server') {
         await this.ensureListener();
         this.enqueueBus({ kind: 'room_join', from: this.isolateId, roomId: room.serverId, member });

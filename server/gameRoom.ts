@@ -789,19 +789,59 @@ export class ServerGameRoom {
     this.worldVersion = saved.version;
     this.scriptRuntime.hydrateGlobalVars(saved.globalVars);
     this.replayPersistedTagState(saved.tagState);
-    const env = saved.envState;
+    this.applyEnvState(saved.envState);
+    this.scriptRuntime.fireWorldLoaded();
+  }
+
+  /** Applies a delta another room of this place flushed. The origin already wrote it, so nothing is recorded here. */
+  public applyRemoteWorldDelta(delta: WorldStateDelta): void {
+    if (this.disposed || delta.version !== this.worldVersion) return;
+    if (delta.globalVars) this.scriptRuntime.hydrateGlobalVars(delta.globalVars);
+    if (delta.envState) this.applyEnvState(delta.envState);
+    if (delta.tagState) this.pendingTagOps.push(...this.replayPersistedTagState(delta.tagState));
+  }
+
+  /** Reloads the base place after a creator reset. The new version makes stale in-flight deltas no-ops. */
+  public applyWorldReset(newVersion: number): void {
+    if (this.disposed) return;
+    this.worldVersion = newVersion;
+    this.pendingWorld = null;
+    this.latestTagState.clear();
+    this.pendingTagOps.length = 0;
+    // The Rapier world still holds the old bricks; loadPlaceWorld rebuilds one if the new map needs it.
+    this.rapierBackend?.dispose();
+    this.rapierBackend = null;
+    this.world.physicsBackend = null;
+    // loadPlaceWorld also clears runtime globals and clears pConnected, so connected players are re-added below.
+    this.loadPlaceWorld();
+    for (const p of this.players.values()) {
+      this.world.pConnected[p.slot] = 1;
+      this.world.spawnPlayerAtMapSpawn(p.slot, this.simCallbacks);
+      this.sendWelcomeToClient(p.clientId, p.slot);
+    }
+    this.world.bSyncAllDynTicks = 6;
+    this.world.bSyncAllBricksTicks = 30;
+    this.transport.broadcastBinaryToRoom(Buffer.from(encodeScriptHudPacket(1, 'Mundo resetado pelo criador')));
+    this.scriptRuntime.fireWorldLoaded();
+  }
+
+  private applyEnvState(env: PersistedEnvState): void {
     if (env.atmosphere !== undefined) this.world.atmospherePreset = env.atmosphere === 'auto' ? '' : env.atmosphere;
     if (env.gravity !== undefined) this.world.gravity = Math.max(5, Math.min(180, env.gravity));
     if (env.fluidLevel !== undefined) {
       this.world.hazardFluidActive = true;
       this.world.acidLevel = env.fluidLevel;
     }
-    this.scriptRuntime.fireWorldLoaded();
   }
 
-  private replayPersistedTagState(tagState: Record<string, PersistedTagEntry>): void {
+  /**
+   * Applies persisted tag state to the world and returns the ops clients need.
+   * Rotation and moves are cumulative, so only the step since this room last applied the tag is replayed.
+   */
+  private replayPersistedTagState(tagState: Record<string, PersistedTagEntry>): TagOpEntry[] {
     const ops: TagOpEntry[] = [];
     for (const [tag, e] of Object.entries(tagState)) {
+      const prev = this.latestTagState.get(tag);
       const st: TagStateRecord = {
         active: e.active,
         color: e.color,
@@ -816,8 +856,12 @@ export class ServerGameRoom {
         moveOffset: e.moveOffset,
       };
       this.latestTagState.set(tag, st);
-      ops.push(...this.tagRecordOps(tag, st));
-      if (st.moveOffset) ops.push({ op: TAG_OP_MOVE, tag, a: st.moveOffset[0], b: st.moveOffset[1], c: st.moveOffset[2] });
+      ops.push(...this.tagRecordOps(tag, { ...st, rotDelta: ((e.rot ?? 0) - (prev?.rotDelta ?? 0)) & 3 }));
+      // A saved position resets the brick first, so its full saved offset is applied on top of it.
+      const from = e.pos !== undefined ? [0, 0, 0] : (prev?.moveOffset ?? [0, 0, 0]);
+      const cur = e.moveOffset ?? [0, 0, 0];
+      const step = [cur[0] - from[0], cur[1] - from[1], cur[2] - from[2]];
+      if (step.some((v) => v !== 0)) ops.push({ op: TAG_OP_MOVE, tag, a: step[0], b: step[1], c: step[2] });
     }
     // Reuse the client's wire decoder so server brick state matches what clients apply.
     for (const chunk of encodeTagOpsPackets(ops)) {
@@ -827,6 +871,7 @@ export class ServerGameRoom {
     for (const tag of Object.keys(tagState)) {
       for (const i of this.world.getBricksByTag(tag)) this.world.markBrickChanged(i);
     }
+    return ops;
   }
 
   /** Awaitable: flushes dirty players and the pending world delta, then waits for every write in flight. */

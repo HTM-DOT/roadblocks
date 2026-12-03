@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import express, { type Request, type Response } from 'express';
 import { RoadblocksRepository, verifyPassword } from './db';
 import { WsRoomHub } from './rooms';
+import { InMemoryDataStore, PostgresDataStore } from './datastore';
 import {
   MAX_STUDIO_BRICKS,
   packBricks,
@@ -199,7 +200,9 @@ export async function startServer(
   };
 
   const httpServer = http.createServer(app);
-  const hub = new WsRoomHub(options?.attachWs === false ? null : httpServer, repo);
+  const pg = await repo.getPgPool().catch(() => null);
+  const datastore = pg ? new PostgresDataStore(pg) : new InMemoryDataStore();
+  const hub = new WsRoomHub(options?.attachWs === false ? null : httpServer, repo, { datastore });
   const authUser = (req: Request): UserRecord | null => repo.getUserByToken(extractToken(req));
 
   // Keep state synchronized across serverless isolates when backed by Postgres (serialized mutations).
@@ -716,6 +719,7 @@ export async function startServer(
       })(),
       killPlaneY: typeof body.killPlaneY === 'number' && Number.isFinite(body.killPlaneY) ? Math.max(-256, Math.min(256, body.killPlaneY)) : -28,
       copyLocked: body.copyLocked === false ? false : true,
+      persistentWorld: Boolean(body.persistentWorld),
       thumbCamera: body.thumbCamera &&
         Array.isArray(body.thumbCamera.eye) && body.thumbCamera.eye.length === 3 && body.thumbCamera.eye.every((v: unknown) => typeof v === 'number' && Number.isFinite(v)) &&
         Array.isArray(body.thumbCamera.target) && body.thumbCamera.target.length === 3 && body.thumbCamera.target.every((v: unknown) => typeof v === 'number' && Number.isFinite(v))
@@ -737,6 +741,22 @@ export async function startServer(
     repo.upsertPlace(rec);
     repo.addFeedPost(user, `Published a new Place in Roadblocks Studio: "${rec.title}"!`);
     res.status(existing ? 200 : 201).json({ place: rec });
+  });
+
+  app.post('/api/places/:id/world/reset', async (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in to reset a world.' }); return; }
+    const place = repo.state.places[req.params.id];
+    if (!place) { res.status(404).json({ error: 'Place not found.' }); return; }
+    if (place.creatorId !== user.id) { res.status(403).json({ error: 'Only the creator can reset this world.' }); return; }
+    try {
+      const version = await datastore.resetWorldState(place.id);
+      hub.broadcastWorldReset(place.id, version);
+      res.json({ ok: true, version });
+    } catch (err) {
+      console.error(`[datastore] world reset failed (${place.id}):`, err);
+      res.status(500).json({ error: 'Could not reset the world. Try again.' });
+    }
   });
 
   app.post('/api/places/:id/visit', rateLimit('visit', 20, 60_000), (req, res) => {
