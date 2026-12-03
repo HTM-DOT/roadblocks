@@ -559,7 +559,7 @@ export class WorldState {
   public pLastAttacker = new Int8Array(MAX_PLAYERS);
   public pLastHitTime = new Float32Array(MAX_PLAYERS);
   public pEliminated = new Uint8Array(MAX_PLAYERS); // for last-player-standing rounds
-  public pStandingBrick = new Int16Array(MAX_PLAYERS); // brick index stood on last tick (-1 if airborne)
+  public pStandingBrick = new Int32Array(MAX_PLAYERS).fill(-1); // brick index stood on last tick (-1 if airborne)
   public pSeatedBrick = new Int32Array(MAX_PLAYERS).fill(-1);
   public pSkipStep = new Uint8Array(MAX_PLAYERS);
   public pSeatCooldown = new Float32Array(MAX_PLAYERS);

@@ -149,7 +149,13 @@ class LocalFileBackend implements PersistenceBackend {
   }
 }
 
-type PgQueryable = { query: (sql: string, params?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }> };
+type PgQueryable = {
+  query: (sql: string, params?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }>;
+  connect?: () => Promise<{
+    query: (sql: string, params?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }>;
+    release: () => void;
+  }>;
+};
 
 export class PostgresBackend implements PersistenceBackend {
   public readonly kind = 'postgres' as const;
@@ -225,28 +231,39 @@ export class PostgresBackend implements PersistenceBackend {
       for (const id of deleted) toUpsert.delete(id);
     }
 
-    for (const id of toUpsert) {
-      const rec = state.places[id];
-      if (!rec) continue;
-      await p.query(
-        `INSERT INTO roadblocks_places (id, payload, updated_at) VALUES ($1, $2::jsonb, NOW())
-         ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
-        [id, JSON.stringify(rec)]
-      );
-    }
-    if (deleted) {
-      for (const id of deleted) {
-        await p.query(`DELETE FROM roadblocks_places WHERE id = $1`, [id]);
+    const client = typeof p.connect === 'function' ? await p.connect() : null;
+    const q = client || p;
+    try {
+      await q.query('BEGIN');
+      for (const id of toUpsert) {
+        const rec = state.places[id];
+        if (!rec) continue;
+        await q.query(
+          `INSERT INTO roadblocks_places (id, payload, updated_at) VALUES ($1, $2::jsonb, NOW())
+           ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
+          [id, JSON.stringify(rec)]
+        );
       }
-    }
+      if (deleted) {
+        for (const id of deleted) {
+          await q.query(`DELETE FROM roadblocks_places WHERE id = $1`, [id]);
+        }
+      }
 
-    const stateWithoutPlaces: DbStateSnapshot = { ...state, places: {} };
-    await p.query(
-      `INSERT INTO roadblocks_state (id, payload, updated_at) VALUES ('main', $1::jsonb, NOW())
-       ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
-      [JSON.stringify(stateWithoutPlaces)]
-    );
-    this.pendingLegacyMigrationIds.clear();
+      const stateWithoutPlaces: DbStateSnapshot = { ...state, places: {} };
+      await q.query(
+        `INSERT INTO roadblocks_state (id, payload, updated_at) VALUES ('main', $1::jsonb, NOW())
+         ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
+        [JSON.stringify(stateWithoutPlaces)]
+      );
+      await q.query('COMMIT');
+      this.pendingLegacyMigrationIds.clear();
+    } catch (err) {
+      try { await q.query('ROLLBACK'); } catch { /* ignore rollback error */ }
+      throw err;
+    } finally {
+      client?.release();
+    }
   }
 }
 
@@ -254,8 +271,9 @@ export class RoadblocksRepository {
   public state: DbStateSnapshot;
   private backend: PersistenceBackend;
   private saveTimer: NodeJS.Timeout | null = null;
-  private dirtyPlaceIds = new Set<string>();
-  private deletedPlaceIds = new Set<string>();
+  private dirtyPlaceRev = new Map<string, number>();
+  private deletedPlaceRev = new Map<string, number>();
+  private placeRevSeq = 0;
 
   private constructor(backend: PersistenceBackend, state: DbStateSnapshot) {
     this.backend = backend;
@@ -311,8 +329,8 @@ export class RoadblocksRepository {
   }
 
   public markPlaceDirty(placeId: string): void {
-    this.deletedPlaceIds.delete(placeId);
-    this.dirtyPlaceIds.add(placeId);
+    this.deletedPlaceRev.delete(placeId);
+    this.dirtyPlaceRev.set(placeId, ++this.placeRevSeq);
   }
 
   public scheduleSave(): void {
@@ -328,11 +346,18 @@ export class RoadblocksRepository {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
-    const dirtySnapshot = new Set(this.dirtyPlaceIds);
-    const deletedSnapshot = new Set(this.deletedPlaceIds);
-    await this.backend.save(this.state, { dirtyIds: dirtySnapshot, deletedIds: deletedSnapshot });
-    for (const id of dirtySnapshot) this.dirtyPlaceIds.delete(id);
-    for (const id of deletedSnapshot) this.deletedPlaceIds.delete(id);
+    const dirtySnapshot = new Map(this.dirtyPlaceRev);
+    const deletedSnapshot = new Map(this.deletedPlaceRev);
+    await this.backend.save(this.state, {
+      dirtyIds: new Set(dirtySnapshot.keys()),
+      deletedIds: new Set(deletedSnapshot.keys()),
+    });
+    for (const [id, rev] of dirtySnapshot) {
+      if (this.dirtyPlaceRev.get(id) === rev) this.dirtyPlaceRev.delete(id);
+    }
+    for (const [id, rev] of deletedSnapshot) {
+      if (this.deletedPlaceRev.get(id) === rev) this.deletedPlaceRev.delete(id);
+    }
   }
 
   public async reloadFromBackend(): Promise<void> {
@@ -340,6 +365,8 @@ export class RoadblocksRepository {
     try {
       const loaded = await this.backend.load();
       if (loaded) {
+        this.dirtyPlaceRev.clear();
+        this.deletedPlaceRev.clear();
         const initial = createInitialState();
         this.state = {
           ...initial,
@@ -558,8 +585,8 @@ export class RoadblocksRepository {
     const existing = this.state.places[placeId];
     if (!existing || existing.creatorId !== userId) return false;
     delete this.state.places[placeId];
-    this.dirtyPlaceIds.delete(placeId);
-    this.deletedPlaceIds.add(placeId);
+    this.dirtyPlaceRev.delete(placeId);
+    this.deletedPlaceRev.set(placeId, ++this.placeRevSeq);
     delete this.state.guestbook[placeId];
     delete this.state.highScores[placeId];
     for (const u of Object.values(this.state.users)) {

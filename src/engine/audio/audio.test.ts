@@ -343,7 +343,7 @@ function mkMoveWorld(n = 4): MovementAudioWorld {
   return {
     pConnected: new Uint8Array(n), pAlive: new Uint8Array(n), pGrounded: new Uint8Array(n),
     pVelX: new Float32Array(n), pVelY: new Float32Array(n), pVelZ: new Float32Array(n),
-    pAnimPhase: new Float32Array(n), pStandingBrick: new Int16Array(n).fill(-1), bMat: new Uint8Array(16),
+    pAnimPhase: new Float32Array(n), pStandingBrick: new Int32Array(n).fill(-1), bMat: new Uint8Array(16),
   };
 }
 function moveHarness() {

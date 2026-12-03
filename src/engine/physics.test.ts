@@ -1176,6 +1176,8 @@ test('60k brick limit: MAX_STUDIO_BRICKS, MAX_BRICKS Uint16 boundary, and spatia
   w.markBrickChanged(lastIdx);
   assert.equal(w.bDirtyList[w.bDirtyCount - 1], 65_534, 'Uint16 dirty list must preserve index 65534');
   assert.equal(w.bChangedList[w.bChangedCount - 1], 65_534, 'Uint16 changed list must preserve index 65534');
+  w.pStandingBrick[0] = 40_000;
+  assert.equal(w.pStandingBrick[0], 40_000, 'pStandingBrick must not overflow Int16 at brick index >= 32768');
   assert.equal(w.addBrick(0, 0, 0, 1, 1, 1, 0.5, 0.5, 0.5, MAT_STUDDED, 0), -1, 'Exceeding MAX_BRICKS must return -1');
 });
 

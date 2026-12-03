@@ -14,6 +14,7 @@ function makePlace(id: string, creatorId = 'u1', title = 'Test Place'): Publishe
     maxPlayers: 8,
     tools: [],
     bricks: [],
+    brickCount: 1,
     packedBricks: { v: 1, tags: [], rows: [[0, 0, 0, 4, 2, 4, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0]] },
     thumbCamera: { eye: [10, 10, 10], target: [0, 0, 0] },
     thumbDataUrl: '',
@@ -35,6 +36,7 @@ class FakePgPool {
   public async query(sql: string, params?: unknown[]): Promise<{ rows: Array<Record<string, unknown>> }> {
     this.queries.push({ sql, params });
     const q = sql.replace(/\s+/g, ' ').trim();
+    if (q === 'BEGIN' || q === 'COMMIT' || q === 'ROLLBACK') return { rows: [] };
     if (q.startsWith('CREATE TABLE')) return { rows: [] };
     if (q.startsWith("SELECT payload FROM roadblocks_state WHERE id = 'main'")) {
       return { rows: this.stateRow ? [{ payload: this.stateRow }] : [] };
@@ -109,4 +111,9 @@ test('RoadblocksRepository only writes dirty/deleted places and retries on upser
   assert.equal(deleted, true);
   await repo.flushNow();
   assert.equal(pool.placeRows.has('comm-p1'), false);
+
+  // Transaction wrapping: save() must run inside BEGIN .. COMMIT and ROLLBACK on error
+  assert.ok(pool.queries.some((q) => q.sql.trim() === 'BEGIN'), 'PostgresBackend.save must begin a transaction');
+  assert.ok(pool.queries.some((q) => q.sql.trim() === 'COMMIT'), 'PostgresBackend.save must commit the transaction');
+  assert.ok(pool.queries.some((q) => q.sql.trim() === 'ROLLBACK'), 'PostgresBackend.save must rollback on failure');
 });

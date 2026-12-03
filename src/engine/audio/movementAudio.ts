@@ -17,7 +17,7 @@ export interface MovementAudioWorld {
   pVelY: Float32Array;
   pVelZ: Float32Array;
   pAnimPhase: Float32Array;
-  pStandingBrick: Int16Array;
+  pStandingBrick: Int32Array;
   bMat: Uint8Array;
 }
 

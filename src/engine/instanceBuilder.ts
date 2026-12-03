@@ -52,7 +52,7 @@ import {
 export const INSTANCE_FLOATS = 24;
 export const INSTANCE_BYTES = INSTANCE_FLOATS * 4;
 
-export const MAX_BRICK_INST = 65536;
+export const MAX_BRICK_INST = 70000;
 export const MAX_TRANSP_INST = 16384;
 export const MAX_HEAD_INST = 16;
 export const MAX_SPHERE_INST = 2048;

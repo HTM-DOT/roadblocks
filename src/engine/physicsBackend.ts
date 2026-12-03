@@ -11,6 +11,7 @@
 import RAPIER from '@dimforge/rapier3d-compat';
 import {
   WorldState,
+  MAX_BRICKS,
   MAX_PLAYERS,
   PLAYER_HALF_W,
   PLAYER_HEIGHT,
@@ -64,7 +65,7 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
   private waterBrickList: number[] = [];
   private jointEntries: JointHandleEntry[] = [];
   private ragdolls: Array<{ bodies: RAPIER.RigidBody[]; debrisSlots: number[]; life: number }> = [];
-  private prevSpeedByBrick = new Float32Array(12288);
+  private prevSpeedByBrick = new Float32Array(MAX_BRICKS);
   private syncedBrickCount = -1;
 
   public isReady(): boolean {
