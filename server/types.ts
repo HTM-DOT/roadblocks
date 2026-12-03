@@ -1,10 +1,12 @@
 // Shared full-stack domain types for Roadblocks Game Platform.
-// Supports 12,000-brick compact packed serialization, Scratch-style visual block scripts,
+// Supports 60,000-brick compact packed serialization, Scratch-style visual block scripts,
 // official accounts (Roadblocks, Klautthe, Jemni), and zero fake seeded data.
 
 import type { AvatarConfig } from '../src/engine/avatar';
 import type { SoundPatch } from '../src/engine/audio/patch';
 import type { DailyQuestState } from '../src/platform/quests';
+
+export const MAX_STUDIO_BRICKS = 60_000;
 
 export interface SerializedBrick {
   x: number;

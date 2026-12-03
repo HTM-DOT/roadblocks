@@ -233,3 +233,12 @@ test('OBB collision on rotated dynamic brick, VehicleSeat driving/exit, and 6-li
 
   backend.dispose();
 });
+
+test('RapierPhysicsBackend prevSpeedByBrick scales to MAX_BRICKS (65,535)', async () => {
+  await initRapierPhysics();
+  const { MAX_BRICKS } = await import('./physics');
+  const backend = new RapierPhysicsBackend();
+  const arr = (backend as unknown as { prevSpeedByBrick: Float32Array }).prevSpeedByBrick;
+  assert.equal(arr.length, MAX_BRICKS, 'prevSpeedByBrick must match MAX_BRICKS so bricks >= 12288 do not compute NaN deltaV');
+  backend.dispose();
+});

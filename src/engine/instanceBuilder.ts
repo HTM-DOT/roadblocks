@@ -52,13 +52,13 @@ import {
 export const INSTANCE_FLOATS = 24;
 export const INSTANCE_BYTES = INSTANCE_FLOATS * 4;
 
-export const MAX_BRICK_INST = 16384;
-export const MAX_TRANSP_INST = 4096;
+export const MAX_BRICK_INST = 70000;
+export const MAX_TRANSP_INST = 16384;
 export const MAX_HEAD_INST = 16;
-export const MAX_SPHERE_INST = 512;
+export const MAX_SPHERE_INST = 2048;
 export const MAX_SWORD_INST = 16;
-export const MAX_WEDGE_INST = 2048;
-export const MAX_WEDGE_TRANSP_INST = 512;
+export const MAX_WEDGE_INST = 8192;
+export const MAX_WEDGE_TRANSP_INST = 2048;
 
 // Smooth accessory & shape meshes (index = props[] slot; renderers build them in this order). PROP_SPHERE routes to the sphere batch.
 export const PROP_CYL = 0;
@@ -68,7 +68,7 @@ export const PROP_TORUS = 3;
 export const PROP_CORNER_WEDGE = 4;
 export const PROP_SPHERE = 5;
 export const PROP_MESH_COUNT = 5;
-export const MAX_PROP_INST = 1024;
+export const MAX_PROP_INST = 4096;
 export const MAX_POINT_LIGHTS = 16;
 
 // Klautthe accessory palette (RGB 0..1), module-level so hats allocate no color arrays per frame.

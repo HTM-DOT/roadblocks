@@ -484,3 +484,18 @@ test('remote player pGrounded replicates in snapshot and advances remote pAnimPh
   stepWorld(client, 1 / 30, undefined, true, 1);
   assert.ok(client.pAnimPhase[0] > 0.1, `Remote walking player pAnimPhase must advance on client, got ${client.pAnimPhase[0]}`);
 });
+
+test('pSeatedBrick snapshot roundtrip preserves brick indices >= 32768 without Int16 wrap', () => {
+  const host = new WorldState();
+  host.resetPools();
+  host.pConnected[0] = 1;
+  host.pAlive[0] = 1;
+  host.pSeatedBrick[0] = 40_000;
+
+  const snap = encodeSnapshotPacket(host, 10);
+  const client = new WorldState();
+  client.resetPools();
+  applySnapshotPacket(new DataView(snap.buffer, snap.byteOffset, snap.byteLength), client, 1);
+
+  assert.equal(client.pSeatedBrick[0], 40_000, 'pSeatedBrick must use Uint16 on wire so indices 32768..65534 do not wrap negative');
+});

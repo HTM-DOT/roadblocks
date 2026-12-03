@@ -9,6 +9,7 @@ import express, { type Request, type Response } from 'express';
 import { RoadblocksRepository, verifyPassword } from './db';
 import { WsRoomHub } from './rooms';
 import {
+  MAX_STUDIO_BRICKS,
   packBricks,
   sanitizePlaceForPublicSummary,
   sanitizePlaceForPlay,
@@ -49,7 +50,6 @@ import { ALL_BADGES, PLACE_BY_ID, PLACES } from '../src/platform/places';
 import { sanitizeCustomSfxList } from '../src/engine/audio/sfxAsset';
 
 const PORT = Number(process.env.PORT || 3000);
-const MAX_STUDIO_BRICKS = 12_000;
 
 function extractToken(req: Request): string | undefined {
   const auth = req.headers.authorization;
@@ -127,7 +127,7 @@ export async function startServer(
 ) {
   const repo = await RoadblocksRepository.init();
   const app = express();
-  app.use(express.json({ limit: '6mb' }));
+  app.use(express.json({ limit: '16mb' }));
 
   const defaultAllowedOrigins = new Set<string>([
     'https://htm-dot.github.io',
@@ -739,7 +739,10 @@ export async function startServer(
   app.post('/api/places/:id/visit', rateLimit('visit', 20, 60_000), (req, res) => {
     const pid = req.params.id;
     const comm = repo.state.places[pid];
-    if (comm) comm.visits++;
+    if (comm) {
+      comm.visits++;
+      repo.markPlaceDirty(pid);
+    }
     else if (PLACE_BY_ID[pid as keyof typeof PLACE_BY_ID]) {
       const c = repo.state.officialCounters[pid] || { visits: 0, likes: 0, dislikes: 0, favorites: 0 };
       c.visits++;
@@ -777,6 +780,7 @@ export async function startServer(
       if (vote === 'up') counter.likes++;
       else counter.dislikes++;
     }
+    if (comm) repo.markPlaceDirty(pid);
     repo.scheduleSave();
     res.json({ ok: true, vote: user.votes[pid] || null, likes: counter.likes, dislikes: counter.dislikes });
   });
@@ -801,6 +805,7 @@ export async function startServer(
       counter.favorites++;
       favorited = true;
     }
+    if (comm) repo.markPlaceDirty(pid);
     repo.scheduleSave();
     res.json({ ok: true, favorited, favorites: counter.favorites });
   });

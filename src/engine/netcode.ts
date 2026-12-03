@@ -361,7 +361,7 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
     for (let i = 0; i < MAX_PLAYERS && o + 3 <= TX_SNAP_BUF.byteLength; i++) {
       if (world.pConnected[i] && world.pSeatedBrick[i] >= 0) {
         v.setUint8(o++, i);
-        v.setInt16(o, world.pSeatedBrick[i], true); o += 2;
+        v.setUint16(o, world.pSeatedBrick[i], true); o += 2;
         seatSent++;
       }
     }
@@ -1794,7 +1794,7 @@ export function applySnapshotPacket(
     const seatCount = view.getUint8(o++);
     for (let k = 0; k < seatCount && o + 3 <= view.byteLength; k++) {
       const slot = view.getUint8(o++);
-      const bIdx = view.getInt16(o, true); o += 2;
+      const bIdx = view.getUint16(o, true); o += 2;
       if (slot < MAX_PLAYERS) world.pSeatedBrick[slot] = bIdx;
     }
   }

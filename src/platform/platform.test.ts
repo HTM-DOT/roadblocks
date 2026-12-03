@@ -153,3 +153,42 @@ test('Platform Regressions: Offline searchGlobal matches official places & Onlin
   assert.equal(guestQuests.progress.win_match, 0, 'Online guest must not inherit offline store quest progress');
   assert.equal(guestQuests.progress.play_rounds, 0);
 });
+
+test('Offline publishPlace surfaces localStorage QuotaExceededError and rolls back in-memory list', async () => {
+  const mem = new Map<string, string>();
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => {
+      if (k === 'roadblocks_offline_places_v1') {
+        const err = new Error('QuotaExceededError');
+        err.name = 'QuotaExceededError';
+        throw err;
+      }
+      mem.set(k, String(v));
+    },
+    removeItem: (k: string) => { mem.delete(k); },
+  };
+  (globalThis as any).window = {
+    location: { origin: 'http://localhost:3000', protocol: 'http:', host: 'localhost:3000', hostname: 'localhost', search: '' },
+  };
+  const { platformApi } = await import('./api');
+  (platformApi as any).appMode = 'offline';
+  (platformApi as any).mode = 'offline';
+  const beforeCount = platformApi.offlinePlaces.length;
+
+  await assert.rejects(
+    () =>
+      platformApi.publishPlace({
+        title: 'Huge Offline Build',
+        description: 'Too big for localStorage',
+        genre: 'Social',
+        maxPlayers: 8,
+        tools: [],
+        bricks: [{ x: 0, y: 1, z: 0, sx: 4, sy: 2, sz: 4, colorIdx: 0, mat: 0, flags: 1 }],
+        thumbCamera: { eye: [10, 10, 10], target: [0, 0, 0] },
+        thumbDataUrl: '',
+      }),
+    /storage full|quota|online/i
+  );
+  assert.equal(platformApi.offlinePlaces.length, beforeCount, 'Failed offline save must roll back in-memory offlinePlaces');
+});

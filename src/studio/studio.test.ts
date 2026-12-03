@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
-import { RoadblocksStudioEngine, STUDIO_PARTS } from './studio';
+import { RoadblocksStudioEngine, STUDIO_PARTS, MAX_STUDIO_BRICKS } from './studio';
 import {
   WorldState,
   stepWorld,
@@ -577,4 +577,32 @@ test('Custom Tool Creator: loadCustomPlace, execution categories, p_give_custom_
   assert.equal(customFired, defs[projIdx].name);
   const activeProj = w.prActive.reduce((s, v) => s + v, 0);
   assert.ok(activeProj >= 1, 'Custom projectile/explosive tool should spawn a projectile');
+});
+
+test('Studio incremental world patching avoids resetPools on in-place edits and updates world SoA directly', () => {
+  assert.equal(MAX_STUDIO_BRICKS, 60_000);
+  const mk = (x: number, y: number, z: number) => ({ x, y, z, sx: 4, sy: 2, sz: 4, colorIdx: 0, mat: MAT_STUDDED, flags: BF_SOLID });
+  const studio = new RoadblocksStudioEngine(null as any, [mk(0, 1, 0), mk(10, 1, 0)], () => {});
+  (studio as any).syncWorldFromBricks();
+  assert.equal((studio as any).worldDirty, false);
+  assert.equal((studio as any).world.brickCount, 2);
+
+  let resetCalls = 0;
+  const origReset = (studio as any).world.resetPools.bind((studio as any).world);
+  (studio as any).world.resetPools = () => {
+    resetCalls++;
+    return origReset();
+  };
+
+  studio.selectedIdx = 0;
+  studio.nudgeSelected(4, 2, -2);
+  assert.equal((studio as any).worldDirty, false, 'In-place move must not flag full worldDirty rebuild');
+  assert.equal(resetCalls, 0, 'In-place move must not call world.resetPools()');
+  assert.equal((studio as any).world.bPosX[0], 4);
+  assert.equal((studio as any).world.bPosY[0], 3);
+  assert.equal((studio as any).world.bPosZ[0], -2);
+  assert.equal((studio as any).world.bPosX[1], 10);
+
+  studio.addBrickDirect(mk(20, 1, 0));
+  assert.equal((studio as any).worldDirty, true, 'Adding a brick must mark worldDirty for full sync');
 });

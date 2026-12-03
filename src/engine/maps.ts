@@ -3,7 +3,7 @@
 
 import { BRICK_COLOR, type RGB } from './colors';
 import { getBrickRGB } from './avatar';
-import type { SerializedBrick, JointDef, CustomToolDef } from '../../server/types';
+import { MAX_STUDIO_BRICKS, type SerializedBrick, type JointDef, type CustomToolDef } from '../../server/types';
 import {
   WorldState,
   MODE_HUB,
@@ -988,7 +988,7 @@ export function loadCustomPlace(
   }
 
   let hasSpawn = false;
-  const maxLoad = Math.min(bricks.length, 12000);
+  const maxLoad = Math.min(bricks.length, MAX_STUDIO_BRICKS);
   for (let i = 0; i < maxLoad; i++) {
     const b = bricks[i];
     const rgb = getBrickRGB(b.colorIdx || 0);
