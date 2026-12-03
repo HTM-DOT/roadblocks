@@ -39,6 +39,18 @@ test('every category entry is a registered icon', () => {
   }
 });
 
-test('at least 70 icons', () => {
-  assert.ok(GAME_ICON_NAMES.length >= 70, `only ${GAME_ICON_NAMES.length} icons`);
+test('at least 100 icons', () => {
+  assert.ok(GAME_ICON_NAMES.length >= 100, `only ${GAME_ICON_NAMES.length} icons`);
+});
+
+test('every icon has unique ids, resolvable url refs and a gloss', () => {
+  for (const n of GAME_ICON_NAMES) {
+    const svg = gameIconSvg(n);
+    const ids = [...svg.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]);
+    assert.equal(new Set(ids).size, ids.length, `${n} repeats an id`);
+    for (const m of svg.matchAll(/url\(#([^)]+)\)/g)) {
+      assert.ok(ids.includes(m[1]), `${n} references missing #${m[1]}`);
+    }
+    assert.match(svg, /<linearGradient[^>]*><stop offset="0" stop-color="#fff" stop-opacity="\.95"\/>/, `${n} has no gloss`);
+  }
 });
