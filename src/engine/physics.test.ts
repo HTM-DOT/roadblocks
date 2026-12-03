@@ -1178,3 +1178,14 @@ test('60k brick limit: MAX_STUDIO_BRICKS, MAX_BRICKS Uint16 boundary, and spatia
   assert.equal(w.bChangedList[w.bChangedCount - 1], 65_534, 'Uint16 changed list must preserve index 65534');
   assert.equal(w.addBrick(0, 0, 0, 1, 1, 1, 0.5, 0.5, 0.5, MAT_STUDDED, 0), -1, 'Exceeding MAX_BRICKS must return -1');
 });
+
+test('60k render batches: buildFromWorld emits all 60,000 opaque bricks without truncation', () => {
+  const w = new WorldState();
+  w.resetPools();
+  for (let i = 0; i < 60_000; i++) {
+    w.addBrick((i % 200) * 2, Math.floor(i / 200) * 2, 0, 1, 1, 1, 0.6, 0.7, 0.8, MAT_STUDDED, BF_SOLID);
+  }
+  const batches = new RenderBatches();
+  batches.buildFromWorld(w, -1);
+  assert.equal(batches.brickOpaqueCount, 60_000, 'RenderBatches must hold all 60,000 opaque bricks without truncation');
+});
