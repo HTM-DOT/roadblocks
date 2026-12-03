@@ -7,6 +7,7 @@ Classic-brick 3D game platform: custom WebGL2/WebGPU engine (no Three.js), 12k-b
 - Tests: `npx tsx src/engine/physics.test.ts` (also `netcode.test.ts`, `physicsBackend.test.ts`, `src/studio/sfxSynth.test.ts`)
 - Dev: `npm run dev` (Vite; port 3000 is often taken, it falls back to 3001)
 - Deploy: `/ship-neon` skill — only when the user asks
+- Workflow: `/roadblocks <pedido>` skill — adaptive project workflow (mandatory `using-superpowers` + `ponytail` + `agy-customizations`)
 
 ## Rules
 - Never commit secrets or `DATABASE_URL`.
