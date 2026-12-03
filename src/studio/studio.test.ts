@@ -5,6 +5,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { RoadblocksStudioEngine, STUDIO_PARTS, MAX_STUDIO_BRICKS } from './studio';
 import { hotkeyError } from './guiEditor';
+import { isGameIcon } from '../ui/gameIcons';
 import { sanitizeGui } from '../engine/gui';
 import {
   WorldState,
@@ -723,4 +724,19 @@ test('RPG_HUD_GUI survives sanitizeGui unchanged', () => {
   assert.equal(clean.length, RPG_HUD_GUI.length);
   assert.deepEqual(clean.map((e) => e.name), RPG_HUD_GUI.map((e) => e.name));
   assert.deepEqual(clean, RPG_HUD_GUI);
+  for (const e of RPG_HUD_GUI) {
+    if (e.icon !== undefined) assert.ok(isGameIcon(e.icon), `${e.name} has unknown icon ${e.icon}`);
+    if (e.key !== undefined) assert.equal(hotkeyError(e.key), null, `${e.name} has bad key ${e.key}`);
+  }
+});
+
+test('RPG_HUD_GUI boxes stay inside their parent (anchor-point coords, 0..100%)', () => {
+  const H: Record<string, 'L' | 'C' | 'R'> = { tl: 'L', l: 'L', bl: 'L', tr: 'R', r: 'R', br: 'R', t: 'C', c: 'C', b: 'C' };
+  const V: Record<string, 'T' | 'M' | 'B'> = { tl: 'T', t: 'T', tr: 'T', l: 'M', c: 'M', r: 'M', bl: 'B', b: 'B', br: 'B' };
+  for (const e of RPG_HUD_GUI) {
+    const left = H[e.anchor] === 'R' ? e.x - e.w : H[e.anchor] === 'C' ? e.x - e.w / 2 : e.x;
+    const top = V[e.anchor] === 'B' ? e.y - e.h : V[e.anchor] === 'M' ? e.y - e.h / 2 : e.y;
+    assert.ok(left >= 0 && left + e.w <= 100, `${e.name} x-span ${left}..${left + e.w} outside parent`);
+    assert.ok(top >= 0 && top + e.h <= 100, `${e.name} y-span ${top}..${top + e.h} outside parent`);
+  }
 });
