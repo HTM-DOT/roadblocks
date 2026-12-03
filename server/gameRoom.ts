@@ -55,6 +55,10 @@ import {
   TAG_OP_MOVE,
   applyTagOpsPacket,
   type TagOpEntry,
+  PKT_GUI_CLICK,
+  decodeGuiClickPacket,
+  encodeGuiOpPacket,
+  encodeGuiSnapshotPackets,
 } from '../src/engine/netcode';
 import {
   AVATAR_BYTES,
@@ -78,7 +82,7 @@ import type {
   WorldStateDelta,
 } from './types';
 import { fitPlayerData, sanitizeDataStoreValue } from './datastore';
-import { sanitizeGui, type GuiElement } from '../src/engine/gui';
+import { GUI_ALL, GUI_LIMITS, GuiState, sanitizeGui, type GuiElement } from '../src/engine/gui';
 import type { RoadblocksRepository } from './db';
 
 const FIXED_DT = 1 / 30;
@@ -166,6 +170,8 @@ interface RoomPlayerState {
   remoteWindowStart: number;
   remoteCount: number;
   lastAvatarMs: number;
+  guiTokens: number; // click token bucket; capacity and refill are GUI_LIMITS.maxClicksPerSec
+  guiRefillMs: number;
 }
 
 export interface ServerGameRoomTransport {
@@ -191,6 +197,7 @@ export class ServerGameRoom {
   private disposed = false;
   private allowedToolCount = 3;
   public guiDefs: GuiElement[] = [];
+  public gui = new GuiState([]);
   private pendingTagOps: TagOpEntry[] = [];
   private readonly latestTagState = new Map<string, TagStateRecord>();
 
@@ -279,6 +286,17 @@ export class ServerGameRoom {
           this.transport.broadcastBinaryToRoom(pkt);
         } else {
           const cid = this.slotToClient.get(targetSlot);
+          if (cid) this.transport.sendBinaryToClient(cid, pkt);
+        }
+      },
+      onGuiOp: (slot, op) => {
+        const applied = this.gui.apply(slot, op);
+        if (!applied) return;
+        const pkt = Buffer.from(encodeGuiOpPacket(applied));
+        if (slot === GUI_ALL) {
+          this.transport.broadcastBinaryToRoom(pkt);
+        } else {
+          const cid = this.slotToClient.get(slot);
           if (cid) this.transport.sendBinaryToClient(cid, pkt);
         }
       },
@@ -458,6 +476,7 @@ export class ServerGameRoom {
       );
       this.allowedToolCount = Math.min(6, this.world.customTools ? this.world.customTools.length : 0);
       this.guiDefs = sanitizeGui(community.customGui);
+      this.gui = new GuiState(this.guiDefs); // before loadScripts: start-hat GUI ops must land in it
       // Load ONLY 'server'-context scripts on the authoritative server
       this.scriptRuntime.loadScripts(community.scripts || [], 'server');
       this.scriptRuntime.triggerGameStart();
@@ -605,8 +624,11 @@ export class ServerGameRoom {
       remoteWindowStart: now,
       remoteCount: 0,
       lastAvatarMs: 0,
+      guiTokens: GUI_LIMITS.maxClicksPerSec,
+      guiRefillMs: now,
     });
     this.slotToClient.set(slot, clientId);
+    this.sendGuiSnapshot(clientId, slot);
 
     this.world.pConnected[slot] = 1;
     this.world.pIsBot[slot] = 0;
@@ -638,6 +660,13 @@ export class ServerGameRoom {
       this.transport.broadcastBinaryToRoom(Buffer.from(encodeCustomTShirtPacket(slot, customTShirtPixels)));
     }
     this.transport.broadcastBinaryToRoom(Buffer.from(encodeChatPacket(slot, `${safeName} joined the game!`)));
+  }
+
+  /** Resolved GUI state for one slot (shared layer plus its overrides), split into packets of at most 16 KB. */
+  private sendGuiSnapshot(clientId: string, slot: number): void {
+    for (const pkt of encodeGuiSnapshotPackets(this.gui.snapshot(slot))) {
+      this.transport.sendBinaryToClient(clientId, Buffer.from(pkt));
+    }
   }
 
   public sendWelcomeToClient(clientId: string, slot: number): void {
@@ -943,6 +972,7 @@ export class ServerGameRoom {
       this.world.pConnected[p.slot] = 0;
       this.world.pAlive[p.slot] = 0;
       this.resetPlayerSlot(p.slot);
+      this.gui.dropPlayer(p.slot);
       const rec = this.playerData.get(p.slot);
       this.playerData.delete(p.slot);
       if (rec) this.flushPlayer(rec);
@@ -1086,6 +1116,20 @@ export class ServerGameRoom {
           );
         }
       }
+      return;
+    }
+
+    if (kind === PKT_GUI_CLICK) {
+      const click = decodeGuiClickPacket(buf);
+      if (!click) return;
+      const cap = GUI_LIMITS.maxClicksPerSec;
+      p.guiTokens = Math.min(cap, p.guiTokens + (Math.max(0, now - p.guiRefillMs) * cap) / 1000);
+      p.guiRefillMs = now;
+      if (p.guiTokens < 1) return;
+      p.guiTokens -= 1;
+      // Click targets come from the server's own GUI state; the slot is the room's, never the packet's.
+      if (!this.gui.isClickable(s, click.name)) return;
+      this.scriptRuntime.triggerGuiClick(s, click.name, click.itemId);
       return;
     }
 

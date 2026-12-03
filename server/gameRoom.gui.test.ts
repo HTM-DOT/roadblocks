@@ -7,6 +7,9 @@ import { packBricks, type PublishedPlaceRecord } from './types';
 import { RoadblocksRepository } from './db';
 import { ServerGameRoom, type ServerGameRoomTransport } from './gameRoom';
 import { BF_SOLID } from '../src/engine/physics';
+import { PKT_GUI_OP, decodeGuiOpPacket, encodeGuiClickPacket } from '../src/engine/netcode';
+import { defaultAvatar } from '../src/engine/avatar';
+import { makeBlock } from '../src/studio/blockScript';
 
 async function withRepo(fn: (repo: RoadblocksRepository) => Promise<void>): Promise<void> {
   const tmpDb = path.join(os.tmpdir(), `rb-gui-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
@@ -124,4 +127,131 @@ test('publish sanitizes customGui; a republish that omits it keeps the stored va
     if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
     if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
   }
+});
+
+function guiTransport() {
+  const unicast: Array<{ cid: string; data: Uint8Array }> = [];
+  const broadcast: Uint8Array[] = [];
+  return {
+    unicast,
+    broadcast,
+    transport: {
+      sendBinaryToClient: (cid: string, data: Uint8Array) => unicast.push({ cid, data: new Uint8Array(data) }),
+      broadcastBinaryToRoom: (data: Uint8Array) => broadcast.push(new Uint8Array(data)),
+    },
+  };
+}
+
+// Only GUI ops reaching one client; other packet kinds are filtered out.
+function guiOpsTo(out: Array<{ cid: string; data: Uint8Array }>, cid: string) {
+  return out.filter((u) => u.cid === cid && u.data[0] === PKT_GUI_OP).map((u) => decodeGuiOpPacket(u.data));
+}
+
+const GUI_DEFS = [
+  { id: 'g-buy', name: 'Buy', kind: 'button' },
+  { id: 'g-hid', name: 'Hidden', kind: 'button', visible: false },
+  { id: 'g-lbl', name: 'Label', kind: 'text' },
+  { id: 'g-score', name: 'Score', kind: 'text', text: '0' },
+];
+
+const GUI_SCRIPTS = [{
+  id: 'gs-shop', name: 'Shop', enabled: true, runContext: 'server' as const,
+  stacks: [
+    [makeBlock('ev_gui_click', { name: 'Buy' }), makeBlock('gui_set_text', { name: 'Score', text: 'bought' })],
+    [makeBlock('ev_gui_click', { name: 'Hidden' }), makeBlock('gui_set_text', { name: 'Score', text: 'hidden' })],
+    [makeBlock('ev_gui_click', { name: 'Label' }), makeBlock('gui_set_text', { name: 'Score', text: 'label' })],
+    [makeBlock('ev_gui_click', { name: 'Nope' }), makeBlock('gui_set_text', { name: 'Score', text: 'nope' })],
+    [makeBlock('ev_game_start'), makeBlock('gui_set_text', { name: 'Score', text: 'hello' })],
+  ],
+}];
+
+function guiPlace(id: string) {
+  return { ...makePlace(id, GUI_DEFS), scripts: GUI_SCRIPTS };
+}
+
+test('targeted op reaches only that client', async () => {
+  await withRepo(async (repo) => {
+    repo.upsertPlace(guiPlace('comm-gui-target'));
+    const t = guiTransport();
+    const room = new ServerGameRoom('gui-srv-target', 'comm-gui-target', repo, t.transport, false);
+    room.addPlayer('a', 0, null, 'Ann', defaultAvatar());
+    room.addPlayer('b', 1, null, 'Ben', defaultAvatar());
+    room.stepServerTick(); // first tick runs the game-start hat (a shared op), so flush it before the click
+    t.unicast.length = 0;
+    t.broadcast.length = 0;
+    room.handleClientBinary('a', encodeGuiClickPacket('Buy'));
+    room.stepServerTick();
+    assert.deepEqual(guiOpsTo(t.unicast, 'a'), [{ t: 'text', n: 'Score', v: 'bought' }]);
+    assert.deepEqual(guiOpsTo(t.unicast, 'b'), []);
+    assert.equal(t.broadcast.filter((d) => d[0] === PKT_GUI_OP).length, 0);
+    room.dispose();
+  });
+});
+
+test("GUI_ALL op is in a late joiner's snapshot", async () => {
+  await withRepo(async (repo) => {
+    repo.upsertPlace(guiPlace('comm-gui-late'));
+    const t = guiTransport();
+    const room = new ServerGameRoom('gui-srv-late', 'comm-gui-late', repo, t.transport, false);
+    room.addPlayer('first', 0, null, 'First', defaultAvatar());
+    room.stepServerTick(); // game-start hat (needs a player to tick) sets Score for everyone
+    room.addPlayer('late', 1, null, 'Late', defaultAvatar());
+    const snaps = guiOpsTo(t.unicast, 'late');
+    const merged: Record<string, { text?: string }> = {};
+    for (const m of snaps) {
+      assert.ok(m && m.t === 'snapshot');
+      Object.assign(merged, m.s);
+    }
+    assert.equal(merged.Score?.text, 'hello');
+    room.dispose();
+  });
+});
+
+test('slot reuse starts from defaults', async () => {
+  await withRepo(async (repo) => {
+    repo.upsertPlace(guiPlace('comm-gui-reuse'));
+    const t = guiTransport();
+    const room = new ServerGameRoom('gui-srv-reuse', 'comm-gui-reuse', repo, t.transport, false);
+    room.addPlayer('a', 0, null, 'Ann', defaultAvatar());
+    t.unicast.length = 0;
+    room.handleClientBinary('a', encodeGuiClickPacket('Buy'));
+    room.stepServerTick();
+    assert.equal(guiOpsTo(t.unicast, 'a').length, 1);
+    room.removePlayer('a');
+    t.unicast.length = 0;
+    room.addPlayer('b', 0, null, 'Ben', defaultAvatar());
+    const snap = guiOpsTo(t.unicast, 'b').map((m) => (m && m.t === 'snapshot' ? m.s : {}));
+    assert.equal(snap[0].Score?.text, 'hello', 'shared layer still applies');
+    assert.notEqual(snap[0].Score?.text, 'bought', 'the previous occupant per-slot override must be gone');
+    room.dispose();
+  });
+});
+
+test('rejects hidden/unknown clicks', async () => {
+  await withRepo(async (repo) => {
+    repo.upsertPlace(guiPlace('comm-gui-reject'));
+    const t = guiTransport();
+    const room = new ServerGameRoom('gui-srv-reject', 'comm-gui-reject', repo, t.transport, false);
+    room.addPlayer('a', 0, null, 'Ann', defaultAvatar());
+    t.unicast.length = 0;
+    for (const name of ['Hidden', 'Label', 'Nope']) room.handleClientBinary('a', encodeGuiClickPacket(name));
+    room.stepServerTick();
+    assert.deepEqual(guiOpsTo(t.unicast, 'a'), []);
+    room.dispose();
+  });
+});
+
+test('rate limits clicks (25 in one tick → 20 fire)', async (t) => {
+  await withRepo(async (repo) => {
+    t.mock.method(Date, 'now', () => 1_000_000);
+    repo.upsertPlace(guiPlace('comm-gui-rate'));
+    const tr = guiTransport();
+    const room = new ServerGameRoom('gui-srv-rate', 'comm-gui-rate', repo, tr.transport, false);
+    room.addPlayer('a', 0, null, 'Ann', defaultAvatar());
+    tr.unicast.length = 0;
+    for (let i = 0; i < 25; i++) room.handleClientBinary('a', encodeGuiClickPacket('Buy'));
+    room.stepServerTick();
+    assert.equal(guiOpsTo(tr.unicast, 'a').length, 20);
+    room.dispose();
+  });
 });
