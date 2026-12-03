@@ -774,7 +774,7 @@ export class BlockScriptRuntime {
         const dy = this.evalNum(node, 'dy', world, th);
         const dz = this.evalNum(node, 'dz', world, th);
         const list = tag ? world.getBricksByTag(tag) : [];
-        const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && list.length > 128;
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
         for (let k = 0; k < list.length; k++) {
           const i = list[k];
           world.bPosX[i] += dx; world.bPosY[i] += dy; world.bPosZ[i] += dz;

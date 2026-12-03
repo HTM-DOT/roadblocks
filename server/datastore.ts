@@ -28,6 +28,11 @@ export function sanitizeDataStoreValue(val: unknown): DataStorePrimitive | null 
   return null;
 }
 
+// Shared with the in-session player cache so live writes obey the same caps as persisted saves.
+export function fitPlayerData(data: PlayerDataMap): PlayerDataMap {
+  return fitRecord(primitiveEntries(data), PLAYER_MAX_KEYS, PLAYER_MAX_BYTES);
+}
+
 function primitiveEntries(src: Record<string, unknown> | undefined): Array<[string, DataStorePrimitive]> {
   const out: Array<[string, DataStorePrimitive]> = [];
   for (const [k, v] of Object.entries(src ?? {})) {

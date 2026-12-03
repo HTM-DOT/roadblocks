@@ -52,6 +52,8 @@ import {
   TAG_OP_MAT,
   TAG_OP_SCALE,
   TAG_OP_ROTATE,
+  TAG_OP_MOVE,
+  applyTagOpsPacket,
   type TagOpEntry,
 } from '../src/engine/netcode';
 import {
@@ -66,6 +68,16 @@ import {
 } from '../src/engine/avatar';
 import { PLACE_BY_ID, type PlaceId } from '../src/platform/places';
 import { unpackBricks } from './types';
+import type {
+  DataStoreBackend,
+  DataStorePrimitive,
+  LeaderboardEntry,
+  PersistedEnvState,
+  PersistedTagEntry,
+  PlayerDataMap,
+  WorldStateDelta,
+} from './types';
+import { fitPlayerData, sanitizeDataStoreValue } from './datastore';
 import type { RoadblocksRepository } from './db';
 
 const FIXED_DT = 1 / 30;
@@ -74,6 +86,48 @@ const TEXT_DEC = new TextDecoder();
 const AMBIENT_KINDS = ['wind', 'rain', 'water', 'neon', 'cave'] as const;
 const SCRIPT_TIX_HOURLY_CAP = 50;
 const userHourlyScriptTix = new Map<string, { windowStart: number; earned: number }>();
+const PLAYER_FLUSH_MS = 10_000;
+const WORLD_FLUSH_MS = 3_000;
+const LEADERBOARD_REFRESH_MS = 15_000;
+const DATA_LOAD_TIMEOUT_MS = 5_000;
+const DATA_LOAD_FAILED_TEXT = 'Your saved data could not be loaded, so progress will not be saved this session.';
+// Flush barrier: a rejoin for the same (place, user) waits for the previous room's save before reading.
+const pendingPlayerFlushes = new Map<string, Promise<void>>();
+
+interface TagStateRecord {
+  active?: number;
+  color?: [number, number, number];
+  alpha?: number;
+  solid?: number;
+  anchored?: number;
+  kill?: number;
+  pos?: [number, number, number];
+  mat?: number;
+  scale?: [number, number, number];
+  rotDelta?: number;
+  moveOffset?: [number, number, number];
+}
+
+interface PlayerDataSlot {
+  userId: string | null;
+  data: PlayerDataMap;
+  dirty: boolean;
+  // Only a successful load may write back; otherwise a partial cache would clobber saved data.
+  persistable: boolean;
+}
+
+export interface ServerGameRoomOptions {
+  datastore?: DataStoreBackend;
+  onWorldDelta?: (placeId: string, roomId: string, delta: WorldStateDelta) => void;
+}
+
+function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('datastore load timed out')), ms);
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+}
 
 interface QueuedInput {
   seq: number;
@@ -126,21 +180,19 @@ export class ServerGameRoom {
   private disposed = false;
   private allowedToolCount = 3;
   private pendingTagOps: TagOpEntry[] = [];
-  private readonly latestTagState = new Map<
-    string,
-    {
-      active?: number;
-      color?: [number, number, number];
-      alpha?: number;
-      solid?: number;
-      anchored?: number;
-      kill?: number;
-      pos?: [number, number, number];
-      mat?: number;
-      scale?: [number, number, number];
-      rotDelta?: number;
-    }
-  >();
+  private readonly latestTagState = new Map<string, TagStateRecord>();
+
+  private readonly datastore: DataStoreBackend | undefined;
+  private readonly onWorldDelta: ServerGameRoomOptions['onWorldDelta'];
+  private readonly persistentWorld: boolean;
+  private readonly playerData = new Map<number, PlayerDataSlot>(); // slot -> cache
+  private readonly leaderboardTop = new Map<string, LeaderboardEntry[]>(); // board -> top 10
+  private readonly leaderboardRank = new Map<string, number>(); // JSON[board, userId] -> rank
+  private readonly leaderboardBoards = new Set<string>();
+  private readonly inflightWrites = new Set<Promise<void>>();
+  private readonly persistTimers: Array<ReturnType<typeof setInterval>> = [];
+  private worldVersion = 1;
+  private pendingWorld: Omit<WorldStateDelta, 'version'> | null = null;
 
   private readonly simCallbacks: SimCallbacks;
 
@@ -149,12 +201,16 @@ export class ServerGameRoom {
     placeId: string,
     repo: RoadblocksRepository,
     transport: ServerGameRoomTransport,
-    autoStartLoop = true
+    autoStartLoop = true,
+    options: ServerGameRoomOptions = {}
   ) {
     this.serverId = serverId;
     this.placeId = placeId;
     this.repo = repo;
     this.transport = transport;
+    this.datastore = options.datastore;
+    this.onWorldDelta = options.onWorldDelta;
+    this.persistentWorld = Boolean(this.repo.state.places[placeId]?.persistentWorld);
     this.world = new WorldState();
     this.world.botCount = 0;
 
@@ -221,12 +277,17 @@ export class ServerGameRoom {
           op === TAG_OP_POS ||
           op === TAG_OP_MAT ||
           op === TAG_OP_SCALE ||
-          op === TAG_OP_ROTATE
+          op === TAG_OP_ROTATE ||
+          op === TAG_OP_MOVE
         ) {
           let rec = this.latestTagState.get(tag);
           if (!rec) {
             rec = {};
             this.latestTagState.set(tag, rec);
+          }
+          if (op === TAG_OP_MOVE) {
+            const m = rec.moveOffset ?? [0, 0, 0];
+            rec.moveOffset = [m[0] + a, m[1] + b, m[2] + c];
           }
           if (op === TAG_OP_ACTIVE) rec.active = a ? 1 : 0;
           else if (op === TAG_OP_COLOR) rec.color = [a, b, c];
@@ -238,8 +299,10 @@ export class ServerGameRoom {
           else if (op === TAG_OP_MAT) rec.mat = a;
           else if (op === TAG_OP_SCALE) rec.scale = [a, b, c];
           else if (op === TAG_OP_ROTATE) rec.rotDelta = ((rec.rotDelta || 0) + a) & 3;
+          if (this.persistentWorld) this.markWorldTag(tag);
 
-          if (op !== TAG_OP_ROTATE) {
+          // Rotate and move are cumulative: coalescing would drop earlier deltas.
+          if (op !== TAG_OP_ROTATE && op !== TAG_OP_MOVE) {
             for (let i = 0; i < this.pendingTagOps.length; i++) {
               const p = this.pendingTagOps[i];
               if (p.op === op && p.tag === tag) {
@@ -251,6 +314,39 @@ export class ServerGameRoom {
         }
         this.pendingTagOps.push({ op, tag, a, b, c });
       },
+      onDataStoreSave: (slot, key, val) => {
+        const rec = this.playerData.get(slot);
+        const clean = sanitizeDataStoreValue(val);
+        if (!rec || clean === null) return;
+        rec.data = fitPlayerData({ ...rec.data, [key]: clean });
+        rec.dirty = true;
+      },
+      onDataStoreLoad: (slot, key) => this.playerData.get(slot)?.data[key],
+      onLeaderboardSet: (slot, board, score) => {
+        const rec = this.playerData.get(slot);
+        if (!this.datastore || !rec?.userId || !board) return; // guests never write leaderboards
+        this.leaderboardBoards.add(board);
+        const write = this.track(
+          this.datastore
+            .setLeaderboardScore(this.placeId, board, rec.userId, this.world.pNames[slot] ?? '', score)
+            .catch((err) => console.error(`[datastore] leaderboard write failed (${this.placeId}):`, err))
+        );
+        void write.then(() => this.refreshLeaderboardBoard(board));
+      },
+      onLeaderboardTopName: (board, pos) => this.leaderboardEntry(board, pos)?.username ?? '',
+      onLeaderboardTopScore: (board, pos) => this.leaderboardEntry(board, pos)?.score ?? 0,
+      onLeaderboardRank: (slot, board) => {
+        const userId = this.playerData.get(slot)?.userId;
+        if (!this.datastore || !userId || !board) return 0;
+        this.touchLeaderboardBoard(board);
+        return this.leaderboardRank.get(JSON.stringify([board, userId])) ?? 0;
+      },
+      onGlobalVarChange: (name, val) => this.recordWorldChange((d) => { (d.globalVars ??= {})[name] = val; }),
+      onEnvChange: (kind, val) => this.recordWorldChange((d) => {
+        const env: PersistedEnvState = (d.envState ??= {});
+        if (kind === 'atmosphere') env.atmosphere = String(val);
+        else env[kind] = Number(val);
+      }),
     });
 
     this.simCallbacks = {
@@ -306,6 +402,19 @@ export class ServerGameRoom {
     };
 
     this.loadPlaceWorld();
+
+    if (this.datastore) {
+      const timers: Array<[() => void, number]> = [
+        [() => { for (const rec of this.playerData.values()) this.flushPlayer(rec); }, PLAYER_FLUSH_MS],
+        [() => { void this.track(this.flushWorld()); }, WORLD_FLUSH_MS],
+        [() => { for (const board of this.leaderboardBoards) void this.refreshLeaderboardBoard(board); }, LEADERBOARD_REFRESH_MS],
+      ];
+      for (const [fn, ms] of timers) {
+        const t = setInterval(fn, ms);
+        t.unref?.();
+        this.persistTimers.push(t);
+      }
+    }
 
     if (autoStartLoop) {
       this.lastWallMs = performance.now();
@@ -400,19 +509,57 @@ export class ServerGameRoom {
     return av;
   }
 
-  public addPlayer(
+  /** Loads the player's saved data first so the spawn hat's ds_load_pvar reads real values. */
+  public async addPlayerAsync(
     clientId: string,
     slot: number,
     userId: string | null,
     username: string,
     avatar: AvatarConfig,
     customTShirtPixels?: number[] | null
+  ): Promise<void> {
+    const load = await this.fetchPlayerData(userId);
+    this.addPlayer(clientId, slot, userId, username, avatar, customTShirtPixels, load);
+    if (load.failed) {
+      this.transport.sendBinaryToClient(clientId, Buffer.from(encodeScriptHudPacket(2, DATA_LOAD_FAILED_TEXT)));
+    }
+  }
+
+  private async fetchPlayerData(userId: string | null): Promise<{ data: PlayerDataMap; failed: boolean }> {
+    if (!userId || !this.datastore) return { data: {}, failed: false };
+    try {
+      await pendingPlayerFlushes.get(`${this.placeId}:${userId}`);
+      return { data: await withTimeout(this.datastore.loadPlayerData(this.placeId, userId), DATA_LOAD_TIMEOUT_MS), failed: false };
+    } catch (err) {
+      console.error(`[datastore] player load failed (${this.placeId}):`, err);
+      return { data: {}, failed: true };
+    }
+  }
+
+  /**
+   * Sync entry point for callers that do not need saved data (guests, tests).
+   * Without `load`, authenticated data stays in-session only and is never written back.
+   */
+  public addPlayer(
+    clientId: string,
+    slot: number,
+    userId: string | null,
+    username: string,
+    avatar: AvatarConfig,
+    customTShirtPixels?: number[] | null,
+    load?: { data: PlayerDataMap; failed: boolean }
   ): void {
     if (this.disposed || slot < 0 || slot >= MAX_PLAYERS) return;
     const safeName = (username || `Player ${slot + 1}`).slice(0, 20);
     const safeAv = this.enforceOwnedAvatar(userId, avatar);
     const now = Date.now();
     this.resetPlayerSlot(slot);
+    this.playerData.set(slot, {
+      userId,
+      data: load?.data ?? {},
+      dirty: false,
+      persistable: Boolean(this.datastore && userId && load && !load.failed),
+    });
     this.players.set(clientId, {
       clientId,
       slot,
@@ -484,22 +631,172 @@ export class ServerGameRoom {
     }
     if (this.latestTagState.size > 0) {
       const syncOps: TagOpEntry[] = [];
-      for (const [tag, st] of this.latestTagState.entries()) {
-        if (st.active !== undefined) syncOps.push({ op: TAG_OP_ACTIVE, tag, a: st.active, b: 0, c: 0 });
-        if (st.color !== undefined) syncOps.push({ op: TAG_OP_COLOR, tag, a: st.color[0], b: st.color[1], c: st.color[2] });
-        if (st.alpha !== undefined) syncOps.push({ op: TAG_OP_ALPHA, tag, a: st.alpha, b: 0, c: 0 });
-        if (st.solid !== undefined) syncOps.push({ op: TAG_OP_SOLID, tag, a: st.solid, b: 0, c: 0 });
-        if (st.anchored !== undefined) syncOps.push({ op: TAG_OP_ANCHORED, tag, a: st.anchored, b: 0, c: 0 });
-        if (st.kill !== undefined) syncOps.push({ op: TAG_OP_KILL, tag, a: st.kill, b: 0, c: 0 });
-        if (st.pos !== undefined) syncOps.push({ op: TAG_OP_POS, tag, a: st.pos[0], b: st.pos[1], c: st.pos[2] });
-        if (st.mat !== undefined) syncOps.push({ op: TAG_OP_MAT, tag, a: st.mat, b: 0, c: 0 });
-        if (st.scale !== undefined) syncOps.push({ op: TAG_OP_SCALE, tag, a: st.scale[0], b: st.scale[1], c: st.scale[2] });
-        if (st.rotDelta) syncOps.push({ op: TAG_OP_ROTATE, tag, a: st.rotDelta, b: 0, c: 0 });
-      }
+      // Moves are excluded: the full brick sync sent on join already carries moved positions.
+      for (const [tag, st] of this.latestTagState.entries()) syncOps.push(...this.tagRecordOps(tag, st));
       for (const chunk of encodeTagOpsPackets(syncOps)) {
         this.transport.sendBinaryToClient(clientId, Buffer.from(chunk));
       }
     }
+  }
+
+  /** Ops that reproduce one tag's absolute state. Moves are cumulative and applied separately. */
+  private tagRecordOps(tag: string, st: TagStateRecord): TagOpEntry[] {
+    const ops: TagOpEntry[] = [];
+    if (st.active !== undefined) ops.push({ op: TAG_OP_ACTIVE, tag, a: st.active, b: 0, c: 0 });
+    if (st.color !== undefined) ops.push({ op: TAG_OP_COLOR, tag, a: st.color[0], b: st.color[1], c: st.color[2] });
+    if (st.alpha !== undefined) ops.push({ op: TAG_OP_ALPHA, tag, a: st.alpha, b: 0, c: 0 });
+    if (st.solid !== undefined) ops.push({ op: TAG_OP_SOLID, tag, a: st.solid, b: 0, c: 0 });
+    if (st.anchored !== undefined) ops.push({ op: TAG_OP_ANCHORED, tag, a: st.anchored, b: 0, c: 0 });
+    if (st.kill !== undefined) ops.push({ op: TAG_OP_KILL, tag, a: st.kill, b: 0, c: 0 });
+    if (st.pos !== undefined) ops.push({ op: TAG_OP_POS, tag, a: st.pos[0], b: st.pos[1], c: st.pos[2] });
+    if (st.mat !== undefined) ops.push({ op: TAG_OP_MAT, tag, a: st.mat, b: 0, c: 0 });
+    if (st.scale !== undefined) ops.push({ op: TAG_OP_SCALE, tag, a: st.scale[0], b: st.scale[1], c: st.scale[2] });
+    if (st.rotDelta) ops.push({ op: TAG_OP_ROTATE, tag, a: st.rotDelta, b: 0, c: 0 });
+    return ops;
+  }
+
+  private track(p: Promise<void>): Promise<void> {
+    this.inflightWrites.add(p);
+    void p.finally(() => this.inflightWrites.delete(p));
+    return p;
+  }
+
+  private flushPlayer(rec: PlayerDataSlot): void {
+    const userId = rec.userId;
+    if (!this.datastore || !rec.persistable || !rec.dirty || userId === null) return;
+    rec.dirty = false;
+    const key = `${this.placeId}:${userId}`;
+    const write = this.track(
+      this.datastore.savePlayerData(this.placeId, userId, rec.data).catch((err) => {
+        rec.dirty = true; // retried on the next player flush
+        console.error(`[datastore] player save failed (${this.placeId}):`, err);
+      })
+    );
+    pendingPlayerFlushes.set(key, write);
+    void write.then(() => {
+      if (pendingPlayerFlushes.get(key) === write) pendingPlayerFlushes.delete(key);
+    });
+  }
+
+  private recordWorldChange(apply: (d: Omit<WorldStateDelta, 'version'>) => void): void {
+    if (!this.persistentWorld) return;
+    this.pendingWorld ??= {};
+    apply(this.pendingWorld);
+  }
+
+  private markWorldTag(tag: string): void {
+    this.recordWorldChange((d) => {
+      (d.tagState ??= {})[tag] = this.persistedTagEntry(tag);
+    });
+  }
+
+  private persistedTagEntry(tag: string): PersistedTagEntry {
+    const { rotDelta, ...rest } = this.latestTagState.get(tag) ?? {};
+    return rotDelta ? { ...rest, rot: rotDelta } : rest;
+  }
+
+  private async flushWorld(): Promise<void> {
+    if (!this.datastore || !this.pendingWorld) return;
+    const pending = this.pendingWorld;
+    this.pendingWorld = null;
+    const delta: WorldStateDelta = { ...pending, version: this.worldVersion };
+    let res: { applied: boolean; currentVersion: number };
+    try {
+      res = await this.datastore.mergeWorldDelta(this.placeId, delta);
+    } catch (err) {
+      console.error(`[datastore] world flush failed (${this.placeId}):`, err);
+      // Re-queue; edits made while the write was in flight win on conflicts.
+      const newer: Omit<WorldStateDelta, 'version'> = this.pendingWorld ?? {};
+      this.pendingWorld = {
+        globalVars: { ...pending.globalVars, ...newer.globalVars },
+        tagState: { ...pending.tagState, ...newer.tagState },
+        envState: { ...pending.envState, ...newer.envState },
+      };
+      return;
+    }
+    // A version mismatch means the world was reset mid-session, so the stale delta is dropped on purpose.
+    this.worldVersion = res.currentVersion;
+    if (res.applied) this.onWorldDelta?.(this.placeId, this.serverId, delta);
+  }
+
+  private touchLeaderboardBoard(board: string): void {
+    if (this.leaderboardBoards.has(board)) return;
+    this.leaderboardBoards.add(board);
+    void this.refreshLeaderboardBoard(board);
+  }
+
+  private leaderboardEntry(board: string, pos: number): LeaderboardEntry | undefined {
+    if (!this.datastore || !board) return undefined;
+    this.touchLeaderboardBoard(board);
+    const rank = Number.isFinite(pos) ? Math.max(1, Math.min(10, Math.floor(pos))) : 1;
+    return this.leaderboardTop.get(board)?.[rank - 1];
+  }
+
+  private async refreshLeaderboardBoard(board: string): Promise<void> {
+    if (!this.datastore) return;
+    try {
+      this.leaderboardTop.set(board, await this.datastore.getLeaderboardTop(this.placeId, board, 10));
+      for (const p of this.players.values()) {
+        if (!p.userId) continue;
+        const rank = await this.datastore.getLeaderboardRank(this.placeId, board, p.userId);
+        this.leaderboardRank.set(JSON.stringify([board, p.userId]), rank);
+      }
+    } catch (err) {
+      console.error(`[datastore] leaderboard refresh failed (${this.placeId}/${board}):`, err);
+    }
+  }
+
+  /** Restores persisted world state. No-op unless this place is a persistent world. */
+  public async initPersistence(): Promise<void> {
+    if (!this.datastore || !this.persistentWorld) return;
+    const saved = await this.datastore.loadWorldState(this.placeId);
+    if (this.disposed) return;
+    this.worldVersion = saved.version;
+    this.scriptRuntime.hydrateGlobalVars(saved.globalVars);
+    this.replayPersistedTagState(saved.tagState);
+    const env = saved.envState;
+    if (env.atmosphere !== undefined) this.world.atmospherePreset = env.atmosphere === 'auto' ? '' : env.atmosphere;
+    if (env.gravity !== undefined) this.world.gravity = Math.max(5, Math.min(180, env.gravity));
+    if (env.fluidLevel !== undefined) {
+      this.world.hazardFluidActive = true;
+      this.world.acidLevel = env.fluidLevel;
+    }
+    this.scriptRuntime.fireWorldLoaded();
+  }
+
+  private replayPersistedTagState(tagState: Record<string, PersistedTagEntry>): void {
+    const ops: TagOpEntry[] = [];
+    for (const [tag, e] of Object.entries(tagState)) {
+      const st: TagStateRecord = {
+        active: e.active,
+        color: e.color,
+        alpha: e.alpha,
+        solid: e.solid,
+        anchored: e.anchored,
+        kill: e.kill,
+        pos: e.pos,
+        mat: e.mat,
+        scale: e.scale,
+        rotDelta: e.rot,
+        moveOffset: e.moveOffset,
+      };
+      this.latestTagState.set(tag, st);
+      ops.push(...this.tagRecordOps(tag, st));
+      if (st.moveOffset) ops.push({ op: TAG_OP_MOVE, tag, a: st.moveOffset[0], b: st.moveOffset[1], c: st.moveOffset[2] });
+    }
+    // Reuse the client's wire decoder so server brick state matches what clients apply.
+    for (const chunk of encodeTagOpsPackets(ops)) {
+      applyTagOpsPacket(new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength), chunk, this.world);
+    }
+  }
+
+  /** Awaitable: flushes dirty players and the pending world delta, then waits for every write in flight. */
+  public async flushAllPersistence(): Promise<void> {
+    if (this.datastore) {
+      for (const rec of this.playerData.values()) this.flushPlayer(rec);
+      void this.track(this.flushWorld());
+    }
+    await Promise.allSettled([...this.inflightWrites]);
   }
 
   public removePlayer(clientId: string): void {
@@ -511,6 +808,9 @@ export class ServerGameRoom {
       this.world.pConnected[p.slot] = 0;
       this.world.pAlive[p.slot] = 0;
       this.resetPlayerSlot(p.slot);
+      const rec = this.playerData.get(p.slot);
+      this.playerData.delete(p.slot);
+      if (rec) this.flushPlayer(rec);
       this.transport.broadcastBinaryToRoom(Buffer.from(encodeChatPacket(p.slot, `${p.username} left the server.`)));
     }
   }
@@ -801,10 +1101,15 @@ export class ServerGameRoom {
       clearInterval(this.tickTimer);
       this.tickTimer = null;
     }
+    for (const t of this.persistTimers) clearInterval(t);
+    this.persistTimers.length = 0;
+    // Runs its synchronous part (snapshots of the caches) before the maps are cleared below.
+    void this.flushAllPersistence();
     this.rapierBackend?.dispose();
     this.rapierBackend = null;
     this.players.clear();
     this.slotToClient.clear();
+    this.playerData.clear();
     this.pendingTagOps.length = 0;
     this.latestTagState.clear();
   }
