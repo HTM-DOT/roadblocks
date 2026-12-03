@@ -111,9 +111,14 @@ function createInitialState(): DbStateSnapshot {
   };
 }
 
-interface PersistenceBackend {
+export interface PlacePersistenceOps {
+  dirtyIds: ReadonlySet<string>;
+  deletedIds: ReadonlySet<string>;
+}
+
+export interface PersistenceBackend {
   load(): Promise<DbStateSnapshot | null>;
-  save(state: DbStateSnapshot): Promise<void>;
+  save(state: DbStateSnapshot, placeOps?: PlacePersistenceOps): Promise<void>;
   readonly kind: 'local-file' | 'postgres';
 }
 
@@ -144,48 +149,104 @@ class LocalFileBackend implements PersistenceBackend {
   }
 }
 
-class PostgresBackend implements PersistenceBackend {
+type PgQueryable = { query: (sql: string, params?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }> };
+
+export class PostgresBackend implements PersistenceBackend {
   public readonly kind = 'postgres' as const;
   private url: string;
-  private pool: { query: (sql: string, params?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }> } | null = null;
+  private pool: PgQueryable | null = null;
+  private tablesReady = false;
+  private pendingLegacyMigrationIds = new Set<string>();
 
-  constructor(url: string) {
+  constructor(url: string, injectedPool?: PgQueryable) {
     this.url = url;
+    if (injectedPool) this.pool = injectedPool;
   }
 
-  private async ensurePool() {
-    if (this.pool) return this.pool;
-    const pool = new Pool({
-      connectionString: this.url,
-      max: 5,
-      ssl: this.url.includes('localhost') || this.url.includes('127.0.0.1') ? false : { rejectUnauthorized: false },
-    });
-    pool.on('error', () => {});
-    this.pool = pool;
-    await this.pool!.query(`
-      CREATE TABLE IF NOT EXISTS roadblocks_state (
-        id TEXT PRIMARY KEY,
-        payload JSONB NOT NULL,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-    `);
-    return this.pool!;
+  private async ensurePool(): Promise<PgQueryable> {
+    if (!this.pool) {
+      const pool = new Pool({
+        connectionString: this.url,
+        max: 5,
+        ssl: this.url.includes('localhost') || this.url.includes('127.0.0.1') ? false : { rejectUnauthorized: false },
+      });
+      pool.on('error', () => {});
+      this.pool = pool;
+    }
+    if (!this.tablesReady) {
+      await this.pool.query(`
+        CREATE TABLE IF NOT EXISTS roadblocks_state (
+          id TEXT PRIMARY KEY,
+          payload JSONB NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      await this.pool.query(`
+        CREATE TABLE IF NOT EXISTS roadblocks_places (
+          id TEXT PRIMARY KEY,
+          payload JSONB NOT NULL,
+          updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      this.tablesReady = true;
+    }
+    return this.pool;
   }
 
   public async load(): Promise<DbStateSnapshot | null> {
     const p = await this.ensurePool();
     const res = await p.query(`SELECT payload FROM roadblocks_state WHERE id = 'main'`);
-    if (!res.rows.length) return null;
-    return res.rows[0].payload as DbStateSnapshot;
+    const placesRes = await p.query(`SELECT id, payload FROM roadblocks_places`);
+    if (!res.rows.length && !placesRes.rows.length) return null;
+
+    const base = (res.rows[0]?.payload || {}) as DbStateSnapshot;
+    const legacyPlaces = base.places && typeof base.places === 'object' ? base.places : {};
+    const mergedPlaces: Record<string, PublishedPlaceRecord> = { ...legacyPlaces };
+    for (const id of Object.keys(legacyPlaces)) {
+      this.pendingLegacyMigrationIds.add(id);
+    }
+    for (const row of placesRes.rows) {
+      const id = String(row.id);
+      if (row.payload && typeof row.payload === 'object') {
+        mergedPlaces[id] = row.payload as PublishedPlaceRecord;
+      }
+    }
+    return { ...base, places: mergedPlaces };
   }
 
-  public async save(state: DbStateSnapshot): Promise<void> {
+  public async save(state: DbStateSnapshot, placeOps?: PlacePersistenceOps): Promise<void> {
     const p = await this.ensurePool();
+    const deleted = placeOps?.deletedIds;
+    const toUpsert = new Set<string>(this.pendingLegacyMigrationIds);
+    if (placeOps?.dirtyIds) {
+      for (const id of placeOps.dirtyIds) toUpsert.add(id);
+    }
+    if (deleted) {
+      for (const id of deleted) toUpsert.delete(id);
+    }
+
+    for (const id of toUpsert) {
+      const rec = state.places[id];
+      if (!rec) continue;
+      await p.query(
+        `INSERT INTO roadblocks_places (id, payload, updated_at) VALUES ($1, $2::jsonb, NOW())
+         ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
+        [id, JSON.stringify(rec)]
+      );
+    }
+    if (deleted) {
+      for (const id of deleted) {
+        await p.query(`DELETE FROM roadblocks_places WHERE id = $1`, [id]);
+      }
+    }
+
+    const stateWithoutPlaces: DbStateSnapshot = { ...state, places: {} };
     await p.query(
       `INSERT INTO roadblocks_state (id, payload, updated_at) VALUES ('main', $1::jsonb, NOW())
        ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
-      [JSON.stringify(state)]
+      [JSON.stringify(stateWithoutPlaces)]
     );
+    this.pendingLegacyMigrationIds.clear();
   }
 }
 
@@ -193,6 +254,8 @@ export class RoadblocksRepository {
   public state: DbStateSnapshot;
   private backend: PersistenceBackend;
   private saveTimer: NodeJS.Timeout | null = null;
+  private dirtyPlaceIds = new Set<string>();
+  private deletedPlaceIds = new Set<string>();
 
   private constructor(backend: PersistenceBackend, state: DbStateSnapshot) {
     this.backend = backend;
@@ -203,24 +266,7 @@ export class RoadblocksRepository {
     return this.backend.kind;
   }
 
-  public static async init(): Promise<RoadblocksRepository> {
-    const dbUrl = process.env.DATABASE_URL?.trim();
-    const dataPath = process.env.ROADBLOCKS_DB_PATH || path.resolve(process.cwd(), 'data', 'roadblocks.json');
-
-    let backend: PersistenceBackend;
-    if (dbUrl) {
-      try {
-        const pgBackend = new PostgresBackend(dbUrl);
-        await pgBackend.load();
-        backend = pgBackend;
-      } catch (err) {
-        console.warn('[RoadblocksDB] Postgres init failed, falling back to local file store:', (err as Error).message);
-        backend = new LocalFileBackend(dataPath);
-      }
-    } else {
-      backend = new LocalFileBackend(dataPath);
-    }
-
+  public static async initWithBackend(backend: PersistenceBackend): Promise<RoadblocksRepository> {
     const loaded = await backend.load();
     const initial = createInitialState();
     const merged: DbStateSnapshot = loaded
@@ -250,6 +296,25 @@ export class RoadblocksRepository {
     return repo;
   }
 
+  public static async init(): Promise<RoadblocksRepository> {
+    const dbUrl = process.env.DATABASE_URL?.trim();
+    const dataPath = process.env.ROADBLOCKS_DB_PATH || path.resolve(process.cwd(), 'data', 'roadblocks.json');
+
+    if (dbUrl) {
+      try {
+        return await RoadblocksRepository.initWithBackend(new PostgresBackend(dbUrl));
+      } catch (err) {
+        console.warn('[RoadblocksDB] Postgres init failed, falling back to local file store:', (err as Error).message);
+      }
+    }
+    return RoadblocksRepository.initWithBackend(new LocalFileBackend(dataPath));
+  }
+
+  public markPlaceDirty(placeId: string): void {
+    this.deletedPlaceIds.delete(placeId);
+    this.dirtyPlaceIds.add(placeId);
+  }
+
   public scheduleSave(): void {
     if (this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
@@ -263,7 +328,11 @@ export class RoadblocksRepository {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
-    await this.backend.save(this.state);
+    const dirtySnapshot = new Set(this.dirtyPlaceIds);
+    const deletedSnapshot = new Set(this.deletedPlaceIds);
+    await this.backend.save(this.state, { dirtyIds: dirtySnapshot, deletedIds: deletedSnapshot });
+    for (const id of dirtySnapshot) this.dirtyPlaceIds.delete(id);
+    for (const id of deletedSnapshot) this.deletedPlaceIds.delete(id);
   }
 
   public async reloadFromBackend(): Promise<void> {
@@ -480,6 +549,7 @@ export class RoadblocksRepository {
 
   public upsertPlace(place: PublishedPlaceRecord): PublishedPlaceRecord {
     this.state.places[place.id] = place;
+    this.markPlaceDirty(place.id);
     this.scheduleSave();
     return place;
   }
@@ -488,6 +558,8 @@ export class RoadblocksRepository {
     const existing = this.state.places[placeId];
     if (!existing || existing.creatorId !== userId) return false;
     delete this.state.places[placeId];
+    this.dirtyPlaceIds.delete(placeId);
+    this.deletedPlaceIds.add(placeId);
     delete this.state.guestbook[placeId];
     delete this.state.highScores[placeId];
     for (const u of Object.values(this.state.users)) {
