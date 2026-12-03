@@ -115,3 +115,33 @@ test('grid ops emit add, remove and clear with truncated fields', () => {
     { slot: 0, op: { t: 'gridClear', n: 'Shop' } },
   ]);
 });
+
+test('game start hat GUI op targets GUI_ALL', () => {
+  const { rt, ops } = makeRuntime();
+  const world = new WorldState();
+  rt.loadScripts([{
+    id: 'g7', name: 'start', enabled: true, runContext: 'server',
+    stacks: [[
+      makeBlock('ev_game_start'),
+      makeBlock('gui_visible', { name: 'Panel', mode: 'show' }),
+    ]],
+  }], 'server');
+  rt.triggerGameStart();
+  rt.tick(world, 1 / 30);
+  assert.deepEqual(ops, [{ slot: GUI_ALL, op: { t: 'vis', n: 'Panel', v: 'show' } }]);
+});
+
+test('round start hat GUI op targets GUI_ALL', () => {
+  const { rt, ops } = makeRuntime();
+  const world = new WorldState();
+  rt.loadScripts([{
+    id: 'g8', name: 'round', enabled: true, runContext: 'server',
+    stacks: [[
+      makeBlock('ev_round_start'),
+      makeBlock('gui_set_text', { name: 'Status', text: 'Go!' }),
+    ]],
+  }], 'server');
+  rt.triggerRoundStart();
+  rt.tick(world, 1 / 30);
+  assert.deepEqual(ops, [{ slot: GUI_ALL, op: { t: 'text', n: 'Status', v: 'Go!' } }]);
+});

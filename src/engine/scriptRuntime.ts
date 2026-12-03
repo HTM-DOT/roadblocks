@@ -83,6 +83,7 @@ interface ScriptThread {
   playerSlot: number;
   brickIdx: number;
   stopped: boolean;
+  noPlayer: boolean; // true when playerSlot is a placeholder (game/round start, brick events, timers)
 }
 
 export interface ScriptRuntimeHooks {
@@ -230,7 +231,7 @@ export class BlockScriptRuntime {
     return Object.fromEntries(this.globals.entries());
   }
 
-  private spawnThread(scriptName: string, nodes: BlockNode[], playerSlot = 0, brickIdx = -1): void {
+  private spawnThread(scriptName: string, nodes: BlockNode[], playerSlot = 0, brickIdx = -1, noPlayer = false): void {
     if (nodes.length === 0 || this.threads.length >= MAX_THREADS) return;
     this.threads.push({
       scriptName,
@@ -239,16 +240,17 @@ export class BlockScriptRuntime {
       playerSlot,
       brickIdx,
       stopped: false,
+      noPlayer,
     });
   }
 
   public triggerGameStart(): void {
-    this.triggerHat('ev_game_start', () => true, 0, -1);
+    this.triggerHat('ev_game_start', () => true, 0, -1, true);
   }
 
   public triggerRoundStart(): void {
     this.tixAwardedThisRound = 0;
-    this.triggerHat('ev_round_start', () => true, 0, -1);
+    this.triggerHat('ev_round_start', () => true, 0, -1, true);
   }
 
   public triggerBrickInteract(world: WorldState, playerSlot: number, brickIdx: number): void {
@@ -281,7 +283,7 @@ export class BlockScriptRuntime {
   public triggerBrickDestroyed(world: WorldState, brickIdx: number): void {
     const tag = world.getBrickTag(brickIdx);
     if (!tag) return;
-    this.triggerHat('ev_brick_destroyed', (hat) => String(hat.fields.tag || '').trim() === tag, 0, brickIdx);
+    this.triggerHat('ev_brick_destroyed', (hat) => String(hat.fields.tag || '').trim() === tag, 0, brickIdx, true);
   }
 
   public triggerBrickImpact(world: WorldState, brickIdx: number, speed: number): void {
@@ -290,7 +292,7 @@ export class BlockScriptRuntime {
       const reqTag = String(hat.fields.tag || '').trim();
       const minSpd = Number(hat.fields.minSpeed) || 0;
       return speed >= minSpd && (!reqTag || reqTag === tag);
-    }, 0, brickIdx);
+    }, 0, brickIdx, true);
   }
 
   public triggerPlayerSpawn(slot: number): void {
@@ -380,9 +382,10 @@ export class BlockScriptRuntime {
     }
   }
 
-  // Thread slot -1 means no player context, so the op goes to the shared layer.
+  // No player context (no-player hats, slot -1) means the op goes to the shared layer for every player.
   private emitGui(th: ScriptThread, op: GuiOp): void {
-    this.hooks.onGuiOp?.(th.playerSlot >= 0 ? Math.min(th.playerSlot, MAX_PLAYERS - 1) : GUI_ALL, op);
+    const target = th.noPlayer || th.playerSlot < 0 ? GUI_ALL : Math.min(th.playerSlot, MAX_PLAYERS - 1);
+    this.hooks.onGuiOp?.(target, op);
   }
 
   private guiName(node: BlockNode, field: string): string {
@@ -393,14 +396,15 @@ export class BlockScriptRuntime {
     op: string,
     match: (hat: BlockNode) => boolean,
     playerSlot: number,
-    brickIdx: number
+    brickIdx: number,
+    noPlayer = false
   ): void {
     for (const doc of this.scripts) {
       for (const stack of doc.stacks) {
         if (!stack || stack.length < 2) continue;
         const hat = stack[0];
         if (hat.op === op && match(hat)) {
-          this.spawnThread(doc.name, stack.slice(1), playerSlot, brickIdx);
+          this.spawnThread(doc.name, stack.slice(1), playerSlot, brickIdx, noPlayer);
         }
       }
     }
@@ -434,7 +438,7 @@ export class BlockScriptRuntime {
         const acc = (this.everyTimers.get(key) || 0) + dt;
         if (acc >= period) {
           this.everyTimers.set(key, acc - period);
-          this.spawnThread(doc.name, stack.slice(1), 0, -1);
+          this.spawnThread(doc.name, stack.slice(1), 0, -1, true);
         } else {
           this.everyTimers.set(key, acc);
         }
