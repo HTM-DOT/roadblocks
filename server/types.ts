@@ -308,12 +308,50 @@ export interface FeedPostRecord {
 export interface NotificationRecord {
   id: string;
   userId: string;
-  type: 'friend_request' | 'friend_accept' | 'sale' | 'badge' | 'stipend' | 'message' | 'quest';
+  type: 'friend_request' | 'friend_accept' | 'sale' | 'badge' | 'stipend' | 'message' | 'quest' | 'trade';
   text: string;
   read: boolean;
   createdAt: number;
   actorUsername?: string;
   linkHash?: string;
+}
+
+export type LimitedStatus = 'scheduled' | 'limited' | 'limited-u';
+
+export interface LimitedItemMeta {
+  itemKey: string;
+  status: LimitedStatus;
+  scheduledLimitedAt?: number;
+  offSaleAt?: number;
+  stock?: number;
+  minted: number;
+  recentSales: number[];
+}
+
+export interface LimitedInstanceRecord {
+  id: string;
+  itemKey: string;
+  ownerId: string;
+  serial: number | null;
+  resalePriceBux: number | null;
+  listedAt: number | null;
+  acquiredAt: number;
+}
+
+export type TradeStatus = 'pending' | 'accepted' | 'declined' | 'cancelled' | 'expired';
+
+export interface TradeRecord {
+  id: string;
+  fromUserId: string;
+  toUserId: string;
+  offerInstanceIds: string[];
+  offerBux: number;
+  requestInstanceIds: string[];
+  requestBux: number;
+  status: TradeStatus;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
 }
 
 export interface HighScoreRecord {
@@ -365,6 +403,9 @@ export interface DbStateSnapshot {
   officialCounters: Record<string, { visits: number; likes: number; dislikes: number; favorites: number }>;
   catalogSales: Record<string, number>;
   messages?: PrivateMessageRecord[];
+  limitedMeta?: Record<string, LimitedItemMeta>;
+  limitedInstances?: Record<string, LimitedInstanceRecord>;
+  trades?: Record<string, TradeRecord>;
 }
 
 export function packBricks(bricks: readonly SerializedBrick[]): PackedPlaceBricks {

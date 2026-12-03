@@ -35,6 +35,7 @@ import {
   type AvatarConfig,
   type OfficialAccountSpec,
 } from '../src/engine/avatar';
+import { bootstrapLimitedCatalog, finalizeDueLimiteds } from './economy';
 
 export function hashPassword(password: string, salt?: string): { salt: string; hash: string } {
   const s = salt || crypto.randomBytes(16).toString('hex');
@@ -108,6 +109,9 @@ function createInitialState(): DbStateSnapshot {
     officialCounters: {},
     catalogSales: {},
     messages: [],
+    limitedMeta: {},
+    limitedInstances: {},
+    trades: {},
   };
 }
 
@@ -193,10 +197,27 @@ export class RoadblocksRepository {
   public state: DbStateSnapshot;
   private backend: PersistenceBackend;
   private saveTimer: NodeJS.Timeout | null = null;
+  private economyQueue: Promise<unknown> = Promise.resolve();
 
   private constructor(backend: PersistenceBackend, state: DbStateSnapshot) {
     this.backend = backend;
     this.state = state;
+  }
+
+  /**
+   * Serializes economy mutations and flushes immediately.
+   * shortcut: single-snapshot JSONB lock; migrate limitedInstances/trades to SQL rows if multi-instance Neon concurrency causes conflicts.
+   */
+  public async withEconomyLock<T>(fn: () => Promise<T> | T): Promise<T> {
+    const run = this.economyQueue.then(async () => {
+      await this.reloadFromBackend();
+      finalizeDueLimiteds(this.state);
+      const result = await fn();
+      await this.flushNow();
+      return result;
+    });
+    this.economyQueue = run.catch(() => {});
+    return run;
   }
 
   public get storageKind(): 'local-file' | 'postgres' {
@@ -241,10 +262,15 @@ export class RoadblocksRepository {
           officialCounters: loaded.officialCounters || {},
           catalogSales: loaded.catalogSales || {},
           messages: Array.isArray(loaded.messages) ? loaded.messages : [],
+          limitedMeta: loaded.limitedMeta || {},
+          limitedInstances: loaded.limitedInstances || {},
+          trades: loaded.trades || {},
         }
       : initial;
 
     const repo = new RoadblocksRepository(backend, merged);
+    bootstrapLimitedCatalog(repo.state);
+    finalizeDueLimiteds(repo.state);
     repo.pruneExpiredSessions();
     await repo.flushNow();
     return repo;
@@ -288,7 +314,12 @@ export class RoadblocksRepository {
           officialCounters: loaded.officialCounters || {},
           catalogSales: loaded.catalogSales || {},
           messages: Array.isArray(loaded.messages) ? loaded.messages : [],
+          limitedMeta: loaded.limitedMeta || {},
+          limitedInstances: loaded.limitedInstances || {},
+          trades: loaded.trades || {},
         };
+        bootstrapLimitedCatalog(this.state);
+        finalizeDueLimiteds(this.state);
       }
     } catch (err) {
       console.warn('[RoadblocksDB] reload failed:', (err as Error).message);
