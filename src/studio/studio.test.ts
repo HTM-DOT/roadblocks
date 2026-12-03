@@ -730,6 +730,20 @@ test('RPG_HUD_GUI survives sanitizeGui unchanged', () => {
   }
 });
 
+test('RPG_HUD_GUI root boxes keep clear of the platform top bar and tool hotbar', () => {
+  const H: Record<string, 'L' | 'C' | 'R'> = { tl: 'L', l: 'L', bl: 'L', tr: 'R', r: 'R', br: 'R', t: 'C', c: 'C', b: 'C' };
+  const V: Record<string, 'T' | 'M' | 'B'> = { tl: 'T', t: 'T', tr: 'T', l: 'M', c: 'M', r: 'M', bl: 'B', b: 'B', br: 'B' };
+  for (const e of RPG_HUD_GUI.filter((g) => g.parent === undefined)) {
+    const left = H[e.anchor] === 'R' ? e.x - e.w : H[e.anchor] === 'C' ? e.x - e.w / 2 : e.x;
+    const top = V[e.anchor] === 'B' ? e.y - e.h : V[e.anchor] === 'M' ? e.y - e.h / 2 : e.y;
+    const bottom = top + e.h;
+    // Keeps the template clear of the platform top bar (first ~8%).
+    assert.ok(top >= 8, `${e.name} top ${top}% is under the platform top bar`);
+    // Keeps the template clear of the tool hotbar (bottom-center, above 88%).
+    if (left < 60 && left + e.w > 40) assert.ok(bottom <= 88, `${e.name} bottom ${bottom}% is under the tool hotbar`);
+  }
+});
+
 test('RPG_HUD_GUI boxes stay inside their parent (anchor-point coords, 0..100%)', () => {
   const H: Record<string, 'L' | 'C' | 'R'> = { tl: 'L', l: 'L', bl: 'L', tr: 'R', r: 'R', br: 'R', t: 'C', c: 'C', b: 'C' };
   const V: Record<string, 'T' | 'M' | 'B'> = { tl: 'T', t: 'T', tr: 'T', l: 'M', c: 'M', r: 'M', bl: 'B', b: 'B', br: 'B' };
