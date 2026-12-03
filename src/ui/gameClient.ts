@@ -354,6 +354,7 @@ export class InPageGameClient implements HudBridge {
       <div class="relative w-full h-full overflow-hidden">
         <canvas id="blox-canvas" data-testid="game-canvas" tabindex="0" class="block w-full h-full outline-none"></canvas>
         <div id="blox-labels" class="fixed inset-0 pointer-events-none z-10 overflow-hidden"></div>
+        <div id="gc-gui-layer" class="fixed inset-0 pointer-events-none z-[15]"></div>
 
         <!-- Shift-Lock / Weapon Aim Crosshair -->
         <div id="blox-crosshair" class="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none z-20 hidden transition-transform duration-75">

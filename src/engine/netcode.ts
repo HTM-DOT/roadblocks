@@ -2186,6 +2186,7 @@ export interface NetCallbacks {
   onRemoteEvent?: (senderSlot: number, name: string, payload: string) => void;
   onScriptFx?: (fxKind: number, a: number, b: number, c: number, d: number, text: string) => void;
   onGuiOp?: (msg: GuiWireMsg) => void;
+  onWelcome?: () => void;
 }
 
 export class NetworkManager {
@@ -3074,6 +3075,7 @@ export class NetworkManager {
       this.projInterp.clear();
       this.setStatus(`Connected (Slot #${this.localSlot + 1})`);
       this.cb.onRoundSync(mode, disaster, '', mapId, roundId);
+      this.cb.onWelcome?.();
     } else if (kind === PKT_SNAPSHOT) {
       const snapTick = view.byteLength >= 8 ? view.getUint32(4, true) : 0;
       if (this.lastSnapSimTime >= 0 && snapTick < this.lastSnapSimTime && this.lastSnapSimTime - snapTick < 300) {

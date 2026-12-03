@@ -73,7 +73,9 @@ import { initRapierPhysics, RapierPhysicsBackend } from './physicsBackend';
 import { BlockScriptRuntime } from './scriptRuntime';
 import { PlaytestDataStore } from './playtestDataStore';
 import { BotController } from './bots';
-import { NetworkManager, encodeChatPacket, encodeAvatarPacket, encodeScriptHudPacket, encodeTagOpsPacket } from './netcode';
+import { NetworkManager, encodeChatPacket, encodeAvatarPacket, encodeScriptHudPacket, encodeTagOpsPacket, encodeGuiOpPacket } from './netcode';
+import { GUI_ALL, GuiState } from './gui';
+import { GameGuiLayer } from '../ui/gameGuiLayer';
 import { type AvatarConfig, CLASSIC_AVATAR_PRESETS, defaultAvatar, sanitizeAvatar } from './avatar';
 import { RenderBatches } from './instanceBuilder';
 import { type IRenderer, type GraphicsTier } from './rendererWebGPU';
@@ -189,6 +191,8 @@ export class BloxGameEngine {
   public readonly atmosphere: AtmosphereState = cloneAtmosphere();
   public readonly net: NetworkManager;
   public readonly scriptRuntime: BlockScriptRuntime;
+  private readonly gui: GuiState;
+  private guiLayer: GameGuiLayer | null = null;
   private readonly playtestStore = new PlaytestDataStore();
 
   public phase: AppPhase = 'title';
@@ -293,6 +297,9 @@ export class BloxGameEngine {
     this.canvas = canvas;
     this.hud = hud;
     this.opts = opts;
+    this.gui = new GuiState(opts.customPlace?.customGui ?? []);
+    const guiHost = this.canvas.parentElement?.querySelector<HTMLElement>('#gc-gui-layer') ?? null;
+    if (guiHost) this.guiLayer = new GameGuiLayer(guiHost, opts.customPlace?.customGui ?? [], (name, itemId) => this.onGuiClick(name, itemId));
     if (opts.localName) this.localName = opts.localName.trim().slice(0, 16) || 'Player 10001';
     if (opts.localAvatar) this.localAvatar = sanitizeAvatar(opts.localAvatar);
     if (typeof opts.qualityScale === 'number') this.qualityScale = clamp(opts.qualityScale, 0.5, 2.0);
@@ -360,9 +367,26 @@ export class BloxGameEngine {
           this.net.broadcastRaw(encodeTagOpsPacket([{ op, tag, a, b, c }]));
         }
       },
+      onGuiOp: (slot, op) => {
+        // Client-mode scripts run on this client only; their ops never leave it.
+        if (this.net.role === 'client') {
+          this.guiLayer?.applyOp(op);
+          return;
+        }
+        const applied = this.gui.apply(slot, op);
+        if (!applied) return;
+        if (slot === GUI_ALL || slot === this.net.localSlot) this.guiLayer?.applyOp(applied);
+        // shortcut: LAN host only replicates GUI_ALL ops; per-player GUI needs the dedicated server
+        if (this.net.role === 'host' && slot === GUI_ALL) this.net.broadcastRaw(encodeGuiOpPacket(applied));
+      },
     });
 
     this.net = new NetworkManager(this.world, {
+      onGuiOp: (msg) => {
+        if (msg.t === 'snapshot') this.guiLayer?.applySnapshot(msg.s);
+        else this.guiLayer?.applyOp(msg);
+      },
+      onWelcome: () => this.guiLayer?.reset(),
       onChat: (slot, text) => {
         const name = this.world.pNames[slot] || `Player ${10000 + slot}`;
         this.world.pSpeech[slot] = text;
@@ -1851,6 +1875,16 @@ export class BloxGameEngine {
     (window as unknown as { __BLOX__: typeof api }).__BLOX__ = api;
   }
 
+  // Clicks on creator GUI: a client sends them to the server and runs its local client scripts too.
+  private onGuiClick(name: string, itemId?: string): void {
+    if (this.net.role === 'client') {
+      this.net.sendGuiClick(name, itemId);
+      this.scriptRuntime.triggerGuiClick(this.net.localSlot, name, itemId);
+      return;
+    }
+    if (this.gui.isClickable(this.net.localSlot, name)) this.scriptRuntime.triggerGuiClick(this.net.localSlot, name, itemId);
+  }
+
   public dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
@@ -1858,6 +1892,8 @@ export class BloxGameEngine {
       document.exitPointerLock?.();
     }
     this.keys.clear();
+    this.guiLayer?.destroy();
+    this.guiLayer = null;
     this.net.disconnectAll();
     this.renderer?.dispose();
     this.renderer = null;

@@ -1,0 +1,365 @@
+// Creator GUI as a DOM overlay above the 3D canvas. Built once from the element defs; ops and
+// snapshots touch only the affected nodes. Text is set via textContent; icons come only from the
+// trusted gameIconSvg registry. Only buttons and grid cells take pointer events.
+import { gameIconSvg, isGameIcon } from './gameIcons';
+import { GUI_LIMITS, type GuiAnchor, type GuiElement, type GuiOp, type GuiResolved } from '../engine/gui';
+
+const HEX = /^#[0-9a-f]{6}$/i;
+const FONT_PX: Record<string, string> = { sm: '11px', md: '13px', lg: '15px', xl: '18px' };
+const H_MODE: Record<GuiAnchor, 'L' | 'R' | 'C'> = { tl: 'L', l: 'L', bl: 'L', tr: 'R', r: 'R', br: 'R', t: 'C', c: 'C', b: 'C' };
+const V_MODE: Record<GuiAnchor, 'T' | 'B' | 'M'> = { tl: 'T', t: 'T', tr: 'T', l: 'M', c: 'M', r: 'M', bl: 'B', b: 'B', br: 'B' };
+
+// Position of an element inside its parent box: the anchor point sits at (x% + ox, y% + oy).
+export function anchorStyle(el: GuiElement): Record<string, string> {
+  const hx = H_MODE[el.anchor] ?? 'L';
+  const vy = V_MODE[el.anchor] ?? 'T';
+  const s: Record<string, string> = {
+    position: 'absolute',
+    width: `calc(${el.w}% + ${el.ow}px)`,
+    height: `calc(${el.h}% + ${el.oh}px)`,
+    zIndex: String(el.z),
+  };
+  if (hx === 'R') s.right = `calc(${100 - el.x}% - ${el.ox}px)`;
+  else s.left = `calc(${el.x}% + ${el.ox}px)`;
+  if (vy === 'B') s.bottom = `calc(${100 - el.y}% - ${el.oy}px)`;
+  else s.top = `calc(${el.y}% + ${el.oy}px)`;
+  if (hx === 'C' || vy === 'M') s.transform = `translate(${hx === 'C' ? '-50%' : '0'}, ${vy === 'M' ? '-50%' : '0'})`;
+  return s;
+}
+
+// True when keystrokes belong to a text field, so hotkeys must not fire.
+export function isTypingTarget(t: EventTarget | null): boolean {
+  if (!t || typeof t !== 'object') return false;
+  const o = t as { tagName?: unknown; isContentEditable?: unknown };
+  if (o.isContentEditable === true) return true;
+  const tag = typeof o.tagName === 'string' ? o.tagName.toUpperCase() : '';
+  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
+interface Cell { el: HTMLElement; icon: HTMLElement | null; text: HTMLElement | null }
+interface Grid { inner: HTMLElement; cells: Map<string, Cell>; tpl: GuiElement | null }
+interface Entry {
+  def: GuiElement; el: HTMLElement; label: HTMLElement; icon: HTMLElement; text: HTMLElement;
+  fill: HTMLElement | null; visible: boolean; grid: Grid | null;
+}
+
+const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+// Grid item from an op or snapshot: every field type-checked before it reaches the DOM.
+const validItem = (o: unknown): o is { id: string; icon: string; text: string } => {
+  if (typeof o !== 'object' || o === null) return false;
+  const r = o as Record<string, unknown>;
+  return typeof r.id === 'string' && r.id.length > 0 && r.id.length <= 48
+    && typeof r.icon === 'string' && typeof r.text === 'string';
+};
+
+function setIconEl(holder: HTMLElement | null, name: string): void {
+  if (!holder) return;
+  if (isGameIcon(name)) {
+    holder.innerHTML = gameIconSvg(name, 'w-full h-full');
+    holder.style.display = 'inline-flex';
+  } else {
+    holder.textContent = '';
+    holder.style.display = 'none';
+  }
+}
+
+function setTextEl(holder: HTMLElement | null, text: string): void {
+  if (!holder) return;
+  holder.textContent = text;
+  holder.style.display = text ? '' : 'none';
+}
+
+function stopPointer(e: Event): void {
+  e.stopPropagation();
+}
+
+export class GameGuiLayer {
+  private readonly host: HTMLElement;
+  private readonly defs: GuiElement[];
+  private readonly onClick: (name: string, itemId?: string) => void;
+  private readonly byName = new Map<string, Entry>();
+  private readonly byId = new Map<string, Entry>();
+  private readonly hotkeys = new Map<string, Entry[]>();
+  private readonly kids = new Map<string, GuiElement[]>();
+  private readonly onKey = (e: KeyboardEvent) => this.handleKey(e);
+  private destroyed = false;
+
+  constructor(host: HTMLElement, defs: GuiElement[], onClick: (name: string, itemId?: string) => void) {
+    this.host = host;
+    this.defs = defs;
+    this.onClick = onClick;
+    for (const d of defs) {
+      if (d.parent === undefined) continue;
+      const list = this.kids.get(d.parent);
+      if (list) list.push(d);
+      else this.kids.set(d.parent, [d]);
+    }
+    this.buildAll();
+    window.addEventListener('keydown', this.onKey);
+  }
+
+  // Client contract: back to the defs on welcome / (re)join; snapshots and ops merge on top.
+  reset(): void {
+    if (this.destroyed) return;
+    this.buildAll();
+  }
+
+  applyOp(op: GuiOp): void {
+    if (this.destroyed || typeof op !== 'object' || op === null) return;
+    const o = op as unknown as Record<string, unknown>;
+    if (typeof o.n !== 'string') return;
+    const entry = this.byName.get(o.n);
+    if (!entry) return;
+    switch (o.t) {
+      case 'text':
+        if (typeof o.v === 'string') this.setText(entry, o.v);
+        break;
+      case 'vis':
+        if (o.v === 'show' || o.v === 'hide' || o.v === 'toggle') {
+          this.setVisible(entry, o.v === 'toggle' ? !entry.visible : o.v === 'show');
+        }
+        break;
+      case 'bar':
+        if (typeof o.v === 'number') this.setBar(entry, o.v);
+        break;
+      case 'color':
+        if (typeof o.part === 'string' && typeof o.v === 'string') this.setColor(entry, o.part, o.v);
+        break;
+      case 'icon':
+        if (typeof o.v === 'string') this.setIcon(entry, o.v);
+        break;
+      case 'gridAdd':
+        if (validItem(o)) this.gridAdd(entry, o.id, o.icon, o.text);
+        break;
+      case 'gridRemove':
+        if (typeof o.id === 'string') this.gridRemove(entry, o.id);
+        break;
+      case 'gridClear':
+        this.gridClear(entry);
+        break;
+    }
+  }
+
+  applySnapshot(s: Record<string, GuiResolved>): void {
+    if (this.destroyed || typeof s !== 'object' || s === null) return;
+    for (const name of Object.keys(s)) {
+      const entry = this.byName.get(name);
+      const r = s[name] as unknown;
+      if (!entry || typeof r !== 'object' || r === null) continue;
+      const g = r as Record<string, unknown>;
+      if (typeof g.text === 'string') this.setText(entry, g.text);
+      if (typeof g.visible === 'boolean') this.setVisible(entry, g.visible);
+      if (typeof g.bar === 'number') this.setBar(entry, g.bar);
+      if (typeof g.bg === 'string') this.setColor(entry, 'bg', g.bg);
+      if (typeof g.textColor === 'string') this.setColor(entry, 'text', g.textColor);
+      if (typeof g.border === 'string') this.setColor(entry, 'border', g.border);
+      if (typeof g.barColor === 'string') this.setColor(entry, 'bar', g.barColor);
+      if (typeof g.icon === 'string') this.setIcon(entry, g.icon);
+      if (Array.isArray(g.items) && entry.grid) {
+        this.gridClear(entry);
+        for (const it of g.items as unknown[]) {
+          if (validItem(it)) this.gridAdd(entry, it.id, it.icon, it.text);
+        }
+      }
+    }
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    window.removeEventListener('keydown', this.onKey);
+    this.host.replaceChildren();
+    this.byName.clear();
+    this.byId.clear();
+    this.hotkeys.clear();
+  }
+
+  private buildAll(): void {
+    this.host.replaceChildren();
+    this.byName.clear();
+    this.byId.clear();
+    this.hotkeys.clear();
+    for (const d of this.defs) {
+      if (d.parent === undefined && !d.template) this.build(d, this.host, null, true);
+    }
+  }
+
+  // Template subtrees are never rendered directly; grid cells clone them with register=false.
+  private build(def: GuiElement, parentEl: HTMLElement, out: Entry[] | null, register: boolean): Entry {
+    const el = document.createElement('div');
+    Object.assign(el.style, anchorStyle(def));
+    const lbl = this.makeLabel();
+    const entry: Entry = {
+      def, el, label: lbl.wrap, icon: lbl.icon, text: lbl.text, fill: null, visible: def.visible, grid: null,
+    };
+    if (def.kind === 'bar') {
+      entry.fill = document.createElement('div');
+      entry.fill.style.cssText = 'position:absolute;left:0;top:0;height:100%;width:0%;background:#38bdf8;';
+      el.appendChild(entry.fill);
+    }
+    if (def.kind !== 'grid') el.appendChild(lbl.wrap);
+    parentEl.appendChild(el);
+    this.paint(entry);
+    if (def.kind === 'grid') this.initGrid(entry);
+    if (register) {
+      this.byName.set(def.name, entry);
+      this.byId.set(def.id, entry);
+      if (def.kind === 'button') {
+        el.style.pointerEvents = 'auto';
+        el.style.cursor = 'pointer';
+        el.addEventListener('pointerdown', stopPointer);
+        el.addEventListener('click', (e) => { e.stopPropagation(); this.onClick(def.name); });
+      }
+      if (def.key && def.kind === 'button') {
+        const list = this.hotkeys.get(def.key);
+        if (list) list.push(entry);
+        else this.hotkeys.set(def.key, [entry]);
+      }
+    }
+    out?.push(entry);
+    for (const c of this.kids.get(def.id) ?? []) {
+      if (!c.template) this.build(c, el, out, register);
+    }
+    return entry;
+  }
+
+  private makeLabel(): { wrap: HTMLElement; icon: HTMLElement; text: HTMLElement } {
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'position:relative;display:flex;align-items:center;justify-content:center;gap:4px;width:100%;height:100%;overflow:hidden;color:#ffffff;font-size:13px;font-weight:800;';
+    const icon = document.createElement('span');
+    icon.style.cssText = 'display:none;width:1.25em;height:1.25em;flex:none;';
+    const text = document.createElement('span');
+    text.style.cssText = 'display:none;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+    wrap.append(icon, text);
+    return { wrap, icon, text };
+  }
+
+  // Applies the element's own defaults (same setters the ops use).
+  private paint(e: Entry): void {
+    const d = e.def;
+    if (d.bg) this.setColor(e, 'bg', d.bg);
+    if (d.border) this.setColor(e, 'border', d.border);
+    if (d.textColor) this.setColor(e, 'text', d.textColor);
+    if (d.barColor) this.setColor(e, 'bar', d.barColor);
+    if (d.radius !== undefined) e.el.style.borderRadius = `${d.radius}px`;
+    if (d.fontSize) e.label.style.fontSize = FONT_PX[d.fontSize] ?? FONT_PX.md;
+    if (d.barValue !== undefined) this.setBar(e, d.barValue);
+    if (d.text !== undefined) this.setText(e, d.text);
+    if (d.icon) this.setIcon(e, d.icon);
+    if (!d.visible) this.setVisible(e, false);
+  }
+
+  private initGrid(e: Entry): void {
+    const d = e.def;
+    const inner = document.createElement('div');
+    inner.style.cssText = `display:grid;grid-template-columns:repeat(${d.gridCols ?? 4}, ${d.cellW ?? 48}px);grid-auto-rows:${d.cellH ?? 48}px;gap:4px;align-content:start;`;
+    e.el.prepend(inner);
+    e.el.style.overflowY = 'auto';
+    e.el.style.touchAction = 'pan-y';
+    e.el.style.pointerEvents = 'auto';
+    const tpl = d.gridTemplate !== undefined
+      ? (this.kids.get(d.id) ?? []).find((c) => c.template === true && c.name === d.gridTemplate) ?? null
+      : null;
+    e.grid = { inner, cells: new Map(), tpl };
+  }
+
+  private makeCell(gridName: string, g: Grid, id: string): Cell {
+    const cellEl = document.createElement('div');
+    cellEl.style.cssText = 'position:relative;overflow:hidden;min-width:0;min-height:0;pointer-events:auto;cursor:pointer;';
+    let cell: Cell;
+    if (g.tpl) {
+      const out: Entry[] = [];
+      const root = this.build(g.tpl, cellEl, out, false);
+      Object.assign(root.el.style, { position: 'relative', left: '', top: '', right: '', bottom: '', transform: '', width: '100%', height: '100%' });
+      cell = {
+        el: cellEl,
+        icon: out.find((n) => n.def.kind === 'icon')?.icon ?? null,
+        text: out.find((n) => n.def.kind === 'text')?.text ?? null,
+      };
+    } else {
+      const lbl = this.makeLabel();
+      cellEl.appendChild(lbl.wrap);
+      cell = { el: cellEl, icon: lbl.icon, text: lbl.text };
+    }
+    cellEl.addEventListener('pointerdown', stopPointer);
+    cellEl.addEventListener('click', (e) => { e.stopPropagation(); this.onClick(gridName, id); });
+    return cell;
+  }
+
+  private setText(e: Entry, v: string): void {
+    setTextEl(e.text, v.slice(0, GUI_LIMITS.maxText));
+  }
+
+  private setVisible(e: Entry, show: boolean): void {
+    e.visible = show;
+    e.el.style.display = show ? '' : 'none';
+  }
+
+  private setBar(e: Entry, v: number): void {
+    if (!e.fill || !Number.isFinite(v)) return;
+    e.fill.style.width = `${clamp01(v) * 100}%`;
+  }
+
+  private setColor(e: Entry, part: string, v: string): void {
+    if (!HEX.test(v)) return;
+    if (part === 'bg') e.el.style.backgroundColor = v;
+    else if (part === 'border') e.el.style.border = `2px solid ${v}`;
+    else if (part === 'text') e.label.style.color = v;
+    else if (part === 'bar' && e.fill) e.fill.style.backgroundColor = v;
+  }
+
+  private setIcon(e: Entry, name: string): void {
+    if (name !== '' && !isGameIcon(name)) return;
+    setIconEl(e.icon, name);
+  }
+
+  private gridAdd(e: Entry, id: string, icon: string, text: string): void {
+    const g = e.grid;
+    if (!g) return;
+    const cur = g.cells.get(id);
+    if (cur) {
+      setIconEl(cur.icon, isGameIcon(icon) ? icon : '');
+      setTextEl(cur.text, text.slice(0, GUI_LIMITS.maxText));
+      return;
+    }
+    if (g.cells.size >= GUI_LIMITS.maxGridItems) return;
+    const cell = this.makeCell(e.def.name, g, id);
+    setIconEl(cell.icon, isGameIcon(icon) ? icon : '');
+    setTextEl(cell.text, text.slice(0, GUI_LIMITS.maxText));
+    g.cells.set(id, cell);
+    g.inner.appendChild(cell.el);
+  }
+
+  private gridRemove(e: Entry, id: string): void {
+    const g = e.grid;
+    const cell = g?.cells.get(id);
+    if (!g || !cell) return;
+    cell.el.remove();
+    g.cells.delete(id);
+  }
+
+  private gridClear(e: Entry): void {
+    const g = e.grid;
+    if (!g) return;
+    g.inner.replaceChildren();
+    g.cells.clear();
+  }
+
+  private effectivelyVisible(e: Entry): boolean {
+    let cur: Entry | undefined = e;
+    for (let depth = 0; cur && depth <= GUI_LIMITS.maxDepth; depth++) {
+      if (!cur.visible) return false;
+      const p: string | undefined = cur.def.parent;
+      cur = p !== undefined ? this.byId.get(p) : undefined;
+    }
+    return true;
+  }
+
+  private handleKey(e: KeyboardEvent): void {
+    if (this.destroyed || e.repeat || e.ctrlKey || e.metaKey || e.altKey || isTypingTarget(e.target)) return;
+    const list = this.hotkeys.get(String(e.key).toUpperCase());
+    if (!list) return;
+    const hit = list.find((entry) => this.effectivelyVisible(entry));
+    if (hit) this.onClick(hit.def.name);
+  }
+}
