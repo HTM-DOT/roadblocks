@@ -77,6 +77,7 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 'ev_player_chat',     category: 'events', shape: 'hat', label: 'When Chat Contains', fields: [{ name: 'text', kind: 'text', default: '!open' }] },
   { op: 'ev_every_sec',       category: 'events', shape: 'hat', label: 'Every', fields: [{ name: 'sec', label: 'sec', kind: 'number', default: 1 }] },
   { op: 'ev_broadcast',       category: 'events', shape: 'hat', label: 'When Broadcast Received', fields: [{ name: 'msg', kind: 'text', default: 'go' }] },
+  { op: 'ev_world_loaded',     category: 'events', shape: 'hat', label: 'When World Loaded', fields: [] },
 
   // --- CONTROL ---
   { op: 'ctrl_wait',          category: 'control', shape: 'stack',   label: 'Wait', fields: [{ name: 'sec', label: 'sec', kind: 'number', default: 1, socket: true }] },
@@ -150,6 +151,9 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 's_brick_active',     category: 'sensing', shape: 'boolean',  label: 'Brick Active?', fields: [{ name: 'tag', kind: 'text', default: 'door' }] },
   { op: 's_last_clicked_tag', category: 'sensing', shape: 'reporter', label: 'Last Clicked Tag', fields: [] },
   { op: 's_last_event_data',  category: 'sensing', shape: 'reporter', label: 'Last Event Data', fields: [] },
+  { op: 'ds_lb_top_name',      category: 'sensing', shape: 'reporter', label: 'Leaderboard Top Name', fields: [{ name: 'board', kind: 'text', default: 'Wins' }, { name: 'pos', label: 'place', kind: 'number', default: 1, socket: true }] },
+  { op: 'ds_lb_top_score',     category: 'sensing', shape: 'reporter', label: 'Leaderboard Top Score', fields: [{ name: 'board', kind: 'text', default: 'Wins' }, { name: 'pos', label: 'place', kind: 'number', default: 1, socket: true }] },
+  { op: 'ds_lb_rank',          category: 'sensing', shape: 'reporter', label: 'My Leaderboard Rank', fields: [{ name: 'board', kind: 'text', default: 'Wins' }] },
 
   // --- OPERATORS ---
   { op: 'op_math',            category: 'operators', shape: 'reporter', label: 'Math', fields: [{ name: 'a', kind: 'number', default: 1, socket: true }, { name: 'fn', kind: 'select', default: '+', options: ['+', '-', '*', '/', 'mod'] }, { name: 'b', kind: 'number', default: 1, socket: true }] },
@@ -173,6 +177,10 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 'var_get',            category: 'variables', shape: 'reporter', label: 'Var', fields: [{ name: 'name', kind: 'text', default: 'score' }] },
   { op: 'pvar_set',           category: 'variables', shape: 'stack',    label: 'Set Player Var', fields: [{ name: 'name', kind: 'text', default: 'coins' }, { name: 'val', label: 'to', kind: 'number', default: 0, socket: true }] },
   { op: 'pvar_get',           category: 'variables', shape: 'reporter', label: 'Player Var', fields: [{ name: 'name', kind: 'text', default: 'coins' }] },
+  { op: 'ds_save_pvar',        category: 'variables', shape: 'stack',    label: 'Save Player Data', fields: [{ name: 'key', kind: 'text', default: 'coins' }, { name: 'val', label: 'to', kind: 'text', default: '0', socket: true }] },
+  { op: 'ds_add_pvar',         category: 'variables', shape: 'stack',    label: 'Add Player Data', fields: [{ name: 'key', kind: 'text', default: 'coins' }, { name: 'by', label: 'by', kind: 'number', default: 1, socket: true }] },
+  { op: 'ds_load_pvar',        category: 'variables', shape: 'reporter', label: 'Saved Player Data', fields: [{ name: 'key', kind: 'text', default: 'coins' }, { name: 'def', label: 'default', kind: 'text', default: '0', socket: true }] },
+  { op: 'ds_lb_set',           category: 'variables', shape: 'stack',    label: 'Set Leaderboard Score', fields: [{ name: 'board', kind: 'text', default: 'Wins' }, { name: 'score', label: 'to', kind: 'number', default: 0, socket: true }] },
 
   // --- UI, AUDIO & ROUNDS ---
   { op: 'ui_banner',          category: 'ui', shape: 'stack', label: 'Show Banner', fields: [{ name: 'text', kind: 'text', default: 'Door Opened!', socket: true }] },

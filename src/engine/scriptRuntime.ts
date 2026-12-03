@@ -96,6 +96,14 @@ export interface ScriptRuntimeHooks {
   onFireClient?: (targetSlot: number, name: string, payload: string) => void;
   onLog?: (entry: string) => void;
   onTagOp?: (op: number, tag: string, a: number, b: number, c: number) => void;
+  onDataStoreSave?: (playerSlot: number, key: string, val: number | string | boolean) => void;
+  onDataStoreLoad?: (playerSlot: number, key: string) => number | string | boolean | undefined;
+  onLeaderboardSet?: (playerSlot: number, board: string, score: number) => void;
+  onLeaderboardTopName?: (board: string, pos: number) => string;
+  onLeaderboardTopScore?: (board: string, pos: number) => number;
+  onLeaderboardRank?: (playerSlot: number, board: string) => number;
+  onGlobalVarChange?: (name: string, val: number | string | boolean) => void;
+  onEnvChange?: (kind: 'atmosphere' | 'gravity' | 'fluidLevel', val: string | number) => void;
 }
 
 export type ScriptRuntimeMode = 'solo' | 'server' | 'client';
@@ -110,6 +118,7 @@ const SERVER_ONLY_OPS = new Set<string>([
   'p_tp_pos', 'p_tp_tag', 'p_launch', 'p_damage', 'p_heal', 'p_max_hp', 'p_speed',
   'p_jump', 'p_give_tool', 'p_give_custom_tool', 'p_clear_tools', 'p_set_team', 'p_add_score', 'p_award_tix',
   'p_respawn', 'p_eliminate', 'pvar_set', 'ui_round_timer', 'ui_end_round', 'net_fire_client',
+  'ds_save_pvar', 'ds_add_pvar', 'ds_load_pvar', 'ds_lb_set', 'ds_lb_top_name', 'ds_lb_top_score', 'ds_lb_rank',
 ]);
 
 const MAT_MAP: Record<string, number> = {
@@ -277,6 +286,22 @@ export class BlockScriptRuntime {
 
   public triggerPlayerSpawn(slot: number): void {
     this.triggerHat('ev_player_spawn', () => true, slot, -1);
+  }
+
+  public fireWorldLoaded(): void {
+    this.triggerHat('ev_world_loaded', () => true, -1, -1);
+  }
+
+  // Restores persisted globals without firing onGlobalVarChange (this is loading, not a script change).
+  public hydrateGlobalVars(vars: Record<string, number | string | boolean>): void {
+    for (const k of Object.keys(vars)) {
+      const v = vars[k];
+      this.globals.set(k, typeof v === 'boolean' ? (v ? 1 : 0) : v);
+    }
+  }
+
+  public getGlobalVar(name: string): number | string | undefined {
+    return this.globals.get(name);
   }
 
   public triggerPlayerDied(slot: number): void {
@@ -537,6 +562,29 @@ export class BlockScriptRuntime {
         return this.lastClickedTag;
       case 's_last_event_data':
         return this.lastEventData;
+      case 'ds_load_pvar': {
+        const def = this.evalValue(node, 'def', world, th);
+        const key = String(node.fields.key || '').trim();
+        if (this.mode === 'client' || !key) return def;
+        return this.hooks.onDataStoreLoad?.(th.playerSlot, key) ?? def;
+      }
+      case 'ds_lb_top_name': {
+        if (this.mode === 'client') return '';
+        const board = String(node.fields.board || '').trim();
+        return this.hooks.onLeaderboardTopName?.(board, this.evalNum(node, 'pos', world, th)) ?? '';
+      }
+      case 'ds_lb_top_score': {
+        if (this.mode === 'client') return 0;
+        const board = String(node.fields.board || '').trim();
+        const n = this.hooks.onLeaderboardTopScore?.(board, this.evalNum(node, 'pos', world, th)) ?? 0;
+        return Number.isFinite(n) ? n : 0;
+      }
+      case 'ds_lb_rank': {
+        if (this.mode === 'client') return 0;
+        const board = String(node.fields.board || '').trim();
+        const r = this.hooks.onLeaderboardRank?.(th.playerSlot, board) ?? 0;
+        return Number.isFinite(r) ? r : 0;
+      }
       case 's_player_touching': {
         const tag = String(node.fields.tag || '').trim();
         const standing = world.pStandingBrick[s];
@@ -930,6 +978,7 @@ export class BlockScriptRuntime {
       case 'w_atmosphere': {
         const preset = String(node.fields.preset || 'day').trim().toLowerCase();
         world.atmospherePreset = preset === 'auto' ? '' : preset;
+        this.hooks.onEnvChange?.('atmosphere', preset);
         return;
       }
       case 'w_set_prompt': {
@@ -943,10 +992,12 @@ export class BlockScriptRuntime {
       }
       case 'w_gravity':
         world.gravity = Math.max(5, Math.min(180, this.evalNum(node, 'g', world, th)));
+        this.hooks.onEnvChange?.('gravity', world.gravity);
         return;
       case 'w_fluid_level':
         world.hazardFluidActive = true;
         world.acidLevel = this.evalNum(node, 'y', world, th);
+        this.hooks.onEnvChange?.('fluidLevel', world.acidLevel);
         return;
       case 'w_disaster':
         world.disasterType = DISASTER_MAP[String(node.fields.kind || 'None')] ?? DISASTER_NONE;
@@ -1050,19 +1101,47 @@ export class BlockScriptRuntime {
       case 'var_set': {
         const k = String(node.fields.name || 'x');
         const v = this.evalValue(node, 'val', world, th);
-        this.globals.set(k, typeof v === 'boolean' ? (v ? 1 : 0) : v);
+        const stored = typeof v === 'boolean' ? (v ? 1 : 0) : v;
+        this.globals.set(k, stored);
+        this.hooks.onGlobalVarChange?.(k, stored);
         return;
       }
       case 'var_change': {
         const k = String(node.fields.name || 'x');
         const cur = Number(this.globals.get(k) ?? 0) || 0;
-        this.globals.set(k, cur + this.evalNum(node, 'by', world, th));
+        const next = cur + this.evalNum(node, 'by', world, th);
+        this.globals.set(k, next);
+        this.hooks.onGlobalVarChange?.(k, next);
         return;
       }
       case 'pvar_set': {
         const k = String(node.fields.name || 'x');
         const v = this.evalValue(node, 'val', world, th);
         this.playerVars[s].set(k, typeof v === 'boolean' ? (v ? 1 : 0) : v);
+        return;
+      }
+
+      // DataStore & leaderboards (server-only; playerSlot is the raw thread slot, -1 = no player)
+      case 'ds_save_pvar': {
+        const key = String(node.fields.key || '').trim();
+        if (!key) return;
+        this.hooks.onDataStoreSave?.(th.playerSlot, key, this.evalValue(node, 'val', world, th));
+        return;
+      }
+      case 'ds_add_pvar': {
+        const key = String(node.fields.key || '').trim();
+        const by = Number(this.evalValue(node, 'by', world, th));
+        if (!key || !Number.isFinite(by)) return;
+        const cur = this.hooks.onDataStoreLoad?.(th.playerSlot, key);
+        const base = typeof cur === 'boolean' || cur === undefined ? NaN : Number(cur);
+        this.hooks.onDataStoreSave?.(th.playerSlot, key, (Number.isFinite(base) ? base : 0) + by);
+        return;
+      }
+      case 'ds_lb_set': {
+        const board = String(node.fields.board || '').trim();
+        const score = Number(this.evalValue(node, 'score', world, th));
+        if (!board || !Number.isFinite(score)) return;
+        this.hooks.onLeaderboardSet?.(th.playerSlot, board, score);
         return;
       }
 
