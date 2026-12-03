@@ -165,6 +165,19 @@ type PgQueryable = {
   }>;
 };
 
+export function pgSslOption(url: string): boolean | { rejectUnauthorized: boolean } {
+  if (
+    url.includes('localhost') ||
+    url.includes('127.0.0.1') ||
+    url.includes('.internal') ||
+    url.includes('.flycast') ||
+    /[?&]sslmode=disable\b/i.test(url)
+  ) {
+    return false;
+  }
+  return { rejectUnauthorized: false };
+}
+
 export class PostgresBackend implements PersistenceBackend {
   public readonly kind = 'postgres' as const;
   private url: string;
@@ -182,7 +195,7 @@ export class PostgresBackend implements PersistenceBackend {
       const pool = new Pool({
         connectionString: this.url,
         max: 5,
-        ssl: this.url.includes('localhost') || this.url.includes('127.0.0.1') ? false : { rejectUnauthorized: false },
+        ssl: pgSslOption(this.url),
       });
       pool.on('error', () => {});
       this.pool = pool;

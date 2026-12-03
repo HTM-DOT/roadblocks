@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { PostgresBackend, RoadblocksRepository } from './db';
+import { PostgresBackend, RoadblocksRepository, pgSslOption } from './db';
 import type { PublishedPlaceRecord } from './types';
 
 function makePlace(id: string, creatorId = 'u1', title = 'Test Place'): PublishedPlaceRecord {
@@ -116,4 +116,12 @@ test('RoadblocksRepository only writes dirty/deleted places and retries on upser
   assert.ok(pool.queries.some((q) => q.sql.trim() === 'BEGIN'), 'PostgresBackend.save must begin a transaction');
   assert.ok(pool.queries.some((q) => q.sql.trim() === 'COMMIT'), 'PostgresBackend.save must commit the transaction');
   assert.ok(pool.queries.some((q) => q.sql.trim() === 'ROLLBACK'), 'PostgresBackend.save must rollback on failure');
+});
+
+test('pgSslOption disables TLS for Fly private network and sslmode=disable, enables for external hosts', () => {
+  assert.equal(pgSslOption('postgres://u:p@localhost:5432/db'), false);
+  assert.equal(pgSslOption('postgres://u:p@roadblocks-db.internal:5432/db'), false);
+  assert.equal(pgSslOption('postgres://u:p@roadblocks-db.flycast:5432/db'), false);
+  assert.equal(pgSslOption('postgres://u:p@db.example.com:5432/db?sslmode=disable'), false);
+  assert.deepEqual(pgSslOption('postgres://u:p@ep-cool.us-east-1.aws.neon.tech/neondb'), { rejectUnauthorized: false });
 });

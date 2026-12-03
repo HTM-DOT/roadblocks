@@ -1,0 +1,16 @@
+node_modules
+.git
+.env*
+!.env.example
+dist
+dist-server
+data
+coverage
+.superpowers
+.agents
+.claude
+.playwright-cli
+.aistudio
+docs
+server/inline-html.ts
+*.log

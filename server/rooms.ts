@@ -7,7 +7,7 @@ import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import crypto from 'node:crypto';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { Pool, Client as PgClient } from 'pg';
-import type { RoadblocksRepository } from './db';
+import { pgSslOption, type RoadblocksRepository } from './db';
 import type { LiveWsServerInfo } from './types';
 import { defaultAvatar, sanitizeAvatar, type AvatarConfig } from '../src/engine/avatar';
 import { PLACE_BY_ID, type PlaceId } from '../src/platform/places';
@@ -131,11 +131,12 @@ export class WsRoomHub {
       this.wss.on('connection', (ws) => this.handleConnection(ws));
     }
     const dbUrl = process.env.DATABASE_URL?.trim();
-    if (dbUrl && !this.statefulOnly && !this.busAdapter) {
+    const singleInstance = process.env.ROADBLOCKS_SINGLE_INSTANCE === '1';
+    if (dbUrl && !singleInstance && !this.statefulOnly && !this.busAdapter) {
       this.pgPool = new Pool({
         connectionString: dbUrl,
         max: 5,
-        ssl: dbUrl.includes('localhost') || dbUrl.includes('127.0.0.1') ? false : { rejectUnauthorized: false },
+        ssl: pgSslOption(dbUrl),
       });
       this.pgPool.on('error', () => {});
     }
@@ -224,7 +225,7 @@ export class WsRoomHub {
         if (!pubUrl) return null;
         const client = new PgClient({
           connectionString: pubUrl,
-          ssl: pubUrl.includes('localhost') || pubUrl.includes('127.0.0.1') ? false : { rejectUnauthorized: false },
+          ssl: pgSslOption(pubUrl),
         });
         client.on('error', () => {
           if (this.busPubClient === client) this.busPubClient = null;
@@ -353,7 +354,7 @@ export class WsRoomHub {
       if (!listenUrl) return;
       const client = new PgClient({
         connectionString: listenUrl,
-        ssl: listenUrl.includes('localhost') || listenUrl.includes('127.0.0.1') ? false : { rejectUnauthorized: false },
+        ssl: pgSslOption(listenUrl),
       });
       client.on('error', () => {
         if (this.listenerClient === client) this.listenerClient = null;

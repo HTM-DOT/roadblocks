@@ -202,10 +202,13 @@ export async function startServer(
   const hub = new WsRoomHub(options?.attachWs === false ? null : httpServer, repo);
   const authUser = (req: Request): UserRecord | null => repo.getUserByToken(extractToken(req));
 
-  // Keep state synchronized across serverless isolates when backed by Postgres (serialized mutations)
+  // Keep state synchronized across serverless isolates when backed by Postgres (serialized mutations).
+  // In single-instance persistent hosting (ROADBLOCKS_SINGLE_INSTANCE=1), in-memory state is authoritative
+  // and we skip redundant per-request full reloads while still flushing mutations to Postgres.
+  const singleInstance = process.env.ROADBLOCKS_SINGLE_INSTANCE === '1';
   let pgMutationQueue: Promise<void> = Promise.resolve();
   app.use('/api', async (req, res, next) => {
-    if (repo.storageKind !== 'postgres') { next(); return; }
+    if (repo.storageKind !== 'postgres' || singleInstance) { next(); return; }
     const isMut = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
     if (!isMut) {
       await pgMutationQueue;
