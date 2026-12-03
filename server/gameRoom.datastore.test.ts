@@ -79,6 +79,10 @@ function makePlace(id: string, persistentWorld: boolean): PublishedPlaceRecord {
             { id: 'm1', op: 'w_move_bricks', fields: { tag: 'bridge', dx: 0, dy: 4, dz: 0 } },
             { id: 'a1', op: 'w_set_active', fields: { tag: 'bridge', val: 'False' } },
           ],
+          [
+            { id: 'h4', op: 'ev_server_event', fields: { name: 'setpos' } },
+            { id: 'p1', op: 'w_set_pos', fields: { tag: 'bridge', x: 0, y: 7, z: 0 } },
+          ],
         ],
       },
     ],
@@ -202,6 +206,51 @@ test('DataStore persistent world: persisted w_move_bricks offset and w_set_activ
       .latestTagState.get('bridge');
     assert.equal(tagState?.active, 0);
     assert.deepEqual(tagState?.moveOffset, [0, 4, 0]);
+    const changed = roomB.world.bChangedList.subarray(0, roomB.world.bChangedCount);
+    assert.ok(changed.includes(idxB), 'replayed bricks must be marked changed so clients and late joiners receive them');
     roomB.dispose();
+  });
+});
+
+test('DataStore persistent world: w_set_pos after w_move_bricks replays as the absolute position', async () => {
+  await withRepo(async (repo) => {
+    repo.upsertPlace(makePlace('ds-world-pos', true));
+    const store = new InMemoryDataStore();
+
+    const a = makeTransport();
+    const roomA = new ServerGameRoom('ds-srv-pos-a', 'ds-world-pos', repo, a.transport, false, { datastore: store });
+    await roomA.initPersistence();
+    roomA.addPlayer('p1', 0, null, 'Pilot', defaultAvatar());
+    const idxA = roomA.world.getBricksByTag('bridge')[0];
+    fire(roomA, 'move');
+    fire(roomA, 'setpos');
+    const expected = roomA.world.bPosY[idxA];
+    await roomA.flushAllPersistence();
+    roomA.dispose();
+
+    const b = makeTransport();
+    const roomB = new ServerGameRoom('ds-srv-pos-b', 'ds-world-pos', repo, b.transport, false, { datastore: store });
+    await roomB.initPersistence();
+    const idxB = roomB.world.getBricksByTag('bridge')[0];
+    assert.equal(roomB.world.bPosY[idxB], expected, 'replay must not add the earlier +4 move on top of the absolute position');
+    roomB.dispose();
+  });
+});
+
+test('DataStore ghost join: a client that leaves while its save loads is never added to the room', async () => {
+  await withRepo(async (repo) => {
+    const user = repo.createUser('Dan', 'secret1234', 0);
+    repo.upsertPlace(makePlace('ds-ghost', false));
+    const store = new InMemoryDataStore();
+    const realLoad = store.loadPlayerData.bind(store);
+    store.loadPlayerData = async (p, u) => { await sleep(40); return realLoad(p, u); };
+
+    const t = makeTransport();
+    const room = new ServerGameRoom('ds-srv-ghost', 'ds-ghost', repo, t.transport, false, { datastore: store });
+    const join = room.addPlayerAsync('d1', 0, user.id, 'Dan', defaultAvatar());
+    room.removePlayer('d1');
+    await join;
+    assert.equal(room.world.pConnected[0], 0, 'a client that left during load must not occupy the slot');
+    room.dispose();
   });
 });

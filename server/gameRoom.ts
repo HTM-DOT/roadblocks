@@ -189,6 +189,9 @@ export class ServerGameRoom {
   private readonly leaderboardTop = new Map<string, LeaderboardEntry[]>(); // board -> top 10
   private readonly leaderboardRank = new Map<string, number>(); // JSON[board, userId] -> rank
   private readonly leaderboardBoards = new Set<string>();
+  private readonly leaderboardRefreshing = new Set<string>();
+  private readonly leaderboardRefreshQueued = new Set<string>();
+  private readonly pendingJoins = new Set<string>(); // clientIds still loading their save data
   private readonly inflightWrites = new Set<Promise<void>>();
   private readonly persistTimers: Array<ReturnType<typeof setInterval>> = [];
   private worldVersion = 1;
@@ -277,17 +280,12 @@ export class ServerGameRoom {
           op === TAG_OP_POS ||
           op === TAG_OP_MAT ||
           op === TAG_OP_SCALE ||
-          op === TAG_OP_ROTATE ||
-          op === TAG_OP_MOVE
+          op === TAG_OP_ROTATE
         ) {
           let rec = this.latestTagState.get(tag);
           if (!rec) {
             rec = {};
             this.latestTagState.set(tag, rec);
-          }
-          if (op === TAG_OP_MOVE) {
-            const m = rec.moveOffset ?? [0, 0, 0];
-            rec.moveOffset = [m[0] + a, m[1] + b, m[2] + c];
           }
           if (op === TAG_OP_ACTIVE) rec.active = a ? 1 : 0;
           else if (op === TAG_OP_COLOR) rec.color = [a, b, c];
@@ -295,14 +293,17 @@ export class ServerGameRoom {
           else if (op === TAG_OP_SOLID) rec.solid = a ? 1 : 0;
           else if (op === TAG_OP_ANCHORED) rec.anchored = a ? 1 : 0;
           else if (op === TAG_OP_KILL) rec.kill = a ? 1 : 0;
-          else if (op === TAG_OP_POS) rec.pos = [a, b, c];
+          else if (op === TAG_OP_POS) {
+            rec.pos = [a, b, c];
+            rec.moveOffset = undefined; // absolute position supersedes earlier relative moves
+          }
           else if (op === TAG_OP_MAT) rec.mat = a;
           else if (op === TAG_OP_SCALE) rec.scale = [a, b, c];
           else if (op === TAG_OP_ROTATE) rec.rotDelta = ((rec.rotDelta || 0) + a) & 3;
           if (this.persistentWorld) this.markWorldTag(tag);
 
-          // Rotate and move are cumulative: coalescing would drop earlier deltas.
-          if (op !== TAG_OP_ROTATE && op !== TAG_OP_MOVE) {
+          // Rotate is cumulative: coalescing would drop earlier deltas.
+          if (op !== TAG_OP_ROTATE) {
             for (let i = 0; i < this.pendingTagOps.length; i++) {
               const p = this.pendingTagOps[i];
               if (p.op === op && p.tag === tag) {
@@ -313,6 +314,17 @@ export class ServerGameRoom {
           }
         }
         this.pendingTagOps.push({ op, tag, a, b, c });
+      },
+      // Fires for every w_move_bricks (tagOp path or per-brick path), so moves are recorded once.
+      onBrickMove: (tag, dx, dy, dz) => {
+        let rec = this.latestTagState.get(tag);
+        if (!rec) {
+          rec = {};
+          this.latestTagState.set(tag, rec);
+        }
+        const m = rec.moveOffset ?? [0, 0, 0];
+        rec.moveOffset = [m[0] + dx, m[1] + dy, m[2] + dz];
+        if (this.persistentWorld) this.markWorldTag(tag);
       },
       onDataStoreSave: (slot, key, val) => {
         const rec = this.playerData.get(slot);
@@ -518,7 +530,10 @@ export class ServerGameRoom {
     avatar: AvatarConfig,
     customTShirtPixels?: number[] | null
   ): Promise<void> {
+    this.pendingJoins.add(clientId);
     const load = await this.fetchPlayerData(userId);
+    // removePlayer cancels loading joins; adding now would leave a ghost player occupying the slot.
+    if (!this.pendingJoins.delete(clientId) || this.disposed) return;
     this.addPlayer(clientId, slot, userId, username, avatar, customTShirtPixels, load);
     if (load.failed) {
       this.transport.sendBinaryToClient(clientId, Buffer.from(encodeScriptHudPacket(2, DATA_LOAD_FAILED_TEXT)));
@@ -527,9 +542,15 @@ export class ServerGameRoom {
 
   private async fetchPlayerData(userId: string | null): Promise<{ data: PlayerDataMap; failed: boolean }> {
     if (!userId || !this.datastore) return { data: {}, failed: false };
+    const datastore = this.datastore;
+    const key = `${this.placeId}:${userId}`;
     try {
-      await pendingPlayerFlushes.get(`${this.placeId}:${userId}`);
-      return { data: await withTimeout(this.datastore.loadPlayerData(this.placeId, userId), DATA_LOAD_TIMEOUT_MS), failed: false };
+      // Barrier and load share one timeout so a hung previous save cannot block the spawn forever.
+      const load = (async () => {
+        await pendingPlayerFlushes.get(key);
+        return datastore.loadPlayerData(this.placeId, userId);
+      })();
+      return { data: await withTimeout(load, DATA_LOAD_TIMEOUT_MS), failed: false };
     } catch (err) {
       console.error(`[datastore] player load failed (${this.placeId}):`, err);
       return { data: {}, failed: true };
@@ -631,7 +652,7 @@ export class ServerGameRoom {
     }
     if (this.latestTagState.size > 0) {
       const syncOps: TagOpEntry[] = [];
-      // Moves are excluded: the full brick sync sent on join already carries moved positions.
+      // Moves are excluded: replay marks moved bricks changed, so the join brick sync already carries their positions.
       for (const [tag, st] of this.latestTagState.entries()) syncOps.push(...this.tagRecordOps(tag, st));
       for (const chunk of encodeTagOpsPackets(syncOps)) {
         this.transport.sendBinaryToClient(clientId, Buffer.from(chunk));
@@ -679,7 +700,7 @@ export class ServerGameRoom {
   }
 
   private recordWorldChange(apply: (d: Omit<WorldStateDelta, 'version'>) => void): void {
-    if (!this.persistentWorld) return;
+    if (!this.persistentWorld || !this.datastore) return;
     this.pendingWorld ??= {};
     apply(this.pendingWorld);
   }
@@ -732,25 +753,39 @@ export class ServerGameRoom {
     return this.leaderboardTop.get(board)?.[rank - 1];
   }
 
+  // One refresh per board in flight; requests that arrive meanwhile collapse into one follow-up refresh.
   private async refreshLeaderboardBoard(board: string): Promise<void> {
-    if (!this.datastore) return;
+    const datastore = this.datastore;
+    if (!datastore) return;
+    if (this.leaderboardRefreshing.has(board)) {
+      this.leaderboardRefreshQueued.add(board);
+      return;
+    }
+    this.leaderboardRefreshing.add(board);
     try {
-      this.leaderboardTop.set(board, await this.datastore.getLeaderboardTop(this.placeId, board, 10));
+      this.leaderboardTop.set(board, await datastore.getLeaderboardTop(this.placeId, board, 10));
       for (const p of this.players.values()) {
         if (!p.userId) continue;
-        const rank = await this.datastore.getLeaderboardRank(this.placeId, board, p.userId);
+        const rank = await datastore.getLeaderboardRank(this.placeId, board, p.userId);
         this.leaderboardRank.set(JSON.stringify([board, p.userId]), rank);
       }
     } catch (err) {
       console.error(`[datastore] leaderboard refresh failed (${this.placeId}/${board}):`, err);
+    } finally {
+      this.leaderboardRefreshing.delete(board);
+      if (this.leaderboardRefreshQueued.delete(board)) void this.refreshLeaderboardBoard(board);
     }
   }
 
   /** Restores persisted world state. No-op unless this place is a persistent world. */
   public async initPersistence(): Promise<void> {
     if (!this.datastore || !this.persistentWorld) return;
-    const saved = await this.datastore.loadWorldState(this.placeId);
-    if (this.disposed) return;
+    const saved = await this.datastore.loadWorldState(this.placeId).catch((err) => {
+      console.error(`[datastore] world load failed (${this.placeId}):`, err);
+      return null;
+    });
+    // Stale-version flushes are rejected by mergeWorldDelta, so an unloaded room cannot clobber saved state.
+    if (!saved || this.disposed) return;
     this.worldVersion = saved.version;
     this.scriptRuntime.hydrateGlobalVars(saved.globalVars);
     this.replayPersistedTagState(saved.tagState);
@@ -788,6 +823,10 @@ export class ServerGameRoom {
     for (const chunk of encodeTagOpsPackets(ops)) {
       applyTagOpsPacket(new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength), chunk, this.world);
     }
+    // applyTagOpsPacket does not mark bricks, so mark the restored tags' bricks for clients and late joiners.
+    for (const tag of Object.keys(tagState)) {
+      for (const i of this.world.getBricksByTag(tag)) this.world.markBrickChanged(i);
+    }
   }
 
   /** Awaitable: flushes dirty players and the pending world delta, then waits for every write in flight. */
@@ -800,6 +839,7 @@ export class ServerGameRoom {
   }
 
   public removePlayer(clientId: string): void {
+    this.pendingJoins.delete(clientId);
     const p = this.players.get(clientId);
     if (!p) return;
     this.players.delete(clientId);

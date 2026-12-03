@@ -96,6 +96,7 @@ export interface ScriptRuntimeHooks {
   onFireClient?: (targetSlot: number, name: string, payload: string) => void;
   onLog?: (entry: string) => void;
   onTagOp?: (op: number, tag: string, a: number, b: number, c: number) => void;
+  onBrickMove?: (tag: string, dx: number, dy: number, dz: number) => void;
   onDataStoreSave?: (playerSlot: number, key: string, val: number | string | boolean) => void;
   onDataStoreLoad?: (playerSlot: number, key: string) => number | string | boolean | undefined;
   onLeaderboardSet?: (playerSlot: number, board: string, score: number) => void;
@@ -774,7 +775,7 @@ export class BlockScriptRuntime {
         const dy = this.evalNum(node, 'dy', world, th);
         const dz = this.evalNum(node, 'dz', world, th);
         const list = tag ? world.getBricksByTag(tag) : [];
-        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && list.length > 128;
         for (let k = 0; k < list.length; k++) {
           const i = list[k];
           world.bPosX[i] += dx; world.bPosY[i] += dy; world.bPosZ[i] += dz;
@@ -783,6 +784,7 @@ export class BlockScriptRuntime {
           world.physicsBackend?.setBrickTransform?.(i, world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
         }
         if (useTagOp && list.length > 0) this.hooks.onTagOp!(TAG_OP_MOVE, tag, dx, dy, dz);
+        if (list.length > 0) this.hooks.onBrickMove?.(tag, dx, dy, dz);
         return;
       }
       case 'w_set_pos': {
