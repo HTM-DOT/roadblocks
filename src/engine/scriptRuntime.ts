@@ -121,6 +121,11 @@ const SERVER_ONLY_OPS = new Set<string>([
   'ds_save_pvar', 'ds_add_pvar', 'ds_load_pvar', 'ds_lb_set', 'ds_lb_top_name', 'ds_lb_top_score', 'ds_lb_rank',
 ]);
 
+// Text sockets yield strings; numeric text becomes a number ("007" becomes 7).
+function coerceNumericText(v: number | string | boolean): number | string | boolean {
+  return typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : v;
+}
+
 const MAT_MAP: Record<string, number> = {
   Studded: MAT_STUDDED,
   Smooth: MAT_SMOOTH,
@@ -563,7 +568,7 @@ export class BlockScriptRuntime {
       case 's_last_event_data':
         return this.lastEventData;
       case 'ds_load_pvar': {
-        const def = this.evalValue(node, 'def', world, th);
+        const def = coerceNumericText(this.evalValue(node, 'def', world, th));
         const key = String(node.fields.key || '').trim();
         if (this.mode === 'client' || !key) return def;
         return this.hooks.onDataStoreLoad?.(th.playerSlot, key) ?? def;
@@ -1125,7 +1130,7 @@ export class BlockScriptRuntime {
       case 'ds_save_pvar': {
         const key = String(node.fields.key || '').trim();
         if (!key) return;
-        this.hooks.onDataStoreSave?.(th.playerSlot, key, this.evalValue(node, 'val', world, th));
+        this.hooks.onDataStoreSave?.(th.playerSlot, key, coerceNumericText(this.evalValue(node, 'val', world, th)));
         return;
       }
       case 'ds_add_pvar': {

@@ -79,3 +79,53 @@ test('ev_world_loaded fires once after hydrateGlobalVars and ds_lb_rank returns 
   rt.tick(world, 1 / 30);
   assert.equal(banner, 'Ver:3');
 });
+
+test('typed numeric text is saved and defaulted as a number', () => {
+  const store = new Map<string, number | string | boolean>();
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: () => {},
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: () => {},
+    onDataStoreSave: (_slot, k, v) => { store.set(k, v); },
+    onDataStoreLoad: (_slot, k) => store.get(k),
+  });
+  const world = new WorldState();
+  rt.loadScripts([{
+    id: 's4', name: 'coerce', enabled: true, runContext: 'server',
+    stacks: [[
+      makeBlock('ev_player_spawn'),
+      makeBlock('ds_save_pvar', { key: 'lvl', val: '50' }),
+      makeBlock('var_set', { name: 'd' }, { val: makeBlock('ds_load_pvar', { key: 'missing', def: '0' }) }),
+    ]],
+  }], 'server');
+  rt.triggerPlayerSpawn(0);
+  rt.tick(world, 1 / 30);
+  assert.strictEqual(store.get('lvl'), 50);
+  assert.strictEqual(rt.getGlobalVar('d'), 0);
+});
+
+test('hydrateGlobalVars does not fire onGlobalVarChange but var_set does', () => {
+  const changes: Array<[string, number | string | boolean]> = [];
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: () => {},
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: () => {},
+    onGlobalVarChange: (name, val) => { changes.push([name, val]); },
+  });
+  const world = new WorldState();
+  rt.loadScripts([{
+    id: 's5', name: 'vars', enabled: true, runContext: 'server',
+    stacks: [[
+      makeBlock('ev_game_start'),
+      makeBlock('var_set', { name: 'stage', val: 4 }),
+    ]],
+  }], 'server');
+  rt.hydrateGlobalVars({ stage: 3 });
+  assert.deepEqual(changes, []);
+  rt.triggerGameStart();
+  rt.tick(world, 1 / 30);
+  assert.deepEqual(changes, [['stage', 4]]);
+  assert.equal(rt.getGlobalVar('stage'), 4);
+});
