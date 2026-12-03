@@ -279,9 +279,15 @@ export class RoadblocksStudioEngine {
     this.renderer?.resize(w, h);
   }
 
-  private markDirty(): void {
-    this.worldDirty = true;
+  private markDirty(patchedIndices?: Iterable<number>): void {
+    if (patchedIndices) this.patchWorldBricks(patchedIndices);
+    else this.worldDirty = true;
     this.onChange();
+  }
+
+  private commitModify(entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }>): void {
+    this.pushDelta({ kind: 'modify', entries });
+    this.markDirty(entries.map((e) => e.idx));
   }
 
   private pushDelta(delta: UndoDelta): void {
@@ -437,8 +443,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...b } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -458,8 +463,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...b } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -474,8 +478,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -491,8 +494,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -513,8 +515,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -530,8 +531,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -546,8 +546,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -562,8 +561,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -579,8 +577,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -599,8 +596,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -615,8 +611,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -631,8 +626,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -683,8 +677,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -699,8 +692,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -726,8 +718,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...b } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -744,8 +735,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...b } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -862,8 +852,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...b } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
     return entries.length;
   }
@@ -902,8 +891,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
     return entries.length;
   }
@@ -935,8 +923,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...b } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
     return entries.length;
   }
@@ -960,8 +947,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
     return entries.length;
   }
@@ -1012,8 +998,7 @@ export class RoadblocksStudioEngine {
       }
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
     return entries.length;
   }
@@ -1128,7 +1113,7 @@ export class RoadblocksStudioEngine {
           b.z = clamp(b.z + dz, STUDIO_MIN_XZ, STUDIO_MAX_XZ);
           entries.push({ idx, before, after: { ...b } });
         }
-        if (entries.length > 0) { this.pushDelta({ kind: 'modify', entries }); this.markDirty(); }
+        if (entries.length > 0) this.commitModify(entries);
         return { ok: true, message: `Moved ${entries.length} part(s) by (${dx}, ${dy}, ${dz}).` };
       }
       case 'scale':
@@ -1145,7 +1130,7 @@ export class RoadblocksStudioEngine {
           b.sx = sx; b.sy = sy; b.sz = sz;
           entries.push({ idx, before, after: { ...b } });
         }
-        if (entries.length > 0) { this.pushDelta({ kind: 'modify', entries }); this.markDirty(); }
+        if (entries.length > 0) this.commitModify(entries);
         return { ok: true, message: `Scaled ${entries.length} part(s) to ${sx}×${sy}×${sz}.` };
       }
       case 'rotate':
@@ -1341,8 +1326,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...b } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -1386,8 +1370,7 @@ export class RoadblocksStudioEngine {
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     }
   }
 
@@ -1666,7 +1649,7 @@ export class RoadblocksStudioEngine {
     }
     if (info !== this.dragInfo) {
       this.dragInfo = info;
-      this.worldDirty = true;
+      this.patchWorldBricks(dr.before.keys());
       this.onChange();
     }
   }
@@ -1685,8 +1668,7 @@ export class RoadblocksStudioEngine {
     }
     this.dragInfo = '';
     if (entries.length > 0) {
-      this.pushDelta({ kind: 'modify', entries });
-      this.markDirty();
+      this.commitModify(entries);
     } else {
       this.onChange();
     }
@@ -1970,6 +1952,40 @@ export class RoadblocksStudioEngine {
       this.renderer.resize(w, h);
     }
   };
+
+  private applyBrickToWorld(idx: number, b: SerializedBrick): void {
+    const w = this.world;
+    const rgb = getBrickRGB(b.colorIdx);
+    const flags = (b.moveAxis && b.moveAxis > 0) ? (b.flags | BF_MOVING) : b.flags;
+    w.bPosX[idx] = b.x; w.bPosY[idx] = b.y; w.bPosZ[idx] = b.z;
+    w.bInitX[idx] = b.x; w.bInitY[idx] = b.y; w.bInitZ[idx] = b.z;
+    w.bHalfX[idx] = b.sx * 0.5; w.bHalfY[idx] = b.sy * 0.5; w.bHalfZ[idx] = b.sz * 0.5;
+    w.bColR[idx] = rgb[0]; w.bColG[idx] = rgb[1]; w.bColB[idx] = rgb[2];
+    w.bMat[idx] = b.mat;
+    w.bFlags[idx] = flags;
+    w.bAlpha[idx] = b.alpha ?? 1;
+    w.bParam[idx] = b.param ?? 0;
+    w.bShape[idx] = b.shape ?? 0;
+    if (b.quat) w.setBrickQuat(idx, b.quat[0], b.quat[1], b.quat[2], b.quat[3]);
+    else w.setBrickRotation(idx, b.rotY ?? 0);
+    w.bMoveAxis[idx] = b.moveAxis ?? 0;
+    w.bMoveAmp[idx] = b.moveAxis ? (b.moveAmp ?? 6) : 0;
+    w.bMoveFreq[idx] = b.moveAxis ? (b.moveFreq ?? 1.6) : 0;
+    w.bMovePhase[idx] = b.moveAxis ? (b.movePhase ?? 0) : 0;
+  }
+
+  private patchWorldBricks(indices: Iterable<number>): void {
+    if (this.worldDirty || this.world.brickCount !== this.bricks.length) {
+      this.worldDirty = true;
+      return;
+    }
+    for (const idx of indices) {
+      const b = this.bricks[idx];
+      if (b && idx >= 0 && idx < this.world.brickCount) {
+        this.applyBrickToWorld(idx, b);
+      }
+    }
+  }
 
   private syncWorldFromBricks(): void {
     this.world.resetPools();
