@@ -193,6 +193,19 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 'ui_round_timer',     category: 'ui', shape: 'stack', label: 'Set Round Timer', fields: [{ name: 'sec', kind: 'number', default: 60, socket: true }] },
   { op: 'ui_end_round',       category: 'ui', shape: 'stack', label: 'End Round Winner', fields: [{ name: 'text', kind: 'text', default: 'Round Complete!', socket: true }] },
 
+  // --- CUSTOM GUI ---
+  { op: 'ev_gui_click',       category: 'ui', shape: 'hat', label: 'When GUI Button Clicked', fields: [{ name: 'name', kind: 'text', default: 'Buy' }] },
+  { op: 'ev_gui_grid_click',  category: 'ui', shape: 'hat', label: 'When GUI Grid Item Clicked', fields: [{ name: 'grid', kind: 'text', default: 'Shop' }] },
+  { op: 's_gui_item',         category: 'ui', shape: 'reporter', label: 'Clicked Item Id', fields: [] },
+  { op: 'gui_set_text',       category: 'ui', shape: 'stack', label: 'Set GUI Text', fields: [{ name: 'name', kind: 'text', default: 'Label' }, { name: 'text', kind: 'text', default: 'Hello!', socket: true }] },
+  { op: 'gui_visible',        category: 'ui', shape: 'stack', label: 'Show/Hide GUI', fields: [{ name: 'name', kind: 'text', default: 'Panel' }, { name: 'mode', kind: 'select', default: 'show', options: ['show', 'hide', 'toggle'] }] },
+  { op: 'gui_set_bar',        category: 'ui', shape: 'stack', label: 'Set GUI Bar', fields: [{ name: 'name', kind: 'text', default: 'HP' }, { name: 'val', label: 'to', kind: 'number', default: 1, socket: true }] },
+  { op: 'gui_set_color',      category: 'ui', shape: 'stack', label: 'Set GUI Color', fields: [{ name: 'name', kind: 'text', default: 'Panel' }, { name: 'part', kind: 'select', default: 'bg', options: ['bg', 'text', 'border', 'bar'] }, { name: 'hex', kind: 'text', default: '#222222' }] },
+  { op: 'gui_set_icon',       category: 'ui', shape: 'stack', label: 'Set GUI Icon', fields: [{ name: 'name', kind: 'text', default: 'Icon' }, { name: 'icon', kind: 'text', default: 'heart' }] },
+  { op: 'gui_grid_add',       category: 'ui', shape: 'stack', label: 'Add Grid Item', fields: [{ name: 'grid', kind: 'text', default: 'Shop' }, { name: 'id', kind: 'text', default: 'sword', socket: true }, { name: 'icon', kind: 'text', default: 'coin' }, { name: 'text', kind: 'text', default: 'Sword', socket: true }] },
+  { op: 'gui_grid_remove',    category: 'ui', shape: 'stack', label: 'Remove Grid Item', fields: [{ name: 'grid', kind: 'text', default: 'Shop' }, { name: 'id', kind: 'text', default: 'sword', socket: true }] },
+  { op: 'gui_grid_clear',     category: 'ui', shape: 'stack', label: 'Clear Grid', fields: [{ name: 'grid', kind: 'text', default: 'Shop' }] },
+
   // --- NETWORK / REMOTE EVENTS (Roblox-style Server <-> Client) ---
   { op: 'ev_server_event',    category: 'events', shape: 'hat', label: 'When Server Event', fields: [{ name: 'name', kind: 'text', default: 'buy_item' }] },
   { op: 'ev_client_event',    category: 'events', shape: 'hat', label: 'When Client Event', fields: [{ name: 'name', kind: 'text', default: 'show_fx' }] },

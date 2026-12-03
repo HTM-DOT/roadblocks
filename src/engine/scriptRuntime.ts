@@ -62,6 +62,7 @@ import {
   type SimCallbacks,
 } from './physics';
 import { getBrickRGB } from './avatar';
+import { GUI_ALL, GUI_LIMITS, type GuiOp } from './gui';
 
 const MAX_OPS_PER_THREAD_TICK = 500;
 const MAX_THREADS = 128;
@@ -105,6 +106,7 @@ export interface ScriptRuntimeHooks {
   onLeaderboardRank?: (playerSlot: number, board: string) => number;
   onGlobalVarChange?: (name: string, val: number | string | boolean) => void;
   onEnvChange?: (kind: 'atmosphere' | 'gravity' | 'fluidLevel', val: string | number) => void;
+  onGuiOp?: (slot: number, op: GuiOp) => void; // slot is GUI_ALL for shared ops
 }
 
 export type ScriptRuntimeMode = 'solo' | 'server' | 'client';
@@ -363,6 +365,30 @@ export class BlockScriptRuntime {
     this.triggerHat('ev_client_event', (hat) => String(hat.fields.name || '').trim() === name, s, -1);
   }
 
+  // Runs in every mode (no client/server guard): GUI clicks are player input, not authoritative ops.
+  public triggerGuiClick(slot: number, name: string, itemId?: string): void {
+    const s = slot >= 0 ? Math.min(MAX_PLAYERS - 1, slot) : -1;
+    const item = itemId ?? '';
+    if (s >= 0) {
+      this.globals.set('gui_item', item);
+      this.playerVars[s].set('gui_item', item);
+    }
+    if (itemId === undefined) {
+      this.triggerHat('ev_gui_click', (hat) => String(hat.fields.name || '').trim() === name, s, -1);
+    } else {
+      this.triggerHat('ev_gui_grid_click', (hat) => String(hat.fields.grid || '').trim() === name, s, -1);
+    }
+  }
+
+  // Thread slot -1 means no player context, so the op goes to the shared layer.
+  private emitGui(th: ScriptThread, op: GuiOp): void {
+    this.hooks.onGuiOp?.(th.playerSlot >= 0 ? Math.min(th.playerSlot, MAX_PLAYERS - 1) : GUI_ALL, op);
+  }
+
+  private guiName(node: BlockNode, field: string): string {
+    return String(node.fields[field] || '').trim().slice(0, GUI_LIMITS.maxName);
+  }
+
   private triggerHat(
     op: string,
     match: (hat: BlockNode) => boolean,
@@ -569,6 +595,8 @@ export class BlockScriptRuntime {
         return this.lastClickedTag;
       case 's_last_event_data':
         return this.lastEventData;
+      case 's_gui_item':
+        return this.playerVars[s]?.get('gui_item') ?? '';
       case 'ds_load_pvar': {
         const def = coerceNumericText(this.evalValue(node, 'def', world, th));
         const key = String(node.fields.key || '').trim();
@@ -1211,6 +1239,59 @@ export class BlockScriptRuntime {
         world.winnerSlot = s;
         world.pWins[s]++;
         simCb?.onRoundEnd?.(world.pNames[s] || 'Player', world.mode);
+        return;
+      }
+      // Custom GUI: ops are emitted to the hook; GuiState on the server validates names and sizes.
+      case 'gui_set_text': {
+        const n = this.guiName(node, 'name');
+        if (n) this.emitGui(th, { t: 'text', n, v: this.evalStr(node, 'text', world, th).slice(0, GUI_LIMITS.maxText) });
+        return;
+      }
+      case 'gui_visible': {
+        const n = this.guiName(node, 'name');
+        const v = String(node.fields.mode || 'show');
+        if (n && (v === 'show' || v === 'hide' || v === 'toggle')) this.emitGui(th, { t: 'vis', n, v });
+        return;
+      }
+      case 'gui_set_bar': {
+        const n = this.guiName(node, 'name');
+        if (n) this.emitGui(th, { t: 'bar', n, v: Math.max(0, Math.min(1, this.evalNum(node, 'val', world, th))) });
+        return;
+      }
+      case 'gui_set_color': {
+        const n = this.guiName(node, 'name');
+        const part = String(node.fields.part || 'bg');
+        if (n && (part === 'bg' || part === 'text' || part === 'border' || part === 'bar')) {
+          this.emitGui(th, { t: 'color', n, part, v: String(node.fields.hex || '').slice(0, 16) });
+        }
+        return;
+      }
+      case 'gui_set_icon': {
+        const n = this.guiName(node, 'name');
+        if (n) this.emitGui(th, { t: 'icon', n, v: String(node.fields.icon || '').slice(0, 48) });
+        return;
+      }
+      case 'gui_grid_add': {
+        const n = this.guiName(node, 'grid');
+        const id = this.evalStr(node, 'id', world, th).trim().slice(0, 48);
+        if (n && id) {
+          this.emitGui(th, {
+            t: 'gridAdd', n, id,
+            icon: String(node.fields.icon || '').slice(0, 48),
+            text: this.evalStr(node, 'text', world, th).slice(0, GUI_LIMITS.maxText),
+          });
+        }
+        return;
+      }
+      case 'gui_grid_remove': {
+        const n = this.guiName(node, 'grid');
+        const id = this.evalStr(node, 'id', world, th).trim().slice(0, 48);
+        if (n && id) this.emitGui(th, { t: 'gridRemove', n, id });
+        return;
+      }
+      case 'gui_grid_clear': {
+        const n = this.guiName(node, 'grid');
+        if (n) this.emitGui(th, { t: 'gridClear', n });
         return;
       }
       case 'net_fire_server': {
