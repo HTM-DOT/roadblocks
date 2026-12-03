@@ -10,6 +10,8 @@ import {
   type ToneLayer,
 } from './patch';
 import { schedulePatch, type VoiceResources } from './patchVoice';
+import { patchForAsset } from './patch';
+import { sanitizeCustomSfxList, MAX_SFX_ASSETS } from './sfxAsset';
 import { FakeAudioContext, installFakeAudio, type FakeNode, type FakeParam } from './fakeAudioContext';
 import { SoundEngine, MAX_VOICES } from '../audio';
 import { TOY_KIT, type ToyKitId } from './toyKit';
@@ -406,4 +408,31 @@ test('step value is the standing brick material', () => {
   assert.equal(steps(events)[0][2], 4);
   w.pStandingBrick[0] = -1; w.pAnimPhase[0] = 6.4; run();
   assert.equal(steps(events)[1][2], 0);
+});
+
+// --- Phase 3 Task 1: patch on the asset, server validation ---
+
+test('patchForAsset prefers the stored patch', () => {
+  const a = createSfxAsset('Jumpy', 'wave');
+  assert.deepEqual(patchForAsset(a), assetToPatch(a));
+  a.patch = TOY_KIT.jump;
+  assert.deepEqual(patchForAsset(a), TOY_KIT.jump);
+});
+
+test('sanitizeCustomSfxList clamps hostile input', () => {
+  const out = sanitizeCustomSfxList([
+    { id: 'x'.repeat(99), name: 'n'.repeat(99), kind: 'wave', wave: [], pitchCurve: [], ampCurve: [], baseFreq: NaN, duration: 99, noiseMix: 2, filterHz: -1, volume: 7,
+      patch: { layers: Array(50).fill({ kind: 'tone' }), volume: 9 } },
+    { id: 'big', name: 'Big', kind: 'midi', midiNotes: Array(200000).fill({ pitch: 60, start: 0, duration: 1, velocity: 1, track: 0 }) },
+    'garbage', null,
+  ]);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].id.length, 32);
+  assert.equal(out[0].name.length, 32);
+  assert.equal(out[0].patch!.layers.length, MAX_PATCH_LAYERS);
+  assert.equal(out[0].patch!.volume, 1);
+  assert.ok(out[0].duration <= 5 && out[0].volume <= 1 && out[0].filterHz >= 200);
+  assert.equal(out[0].wave.length, WAVE_SAMPLES);
+  assert.equal(sanitizeCustomSfxList(Array(40).fill(out[0])).length, MAX_SFX_ASSETS);
+  assert.deepEqual(sanitizeCustomSfxList('nope'), []);
 });

@@ -24,6 +24,9 @@ import {
   CustomSfxPlayer,
 } from './sfxSynth';
 import { uiIcon } from '../ui/uiIcons';
+import { patchForAsset, type ToneLayer } from '../engine/audio/patch';
+import { withPatch, toneWaveSamples, SFX_PRESET_GROUPS } from './sfxPatchModel';
+import { renderLayerPanel, type LayerPanelEdit } from './sfxLayerPanel';
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -40,6 +43,8 @@ export class CustomSfxEditor {
   private player = new CustomSfxPlayer();
   private liveAudition = true;
   private lastDrawAuditionMs = 0;
+  private layerState = { selected: 0 };
+  private layerStateFor = '';
   private rafId = 0;
   private disposed = false;
 
@@ -71,22 +76,15 @@ export class CustomSfxEditor {
           ampCurve: a.ampCurve?.length === CURVE_POINTS ? [...a.ampCurve] : makeDefaultAmpCurve('pluck'),
           midiNotes: a.midiNotes ? a.midiNotes.map((n) => ({ ...n })) : undefined,
           midiMutedTracks: a.midiMutedTracks ? [...a.midiMutedTracks] : [],
-        }))
-      : [WAVE_SFX_PRESETS[0].create()];
+        })).map(withPatch)
+      : [withPatch(WAVE_SFX_PRESETS[0].create())];
     this.selectedId = this.assets[0].id;
     this.render();
     this.startMeterLoop();
   }
 
   public getAssets(): CustomSfxAsset[] {
-    return this.assets.map((a) => ({
-      ...a,
-      wave: [...a.wave],
-      pitchCurve: [...a.pitchCurve],
-      ampCurve: [...a.ampCurve],
-      midiNotes: a.midiNotes ? a.midiNotes.map((n) => ({ ...n })) : undefined,
-      midiMutedTracks: a.midiMutedTracks ? [...a.midiMutedTracks] : [],
-    }));
+    return this.assets.map(withPatch);
   }
 
   public setAssets(next: CustomSfxAsset[]): void {
@@ -98,7 +96,7 @@ export class CustomSfxEditor {
       ampCurve: a.ampCurve?.length === CURVE_POINTS ? [...a.ampCurve] : makeDefaultAmpCurve('pluck'),
       midiNotes: a.midiNotes ? a.midiNotes.map((n) => ({ ...n })) : undefined,
       midiMutedTracks: a.midiMutedTracks ? [...a.midiMutedTracks] : [],
-    }));
+    })).map(withPatch);
     this.selectedId = this.assets[0].id;
     this.emitChange();
     this.render();
@@ -113,6 +111,21 @@ export class CustomSfxEditor {
   private current(): CustomSfxAsset {
     return this.assets.find((a) => a.id === this.selectedId) || this.assets[0];
   }
+
+  /** Selected layer when it is a tone layer of a Wave-mode patch, else null. */
+  private tone(): ToneLayer | null {
+    const a = this.current();
+    const l = a.kind === 'wave' ? a.patch?.layers[this.layerState.selected] : undefined;
+    return l && l.kind === 'tone' ? l : null;
+  }
+
+  // Setters copy in place so arrays already bound to the drawable canvases stay valid.
+  private getWave(): number[] { const t = this.tone(); return t ? (t.wave as number[]) : this.current().wave; }
+  private setWave(next: number[]): void { const w = this.getWave(); w.splice(0, w.length, ...next); }
+  private getPitch(): number[] { return this.tone()?.pitchCurve ?? this.current().pitchCurve; }
+  private setPitch(next: number[]): void { const p = this.getPitch(); p.splice(0, p.length, ...next); }
+  private getAmp(): number[] { const env = this.tone()?.env; return Array.isArray(env) ? env : this.current().ampCurve; }
+  private setAmp(next: number[]): void { const a = this.getAmp(); a.splice(0, a.length, ...next); }
 
   private emitChange(): void {
     this.onChange(this.getAssets());
@@ -201,7 +214,16 @@ export class CustomSfxEditor {
 
   private render(): void {
     const asset = this.current();
-    const approxNote = Math.round(69 + 12 * Math.log2(Math.max(20, asset.baseFreq) / 440));
+    if (this.layerStateFor !== asset.id) { this.layerStateFor = asset.id; this.layerState.selected = 0; }
+    if (asset.kind === 'wave' && !asset.patch) asset.patch = patchForAsset(asset);
+    const tone = this.tone();
+    if (tone) {
+      // Drawing needs sample arrays: a named wave becomes its 64 samples, an absent pitch curve becomes flat.
+      tone.wave = toneWaveSamples(tone.wave);
+      tone.pitchCurve ??= new Array(CURVE_POINTS).fill(0);
+    }
+    const hideWave = asset.kind === 'wave' && !tone;
+    const ampDraw = !!tone && Array.isArray(tone.env);
     const midiTracks = asset.kind === 'midi'
       ? Array.from(new Set((asset.midiNotes || []).map((n) => n.track))).sort((a, b) => a - b)
       : [];
@@ -232,7 +254,7 @@ export class CustomSfxEditor {
                 <button data-sfx-quickplay="${esc(a.id)}" type="button" class="px-1.5 py-0.5 rounded bg-[#196ec7] text-white font-bold text-rb-sm" title="Audition" aria-label="Audition">${uiIcon('play', 'w-3 h-3')}</button>
                 <div class="min-w-0 flex-1">
                   <div class="font-bold truncate">${esc(a.name)}</div>
-                  <div class="text-rb-sm text-[#556375]">${a.kind === 'midi' ? `MIDI · ${a.midiNotes?.length || 0} notes` : `WAVE · ${a.duration.toFixed(2)}s`}</div>
+                  <div class="text-rb-sm text-[#556375]">${a.kind === 'midi' ? `MIDI · ${a.midiNotes?.length || 0} notes` : `WAVE · ${(a.patch?.duration ?? a.duration).toFixed(2)}s`}</div>
                 </div>
                 ${this.assets.length > 1 ? `<button data-sfx-del="${esc(a.id)}" type="button" class="text-[#b91c1c] font-bold px-1 hover:bg-[#fee2e2] rounded" title="Delete" aria-label="Delete">${uiIcon('close', 'w-3.5 h-3.5')}</button>` : ''}
               </div>
@@ -241,12 +263,15 @@ export class CustomSfxEditor {
 
           <!-- Quick Starter Presets -->
           <div class="pt-2 border-t border-[#c8d0db] space-y-1.5">
-            <div class="font-extrabold text-[#16202c] text-[11px]">Quick Starter Presets</div>
-            <div class="flex flex-wrap gap-1">
-              ${WAVE_SFX_PRESETS.map((p) => `
-                <button data-sfx-preset="${p.id}" type="button" class="rb-chip">${esc(p.label)}</button>
-              `).join('')}
-            </div>
+            <div class="font-extrabold text-[#16202c] text-[11px]">Presets</div>
+            ${SFX_PRESET_GROUPS.map((g, gi) => `
+              <details ${gi === 0 ? 'open' : ''} class="rounded border border-[#c8d0db] bg-white">
+                <summary class="px-2 py-1 font-bold text-[11px] text-[#134a8a] cursor-pointer select-none">${esc(g.title)} (${g.items.length})</summary>
+                <div class="flex flex-wrap gap-1 p-1.5 max-h-[140px] overflow-y-auto">
+                  ${g.items.map((it) => `<button data-sfx-preset="${esc(it.id)}" type="button" class="rb-chip">${esc(it.label)}</button>`).join('')}
+                </div>
+              </details>
+            `).join('')}
             <div class="font-extrabold text-[#16202c] text-[11px] pt-1">Built-in MIDI Motifs</div>
             <div class="flex flex-wrap gap-1">
               <button data-midi-motif="fanfare" type="button" class="rb-chip">Victory Fanfare</button>
@@ -316,9 +341,9 @@ export class CustomSfxEditor {
 
           <!-- Hand-Drawn Custom Waveform Designer (used in BOTH Wave mode & Custom MIDI Timbre!) -->
           <div class="rbx-subpanel p-2.5 bg-white space-y-2">
-            <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center justify-between gap-2 ${hideWave ? 'hidden' : ''}">
               <span class="font-extrabold text-[#134a8a]">
-                Draw Waveform (64-sample cycle)${asset.kind === 'midi' ? ' — Used when MIDI Timbre = "My Drawn Wave"' : ''}
+                ${tone ? `Layer ${this.layerState.selected + 1} ` : ''}Draw Waveform (64-sample cycle)${asset.kind === 'midi' ? ' — Used when MIDI Timbre = "My Drawn Wave"' : ''}
               </span>
               <div class="flex flex-wrap gap-1">
                 ${(['sine', 'square', 'saw', 'triangle', 'organ', 'bell', 'bass'] as const).map((sh) => `
@@ -329,11 +354,11 @@ export class CustomSfxEditor {
                 <button id="sfx-w-mirror" type="button" class="px-1.5 py-0.5 rounded bg-[#eff6ff] border border-[#93c5fd] text-[#1d4ed8] font-bold text-rb-sm cursor-pointer">Mirror</button>
               </div>
             </div>
-            <canvas id="sfx-wave-canvas" width="640" height="128" class="w-full h-32 rounded border border-[#94a3b8] bg-[#0b1220] cursor-crosshair block touch-none"></canvas>
+            ${hideWave ? '' : `<canvas id="sfx-wave-canvas" width="640" height="128" class="w-full h-32 rounded border border-[#94a3b8] bg-[#0b1220] cursor-crosshair block touch-none"></canvas>`}
 
             <!-- Interactive 2-Octave Mini Piano (C4 - B5) -->
             <div class="space-y-1">
-              <div class="text-rb-sm font-bold text-[#556375]">Test Drawn Wave on Mini Piano (click keys):</div>
+              <div class="text-rb-sm font-bold text-[#556375]">${asset.kind === 'wave' ? 'Play the sound on the Mini Piano (click keys):' : 'Test Drawn Wave on Mini Piano (click keys):'}</div>
               <div id="sfx-piano" class="flex gap-0.5 h-10 select-none">
                 ${[60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84].map((midi) => {
                   const name = midiNoteToName(midi);
@@ -350,8 +375,9 @@ export class CustomSfxEditor {
           </div>
 
           ${asset.kind === 'wave' ? `
-            <!-- WAVE MODE: Pitch Curve + Volume Envelope + Synth Params -->
-            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <!-- WAVE MODE: layer panel + the selected tone layer's Pitch Curve / Volume Envelope -->
+            <div id="sfx-layer-panel" class="space-y-3"></div>
+            ${tone ? `<div class="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div class="rbx-subpanel p-2.5 bg-white space-y-1.5">
                 <div class="flex items-center justify-between">
                   <span class="font-extrabold text-[#134a8a]">Pitch (±24 st)</span>
@@ -363,7 +389,7 @@ export class CustomSfxEditor {
                 </div>
                 <canvas id="sfx-pitch-canvas" width="320" height="96" class="w-full h-24 rounded border border-[#94a3b8] bg-[#0b1220] cursor-crosshair block touch-none"></canvas>
               </div>
-              <div class="rbx-subpanel p-2.5 bg-white space-y-1.5">
+              ${ampDraw ? `<div class="rbx-subpanel p-2.5 bg-white space-y-1.5">
                 <div class="flex items-center justify-between">
                   <span class="font-extrabold text-[#134a8a]">Volume Envelope (0–100%)</span>
                   <div class="flex gap-1">
@@ -373,31 +399,8 @@ export class CustomSfxEditor {
                   </div>
                 </div>
                 <canvas id="sfx-amp-canvas" width="320" height="96" class="w-full h-24 rounded border border-[#94a3b8] bg-[#0b1220] cursor-crosshair block touch-none"></canvas>
-              </div>
-            </div>
-
-            <div class="rbx-subpanel p-2.5 bg-white grid grid-cols-2 sm:grid-cols-5 gap-3">
-              <label class="space-y-0.5">
-                <div class="flex justify-between font-bold text-rb-sm"><span>Base Freq</span><span id="sfx-v-freq">${Math.round(asset.baseFreq)} Hz (${midiNoteToName(approxNote)})</span></div>
-                <input id="sfx-p-freq" type="range" min="60" max="2000" step="5" value="${Math.round(asset.baseFreq)}" class="w-full" />
-              </label>
-              <label class="space-y-0.5">
-                <div class="flex justify-between font-bold text-rb-sm"><span>Duration</span><span id="sfx-v-dur">${asset.duration.toFixed(2)}s</span></div>
-                <input id="sfx-p-dur" type="range" min="0.06" max="3.0" step="0.02" value="${asset.duration.toFixed(2)}" class="w-full" />
-              </label>
-              <label class="space-y-0.5">
-                <div class="flex justify-between font-bold text-rb-sm"><span>Noise Mix</span><span id="sfx-v-noise">${Math.round(asset.noiseMix * 100)}%</span></div>
-                <input id="sfx-p-noise" type="range" min="0" max="1" step="0.02" value="${asset.noiseMix.toFixed(2)}" class="w-full" />
-              </label>
-              <label class="space-y-0.5">
-                <div class="flex justify-between font-bold text-rb-sm"><span>Lowpass</span><span id="sfx-v-flt">${Math.round(asset.filterHz)} Hz</span></div>
-                <input id="sfx-p-flt" type="range" min="300" max="14000" step="100" value="${Math.round(asset.filterHz)}" class="w-full" />
-              </label>
-              <label class="space-y-0.5">
-                <div class="flex justify-between font-bold text-rb-sm"><span>Volume</span><span id="sfx-v-vol">${Math.round(asset.volume * 100)}%</span></div>
-                <input id="sfx-p-vol" type="range" min="0.05" max="1" step="0.05" value="${asset.volume.toFixed(2)}" class="w-full" />
-              </label>
-            </div>
+              </div>` : ''}
+            </div>` : ''}
           ` : `
             <!-- MIDI MODE: Drag-and-drop + Piano Roll Visualizer + Trim + Track Toggles -->
             <div class="rbx-subpanel p-2.5 bg-white space-y-2">
@@ -487,7 +490,7 @@ export class CustomSfxEditor {
     if (!ctx) return;
     const w = canvas.width;
     const h = canvas.height;
-    const wave = this.current().wave;
+    const wave = this.getWave();
 
     ctx.fillStyle = '#0b1220';
     ctx.fillRect(0, 0, w, h);
@@ -540,7 +543,7 @@ export class CustomSfxEditor {
     if (!ctx) return;
     const w = canvas.width;
     const h = canvas.height;
-    const curve = this.current().pitchCurve;
+    const curve = this.getPitch();
 
     ctx.fillStyle = '#0b1220';
     ctx.fillRect(0, 0, w, h);
@@ -578,7 +581,7 @@ export class CustomSfxEditor {
     if (!ctx) return;
     const w = canvas.width;
     const h = canvas.height;
-    const curve = this.current().ampCurve;
+    const curve = this.getAmp();
 
     ctx.fillStyle = '#0b1220';
     ctx.fillRect(0, 0, w, h);
@@ -786,9 +789,10 @@ export class CustomSfxEditor {
     // Presets & MIDI motifs
     this.host.querySelectorAll<HTMLButtonElement>('[data-sfx-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const preset = WAVE_SFX_PRESETS.find((p) => p.id === btn.dataset.sfxPreset);
-        if (!preset) return;
-        const created = preset.create();
+        const item = SFX_PRESET_GROUPS.flatMap((g) => g.items).find((p) => p.id === btn.dataset.sfxPreset);
+        if (!item) return;
+        const created = createSfxAsset(item.label, 'wave');
+        created.patch = item.patch();
         if (this.assets.length >= 32) this.assets[this.assets.length - 1] = created;
         else this.assets.push(created);
         this.selectedId = created.id;
@@ -845,29 +849,29 @@ export class CustomSfxEditor {
     // Waveform shape presets & brushes
     this.host.querySelectorAll<HTMLButtonElement>('[data-wshape]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        asset.wave = makeWavePreset(btn.dataset.wshape as Parameters<typeof makeWavePreset>[0]);
+        this.setWave(makeWavePreset(btn.dataset.wshape as Parameters<typeof makeWavePreset>[0]));
         this.drawWaveCanvas();
         this.emitChange();
-        if (this.liveAudition) this.player.playNotePreview(asset, 60, 0.24);
+        if (this.liveAudition) this.auditionWave(asset, 0.24);
       });
     });
     this.host.querySelector('#sfx-w-smooth')?.addEventListener('click', () => {
-      asset.wave = smoothWave(asset.wave);
+      this.setWave(smoothWave(this.getWave()));
       this.drawWaveCanvas();
       this.emitChange();
-      if (this.liveAudition) this.player.playNotePreview(asset, 60, 0.22);
+      if (this.liveAudition) this.auditionWave(asset, 0.22);
     });
     this.host.querySelector('#sfx-w-norm')?.addEventListener('click', () => {
-      asset.wave = normalizeWave(asset.wave);
+      this.setWave(normalizeWave(this.getWave()));
       this.drawWaveCanvas();
       this.emitChange();
-      if (this.liveAudition) this.player.playNotePreview(asset, 60, 0.22);
+      if (this.liveAudition) this.auditionWave(asset, 0.22);
     });
     this.host.querySelector('#sfx-w-mirror')?.addEventListener('click', () => {
-      asset.wave = mirrorWave(asset.wave);
+      this.setWave(mirrorWave(this.getWave()));
       this.drawWaveCanvas();
       this.emitChange();
-      if (this.liveAudition) this.player.playNotePreview(asset, 60, 0.22);
+      if (this.liveAudition) this.auditionWave(asset, 0.22);
     });
 
     // Mini Piano keys
@@ -879,26 +883,26 @@ export class CustomSfxEditor {
     });
 
     // Drawable canvases (with smooth interpolation between pointer samples!)
-    this.wireDrawableCanvas(this.waveCanvas, asset.wave, -1, 1, () => {
+    this.wireDrawableCanvas(this.waveCanvas, this.getWave(), -1, 1, () => {
       this.drawWaveCanvas();
       const now = performance.now();
       if (this.liveAudition && now - this.lastDrawAuditionMs > 160) {
         this.lastDrawAuditionMs = now;
-        this.player.playNotePreview(asset, 60, 0.14);
+        this.auditionWave(asset, 0.14);
       }
     }, () => {
       this.emitChange();
-      if (this.liveAudition) this.player.playNotePreview(asset, 60, 0.24);
+      if (this.liveAudition) this.auditionWave(asset, 0.24);
     });
 
     if (asset.kind === 'wave') {
-      this.wireDrawableCanvas(this.pitchCanvas, asset.pitchCurve, -24, 24, () => {
+      this.wireDrawableCanvas(this.pitchCanvas, this.getPitch(), -24, 24, () => {
         this.drawPitchCurve(-1);
       }, () => {
         this.emitChange();
         if (this.liveAudition) this.player.playAsset(asset);
       });
-      this.wireDrawableCanvas(this.ampCanvas, asset.ampCurve, 0, 1, () => {
+      this.wireDrawableCanvas(this.ampCanvas, this.getAmp(), 0, 1, () => {
         this.drawAmpCurve(-1);
       }, () => {
         this.emitChange();
@@ -907,7 +911,7 @@ export class CustomSfxEditor {
 
       this.host.querySelectorAll<HTMLButtonElement>('[data-pcurve]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          asset.pitchCurve = makeDefaultPitchCurve(btn.dataset.pcurve as Parameters<typeof makeDefaultPitchCurve>[0]);
+          this.setPitch(makeDefaultPitchCurve(btn.dataset.pcurve as Parameters<typeof makeDefaultPitchCurve>[0]));
           this.drawPitchCurve(-1);
           this.emitChange();
           if (this.liveAudition) this.player.playAsset(asset);
@@ -915,34 +919,27 @@ export class CustomSfxEditor {
       });
       this.host.querySelectorAll<HTMLButtonElement>('[data-acurve]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          asset.ampCurve = makeDefaultAmpCurve(btn.dataset.acurve as Parameters<typeof makeDefaultAmpCurve>[0]);
+          this.setAmp(makeDefaultAmpCurve(btn.dataset.acurve as Parameters<typeof makeDefaultAmpCurve>[0]));
           this.drawAmpCurve(-1);
           this.emitChange();
           if (this.liveAudition) this.player.playAsset(asset);
         });
       });
 
-      const bindSlider = (id: string, lblId: string, apply: (v: number) => string) => {
-        const el = this.host.querySelector<HTMLInputElement>(id);
-        const lbl = this.host.querySelector<HTMLElement>(lblId);
-        el?.addEventListener('input', () => {
-          const text = apply(Number(el.value));
-          if (lbl) lbl.textContent = text;
+      const panelHost = this.host.querySelector<HTMLElement>('#sfx-layer-panel');
+      if (panelHost && asset.patch) {
+        const onEdit = (kind: LayerPanelEdit) => {
           this.emitChange();
-        });
-        el?.addEventListener('change', () => {
-          if (this.liveAudition) this.player.playAsset(asset);
-        });
-      };
-      bindSlider('#sfx-p-freq', '#sfx-v-freq', (v) => {
-        asset.baseFreq = v;
-        const n = Math.round(69 + 12 * Math.log2(Math.max(20, v) / 440));
-        return `${Math.round(v)} Hz (${midiNoteToName(n)})`;
-      });
-      bindSlider('#sfx-p-dur', '#sfx-v-dur', (v) => { asset.duration = v; return `${v.toFixed(2)}s`; });
-      bindSlider('#sfx-p-noise', '#sfx-v-noise', (v) => { asset.noiseMix = v; return `${Math.round(v * 100)}%`; });
-      bindSlider('#sfx-p-flt', '#sfx-v-flt', (v) => { asset.filterHz = v; return `${Math.round(v)} Hz`; });
-      bindSlider('#sfx-p-vol', '#sfx-v-vol', (v) => { asset.volume = v; return `${Math.round(v * 100)}%`; });
+          if (kind === 'structure') { this.render(); return; }
+          if (kind === 'commit') {
+            if (this.liveAudition) this.player.playAsset(asset);
+            renderLayerPanel(panelHost, asset.patch!, this.layerState, onEdit); // refresh layer summaries
+            this.wirePlay5(panelHost, asset);
+          }
+        };
+        renderLayerPanel(panelHost, asset.patch, this.layerState, onEdit);
+        this.wirePlay5(panelHost, asset);
+      }
     } else {
       // MIDI controls
       this.host.querySelectorAll<HTMLInputElement>('[data-midi-track]').forEach((cb) => {
@@ -986,6 +983,18 @@ export class CustomSfxEditor {
       });
       bindMidiSlider('#sfx-m-vol', '#sfx-v-mvol', (v) => { asset.volume = v; return `${Math.round(v * 100)}%`; });
     }
+  }
+
+  /** Wave edits audition the whole patch as it plays in game; MIDI mode previews the drawn timbre at C4. */
+  private auditionWave(asset: CustomSfxAsset, duration: number): void {
+    if (asset.kind === 'wave') this.player.playAsset(asset);
+    else this.player.playNotePreview(asset, 60, duration);
+  }
+
+  private wirePlay5(panelHost: HTMLElement, asset: CustomSfxAsset): void {
+    panelHost.querySelector('#sfx-play5')?.addEventListener('click', () => {
+      for (let i = 0; i < 5; i++) setTimeout(() => { if (!this.disposed) this.player.playAsset(asset, false); }, i * 450);
+    });
   }
 
   private wireDrawableCanvas(

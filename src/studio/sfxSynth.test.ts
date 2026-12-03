@@ -15,6 +15,9 @@ import {
 } from './sfxSynth';
 import { SoundEngine } from '../engine/audio';
 import { installFakeAudio, type FakeParam } from '../engine/audio/fakeAudioContext';
+import { TOY_KIT } from '../engine/audio/toyKit';
+import { sanitizePatch, assetToPatch, MAX_PATCH_LAYERS, CURVE_POINTS } from '../engine/audio/patch';
+import { layerTemplate, addLayer, removeLayer, moveLayer, adsrToCurve, withPatch, SFX_PRESET_GROUPS } from './sfxPatchModel';
 
 function buildTestMidiBuffer(): ArrayBuffer {
   // Minimal valid SMF Format 1 MIDI file:
@@ -126,4 +129,129 @@ test('CustomSfxPlayer stops overlapping MIDI tracks, debounces duplicate trigger
   } finally {
     fake.restore();
   }
+});
+
+// --- Phase 3 Task 1: wave assets carry a patch ---
+
+test('wave asset with a patch plays the patch', () => {
+  const fake = installFakeAudio();
+  try {
+    const engine = new SoundEngine();
+    engine.unlock();
+    const player = new CustomSfxPlayer(engine);
+    const a = createSfxAsset('Click', 'wave');
+    a.patch = TOY_KIT.uiClick;
+    assert.ok(player.playAsset(a, false) > 0);
+    const ctx = fake.contexts[0];
+    assert.ok((ctx.counts.createOscillator || 0) >= 3);
+    assert.equal(ctx.counts.createBufferSource || 0, 1);
+    const plain = createSfxAsset('Plain', 'wave');
+    plain.noiseMix = 0;
+    const osc0 = ctx.counts.createOscillator || 0;
+    const buf0 = ctx.counts.createBufferSource || 0;
+    assert.ok(player.playAsset(plain, false) > 0);
+    assert.equal((ctx.counts.createOscillator || 0) - osc0, 1);
+    assert.equal((ctx.counts.createBufferSource || 0) - buf0, 0);
+  } finally {
+    fake.restore();
+  }
+});
+
+test('note preview retunes the patch', () => {
+  const fake = installFakeAudio();
+  try {
+    const engine = new SoundEngine();
+    engine.unlock();
+    const player = new CustomSfxPlayer(engine);
+    const a = createSfxAsset('Sine', 'wave');
+    a.patch = sanitizePatch({ layers: [{ kind: 'tone', wave: 'sine', baseFreq: 440, gain: 0.5, offset: 0, env: { attack: 0.005, decay: 0.2, sustain: 0, release: 0 } }] });
+    player.playNotePreview(a, 69 + 12, 0.2);
+    const ctx = fake.contexts[0];
+    const osc = ctx.nodes.filter((n) => n.kind === 'createOscillator').pop()!;
+    assert.ok(Math.abs((osc.frequency as FakeParam).value - 880) < 1, 'freq ' + (osc.frequency as FakeParam).value);
+  } finally {
+    fake.restore();
+  }
+});
+
+// --- Phase 3 Task 2: patch editing model and preset catalog ---
+
+test('layer count stays within 1..MAX', () => {
+  const p = sanitizePatch({ layers: [layerTemplate('tone')] });
+  assert.equal(removeLayer(p, 0), false);
+  let last = true;
+  for (let i = 0; i < 5; i++) last = addLayer(p, i % 2 ? 'body' : 'noise');
+  assert.equal(last, false);
+  assert.equal(p.layers.length, MAX_PATCH_LAYERS);
+});
+
+test('removeLayer remaps scatter', () => {
+  const p = structuredClone(TOY_KIT.death);
+  assert.equal(p.layers.length, 3);
+  p.scatter!.layers = [1];
+  assert.equal(removeLayer(p, 0), true);
+  assert.deepEqual(p.scatter!.layers, [0]);
+  assert.equal(removeLayer(p, 0), true);
+  assert.equal(p.scatter, undefined);
+  assert.deepEqual(sanitizePatch(p), p);
+});
+
+test('moveLayer remaps scatter', () => {
+  const p = structuredClone(TOY_KIT.death);
+  p.scatter!.layers = [2];
+  const moved = p.layers[2];
+  assert.equal(moveLayer(p, 2, -1), true);
+  assert.deepEqual(p.scatter!.layers, [1]);
+  assert.equal(p.layers[1], moved);
+  assert.equal(moveLayer(p, 0, -1), false);
+  assert.equal(moveLayer(p, 2, 1), false);
+});
+
+test('adsrToCurve shape', () => {
+  const c = adsrToCurve({ attack: 0.1, decay: 0.1, sustain: 0.5, release: 0.1 }, 1);
+  assert.equal(c.length, CURVE_POINTS);
+  const max = Math.max(...c);
+  assert.ok(Math.abs(max - 1) < 1e-9);
+  assert.ok(Math.abs(c.indexOf(max) - 3) <= 1, 'peak near index 3, got ' + c.indexOf(max));
+  assert.ok(Math.abs(c[16] - 0.5) < 0.02);
+  assert.ok(c[CURVE_POINTS - 1] < 0.02);
+});
+
+test('withPatch migrates wave assets only', () => {
+  const v1 = createSfxAsset('Old', 'wave');
+  assert.deepEqual(withPatch(v1).patch, assetToPatch(v1));
+  const v2 = createSfxAsset('New', 'wave');
+  v2.patch = structuredClone(TOY_KIT.jump);
+  const copy = withPatch(v2);
+  copy.patch!.volume = 0.01;
+  assert.notEqual(v2.patch.volume, 0.01);
+  const m = createSfxAsset('Song', 'midi');
+  assert.equal('patch' in withPatch(m), false);
+});
+
+test('preset catalog is complete and valid', () => {
+  const game = SFX_PRESET_GROUPS.find((g) => g.title === 'Game sounds')!;
+  assert.equal(game.items.length, Object.keys(TOY_KIT).length);
+  const ids = new Set<string>();
+  for (const g of SFX_PRESET_GROUPS) {
+    for (const it of g.items) {
+      const p = it.patch();
+      assert.deepEqual(sanitizePatch(p), p, it.id);
+      assert.notEqual(it.patch(), p);
+      assert.ok(!ids.has(it.id), 'duplicate ' + it.id);
+      ids.add(it.id);
+    }
+  }
+  assert.deepEqual(SFX_PRESET_GROUPS.map((g) => g.title), ['Game sounds', 'Materials', 'Classic']);
+  assert.ok(game.items.some((i) => i.label === 'Step Metal') && game.items.some((i) => i.label === 'UI Click'));
+});
+
+test('withPatch sanitizes a hostile imported patch', () => {
+  const a = createSfxAsset('Evil', 'wave');
+  (a as { patch: unknown }).patch = { layers: [{ kind: 'tone', wave: '<img src=x onerror=alert(1)>' }, { kind: 'body', material: '<b>x</b>' }] };
+  const p = withPatch(a).patch!;
+  assert.equal((p.layers[0] as { wave: unknown }).wave, 'sine');
+  assert.equal((p.layers[1] as { material: unknown }).material, 'plastic');
+  (a as { patch: unknown }).patch = {};
+  assert.equal(withPatch(a).patch!.layers.length, 1);
 });

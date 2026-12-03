@@ -32,6 +32,7 @@ import {
   sanitizeAvatar,
 } from '../src/engine/avatar';
 import { ALL_BADGES, PLACE_BY_ID, PLACES } from '../src/platform/places';
+import { sanitizeCustomSfxList } from '../src/engine/audio/sfxAsset';
 
 const PORT = Number(process.env.PORT || 3000);
 const MAX_STUDIO_BRICKS = 12_000;
@@ -642,7 +643,7 @@ export async function startServer(
             };
           });
       })(),
-      customSfx: Array.isArray(body.customSfx) ? body.customSfx.slice(0, 32) : [],
+      customSfx: sanitizeCustomSfxList(body.customSfx),
       customTools: (() => {
         if (!Array.isArray(body.customTools)) return [];
         const validKinds = new Set(['melee', 'projectile', 'explosive', 'beam', 'utility']);

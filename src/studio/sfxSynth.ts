@@ -7,7 +7,7 @@ import type { CustomSfxAsset, CustomSfxNote } from '../../server/types';
 
 import { WAVE_SAMPLES, CURVE_POINTS } from '../engine/audio/patch';
 import { createPeriodicWaveFromSamples, schedulePatch } from '../engine/audio/patchVoice';
-import { assetToPatch } from '../engine/audio/patch';
+import { patchForAsset } from '../engine/audio/patch';
 import { getSoundEngine, type SoundEngine } from '../engine/audio';
 export { createPeriodicWaveFromSamples };
 export { WAVE_SAMPLES, CURVE_POINTS };
@@ -588,6 +588,14 @@ export class CustomSfxPlayer {
     const ctx = this.ensureAudio();
     if (!ctx || !this.masterGain) return;
     const now = ctx.currentTime;
+    if (asset.kind === 'wave') {
+      // Layered patch retuned to the key.
+      const res = this.engine.getVoiceResources();
+      if (!res) return;
+      const { end, voiceGain } = schedulePatch(ctx, this.masterGain, patchForAsset(asset), now, { gain: 0.5, noteFreq: midiNoteToFreq(midiNote), holdSec: duration }, res);
+      setTimeout(() => voiceGain.disconnect(), Math.ceil((end - ctx.currentTime) * 1000) + 100);
+      return;
+    }
     const osc = ctx.createOscillator();
     const filter = ctx.createBiquadFilter();
     const gain = ctx.createGain();
@@ -639,7 +647,7 @@ export class CustomSfxPlayer {
     const res = this.engine.getVoiceResources();
     if (!res || !this.masterGain) return 0;
     // gain 0.5 keeps the loudness of the old hand-built wave graph
-    const { end, voiceGain } = schedulePatch(ctx, this.masterGain, assetToPatch(asset), now, { gain: 0.5 }, res);
+    const { end, voiceGain } = schedulePatch(ctx, this.masterGain, patchForAsset(asset), now, { gain: 0.5 }, res);
     this.activeNodes.push(voiceGain);
     // In-game plays never call stop(): release the voice once it has finished.
     setTimeout(() => {

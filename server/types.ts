@@ -3,6 +3,7 @@
 // official accounts (Roadblocks, Klautthe, Jemni), and zero fake seeded data.
 
 import type { AvatarConfig } from '../src/engine/avatar';
+import type { SoundPatch } from '../src/engine/audio/patch';
 import type { DailyQuestState } from '../src/platform/quests';
 
 export interface SerializedBrick {
@@ -138,6 +139,7 @@ export interface CustomSfxAsset {
   midiTrimEnd?: number;
   midiMutedTracks?: number[];
   midiTimbre?: 'custom' | 'chiptune' | 'synth' | 'bell' | 'piano';
+  patch?: SoundPatch;     // v2 layered sound (wave kind); absent on assets made before the SFX editor v2
 }
 
 export interface PublishedPlaceSummary {

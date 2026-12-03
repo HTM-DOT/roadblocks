@@ -80,12 +80,12 @@ export interface VariationRoll { pitchMul: number; gainMul: number; timeOffset: 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v);
 
-function num(v: unknown, min: number, max: number, def: number): number {
+export function num(v: unknown, min: number, max: number, def: number): number {
   const n = typeof v === 'number' && Number.isFinite(v) ? v : def;
   return Math.max(min, Math.min(max, n));
 }
 
-function resample(src: unknown, len: number, min: number, max: number, def: number): number[] {
+export function resample(src: unknown, len: number, min: number, max: number, def: number): number[] {
   const arr = Array.isArray(src) ? src : [];
   const out = new Array<number>(len);
   for (let i = 0; i < len; i++) {
@@ -228,6 +228,11 @@ export function assetToPatch(asset: CustomSfxAsset): SoundPatch {
     volume: asset.volume,
     layers,
   });
+}
+
+/** The patch a creator asset plays: its stored v2 patch, or the v1 fields converted. */
+export function patchForAsset(asset: CustomSfxAsset): SoundPatch {
+  return asset.patch ? sanitizePatch(asset.patch) : assetToPatch(asset);
 }
 
 /** Rolls per-trigger variation into `out` (no allocation). Variation only lowers loudness. */
