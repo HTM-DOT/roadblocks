@@ -24,6 +24,9 @@ import {
   type SavedOutfitRecord,
   type PrivateMessageRecord,
   type GlobalLeaderboardsResponse,
+  type LimitedItemMeta,
+  type LimitedInstanceRecord,
+  type TradeRecord,
 } from '../../server/types';
 import { createDailyQuestState, type DailyQuestState } from './quests';
 import { PLACES } from './places';
@@ -33,8 +36,26 @@ import {
   FACE_DEFS,
   TSHIRT_DEFS,
   BUNDLE_DEFS,
+  formatItemPrice,
+  isItemFree,
 } from '../engine/avatar';
 import { store, getOrCreateDefaultPlayerName } from './store';
+
+export interface ResaleListingView {
+  instanceId: string;
+  itemKey: string;
+  sellerId: string;
+  sellerName: string;
+  serial: number | null;
+  priceBux: number;
+  listedAt: number;
+}
+
+export interface TradesResponse {
+  trades: TradeRecord[];
+  usersById: Record<string, { id: string; username: string; avatar: AvatarConfig }>;
+  instancesById: Record<string, LimitedInstanceRecord>;
+}
 
 export type AppMode = 'unset' | 'online' | 'offline';
 export type ConnectionMode = 'connecting' | 'online' | 'offline';
@@ -59,6 +80,7 @@ export interface OnlineUserSelf {
   ownedFaces: number[];
   ownedTShirts: number[];
   ownedCustomTShirts: string[];
+  limitedInstances?: LimitedInstanceRecord[];
   badges: Record<string, boolean>;
   favorites: string[];
   votes: Record<string, 'up' | 'down'>;
@@ -111,6 +133,9 @@ export class PlatformClient {
   public officialCounters: Record<string, { visits: number; likes: number; dislikes: number; favorites: number }> = {};
   public customCatalog: CustomCatalogItem[] = [];
   public catalogSales: Record<string, number> = {};
+  public limitedMeta: Record<string, LimitedItemMeta> = {};
+  public resaleListings: ResaleListingView[] = [];
+  public rapByItem: Record<string, number | null> = {};
   public feed: FeedPostRecord[] = [];
   public friendsData: FriendsData = { friends: [], incoming: [], outgoing: [] };
   public notifications: NotificationRecord[] = [];
@@ -356,7 +381,13 @@ export class PlatformClient {
       const [meRes, placesRes, catRes, feedRes, srvRes] = await Promise.all([
         this.apiFetch<{ user: OnlineUserSelf | null; dailyStipendAwarded: boolean }>('/api/auth/me'),
         this.apiFetch<{ communityPlaces: PublishedPlaceSummary[]; officialCounters: Record<string, { visits: number; likes: number; dislikes: number; favorites: number }> }>('/api/places'),
-        this.apiFetch<{ customItems: CustomCatalogItem[]; sales: Record<string, number> }>('/api/catalog'),
+        this.apiFetch<{
+          customItems: CustomCatalogItem[];
+          sales: Record<string, number>;
+          limitedMeta?: Record<string, LimitedItemMeta>;
+          resaleListings?: ResaleListingView[];
+          rapByItem?: Record<string, number | null>;
+        }>('/api/catalog'),
         this.apiFetch<{ feed: FeedPostRecord[] }>('/api/feed'),
         this.apiFetch<{ servers: LiveWsServerInfo[] }>('/api/servers'),
       ]);
@@ -370,6 +401,9 @@ export class PlatformClient {
       this.officialCounters = placesRes.officialCounters || {};
       this.customCatalog = catRes.customItems || [];
       this.catalogSales = catRes.sales || {};
+      this.limitedMeta = catRes.limitedMeta || {};
+      this.resaleListings = catRes.resaleListings || [];
+      this.rapByItem = catRes.rapByItem || {};
       this.feed = feedRes.feed || [];
       this.wsServers = srvRes.servers || [];
       this.emit();
@@ -954,37 +988,53 @@ export class PlatformClient {
     return localItem;
   }
 
+  public async refreshCatalog(): Promise<void> {
+    if (!this.isOnline()) return;
+    const c = await this.apiFetch<{
+      customItems: CustomCatalogItem[];
+      sales: Record<string, number>;
+      limitedMeta?: Record<string, LimitedItemMeta>;
+      resaleListings?: ResaleListingView[];
+      rapByItem?: Record<string, number | null>;
+    }>('/api/catalog');
+    this.customCatalog = c.customItems || [];
+    this.catalogSales = c.sales || {};
+    this.limitedMeta = c.limitedMeta || {};
+    this.resaleListings = c.resaleListings || [];
+    this.rapByItem = c.rapByItem || {};
+    this.emit();
+  }
+
   public async buyCatalogItem(
     kind: 'hat' | 'face' | 'tshirt' | 'bundle' | 'custom-tshirt',
-    itemId: number | string,
-    currency: 'tix' | 'bux' = 'tix'
+    itemId: number | string
   ): Promise<OnlineUserSelf | null> {
     if (this.isOfflineMode()) {
-      // Purely local offline purchase using Offline Sandbox Tix/R$
-      let costTix = 0;
-      let costBux = 0;
+      let currency: 'free' | 'tix' | 'bux' = 'tix';
+      let price = 0;
       if (kind === 'hat') {
         const d = HAT_DEFS.find((x) => x.id === Number(itemId));
         if (!d) throw new Error('Item not found');
-        if (d.buxOnly && currency !== 'bux') throw new Error('This special item can only be bought with R$ (Roadbux).');
-        costTix = d.costTix; costBux = (d.costBux ?? 0);
+        currency = d.currency; price = d.price;
       } else if (kind === 'face') {
         const d = FACE_DEFS.find((x) => x.id === Number(itemId));
         if (!d) throw new Error('Item not found');
-        costTix = d.costTix; costBux = (d.costBux ?? 0);
+        currency = d.currency; price = d.price;
       } else if (kind === 'tshirt') {
         const d = TSHIRT_DEFS.find((x) => x.id === Number(itemId));
         if (!d) throw new Error('Item not found');
-        costTix = d.costTix; costBux = (d.costBux ?? 0);
+        currency = d.currency; price = d.price;
       } else if (kind === 'bundle') {
         const d = BUNDLE_DEFS.find((x) => x.id === String(itemId));
         if (!d) throw new Error('Bundle not found');
-        costTix = d.costTix; costBux = (d.costBux ?? 0);
+        currency = d.currency; price = d.price;
       }
-      const ok = currency === 'bux' && costBux > 0
-        ? store.spendCurrency(0, costBux)
-        : store.spendCurrency(costTix, 0);
-      if (!ok) throw new Error(currency === 'bux' ? 'Not enough R$ (Roadbux)' : 'Not enough Tix');
+      if (currency !== 'free' && price > 0) {
+        const ok = currency === 'bux'
+          ? store.spendCurrency(0, price)
+          : store.spendCurrency(price, 0);
+        if (!ok) throw new Error(currency === 'bux' ? 'Not enough R$ (Roadbux)' : 'Not enough Tix');
+      }
       if (kind === 'bundle') {
         const d = BUNDLE_DEFS.find((x) => x.id === String(itemId))!;
         store.grantOwnedItem('hat', d.hatId);
@@ -999,7 +1049,7 @@ export class PlatformClient {
 
     const res = await this.apiFetch<{ user: OnlineUserSelf }>('/api/catalog/buy', {
       method: 'POST',
-      body: JSON.stringify({ kind, itemId, currency }),
+      body: JSON.stringify({ kind, itemId }),
     });
     this.currentUser = res.user;
     this.sendWsJson({
@@ -1007,11 +1057,76 @@ export class PlatformClient {
       avatar: res.user.avatar,
       customTShirtPixels: res.user.customTShirtPixels,
     });
-    this.apiFetch<{ customItems: CustomCatalogItem[]; sales: Record<string, number> }>('/api/catalog')
-      .then((c) => { this.customCatalog = c.customItems; this.catalogSales = c.sales; this.emit(); })
-      .catch(() => {});
+    this.refreshCatalog().catch(() => {});
     this.emit();
     return res.user;
+  }
+
+  public async listForResale(instanceId: string, priceBux: number): Promise<void> {
+    const res = await this.apiFetch<{ user: OnlineUserSelf }>('/api/catalog/resale', {
+      method: 'POST',
+      body: JSON.stringify({ instanceId, priceBux }),
+    });
+    this.currentUser = res.user;
+    await this.refreshCatalog();
+  }
+
+  public async cancelResale(instanceId: string): Promise<void> {
+    const res = await this.apiFetch<{ user: OnlineUserSelf }>(`/api/catalog/resale/${encodeURIComponent(instanceId)}`, {
+      method: 'DELETE',
+    });
+    this.currentUser = res.user;
+    await this.refreshCatalog();
+  }
+
+  public async buyResale(instanceId: string): Promise<OnlineUserSelf> {
+    const res = await this.apiFetch<{ user: OnlineUserSelf }>(`/api/catalog/resale/${encodeURIComponent(instanceId)}/buy`, {
+      method: 'POST',
+    });
+    this.currentUser = res.user;
+    await this.refreshCatalog();
+    return res.user;
+  }
+
+  public async fetchTrades(): Promise<TradesResponse> {
+    if (!this.isOnline() || !this.currentUser) {
+      return { trades: [], usersById: {}, instancesById: {} };
+    }
+    return this.apiFetch<TradesResponse>('/api/trades');
+  }
+
+  public async fetchUserLimiteds(username: string): Promise<{ userId: string; username: string; instances: LimitedInstanceRecord[] }> {
+    return this.apiFetch(`/api/users/${encodeURIComponent(username)}/limiteds`);
+  }
+
+  public async createTrade(payload: {
+    toUsername: string;
+    offerInstanceIds: string[];
+    offerBux: number;
+    requestInstanceIds: string[];
+    requestBux: number;
+  }): Promise<TradeRecord> {
+    const res = await this.apiFetch<{ trade: TradeRecord }>('/api/trades', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    return res.trade;
+  }
+
+  public async respondToTrade(tradeId: string, action: 'accept' | 'decline' | 'cancel'): Promise<TradeRecord> {
+    const res = await this.apiFetch<{ trade: TradeRecord; user: OnlineUserSelf }>(
+      `/api/trades/${encodeURIComponent(tradeId)}/${action}`,
+      { method: 'POST' }
+    );
+    this.currentUser = res.user;
+    this.sendWsJson({
+      type: 'avatar_update',
+      avatar: res.user.avatar,
+      customTShirtPixels: res.user.customTShirtPixels,
+    });
+    this.refreshCatalog().catch(() => {});
+    this.emit();
+    return res.trade;
   }
 
   public async fetchItemComments(itemId: string): Promise<ItemCommentRecord[]> {
@@ -1186,7 +1301,7 @@ export class PlatformClient {
   public async searchGlobal(query: string): Promise<{
     places: Array<{ id: string; title: string; creatorName: string; genre: string; isOfficial: boolean }>;
     users: UserPublicSummary[];
-    catalog: Array<{ key: string; name: string; kind: string; price: number }>;
+    catalog: Array<{ key: string; name: string; kind: string; price: number; currency?: string; priceLabel?: string }>;
   }> {
     const q = query.trim();
     if (!q) return { places: [], users: [], catalog: [] };
@@ -1199,10 +1314,10 @@ export class PlatformClient {
         p.title.toLowerCase().includes(low) || p.genre.toLowerCase().includes(low)
       ).map((p) => ({ id: p.id, title: p.title, creatorName: p.creatorName, genre: p.genre, isOfficial: false }));
       const catalog = [
-        ...HAT_DEFS.filter((h) => h.id > 0 && h.name.toLowerCase().includes(low)).map((h) => ({ key: `hat:${h.id}`, name: h.name, kind: 'Hat', price: h.costTix })),
-        ...FACE_DEFS.filter((fa) => fa.name.toLowerCase().includes(low)).map((fa) => ({ key: `face:${fa.id}`, name: fa.name, kind: 'Face', price: fa.costTix })),
-        ...TSHIRT_DEFS.filter((t) => t.id > 0 && t.name.toLowerCase().includes(low)).map((t) => ({ key: `tshirt:${t.id}`, name: t.name, kind: 'T-Shirt', price: t.costTix })),
-        ...this.offlineTShirts.filter((c) => c.name.toLowerCase().includes(low)).map((c) => ({ key: `custom-tshirt:${c.id}`, name: c.name, kind: 'Local T-Shirt', price: c.priceTix })),
+        ...HAT_DEFS.filter((h) => h.id > 0 && h.name.toLowerCase().includes(low)).map((h) => ({ key: `hat:${h.id}`, name: h.name, kind: 'Hat', price: h.price, currency: h.currency, priceLabel: formatItemPrice(h) })),
+        ...FACE_DEFS.filter((fa) => fa.name.toLowerCase().includes(low)).map((fa) => ({ key: `face:${fa.id}`, name: fa.name, kind: 'Face', price: fa.price, currency: fa.currency, priceLabel: formatItemPrice(fa) })),
+        ...TSHIRT_DEFS.filter((t) => t.id > 0 && t.name.toLowerCase().includes(low)).map((t) => ({ key: `tshirt:${t.id}`, name: t.name, kind: 'T-Shirt', price: t.price, currency: t.currency, priceLabel: formatItemPrice(t) })),
+        ...this.offlineTShirts.filter((c) => c.name.toLowerCase().includes(low)).map((c) => ({ key: `custom-tshirt:${c.id}`, name: c.name, kind: 'Local T-Shirt', price: c.priceTix, currency: c.priceTix === 0 ? 'free' : 'tix', priceLabel: c.priceTix === 0 ? 'Free' : `${c.priceTix} Tix` })),
       ].slice(0, 8);
       return { places: [...offPlaces, ...localPlaces].slice(0, 8), users: [], catalog };
     }
