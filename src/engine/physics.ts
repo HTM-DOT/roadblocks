@@ -6,7 +6,7 @@ import { BRICK_COLOR, BOT_NAMES } from './colors';
 import { AVATAR_BYTES, CLASSIC_AVATAR_PRESETS, packAvatarBytes, unpackAvatarBytes, getBrickRGB, type AvatarConfig } from './avatar';
 import type { CustomToolDef } from '../../server/types';
 
-export const MAX_BRICKS = 12288;
+export const MAX_BRICKS = 65_535;
 export const MAX_SPAWNS = 64;
 export const MAX_CHECKPOINTS = 64;
 export const MAX_DEBRIS = 512;
@@ -317,16 +317,16 @@ export interface SimCallbacks {
 
 const GRID_CELL = 8.0;
 const GRID_INV_CELL = 1.0 / GRID_CELL;
-const GRID_BUCKETS = 4096;
+const GRID_BUCKETS = 16384;
 const GRID_MASK = GRID_BUCKETS - 1;
-const GRID_MAX_NODES = 65536;
+const GRID_MAX_NODES = 262144;
 
 // Two-level spatial grid: Level 1 handles large bricks (cell = 32 studs) before dynamic fallback
 const GRID_CELL_LARGE = 32.0;
 const GRID_INV_CELL_LARGE = 1.0 / GRID_CELL_LARGE;
-const GRID_LARGE_BUCKETS = 2048;
+const GRID_LARGE_BUCKETS = 4096;
 const GRID_LARGE_MASK = GRID_LARGE_BUCKETS - 1;
-const GRID_LARGE_MAX_NODES = 32768;
+const GRID_LARGE_MAX_NODES = 98304;
 
 const GRID_INTERACT_MASK =
   BF_SOLID | BF_KILL | BF_BOUNCE | BF_TRUSS | BF_PORTAL | BF_CHECKPOINT |

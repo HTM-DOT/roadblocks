@@ -34,9 +34,9 @@ import {
 import { mat4Perspective, mat4LookAt, mat4Ortho, mat4Multiply, mat4Invert, clamp } from '../engine/math';
 import { getBrickRGB } from '../engine/avatar';
 import { renderCustomPlaceThumb } from '../engine/thumbnails';
-import type { SerializedBrick, StudioCameraPose, BlockScriptDoc, JointDef } from '../../server/types';
+import { MAX_STUDIO_BRICKS, type SerializedBrick, type StudioCameraPose, type BlockScriptDoc, type JointDef } from '../../server/types';
 
-export const MAX_STUDIO_BRICKS = 12000;
+export { MAX_STUDIO_BRICKS };
 export const STUDIO_MIN_XZ = -512;
 export const STUDIO_MAX_XZ = 512;
 export const STUDIO_MIN_Y = -64;

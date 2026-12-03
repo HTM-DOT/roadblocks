@@ -1,10 +1,11 @@
 import { ATMOSPHERE_PRESETS, cloneAtmosphere, lerpAtmosphereInPlace, resolveAtmospherePresetName } from './atmosphere';
-import { packBricks, unpackBricks } from '../../server/types';
+import { packBricks, unpackBricks, MAX_STUDIO_BRICKS } from '../../server/types';
 import { loadCustomPlace } from './maps';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   WorldState,
+  MAX_BRICKS,
   stepWorld,
   stepRoundLogic,
   MODE_HUB,
@@ -1145,4 +1146,35 @@ test('Occlusion Teleport Fix: wide wall, tall falling wall, jump floor-seam, low
   w6.bTimer[vb] = 0.01;
   stepWorld(w6, 1 / 30, undefined, false);
   assert.equal(w6.bActive[vb], 0, 'Authoritative server/solo must deactivate expired BF_VANISHING brick');
+});
+
+test('60k brick limit: MAX_STUDIO_BRICKS, MAX_BRICKS Uint16 boundary, and spatial grid capacity', () => {
+  assert.equal(MAX_STUDIO_BRICKS, 60_000, 'MAX_STUDIO_BRICKS must be 60,000');
+  assert.equal(MAX_BRICKS, 65_535, 'MAX_BRICKS must be 65,535 (Uint16 ceiling)');
+
+  const w = new WorldState();
+  w.resetPools();
+  // Insert 60,000 normal-sized solid bricks on a 3D grid (each spans 1-2 small grid cells)
+  for (let i = 0; i < 60_000; i++) {
+    const gx = (i % 100) * 6;
+    const gz = (Math.floor(i / 100) % 100) * 6;
+    const gy = Math.floor(i / 10_000) * 6;
+    const idx = w.addBrick(gx, gy, gz, 4, 2, 4, 0.7, 0.7, 0.7, MAT_STUDDED, BF_SOLID);
+    assert.equal(idx, i, `Expected brick index ${i}`);
+  }
+  w.rebuildSpatialGrid();
+  assert.equal(w.brickCount, 60_000);
+  assert.equal((w as unknown as { largeBricks: number[] }).largeBricks.length, 0, '60k normal bricks must not overflow spatial hash grid into largeBricks[]');
+
+  // Fill up to Uint16 boundary (index 65534 = MAX_BRICKS - 1) and verify dirty tracking + cap
+  for (let i = 60_000; i < MAX_BRICKS; i++) {
+    const idx = w.addBrick(0, i * 2, 0, 1, 1, 1, 0.5, 0.5, 0.5, MAT_STUDDED, 0);
+    assert.equal(idx, i);
+  }
+  const lastIdx = MAX_BRICKS - 1;
+  assert.equal(lastIdx, 65_534);
+  w.markBrickChanged(lastIdx);
+  assert.equal(w.bDirtyList[w.bDirtyCount - 1], 65_534, 'Uint16 dirty list must preserve index 65534');
+  assert.equal(w.bChangedList[w.bChangedCount - 1], 65_534, 'Uint16 changed list must preserve index 65534');
+  assert.equal(w.addBrick(0, 0, 0, 1, 1, 1, 0.5, 0.5, 0.5, MAT_STUDDED, 0), -1, 'Exceeding MAX_BRICKS must return -1');
 });

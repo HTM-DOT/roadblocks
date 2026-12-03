@@ -3,6 +3,7 @@
 // packed 12,000-brick Place publishing, and 1-click Offline-to-Online Studio draft import.
 
 import {
+  MAX_STUDIO_BRICKS,
   packBricks,
   unpackBricks,
   type PublishedPlaceRecord,
@@ -747,7 +748,7 @@ export class PlatformClient {
     thumbCamera: StudioCameraPose;
     thumbDataUrl: string;
   }): Promise<PublishedPlaceRecord> {
-    const cleanBricks = payload.bricks.slice(0, 12000);
+    const cleanBricks = payload.bricks.slice(0, MAX_STUDIO_BRICKS);
     const cleanScripts = payload.scripts || [];
     const cleanSfx = (payload.customSfx || []).slice(0, 32);
     const cleanCustomTools = (payload.customTools || []).slice(0, 16);
