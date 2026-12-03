@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { RoadblocksStudioEngine, STUDIO_PARTS, MAX_STUDIO_BRICKS } from './studio';
+import { hotkeyError } from './guiEditor';
+import { sanitizeGui } from '../engine/gui';
 import {
   WorldState,
   stepWorld,
@@ -665,4 +667,30 @@ test('Playtest DataStore: saves/loads player keys, ranks leaderboards, clear() w
   assert.equal(h.onDataStoreLoad!(0, 'coins'), undefined);
   assert.equal(h.onLeaderboardTopScore!('wins', 1), 0);
   assert.equal(h.onLeaderboardRank!(0, 'wins'), 0);
+});
+
+test('hotkeyError rejects W and multi-char keys, accepts z and empty', () => {
+  assert.equal(hotkeyError(''), null);
+  assert.equal(hotkeyError('z'), null);
+  assert.equal(hotkeyError('Z'), null);
+  assert.ok(hotkeyError('W'));
+  assert.ok(hotkeyError('w'));
+  assert.ok(hotkeyError('AB'));
+  assert.ok(hotkeyError('#'));
+});
+
+test('sanitizeGui round-trip keeps an editor-shaped ability bar with Z/X/C buttons', () => {
+  const base = { anchor: 'tl', x: 0, y: 0, w: 10, h: 10, ox: 0, oy: 0, ow: 0, oh: 0, visible: true, z: 0 };
+  const bar = [
+    { ...base, id: 'g1', name: 'AbilityBar', kind: 'frame', x: 30, y: 85, w: 40, h: 12 },
+    { ...base, id: 'g2', name: 'AbilityZ', kind: 'button', parent: 'g1', key: 'Z', icon: 'flame' },
+    { ...base, id: 'g3', name: 'AbilityX', kind: 'button', parent: 'g1', key: 'x', icon: 'ice' },
+    { ...base, id: 'g4', name: 'AbilityC', kind: 'button', parent: 'g1', key: 'C', icon: 'lightning' },
+  ];
+  const once = sanitizeGui(JSON.parse(JSON.stringify(bar)));
+  const twice = sanitizeGui(JSON.parse(JSON.stringify(once)));
+  assert.deepEqual(twice, once);
+  const buttons = twice.filter((e) => e.kind === 'button' && e.parent === 'g1');
+  assert.equal(buttons.length, 3);
+  assert.deepEqual(buttons.map((b) => b.key), ['Z', 'X', 'C']);
 });
