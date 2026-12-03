@@ -256,7 +256,6 @@ export class GameGuiLayer {
     e.el.prepend(inner);
     e.el.style.overflowY = 'auto';
     e.el.style.touchAction = 'pan-y';
-    e.el.style.pointerEvents = 'auto';
     const tpl = d.gridTemplate !== undefined
       ? (this.kids.get(d.id) ?? []).find((c) => c.template === true && c.name === d.gridTemplate) ?? null
       : null;
