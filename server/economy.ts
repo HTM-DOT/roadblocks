@@ -156,6 +156,35 @@ export function bootstrapLimitedCatalog(state: DbStateSnapshot, nowMs = Date.now
     }
   }
 
+  for (const f of FACE_DEFS) {
+    if (f.id <= 0) continue;
+    const key = `face:${f.id}`;
+    if (f.limitedUStock && f.limitedUStock > 0 && !limitedMeta[key]) {
+      const meta: LimitedItemMeta = {
+        itemKey: key,
+        status: 'limited-u',
+        stock: f.limitedUStock,
+        minted: 0,
+        recentSales: [],
+      };
+      limitedMeta[key] = meta;
+      mintInstancesForExistingOwners(state, meta, true, nowMs);
+      if (meta.stock !== undefined && meta.minted > meta.stock) {
+        meta.stock = meta.minted;
+      }
+      changed = true;
+    } else if (f.limitedScheduleHours && f.limitedScheduleHours > 0 && !limitedMeta[key]) {
+      limitedMeta[key] = {
+        itemKey: key,
+        status: 'scheduled',
+        scheduledLimitedAt: nowMs + f.limitedScheduleHours * 3_600_000,
+        minted: 0,
+        recentSales: [],
+      };
+      changed = true;
+    }
+  }
+
   return changed;
 }
 
@@ -178,6 +207,14 @@ export function isBundleOffSale(state: DbStateSnapshot, bundleId: string): boole
   if (!b) return true;
   const { limitedMeta } = ensureMaps(state);
   const keys = [`hat:${b.hatId}`, `face:${b.faceId}`, `tshirt:${b.tshirtId}`];
+  if (b.limitedUStock && b.limitedUStock > 0) {
+    if (keys.some((k) => limitedMeta[k]?.status === 'limited')) return true;
+    const hatMeta = limitedMeta[`hat:${b.hatId}`];
+    const faceMeta = limitedMeta[`face:${b.faceId}`];
+    if (hatMeta && hatMeta.status === 'limited-u' && hatMeta.minted >= (hatMeta.stock ?? b.limitedUStock)) return true;
+    if (faceMeta && faceMeta.status === 'limited-u' && faceMeta.minted >= (faceMeta.stock ?? b.limitedUStock)) return true;
+    return false;
+  }
   return keys.some((k) => {
     const m = limitedMeta[k];
     return m && (m.status === 'limited' || m.status === 'limited-u');
@@ -202,7 +239,7 @@ export function buyOfficialCatalogItem(
   kind: 'hat' | 'face' | 'tshirt' | 'bundle' | 'custom-tshirt',
   itemId: number | string,
   nowMs = Date.now()
-): { ok: true; instance?: LimitedInstanceRecord; creatorPayout?: { creatorId: string; payoutTix: number; itemName: string } } | { ok: false; status: number; error: string } {
+): { ok: true; instance?: LimitedInstanceRecord; instances?: LimitedInstanceRecord[]; creatorPayout?: { creatorId: string; payoutTix: number; itemName: string } } | { ok: false; status: number; error: string } {
   finalizeDueLimiteds(state, nowMs);
   const { limitedMeta, limitedInstances } = ensureMaps(state);
 
@@ -213,6 +250,12 @@ export function buyOfficialCatalogItem(
     if (!def) return { ok: false, status: 404, error: 'Item not found.' };
 
     const meta = limitedMeta[itemKey];
+    if (def.bundleOnly) {
+      const msg = (meta?.status === 'limited-u' || meta?.status === 'limited' || def.limitedUStock)
+        ? 'This item is only sold as part of a bundle. Buy the bundle while in stock, or buy from a reseller / trade.'
+        : 'This item is exclusive to its bundle and cannot be purchased separately.';
+      return { ok: false, status: 400, error: msg };
+    }
     if (meta?.status === 'limited') {
       return { ok: false, status: 400, error: 'This Limited item is off-sale. Buy it from a reseller or trade for it.' };
     }
@@ -272,6 +315,65 @@ export function buyOfficialCatalogItem(
   if (kind === 'bundle') {
     const def = BUNDLE_DEFS.find((b) => b.id === String(itemId));
     if (!def) return { ok: false, status: 404, error: 'Bundle not found.' };
+
+    if (def.limitedUStock && def.limitedUStock > 0) {
+      const hatKey = `hat:${def.hatId}`;
+      const faceKey = `face:${def.faceId}`;
+      if (!limitedMeta[hatKey] || !limitedMeta[faceKey]) {
+        bootstrapLimitedCatalog(state, nowMs);
+      }
+      const hatMeta = limitedMeta[hatKey];
+      const faceMeta = limitedMeta[faceKey];
+      if (!hatMeta || !faceMeta || Math.max(hatMeta.minted, faceMeta.minted) >= def.limitedUStock) {
+        return { ok: false, status: 400, error: 'Sold out! This Limited-U bundle is off-sale.' };
+      }
+      if (isBundleOffSale(state, def.id)) {
+        return { ok: false, status: 400, error: 'This bundle is off-sale because it contains a Limited item.' };
+      }
+      if (!isItemFree(def)) {
+        if (def.currency === 'bux') {
+          if (user.roadbux < def.price) return { ok: false, status: 400, error: 'Not enough Roadbux.' };
+          user.roadbux -= def.price;
+        } else {
+          if (user.tix < def.price) return { ok: false, status: 400, error: 'Not enough Tix.' };
+          user.tix -= def.price;
+        }
+      }
+      const nextSerial = Math.max(hatMeta.minted, faceMeta.minted) + 1;
+      hatMeta.minted = nextSerial;
+      faceMeta.minted = nextSerial;
+      const hatInst: LimitedInstanceRecord = {
+        id: makeInstanceId(),
+        itemKey: hatKey,
+        ownerId: user.id,
+        serial: nextSerial,
+        resalePriceBux: null,
+        listedAt: null,
+        acquiredAt: nowMs,
+      };
+      const faceInst: LimitedInstanceRecord = {
+        id: makeInstanceId(),
+        itemKey: faceKey,
+        ownerId: user.id,
+        serial: nextSerial,
+        resalePriceBux: null,
+        listedAt: null,
+        acquiredAt: nowMs,
+      };
+      limitedInstances[hatInst.id] = hatInst;
+      limitedInstances[faceInst.id] = faceInst;
+      grantLegacyOwnership(user, hatKey);
+      grantLegacyOwnership(user, faceKey);
+      grantLegacyOwnership(user, `tshirt:${def.tshirtId}`);
+      user.avatar = { ...user.avatar, ...def.colors, hat: def.hatId, face: def.faceId, tshirt: def.tshirtId };
+      user.customTShirtId = null;
+      state.catalogSales[def.id] = (state.catalogSales[def.id] || 0) + 1;
+      state.catalogSales[`hat-${def.hatId}`] = (state.catalogSales[`hat-${def.hatId}`] || 0) + 1;
+      state.catalogSales[`face-${def.faceId}`] = (state.catalogSales[`face-${def.faceId}`] || 0) + 1;
+      state.catalogSales[`tshirt-${def.tshirtId}`] = (state.catalogSales[`tshirt-${def.tshirtId}`] || 0) + 1;
+      return { ok: true, instance: hatInst, instances: [hatInst, faceInst] };
+    }
+
     if (isBundleOffSale(state, def.id)) {
       return { ok: false, status: 400, error: 'This bundle is off-sale because it contains a Limited item.' };
     }
@@ -552,6 +654,7 @@ export function promoteItemToLimited(
   const def = getOfficialItemDef(itemKey);
   if (!def) return { ok: false, status: 404, error: 'Official item not found.' };
   if (isItemFree(def)) return { ok: false, status: 400, error: 'Free items cannot be promoted to Limited.' };
+  if (def.bundleOnly) return { ok: false, status: 400, error: 'Bundle-exclusive items cannot be promoted to Limited.' };
 
   const { limitedMeta } = ensureMaps(state);
   const existing = limitedMeta[itemKey];

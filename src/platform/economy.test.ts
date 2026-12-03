@@ -11,6 +11,7 @@ import {
   formatItemPrice,
   getOfficialItemDef,
 } from '../engine/avatar';
+import { HAT_TOP } from '../engine/instanceBuilder';
 import {
   computeSellerPayout,
   computeRap,
@@ -63,6 +64,58 @@ test('Catalog defs enforce single currency and exact remapped prices', () => {
   assert.equal(formatItemPrice(HAT_DEFS[1]), 'Free');
 });
 
+test('HAT_TOP length stays synced with HAT_DEFS length', () => {
+  assert.equal(HAT_TOP.length, HAT_DEFS.length);
+});
+
+test('Crimson Shogun Samurai catalog defs have contiguous IDs, Limited-U stock, and bundleOnly flags', () => {
+  for (let i = 0; i < HAT_DEFS.length; i++) assert.equal(HAT_DEFS[i].id, i);
+  for (let i = 0; i < FACE_DEFS.length; i++) assert.equal(FACE_DEFS[i].id, i);
+  for (let i = 0; i < TSHIRT_DEFS.length; i++) assert.equal(TSHIRT_DEFS[i].id, i);
+
+  const kabuto = getOfficialItemDef('hat:16');
+  assert.ok(kabuto);
+  assert.equal(kabuto.name, 'Crimson Kabuto');
+  assert.equal(kabuto.currency, 'bux');
+  assert.equal(kabuto.price, 250);
+  assert.equal(kabuto.limitedUStock, 100);
+  assert.equal(kabuto.bundleOnly, 'bundle-samurai');
+
+  const face = getOfficialItemDef('face:10');
+  assert.ok(face);
+  assert.equal(face.name, 'Scarred Focus');
+  assert.equal(face.currency, 'bux');
+  assert.equal(face.price, 250);
+  assert.equal(face.limitedUStock, 100);
+  assert.equal(face.bundleOnly, 'bundle-samurai');
+
+  const armor = getOfficialItemDef('tshirt:11');
+  assert.ok(armor);
+  assert.equal(armor.name, 'Crimson O-Yoroi');
+  assert.equal(armor.currency, 'bux');
+  assert.equal(armor.price, 250);
+  assert.equal(armor.limitedUStock, undefined);
+  assert.equal(armor.bundleOnly, 'bundle-samurai');
+
+  const bundle = BUNDLE_DEFS.find((b) => b.id === 'bundle-samurai');
+  assert.ok(bundle);
+  assert.equal(bundle.name, 'Crimson Shogun Bundle');
+  assert.equal(bundle.currency, 'bux');
+  assert.equal(bundle.price, 250);
+  assert.equal(bundle.limitedUStock, 100);
+  assert.equal(bundle.hatId, 16);
+  assert.equal(bundle.faceId, 10);
+  assert.equal(bundle.tshirtId, 11);
+  assert.deepEqual(bundle.colors, {
+    head: 0,
+    torso: 23,
+    leftArm: 13,
+    rightArm: 13,
+    leftLeg: 12,
+    rightLeg: 12,
+  });
+});
+
 test('Economy pure helpers: 30% fee, RAP window, resale validation, countdown', () => {
   assert.deepEqual(computeSellerPayout(100), { net: 70, fee: 30 });
   assert.deepEqual(computeSellerPayout(2), { net: 1, fee: 1 });
@@ -96,4 +149,44 @@ test('Offline buyCatalogItem does not re-charge for an already-owned R$-only hat
   // Buying again offline must be a no-op (not charge another 1,000 R$)
   await platformApi.buyCatalogItem('hat', 15);
   assert.equal(store.get().roadbux, 1500);
+});
+
+test('Offline buyCatalogItem rejects standalone bundleOnly items, allows bundle-samurai once without double-charge, and search finds bundle', async () => {
+  const mem = new Map<string, string>();
+  (globalThis as any).window = { location: { hostname: 'localhost', origin: 'http://localhost', protocol: 'http:' } };
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, String(v)); },
+    removeItem: (k: string) => { mem.delete(k); },
+  };
+  const { store } = await import('./store');
+  const { platformApi } = await import('./api');
+  platformApi.appMode = 'offline';
+  platformApi.mode = 'offline';
+  store.get().roadbux = 1000;
+  store.get().ownedHats = store.get().ownedHats.filter((id) => id !== 16);
+  store.get().ownedFaces = store.get().ownedFaces.filter((id) => id !== 10);
+  store.get().ownedTShirts = store.get().ownedTShirts.filter((id) => id !== 11);
+
+  await assert.rejects(() => platformApi.buyCatalogItem('hat', 16));
+  await assert.rejects(() => platformApi.buyCatalogItem('face', 10));
+  await assert.rejects(() => platformApi.buyCatalogItem('tshirt', 11));
+  assert.equal(store.buyHat(16), false);
+  assert.equal(store.buyFace(10), false);
+  assert.equal(store.buyTShirt(11), false);
+  assert.equal(store.get().roadbux, 1000);
+
+  await platformApi.buyCatalogItem('bundle', 'bundle-samurai');
+  assert.equal(store.get().roadbux, 750);
+  assert.equal(store.isHatUnlocked(16), true);
+  assert.equal(store.isFaceUnlocked(10), true);
+  assert.equal(store.isTShirtUnlocked(11), true);
+
+  // Second offline buy must NOT double-charge
+  await platformApi.buyCatalogItem('bundle', 'bundle-samurai');
+  assert.equal(store.get().roadbux, 750);
+
+  // Offline global search finds bundle-samurai
+  const searchRes = await platformApi.searchGlobal('Crimson Shogun');
+  assert.equal(searchRes.catalog.some((c) => c.key === 'bundle:bundle-samurai'), true);
 });

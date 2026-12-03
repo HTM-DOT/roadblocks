@@ -212,7 +212,7 @@ class OfflineSandboxStore {
 
   public buyHat(hatId: number): boolean {
     const def = HAT_DEFS.find((h) => h.id === hatId);
-    if (!def) return false;
+    if (!def || def.bundleOnly) return false;
     if (this.profile.ownedHats.includes(hatId)) return true;
     const hasBadge = def.badgeReq ? !!this.profile.badges[def.badgeReq] : false;
     if (!hasBadge && !isItemFree(def)) {
@@ -232,7 +232,7 @@ class OfflineSandboxStore {
 
   public buyFace(faceId: number): boolean {
     const def = FACE_DEFS.find((f) => f.id === faceId);
-    if (!def) return false;
+    if (!def || def.bundleOnly) return false;
     if (this.profile.ownedFaces.includes(faceId)) return true;
     if (!isItemFree(def)) {
       if (def.currency === 'bux') {
@@ -251,7 +251,7 @@ class OfflineSandboxStore {
 
   public buyTShirt(tshirtId: number): boolean {
     const def = TSHIRT_DEFS.find((t) => t.id === tshirtId);
-    if (!def) return false;
+    if (!def || def.bundleOnly) return false;
     if (this.profile.ownedTShirts.includes(tshirtId)) return true;
     if (!isItemFree(def)) {
       if (def.currency === 'bux') {

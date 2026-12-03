@@ -45,6 +45,8 @@ export interface UnifiedCatalogItem {
   previewAvatar: AvatarConfig;
   customPixels?: number[] | null;
   limitedMeta?: LimitedItemMeta;
+  bundleOnly?: string;
+  bundleStockMeta?: { minted: number; stock: number };
   bestResaleBux: number | null;
   rapBux: number | null;
   offSale: boolean;
@@ -59,6 +61,12 @@ function getEffectiveLimitedMeta(key: string): LimitedItemMeta | undefined {
     const h = HAT_DEFS.find((x) => x.id === Number(key.slice(4)));
     if (h?.limitedUStock) {
       return { itemKey: key, status: 'limited-u', stock: h.limitedUStock, minted: 0, recentSales: [] };
+    }
+  }
+  if (key.startsWith('face:')) {
+    const f = FACE_DEFS.find((x) => x.id === Number(key.slice(5)));
+    if (f?.limitedUStock) {
+      return { itemKey: key, status: 'limited-u', stock: f.limitedUStock, minted: 0, recentSales: [] };
     }
   }
   return undefined;
@@ -110,6 +118,7 @@ export function getAllCatalogItems(): UnifiedCatalogItem[] {
       createdAt: 1000 + h.id,
       previewAvatar: { ...baseMannequin, hat: h.id },
       limitedMeta,
+      bundleOnly: h.bundleOnly,
       bestResaleBux: bestByKey[key] ?? null,
       rapBux: rapMap[key] ?? null,
       offSale: isItemOffSale(limitedMeta),
@@ -136,6 +145,7 @@ export function getAllCatalogItems(): UnifiedCatalogItem[] {
       createdAt: 2000 + f.id,
       previewAvatar: { ...baseMannequin, face: f.id },
       limitedMeta,
+      bundleOnly: f.bundleOnly,
       bestResaleBux: bestByKey[key] ?? null,
       rapBux: rapMap[key] ?? null,
       offSale: isItemOffSale(limitedMeta),
@@ -146,6 +156,15 @@ export function getAllCatalogItems(): UnifiedCatalogItem[] {
     if (t.id === 0) continue;
     const key = `tshirt:${t.id}`;
     const limitedMeta = getEffectiveLimitedMeta(key);
+    let parentSoldOut = false;
+    if (t.bundleOnly) {
+      const parentBundle = BUNDLE_DEFS.find((b) => b.id === t.bundleOnly);
+      if (parentBundle?.limitedUStock && parentBundle.limitedUStock > 0) {
+        const pHatMeta = getEffectiveLimitedMeta(`hat:${parentBundle.hatId}`);
+        const pFaceMeta = getEffectiveLimitedMeta(`face:${parentBundle.faceId}`);
+        parentSoldOut = Math.max(pHatMeta?.minted ?? 0, pFaceMeta?.minted ?? 0) >= parentBundle.limitedUStock;
+      }
+    }
     items.push({
       key,
       kind: 'tshirt',
@@ -162,9 +181,10 @@ export function getAllCatalogItems(): UnifiedCatalogItem[] {
       createdAt: 3000 + t.id,
       previewAvatar: { ...baseMannequin, tshirt: t.id },
       limitedMeta,
+      bundleOnly: t.bundleOnly,
       bestResaleBux: bestByKey[key] ?? null,
       rapBux: rapMap[key] ?? null,
-      offSale: isItemOffSale(limitedMeta),
+      offSale: isItemOffSale(limitedMeta) || parentSoldOut,
     });
   }
 
@@ -172,9 +192,19 @@ export function getAllCatalogItems(): UnifiedCatalogItem[] {
     const hatMeta = getEffectiveLimitedMeta(`hat:${b.hatId}`);
     const faceMeta = getEffectiveLimitedMeta(`face:${b.faceId}`);
     const shirtMeta = getEffectiveLimitedMeta(`tshirt:${b.tshirtId}`);
-    const offSale = [hatMeta, faceMeta, shirtMeta].some(
-      (m) => m && (m.status === 'limited' || m.status === 'limited-u' || (m.status === 'scheduled' && m.scheduledLimitedAt !== undefined && Date.now() >= m.scheduledLimitedAt))
-    );
+    let bundleStockMeta: { minted: number; stock: number } | undefined;
+    let offSale: boolean;
+    if (b.limitedUStock && b.limitedUStock > 0) {
+      const minted = Math.max(hatMeta?.minted ?? 0, faceMeta?.minted ?? 0);
+      bundleStockMeta = { minted, stock: b.limitedUStock };
+      offSale = minted >= b.limitedUStock || [hatMeta, faceMeta, shirtMeta].some(
+        (m) => m && (m.status === 'limited' || (m.status === 'scheduled' && m.scheduledLimitedAt !== undefined && Date.now() >= m.scheduledLimitedAt))
+      );
+    } else {
+      offSale = [hatMeta, faceMeta, shirtMeta].some(
+        (m) => m && (m.status === 'limited' || m.status === 'limited-u' || (m.status === 'scheduled' && m.scheduledLimitedAt !== undefined && Date.now() >= m.scheduledLimitedAt))
+      );
+    }
     items.push({
       key: `bundle:${b.id}`,
       kind: 'bundle',
@@ -190,6 +220,7 @@ export function getAllCatalogItems(): UnifiedCatalogItem[] {
       sales: salesMap[b.id] || 0,
       createdAt: 4000,
       previewAvatar: { ...b.colors, hat: b.hatId, face: b.faceId, tshirt: b.tshirtId },
+      bundleStockMeta,
       bestResaleBux: null,
       rapBux: null,
       offSale,
@@ -257,6 +288,10 @@ export interface CatalogFilterState {
 function renderLimitedBadge(item: UnifiedCatalogItem): string {
   const m = item.limitedMeta;
   if (!m) {
+    if (item.bundleStockMeta) {
+      const left = Math.max(0, item.bundleStockMeta.stock - item.bundleStockMeta.minted);
+      return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-extrabold bg-[#d97706] text-white inline-flex items-center gap-1">${uiIcon('sparkle', 'w-3 h-3')}LIMITED U · ${left > 0 ? `${left}/${item.bundleStockMeta.stock}` : 'SOLD OUT'}</span>`;
+    }
     if (item.offSale) return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#475569] text-white">OFF SALE</span>`;
     if (item.kind === 'custom-tshirt') return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#6b327c] text-white">Community</span>`;
     return '';
@@ -294,7 +329,7 @@ export function renderCatalogBrowseView(
   const all = getAllCatalogItems();
   const filtered = all.filter((item) => {
     if (state.category === 'featured' && !item.featured) return false;
-    if (state.category === 'limiteds' && !isItemLimitedOrScheduled(item.limitedMeta)) return false;
+    if (state.category === 'limiteds' && !isItemLimitedOrScheduled(item.limitedMeta) && !item.bundleStockMeta) return false;
     if (state.category !== 'featured' && state.category !== 'limiteds' && item.category !== state.category) return false;
     if (state.currency === 'free' && !isItemFree(item)) return false;
     if (state.currency === 'tix' && item.currency !== 'tix') return false;
@@ -364,7 +399,9 @@ export function renderCatalogBrowseView(
                 ? (item.bestResaleBux !== null
                     ? `<span class="text-[#15803d]">From ${item.bestResaleBux.toLocaleString('en-US')} R$</span>`
                     : `<span class="text-[#64748b]">Off Sale</span>`)
-                : `<span class="${priceColor}">${formatItemPrice(item)}</span>`;
+                : (item.bundleOnly
+                    ? `<span class="text-[#6b327c]">Bundle Only</span>`
+                    : `<span class="${priceColor}">${formatItemPrice(item)}</span>`);
               const footerRight = item.rapBux !== null
                 ? `<span class="text-[#0f766e]">RAP ${item.rapBux.toLocaleString('en-US')} R$</span>`
                 : `<span class="text-[#64748b] font-normal">${item.sales} sold</span>`;
@@ -440,7 +477,9 @@ export function mountCatalogItemDetailView(
   const isLimitedActive = meta?.status === 'limited' || meta?.status === 'limited-u';
   const isLimitedU = meta?.status === 'limited-u';
   const remainingStock = isLimitedU ? Math.max(0, (meta.stock ?? 0) - meta.minted) : 0;
-  const canBuyOfficial = !item.offSale && (!owned || (!isOffline && isLimitedU && remainingStock > 0));
+  const isBundleLimitedU = !!item.bundleStockMeta;
+  const bundleRemaining = item.bundleStockMeta ? Math.max(0, item.bundleStockMeta.stock - item.bundleStockMeta.minted) : 0;
+  const canBuyOfficial = !item.bundleOnly && !item.offSale && (!owned || (!isOffline && ((isLimitedU && remainingStock > 0) || (isBundleLimitedU && bundleRemaining > 0))));
   const itemListings = platformApi.isOnlineMode()
     ? platformApi.resaleListings.filter((l) => l.itemKey === item.key)
     : [];
@@ -463,18 +502,25 @@ export function mountCatalogItemDetailView(
 
   const statusPillHtml = meta?.status === 'limited-u'
     ? `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-extrabold uppercase bg-[#d97706] text-white">LIMITED U · ${remainingStock > 0 ? `${remainingStock} / ${meta.stock} LEFT` : 'SOLD OUT'}</span>`
-    : meta?.status === 'limited'
-      ? `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-extrabold uppercase bg-[#15803d] text-white">LIMITED</span>`
-      : meta?.status === 'scheduled' && meta.scheduledLimitedAt !== undefined
-        ? `<span id="cid-countdown-pill" class="px-2 py-0.5 rounded-xs text-rb-sm font-extrabold uppercase bg-[#b91c1c] text-white tabular-nums">GOING LIMITED IN ${formatCountdown(meta.scheduledLimitedAt - Date.now())}</span>`
-        : '';
+    : item.bundleStockMeta
+      ? `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-extrabold uppercase bg-[#d97706] text-white">LIMITED U · ${bundleRemaining > 0 ? `${bundleRemaining} / ${item.bundleStockMeta.stock} LEFT` : 'SOLD OUT'}</span>`
+      : meta?.status === 'limited'
+        ? `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-extrabold uppercase bg-[#15803d] text-white">LIMITED</span>`
+        : meta?.status === 'scheduled' && meta.scheduledLimitedAt !== undefined
+          ? `<span id="cid-countdown-pill" class="px-2 py-0.5 rounded-xs text-rb-sm font-extrabold uppercase bg-[#b91c1c] text-white tabular-nums">GOING LIMITED IN ${formatCountdown(meta.scheduledLimitedAt - Date.now())}</span>`
+          : '';
 
   const priceBlockHtml = item.offSale
-    ? `<span class="text-xl font-extrabold text-[#15803d]">${item.bestResaleBux !== null ? `${item.bestResaleBux.toLocaleString('en-US')} R$` : 'Off Sale'}</span>
-       ${item.bestResaleBux !== null ? `<span class="text-[11px] font-bold text-[#556375]">Best Reseller Price</span>` : ''}
-       ${item.rapBux !== null ? `<span class="text-xs font-extrabold text-[#0f766e]">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`
-    : `<span class="text-xl font-extrabold ${item.currency === 'bux' ? 'text-[#15803d]' : 'text-[#b45309]'}">${formatItemPrice(item)}</span>
-       ${item.rapBux !== null ? `<span class="text-xs font-extrabold text-[#0f766e]">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`;
+    ? (item.bundleOnly && !isLimitedActive && item.bestResaleBux === null
+        ? `<span class="text-xl font-extrabold text-[#64748b]">Off Sale (Bundle Sold Out)</span>`
+        : `<span class="text-xl font-extrabold text-[#15803d]">${item.bestResaleBux !== null ? `${item.bestResaleBux.toLocaleString('en-US')} R$` : 'Off Sale'}</span>
+           ${item.bestResaleBux !== null ? `<span class="text-[11px] font-bold text-[#556375]">Best Reseller Price</span>` : ''}
+           ${item.rapBux !== null ? `<span class="text-xs font-extrabold text-[#0f766e]">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`)
+    : (item.bundleOnly
+        ? `<span class="text-xl font-extrabold text-[#6b327c]">Bundle Only</span>
+           ${item.rapBux !== null ? `<span class="text-xs font-extrabold text-[#0f766e]">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`
+        : `<span class="text-xl font-extrabold ${item.currency === 'bux' ? 'text-[#15803d]' : 'text-[#b45309]'}">${formatItemPrice(item)}</span>
+           ${item.rapBux !== null ? `<span class="text-xs font-extrabold text-[#0f766e]">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`);
 
   container.innerHTML = `
     <div class="space-y-4">
@@ -519,9 +565,13 @@ export function mountCatalogItemDetailView(
               </div>
               <div class="flex flex-wrap gap-2">
                 ${owned ? `<button id="cid-wear" type="button" class="rbx-btn-blue px-5 py-2 rounded text-sm">Wear Now</button>` : ''}
-                ${canBuyOfficial
-                  ? `<button id="cid-buy" type="button" class="rbx-btn-play px-6 py-2.5 rounded text-sm">${isItemFree(item) ? 'Get Free & Wear' : `Buy (${formatItemPrice(item)})`}</button>`
-                  : (!owned ? `<span class="text-xs font-bold text-[#64748b] py-2">${item.offSale ? 'Buy from Resellers below or Trade' : ''}</span>` : '')
+                ${item.bundleOnly
+                  ? (!item.offSale
+                      ? `<button id="cid-view-bundle" type="button" class="rbx-btn-play px-5 py-2 rounded text-sm">View Bundle</button>`
+                      : (!owned ? `<span class="text-xs font-bold text-[#64748b] py-2">${isLimitedActive ? 'Buy from Resellers below or Trade' : 'Off Sale (Bundle Sold Out)'}</span>` : ''))
+                  : (canBuyOfficial
+                      ? `<button id="cid-buy" type="button" class="rbx-btn-play px-6 py-2.5 rounded text-sm">${isItemFree(item) ? 'Get Free & Wear' : `Buy (${formatItemPrice(item)})`}</button>`
+                      : (!owned ? `<span class="text-xs font-bold text-[#64748b] py-2">${item.offSale ? (isBundleLimitedU ? 'Off Sale (Sold Out)' : 'Buy from Resellers below or Trade') : ''}</span>` : ''))
                 }
               </div>
             </div>
@@ -609,7 +659,7 @@ export function mountCatalogItemDetailView(
               </div>
               <div class="p-2">
                 <div class="text-xs font-extrabold text-[#143d70] truncate">${esc(m.name)}</div>
-                <div class="text-[11px] font-bold ${m.currency === 'bux' ? 'text-[#15803d]' : 'text-[#b45309]'}">${m.offSale ? (m.bestResaleBux ? `${m.bestResaleBux} R$` : 'Off Sale') : formatItemPrice(m)}</div>
+                <div class="text-[11px] font-bold ${m.bundleOnly && !m.offSale ? 'text-[#6b327c]' : (m.currency === 'bux' ? 'text-[#15803d]' : 'text-[#b45309]')}">${m.offSale ? (m.bestResaleBux ? `${m.bestResaleBux} R$` : 'Off Sale') : (m.bundleOnly ? 'Bundle Only' : formatItemPrice(m))}</div>
               </div>
             </article>`).join('')}
         </div>
@@ -696,6 +746,9 @@ export function mountCatalogItemDetailView(
   });
 
   container.querySelector('#cid-wear')?.addEventListener('click', () => equipItem());
+  container.querySelector('#cid-view-bundle')?.addEventListener('click', () => {
+    if (item.bundleOnly) cb.onOpenItem(`bundle:${item.bundleOnly}`);
+  });
 
   // Resale controls
   container.querySelectorAll<HTMLInputElement>('[data-resale-input]').forEach((inp) => {

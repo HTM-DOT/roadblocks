@@ -243,6 +243,134 @@ test('promoteItemToLimited converts paid official item one-way and skips officia
   assert.equal(promoteItemToLimited(state, 'hat:14', t0 + 1).ok, false);
 });
 
+test('Crimson Shogun Bundle: rejects standalone buys, mints synced #1 hat+face, grants non-Limited tshirt, supports resale/trade, and enforces 100 stock cap', () => {
+  const t0 = 1_700_000_000_000;
+  const alice = makeUser('u1', 'Alice', { roadbux: 30_000 });
+  const bob = makeUser('u2', 'Bob', { roadbux: 5_000 });
+  const state = makeState([alice, bob]);
+  bootstrapLimitedCatalog(state, t0);
+
+  // Bootstrap initializes both hat:16 and face:10 as limited-u stock 100, and bundle is on sale
+  assert.equal(state.limitedMeta!['hat:16']?.status, 'limited-u');
+  assert.equal(state.limitedMeta!['hat:16']?.stock, 100);
+  assert.equal(state.limitedMeta!['face:10']?.status, 'limited-u');
+  assert.equal(state.limitedMeta!['face:10']?.stock, 100);
+  assert.equal(state.limitedMeta!['tshirt:11'], undefined);
+  assert.equal(isBundleOffSale(state, 'bundle-samurai'), false);
+
+  // Standalone primary buys of hat:16, face:10, and tshirt:11 must be REJECTED (status 400)
+  const buyHatAlone = buyOfficialCatalogItem(state, alice, 'hat', 16, t0 + 1);
+  assert.equal(buyHatAlone.ok, false);
+  if (!buyHatAlone.ok) assert.equal(buyHatAlone.status, 400);
+
+  const buyFaceAlone = buyOfficialCatalogItem(state, alice, 'face', 10, t0 + 2);
+  assert.equal(buyFaceAlone.ok, false);
+  if (!buyFaceAlone.ok) assert.equal(buyFaceAlone.status, 400);
+
+  const buyShirtAlone = buyOfficialCatalogItem(state, alice, 'tshirt', 11, t0 + 3);
+  assert.equal(buyShirtAlone.ok, false);
+  if (!buyShirtAlone.ok) assert.equal(buyShirtAlone.status, 400);
+  assert.equal(alice.roadbux, 30_000);
+
+  // Buying bundle-samurai deducts 250 R$, mints synced serial #1 for hat:16 & face:10, grants tshirt:11 with 0 instances, equips avatar, updates sales
+  const buyBundle = buyOfficialCatalogItem(state, alice, 'bundle', 'bundle-samurai', t0 + 10);
+  assert.equal(buyBundle.ok, true);
+  if (!buyBundle.ok) return;
+
+  assert.equal(alice.roadbux, 29_750);
+  const instances = buyBundle.instances;
+  assert.ok(Array.isArray(instances));
+  assert.equal(instances.length, 2);
+  const [hatInst, faceInst] = instances;
+  assert.equal(buyBundle.instance?.id, hatInst.id);
+  assert.equal(hatInst.itemKey, 'hat:16');
+  assert.equal(hatInst.serial, 1);
+  assert.equal(hatInst.ownerId, alice.id);
+  assert.equal(faceInst.itemKey, 'face:10');
+  assert.equal(faceInst.serial, 1);
+  assert.equal(faceInst.ownerId, alice.id);
+
+  // Zero LimitedInstanceRecords for tshirt:11, legacy ownership granted
+  const shirtInstances = Object.values(state.limitedInstances!).filter((i) => i.itemKey === 'tshirt:11');
+  assert.equal(shirtInstances.length, 0);
+  assert.equal(alice.ownedHats.includes(16), true);
+  assert.equal(alice.ownedFaces.includes(10), true);
+  assert.equal(alice.ownedTShirts.includes(11), true);
+
+  // Avatar equipped with Samurai colors and items
+  assert.deepEqual(alice.avatar, {
+    head: 0,
+    torso: 23,
+    leftArm: 13,
+    rightArm: 13,
+    leftLeg: 12,
+    rightLeg: 12,
+    hat: 16,
+    face: 10,
+    tshirt: 11,
+  });
+  assert.equal(alice.customTShirtId, null);
+
+  // Sales counters incremented
+  assert.equal(state.catalogSales['bundle-samurai'], 1);
+  assert.equal(state.catalogSales['hat-16'], 1);
+  assert.equal(state.catalogSales['face-10'], 1);
+  assert.equal(state.catalogSales['tshirt-11'], 1);
+
+  // promoteItemToLimited rejects bundleOnly tshirt:11 (400)
+  const promoShirt = promoteItemToLimited(state, 'tshirt:11', t0 + 15);
+  assert.equal(promoShirt.ok, false);
+  if (!promoShirt.ok) assert.equal(promoShirt.status, 400);
+
+  // Resale works for hat:16
+  assert.equal(listInstanceForResale(state, alice, hatInst.id, 400, t0 + 20).ok, true);
+  assert.equal(buyResaleInstance(state, bob, hatInst.id, t0 + 25).ok, true);
+  assert.equal(state.limitedInstances![hatInst.id].ownerId, bob.id);
+  assert.equal(alice.ownedHats.includes(16), false);
+  assert.equal(bob.ownedHats.includes(16), true);
+
+  // Trade works for face:10 (Alice trades face:10 #1 for Bob's hat:16 #1)
+  const tr = createTradeOffer(
+    state,
+    alice,
+    bob,
+    { offerInstanceIds: [faceInst.id], offerBux: 0, requestInstanceIds: [hatInst.id], requestBux: 0 },
+    t0 + 30
+  );
+  assert.equal(tr.ok, true);
+  if (tr.ok) {
+    assert.equal(respondToTrade(state, bob, tr.trade.id, 'accept', t0 + 35).ok, true);
+    assert.equal(state.limitedInstances![faceInst.id].ownerId, bob.id);
+    assert.equal(state.limitedInstances![hatInst.id].ownerId, alice.id);
+  }
+
+  // Mint remaining 99 bundles up to stock cap 100
+  for (let serial = 2; serial <= 100; serial++) {
+    const r = buyOfficialCatalogItem(state, alice, 'bundle', 'bundle-samurai', t0 + 100 + serial);
+    assert.equal(r.ok, true);
+    if (r.ok) {
+      assert.equal(r.instance?.serial, serial);
+      assert.equal(r.instances?.[1]?.serial, serial);
+    }
+  }
+  assert.equal(state.limitedMeta!['hat:16'].minted, 100);
+  assert.equal(state.limitedMeta!['face:10'].minted, 100);
+  assert.equal(isBundleOffSale(state, 'bundle-samurai'), true);
+
+  // 101st purchase fails with Sold out message
+  const soldOut = buyOfficialCatalogItem(state, bob, 'bundle', 'bundle-samurai', t0 + 500);
+  assert.equal(soldOut.ok, false);
+  if (!soldOut.ok) {
+    assert.equal(soldOut.status, 400);
+    assert.equal(soldOut.error, 'Sold out! This Limited-U bundle is off-sale.');
+  }
+
+  // tshirt:11 still cannot be purchased separately after sold out
+  const shirtAfterSoldOut = buyOfficialCatalogItem(state, bob, 'tshirt', 11, t0 + 501);
+  assert.equal(shirtAfterSoldOut.ok, false);
+  if (!shirtAfterSoldOut.ok) assert.equal(shirtAfterSoldOut.status, 400);
+});
+
 test('HTTP economy routes: catalog limitedMeta, profile R$-only guard, admin promote auth, resale & trade flow', async () => {
   const os = await import('node:os');
   const fs = await import('node:fs');
@@ -264,6 +392,14 @@ test('HTTP economy routes: catalog limitedMeta, profile R$-only guard, admin pro
     const cat = await catRes.json() as any;
     assert.equal(cat.limitedMeta['hat:7'].status, 'scheduled');
     assert.equal(cat.limitedMeta['hat:15'].status, 'limited-u');
+    assert.equal(cat.limitedMeta['hat:16'].status, 'limited-u');
+    assert.equal(cat.limitedMeta['face:10'].status, 'limited-u');
+
+    // 1b. GET /api/search finds bundle-samurai
+    const searchRes = await fetch(`${base}/api/search?q=Crimson%20Shogun`);
+    assert.equal(searchRes.status, 200);
+    const searchData = await searchRes.json() as any;
+    assert.equal(searchData.catalog.some((c: any) => c.key === 'bundle:bundle-samurai'), true);
 
     // 2. Register Alice & Bob
     const reg = async (username: string) => {
@@ -283,6 +419,23 @@ test('HTTP economy routes: catalog limitedMeta, profile R$-only guard, admin pro
     // Give both R$ directly in repo for test
     srv.repo.state.users[alice.user.id].roadbux = 3000;
     srv.repo.state.users[bob.user.id].roadbux = 3000;
+
+    // 2b. HTTP POST /api/catalog/buy for bundle-samurai returns synced instances array
+    const buySamuraiRes = await fetch(`${base}/api/catalog/buy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: alice.cookie },
+      body: JSON.stringify({ kind: 'bundle', itemId: 'bundle-samurai' }),
+    });
+    assert.equal(buySamuraiRes.status, 200);
+    const buySamuraiData = await buySamuraiRes.json() as any;
+    assert.equal(Array.isArray(buySamuraiData.instances), true);
+    assert.equal(buySamuraiData.instances.length, 2);
+    assert.equal(buySamuraiData.instances[0].itemKey, 'hat:16');
+    assert.equal(buySamuraiData.instances[1].itemKey, 'face:10');
+    assert.equal(buySamuraiData.instances[0].serial, 1);
+    assert.equal(buySamuraiData.instances[1].serial, 1);
+    // Restore alice roadbux to 3000 for existing assertions below
+    srv.repo.state.users[alice.user.id].roadbux = 3000;
 
     // 3. PATCH /api/me/profile must reject unowned R$-only hat (hat:14 Neon Visor)
     const profRes = await fetch(`${base}/api/me/profile`, {

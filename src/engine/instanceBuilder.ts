@@ -134,10 +134,12 @@ const C_ICE: RGB = [0.62, 0.85, 1.0];
 const C_ICE_L: RGB = [0.88, 0.96, 1.0];
 const C_ICE_D: RGB = [0.34, 0.60, 0.92];
 const C_ICE_GLOW: RGB = [0.50, 0.88, 1.0];
+const C_SHOGUN_RED: RGB = [0.62, 0.08, 0.09];
+const C_SHOGUN_BRIGHT: RGB = [0.84, 0.14, 0.14];
 const BEANIE_COLORS: readonly RGB[] = [C_RED, [0.12, 0.48, 0.86], C_ORANGE, [0.26, 0.72, 0.30]];
 
 /** Approximate top (head-local y, head top = 0.59) of each hat id, used to frame catalog portraits. */
-export const HAT_TOP: readonly number[] = [0, 0.91, 0.98, 1.48, 0.30, 1.36, 1.48, 1.62, 2.17, 1.66, 1.64, 1.19, 1.12, 0.71, 0.34, 1.75];
+export const HAT_TOP: readonly number[] = [0, 0.91, 0.98, 1.48, 0.30, 1.36, 1.48, 1.62, 2.17, 1.66, 1.64, 1.19, 1.12, 0.71, 0.34, 1.75, 1.62];
 
 export class RenderBatches {
   public readonly brickOpaque = new Float32Array(MAX_BRICK_INST * INSTANCE_FLOATS);
@@ -872,6 +874,61 @@ export class RenderBatches {
         if (tw <= 0.05) continue;
         const a = (i * 3 / SHARDS) * Math.PI * 2;
         Q(E, Math.sin(a) * 0.80, 1.20 + 0.06 * i, Math.cos(a) * 0.80, 0.10 * tw, 0.10 * tw, 0.10 * tw, C_WHITE, MAT_NEON);
+      }
+    } else if (hatId === 16) {
+      // Crimson Kabuto: black lacquer hachi dome with radial suji ribs & gold tehen, crimson band + angled mabizashi visor,
+      // 3-tier flared shikoro neck/side guard, fukigaeshi ear-flaps, glowing solar maedate, and sweeping golden kuwagata horns.
+      // 1. Hachi (dome) + radial crimson/gold ribs + tehen top ornament
+      Q(E, 0, 0.50, -0.02, 1.38, 0.96, 1.42, C_OBSIDIAN);
+      Q(E, 0, 0.54, -0.02, 0.10, 0.94, 1.45, C_GOLD);
+      Q(E, 0, 0.53, -0.02, 1.41, 0.93, 0.12, C_SHOGUN_RED);
+      Q(E, 0, 0.52, -0.02, 1.40, 0.93, 0.10, C_SHOGUN_RED, MAT_SMOOTH, 0, 0, Math.PI * 0.25);
+      Q(E, 0, 0.52, -0.02, 1.40, 0.93, 0.10, C_SHOGUN_RED, MAT_SMOOTH, 0, 0, -Math.PI * 0.25);
+      Q(C, 0, 0.98, -0.02, 0.24, 0.10, 0.24, C_GOLD);
+      Q(E, 0, 1.03, -0.02, 0.14, 0.07, 0.14, C_GOLD_L);
+
+      // 2. Crimson band hiding head seam + angled black lacquer mabizashi visor with gold front rim
+      Q(C, 0, 0.30, -0.02, 1.42, 0.14, 1.46, C_SHOGUN_RED);
+      P(0, 0.30, 0.68, 1.06, 0.11, 0.38, C_OBSIDIAN_L, MAT_SMOOTH, 0.32);
+      P(0, 0.25, 0.85, 1.08, 0.06, 0.08, C_GOLD, MAT_SMOOTH, 0.32);
+
+      // 3. Shikoro (3-tier stepped neck & side guard wrapping -z and ±x, clear of +z face)
+      for (let tier = 0; tier < 3; tier++) {
+        const ly = 0.14 - tier * 0.14;
+        const flare = tier * 0.07;
+        const col = tier === 1 ? C_OBSIDIAN : C_SHOGUN_RED;
+        P(0, ly, -0.74 - flare, 1.24 + flare * 1.4, 0.13, 0.13, col, MAT_SMOOTH, 0.18);
+        for (let s = -1; s <= 1; s += 2) {
+          P(s * (0.64 + flare * 0.85), ly, -(0.52 + flare * 0.85), 0.62 + flare * 0.4, 0.13, 0.13, col, MAT_SMOOTH, 0.18, 0, -s * 0.72);
+          P(s * (0.76 + flare), ly, -0.08, 0.13, 0.13, 0.64 + flare * 0.3, col, MAT_SMOOTH, 0, s * 0.18);
+        }
+      }
+      // Gold lower trim along bottom shikoro tier
+      P(0, -0.21, -0.90, 1.54, 0.05, 0.12, C_GOLD, MAT_SMOOTH, 0.18);
+      for (let s = -1; s <= 1; s += 2) {
+        P(s * 0.79, -0.21, -0.67, 0.70, 0.05, 0.12, C_GOLD, MAT_SMOOTH, 0.18, 0, -s * 0.72);
+        P(s * 0.92, -0.21, -0.08, 0.12, 0.05, 0.72, C_GOLD, MAT_SMOOTH, 0, s * 0.18);
+      }
+
+      // 4. Fukigaeshi (angled crimson side ear-flaps with gold border & rivet)
+      for (let s = -1; s <= 1; s += 2) {
+        P(s * 0.73, 0.22, 0.23, 0.08, 0.34, 0.30, C_GOLD, MAT_SMOOTH, 0, s * 0.25, s * 0.35);
+        P(s * 0.75, 0.22, 0.24, 0.10, 0.28, 0.24, C_SHOGUN_RED, MAT_SMOOTH, 0, s * 0.25, s * 0.35);
+        Q(E, s * 0.80, 0.22, 0.26, 0.10, 0.10, 0.10, C_GOLD_L);
+      }
+
+      // 5. Maedate (solar crest) + Kuwagata (sweeping golden crescent horns, tips <= 1.58)
+      P(0, 0.56, 0.68, 0.28, 0.24, 0.14, C_GOLD);
+      Q(C, 0, 0.72, 0.72, 0.30, 0.08, 0.30, C_SHOGUN_BRIGHT, MAT_NEON, HP);
+      Q(T, 0, 0.72, 0.72, 0.34, 0.65, 0.34, C_GOLD_L, MAT_SMOOTH, HP);
+      for (let s = -1; s <= 1; s += 2) {
+        seg(F, s * 0.12, 0.58, 0.70, s * 0.48, 0.78, 0.73, 0.30, C_GOLD, MAT_SMOOTH, 0.13);
+        Q(E, s * 0.48, 0.78, 0.73, 0.22, 0.22, 0.12, C_GOLD);
+        seg(F, s * 0.48, 0.78, 0.73, s * 0.78, 1.08, 0.72, 0.24, C_GOLD, MAT_SMOOTH, 0.12);
+        Q(E, s * 0.78, 1.08, 0.72, 0.20, 0.20, 0.11, C_GOLD);
+        seg(F, s * 0.78, 1.08, 0.72, s * 0.84, 1.38, 0.68, 0.20, C_GOLD_L, MAT_SMOOTH, 0.11);
+        Q(E, s * 0.84, 1.38, 0.68, 0.15, 0.15, 0.10, C_GOLD_L);
+        seg(K, s * 0.84, 1.38, 0.68, s * 0.70, 1.57, 0.64, 0.15, C_GOLD_L, MAT_SMOOTH, 0.10);
       }
     }
   }

@@ -93,21 +93,63 @@ uniform vec4 uPointLightCol[16];
 
 out vec4 fragColor;
 
-float evalClassicFace(vec3 lp, float style) {
-  if (lp.z < 0.20) return 0.0;
+vec4 evalClassicFace(vec3 lp, float style) {
+  if (lp.z < 0.20) return vec4(0.0);
   float fx = lp.x;
   float fy = lp.y;
   int st = int(style + 0.5);
+  vec3 inkCol = vec3(0.06, 0.06, 0.07);
   float ink = 0.0;
 
   if (st == 5) {
     // Robot visor + LED mouth grid
-    if (abs(fx) < 0.27 && abs(fy - 0.09) < 0.075) return 1.0;
+    if (abs(fx) < 0.27 && abs(fy - 0.09) < 0.075) return vec4(inkCol, 1.0);
     if (abs(fx) < 0.18 && abs(fy + 0.13) < 0.035) {
       float bars = step(0.35, fract((fx + 0.2) * 14.0));
-      return bars;
+      return vec4(inkCol, bars);
     }
-    return 0.0;
+    return vec4(0.0);
+  }
+
+  if (st == 10) {
+    // Scarred Focus: intense half-lidded eyes, firm angled brows, serious mouth, crimson diagonal eye scar
+    float ex = abs(fx) - 0.145;
+    float ey = fy - 0.085;
+    float eyeDist = length(vec2(ex * 1.40, ey * 1.15));
+    float lidY = 0.118 + ex * 0.22;
+    float lidMask = 1.0 - smoothstep(lidY - 0.008, lidY + 0.008, fy);
+    ink = max(ink, (1.0 - smoothstep(0.048, 0.064, eyeDist)) * lidMask);
+    if (abs(ex) < 0.072) ink = max(ink, 1.0 - smoothstep(0.011, 0.020, abs(fy - lidY)));
+
+    float browY = fy - (0.132 + abs(fx) * 0.26);
+    if (abs(fx) > 0.055 && abs(fx) < 0.235) {
+      ink = max(ink, 1.0 - smoothstep(0.016, 0.024, abs(browY)));
+    }
+    if (abs(fx) < 0.11) {
+      ink = max(ink, 1.0 - smoothstep(0.014, 0.024, abs(fy + 0.115)));
+    }
+
+    vec2 p = vec2(fx, fy);
+    vec2 sa = vec2(0.07, 0.21);
+    vec2 sb = vec2(0.22, -0.05);
+    vec2 ab = sb - sa;
+    float t = clamp(dot(p - sa, ab) / dot(ab, ab), 0.0, 1.0);
+    float dMain = length(p - (sa + ab * t));
+    float wMain = mix(0.004, 0.019, sin(t * 3.14159));
+    float scar = 1.0 - smoothstep(wMain, wMain + 0.010, dMain);
+
+    vec2 perp = vec2(0.866, 0.500);
+    vec2 c1 = sa + ab * 0.28;
+    float k1 = clamp(dot(p - c1, perp), -0.032, 0.032);
+    scar = max(scar, 1.0 - smoothstep(0.006, 0.014, length(p - (c1 + perp * k1))));
+    vec2 c2 = sa + ab * 0.72;
+    float k2 = clamp(dot(p - c2, perp), -0.030, 0.030);
+    scar = max(scar, 1.0 - smoothstep(0.006, 0.014, length(p - (c2 + perp * k2))));
+
+    vec3 scarCol = vec3(0.78, 0.11, 0.12);
+    float a = scar + ink * (1.0 - scar);
+    vec3 rgb = a > 0.001 ? (scarCol * scar + inkCol * ink * (1.0 - scar)) / a : inkCol;
+    return vec4(rgb, a);
   }
 
   // Left & right eyes
@@ -164,7 +206,7 @@ float evalClassicFace(vec3 lp, float style) {
     float arcY = fy + 0.03 - (fx * fx) * 1.85;
     if (abs(fx) < 0.21) ink = max(ink, 1.0 - smoothstep(0.018, 0.030, abs(arcY + 0.12)));
   }
-  return ink;
+  return vec4(inkCol, ink);
 }
 
 vec3 evalTShirt(vec3 lp, vec3 ln, vec3 baseCol, int tid) {
@@ -255,6 +297,63 @@ vec3 evalTShirt(vec3 lp, vec3 ln, vec3 baseCol, int tid) {
       if (band == 3) return vec3(0.98, 0.82, 0.18);
       return vec3(0.90, 0.20, 0.16);
     }
+  } else if (tid == 11) {
+    // Crimson O-Yoroi samurai lamellar chestplate
+    if (abs(u) < 0.43 && abs(v) < 0.45) {
+      vec3 c = vec3(0.11, 0.10, 0.12);
+      vec3 gold = vec3(0.94, 0.76, 0.22);
+      vec3 crimson = vec3(0.68, 0.10, 0.11);
+      vec3 crimsonHi = vec3(0.84, 0.16, 0.15);
+
+      // 4 rows of crimson lamellar plates (kozane) with top highlights & vertical gold lacing (odoshi)
+      if (abs(u) < 0.39 && v >= -0.14 && v < 0.24) {
+        float rowFrac = fract((v + 0.14) / 0.095);
+        if (rowFrac >= 0.12) {
+          c = rowFrac > 0.80 ? crimsonHi : crimson;
+          float laceX = fract((u + 0.39) * 9.0);
+          if (laceX < 0.18) c = gold;
+        }
+      }
+
+      // Lower armor skirt (kusazuri) below obi with center split
+      if (abs(u) < 0.39 && abs(u) > 0.025 && v >= -0.42 && v < -0.24) {
+        float skFrac = fract((v + 0.42) / 0.09);
+        if (skFrac >= 0.14) {
+          c = skFrac > 0.80 ? crimsonHi : crimson;
+          float laceX = fract((u + 0.39) * 9.0);
+          if (laceX < 0.18) c = gold;
+        }
+      }
+
+      // Golden V-collar (watagami) at top (v > 0.20)
+      if (v > 0.20) {
+        float vLine = 0.20 + abs(u) * 0.92;
+        if (abs(u) < 0.30) {
+          if (v > vLine + 0.045) c = vec3(0.36, 0.06, 0.07);
+          else if (abs(v - vLine) < 0.045) c = gold;
+        }
+        if (v > 0.34 && abs(u) > 0.24 && abs(u) < 0.40) {
+          c = (v > 0.37 && v < 0.42 && abs(u) > 0.27 && abs(u) < 0.37) ? crimson : gold;
+        }
+      }
+
+      // Dark obi waist sash with gold trim and center clasp
+      if (v >= -0.24 && v <= -0.14) {
+        c = vec3(0.07, 0.07, 0.09);
+        if (v > -0.158 || v < -0.222) c = gold;
+        if (abs(u) < 0.065 && abs(v + 0.19) < 0.032) c = gold;
+        if (abs(u) < 0.025 && abs(v + 0.19) < 0.015) c = crimsonHi;
+      }
+
+      // Crisp circular gold/crimson chest medallion (mon) at (0, 0.08)
+      float rMon = length(vec2(u, v - 0.08));
+      if (rMon < 0.115) c = vec3(0.08, 0.07, 0.09);
+      if (rMon < 0.102) c = gold;
+      if (rMon < 0.068) c = vec3(0.84, 0.14, 0.14);
+      if (rMon < 0.026) c = vec3(0.98, 0.84, 0.32);
+
+      return c;
+    }
   }
   return baseCol;
 }
@@ -304,9 +403,9 @@ void main() {
     emissive = 0.72;
     specStr = 0.55;
   } else if (matType == 3) {
-    float ink = evalClassicFace(vLocalPos, vParams.y);
-    baseCol = mix(baseCol, vec3(0.06, 0.06, 0.07), ink);
-    specStr = 0.40 * (1.0 - ink * 0.8);
+    vec4 face = evalClassicFace(vLocalPos, vParams.y);
+    baseCol = mix(baseCol, face.rgb, face.a);
+    specStr = 0.40 * (1.0 - face.a * 0.8);
   } else if (matType == 4) {
     float lx = (vLocalPos.x + 0.5) * sc.x;
     float ly = (vLocalPos.y + 0.5) * sc.y;

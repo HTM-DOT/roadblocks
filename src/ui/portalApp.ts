@@ -1710,7 +1710,7 @@ export class BloxPortalApp {
         return `<div class="rbx-subpanel p-2.5 flex flex-col justify-between gap-1.5 ${active ? 'border-2 border-[#196ec7] bg-[#eef5ff]' : ''}">
           <div><div class="text-xs font-extrabold">${esc(f.name)}</div><div class="text-[11px] text-[#556375]">${esc(f.desc)}</div></div>
           ${owned ? `<button data-wear-face="${f.id}" class="${active ? 'rbx-btn-grey' : 'rbx-btn-blue'} py-1 rounded text-xs">${active ? 'Wearing' : 'Wear'}</button>`
-                  : `<button data-shop-item="face:${f.id}" class="rbx-btn-play py-1 rounded text-xs">Shop (${formatItemPrice(f)})</button>`}
+                  : `<button data-shop-item="face:${f.id}" class="rbx-btn-play py-1 rounded text-xs">${f.bundleOnly ? 'Bundle Only' : `Shop (${formatItemPrice(f)})`}</button>`}
         </div>`;
       }).join('')}</div>`;
       body.querySelectorAll<HTMLButtonElement>('[data-wear-face]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), face: Number(b.dataset.wearFace) }); this.renderAvatarTabBody(applyAvatar); }));
@@ -1725,7 +1725,7 @@ export class BloxPortalApp {
             <div class="min-w-0"><div class="text-xs font-extrabold truncate">${esc(h.name)}</div><div class="text-rb-sm text-[#556375] line-clamp-2 leading-snug" title="${esc(h.desc)}">${esc(h.desc)}</div></div>
           </div>
           ${owned ? `<button data-wear-hat="${h.id}" class="${active ? 'rbx-btn-grey' : 'rbx-btn-blue'} px-2.5 py-1 rounded text-xs shrink-0">${active ? 'Wearing' : 'Wear'}</button>`
-                  : `<button data-shop-item="hat:${h.id}" class="rbx-btn-play px-2.5 py-1 rounded text-xs shrink-0">${hatPriceLabel(h)}</button>`}
+                  : `<button data-shop-item="hat:${h.id}" class="rbx-btn-play px-2.5 py-1 rounded text-xs shrink-0">${h.bundleOnly ? 'Bundle Only' : hatPriceLabel(h)}</button>`}
         </div>`;
       }).join('')}</div>`;
       body.querySelectorAll<HTMLButtonElement>('[data-wear-hat]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), hat: Number(b.dataset.wearHat) }); this.renderAvatarTabBody(applyAvatar); }));
@@ -1754,7 +1754,7 @@ export class BloxPortalApp {
               return `<div class="rbx-subpanel p-2.5 flex flex-col justify-between gap-1.5 ${active ? 'border-2 border-[#196ec7] bg-[#eef5ff]' : ''}">
                 <div class="text-xs font-extrabold">${esc(t.name)}</div>
                 ${owned ? `<button data-wear-tsh="${t.id}" class="${active ? 'rbx-btn-grey' : 'rbx-btn-blue'} py-1 rounded text-xs">${active ? 'Wearing' : 'Wear'}</button>`
-                        : `<button data-shop-item="tshirt:${t.id}" class="rbx-btn-play py-1 rounded text-xs">${formatItemPrice(t)}</button>`}
+                        : `<button data-shop-item="tshirt:${t.id}" class="rbx-btn-play py-1 rounded text-xs">${t.bundleOnly ? 'Bundle Only' : formatItemPrice(t)}</button>`}
               </div>`;
             }).join('')}
           </div>

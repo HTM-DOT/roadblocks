@@ -1120,21 +1120,25 @@ export class PlatformClient {
       if (kind === 'hat') {
         const d = HAT_DEFS.find((x) => x.id === Number(itemId));
         if (!d) throw new Error('Item not found');
+        if (d.bundleOnly) throw new Error('This item is only sold as part of a bundle.');
         alreadyOwned = store.isHatUnlocked(d.id);
         currency = d.currency; price = d.price;
       } else if (kind === 'face') {
         const d = FACE_DEFS.find((x) => x.id === Number(itemId));
         if (!d) throw new Error('Item not found');
+        if (d.bundleOnly) throw new Error('This item is only sold as part of a bundle.');
         alreadyOwned = store.isFaceUnlocked(d.id);
         currency = d.currency; price = d.price;
       } else if (kind === 'tshirt') {
         const d = TSHIRT_DEFS.find((x) => x.id === Number(itemId));
         if (!d) throw new Error('Item not found');
+        if (d.bundleOnly) throw new Error('This item is exclusive to its bundle and cannot be purchased separately.');
         alreadyOwned = store.isTShirtUnlocked(d.id);
         currency = d.currency; price = d.price;
       } else if (kind === 'bundle') {
         const d = BUNDLE_DEFS.find((x) => x.id === String(itemId));
         if (!d) throw new Error('Bundle not found');
+        alreadyOwned = store.isHatUnlocked(d.hatId) && store.isFaceUnlocked(d.faceId) && store.isTShirtUnlocked(d.tshirtId);
         currency = d.currency; price = d.price;
       }
       if (!alreadyOwned && currency !== 'free' && price > 0) {
@@ -1422,9 +1426,10 @@ export class PlatformClient {
         p.title.toLowerCase().includes(low) || p.genre.toLowerCase().includes(low)
       ).map((p) => ({ id: p.id, title: p.title, creatorName: p.creatorName, genre: p.genre, isOfficial: false }));
       const catalog = [
-        ...HAT_DEFS.filter((h) => h.id > 0 && h.name.toLowerCase().includes(low)).map((h) => ({ key: `hat:${h.id}`, name: h.name, kind: 'Hat', price: h.price, currency: h.currency, priceLabel: formatItemPrice(h) })),
-        ...FACE_DEFS.filter((fa) => fa.name.toLowerCase().includes(low)).map((fa) => ({ key: `face:${fa.id}`, name: fa.name, kind: 'Face', price: fa.price, currency: fa.currency, priceLabel: formatItemPrice(fa) })),
-        ...TSHIRT_DEFS.filter((t) => t.id > 0 && t.name.toLowerCase().includes(low)).map((t) => ({ key: `tshirt:${t.id}`, name: t.name, kind: 'T-Shirt', price: t.price, currency: t.currency, priceLabel: formatItemPrice(t) })),
+        ...BUNDLE_DEFS.filter((b) => b.name.toLowerCase().includes(low) || b.id.toLowerCase().includes(low)).map((b) => ({ key: `bundle:${b.id}`, name: b.name, kind: 'Bundle', price: b.price, currency: b.currency, priceLabel: formatItemPrice(b) })),
+        ...HAT_DEFS.filter((h) => h.id > 0 && h.name.toLowerCase().includes(low)).map((h) => ({ key: `hat:${h.id}`, name: h.name, kind: 'Hat', price: h.price, currency: h.currency, priceLabel: h.bundleOnly ? 'Bundle Only' : formatItemPrice(h) })),
+        ...FACE_DEFS.filter((fa) => fa.name.toLowerCase().includes(low)).map((fa) => ({ key: `face:${fa.id}`, name: fa.name, kind: 'Face', price: fa.price, currency: fa.currency, priceLabel: fa.bundleOnly ? 'Bundle Only' : formatItemPrice(fa) })),
+        ...TSHIRT_DEFS.filter((t) => t.id > 0 && t.name.toLowerCase().includes(low)).map((t) => ({ key: `tshirt:${t.id}`, name: t.name, kind: 'T-Shirt', price: t.price, currency: t.currency, priceLabel: t.bundleOnly ? 'Bundle Only' : formatItemPrice(t) })),
         ...this.offlineTShirts.filter((c) => c.name.toLowerCase().includes(low)).map((c) => ({ key: `custom-tshirt:${c.id}`, name: c.name, kind: 'Local T-Shirt', price: c.priceTix, currency: c.priceTix === 0 ? 'free' : 'tix', priceLabel: c.priceTix === 0 ? 'Free' : `${c.priceTix} Tix` })),
       ].slice(0, 8);
       return { places: [...offPlaces, ...localPlaces].slice(0, 8), users: [], catalog };

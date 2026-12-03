@@ -59,6 +59,12 @@ export const formatItemPrice = (def: PricedItemDef): string => {
 export interface FaceDef extends PricedItemDef {
   id: number;
   name: string;
+  /** Hours from initial server boot until this item becomes Limited (off-sale & tradable). */
+  limitedScheduleHours?: number;
+  /** Fixed serial stock for items born as Limited-U. */
+  limitedUStock?: number;
+  /** If set, item can only be purchased primarily through the referenced bundle ID. */
+  bundleOnly?: string;
   creator: 'Jemni';
   desc: string;
   featured?: boolean;
@@ -75,6 +81,7 @@ export const FACE_DEFS: readonly FaceDef[] = [
   { id: 7, name: 'Cat Smirk :3',   currency: 'tix',  price: 20, creator: 'Jemni', desc: 'Playful :3 smirk.' },
   { id: 8, name: 'Starry Eyes',    currency: 'bux',  price: 4,  creator: 'Jemni', desc: 'Bright starry expression.', featured: true },
   { id: 9, name: 'Cool Brows',     currency: 'tix',  price: 25, creator: 'Jemni', desc: 'Confident raised brow look.' },
+  { id: 10, name: 'Scarred Focus', currency: 'bux',  price: 250, limitedUStock: 100, bundleOnly: 'bundle-samurai', creator: 'Jemni', desc: 'LIMITED-U (Bundle Only). Focused battle gaze marked by a diagonal crimson scar.', featured: true },
 ];
 
 export interface HatDef extends PricedItemDef {
@@ -85,6 +92,8 @@ export interface HatDef extends PricedItemDef {
   limitedScheduleHours?: number;
   /** Fixed serial stock for items born as Limited-U. */
   limitedUStock?: number;
+  /** If set, item can only be purchased primarily through the referenced bundle ID. */
+  bundleOnly?: string;
   creator: 'Klautthe';
   desc: string;
   previewHex: string;
@@ -108,6 +117,7 @@ export const HAT_DEFS: readonly HatDef[] = [
   { id: 13, name: 'Studio Headphones',  currency: 'tix',  price: 45,   creator: 'Klautthe', desc: 'Padded arched headband, silver sliders and red cups with a glowing logo.',                previewHex: '#cc2419' },
   { id: 14, name: 'Neon Visor',         currency: 'bux',  price: 8,    creator: 'Klautthe', desc: 'Wraparound cyan visor with magenta emitters and a sweeping scanline.',   previewHex: '#10d8f5', featured: true },
   { id: 15, name: 'Ice Crown',          currency: 'bux',  price: 1000, limitedUStock: 25, creator: 'Klautthe', desc: 'LIMITED-U. A jagged crown of living glacier ice that constantly sheds glittering frost particles.', previewHex: '#9fd8ff', featured: true },
+  { id: 16, name: 'Crimson Kabuto',     currency: 'bux',  price: 250,  limitedUStock: 100, bundleOnly: 'bundle-samurai', creator: 'Klautthe', desc: 'LIMITED-U (Bundle Only). Black and crimson lacquered samurai kabuto with golden kuwagata horns and layered shikoro neck guard.', previewHex: '#971717', featured: true },
 ];
 
 /** Shop label for a hat: Free, Tix, or R$. */
@@ -116,6 +126,8 @@ export const hatPriceLabel = (h: HatDef): string => formatItemPrice(h);
 export interface TShirtDef extends PricedItemDef {
   id: number;
   name: string;
+  /** If set, item can only be purchased primarily through the referenced bundle ID. */
+  bundleOnly?: string;
   creator: 'Klautthe';
   desc: string;
   previewHex: string;
@@ -134,11 +146,14 @@ export const TSHIRT_DEFS: readonly TShirtDef[] = [
   { id: 8,  name: 'Lightning Bolt',  currency: 'tix',  price: 20, creator: 'Klautthe', desc: 'High-voltage yellow bolt.',      previewHex: '#f59e0b', featured: true },
   { id: 9,  name: 'Skull Cross',     currency: 'tix',  price: 25, creator: 'Klautthe', desc: 'Pirate skull emblem.',           previewHex: '#1f2937' },
   { id: 10, name: 'Rainbow Stripes', currency: 'tix',  price: 30, creator: 'Klautthe', desc: 'Vibrant 5-band color stripes.',  previewHex: '#ec4899' },
+  { id: 11, name: 'Crimson O-Yoroi', currency: 'bux',  price: 250, bundleOnly: 'bundle-samurai', creator: 'Klautthe', desc: 'Bundle Exclusive. Crimson lamellar samurai armor plates with gold lacing and chest crest.', previewHex: '#971717', featured: true },
 ];
 
 export interface BundleDef extends PricedItemDef {
   id: string;
   name: string;
+  /** Fixed serial stock for bundles born as Limited-U. */
+  limitedUStock?: number;
   creator: 'Klautthe';
   desc: string;
   hatId: number;
@@ -188,6 +203,17 @@ export const BUNDLE_DEFS: readonly BundleDef[] = [
     hatId: 14, faceId: 5, tshirtId: 8,
     colors: { head: 10, torso: 6, leftArm: 11, rightArm: 11, leftLeg: 12, rightLeg: 12 },
   },
+  {
+    id: 'bundle-samurai',
+    name: 'Crimson Shogun Bundle',
+    currency: 'bux',
+    price: 250,
+    limitedUStock: 100,
+    creator: 'Klautthe',
+    desc: 'LIMITED-U (100 copies). Includes Crimson Kabuto, Scarred Focus face (both tradable & resellable with matching serials), and exclusive Crimson O-Yoroi armor.',
+    hatId: 16, faceId: 10, tshirtId: 11,
+    colors: { head: 0, torso: 23, leftArm: 13, rightArm: 13, leftLeg: 12, rightLeg: 12 },
+  },
 ];
 
 export interface OfficialItemRef extends PricedItemDef {
@@ -198,6 +224,7 @@ export interface OfficialItemRef extends PricedItemDef {
   badgeReq?: string;
   limitedScheduleHours?: number;
   limitedUStock?: number;
+  bundleOnly?: string;
 }
 
 export function getOfficialItemDef(itemKey: string): OfficialItemRef | null {
@@ -207,17 +234,17 @@ export function getOfficialItemDef(itemKey: string): OfficialItemRef | null {
   if (kind === 'hat') {
     const h = HAT_DEFS.find((x) => x.id === id);
     if (!h) return null;
-    return { kind: 'hat', id: h.id, itemKey, name: h.name, currency: h.currency, price: h.price, badgeReq: h.badgeReq, limitedScheduleHours: h.limitedScheduleHours, limitedUStock: h.limitedUStock };
+    return { kind: 'hat', id: h.id, itemKey, name: h.name, currency: h.currency, price: h.price, badgeReq: h.badgeReq, limitedScheduleHours: h.limitedScheduleHours, limitedUStock: h.limitedUStock, bundleOnly: h.bundleOnly };
   }
   if (kind === 'face') {
     const f = FACE_DEFS.find((x) => x.id === id);
     if (!f) return null;
-    return { kind: 'face', id: f.id, itemKey, name: f.name, currency: f.currency, price: f.price };
+    return { kind: 'face', id: f.id, itemKey, name: f.name, currency: f.currency, price: f.price, limitedScheduleHours: f.limitedScheduleHours, limitedUStock: f.limitedUStock, bundleOnly: f.bundleOnly };
   }
   if (kind === 'tshirt') {
     const t = TSHIRT_DEFS.find((x) => x.id === id);
     if (!t) return null;
-    return { kind: 'tshirt', id: t.id, itemKey, name: t.name, currency: t.currency, price: t.price };
+    return { kind: 'tshirt', id: t.id, itemKey, name: t.name, currency: t.currency, price: t.price, bundleOnly: t.bundleOnly };
   }
   return null;
 }

@@ -933,11 +933,11 @@ export async function startServer(
         );
         hub.notifyUser(r.creatorPayout.creatorId, n);
       }
-      return { ok: true as const, user: sanitizeUserForSelf(user, repo), instance: r.instance };
+      return { ok: true as const, user: sanitizeUserForSelf(user, repo), instance: r.instance, instances: r.instances };
     });
 
     if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
-    res.json({ ok: true, user: out.user, instance: out.instance });
+    res.json({ ok: true, user: out.user, instance: out.instance, instances: out.instances });
   });
 
   app.post('/api/catalog/resale', rateLimit('economy', 30, 60_000), async (req, res) => {
@@ -1343,9 +1343,10 @@ export async function startServer(
       .map((u) => toPublicSummary(u, repo, hub));
 
     const catalog = [
-      ...HAT_DEFS.filter((h) => h.id > 0 && h.name.toLowerCase().includes(q)).map((h) => ({ key: `hat:${h.id}`, name: h.name, kind: 'Hat', price: h.price, currency: h.currency, priceLabel: formatItemPrice(h) })),
-      ...FACE_DEFS.filter((fa) => fa.name.toLowerCase().includes(q)).map((fa) => ({ key: `face:${fa.id}`, name: fa.name, kind: 'Face', price: fa.price, currency: fa.currency, priceLabel: formatItemPrice(fa) })),
-      ...TSHIRT_DEFS.filter((t) => t.id > 0 && t.name.toLowerCase().includes(q)).map((t) => ({ key: `tshirt:${t.id}`, name: t.name, kind: 'T-Shirt', price: t.price, currency: t.currency, priceLabel: formatItemPrice(t) })),
+      ...BUNDLE_DEFS.filter((b) => b.name.toLowerCase().includes(q) || b.id.toLowerCase().includes(q)).map((b) => ({ key: `bundle:${b.id}`, name: b.name, kind: 'Bundle', price: b.price, currency: b.currency, priceLabel: formatItemPrice(b) })),
+      ...HAT_DEFS.filter((h) => h.id > 0 && h.name.toLowerCase().includes(q)).map((h) => ({ key: `hat:${h.id}`, name: h.name, kind: 'Hat', price: h.price, currency: h.currency, priceLabel: h.bundleOnly ? 'Bundle Only' : formatItemPrice(h) })),
+      ...FACE_DEFS.filter((fa) => fa.name.toLowerCase().includes(q)).map((fa) => ({ key: `face:${fa.id}`, name: fa.name, kind: 'Face', price: fa.price, currency: fa.currency, priceLabel: fa.bundleOnly ? 'Bundle Only' : formatItemPrice(fa) })),
+      ...TSHIRT_DEFS.filter((t) => t.id > 0 && t.name.toLowerCase().includes(q)).map((t) => ({ key: `tshirt:${t.id}`, name: t.name, kind: 'T-Shirt', price: t.price, currency: t.currency, priceLabel: t.bundleOnly ? 'Bundle Only' : formatItemPrice(t) })),
       ...Object.values(repo.state.customCatalog)
         .filter((c) => c.name.toLowerCase().includes(q) || c.creatorName.toLowerCase().includes(q))
         .map((c) => ({ key: `custom-tshirt:${c.id}`, name: c.name, kind: 'Custom T-Shirt', price: c.priceTix, currency: c.priceTix === 0 ? 'free' : 'tix', priceLabel: c.priceTix === 0 ? 'Free' : `${c.priceTix} Tix` })),
