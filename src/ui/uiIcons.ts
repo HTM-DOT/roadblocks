@@ -6,20 +6,20 @@
 // a visible icon that references it.
 let seq = 0;
 
-type Stops = [offset: number, color: string][];
-const stops = (s: Stops) => s.map(([o, c]) => `<stop offset="${o}" stop-color="${c}"/>`).join('');
-const radial = (id: string, s: Stops, cx = 0.38, cy = 0.3, r = 0.8) =>
+export type Stops = [offset: number, color: string][];
+export const stops = (s: Stops) => s.map(([o, c]) => `<stop offset="${o}" stop-color="${c}"/>`).join('');
+export const radial = (id: string, s: Stops, cx = 0.38, cy = 0.3, r = 0.8) =>
   `<radialGradient id="${id}" cx="${cx}" cy="${cy}" r="${r}">${stops(s)}</radialGradient>`;
-const linear = (id: string, s: Stops) =>
+export const linear = (id: string, s: Stops) =>
   `<linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1">${stops(s)}</linearGradient>`;
-const line = (c: string, w = 1.1) => `stroke="${c}" stroke-width="${w}" stroke-linejoin="round" stroke-linecap="round"`;
+export const line = (c: string, w = 1.1) => `stroke="${c}" stroke-width="${w}" stroke-linejoin="round" stroke-linecap="round"`;
 // White gloss shape: fades from bright white to clear, top to bottom.
-const gloss = (id: string, d: string) =>
+export const gloss = (id: string, d: string) =>
   `<linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".95"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient><path d="${d}" fill="url(#${id})"/>`;
 
-const GOLD: Stops = [[0, '#fff7b0'], [0.45, '#ffd426'], [1, '#e08a00']];
-const GOLD_LINE = '#8a5200';
-const SKIN: Stops = [[0, '#ffe9a8'], [0.5, '#ffc94a'], [1, '#e0951c']];
+export const GOLD: Stops = [[0, '#fff7b0'], [0.45, '#ffd426'], [1, '#e08a00']];
+export const GOLD_LINE = '#8a5200';
+export const SKIN: Stops = [[0, '#ffe9a8'], [0.5, '#ffc94a'], [1, '#e0951c']];
 
 const thumb = (p: string) =>
   `<defs>${linear(p + 'c', [[0, '#7fc0ff'], [1, '#1f63c4']])}${radial(p + 'h', SKIN, 0.4, 0.3, 0.85)}</defs>` +
@@ -28,7 +28,7 @@ const thumb = (p: string) =>
   `<path d="M11.8 11.2h5M11.6 13.6h4.6" fill="none" ${line('#b06a10', 0.8)}/>` +
   gloss(p + 'g', 'M7.4 9.6l2.6-4.4c.4-.6 1-.5 1 .1l-.4 3.4z');
 
-const ICONS: Record<UiIconName, (p: string) => string> = {
+export const ICONS: Record<UiIconName, (p: string) => string> = {
   menu: (p) =>
     `<defs>${linear(p + 'b', [[0, '#ffffff'], [1, '#cfe0f2']])}</defs>` +
     [3.6, 8.6, 13.6].map((y) => `<rect x="2.8" y="${y}" width="14.4" height="2.9" rx="1.45" fill="url(#${p}b)" ${line('#0b3d72', 0.9)}/>`).join(''),
@@ -134,7 +134,12 @@ export type UiIconName =
   | 'play' | 'star' | 'sparkle' | 'close' | 'stop' | 'check' | 'caret'
   | 'sword' | 'rocket' | 'slingshot' | 'bomb' | 'snowball';
 
+/** Unique gradient-id prefix for one inline <svg>; shared by every icon registry. */
+export function nextIconPrefix(): string {
+  return `rbi${++seq}`;
+}
+
 /** Inline SVG icon; decorative (aria-hidden) — give the parent button its own label. */
 export function uiIcon(name: UiIconName, cls = 'w-4 h-4'): string {
-  return `<svg viewBox="0 0 20 20" class="rb-icon ${cls}" aria-hidden="true" focusable="false">${ICONS[name](`rbi${++seq}`)}</svg>`;
+  return `<svg viewBox="0 0 20 20" class="rb-icon ${cls}" aria-hidden="true" focusable="false">${ICONS[name](nextIconPrefix())}</svg>`;
 }
