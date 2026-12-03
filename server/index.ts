@@ -131,7 +131,6 @@ export async function startServer(
 
   const defaultAllowedOrigins = new Set<string>([
     'https://htm-dot.github.io',
-    'https://br-little-butterfly-bc9r41rt-roadblocks.compute.c-16.us-east-1.aws.neon.tech',
   ]);
   for (const o of (process.env.ALLOWED_ORIGINS || '').split(',')) {
     const clean = o.trim().toLowerCase().replace(/\/$/, '');
@@ -145,6 +144,7 @@ export async function startServer(
       const h = u.hostname.toLowerCase();
       if (defaultAllowedOrigins.has(u.origin.toLowerCase())) return true;
       if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return true;
+      if (h.endsWith('.trycloudflare.com')) return true;
       return false;
     } catch {
       return false;

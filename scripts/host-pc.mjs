@@ -1,0 +1,222 @@
+// Roadblocks Self-Hosted PC Launcher (Local Node Server + Cloudflare Tunnel + GitHub Discovery).
+// Named Tunnel (optional fixed domain): set CLOUDFLARED_TUNNEL_TOKEN=<token> and ROADBLOCKS_PUBLIC_URL=https://api.yourdomain.com
+// before running `npm run host:pc`. Default mode uses a free Quick Tunnel (no account or credit card required).
+
+import { spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+
+const ROOT = process.cwd();
+const PORT = Number(process.env.PORT || 3000);
+const DATA_FILE = path.join(ROOT, 'data', 'roadblocks.json');
+const BACKUP_DIR = path.join(ROOT, 'data', 'backups');
+const MAX_BACKUPS = 10;
+const DISCOVERY_BRANCH = 'server-endpoint';
+
+function findCloudflared() {
+  const candidates = [
+    'cloudflared',
+    path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Links', 'cloudflared.exe'),
+    'C:\\Program Files (x86)\\cloudflared\\cloudflared.exe',
+    'C:\\Program Files\\cloudflared\\cloudflared.exe',
+  ];
+  for (const bin of candidates) {
+    if (!bin) continue;
+    const probe = spawnSync(bin, ['--version'], { encoding: 'utf8', windowsHide: true });
+    if (probe.status === 0) return bin;
+  }
+  return null;
+}
+
+function backupDatabase() {
+  if (!fs.existsSync(DATA_FILE)) return;
+  try {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const dest = path.join(BACKUP_DIR, `roadblocks-${stamp}.json`);
+    fs.copyFileSync(DATA_FILE, dest);
+    const files = fs
+      .readdirSync(BACKUP_DIR)
+      .filter((f) => f.startsWith('roadblocks-') && f.endsWith('.json'))
+      .sort();
+    while (files.length > MAX_BACKUPS) {
+      const old = files.shift();
+      if (old) fs.unlinkSync(path.join(BACKUP_DIR, old));
+    }
+    console.log(`[host-pc] Backup saved: data/backups/${path.basename(dest)}`);
+  } catch (err) {
+    console.warn('[host-pc] Backup warning:', err instanceof Error ? err.message : String(err));
+  }
+}
+
+function runGit(args, input) {
+  const res = spawnSync('git', args, {
+    cwd: ROOT,
+    input,
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  if (res.status !== 0) {
+    throw new Error(`git ${args.join(' ')} failed: ${(res.stderr || res.stdout || '').trim()}`);
+  }
+  return (res.stdout || '').trim();
+}
+
+function publishDiscoveryEndpoint(publicUrl) {
+  const payload = JSON.stringify({ url: publicUrl, updatedAt: new Date().toISOString() }, null, 2) + '\n';
+  const blobOid = runGit(['hash-object', '-w', '--stdin'], payload);
+  const treeOid = runGit(['mktree'], `100644 blob ${blobOid}\tserver.json\n`);
+  const commitOid = runGit(['commit-tree', treeOid, '-m', `chore: update server endpoint (${publicUrl})`]);
+  runGit(['push', '--force', 'origin', `${commitOid}:refs/heads/${DISCOVERY_BRANCH}`]);
+  console.log(`[host-pc] Published endpoint to origin/${DISCOVERY_BRANCH} (server.json)`);
+}
+
+async function waitForHealth(url, attempts = 25, delayMs = 1000) {
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const res = await fetch(`${url}/api/health`, { signal: AbortSignal.timeout(4000) });
+      if (res.ok) {
+        const json = await res.json();
+        if (json && json.ok) return json;
+      }
+    } catch {
+      // retry while starting or propagating DNS
+    }
+    await new Promise((r) => setTimeout(r, delayMs));
+  }
+  return null;
+}
+
+async function main() {
+  const cloudflaredBin = findCloudflared();
+  if (!cloudflaredBin) {
+    console.error('[host-pc] cloudflared not found. Install it with:');
+    console.error('  winget install --id Cloudflare.cloudflared -e');
+    process.exit(1);
+  }
+
+  console.log('[host-pc] Building server...');
+  const buildRes = spawnSync('npm run build:server', {
+    cwd: ROOT,
+    stdio: 'inherit',
+    shell: true,
+  });
+  if (buildRes.status !== 0) {
+    console.error('[host-pc] Server build failed.');
+    process.exit(buildRes.status || 1);
+  }
+
+  backupDatabase();
+  const backupTimer = setInterval(backupDatabase, 30 * 60 * 1000);
+
+  const serverEnv = { ...process.env };
+  delete serverEnv.DATABASE_URL;
+  serverEnv.ROADBLOCKS_SINGLE_INSTANCE = '1';
+  serverEnv.TRUST_PROXY = '1';
+  serverEnv.PORT = String(PORT);
+
+  console.log(`[host-pc] Starting local Roadblocks server on http://127.0.0.1:${PORT} (storage=local-file)...`);
+  const serverProc = spawn(process.execPath, [path.join(ROOT, 'dist-server', 'index.mjs')], {
+    cwd: ROOT,
+    env: serverEnv,
+    stdio: 'inherit',
+  });
+
+  let tunnelProc = null;
+  const shutdown = (code = 0) => {
+    clearInterval(backupTimer);
+    if (tunnelProc && !tunnelProc.killed) {
+      try { tunnelProc.kill(); } catch { /* ignore */ }
+    }
+    if (serverProc && !serverProc.killed) {
+      try { serverProc.kill(); } catch { /* ignore */ }
+    }
+    process.exit(code);
+  };
+  process.on('SIGINT', () => shutdown(0));
+  process.on('SIGTERM', () => shutdown(0));
+  serverProc.on('exit', (code) => {
+    if (code && code !== 0) {
+      console.error(`[host-pc] Local server exited with code ${code}`);
+      shutdown(code);
+    }
+  });
+
+  const localHealth = await waitForHealth(`http://127.0.0.1:${PORT}`, 20, 500);
+  if (!localHealth) {
+    console.error('[host-pc] Local server did not become healthy in time.');
+    shutdown(1);
+    return;
+  }
+  console.log(
+    `[host-pc] Local server healthy: storage=${localHealth.storage} users=${localHealth.users} places=${localHealth.communityPlaces}`
+  );
+
+  const namedToken = process.env.CLOUDFLARED_TUNNEL_TOKEN?.trim();
+  const namedPublicUrl = process.env.ROADBLOCKS_PUBLIC_URL?.trim().replace(/\/$/, '');
+  const cfArgs = namedToken
+    ? ['tunnel', '--no-autoupdate', 'run', '--token', namedToken]
+    : ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${PORT}`];
+
+  console.log(
+    namedToken
+      ? '[host-pc] Opening Named Cloudflare Tunnel...'
+      : '[host-pc] Opening free Cloudflare Quick Tunnel...'
+  );
+
+  tunnelProc = spawn(cloudflaredBin, cfArgs, {
+    cwd: ROOT,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+
+  let publishedUrl = '';
+  const onTunnelReady = async (url) => {
+    if (publishedUrl) return;
+    publishedUrl = url;
+    console.log(`[host-pc] Tunnel URL detected: ${url}`);
+    console.log('[host-pc] Waiting for public HTTPS tunnel health check...');
+    const remoteHealth = await waitForHealth(url, 30, 1000);
+    if (!remoteHealth) {
+      console.warn('[host-pc] Warning: public health check timed out, publishing anyway...');
+    }
+    try {
+      publishDiscoveryEndpoint(url);
+    } catch (err) {
+      console.error('[host-pc] Failed to publish discovery endpoint:', err instanceof Error ? err.message : String(err));
+    }
+    console.log('');
+    console.log('============================================================');
+    console.log('  ROADBLOCKS PC SERVER ONLINE');
+    console.log(`  Public URL : ${url}`);
+    console.log(`  Health     : ${remoteHealth ? `OK (storage=${remoteHealth.storage}, users=${remoteHealth.users}, places=${remoteHealth.communityPlaces})` : 'Pending DNS propagation'}`);
+    console.log('  Site       : https://htm-dot.github.io/roadblocks/#/catalog');
+    console.log('  Press Ctrl+C to stop server and tunnel.');
+    console.log('============================================================');
+    console.log('');
+  };
+
+  if (namedToken && namedPublicUrl) {
+    setTimeout(() => { onTunnelReady(namedPublicUrl); }, 2500);
+  }
+
+  const urlRegex = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/i;
+  const handleCfOutput = (chunk) => {
+    const text = chunk.toString('utf8');
+    if (!publishedUrl) {
+      const m = urlRegex.exec(text);
+      if (m) onTunnelReady(m[0]);
+    }
+  };
+  tunnelProc.stdout.on('data', handleCfOutput);
+  tunnelProc.stderr.on('data', handleCfOutput);
+  tunnelProc.on('exit', (code) => {
+    console.error(`[host-pc] cloudflared exited with code ${code ?? 0}`);
+    shutdown(code || 0);
+  });
+}
+
+main().catch((err) => {
+  console.error('[host-pc] Fatal error:', err);
+  process.exit(1);
+});

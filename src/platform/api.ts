@@ -101,11 +101,28 @@ export interface FriendsData {
   outgoing: Array<{ requestId: string; user: UserPublicSummary }>;
 }
 
-const DEFAULT_CLOUD_SERVER_URL = 'https://br-little-butterfly-bc9r41rt-roadblocks.compute.c-16.us-east-1.aws.neon.tech';
+const DISCOVERY_RAW_URL = 'https://raw.githubusercontent.com/HTM-DOT/roadblocks/server-endpoint/server.json';
+const DISCOVERY_API_URL = 'https://api.github.com/repos/HTM-DOT/roadblocks/contents/server.json?ref=server-endpoint';
+const DISCOVERY_CACHE_MS = 60_000;
 
 function isStaticFrontendHost(hostname: string): boolean {
   const h = hostname.toLowerCase();
   return h.endsWith('.github.io') || h.endsWith('.hf.space') || h.endsWith('.pages.dev') || h.endsWith('.vercel.app');
+}
+
+function isEphemeralOrLegacyServerUrl(url: string): boolean {
+  const u = url.trim().toLowerCase();
+  if (!u) return true;
+  return u.includes('.trycloudflare.com') || u.includes('br-little-butterfly-bc9r41rt-roadblocks.compute');
+}
+
+export function parseDiscoveryPayload(data: unknown): string | null {
+  if (!data || typeof data !== 'object') return null;
+  const raw = (data as { url?: unknown }).url;
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim().replace(/\/$/, '');
+  if (!/^https?:\/\/[^/\s]+$/i.test(clean)) return null;
+  return clean;
 }
 
 const APP_MODE_KEY = 'roadblocks_app_mode_v1';
@@ -157,23 +174,33 @@ export class PlatformClient {
   private binaryHandler: BinaryHandler | null = null;
   private pendingBinaryFrames: ArrayBuffer[] = [];
   private roomEventHandler: RoomEventHandler | null = null;
+  private hasCustomServerUrl = false;
+  private discoveredCache: { url: string; fetchedAt: number } | null = null;
 
   constructor() {
     this.token = localStorage.getItem(ONLINE_TOKEN_KEY);
     this.guestName = getOrCreateDefaultPlayerName();
 
-    const savedUrl = localStorage.getItem(ONLINE_SERVER_URL_KEY);
-    if (savedUrl) {
-      this.serverUrl = savedUrl.replace(/\/$/, '');
+    const params = new URLSearchParams(window.location.search);
+    const qpServer = params.get('server')?.trim().replace(/\/$/, '');
+    const savedUrl = localStorage.getItem(ONLINE_SERVER_URL_KEY)?.trim().replace(/\/$/, '') || '';
+    if (qpServer && /^https?:\/\//i.test(qpServer)) {
+      this.serverUrl = qpServer;
+      this.hasCustomServerUrl = true;
+    } else if (savedUrl && !isEphemeralOrLegacyServerUrl(savedUrl)) {
+      this.serverUrl = savedUrl;
+      this.hasCustomServerUrl = true;
     } else if (isStaticFrontendHost(window.location.hostname)) {
-      this.serverUrl = DEFAULT_CLOUD_SERVER_URL;
+      this.serverUrl = '';
+      if (savedUrl) {
+        try { localStorage.removeItem(ONLINE_SERVER_URL_KEY); } catch { /* ignore */ }
+      }
     } else if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
       this.serverUrl = window.location.origin;
     } else {
-      this.serverUrl = DEFAULT_CLOUD_SERVER_URL;
+      this.serverUrl = '';
     }
 
-    const params = new URLSearchParams(window.location.search);
     const qpMode = params.get('mode');
     if (qpMode === 'online' || qpMode === 'offline') {
       this.appMode = qpMode;
@@ -315,8 +342,13 @@ export class PlatformClient {
   }
 
   public setServerUrl(url: string): void {
-    this.serverUrl = url.trim().replace(/\/$/, '');
-    try { localStorage.setItem(ONLINE_SERVER_URL_KEY, this.serverUrl); } catch { /* ignore */ }
+    const clean = url.trim().replace(/\/$/, '');
+    this.serverUrl = clean;
+    this.hasCustomServerUrl = Boolean(clean);
+    try {
+      if (clean) localStorage.setItem(ONLINE_SERVER_URL_KEY, clean);
+      else localStorage.removeItem(ONLINE_SERVER_URL_KEY);
+    } catch { /* ignore */ }
     if (this.appMode === 'online') {
       this.connect();
     }
@@ -326,8 +358,53 @@ export class PlatformClient {
     this.chooseMode('offline');
   }
 
+  private async fetchDiscoveryJson(url: string, headers?: Record<string, string>): Promise<string | null> {
+    const ctrl = new AbortController();
+    const timeout = window.setTimeout(() => ctrl.abort(), 4500);
+    try {
+      const res = await fetch(url, { cache: 'no-store', headers, signal: ctrl.signal });
+      if (!res.ok) return null;
+      return parseDiscoveryPayload(await res.json());
+    } catch {
+      return null;
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  }
+
+  private async resolveDiscoveredServerUrl(forceFresh = false): Promise<string | null> {
+    if (!forceFresh && this.discoveredCache && Date.now() - this.discoveredCache.fetchedAt < DISCOVERY_CACHE_MS) {
+      return this.discoveredCache.url;
+    }
+    const url = forceFresh
+      ? (await this.fetchDiscoveryJson(DISCOVERY_API_URL, { Accept: 'application/vnd.github.raw+json' }))
+        || (await this.fetchDiscoveryJson(`${DISCOVERY_RAW_URL}?t=${Date.now()}`))
+      : (await this.fetchDiscoveryJson(`${DISCOVERY_RAW_URL}?t=${Date.now()}`))
+        || (await this.fetchDiscoveryJson(DISCOVERY_API_URL, { Accept: 'application/vnd.github.raw+json' }));
+    if (url) {
+      this.discoveredCache = { url, fetchedAt: Date.now() };
+    }
+    return url;
+  }
+
+  private async probeHealth(baseUrl: string): Promise<boolean> {
+    if (!baseUrl) return false;
+    const ctrl = new AbortController();
+    const timeout = window.setTimeout(() => ctrl.abort(), 6000);
+    try {
+      const res = await fetch(`${baseUrl}/api/health`, { signal: ctrl.signal });
+      if (!res.ok) return false;
+      const data = (await res.json()) as { ok?: boolean };
+      return Boolean(data.ok);
+    } catch {
+      return false;
+    } finally {
+      window.clearTimeout(timeout);
+    }
+  }
+
   public async connect(): Promise<boolean> {
-    if (this.appMode !== 'online' || !this.serverUrl) {
+    if (this.appMode !== 'online') {
       this.mode = 'offline';
       this.emit();
       return false;
@@ -336,27 +413,35 @@ export class PlatformClient {
     this.lastConnectError = '';
     this.emit();
 
-    try {
-      const ctrl = new AbortController();
-      const timeout = window.setTimeout(() => ctrl.abort(), 3500);
-      const res = await fetch(`${this.serverUrl}/api/health`, { signal: ctrl.signal });
-      window.clearTimeout(timeout);
-      if (!res.ok) throw new Error('Server unavailable');
-      const data = (await res.json()) as { ok?: boolean };
-      if (!data.ok) throw new Error('Invalid health payload');
+    const useDiscovery = !this.hasCustomServerUrl && isStaticFrontendHost(window.location.hostname);
+    if (useDiscovery) {
+      const discovered = await this.resolveDiscoveredServerUrl(false);
+      if (discovered) this.serverUrl = discovered;
+    }
 
+    let healthy = await this.probeHealth(this.serverUrl);
+    if (!healthy && useDiscovery) {
+      // Bypass raw.githubusercontent.com CDN cache if the host PC just restarted with a new tunnel URL.
+      const fresh = await this.resolveDiscoveredServerUrl(true);
+      if (fresh && fresh !== this.serverUrl) {
+        this.serverUrl = fresh;
+        healthy = await this.probeHealth(this.serverUrl);
+      }
+    }
+
+    if (healthy) {
       this.mode = 'online';
       await this.hydrateOnlineState();
       this.openWebSocket();
       this.emit();
       return true;
-    } catch {
-      this.mode = 'offline';
-      this.lastConnectError = 'Could not reach Roadblocks Online server. Switch to Offline Sandbox or retry.';
-      this.closeWebSocket();
-      this.emit();
-      return false;
     }
+
+    this.mode = 'offline';
+    this.lastConnectError = 'Roadblocks Online server is currently offline (host PC unreachable). Retry later or switch to Offline Sandbox.';
+    this.closeWebSocket();
+    this.emit();
+    return false;
   }
 
   private async apiFetch<T>(path: string, opts: RequestInit = {}): Promise<T> {

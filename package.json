@@ -15,6 +15,7 @@
     "dev:server": "tsx server/index.ts",
     "build:inline": "node scripts/deploy-neon.mjs --no-deploy",
     "deploy:neon": "node scripts/deploy-neon.mjs",
+    "host:pc": "node scripts/host-pc.mjs",
     "test": "tsx --test src/engine/physics.test.ts src/engine/netcode.test.ts src/engine/physicsBackend.test.ts src/studio/sfxSynth.test.ts src/engine/audio/audio.test.ts"
   },
   "dependencies": {
