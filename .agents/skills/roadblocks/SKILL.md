@@ -31,10 +31,10 @@ Pick **every** lane that matches the request (combine Engineering + Design lanes
 | **Feature / multi-step engineering** | `brainstorming` → `writing-plans` (for multi-step) → `test-driven-development`; `documentation-lookup` (Context7) before using WebGPU, Rapier3D, React 19, Tailwind 4, or Neon APIs | Check blast radius with `change-impact` before touching shared contracts, schemas, auth, or netcode. |
 | **Bug fix / regression** | `systematic-debugging` | Grep every caller of any function touched; fix root cause once; add a regression check. |
 | **Engine / render / physics / netcode / audio** (`src/engine/`, Studio renderers) | `engine-perf-reviewer` subagent after edits | Zero per-frame allocations in `instanceBuilder.ts` and renderers; wire any new render batch into **both** `rendererWebGL2.ts` and `rendererWebGPU.ts` (including WebGPU shadow pass). Run `npm test`. |
-| **Backend / DB / Neon / API** (`server/`, Postgres) | `neon-postgres` / `neon-functions` / `Neon` MCP; `backend-patterns`; `change-impact` (schema/API); `security-review` (auth, user input, economy) | Never commit secrets, `.env*`, or `DATABASE_URL`. Neon CLI needs Node ≥ 20.19 (`C:\Program Files\nodejs\node.exe`). Run `npm run build` if server entrypoints/imports change. |
+| **Backend / Storage / API** (`server/`, `scripts/host-pc.mjs`) | `backend-patterns`; `change-impact` (schema/API); `security-review` (auth, user input, economy) | Never commit secrets, `.env*`, or `DATABASE_URL`. Prod runs locally via `scripts/host-pc.mjs` (local-file storage + Cloudflare Tunnel). Run `npm run build:server` if server entrypoints/imports change. |
 | **Code review / audit / refactor** | `ponytail-review` (diff) or `ponytail-audit` (repo) | Read connected callers/files, not only the diff. |
 | **Workspace customizations** (skills, rules, agents, hooks, MCP) | `agy-customizations` + `writing-skills` (for skills) | Mirror `.agents/` ↔ `.claude/` and keep `AGENTS.md` ↔ `CLAUDE.md` in sync. |
-| **Deploy / ship** *(only when user explicitly asks)* | `ship-neon` | Never deploy unprompted; never hand-edit `server/inline-html.ts`. |
+| **Deploy / ship** *(only when user explicitly asks)* | `ship` | Never deploy unprompted; pushes to `main` (GitHub Pages) and rebuilds/restarts `scripts/host-pc.mjs`. |
 
 ### Design Lanes
 | Design Type | Mandatory Skills / Agents / Tools | Guardrails & Visual QA |
