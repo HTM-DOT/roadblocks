@@ -23,6 +23,8 @@ import {
 import {
   WorldState,
   stepWorld,
+  NPC_ENEMY,
+  encodeNpcParam,
   MODE_DOOMSPIRE,
   MODE_DISASTER,
   MODE_SFOTH,
@@ -498,4 +500,23 @@ test('pSeatedBrick snapshot roundtrip preserves brick indices >= 32768 without I
   applySnapshotPacket(new DataView(snap.buffer, snap.byteOffset, snap.byteLength), client, 1);
 
   assert.equal(client.pSeatedBrick[0], 40_000, 'pSeatedBrick must use Uint16 on wire so indices 32768..65534 do not wrap negative');
+});
+
+test('snapshot replicates NPC pool (position, yaw, hp, mode)', () => {
+  const host = new WorldState();
+  host.pConnected[0] = 1;
+  loadMap(host, MODE_DOOMSPIRE);
+  const n = host.spawnNpc(10, 3, -6, encodeNpcParam(NPC_ENEMY, 200, 10, 12), 3);
+  host.nYaw[n] = 1.25;
+  host.nHp[n] = 100;
+  const pkt = encodeSnapshotPacket(host, 1);
+  const client = new WorldState();
+  loadMap(client, MODE_DOOMSPIRE);
+  applySnapshotPacket(new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength), client, 1);
+  assert.equal(client.npcCount, 1);
+  assert.equal(client.nMode[0], NPC_ENEMY);
+  assert.ok(Math.abs(client.nPosX[0] - 10) < 0.05 && Math.abs(client.nPosY[0] - 3) < 0.05 && Math.abs(client.nPosZ[0] + 6) < 0.05);
+  assert.ok(Math.abs(client.nYaw[0] - 1.25) < 0.01);
+  assert.ok(client.nHp[0] > 0, 'Alive NPC must replicate as alive');
+  assert.equal(client.nColor[0], 3, 'Torso color must replicate');
 });

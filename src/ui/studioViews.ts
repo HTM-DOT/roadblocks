@@ -20,6 +20,9 @@ import {
   BF_WATER,
   BF_SEAT,
   BF_CLICKABLE,
+  BF_NPC_SPAWN,
+  encodeNpcParam,
+  decodeNpcParam,
 } from '../engine/physics';
 import {
   RoadblocksStudioEngine,
@@ -637,8 +640,12 @@ export function mountBloxStudioView(
           <option value="0" ${b.mat === 0 ? 'selected' : ''}>Studded</option>
           <option value="1" ${b.mat === 1 ? 'selected' : ''}>Smooth</option>
           <option value="2" ${b.mat === 2 ? 'selected' : ''}>Neon</option>
-          <option value="3" ${b.mat === 3 ? 'selected' : ''}>Truss</option>
-          <option value="4" ${b.mat === 4 ? 'selected' : ''}>Spawn</option>
+          <option value="4" ${b.mat === 4 ? 'selected' : ''}>Truss</option>
+          <option value="5" ${b.mat === 5 ? 'selected' : ''}>Spawn</option>
+          <option value="7" ${b.mat === 7 ? 'selected' : ''}>Inlet</option>
+          <option value="8" ${b.mat === 8 ? 'selected' : ''}>Weld</option>
+          <option value="9" ${b.mat === 9 ? 'selected' : ''}>Glue</option>
+          <option value="10" ${b.mat === 10 ? 'selected' : ''}>Universal</option>
         </select>
         <select id="st-prop-shape" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5 text-rb-sm font-bold" title="Shape">
           <option value="0" ${(b.shape || 0) === 0 ? 'selected' : ''}>Box</option>
@@ -659,6 +666,20 @@ export function mountBloxStudioView(
           <input id="st-prop-seat" type="checkbox" ${b.flags & BF_SEAT ? 'checked' : ''} /> Seat
         </label>
       </div>
+      ${b.flags & BF_NPC_SPAWN ? (() => {
+        const npc = decodeNpcParam(b.param ?? 0);
+        const num = 'w-full bg-white border border-[#aeb7c4] rounded px-1 py-0.5 font-mono';
+        return `<div class="grid grid-cols-2 gap-1.5 text-[11px] font-bold text-[#354354]" title="Humanoid spawned here in play; torso uses this part's color">
+        <label class="flex flex-col gap-0.5">Behavior<select id="st-npc-mode" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5">
+          <option value="0" ${npc.mode === 0 ? 'selected' : ''}>Idle</option>
+          <option value="1" ${npc.mode === 1 ? 'selected' : ''}>Patrol</option>
+          <option value="2" ${npc.mode === 2 ? 'selected' : ''}>Enemy</option>
+        </select></label>
+        <label class="flex flex-col gap-0.5">HP<input id="st-npc-hp" type="number" min="25" max="800" step="25" value="${npc.hp}" class="${num}" /></label>
+        <label class="flex flex-col gap-0.5">Damage<input id="st-npc-dmg" type="number" min="0" max="155" step="5" value="${npc.damage}" class="${num}" /></label>
+        <label class="flex flex-col gap-0.5">Speed<input id="st-npc-speed" type="number" min="4" max="18" step="2" value="${npc.speed}" class="${num}" /></label>
+      </div>`;
+      })() : ''}
       <div class="grid grid-cols-3 gap-1 text-[11px]">
         <label class="flex items-center gap-1 cursor-pointer"><input data-sflag="${BF_KILL}" type="checkbox" ${b.flags & BF_KILL ? 'checked' : ''} /> Kill</label>
         <label class="flex items-center gap-1 cursor-pointer"><input data-sflag="${BF_BOUNCE}" type="checkbox" ${b.flags & BF_BOUNCE ? 'checked' : ''} /> Bounce</label>
@@ -817,6 +838,13 @@ export function mountBloxStudioView(
     inspectorEl.querySelector('#st-prop-prompt')?.addEventListener('change', (e) => {
       studio.setSelectedPrompt((e.target as HTMLInputElement).value);
     });
+    const readNpc = () => {
+      const val = (id: string) => Number((inspectorEl.querySelector(id) as HTMLInputElement | HTMLSelectElement | null)?.value) || 0;
+      studio.setSelectedParam(encodeNpcParam(val('#st-npc-mode'), val('#st-npc-hp'), val('#st-npc-dmg'), val('#st-npc-speed')));
+    };
+    for (const id of ['#st-npc-mode', '#st-npc-hp', '#st-npc-dmg', '#st-npc-speed']) {
+      inspectorEl.querySelector(id)?.addEventListener('change', readNpc);
+    }
     const readClickDetector = () => {
       const en = !!(inspectorEl.querySelector('#st-prop-click') as HTMLInputElement | null)?.checked;
       const dist = Number((inspectorEl.querySelector('#st-prop-clickdist') as HTMLInputElement | null)?.value) || 32;
@@ -1113,7 +1141,7 @@ export function mountBloxStudioView(
           sy: Math.max(0.2, Math.min(256, Number(b.sy))),
           sz: Math.max(0.5, Math.min(256, Number(b.sz))),
           colorIdx: Math.max(0, Math.min(23, Math.floor(Number(b.colorIdx) || 0))),
-          mat: Math.max(0, Math.min(6, Math.floor(Number(b.mat) || 0))),
+          mat: Math.max(0, Math.min(10, Math.floor(Number(b.mat) || 0))),
           flags: Math.max(0, Math.floor(Number(b.flags) || 1)),
           alpha: typeof b.alpha === 'number' && Number.isFinite(b.alpha) ? Math.max(0.1, Math.min(1, b.alpha)) : undefined,
           param: typeof b.param === 'number' && Number.isFinite(b.param) ? Math.floor(b.param) : undefined,

@@ -12,6 +12,7 @@ import type { CustomToolDef } from '../../server/types';
 import {
   WorldState,
   MAX_PLAYERS,
+  NPC_ENEMY,
   MAX_DEBRIS,
   MAX_PROJECTILES,
   MAX_PARTICLES,
@@ -54,7 +55,7 @@ export const INSTANCE_BYTES = INSTANCE_FLOATS * 4;
 
 export const MAX_BRICK_INST = 70000;
 export const MAX_TRANSP_INST = 16384;
-export const MAX_HEAD_INST = 16;
+export const MAX_HEAD_INST = 48; // 8 players + 32 NPCs (MAX_NPCS) + margin
 export const MAX_SPHERE_INST = 2048;
 export const MAX_SWORD_INST = 16;
 export const MAX_WEDGE_INST = 8192;
@@ -432,6 +433,20 @@ export class RenderBatches {
   private tfYaw = 0; private tfCy = 1; private tfSy = 0;
 
   /** Sets the tool frame: origin at the fist, R = Ry(yaw)·Rx(t). */
+  /** One R6 limb hinged at pivotY (shared by NPCs; flash whitens the color). */
+  private pushR6Limb(
+    px: number, py: number, pz: number, yaw: number, cy: number, sn: number,
+    lx: number, pivotY: number, half: number, len: number, a: number,
+    c: readonly [number, number, number], fl: number
+  ): void {
+    const offY = -half * Math.cos(a);
+    const offZ = -half * Math.sin(a);
+    this.pushBrick(
+      true, px + lx * cy + offZ * sn, py + pivotY + offY, pz - lx * sn + offZ * cy, a, yaw, 0, 0.98, len, 0.98,
+      c[0] + (1 - c[0]) * fl, c[1] + (1 - c[1]) * fl, c[2] + (1 - c[2]) * fl, 1.0, MAT_SMOOTH
+    );
+  }
+
   private beginTool(x: number, y: number, z: number, t: number, yaw: number): void {
     this.tfX = x; this.tfY = y; this.tfZ = z;
     this.tfT = t; this.tfCt = Math.cos(t); this.tfSt = Math.sin(t);
@@ -1352,6 +1367,43 @@ export class RenderBatches {
 
       // Soft contact shadow disc
       if (world.pGrounded[i]) {
+        this.pushBrick(false, px, py + 0.04, pz, 0, yaw, 0, 2.1, 0.04, 1.6, 0.04, 0.06, 0.10, 0.32, MAT_SMOOTH);
+      }
+    }
+
+    // 3b. Humanoid NPCs: same R6 rig as players (enemies: green skin + sword), zero per-frame allocation
+    for (let n = 0; n < world.npcCount; n++) {
+      if (!world.nActive[n] || world.nHp[n] <= 0) continue;
+      const enemy = world.nMode[n] === NPC_ENEMY;
+      const skin = enemy ? BRICK_COLOR.BRIGHT_GREEN : BRICK_COLOR.BRIGHT_YELLOW;
+      const legs = enemy ? BRICK_COLOR.REDDISH_BROWN : BRICK_COLOR.DARK_GREEN;
+      const torso = getBrickRGB(world.nColor[n]);
+      const fl = world.nHitFlash[n] > 0 ? 0.65 : 0.0;
+      const px = world.nPosX[n], py = world.nPosY[n], pz = world.nPosZ[n];
+      const yaw = world.nYaw[n];
+      const cy = Math.cos(yaw), sn = Math.sin(yaw);
+      const moveAmt = Math.min(1, Math.hypot(world.nVelX[n], world.nVelZ[n]) / 12);
+      let legSwing = Math.sin(world.nAnimPhase[n]) * 0.78 * moveAmt;
+      let lArm = -legSwing * 0.9;
+      let rArm = legSwing * 0.9;
+      if (!world.nGrounded[n]) { lArm = -2.45; rArm = -2.45; legSwing = 0.28; }
+      if (enemy) rArm = world.nSwing[n] > 0 ? -2.35 + (1 - world.nSwing[n] / 0.28) * 1.65 : -1.48;
+
+      this.pushBrick(true, px, py + 3.0, pz, 0, yaw, 0, 2.0, 2.0, 1.0,
+        torso[0] + (1 - torso[0]) * fl, torso[1] + (1 - torso[1]) * fl, torso[2] + (1 - torso[2]) * fl, 1.0, MAT_SMOOTH, 2.0);
+      this.pushHead(px, py + 4.58, pz, 0, yaw, 0, 1.18, 1.18, 1.18,
+        skin[0] + (1 - skin[0]) * fl, skin[1] + (1 - skin[1]) * fl, skin[2] + (1 - skin[2]) * fl, 0, fl);
+      this.pushR6Limb(px, py, pz, yaw, cy, sn, -0.5, 2.0, 1.0, 2.0, legSwing, legs, fl);
+      this.pushR6Limb(px, py, pz, yaw, cy, sn, 0.5, 2.0, 1.0, 2.0, -legSwing, legs, fl);
+      this.pushR6Limb(px, py, pz, yaw, cy, sn, -1.5, 3.85, 0.92, 1.96, lArm, skin, fl);
+      this.pushR6Limb(px, py, pz, yaw, cy, sn, 1.5, 3.85, 0.92, 1.96, rArm, skin, fl);
+      if (enemy) {
+        const handY = -1.82 * Math.cos(rArm);
+        const handZ = -1.82 * Math.sin(rArm);
+        this.beginTool(px + 1.5 * cy + handZ * sn, py + 3.85 + handY, pz - 1.5 * sn + handZ * cy, rArm + Math.PI * 0.5, yaw);
+        this.pushToolSword(false);
+      }
+      if (world.nGrounded[n]) {
         this.pushBrick(false, px, py + 0.04, pz, 0, yaw, 0, 2.1, 0.04, 1.6, 0.04, 0.06, 0.10, 0.32, MAT_SMOOTH);
       }
     }

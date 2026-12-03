@@ -400,6 +400,31 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     baseCol = mix(baseCol * 0.35, baseCol * 1.45 + vec3<f32>(0.18), bar);
     specPower = 64.0;
     specStrength = 0.48;
+  } else if (matType >= 7 && matType <= 10) {
+    // Classic surfaces on top/bottom faces: 7 Inlet, 8 Weld, 9 Glue, 10 Universal (keep in sync with WebGL2)
+    if (abs(in.localNorm.y) > 0.9) {
+      let cell = fract(vec2<f32>(lx, lz)) - vec2<f32>(0.5);
+      let d = length(cell);
+      var shade = 0.0;
+      if (matType == 7) {
+        shade = 0.30 * (1.0 - smoothstep(0.26, 0.31, d)) + 0.12 * smoothstep(0.26, 0.31, d) * (1.0 - smoothstep(0.31, 0.36, d));
+      } else if (matType == 8) {
+        var w = vec2<f32>(lx * 2.0, lz * 4.0);
+        w.x += (floor(w.y) - 2.0 * floor(w.y * 0.5)) * 0.5;
+        let f = fract(w);
+        shade = 0.28 * (1.0 - smoothstep(0.08, 0.14, min(f.x, 1.0 - f.x)) * smoothstep(0.10, 0.18, min(f.y, 1.0 - f.y)));
+      } else if (matType == 9) {
+        let g1 = fract((lx + lz) * 1.5);
+        let g2 = fract((lx - lz) * 1.5);
+        shade = 0.24 * (1.0 - smoothstep(0.06, 0.13, min(min(g1, 1.0 - g1), min(g2, 1.0 - g2))));
+      } else {
+        let rim = smoothstep(0.24, 0.32, d) * (1.0 - smoothstep(0.32, 0.39, d));
+        shade = 0.30 * (1.0 - smoothstep(0.12, 0.17, d));
+        let dir2 = cell / max(d, 0.001);
+        N = normalize(N + vec3<f32>(dir2.x, 0.0, dir2.y) * rim * 0.52 * studAA);
+      }
+      baseCol *= 1.0 - shade * studAA;
+    }
   } else if (matType == 6) {
     baseCol = evalTShirt(in.localPos, in.localNorm, baseCol, i32(in.params.y + 0.5));
   } else if (matType == 5) {

@@ -11,6 +11,8 @@ import {
   stepSinglePlayer,
   MAX_BRICKS,
   MAX_PLAYERS,
+  MAX_NPCS,
+  MAT_MAX,
   MAX_PROJECTILES,
   MAX_DEBRIS,
   MODE_DISASTER,
@@ -375,6 +377,29 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
       v.setUint8(o++, Math.max(1, Math.min(255, Math.round(world.pWalkSpeed[i] * 2))));
       v.setUint8(o++, Math.max(1, Math.min(255, Math.round(world.pJumpPower[i] * 2))));
     }
+
+    // Optional humanoid NPC sync (1 byte count + 16 bytes per active NPC); only after modifiers so decoders stay aligned
+    if (o + 1 <= TX_SNAP_BUF.byteLength) {
+      const npcCountOffset = o++;
+      let nSent = 0;
+      for (let n = 0; n < world.npcCount && o + 16 <= TX_SNAP_BUF.byteLength; n++) {
+        if (!world.nActive[n]) continue;
+        v.setUint8(o++, n);
+        v.setUint8(o++, (world.nHp[n] > 0 ? 1 : 0) | (world.nGrounded[n] ? 2 : 0) | ((world.nMode[n] & 3) << 2));
+        v.setUint8(o++, world.nMaxHp[n] > 0 ? Math.max(0, Math.min(255, Math.round((world.nHp[n] / world.nMaxHp[n]) * 255))) : 0);
+        v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.nPosX[n] * 32))), true); o += 2;
+        v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.nPosY[n] * 32))), true); o += 2;
+        v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.nPosZ[n] * 32))), true); o += 2;
+        v.setInt16(o, Math.round(world.nYaw[n] * 1000), true); o += 2;
+        v.setInt8(o++, Math.max(-127, Math.min(127, Math.round(world.nVelX[n] * 4))));
+        v.setInt8(o++, Math.max(-127, Math.min(127, Math.round(world.nVelZ[n] * 4))));
+        v.setUint8(o++, Math.min(255, Math.round(world.nSwing[n] * 200)) | 0);
+        v.setUint8(o++, Math.min(255, Math.round(world.nHitFlash[n] * 200)) | 0);
+        v.setUint8(o++, world.nColor[n]);
+        nSent++;
+      }
+      v.setUint8(npcCountOffset, nSent);
+    }
   }
 
   return TX_SNAP_U8.subarray(0, o);
@@ -672,7 +697,7 @@ export function encodeTagOpsPackets(ops: readonly TagOpEntry[]): Uint8Array<Arra
     } else if (e.op === TAG_OP_ALPHA) {
       TX_TAG_OP_VIEW.setUint8(o++, Math.max(1, Math.min(255, Math.round(e.a * 255))));
     } else if (e.op === TAG_OP_MAT) {
-      TX_TAG_OP_VIEW.setUint8(o++, Math.max(0, Math.min(6, Math.round(e.a))));
+      TX_TAG_OP_VIEW.setUint8(o++, Math.max(0, Math.min(MAT_MAX, Math.round(e.a))));
     } else if (e.op === TAG_OP_ROTATE) {
       TX_TAG_OP_VIEW.setUint8(o++, ((Math.round(e.a) % 4) + 4) & 3);
     } else {
@@ -760,7 +785,7 @@ export function applyTagOpsPacket(view: DataView, u8: Uint8Array, world: WorldSt
         if (a) world.bFlags[idx] |= BF_KILL;
         else world.bFlags[idx] &= ~BF_KILL;
       } else if (op === TAG_OP_MAT) {
-        world.bMat[idx] = Math.max(0, Math.min(6, a | 0));
+        world.bMat[idx] = Math.max(0, Math.min(MAT_MAX, a | 0));
       } else if (op === TAG_OP_SCALE) {
         world.bHalfX[idx] = Math.max(0.1, a * 0.5);
         world.bHalfY[idx] = Math.max(0.1, b * 0.5);
@@ -1807,6 +1832,10 @@ export function applySnapshotPacket(
     }
   }
 
+  // NPCs not refreshed by this packet stop dead-reckoning (no client collision to keep them out of walls)
+  world.nVelX.fill(0);
+  world.nVelZ.fill(0);
+
   // Optional physics modifiers sync (gravity + per-player walkSpeed/jumpPower)
   if (o + 4 + MAX_PLAYERS * 2 <= view.byteLength) {
     const g = view.getFloat32(o, true); o += 4;
@@ -1816,6 +1845,42 @@ export function applySnapshotPacket(
       const jp = view.getUint8(o++) * 0.5;
       if (ws > 0) world.pWalkSpeed[i] = ws;
       if (jp > 0) world.pJumpPower[i] = jp;
+    }
+
+    // Optional humanoid NPC sync
+    if (o + 1 <= view.byteLength) {
+      const nCount = view.getUint8(o++);
+      for (let k = 0; k < nCount && o + 16 <= view.byteLength; k++) {
+        const n = view.getUint8(o++);
+        const fl = view.getUint8(o++);
+        const hpFrac = view.getUint8(o++) / 255;
+        const x = view.getInt16(o, true) / 32; o += 2;
+        const y = view.getInt16(o, true) / 32; o += 2;
+        const z = view.getInt16(o, true) / 32; o += 2;
+        const yaw = view.getInt16(o, true) / 1000; o += 2;
+        const vx = view.getInt8(o++) / 4;
+        const vz = view.getInt8(o++) / 4;
+        const swing = view.getUint8(o++) / 200;
+        const flash = view.getUint8(o++) / 200;
+        const color = view.getUint8(o++);
+        if (n >= MAX_NPCS) continue;
+        if (n >= world.npcCount) world.npcCount = n + 1;
+        if (world.nMaxHp[n] <= 0) world.nMaxHp[n] = 100;
+        const fresh = !world.nActive[n] || world.nHp[n] <= 0;
+        world.nActive[n] = 1;
+        world.nColor[n] = color;
+        world.nMode[n] = (fl >> 2) & 3;
+        world.nGrounded[n] = fl & 2 ? 1 : 0;
+        world.nHp[n] = fl & 1 ? Math.max(1, hpFrac * world.nMaxHp[n]) : 0;
+        // Blend only X/Z (dead-reckoned); Y is not predicted on clients, so take it as-is to keep feet on the floor
+        const ex = x - world.nPosX[n], ez = z - world.nPosZ[n];
+        const k2 = fresh || ex * ex + ez * ez > 16 ? 1 : 0.35;
+        world.nPosX[n] += ex * k2; world.nPosY[n] = y; world.nPosZ[n] += ez * k2;
+        world.nYaw[n] = yaw;
+        world.nVelX[n] = vx; world.nVelZ[n] = vz;
+        world.nSwing[n] = swing;
+        world.nHitFlash[n] = flash;
+      }
     }
   }
 

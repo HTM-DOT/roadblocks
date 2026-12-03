@@ -60,6 +60,11 @@ import {
   BF_TEAM_SPAWN,
   BF_MOVING,
   MAX_DEBRIS,
+  BF_NPC_SPAWN,
+  NPC_IDLE,
+  NPC_ENEMY,
+  encodeNpcParam,
+  decodeNpcParam,
 } from './physics';
 import { loadMap, DISASTER_MAP_COUNT, DISASTER_MAPS } from './maps';
 import {
@@ -154,6 +159,18 @@ test('SFOTH Linked Sword lunge damages & KOs rival player', () => {
   stepWorld(w, 1 / 30);
   assert.equal(w.pAlive[1], 0, 'Lunge should KO 40 HP target');
   assert.equal(w.pKos[0], 1, 'Attacker should gain 1 KO');
+});
+
+test('Clicking with a melee tool does not snap facing to camera (no instant shift-lock)', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  loadMap(w, MODE_SFOTH);
+  w.pToolSlot[0] = 1;
+  w.pYaw[0] = 0;
+  w.inYaw[0] = Math.PI / 2;
+  w.inButtons[0] = BTN_USE;
+  stepWorld(w, 1 / 30);
+  assert.equal(w.pYaw[0], 0, 'Sword click must keep the character facing, not the camera yaw');
 });
 
 test('Obby Race finish pad crowns winner and ends round', () => {
@@ -1190,4 +1207,70 @@ test('60k render batches: buildFromWorld emits all 60,000 opaque bricks without 
   const batches = new RenderBatches();
   batches.buildFromWorld(w, -1);
   assert.equal(batches.brickOpaqueCount, 60_000, 'RenderBatches must hold all 60,000 opaque bricks without truncation');
+});
+
+test('NPC param encode/decode round-trips Studio spawner config', () => {
+  const cfg = decodeNpcParam(encodeNpcParam(NPC_ENEMY, 300, 25, 14));
+  assert.deepEqual(cfg, { mode: NPC_ENEMY, hp: 300, damage: 25, speed: 14 });
+  const max = encodeNpcParam(2, 9999, 9999, 99);
+  assert.ok(max > 0 && max <= 0x7fff, 'Packed param must fit a positive Int16');
+  assert.deepEqual(decodeNpcParam(max), { mode: 2, hp: 800, damage: 155, speed: 18 });
+});
+
+test('NPC Spawner: enemy humanoid chases + hits player, sword KOs it, it respawns at home', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  loadCustomPlace(w, [
+    { x: 0, y: -1, z: 0, sx: 80, sy: 2, sz: 80, colorIdx: 2, mat: MAT_STUDDED, flags: BF_SOLID },
+    { x: 0, y: 2.5, z: 12, sx: 2, sy: 5, sz: 2, colorIdx: 3, mat: MAT_NEON, flags: BF_NPC_SPAWN, param: encodeNpcParam(NPC_ENEMY, 50, 10, 12) },
+  ], [1]);
+  assert.equal(w.npcCount, 1, 'Spawner must create one NPC');
+  assert.equal(w.brickCount, 1, 'Spawner marker must not be built as a brick in play');
+  assert.equal(w.nPosY[0], 0, 'NPC feet start at the spawner base');
+
+  w.pAlive[0] = 1; w.pHp[0] = 100; w.pMaxHp[0] = 100;
+  w.pPosX[0] = 0; w.pPosY[0] = 0; w.pPosZ[0] = 0; w.pVelX[0] = 0; w.pVelZ[0] = 0;
+  for (let t = 0; t < 90; t++) {
+    w.pPosX[0] = 0; w.pPosZ[0] = 0; // hold player in place
+    stepWorld(w, 1 / 30);
+  }
+  assert.ok(w.nPosZ[0] < 6, `Enemy NPC must chase the player (z=${w.nPosZ[0].toFixed(2)})`);
+  assert.ok(Math.abs(w.nPosY[0]) < 0.1, 'NPC must stand on the baseplate, not fall through');
+  assert.ok(w.pHp[0] < 100 || !w.pAlive[0], 'Enemy NPC must damage the player');
+
+  // Sword KO: face the NPC and swing until it dies
+  w.pAlive[0] = 1; w.pHp[0] = 100; w.pToolSlot[0] = 1;
+  for (let k = 0; k < 6 && w.nHp[0] > 0; k++) {
+    w.pPosX[0] = w.nPosX[0]; w.pPosZ[0] = w.nPosZ[0] - 2.0; w.pPosY[0] = w.nPosY[0];
+    w.pYaw[0] = 0; w.pCooldown[0] = 0;
+    w.usePlayerTool(0, false);
+  }
+  assert.equal(w.nHp[0], 0, 'Sword hits must KO a 50 HP NPC');
+  for (let t = 0; t < 30 * 6; t++) stepWorld(w, 1 / 30);
+  assert.equal(w.nHp[0], 50, 'NPC must respawn with full HP');
+});
+
+test('Idle NPC never moves toward players', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  loadCustomPlace(w, [
+    { x: 0, y: -1, z: 0, sx: 80, sy: 2, sz: 80, colorIdx: 2, mat: MAT_STUDDED, flags: BF_SOLID },
+    { x: 0, y: 2.5, z: 6, sx: 2, sy: 5, sz: 2, colorIdx: 3, mat: MAT_NEON, flags: BF_NPC_SPAWN, param: encodeNpcParam(NPC_IDLE, 100, 0, 12) },
+  ], [1]);
+  w.pAlive[0] = 1; w.pPosX[0] = 0; w.pPosY[0] = 0; w.pPosZ[0] = 0;
+  for (let t = 0; t < 60; t++) stepWorld(w, 1 / 30);
+  assert.ok(Math.abs(w.nPosZ[0] - 6) < 0.01, 'Idle NPC stays at its spawner');
+  assert.ok(Math.abs(w.nYaw[0]) > 3, 'Idle NPC turns to face a nearby player');
+});
+
+test('NPC spawner before jointed bricks keeps joint indices pointing at the right bricks', () => {
+  const w = new WorldState();
+  loadCustomPlace(w, [
+    { x: 0, y: 2.5, z: 0, sx: 2, sy: 5, sz: 2, colorIdx: 3, mat: MAT_NEON, flags: BF_NPC_SPAWN },
+    { x: 10, y: 1, z: 0, sx: 4, sy: 2, sz: 4, colorIdx: 1, mat: MAT_STUDDED, flags: BF_SOLID },
+    { x: 14, y: 1, z: 0, sx: 4, sy: 2, sz: 4, colorIdx: 1, mat: MAT_STUDDED, flags: BF_SOLID },
+  ], [1], -28, [{ type: 'weld', brickA: 1, brickB: 2 }]);
+  assert.equal(w.joints.length, 1);
+  assert.equal(w.joints[0].brickA, 0, "Saved index 1 must map to world brick 0");
+  assert.equal(w.joints[0].brickB, 1, "Saved index 2 must map to world brick 1");
 });

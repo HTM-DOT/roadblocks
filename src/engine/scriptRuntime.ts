@@ -14,6 +14,10 @@ import {
   MAT_NEON,
   MAT_TRUSS,
   MAT_SPAWN,
+  MAT_INLET,
+  MAT_WELD,
+  MAT_GLUE,
+  MAT_UNIVERSAL,
   TAG_OP_ACTIVE,
   TAG_OP_COLOR,
   TAG_OP_ALPHA,
@@ -114,6 +118,10 @@ const MAT_MAP: Record<string, number> = {
   Neon: MAT_NEON,
   Truss: MAT_TRUSS,
   Spawn: MAT_SPAWN,
+  Inlet: MAT_INLET,
+  Weld: MAT_WELD,
+  Glue: MAT_GLUE,
+  Universal: MAT_UNIVERSAL,
 };
 
 const SOUND_MAP: Record<string, number> = {

@@ -17,6 +17,8 @@ import {
   MAT_NEON,
   MAT_TRUSS,
   MAT_SPAWN,
+  BF_NPC_SPAWN,
+  NPC_DEFAULT_PARAM,
   BF_SOLID,
   BF_KILL,
   BF_BOUNCE,
@@ -989,8 +991,14 @@ export function loadCustomPlace(
 
   let hasSpawn = false;
   const maxLoad = Math.min(bricks.length, MAX_STUDIO_BRICKS);
+  const worldIdx = joints && joints.length > 0 ? new Int32Array(maxLoad).fill(-1) : null;
   for (let i = 0; i < maxLoad; i++) {
     const b = bricks[i];
+    if ((b.flags ?? 0) & BF_NPC_SPAWN) {
+      // Spawner markers are editor-only: spawn a humanoid with its feet at the marker base instead of building a brick.
+      world.spawnNpc(b.x, b.y - b.sy * 0.5, b.z, b.param ?? NPC_DEFAULT_PARAM, b.colorIdx || 0);
+      continue;
+    }
     const rgb = getBrickRGB(b.colorIdx || 0);
     const baseFlags = (b.flags ?? BF_SOLID) | (b.anchored === false ? (BF_DYNAMIC | BF_SOLID) : 0);
     const idx = world.addBrick(
@@ -1002,6 +1010,7 @@ export function loadCustomPlace(
       b.alpha ?? 1.0,
       b.param ?? 0
     );
+    if (worldIdx) worldIdx[i] = idx;
     if (idx >= 0) {
       if (b.shape === SHAPE_WEDGE || b.shape === SHAPE_CYLINDER || b.shape === SHAPE_SPHERE || b.shape === SHAPE_CORNER_WEDGE) {
         world.bShape[idx] = b.shape;
@@ -1041,7 +1050,11 @@ export function loadCustomPlace(
 
   if (Array.isArray(joints)) {
     for (let j = 0; j < joints.length; j++) {
-      world.addJoint(joints[j]);
+      const jd = joints[j];
+      const a = worldIdx && jd.brickA < maxLoad ? worldIdx[jd.brickA] : -1;
+      const b = worldIdx && jd.brickB < maxLoad ? worldIdx[jd.brickB] : -1;
+      if (!(a >= 0) || !(b >= 0)) continue; // joint touched an NPC spawner or an unloaded brick
+      world.addJoint(a === jd.brickA && b === jd.brickB ? jd : { ...jd, brickA: a, brickB: b });
     }
   }
 

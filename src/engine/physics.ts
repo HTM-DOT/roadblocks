@@ -48,6 +48,12 @@ export const MAT_HEAD = 3;
 export const MAT_TRUSS = 4;
 export const MAT_SPAWN = 5;
 export const MAT_TSHIRT = 6;
+// Classic surface textures (visual only, top/bottom faces)
+export const MAT_INLET = 7;
+export const MAT_WELD = 8;
+export const MAT_GLUE = 9;
+export const MAT_UNIVERSAL = 10;
+export const MAT_MAX = 10;
 
 // Brick flags (bitmask)
 export const BF_SOLID = 1 << 0;
@@ -69,6 +75,40 @@ export const BF_DYNAMIC = 1 << 15; // Unanchored rigid body simulated by Rapier3
 export const BF_WATER = 1 << 16;   // Buoyancy / fluid volume
 export const BF_SEAT = 1 << 17;    // Driveable VehicleSeat
 export const BF_CLICKABLE = 1 << 18; // ClickDetector interactive brick
+export const BF_NPC_SPAWN = 1 << 19; // NPC Spawner marker (not built in play; spawns a humanoid)
+
+// Humanoid NPC pool (separate from the 8 player slots)
+export const MAX_NPCS = 32;
+export const NPC_IDLE = 0;
+export const NPC_PATROL = 1;
+export const NPC_ENEMY = 2;
+const NPC_RESPAWN_SEC = 5;
+const NPC_PATROL_RADIUS = 14;
+const NPC_AGGRO_RANGE = 60;
+const NPC_ATTACK_RANGE = 3.4;
+
+export interface NpcConfig { mode: number; hp: number; damage: number; speed: number; }
+
+/** NPC Spawner config packed in a brick's Int16 param: mode bits 0-1, hp 2-6 (25 steps), damage 7-11 (5 steps), speed 12-14 (2 steps from 4). */
+export function encodeNpcParam(mode: number, hp: number, damage: number, speed: number): number {
+  const m = clamp(Math.round(mode), 0, 2);
+  const h = clamp(Math.round(hp / 25) - 1, 0, 31);
+  const d = clamp(Math.round(damage / 5), 0, 31);
+  const sp = clamp(Math.round((speed - 4) / 2), 0, 7);
+  return m | (h << 2) | (d << 7) | (sp << 12);
+}
+
+export function decodeNpcParam(param: number): NpcConfig {
+  const p = param & 0x7fff;
+  return {
+    mode: Math.min(2, p & 3),
+    hp: (((p >> 2) & 31) + 1) * 25,
+    damage: ((p >> 7) & 31) * 5,
+    speed: 4 + ((p >> 12) & 7) * 2,
+  };
+}
+
+export const NPC_DEFAULT_PARAM = encodeNpcParam(NPC_ENEMY, 100, 15, 12);
 
 // Atomic tag-level script replication opcodes (used by BlockScriptRuntime & netcode)
 export const TAG_OP_ACTIVE = 1;
@@ -555,6 +595,35 @@ export class WorldState {
   public pHasCustomTShirt = new Uint8Array(MAX_PLAYERS);
   public pCustomTShirt = new Uint8Array(MAX_PLAYERS * 256);
   public pHitFlash = new Float32Array(MAX_PLAYERS);
+
+  // Humanoid NPC pool (server-authoritative; clients receive snapshots)
+  public npcCount = 0;
+  public nActive = new Uint8Array(MAX_NPCS);
+  public nMode = new Uint8Array(MAX_NPCS);
+  public nColor = new Uint8Array(MAX_NPCS); // torso brick color index
+  public nGrounded = new Uint8Array(MAX_NPCS);
+  public nPosX = new Float32Array(MAX_NPCS);
+  public nPosY = new Float32Array(MAX_NPCS);
+  public nPosZ = new Float32Array(MAX_NPCS);
+  public nVelX = new Float32Array(MAX_NPCS);
+  public nVelY = new Float32Array(MAX_NPCS);
+  public nVelZ = new Float32Array(MAX_NPCS);
+  public nYaw = new Float32Array(MAX_NPCS);
+  public nHp = new Float32Array(MAX_NPCS);
+  public nMaxHp = new Float32Array(MAX_NPCS);
+  public nDamage = new Float32Array(MAX_NPCS);
+  public nSpeed = new Float32Array(MAX_NPCS);
+  public nHomeX = new Float32Array(MAX_NPCS);
+  public nHomeY = new Float32Array(MAX_NPCS);
+  public nHomeZ = new Float32Array(MAX_NPCS);
+  public nGoalX = new Float32Array(MAX_NPCS);
+  public nGoalZ = new Float32Array(MAX_NPCS);
+  public nRetarget = new Float32Array(MAX_NPCS);
+  public nSwing = new Float32Array(MAX_NPCS);
+  public nCooldown = new Float32Array(MAX_NPCS);
+  public nRespawn = new Float32Array(MAX_NPCS);
+  public nAnimPhase = new Float32Array(MAX_NPCS);
+  public nHitFlash = new Float32Array(MAX_NPCS);
   public pSquashY = new Float32Array(MAX_PLAYERS);
   public pLastAttacker = new Int8Array(MAX_PLAYERS);
   public pLastHitTime = new Float32Array(MAX_PLAYERS);
@@ -662,6 +731,8 @@ export class WorldState {
 
   public resetPools(): void {
     this.brickCount = 0;
+    this.npcCount = 0;
+    this.nActive.fill(0);
     this.customToolDefs = [];
     this.bActive.fill(0);
     this.bTimer.fill(0);
@@ -1619,6 +1690,63 @@ export class WorldState {
     cb?.onPlayerDied?.(slot, killer);
   }
 
+  public spawnNpc(x: number, y: number, z: number, param: number, colorIdx: number): number {
+    if (this.npcCount >= MAX_NPCS) return -1;
+    const n = this.npcCount++;
+    const cfg = decodeNpcParam(param);
+    this.nActive[n] = 1;
+    this.nMode[n] = cfg.mode;
+    this.nColor[n] = colorIdx;
+    this.nMaxHp[n] = cfg.hp;
+    this.nDamage[n] = cfg.damage;
+    this.nSpeed[n] = cfg.speed;
+    this.nHomeX[n] = x; this.nHomeY[n] = y; this.nHomeZ[n] = z;
+    this.respawnNpc(n);
+    return n;
+  }
+
+  public respawnNpc(n: number): void {
+    this.nPosX[n] = this.nHomeX[n]; this.nPosY[n] = this.nHomeY[n]; this.nPosZ[n] = this.nHomeZ[n];
+    this.nVelX[n] = 0; this.nVelY[n] = 0; this.nVelZ[n] = 0;
+    this.nGoalX[n] = this.nHomeX[n]; this.nGoalZ[n] = this.nHomeZ[n];
+    this.nHp[n] = this.nMaxHp[n];
+    this.nRespawn[n] = 0; this.nSwing[n] = 0; this.nCooldown[n] = 0; this.nHitFlash[n] = 0;
+    this.nRetarget[n] = 1 + n * 0.37;
+  }
+
+  /** Server-side NPC damage + knockback (kx/kz horizontal impulse). */
+  public damageNpc(n: number, dmg: number, kx: number, ky: number, kz: number, cb?: SimCallbacks): void {
+    if (!this.nActive[n] || this.nHp[n] <= 0) return;
+    this.nHp[n] -= dmg;
+    this.nHitFlash[n] = 0.18;
+    this.nVelX[n] += kx; this.nVelY[n] += ky; this.nVelZ[n] += kz;
+    this.nGrounded[n] = 0;
+    if (this.nHp[n] <= 0) {
+      this.nHp[n] = 0;
+      this.nRespawn[n] = NPC_RESPAWN_SEC;
+      cb?.onSfx?.(SFX_OOF, this.nPosX[n], this.nPosY[n] + 2.5, this.nPosZ[n]);
+      for (let k = 0; k < 10; k++) {
+        this.spawnParticle(
+          this.nPosX[n], this.nPosY[n] + 2.6, this.nPosZ[n],
+          (this.rand() - 0.5) * 16, 6 + this.rand() * 10, (this.rand() - 0.5) * 16,
+          0.85, 0.85, 0.88, 0.45, 0.5
+        );
+      }
+    }
+  }
+
+  /** Melee sphere vs NPCs (sword / custom melee). Knockback along yaw. */
+  public hitNpcsInSphere(hx: number, hy: number, hz: number, reach: number, dmg: number, yaw: number, push: number, cb?: SimCallbacks): void {
+    const r2 = reach * reach;
+    for (let n = 0; n < this.npcCount; n++) {
+      if (!this.nActive[n] || this.nHp[n] <= 0) continue;
+      const dx = this.nPosX[n] - hx, dy = (this.nPosY[n] + 2.2) - hy, dz = this.nPosZ[n] - hz;
+      if (dx * dx + dy * dy + dz * dz <= r2) {
+        this.damageNpc(n, dmg, Math.sin(yaw) * push, push * 0.55, Math.cos(yaw) * push, cb);
+      }
+    }
+  }
+
   public triggerExplosion(
     ex: number, ey: number, ez: number,
     radius: number,
@@ -1691,6 +1819,18 @@ export class WorldState {
       }
     }
 
+    // Blast nearby NPCs
+    for (let n = 0; n < this.npcCount; n++) {
+      if (!this.nActive[n] || this.nHp[n] <= 0) continue;
+      const dx = this.nPosX[n] - ex, dy = (this.nPosY[n] + 2.2) - ey, dz = this.nPosZ[n] - ez;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < r2 * 1.15) {
+        const dist = Math.sqrt(d2) || 0.5;
+        const falloff = 1 - Math.min(1, dist / (radius * 1.1));
+        this.damageNpc(n, falloff * 78, (dx / dist) * falloff * 28, Math.max(10, falloff * 24), (dz / dist) * falloff * 28, cb);
+      }
+    }
+
     // Blast nearby players
     for (let i = 0; i < MAX_PLAYERS; i++) {
       if (!this.pConnected[i] || !this.pAlive[i]) continue;
@@ -1760,6 +1900,7 @@ export class WorldState {
         const hx = px + Math.sin(yaw) * 2.1;
         const hy = py + 2.4;
         const hz = pz + Math.cos(yaw) * 2.1;
+        this.hitNpcsInSphere(hx, hy, hz, reach, dmg, yaw, isLunge ? 18 : 11, cb);
         for (let j = 0; j < MAX_PLAYERS; j++) {
           if (this.mode === MODE_DISASTER) break;
           if (j === slot || !this.pConnected[j] || !this.pAlive[j]) continue;
@@ -1863,6 +2004,7 @@ export class WorldState {
           const hx = px + Math.sin(yaw) * 2.2;
           const hy = py + 2.4;
           const hz = pz + Math.cos(yaw) * 2.2;
+          this.hitNpcsInSphere(hx, hy, hz, reach, dmg, yaw, 14, cb);
           for (let j = 0; j < MAX_PLAYERS; j++) {
             if (j === slot || !this.pConnected[j] || !this.pAlive[j]) continue;
             const dx = this.pPosX[j] - hx, dy = (this.pPosY[j] + 2.2) - hy, dz = this.pPosZ[j] - hz;
@@ -1897,6 +2039,14 @@ export class WorldState {
             hitP = j;
           }
         }
+        let hitN = -1;
+        for (let n = 0; n < this.npcCount; n++) {
+          if (!this.nActive[n] || this.nHp[n] <= 0) continue;
+          const vx = this.nPosX[n] - mx0, vy = (this.nPosY[n] + 2.4) - my0, vz = this.nPosZ[n] - mz0;
+          const t = vx * fx + vy * fy + vz * fz;
+          if (t <= 0 || t >= bestD) continue;
+          if ((vx - fx * t) ** 2 + (vy - fy * t) ** 2 + (vz - fz * t) ** 2 <= 2.25) { bestD = t; hitN = n; hitP = -1; }
+        }
         const beamSteps = Math.max(4, Math.min(20, Math.floor(bestD / 4)));
         for (let sIdx = 1; sIdx <= beamSteps; sIdx++) {
           const dist = (bestD * sIdx) / beamSteps;
@@ -1906,7 +2056,9 @@ export class WorldState {
           );
         }
         if (!isClient) {
-          if (hitP >= 0 && dmg > 0) {
+          if (hitN >= 0) {
+            if (dmg > 0) this.damageNpc(hitN, dmg, fx * 8, 4, fz * 8, cb);
+          } else if (hitP >= 0 && dmg > 0) {
             this.pHitFlash[hitP] = 0.2;
             this.pLastAttacker[hitP] = slot;
             this.pLastHitTime[hitP] = this.simTime;
@@ -2111,6 +2263,9 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
     }
   }
 
+  // 3b. Step humanoid NPCs (AI + collision authoritative; clients only animate snapshot state)
+  stepNpcs(world, dt, cb, isClient);
+
   // 4. Step projectiles (authoritative server/solo; clients spawn purely visual smoke/fire trails)
   if (!isClient) {
     stepProjectiles(world, dt, cb);
@@ -2149,7 +2304,8 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
   const normZ = inputLen > 1 ? mz / inputLen : mz;
 
   // Update player facing yaw & pitch BEFORE tool firing so aiming/shooting is exact on the same tick!
-  if (btns & (BTN_SHIFTLOCK | BTN_AIM | BTN_USE | BTN_LUNGE)) {
+  // Clicking only snaps facing to the camera for ranged tools; melee swings keep the character's own facing.
+  if ((btns & (BTN_SHIFTLOCK | BTN_AIM)) || ((btns & (BTN_USE | BTN_LUNGE)) && world.isRangedTool(world.getEquippedToolId(i)))) {
     world.pYaw[i] = world.inYaw[i];
   } else if (inputLen > 0.08) {
     const targetYaw = Math.atan2(normX, normZ);
@@ -2853,6 +3009,154 @@ function overlapPlayerBrickExpanded(
   );
 }
 
+/** Axis-separated AABB move for an NPC (player-sized box). Returns true when blocked horizontally. */
+function moveNpc(world: WorldState, n: number, dt: number): boolean {
+  // shortcut: wedges/rotated bricks collide as their AABB and NPCs ignore truss/seats; upgrade if creators need ramps.
+  let px = world.nPosX[n], py = world.nPosY[n], pz = world.nPosZ[n];
+  const dx = world.nVelX[n] * dt, dy = world.nVelY[n] * dt, dz = world.nVelZ[n] * dt;
+  const cnt = world.querySpatialAABB(
+    Math.min(px, px + dx) - PLAYER_HALF_W - 1, Math.min(py, py + dy) - 1, Math.min(pz, pz + dz) - PLAYER_HALF_W - 1,
+    Math.max(px, px + dx) + PLAYER_HALF_W + 1, Math.max(py, py + dy) + PLAYER_HEIGHT + 1.8, Math.max(pz, pz + dz) + PLAYER_HALF_W + 1
+  );
+  const c = world.queryOut;
+  let blocked = false;
+  for (let axis = 0; axis < 2; axis++) {
+    if (axis === 0) px += dx; else pz += dz;
+    for (let k = 0; k < cnt; k++) {
+      const b = c[k];
+      if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID)) continue;
+      if (!overlapPlayerBrick(px, py, pz, world, b)) continue;
+      const top = world.bPosY[b] + world.bHalfY[b];
+      if (top > py && top - py <= 1.15 && world.nVelY[n] <= 4) {
+        let headroom = true;
+        for (let k2 = 0; k2 < cnt && headroom; k2++) {
+          const ob = c[k2];
+          if (ob !== b && world.bActive[ob] && (world.bFlags[ob] & BF_SOLID) && overlapPlayerBrick(px, top + 0.002, pz, world, ob)) headroom = false;
+        }
+        if (headroom) { py = top + 0.002; continue; }
+      }
+      blocked = true;
+      if (axis === 0) {
+        const whx = world.brickWorldHalfX(b);
+        px = px < world.bPosX[b] ? world.bPosX[b] - whx - PLAYER_HALF_W - 0.002 : world.bPosX[b] + whx + PLAYER_HALF_W + 0.002;
+        world.nVelX[n] = 0;
+      } else {
+        const whz = world.brickWorldHalfZ(b);
+        pz = pz < world.bPosZ[b] ? world.bPosZ[b] - whz - PLAYER_HALF_W - 0.002 : world.bPosZ[b] + whz + PLAYER_HALF_W + 0.002;
+        world.nVelZ[n] = 0;
+      }
+    }
+  }
+  py += dy;
+  world.nGrounded[n] = 0;
+  for (let k = 0; k < cnt; k++) {
+    const b = c[k];
+    if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID)) continue;
+    if (!overlapPlayerBrick(px, py, pz, world, b)) continue;
+    if (world.nVelY[n] <= 0) {
+      py = world.bPosY[b] + world.bHalfY[b] + 0.002;
+      world.nGrounded[n] = 1;
+    } else {
+      py = world.bPosY[b] - world.bHalfY[b] - PLAYER_HEIGHT - 0.002;
+    }
+    world.nVelY[n] = 0;
+  }
+  world.nPosX[n] = px; world.nPosY[n] = py; world.nPosZ[n] = pz;
+  return blocked;
+}
+
+export function stepNpcs(world: WorldState, dt: number, cb?: SimCallbacks, isClient = false): void {
+  const canHurtPlayers = world.mode !== MODE_HUB || world.standalonePlace;
+  for (let n = 0; n < world.npcCount; n++) {
+    if (!world.nActive[n]) continue;
+    if (world.nHitFlash[n] > 0) world.nHitFlash[n] = Math.max(0, world.nHitFlash[n] - dt);
+    if (world.nSwing[n] > 0) world.nSwing[n] = Math.max(0, world.nSwing[n] - dt);
+    if (isClient) {
+      // Dead-reckon between snapshots (server is authoritative)
+      world.nPosX[n] += world.nVelX[n] * dt;
+      world.nPosZ[n] += world.nVelZ[n] * dt;
+      world.nAnimPhase[n] += Math.hypot(world.nVelX[n], world.nVelZ[n]) * dt * 0.55;
+      continue;
+    }
+    if (world.nHp[n] <= 0) {
+      world.nRespawn[n] -= dt;
+      if (world.nRespawn[n] <= 0) world.respawnNpc(n);
+      continue;
+    }
+    if (world.nCooldown[n] > 0) world.nCooldown[n] = Math.max(0, world.nCooldown[n] - dt);
+    world.nRetarget[n] -= dt;
+
+    const px = world.nPosX[n], pz = world.nPosZ[n];
+    const mode = world.nMode[n];
+    let target = -1;
+    let bestD2 = (mode === NPC_ENEMY ? NPC_AGGRO_RANGE : 12) ** 2;
+    if (mode !== NPC_PATROL) {
+      for (let j = 0; j < MAX_PLAYERS; j++) {
+        if (!world.pConnected[j] || !world.pAlive[j] || world.pEliminated[j]) continue;
+        const ddx = world.pPosX[j] - px, ddz = world.pPosZ[j] - pz;
+        const d2 = ddx * ddx + ddz * ddz;
+        if (d2 < bestD2 && Math.abs(world.pPosY[j] - world.nPosY[n]) < 24) { bestD2 = d2; target = j; }
+      }
+    }
+
+    let wantX = 0, wantZ = 0;
+    if (target >= 0) {
+      const ddx = world.pPosX[target] - px, ddz = world.pPosZ[target] - pz;
+      const d = Math.sqrt(bestD2) || 1;
+      world.nYaw[n] = Math.atan2(ddx, ddz);
+      if (mode === NPC_ENEMY) {
+        if (d > NPC_ATTACK_RANGE * 0.8) { wantX = ddx / d; wantZ = ddz / d; }
+        if (
+          d <= NPC_ATTACK_RANGE && world.nCooldown[n] <= 0 && Math.abs(world.pPosY[target] - world.nPosY[n]) < 4 &&
+          !world.raycastBricks(px, world.nPosY[n] + 2.4, pz, ddx / d, 0, ddz / d, d, false)
+        ) {
+          world.nSwing[n] = 0.28;
+          world.nCooldown[n] = 0.9;
+          cb?.onSfx?.(SFX_SLASH, px, world.nPosY[n] + 2.5, pz);
+          world.pHitFlash[target] = 0.18;
+          world.pVelX[target] += (ddx / d) * 11;
+          world.pVelY[target] += 6;
+          world.pVelZ[target] += (ddz / d) * 11;
+          if (canHurtPlayers && world.nDamage[n] > 0) {
+            world.pHp[target] -= world.nDamage[n];
+            if (world.pHp[target] <= 0) {
+              world.pLastHitTime[target] = -1e9; // NPC kill: don't credit a player who hit earlier
+              world.killPlayer(target, -1, cb);
+            }
+          }
+        }
+      }
+    } else if (mode !== NPC_IDLE) {
+      if (world.nRetarget[n] <= 0) {
+        world.nRetarget[n] = 2.5 + world.rand() * 3.5;
+        const a = world.rand() * Math.PI * 2;
+        const r = world.rand() * NPC_PATROL_RADIUS;
+        world.nGoalX[n] = world.nHomeX[n] + Math.cos(a) * r;
+        world.nGoalZ[n] = world.nHomeZ[n] + Math.sin(a) * r;
+      }
+      const gx = world.nGoalX[n] - px, gz = world.nGoalZ[n] - pz;
+      const gd = Math.hypot(gx, gz);
+      if (gd > 1.0) { wantX = gx / gd; wantZ = gz / gd; world.nYaw[n] = Math.atan2(gx, gz); }
+    }
+
+    const speed = mode === NPC_PATROL ? world.nSpeed[n] * 0.55 : world.nSpeed[n];
+    const blend = Math.min(1, dt * (world.nGrounded[n] ? 18 : 6));
+    world.nVelX[n] += (wantX * speed - world.nVelX[n]) * blend;
+    world.nVelZ[n] += (wantZ * speed - world.nVelZ[n]) * blend;
+    world.nVelY[n] = Math.max(-80, world.nVelY[n] - world.gravity * dt);
+    const blocked = moveNpc(world, n, dt);
+    if (blocked && world.nGrounded[n] && (wantX !== 0 || wantZ !== 0)) {
+      world.nVelY[n] = JUMP_VEL;
+      world.nGrounded[n] = 0;
+    }
+    world.nAnimPhase[n] += Math.hypot(world.nVelX[n], world.nVelZ[n]) * dt * 0.55;
+    if (world.nPosY[n] < world.killPlaneY) {
+      world.nHp[n] = 0;
+      world.nRespawn[n] = NPC_RESPAWN_SEC;
+    }
+  }
+}
+
 function stepClientProjectileTrails(world: WorldState): void {
   if ((world.tick & 1) !== 0) return;
   for (let i = 0; i < MAX_PROJECTILES; i++) {
@@ -2947,7 +3251,29 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
       }
     }
 
-    if (hitBrick >= 0 || hitPlayer >= 0) {
+    let hitNpc = -1;
+    if (hitPlayer < 0) {
+      for (let n = 0; n < world.npcCount; n++) {
+        if (!world.nActive[n] || world.nHp[n] <= 0) continue;
+        if (hitBrick >= 0 && world.bPosY[hitBrick] + world.bHalfY[hitBrick] > world.nPosY[n] + 0.5) continue;
+        if (
+          Math.abs(nx - world.nPosX[n]) <= 1.25 &&
+          ny >= world.nPosY[n] && ny <= world.nPosY[n] + PLAYER_HEIGHT &&
+          Math.abs(nz - world.nPosZ[n]) <= 1.25
+        ) {
+          hitNpc = n;
+          break;
+        }
+      }
+    }
+    if (hitNpc >= 0 && type !== PROJ_BOMB && type !== PROJ_ROCKET && type !== PROJ_METEOR && type !== PROJ_LAVA) {
+      const dmg = type === PROJ_PELLET ? (world.prDamage[i] > 0 ? world.prDamage[i] : 18) : 0;
+      world.damageNpc(hitNpc, dmg, world.prVelX[i] * 0.25, 6, world.prVelZ[i] * 0.25, cb);
+      world.prActive[i] = 0;
+      continue;
+    }
+
+    if (hitBrick >= 0 || hitPlayer >= 0 || hitNpc >= 0) {
       if (type === PROJ_BOMB) {
         // Timebomb bounces & stays ticking
         world.prVelY[i] = Math.abs(world.prVelY[i]) * 0.45;

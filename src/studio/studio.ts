@@ -12,6 +12,11 @@ import {
   MAT_NEON,
   MAT_TRUSS,
   MAT_SPAWN,
+  MAT_INLET,
+  MAT_WELD,
+  MAT_GLUE,
+  MAT_UNIVERSAL,
+  MAT_MAX,
   BF_SOLID,
   BF_KILL,
   BF_BOUNCE,
@@ -25,6 +30,8 @@ import {
   BF_WATER,
   BF_SEAT,
   BF_CLICKABLE,
+  BF_NPC_SPAWN,
+  NPC_DEFAULT_PARAM,
   SHAPE_BOX,
   SHAPE_WEDGE,
   SHAPE_CYLINDER,
@@ -64,7 +71,7 @@ const HOVER_RGB = [1.0, 0.86, 0.18] as const;
 export type StudioPartKind =
   | 'brick' | 'wedge' | 'smooth' | 'neon' | 'cylinder' | 'sphere' | 'corner_wedge'
   | 'spawn' | 'kill' | 'bounce' | 'vanish' | 'truss' | 'destructible' | 'moving'
-  | 'water' | 'seat' | 'button' | 'clicker' | 'checkpoint' | 'finish'
+  | 'water' | 'seat' | 'button' | 'clicker' | 'checkpoint' | 'finish' | 'npc'
   | 'prefab_tree' | 'prefab_tower';
 export type StudioTemplate = 'baseplate' | 'island' | 'obby' | 'arena';
 
@@ -81,6 +88,7 @@ export interface StudioPartDef {
   defaultTag?: string;
   defaultPrompt?: string;
   clickDist?: number;
+  param?: number;
 }
 
 export const STUDIO_PARTS: readonly StudioPartDef[] = [
@@ -103,6 +111,7 @@ export const STUDIO_PARTS: readonly StudioPartDef[] = [
   { id: 'button',       label: 'Prompt Button',  size: [3, 1.5, 3],  defaultColor: 2,  mat: MAT_NEON,    flags: BF_SOLID, defaultTag: 'button', defaultPrompt: 'Press' },
   { id: 'clicker',      label: 'ClickDetector',  size: [3, 1.5, 3],  defaultColor: 6,  mat: MAT_NEON,    flags: BF_SOLID | BF_CLICKABLE, defaultTag: 'clicker', clickDist: 32 },
   { id: 'checkpoint',   label: 'Checkpoint',     size: [5, 1, 5],    defaultColor: 21, mat: MAT_SPAWN,   flags: BF_SOLID | BF_CHECKPOINT },
+  { id: 'npc',          label: 'NPC Spawner',    size: [2, 5, 2],    defaultColor: 3,  mat: MAT_NEON,    flags: BF_NPC_SPAWN, alpha: 0.6, param: NPC_DEFAULT_PARAM },
   { id: 'finish',       label: 'Finish Trophy',  size: [8, 1, 8],    defaultColor: 22, mat: MAT_NEON,    flags: BF_SOLID | BF_FINISH },
   { id: 'prefab_tree',  label: 'Blocky Tree',    size: [6, 10, 6],   defaultColor: 7,  mat: MAT_STUDDED, flags: BF_SOLID },
   { id: 'prefab_tower', label: 'Brick Tower',    size: [10, 14, 10], defaultColor: 1,  mat: MAT_STUDDED, flags: BF_SOLID | BF_DESTRUCTIBLE },
@@ -519,6 +528,20 @@ export class RoadblocksStudioEngine {
     }
   }
 
+  public setSelectedParam(param: number): void {
+    if (this.selectedIndices.size === 0) return;
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length || !(this.bricks[idx].flags & BF_NPC_SPAWN)) continue;
+      const before = { ...this.bricks[idx] };
+      this.bricks[idx].param = param | 0;
+      entries.push({ idx, before, after: { ...this.bricks[idx] } });
+    }
+    if (entries.length > 0) {
+      this.commitModify(entries);
+    }
+  }
+
   public setSelectedTag(tag: string): void {
     if (this.selectedIndices.size === 0) return;
     const clean = tag.trim().slice(0, 32);
@@ -668,7 +691,7 @@ export class RoadblocksStudioEngine {
 
   public setSelectedMaterial(mat: number): void {
     if (this.selectedIndices.size === 0) return;
-    const clamped = Math.max(0, Math.min(6, Math.floor(mat)));
+    const clamped = Math.max(0, Math.min(MAT_MAX, Math.floor(mat)));
     const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
     for (const idx of this.selectedIndices) {
       if (idx < 0 || idx >= this.bricks.length) continue;
@@ -1055,7 +1078,7 @@ export class RoadblocksStudioEngine {
       return Number.isFinite(v) ? v : fallback;
     };
     const needSel = () => this.selectedIndices.size > 0;
-    const matNames: Record<string, number> = { studded: MAT_STUDDED, smooth: MAT_SMOOTH, neon: MAT_NEON, truss: MAT_TRUSS, spawn: MAT_SPAWN };
+    const matNames: Record<string, number> = { studded: MAT_STUDDED, smooth: MAT_SMOOTH, neon: MAT_NEON, truss: MAT_TRUSS, spawn: MAT_SPAWN, inlet: MAT_INLET, weld: MAT_WELD, glue: MAT_GLUE, universal: MAT_UNIVERSAL };
     const shapeNames: Record<string, number> = { box: SHAPE_BOX, wedge: SHAPE_WEDGE, cylinder: SHAPE_CYLINDER, cyl: SHAPE_CYLINDER, sphere: SHAPE_SPHERE, corner: SHAPE_CORNER_WEDGE };
 
     switch (cmd) {
@@ -1204,7 +1227,7 @@ export class RoadblocksStudioEngine {
       case 'mat':
       case 'material': {
         const mIdx = args[0] && matNames[args[0].toLowerCase()] !== undefined ? matNames[args[0].toLowerCase()] : -1;
-        if (mIdx < 0) return { ok: false, message: 'Materials: studded, smooth, neon, truss, spawn' };
+        if (mIdx < 0) return { ok: false, message: 'Materials: studded, smooth, neon, truss, spawn, inlet, weld, glue, universal' };
         this.setSelectedMaterial(mIdx);
         return { ok: true, message: `Applied material "${args[0]}".` };
       }
@@ -1759,6 +1782,7 @@ export class RoadblocksStudioEngine {
         tag: def.defaultTag,
         prompt: def.defaultPrompt,
         clickDist: def.clickDist,
+        param: def.param,
         rotY: this.placeRotY,
         moveAxis: def.moveAxis,
         moveAmp: def.moveAxis ? 6 : undefined,

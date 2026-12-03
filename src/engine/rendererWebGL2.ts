@@ -268,6 +268,10 @@ void main() {
   float specStr = 0.34;
   float emissive = 0.0;
 
+  float surfLx = (vLocalPos.x + 0.5) * sc.x;
+  float surfLz = (vLocalPos.z + 0.5) * sc.z;
+  float surfAA = 1.0 - smoothstep(0.18, 0.56, max(fwidth(surfLx), fwidth(surfLz)));
+
   if (matType == 0) {
     float lx = (vLocalPos.x + 0.5) * sc.x;
     float ly = (vLocalPos.y + 0.5) * sc.y;
@@ -316,6 +320,34 @@ void main() {
     baseCol = mix(baseCol * 0.35, baseCol * 1.45 + vec3(0.18), bar);
     specPow = 64.0;
     specStr = 0.48;
+  } else if (matType >= 7 && matType <= 10) {
+    // Classic surfaces on top/bottom faces: 7 Inlet, 8 Weld, 9 Glue, 10 Universal (keep in sync with WebGPU)
+    float lx = surfLx;
+    float lz = surfLz;
+    float aa = surfAA;
+    if (abs(vLocalNorm.y) > 0.9) {
+      vec2 cell = fract(vec2(lx, lz)) - 0.5;
+      float d = length(cell);
+      float shade = 0.0;
+      if (matType == 7) {
+        shade = 0.30 * (1.0 - smoothstep(0.26, 0.31, d)) + 0.12 * smoothstep(0.26, 0.31, d) * (1.0 - smoothstep(0.31, 0.36, d));
+      } else if (matType == 8) {
+        vec2 w = vec2(lx * 2.0, lz * 4.0);
+        w.x += (floor(w.y) - 2.0 * floor(w.y * 0.5)) * 0.5;
+        vec2 f = fract(w);
+        shade = 0.28 * (1.0 - smoothstep(0.08, 0.14, min(f.x, 1.0 - f.x)) * smoothstep(0.10, 0.18, min(f.y, 1.0 - f.y)));
+      } else if (matType == 9) {
+        float g1 = fract((lx + lz) * 1.5);
+        float g2 = fract((lx - lz) * 1.5);
+        shade = 0.24 * (1.0 - smoothstep(0.06, 0.13, min(min(g1, 1.0 - g1), min(g2, 1.0 - g2))));
+      } else {
+        float rim = smoothstep(0.24, 0.32, d) * (1.0 - smoothstep(0.32, 0.39, d));
+        shade = 0.30 * (1.0 - smoothstep(0.12, 0.17, d));
+        vec2 dir2 = cell / max(d, 0.001);
+        N = normalize(N + vec3(dir2.x, 0.0, dir2.y) * rim * 0.52 * aa);
+      }
+      baseCol *= 1.0 - shade * aa;
+    }
   } else if (matType == 6) {
     baseCol = evalTShirt(vLocalPos, vLocalNorm, baseCol, int(vParams.y + 0.5));
   } else if (matType == 5) {
