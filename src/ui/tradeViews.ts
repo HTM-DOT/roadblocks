@@ -174,6 +174,8 @@ export async function renderTradesPageView(
     });
     container.querySelectorAll<HTMLButtonElement>('[data-tr-act]').forEach((b) => {
       b.addEventListener('click', async () => {
+        if (b.disabled) return;
+        b.disabled = true;
         const act = b.dataset.trAct as 'accept' | 'decline' | 'cancel';
         try {
           await platformApi.respondToTrade(b.dataset.trId!, act);
@@ -181,6 +183,7 @@ export async function renderTradesPageView(
           cb.onChanged();
           draw();
         } catch (err) {
+          b.disabled = false;
           cb.onToast((err as Error).message);
         }
       });
@@ -258,7 +261,7 @@ export async function openTradeComposerModal(
                 <input id="trc-offer-bux" type="number" min="0" max="${platformApi.currentUser!.roadbux}" step="1" value="${offerBux}"
                   class="mt-1 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1 text-xs" />
               </label>
-              ${offerBux > 0 ? `<div class="text-[11px] text-[#15803d]">${esc(targetUsername)} receives ${computeSellerPayout(offerBux).net} R$ (30% fee)</div>` : ''}
+              <div id="trc-offer-net" class="text-[11px] text-[#15803d] min-h-[16px]">${offerBux > 0 ? `${esc(targetUsername)} receives ${computeSellerPayout(offerBux).net} R$ (30% fee)` : ''}</div>
             </div>
 
             <div class="space-y-2">
@@ -269,7 +272,7 @@ export async function openTradeComposerModal(
                 <input id="trc-req-bux" type="number" min="0" max="1000000" step="1" value="${requestBux}"
                   class="mt-1 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1 text-xs" />
               </label>
-              ${requestBux > 0 ? `<div class="text-[11px] text-[#15803d]">You receive ${computeSellerPayout(requestBux).net} R$ (30% fee)</div>` : ''}
+              <div id="trc-req-net" class="text-[11px] text-[#15803d] min-h-[16px]">${requestBux > 0 ? `You receive ${computeSellerPayout(requestBux).net} R$ (30% fee)` : ''}</div>
             </div>
           </div>
 
@@ -295,15 +298,23 @@ export async function openTradeComposerModal(
       });
     });
 
-    host.querySelector('#trc-offer-bux')?.addEventListener('input', (e) => {
-      offerBux = Math.max(0, Math.floor(Number((e.target as HTMLInputElement).value) || 0));
-      if (offerBux > 0) requestBux = 0;
-      render();
+    const offerInp = host.querySelector<HTMLInputElement>('#trc-offer-bux');
+    const reqInp = host.querySelector<HTMLInputElement>('#trc-req-bux');
+    const updateFeePreviews = () => {
+      const oNet = host.querySelector('#trc-offer-net');
+      const rNet = host.querySelector('#trc-req-net');
+      if (oNet) oNet.textContent = offerBux > 0 ? `${targetUsername} receives ${computeSellerPayout(offerBux).net} R$ (30% fee)` : '';
+      if (rNet) rNet.textContent = requestBux > 0 ? `You receive ${computeSellerPayout(requestBux).net} R$ (30% fee)` : '';
+    };
+    offerInp?.addEventListener('input', () => {
+      offerBux = Math.max(0, Math.floor(Number(offerInp.value) || 0));
+      if (offerBux > 0 && requestBux > 0) { requestBux = 0; if (reqInp) reqInp.value = '0'; }
+      updateFeePreviews();
     });
-    host.querySelector('#trc-req-bux')?.addEventListener('input', (e) => {
-      requestBux = Math.max(0, Math.floor(Number((e.target as HTMLInputElement).value) || 0));
-      if (requestBux > 0) offerBux = 0;
-      render();
+    reqInp?.addEventListener('input', () => {
+      requestBux = Math.max(0, Math.floor(Number(reqInp.value) || 0));
+      if (requestBux > 0 && offerBux > 0) { offerBux = 0; if (offerInp) offerInp.value = '0'; }
+      updateFeePreviews();
     });
 
     host.querySelector('#trc-send')?.addEventListener('click', async () => {

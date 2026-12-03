@@ -1012,24 +1012,28 @@ export class PlatformClient {
     if (this.isOfflineMode()) {
       let currency: 'free' | 'tix' | 'bux' = 'tix';
       let price = 0;
+      let alreadyOwned = false;
       if (kind === 'hat') {
         const d = HAT_DEFS.find((x) => x.id === Number(itemId));
         if (!d) throw new Error('Item not found');
+        alreadyOwned = store.isHatUnlocked(d.id);
         currency = d.currency; price = d.price;
       } else if (kind === 'face') {
         const d = FACE_DEFS.find((x) => x.id === Number(itemId));
         if (!d) throw new Error('Item not found');
+        alreadyOwned = store.isFaceUnlocked(d.id);
         currency = d.currency; price = d.price;
       } else if (kind === 'tshirt') {
         const d = TSHIRT_DEFS.find((x) => x.id === Number(itemId));
         if (!d) throw new Error('Item not found');
+        alreadyOwned = store.isTShirtUnlocked(d.id);
         currency = d.currency; price = d.price;
       } else if (kind === 'bundle') {
         const d = BUNDLE_DEFS.find((x) => x.id === String(itemId));
         if (!d) throw new Error('Bundle not found');
         currency = d.currency; price = d.price;
       }
-      if (currency !== 'free' && price > 0) {
+      if (!alreadyOwned && currency !== 'free' && price > 0) {
         const ok = currency === 'bux'
           ? store.spendCurrency(0, price)
           : store.spendCurrency(price, 0);
@@ -1057,7 +1061,7 @@ export class PlatformClient {
       avatar: res.user.avatar,
       customTShirtPixels: res.user.customTShirtPixels,
     });
-    this.refreshCatalog().catch(() => {});
+    await this.refreshCatalog().catch(() => {});
     this.emit();
     return res.user;
   }
@@ -1124,7 +1128,7 @@ export class PlatformClient {
       avatar: res.user.avatar,
       customTShirtPixels: res.user.customTShirtPixels,
     });
-    this.refreshCatalog().catch(() => {});
+    await this.refreshCatalog().catch(() => {});
     this.emit();
     return res.trade;
   }

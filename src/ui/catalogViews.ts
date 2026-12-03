@@ -440,7 +440,7 @@ export function mountCatalogItemDetailView(
   const isLimitedActive = meta?.status === 'limited' || meta?.status === 'limited-u';
   const isLimitedU = meta?.status === 'limited-u';
   const remainingStock = isLimitedU ? Math.max(0, (meta.stock ?? 0) - meta.minted) : 0;
-  const canBuyOfficial = !item.offSale && (!owned || (isLimitedU && remainingStock > 0));
+  const canBuyOfficial = !item.offSale && (!owned || (!isOffline && isLimitedU && remainingStock > 0));
   const itemListings = platformApi.isOnlineMode()
     ? platformApi.resaleListings.filter((l) => l.itemKey === item.key)
     : [];
@@ -637,7 +637,7 @@ export function mountCatalogItemDetailView(
       const rem = targetAt - Date.now();
       if (rem <= 0) {
         if (countdownTimer !== null) { clearInterval(countdownTimer); countdownTimer = null; }
-        platformApi.refreshCatalog().then(() => cb.onOpenItem(item.key)).catch(() => {});
+        platformApi.hydrateOnlineState().then(() => cb.onOpenItem(item.key)).catch(() => {});
         return;
       }
       pill.textContent = `GOING LIMITED IN ${formatCountdown(rem)}`;
@@ -676,17 +676,21 @@ export function mountCatalogItemDetailView(
     cb.onToast(`Equipped "${item.name}"!`);
   };
 
-  container.querySelector('#cid-buy')?.addEventListener('click', async () => {
+  const buyBtn = container.querySelector<HTMLButtonElement>('#cid-buy');
+  buyBtn?.addEventListener('click', async () => {
+    if (buyBtn.disabled) return;
     if (platformApi.isOnlineMode() && !platformApi.currentUser) {
       cb.onRequireAuth();
       return;
     }
+    buyBtn.disabled = true;
     try {
       await platformApi.buyCatalogItem(item.kind, item.rawId);
       uiSound('uiPurchase');
       await equipItem();
       cb.onOpenItem(item.key);
     } catch (err) {
+      buyBtn.disabled = false;
       cb.onToast((err as Error).message);
     }
   });
@@ -731,13 +735,16 @@ export function mountCatalogItemDetailView(
 
   container.querySelectorAll<HTMLButtonElement>('[data-buy-resale]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
       if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
+      btn.disabled = true;
       try {
         await platformApi.buyResale(btn.dataset.buyResale!);
         uiSound('uiPurchase');
         cb.onToast(`Purchased Limited "${item.name}"!`);
         cb.onOpenItem(item.key);
       } catch (err) {
+        btn.disabled = false;
         cb.onToast((err as Error).message);
       }
     });

@@ -288,6 +288,7 @@ export async function startServer(
   });
 
   app.get('/api/auth/me', (req, res) => {
+    if (finalizeDueLimiteds(repo.state)) repo.scheduleSave();
     const user = authUser(req);
     if (!user) { res.json({ user: null, dailyStipendAwarded: false }); return; }
     const dailyStipendAwarded = repo.claimDailyStipend(user);

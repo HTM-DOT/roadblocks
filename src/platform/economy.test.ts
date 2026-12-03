@@ -76,3 +76,24 @@ test('Economy pure helpers: 30% fee, RAP window, resale validation, countdown', 
   assert.equal(formatCountdown(3_661_000), '01:01:01');
   assert.equal(formatCountdown(0), '00:00:00');
 });
+
+test('Offline buyCatalogItem does not re-charge for an already-owned R$-only hat', async () => {
+  const mem = new Map<string, string>();
+  (globalThis as any).window = { location: { hostname: 'localhost', origin: 'http://localhost', protocol: 'http:' } };
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, String(v)); },
+    removeItem: (k: string) => { mem.delete(k); },
+  };
+  const { store } = await import('./store');
+  const { platformApi } = await import('./api');
+  platformApi.appMode = 'offline';
+  platformApi.mode = 'offline';
+  store.get().roadbux = 2500;
+
+  await platformApi.buyCatalogItem('hat', 15);
+  assert.equal(store.get().roadbux, 1500);
+  // Buying again offline must be a no-op (not charge another 1,000 R$)
+  await platformApi.buyCatalogItem('hat', 15);
+  assert.equal(store.get().roadbux, 1500);
+});

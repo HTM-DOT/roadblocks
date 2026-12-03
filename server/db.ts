@@ -30,6 +30,10 @@ import {
 import {
   CLASSIC_AVATAR_PRESETS,
   OFFICIAL_ACCOUNTS,
+  HAT_DEFS,
+  FACE_DEFS,
+  TSHIRT_DEFS,
+  isItemFree,
   defaultAvatar,
   sanitizeAvatar,
   type AvatarConfig,
@@ -348,6 +352,13 @@ export class RoadblocksRepository {
     }
     const { salt, hash } = hashPassword(password);
     const preset = CLASSIC_AVATAR_PRESETS[starterPresetIdx % CLASSIC_AVATAR_PRESETS.length] || { config: defaultAvatar() };
+    const startAv = sanitizeAvatar(preset.config);
+    const startHat = HAT_DEFS.find((h) => h.id === startAv.hat);
+    const startFace = FACE_DEFS.find((f) => f.id === startAv.face);
+    const startTShirt = TSHIRT_DEFS.find((t) => t.id === startAv.tshirt);
+    if (startHat && !isItemFree(startHat)) startAv.hat = 0;
+    if (startFace && !isItemFree(startFace)) startAv.face = 0;
+    if (startTShirt && !isItemFree(startTShirt)) startAv.tshirt = 0;
     const id = 'usr-' + crypto.randomBytes(6).toString('hex');
     const user: UserRecord = {
       id,
@@ -365,7 +376,7 @@ export class RoadblocksRepository {
       roadbux: 15,
       bio: `Hi, I'm ${clean}! Welcome to my Roadblocks profile.`,
       statusBlurb: 'Exploring Roadblocks!',
-      avatar: sanitizeAvatar(preset.config),
+      avatar: startAv,
       customTShirtId: null,
       ownedHats: [0, 1, 2],
       ownedFaces: [0, 1, 2, 3, 4, 5],

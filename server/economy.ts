@@ -76,12 +76,15 @@ export function syncUserLimitedOwnership(state: DbStateSnapshot, user: UserRecor
   if (def.kind === 'hat') {
     user.ownedHats = user.ownedHats.filter((id) => id !== def.id);
     if (user.avatar.hat === def.id) user.avatar.hat = 0;
+    for (const o of user.savedOutfits || []) { if (o.avatar.hat === def.id) o.avatar.hat = 0; }
   } else if (def.kind === 'face') {
     user.ownedFaces = user.ownedFaces.filter((id) => id !== def.id);
     if (user.avatar.face === def.id) user.avatar.face = 0;
+    for (const o of user.savedOutfits || []) { if (o.avatar.face === def.id) o.avatar.face = 0; }
   } else if (def.kind === 'tshirt') {
     user.ownedTShirts = user.ownedTShirts.filter((id) => id !== def.id);
     if (user.avatar.tshirt === def.id) user.avatar.tshirt = 0;
+    for (const o of user.savedOutfits || []) { if (o.avatar.tshirt === def.id) o.avatar.tshirt = 0; }
   }
 }
 

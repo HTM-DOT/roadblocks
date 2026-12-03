@@ -379,3 +379,67 @@ test('HTTP economy routes: catalog limitedMeta, profile R$-only guard, admin pro
     if (prevKey === undefined) delete process.env.ROADBLOCKS_ADMIN_KEY; else process.env.ROADBLOCKS_ADMIN_KEY = prevKey;
   }
 });
+
+test('Review fixes: savedOutfits cleared on last-copy sale, starterPreset strips paid items, /api/auth/me finalizes due Limiteds', async () => {
+  const t0 = 1_700_000_000_000;
+  const alice = makeUser('u1', 'Alice', {
+    roadbux: 2000,
+    savedOutfits: [{ id: 'out-1', name: 'Glacier', avatar: { ...defaultAvatar(), hat: 15 }, customTShirtId: null, createdAt: t0 }],
+  });
+  const bob = makeUser('u2', 'Bob', { roadbux: 2000 });
+  const state = makeState([alice, bob]);
+  bootstrapLimitedCatalog(state, t0);
+
+  const buy = buyOfficialCatalogItem(state, alice, 'hat', 15, t0);
+  assert.equal(buy.ok, true);
+  const instId = buy.ok ? buy.instance!.id : '';
+  assert.equal(listInstanceForResale(state, alice, instId, 100, t0 + 10).ok, true);
+  assert.equal(buyResaleInstance(state, bob, instId, t0 + 20).ok, true);
+  // Important #2: savedOutfits must reset hat:15 -> 0 after losing last copy
+  assert.equal(alice.savedOutfits![0].avatar.hat, 0);
+
+  // Important #4 & #8 over HTTP
+  const os = await import('node:os');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const tmpDb = path.join(os.tmpdir(), `roadblocks-econ-fix-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  const { startServer } = await import('./index');
+  const srv = await startServer(0, { host: '127.0.0.1', attachWs: false });
+  const base = `http://127.0.0.1:${srv.port}`;
+  try {
+    // Signup with starterPreset=7 (Wizard: paid hat:8, R$-only face:8, paid tshirt:6) must clamp unowned items to 0
+    const r = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'PresetTester', password: 'password123', starterPreset: 7 }),
+    });
+    assert.equal(r.status, 201);
+    const cookie = r.headers.get('set-cookie')!.split(';')[0];
+    const data = await r.json() as any;
+    assert.equal(data.user.avatar.hat, 0);
+    assert.equal(data.user.avatar.face, 0);
+    assert.equal(data.user.avatar.tshirt, 0);
+
+    // Buy Domino Crown (hat:7), fast-forward scheduledLimitedAt into past, then call GET /api/auth/me BEFORE /api/catalog
+    const u = srv.repo.state.users[data.user.id];
+    u.roadbux = 100;
+    const buyDom = await fetch(`${base}/api/catalog/buy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ kind: 'hat', itemId: 7 }),
+    });
+    assert.equal(buyDom.status, 200);
+    srv.repo.state.limitedMeta!['hat:7'].scheduledLimitedAt = Date.now() - 1000;
+
+    const meRes = await fetch(`${base}/api/auth/me`, { headers: { Cookie: cookie } });
+    const me = await meRes.json() as any;
+    assert.equal(me.user.limitedInstances.some((i: any) => i.itemKey === 'hat:7'), true);
+  } finally {
+    srv.httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.httpServer.close(() => resolve()));
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+  }
+});

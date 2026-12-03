@@ -177,7 +177,7 @@ export class BloxPortalApp {
       this.renderModeChooserIfNeeded();
       this.renderTopbar();
       this.renderColdBanner();
-      if (this.page === 'home' || this.page === 'games' || this.page === 'servers' || this.page === 'create' || (this.page === 'game-detail' && this.detailTab === 'servers')) {
+      if (this.page === 'home' || this.page === 'games' || this.page === 'servers' || this.page === 'create' || this.page === 'catalog' || this.page === 'trades' || (this.page === 'game-detail' && this.detailTab === 'servers')) {
         this.renderPage();
       }
     });
@@ -1717,7 +1717,7 @@ export class BloxPortalApp {
       body.querySelectorAll<HTMLButtonElement>('[data-shop-item]').forEach((b) => b.addEventListener('click', () => this.navigate('catalog-item', { itemKey: b.dataset.shopItem! })));
     } else if (this.avatarTab === 'hats') {
       body.innerHTML = `<div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[380px] overflow-y-auto">${HAT_DEFS.map((h) => {
-        const owned = isItemFree(h) || (u ? u.ownedHats.includes(h.id) : store.isHatUnlocked(h.id));
+        const owned = isItemFree(h) || (platformApi.isOfflineMode() ? store.isHatUnlocked(h.id) : (u ? u.ownedHats.includes(h.id) : false));
         const active = av.hat === h.id;
         return `<div class="rbx-subpanel p-2.5 flex items-center justify-between gap-2 ${active ? 'border-2 border-[#196ec7] bg-[#eef5ff]' : ''}">
           <div class="flex items-center gap-2 min-w-0">
