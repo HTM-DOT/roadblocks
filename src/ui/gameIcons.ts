@@ -95,18 +95,17 @@ export const GAME_ICON_DEFS = {
   // ---- Hands ----
   wave: (p: string) =>
     `<defs>${radial(p + 'h', SKIN, 0.4, 0.3, 0.85)}</defs>` +
-    [[5.2, 3.2], [7.7, 2.2], [10.2, 3]].map(([x, y]) =>
-      `<rect x="${x}" y="${y}" width="2.2" height="${9.4 - y}" rx="1.1" fill="url(#${p}h)" ${line('#8a4d00', 0.9)}/>`).join('') +
-    `<rect x="4.6" y="7.6" width="8.6" height="6.6" rx="2.2" fill="url(#${p}h)" ${line('#8a4d00', 0.9)}/>` +
-    `<rect x="2.6" y="9" width="2.4" height="4.4" rx="1.2" fill="url(#${p}h)" ${line('#8a4d00', 0.9)}/>` +
-    gloss(p + 'g', 'M5.6 8h6.6v1.4H5.6z'),
+    [[5.6, 3.6, 6], [7.6, 2.4, 7], [9.6, 2.8, 6.6]].map(([x, y, h]) =>
+      `<rect x="${x}" y="${y}" width="1.9" height="${h}" rx=".95" fill="url(#${p}h)" ${line('#8a4d00', 0.9)}/>`).join('') +
+    `<rect x="3.4" y="8.6" width="2.6" height="4.4" rx="1.3" fill="url(#${p}h)" ${line('#8a4d00', 0.9)}/>` +
+    `<rect x="5.4" y="7.6" width="7" height="8" rx="2.6" fill="url(#${p}h)" ${line('#8a4d00', 0.9)}/>` +
+    gloss(p + 'g', 'M6.4 8.6h5.6v1.4H6.4z') +
+    `<path d="M15 5.6a2.6 2.6 0 0 1 0 3.8M17.4 3.6a5 5 0 0 1 0 8.2" fill="none" stroke="#ffb400" stroke-width="1.2" stroke-linecap="round"/>`,
   clap: (p: string) =>
     `<defs>${radial(p + 'h', SKIN, 0.4, 0.3, 0.85)}</defs>` +
-    `<rect x="2.6" y="7.8" width="8" height="4.6" rx="2.3" transform="rotate(-25 10 10)" fill="url(#${p}h)" ${line('#8a4d00', 0.9)}/>` +
-    `<rect x="9.4" y="7.8" width="8" height="4.6" rx="2.3" transform="rotate(25 10 10)" fill="url(#${p}h)" ${line('#8a4d00', 0.9)}/>` +
-    `<g transform="rotate(-25 10 10)">${gloss(p + 'g', 'M3.6 8.6h6.8v1.2H3.6z')}</g>` +
-    `<g transform="rotate(25 10 10)">${gloss(p + 'k', 'M10.6 8.6h6.8v1.2h-6.8z')}</g>` +
-    `<path d="M10 1.4v2M4.4 2.4l1.4 1.6M15.6 2.4l-1.4 1.6" stroke="#ffb400" stroke-width="1.2" stroke-linecap="round"/>`,
+    `<g transform="rotate(-32 10 10)"><rect x="2.6" y="7.4" width="7.6" height="5.4" rx="2.6" fill="url(#${p}h)" ${line('#8a4d00', 0.9)}/>${gloss(p + 'g', 'M4 8.6h5.6v1.2H4z')}</g>` +
+    `<g transform="rotate(32 10 10)"><rect x="9.8" y="7.4" width="7.6" height="5.4" rx="2.6" fill="url(#${p}h)" ${line('#8a4d00', 0.9)}/>${gloss(p + 'k', 'M10.4 8.6H16v1.2h-5.6z')}</g>` +
+    `<path d="M10 2.8v2.2M5 4.4l1.4 1.4M15 4.4l-1.4 1.4" stroke="#ffb400" stroke-width="1.2" stroke-linecap="round"/>`,
   fist: (p: string) =>
     `<defs>${radial(p + 'h', SKIN, 0.4, 0.3, 0.85)}</defs>` +
     `<rect x="4.4" y="5.2" width="11.2" height="9.6" rx="3" fill="url(#${p}h)" ${line('#8a4d00')}/>` +
@@ -192,12 +191,20 @@ export const GAME_ICON_DEFS = {
     `<path d="M10 4.6v8.4M7 10.2l3 3 3-3" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>` +
     gloss(p + 'g', 'M4.4 8.2a6 6 0 0 1 6-5.4 5.4 5.4 0 0 0-6 5.4z'),
   quake: (p: string) =>
-    solid(p + 'g', [[0, '#e0b27a'], [1, '#6a3c14']], 'M1.8 13.4L4.6 11l3 1.8 2.4-3.2 3 1.6 2.2-2.4 4.2 2.6V17H1.8z', '#3d1f08') +
-    `<path d="M3.2 7.2h2M14.8 7.2h2M10 3v2" stroke="#8a5200" stroke-width="1.2" stroke-linecap="round"/>` +
-    gloss(p + 'h', 'M4.6 11.4l3 1.4 2.4-3.2 3 1.6 2.2-2.4.8.6-2.2 2.6-2.4-1.2-2.4 3.2-3-1.4z'),
+    `<defs>${radial(p + 'f', [[0, '#e0b27a'], [1, '#6a3c14']])}${radial(p + 't', [[0, '#fff0c8'], [1, '#c98b4a']], 0.4, 0.3, 0.9)}</defs>` +
+    `<path d="M3.2 8.4h12.2v8.2H3.2z" fill="url(#${p}f)" ${line('#3d1f08')}/>` +
+    `<path d="M3.2 8.4L5.8 5.6h12.2l-2.6 2.8z" fill="url(#${p}t)" ${line('#3d1f08')}/>` +
+    `<path d="M7.2 8.4L8.6 11.2 7 12.8 9.2 15.6 8.2 17.2" fill="none" stroke="#1a0c02" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>` +
+    `<path d="M13.4 13.2l1.4-.9 1.1 1.2-.7 1.3z" fill="#8a5200" ${line('#3d1f08', 0.6)}/>` +
+    `<path d="M11.2 16.4l1-.6.8.9-.6.9z" fill="#8a5200" ${line('#3d1f08', 0.6)}/>` +
+    `<path d="M3.2 3.6h2M15.4 3.6h1.6M10 1.6v2" stroke="#8a5200" stroke-width="1.2" stroke-linecap="round"/>` +
+    gloss(p + 'g', 'M4 6.6l1.8-1.2h10.4l-.8.8-10.6.4z'),
 
   // ---- Weapons ----
-  bow: (p: string) => rod('M14.6 2.6C6.4 6.4 6.4 13.6 14.6 17.4', 1.8) +
+  bow: (p: string) =>
+    rod('M14.6 2.6C6.4 6.4 6.4 13.6 14.6 17.4', 1.8) +
+    `<path d="M14.6 2.6V17.4" fill="none" stroke="#f2f5f8" stroke-width=".7" stroke-linecap="round"/>` +
+    `<path d="M6.3 8.2l3.6 1.2M6.1 10.2l3.6 1.2M6.2 12.2l3.4 1.2" stroke="#2a1404" stroke-width=".9" stroke-linecap="round"/>` +
     gloss(p + 'g', 'M13.4 3.4C7.6 7 7.6 13 13.4 16.4l.4-.2C8.6 13 8.6 7 13.8 3.2z'),
   arrow: (p: string) =>
     `<defs>${radial(p + 's', STEEL)}</defs>` +
@@ -235,21 +242,24 @@ export const GAME_ICON_DEFS = {
     `<rect x="9" y="13.2" width="2" height="4" rx=".6" fill="#5a3214" ${line('#3d1f08', 0.8)}/>` +
     `</g>`,
   gun: (p: string) =>
-    `<defs>${linear(p + 'b', STEEL)}</defs>` +
-    `<rect x="3" y="5.4" width="10.6" height="3.2" rx="1" fill="url(#${p}b)" ${line('#3f4a5a', 0.9)}/>` +
-    `<path d="M10.2 8.4h3.4l.8 5.6h-3.2z" fill="#3a4250" ${line('#161b22', 0.8)}/>` +
-    `<path d="M12.6 11.4h1.4" stroke="#161b22" stroke-width=".8"/>` +
-    gloss(p + 'g', 'M3.4 5.6h10v1.2h-10z'),
+    `<defs>${radial(p + 's', STEEL)}${radial(p + 'd', [[0, '#8a96a8'], [1, '#2b323c']], 0.4, 0.3, 0.9)}${radial(p + 'e', [[0, '#ffffff'], [0.5, '#58e0ff'], [1, '#0a7ab8']])}</defs>` +
+    `<rect x="1.8" y="6.2" width="9.4" height="2.8" rx="1" fill="url(#${p}s)" ${line('#3f4a5a', 0.9)}/>` +
+    `<path d="M10.6 10.2h2.8l-1.1 5.1c-.1.5-.5.9-1 .9H10c-.5 0-.8-.4-.7-.9z" fill="url(#${p}d)" ${line('#161b22', 0.9)}/>` +
+    `<rect x="7.2" y="5" width="6.6" height="5.6" rx="1.6" fill="url(#${p}d)" ${line('#161b22', 0.9)}/>` +
+    `<rect x="9.2" y="6.6" width="3.6" height=".9" rx=".45" fill="#58e0ff"/>` +
+    `<path d="M11.2 11.6l.6 1.6" stroke="#161b22" stroke-width=".8" stroke-linecap="round"/>` +
+    `<circle cx="1.6" cy="7.6" r="1.2" fill="url(#${p}e)"/>` +
+    gloss(p + 'g', 'M2.8 6.6h7.6v.9H2.8z'),
   hammer: (p: string) =>
     `<defs>${linear(p + 'h', STEEL)}</defs>` +
     rod('M10 7.6V17.6', 2) +
     `<rect x="4.6" y="3" width="10.8" height="4.8" rx="1.2" fill="url(#${p}h)" ${line('#3f4a5a', 0.9)}/>` +
     gloss(p + 'g', 'M5.6 3.8h8.8v1.2H5.6zM9.2 8v9.6h.4V8z'),
   scythe: (p: string) =>
-    `<defs>${linear(p + 'b', STEEL)}</defs>` +
-    rod('M4 17L12 4.2', 1.4) +
-    `<path d="M11.8 3.6c3.4-.6 5.8 1.6 5.6 4.6-.2 2.4-2.2 3.2-4 3.2l-.6-1.4c1.4 0 2.4-.6 2.4-1.8-.2-1.8-2-2.6-3.6-2.6z" fill="url(#${p}b)" ${line('#3f4a5a', 0.9)}/>` +
-    gloss(p + 'g', 'M11.6 4.6c2.4-1 4.6.4 4.6 2.4-1.4-.8-3-1.2-4.6-.8zM4.2 16.6L12.2 4.4l.4.4L4.6 17z'),
+    `<defs>${radial(p + 's', STEEL)}</defs>` +
+    rod('M4.4 18L9.4 7.6', 1.8) +
+    `<path d="M6.2 2.6C12.8 1.2 18.6 5.4 17.8 10.6 17.6 8.2 15.4 6.2 12.6 6 9.6 5.8 7.6 7.4 7 9.2 5.8 7.2 5.2 4.6 6.2 2.6Z" fill="url(#${p}s)" ${line('#3f4a5a', 0.9)}/>` +
+    gloss(p + 'g', 'M7.2 3.4C11.4 2.6 14.8 4.2 16.4 6.8 13.4 4.9 10.2 4.8 7.2 5.4z'),
 
   // ---- Loot ----
   coin: (p: string) =>
@@ -313,13 +323,16 @@ export const GAME_ICON_DEFS = {
     `<circle cx="10" cy="12.6" r="1.1" fill="#c62a1c" stroke="#6e0d06" stroke-width=".6"/>` +
     gloss(p + 'g', 'M4.2 6.4c3.4-1.4 8-1.6 11.6 0-3.8-.8-7.8-.6-11.6 0z'),
   cake: (p: string) =>
-    `<defs>${radial(p + 'c', PINK)}</defs>` +
-    `<rect x="3.2" y="11" width="13.6" height="5.6" rx="1.2" fill="url(#${p}c)" ${line('#8a1e4a', 0.9)}/>` +
-    `<rect x="4.8" y="7.6" width="10.4" height="4" rx="1.2" fill="url(#${p}c)" ${line('#8a1e4a', 0.9)}/>` +
-    `<path d="M3.4 11.4c0-.8.5-1 1-.8 1.2 1 2.6 1 3.6 0 1 1 2.6 1 3.6 0 1 1 2.6 1 3.6 0 1 1 2.6 1 3.6 0 .5-.2 1 0 1 .8z" fill="#fff" ${line('#b0306a', 0.6)}/>` +
-    `<rect x="9.4" y="3.6" width="1.2" height="4" rx=".5" fill="#ffd426" ${line('#8a5200', 0.6)}/>` +
-    `<ellipse cx="10" cy="3" rx=".9" ry="1.3" fill="#ff8a1f"/>` +
-    gloss(p + 'g', 'M5.4 8.2h9.2v1H5.4z'),
+    `<defs>${radial(p + 's', [[0, '#ffe9a8'], [1, '#c98b4a']], 0.4, 0.3, 0.9)}${radial(p + 'f', PINK, 0.4, 0.3, 0.85)}${radial(p + 'c', RED, 0.4, 0.3, 0.85)}</defs>` +
+    `<ellipse cx="10" cy="16.8" rx="8" ry="1.6" fill="#dfe6ee" ${line('#7a8594', 0.8)}/>` +
+    `<rect x="3.2" y="12.2" width="13.6" height="4.2" rx="1" fill="url(#${p}s)" ${line('#8a4d00', 0.9)}/>` +
+    `<rect x="3.2" y="10.6" width="13.6" height="1.8" fill="#fffaf0" ${line('#c9a56a', 0.6)}/>` +
+    `<rect x="3.2" y="8.8" width="13.6" height="2" rx=".6" fill="url(#${p}s)" ${line('#8a4d00', 0.9)}/>` +
+    `<path d="M3 9.4V7.6c0-.9.7-1.4 1.6-1.4h10.8c.9 0 1.6.5 1.6 1.4v1.8c-.8 0-1 1.2-2 1.2s-1.2-1.4-2.4-1.4-1.2 1.6-2.4 1.6-1.2-1.6-2.4-1.6-1.2 1.4-2.4 1.4-1.2-1.2-2.1-1.2z" fill="url(#${p}f)" ${line('#8a1e4a', 0.8)}/>` +
+    `<path d="M10 6.2C10 5 10.8 4 12 3.6" fill="none" stroke="#4fb24a" stroke-width="1" stroke-linecap="round"/>` +
+    `<circle cx="10" cy="6.2" r="1.2" fill="url(#${p}c)" ${line('#6e0d06', 0.6)}/>` +
+    `<path d="M5.8 8l.8-.3M9.2 8.4l.8-.4M13 8l.8-.2" stroke="#2b8be0" stroke-width=".9" stroke-linecap="round"/>` +
+    gloss(p + 'g', 'M4.8 7.6h10.4v.8H4.8z'),
   bread: (p: string) =>
     solid(p + 'b', [[0, '#ffe2a0'], [0.5, '#d9913a'], [1, '#6a3510']], 'M3 13.4c-.8-3.4 1.4-6.6 5.6-6.6h2.8c4.2 0 6.4 3.2 5.6 6.6-.2.9-.9 1.4-1.8 1.4H4.8c-.9 0-1.6-.5-1.8-1.4z', '#5a2a08') +
     `<path d="M6.8 8.6l1 2.2M10 7.8v2.6M13.2 8.6l-1 2.2" fill="none" stroke="#fff4dc" stroke-width=".9" stroke-linecap="round"/>` +
