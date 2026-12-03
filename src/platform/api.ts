@@ -183,7 +183,11 @@ export class PlatformClient {
   }
 
   private saveOfflinePlaces(): void {
-    try { localStorage.setItem(OFFLINE_PLACES_KEY, JSON.stringify(this.offlinePlaces)); } catch { /* ignore */ }
+    try {
+      localStorage.setItem(OFFLINE_PLACES_KEY, JSON.stringify(this.offlinePlaces));
+    } catch {
+      throw new Error('Offline storage full (browser ~5 MB limit). Publish online or reduce brick count.');
+    }
   }
 
   private saveOfflineTShirts(): void {
@@ -833,10 +837,16 @@ export class PlatformClient {
       createdAt: now,
       updatedAt: now,
     };
+    const prevOffline = this.offlinePlaces.slice();
     const idx = this.offlinePlaces.findIndex((p) => p.id === rec.id);
     if (idx >= 0) this.offlinePlaces[idx] = rec;
     else this.offlinePlaces.unshift(rec);
-    this.saveOfflinePlaces();
+    try {
+      this.saveOfflinePlaces();
+    } catch (err) {
+      this.offlinePlaces = prevOffline;
+      throw err;
+    }
     this.emit();
     return rec;
   }
@@ -1118,7 +1128,7 @@ export class PlatformClient {
   public async deletePlace(placeId: string): Promise<void> {
     if (this.isOfflineMode()) {
       this.offlinePlaces = this.offlinePlaces.filter((p) => p.id !== placeId);
-      try { localStorage.setItem(OFFLINE_PLACES_KEY, JSON.stringify(this.offlinePlaces)); } catch { /* ignore */ }
+      try { this.saveOfflinePlaces(); } catch { /* ignore on delete */ }
       store.cleanupDeletedPlace(placeId);
       this.emit();
       return;
