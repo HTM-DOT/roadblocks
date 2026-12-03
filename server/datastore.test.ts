@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { InMemoryDataStore, sanitizeDataStoreValue } from './datastore';
+import { InMemoryDataStore, PostgresDataStore, sanitizeDataStoreValue } from './datastore';
 
 test('sanitizes strings to 256 chars and rejects NaN/Infinity/objects', () => {
   assert.equal((sanitizeDataStoreValue('a'.repeat(400)) as string).length, 256);
@@ -47,4 +47,37 @@ test('world state merges granular keys and rejects stale deltas after reset', as
   const afterReset = await ds.loadWorldState('p1');
   assert.deepEqual(afterReset.globalVars, {});
   assert.deepEqual(afterReset.tagState, {});
+});
+
+test('a single oversized world delta is trimmed to 128 global keys', async () => {
+  const ds = new InMemoryDataStore();
+  const globalVars: Record<string, number> = {};
+  for (let i = 0; i < 200; i++) globalVars[`g${i}`] = i;
+  await ds.mergeWorldDelta('p1', { version: 1, globalVars });
+  const world = await ds.loadWorldState('p1');
+  assert.equal(Object.keys(world.globalVars).length, 128);
+});
+
+test('Postgres world merge sends the cap guard and rejects non-integer versions without an UPDATE', async () => {
+  const sqls: string[] = [];
+  const stub = {
+    query: async (sql: string) => {
+      sqls.push(sql);
+      if (/SELECT version/.test(sql)) return { rows: [{ version: 1 }] };
+      return { rows: [] };
+    },
+  };
+  const ds = new PostgresDataStore(stub);
+  const globalVars: Record<string, number> = {};
+  for (let i = 0; i < 200; i++) globalVars[`g${i}`] = i;
+  const res = await ds.mergeWorldDelta('p1', { version: 1, globalVars });
+  assert.deepEqual(res, { applied: false, currentVersion: 1 });
+  const update = sqls.find((s) => s.includes('UPDATE roadblocks_world_state'));
+  assert.ok(update && update.includes('jsonb_object_keys(global_vars || $2::jsonb)) <= 128'));
+  assert.ok(update && update.includes('octet_length((tag_state || $3::jsonb)::text) <= 65536'));
+
+  sqls.length = 0;
+  const bad = await ds.mergeWorldDelta('p1', { version: Number.NaN, globalVars: {} });
+  assert.equal(bad.applied, false);
+  assert.equal(sqls.some((s) => s.includes('UPDATE roadblocks_world_state')), false);
 });

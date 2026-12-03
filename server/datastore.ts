@@ -66,8 +66,8 @@ function sanitizeWorldDelta(delta: WorldStateDelta) {
     ([, v]) => v !== null && typeof v === 'object' && !Array.isArray(v)
   );
   return {
-    globalVars: Object.fromEntries(primitiveEntries(delta.globalVars)) as Record<string, DataStorePrimitive>,
-    tagState: Object.fromEntries(tagEntries) as Record<string, PersistedTagEntry>,
+    globalVars: fitRecord(primitiveEntries(delta.globalVars), GLOBAL_MAX_KEYS, GLOBAL_MAX_BYTES),
+    tagState: fitRecord(tagEntries, TAG_MAX_KEYS, TAG_MAX_BYTES) as Record<string, PersistedTagEntry>,
     envState: sanitizeEnvState(delta.envState),
   };
 }
@@ -311,16 +311,23 @@ export class PostgresDataStore implements DataStoreBackend {
       [placeId]
     );
     const d = sanitizeWorldDelta(delta);
-    const res = await this.pool.query(
-      `UPDATE roadblocks_world_state
-       SET global_vars = global_vars || $2::jsonb,
-           tag_state = tag_state || $3::jsonb,
-           env_state = env_state || $4::jsonb,
-           updated_at = NOW()
-       WHERE place_id = $1 AND version = $5
-       RETURNING version`,
-      [placeId, JSON.stringify(d.globalVars), JSON.stringify(d.tagState), JSON.stringify(d.envState), delta.version]
-    );
+    // The cap guard makes PG reject an over-cap merge whole (in-memory trims overflow keys instead).
+    const res = Number.isInteger(delta.version)
+      ? await this.pool.query(
+          `UPDATE roadblocks_world_state
+           SET global_vars = global_vars || $2::jsonb,
+               tag_state = tag_state || $3::jsonb,
+               env_state = env_state || $4::jsonb,
+               updated_at = NOW()
+           WHERE place_id = $1 AND version = $5
+             AND (SELECT COUNT(*) FROM jsonb_object_keys(global_vars || $2::jsonb)) <= ${GLOBAL_MAX_KEYS}
+             AND (SELECT COUNT(*) FROM jsonb_object_keys(tag_state || $3::jsonb)) <= ${TAG_MAX_KEYS}
+             AND octet_length((global_vars || $2::jsonb)::text) <= ${GLOBAL_MAX_BYTES}
+             AND octet_length((tag_state || $3::jsonb)::text) <= ${TAG_MAX_BYTES}
+           RETURNING version`,
+          [placeId, JSON.stringify(d.globalVars), JSON.stringify(d.tagState), JSON.stringify(d.envState), delta.version]
+        )
+      : { rows: [] as Array<Record<string, unknown>> };
     if (res.rows[0]) return { applied: true, currentVersion: Number(res.rows[0].version) };
     const cur = await this.pool.query(`SELECT version FROM roadblocks_world_state WHERE place_id = $1`, [placeId]);
     return { applied: false, currentVersion: Number(cur.rows[0]?.version ?? 1) };
