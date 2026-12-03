@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { GUI_LIMITS, RESERVED_HOTKEYS, sanitizeGui } from './gui';
+import { GUI_ALL, GUI_LIMITS, GuiState, RESERVED_HOTKEYS, sanitizeGui, type GuiOp } from './gui';
 
 const base = (o: Record<string, unknown> = {}) => ({
   id: 'a', name: 'A', kind: 'frame', anchor: 'tl',
@@ -117,4 +117,142 @@ test('numeric defaults and grid/radius clamps', () => {
   assert.deepEqual([d.anchor, d.x, d.w, d.h, d.ox, d.z, d.visible], ['tl', 0, 10, 10, 0, 0, true]);
   const [e] = sanitizeGui([base({ kind: 'grid', gridCols: 99, cellW: 2, cellH: 999, radius: 100, ox: 9000 })]);
   assert.deepEqual([e.gridCols, e.cellW, e.cellH, e.radius, e.ox], [12, 8, 400, 64, 4000]);
+});
+
+const scene = () => new GuiState(sanitizeGui([
+  base({ id: 'p', name: 'Panel' }),
+  base({ id: 'b', name: 'Buy', kind: 'button', parent: 'p' }),
+  base({ id: 'l', name: 'Label', kind: 'text', text: 'hi' }),
+  base({ id: 'hp', name: 'Hp', kind: 'bar', barValue: 0.5 }),
+  base({ id: 'g', name: 'Inv', kind: 'grid', gridTemplate: 'Cell' }),
+  base({ id: 'cell', name: 'Cell', kind: 'frame', parent: 'g', template: true }),
+]));
+
+test('ignores ops for unknown element', () => {
+  const s = scene();
+  assert.equal(s.apply(1, { t: 'text', n: 'Nope', v: 'x' }), null);
+  assert.deepEqual(s.snapshot(1), {});
+});
+
+test('slot op overrides shared op in snapshot', () => {
+  const s = scene();
+  s.apply(GUI_ALL, { t: 'text', n: 'Label', v: 'shared' });
+  s.apply(3, { t: 'text', n: 'Label', v: 'mine' });
+  assert.equal(s.snapshot(3).Label.text, 'mine');
+  assert.equal(s.snapshot(4).Label.text, 'shared');
+});
+
+test('GUI_ALL op visible in snapshot of a slot that never got ops', () => {
+  const s = scene();
+  s.apply(GUI_ALL, { t: 'vis', n: 'Label', v: 'hide' });
+  assert.equal(s.snapshot(9).Label.visible, false);
+});
+
+test('gridAdd caps at 100 items and replaces same id', () => {
+  const s = scene();
+  for (let i = 0; i < 100; i++) {
+    assert.ok(s.apply(2, { t: 'gridAdd', n: 'Inv', id: `i${i}`, icon: 'sword', text: 'a' }));
+  }
+  assert.equal(s.apply(2, { t: 'gridAdd', n: 'Inv', id: 'extra', icon: 'sword', text: 'a' }), null);
+  assert.equal(s.snapshot(2).Inv.items?.length, 100);
+  s.apply(2, { t: 'gridAdd', n: 'Inv', id: 'i5', icon: 'sword', text: 'new' });
+  const items = s.snapshot(2).Inv.items ?? [];
+  assert.equal(items.length, 100);
+  assert.deepEqual(items[5], { id: 'i5', icon: 'sword', text: 'new' });
+});
+
+test('gridRemove and gridClear', () => {
+  const s = scene();
+  s.apply(GUI_ALL, { t: 'gridAdd', n: 'Inv', id: 'a', icon: 'sword', text: '' });
+  s.apply(GUI_ALL, { t: 'gridAdd', n: 'Inv', id: 'b', icon: 'sword', text: '' });
+  s.apply(GUI_ALL, { t: 'gridRemove', n: 'Inv', id: 'a' });
+  assert.deepEqual((s.snapshot(1).Inv.items ?? []).map((i) => i.id), ['b']);
+  s.apply(GUI_ALL, { t: 'gridClear', n: 'Inv' });
+  assert.deepEqual(s.snapshot(1).Inv.items, []);
+});
+
+test('dropPlayer clears slot layer only', () => {
+  const s = scene();
+  s.apply(5, { t: 'vis', n: 'Label', v: 'hide' });
+  s.apply(GUI_ALL, { t: 'text', n: 'Label', v: 'shared' });
+  s.dropPlayer(5);
+  assert.equal(s.snapshot(5).Label.text, 'shared');
+  assert.equal(s.snapshot(5).Label.visible, true);
+  assert.deepEqual(Object.keys(s.snapshot(5)), ['Label']);
+});
+
+test('text op sanitized to 200 chars', () => {
+  const s = scene();
+  const op = s.apply(1, { t: 'text', n: 'Label', v: 'q'.repeat(300) });
+  assert.equal(op?.t === 'text' ? op.v.length : -1, 200);
+  assert.equal(s.snapshot(1).Label.text?.length, 200);
+});
+
+test('isClickable false for hidden parent / text element / template cell / unknown', () => {
+  const s = scene();
+  assert.equal(s.isClickable(1, 'Buy'), true);
+  assert.equal(s.isClickable(1, 'Label'), false);
+  assert.equal(s.isClickable(1, 'Cell'), false);
+  assert.equal(s.isClickable(1, 'Nope'), false);
+  s.apply(1, { t: 'vis', n: 'Panel', v: 'hide' });
+  assert.equal(s.isClickable(1, 'Buy'), false);
+  assert.equal(s.isClickable(2, 'Buy'), true);
+});
+
+test('bar clamps to 0..1 and rejects non-finite', () => {
+  const s = scene();
+  s.apply(1, { t: 'bar', n: 'Hp', v: 3 });
+  assert.equal(s.snapshot(1).Hp.bar, 1);
+  s.apply(1, { t: 'bar', n: 'Hp', v: -2 });
+  assert.equal(s.snapshot(1).Hp.bar, 0);
+  assert.equal(s.apply(1, { t: 'bar', n: 'Hp', v: Number.NaN }), null);
+  assert.equal(s.snapshot(1).Hp.bar, 0);
+});
+
+test('toggle resolves against effective visibility and returns concrete op', () => {
+  const s = scene();
+  assert.deepEqual(s.apply(1, { t: 'vis', n: 'Label', v: 'toggle' }), { t: 'vis', n: 'Label', v: 'hide' });
+  assert.deepEqual(s.apply(1, { t: 'vis', n: 'Label', v: 'toggle' }), { t: 'vis', n: 'Label', v: 'show' });
+  s.apply(GUI_ALL, { t: 'vis', n: 'Label', v: 'hide' });
+  assert.deepEqual(s.apply(GUI_ALL, { t: 'vis', n: 'Label', v: 'toggle' }), { t: 'vis', n: 'Label', v: 'show' });
+});
+
+test('color op sets the part; invalid hex ignored', () => {
+  const s = scene();
+  s.apply(1, { t: 'color', n: 'Label', part: 'text', v: '#ff0000' });
+  assert.equal(s.snapshot(1).Label.textColor, '#ff0000');
+  assert.equal(s.apply(1, { t: 'color', n: 'Label', part: 'bg', v: 'red' }), null);
+});
+
+test('slot items replace shared list; gridAdd starts from slot effective items', () => {
+  const s = scene();
+  s.apply(GUI_ALL, { t: 'gridAdd', n: 'Inv', id: 'a', icon: 'sword', text: '' });
+  s.apply(2, { t: 'gridAdd', n: 'Inv', id: 'b', icon: 'sword', text: '' });
+  assert.deepEqual((s.snapshot(2).Inv.items ?? []).map((i) => i.id), ['a', 'b']);
+  assert.deepEqual((s.snapshot(3).Inv.items ?? []).map((i) => i.id), ['a']);
+});
+
+test('gridAdd with invalid icon stores empty icon', () => {
+  const s = scene();
+  assert.deepEqual(
+    s.apply(1, { t: 'gridAdd', n: 'Inv', id: 'a', icon: 'nope', text: 'x' }),
+    { t: 'gridAdd', n: 'Inv', id: 'a', icon: '', text: 'x' },
+  );
+});
+
+test('malformed or wrong-kind ops return null without throwing', () => {
+  const s = scene();
+  const bad: unknown[] = [
+    null, 5, 'x', {}, { t: 'nope', n: 'Label' },
+    { t: 'color', n: 'Label', part: 'bg', v: 'red' },
+    { t: 'color', n: 'Label', part: 'constructor', v: '#ffffff' },
+    { t: 'icon', n: 'Label', v: 'nope' },
+    { t: 'bar', n: 'Label', v: 0.5 },
+    { t: 'gridAdd', n: 'Label', id: 'a', icon: 'sword', text: '' },
+    { t: 'gridAdd', n: 'Inv', id: '', icon: 'sword', text: '' },
+    { t: 'gridAdd', n: 'Inv', id: 'a'.repeat(49), icon: 'sword', text: '' },
+    { t: 'text', n: 'Label', v: 7 },
+  ];
+  for (const op of bad) assert.equal(s.apply(1, op as GuiOp), null, JSON.stringify(op));
+  assert.deepEqual(s.snapshot(1), {});
 });

@@ -139,3 +139,161 @@ export function sanitizeGui(raw: unknown): GuiElement[] {
   }
   return kept;
 }
+
+export type GuiOp =
+  | { t: 'text'; n: string; v: string }
+  | { t: 'vis'; n: string; v: 'show' | 'hide' | 'toggle' }
+  | { t: 'bar'; n: string; v: number }
+  | { t: 'color'; n: string; part: 'bg' | 'text' | 'border' | 'bar'; v: string }
+  | { t: 'icon'; n: string; v: string }
+  | { t: 'gridAdd'; n: string; id: string; icon: string; text: string }
+  | { t: 'gridRemove'; n: string; id: string }
+  | { t: 'gridClear'; n: string };
+
+export interface GuiResolved {
+  text?: string; visible?: boolean; bar?: number; bg?: string; textColor?: string; border?: string;
+  barColor?: string; icon?: string; items?: { id: string; icon: string; text: string }[];
+}
+
+// Slot id for the shared layer that applies to every player.
+export const GUI_ALL = 0xff;
+
+const MAX_OP_ID = 48;
+const COLOR_FIELD = new Map<string, 'bg' | 'textColor' | 'border' | 'barColor'>([
+  ['bg', 'bg'], ['text', 'textColor'], ['border', 'border'], ['bar', 'barColor'],
+]);
+
+// Per-player GUI state. Layers: element defaults < shared (GUI_ALL) < slot. Ops from scripts are
+// untrusted, so every malformed op is ignored (null) rather than thrown.
+export class GuiState {
+  private readonly byName = new Map<string, GuiElement>();
+  private readonly byId = new Map<string, GuiElement>();
+  private readonly shared = new Map<string, GuiResolved>();
+  private readonly perSlot = new Map<number, Map<string, GuiResolved>>();
+
+  constructor(defs: GuiElement[]) {
+    for (const e of defs) { this.byName.set(e.name, e); this.byId.set(e.id, e); }
+  }
+
+  apply(slot: number, op: GuiOp): GuiOp | null {
+    if (typeof op !== 'object' || op === null) return null;
+    const o = op as unknown as Record<string, unknown>;
+    const e = typeof o.n === 'string' ? this.byName.get(o.n) : undefined;
+    if (!e) return null;
+    const name = e.name;
+
+    switch (o.t) {
+      case 'text': {
+        if (typeof o.v !== 'string') return null;
+        const v = o.v.slice(0, GUI_LIMITS.maxText);
+        this.write(slot, name).text = v;
+        return { t: 'text', n: name, v };
+      }
+      case 'vis': {
+        if (o.v !== 'show' && o.v !== 'hide' && o.v !== 'toggle') return null;
+        const show = o.v === 'toggle' ? !this.visibleFor(e, slot) : o.v === 'show';
+        this.write(slot, name).visible = show;
+        return { t: 'vis', n: name, v: show ? 'show' : 'hide' };
+      }
+      case 'bar': {
+        if (e.kind !== 'bar' || typeof o.v !== 'number' || !Number.isFinite(o.v)) return null;
+        const v = clamp(o.v, 0, 1);
+        this.write(slot, name).bar = v;
+        return { t: 'bar', n: name, v };
+      }
+      case 'color': {
+        const field = typeof o.part === 'string' ? COLOR_FIELD.get(o.part) : undefined;
+        if (!field || typeof o.v !== 'string' || !HEX.test(o.v)) return null;
+        this.write(slot, name)[field] = o.v;
+        return { t: 'color', n: name, part: o.part as 'bg' | 'text' | 'border' | 'bar', v: o.v };
+      }
+      case 'icon': {
+        if (typeof o.v !== 'string' || !isGameIcon(o.v)) return null;
+        this.write(slot, name).icon = o.v;
+        return { t: 'icon', n: name, v: o.v };
+      }
+      case 'gridAdd': {
+        if (e.kind !== 'grid' || typeof o.id !== 'string' || o.id.length === 0 || o.id.length > MAX_OP_ID) return null;
+        const id = o.id;
+        const icon = typeof o.icon === 'string' && isGameIcon(o.icon) ? o.icon : '';
+        const text = typeof o.text === 'string' ? o.text.slice(0, GUI_LIMITS.maxText) : '';
+        const items = this.effectiveItems(e, slot);
+        const at = items.findIndex((i) => i.id === id);
+        if (at < 0 && items.length >= GUI_LIMITS.maxGridItems) return null;
+        const item = { id, icon, text };
+        this.write(slot, name).items = at < 0 ? [...items, item] : items.map((i, k) => (k === at ? item : i));
+        return { t: 'gridAdd', n: name, id, icon, text };
+      }
+      case 'gridRemove': {
+        if (e.kind !== 'grid' || typeof o.id !== 'string') return null;
+        const id = o.id;
+        this.write(slot, name).items = this.effectiveItems(e, slot).filter((i) => i.id !== id);
+        return { t: 'gridRemove', n: name, id };
+      }
+      case 'gridClear': {
+        if (e.kind !== 'grid') return null;
+        this.write(slot, name).items = [];
+        return { t: 'gridClear', n: name };
+      }
+      default:
+        return null;
+    }
+  }
+
+  // Only names with an override in the shared or slot layer; each value is fully merged.
+  snapshot(slot: number): Record<string, GuiResolved> {
+    const names = new Set<string>();
+    for (const layer of this.layers(slot)) for (const n of layer.keys()) names.add(n);
+    return Object.fromEntries([...names].map((n) => [n, this.resolve(this.byName.get(n)!, slot)]));
+  }
+
+  dropPlayer(slot: number): void {
+    this.perSlot.delete(slot);
+  }
+
+  // Button or grid, not a template and not inside one, and visible for the slot along the whole chain.
+  isClickable(slot: number, name: string): boolean {
+    const e = this.byName.get(name);
+    if (!e || (e.kind !== 'button' && e.kind !== 'grid')) return false;
+    let cur: GuiElement | undefined = e;
+    for (let depth = 0; cur && depth <= GUI_LIMITS.maxDepth; depth++) {
+      if (cur.template || !this.visibleFor(cur, slot)) return false;
+      cur = cur.parent !== undefined ? this.byId.get(cur.parent) : undefined;
+    }
+    return cur === undefined;
+  }
+
+  private layers(slot: number): Map<string, GuiResolved>[] {
+    const own = slot === GUI_ALL ? undefined : this.perSlot.get(slot);
+    return own ? [this.shared, own] : [this.shared];
+  }
+
+  private resolve(e: GuiElement, slot: number): GuiResolved {
+    const r: GuiResolved = {
+      text: e.text, visible: e.visible, bar: e.barValue, bg: e.bg, textColor: e.textColor,
+      border: e.border, barColor: e.barColor, icon: e.icon, items: [],
+    };
+    for (const layer of this.layers(slot)) {
+      const ov = layer.get(e.name);
+      if (ov) Object.assign(r, ov);
+    }
+    r.items = (r.items ?? []).map((i) => ({ ...i }));
+    return r;
+  }
+
+  private visibleFor(e: GuiElement, slot: number): boolean {
+    return this.resolve(e, slot).visible ?? true;
+  }
+
+  private effectiveItems(e: GuiElement, slot: number): NonNullable<GuiResolved['items']> {
+    return this.resolve(e, slot).items ?? [];
+  }
+
+  private write(slot: number, name: string): GuiResolved {
+    let m = slot === GUI_ALL ? this.shared : this.perSlot.get(slot);
+    if (!m) { m = new Map(); this.perSlot.set(slot, m); }
+    let ov = m.get(name);
+    if (!ov) { ov = {}; m.set(name, ov); }
+    return ov;
+  }
+}
