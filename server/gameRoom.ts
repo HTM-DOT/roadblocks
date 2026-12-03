@@ -89,6 +89,16 @@ const userHourlyScriptTix = new Map<string, { windowStart: number; earned: numbe
 const PLAYER_FLUSH_MS = 10_000;
 const WORLD_FLUSH_MS = 3_000;
 const LEADERBOARD_REFRESH_MS = 15_000;
+const LEADERBOARD_WRITE_GAP_MS = 1_000;
+interface LeaderboardWrite {
+  board: string;
+  userId: string;
+  username: string;
+  score: number;
+  written: number;
+  lastAt: number;
+  timer?: ReturnType<typeof setTimeout>;
+}
 const DATA_LOAD_TIMEOUT_MS = 5_000;
 const DATA_LOAD_FAILED_TEXT = 'Your saved data could not be loaded, so progress will not be saved this session.';
 // Flush barrier: a rejoin for the same (place, user) waits for the previous room's save before reading.
@@ -191,6 +201,7 @@ export class ServerGameRoom {
   private readonly leaderboardBoards = new Set<string>();
   private readonly leaderboardRefreshing = new Set<string>();
   private readonly leaderboardRefreshQueued = new Set<string>();
+  private readonly leaderboardWrites = new Map<string, LeaderboardWrite>(); // JSON[board, userId] -> throttle state
   private readonly pendingJoins = new Set<string>(); // clientIds still loading their save data
   private readonly inflightWrites = new Set<Promise<void>>();
   private readonly persistTimers: Array<ReturnType<typeof setInterval>> = [];
@@ -338,12 +349,7 @@ export class ServerGameRoom {
         const rec = this.playerData.get(slot);
         if (!this.datastore || !rec?.userId || !board) return; // guests never write leaderboards
         this.leaderboardBoards.add(board);
-        const write = this.track(
-          this.datastore
-            .setLeaderboardScore(this.placeId, board, rec.userId, this.world.pNames[slot] ?? '', score)
-            .catch((err) => console.error(`[datastore] leaderboard write failed (${this.placeId}):`, err))
-        );
-        void write.then(() => this.refreshLeaderboardBoard(board));
+        this.queueLeaderboardWrite(board, rec.userId, this.world.pNames[slot] ?? '', score);
       },
       onLeaderboardTopName: (board, pos) => this.leaderboardEntry(board, pos)?.username ?? '',
       onLeaderboardTopScore: (board, pos) => this.leaderboardEntry(board, pos)?.score ?? 0,
@@ -750,6 +756,40 @@ export class ServerGameRoom {
     void this.refreshLeaderboardBoard(board);
   }
 
+  // Throttle: the first score writes at once; later scores within the gap collapse into one trailing write of the latest.
+  private queueLeaderboardWrite(board: string, userId: string, username: string, score: number): void {
+    const key = JSON.stringify([board, userId]);
+    let w = this.leaderboardWrites.get(key);
+    if (!w) {
+      w = { board, userId, username, score, written: Number.NaN, lastAt: 0 };
+      this.leaderboardWrites.set(key, w);
+    }
+    w.username = username;
+    w.score = score;
+    if (w.timer || score === w.written) return; // a trailing write already holds the latest score, or nothing changed
+    const wait = w.lastAt + LEADERBOARD_WRITE_GAP_MS - Date.now();
+    if (wait > 0) {
+      w.timer = setTimeout(() => {
+        w.timer = undefined;
+        this.flushLeaderboardWrite(w);
+      }, wait);
+      return;
+    }
+    this.flushLeaderboardWrite(w);
+  }
+
+  private flushLeaderboardWrite(w: LeaderboardWrite): void {
+    if (!this.datastore || w.score === w.written) return;
+    w.written = w.score;
+    w.lastAt = Date.now();
+    const write = this.track(
+      this.datastore
+        .setLeaderboardScore(this.placeId, w.board, w.userId, w.username, w.score)
+        .catch((err) => console.error(`[datastore] leaderboard write failed (${this.placeId}):`, err))
+    );
+    void write.then(() => this.refreshLeaderboardBoard(w.board));
+  }
+
   private leaderboardEntry(board: string, pos: number): LeaderboardEntry | undefined {
     if (!this.datastore || !board) return undefined;
     this.touchLeaderboardBoard(board);
@@ -789,8 +829,11 @@ export class ServerGameRoom {
       return null;
     });
     // Stale-version flushes are rejected by mergeWorldDelta, so an unloaded room cannot clobber saved state.
-    if (!saved || this.disposed) return;
+    // A reset that landed during the load makes this snapshot older than the room's version: skip it.
+    if (!saved || this.disposed || saved.version < this.worldVersion) return;
     this.worldVersion = saved.version;
+    // Start-script writes queued during the load are superseded by the saved values; flushing them would overwrite those.
+    this.pendingWorld = null;
     this.scriptRuntime.hydrateGlobalVars(saved.globalVars);
     this.replayPersistedTagState(saved.tagState);
     this.applyEnvState(saved.envState);
@@ -1192,6 +1235,14 @@ export class ServerGameRoom {
     }
     for (const t of this.persistTimers) clearInterval(t);
     this.persistTimers.length = 0;
+    // Send trailing leaderboard scores still waiting out their throttle window instead of dropping them.
+    for (const w of this.leaderboardWrites.values()) {
+      if (!w.timer) continue;
+      clearTimeout(w.timer);
+      w.timer = undefined;
+      this.flushLeaderboardWrite(w);
+    }
+    this.leaderboardWrites.clear();
     // Runs its synchronous part (snapshots of the caches) before the maps are cleared below.
     void this.flushAllPersistence();
     this.rapierBackend?.dispose();

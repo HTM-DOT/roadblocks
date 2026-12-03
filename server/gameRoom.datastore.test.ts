@@ -254,3 +254,78 @@ test('DataStore ghost join: a client that leaves while its save loads is never a
     room.dispose();
   });
 });
+
+function makeWorldPlace(id: string, scripts: PublishedPlaceRecord['scripts']): PublishedPlaceRecord {
+  return { ...makePlace(id, true), scripts };
+}
+
+test('DataStore start-script race: saved globals survive a game-start var_set that runs before the load resolves', async () => {
+  await withRepo(async (repo) => {
+    const startScripts = [{
+      id: 'sc-start', name: 'StartLogic', enabled: true, runContext: 'server',
+      stacks: [[
+        { id: 'g1', op: 'ev_game_start', fields: {} },
+        { id: 'v1', op: 'var_set', fields: { name: 'seen', val: 0 } },
+      ]],
+    }] as PublishedPlaceRecord['scripts'];
+    repo.upsertPlace(makeWorldPlace('ds-start-race', startScripts));
+    const store = new InMemoryDataStore();
+    await store.mergeWorldDelta('ds-start-race', { version: 1, globalVars: { seen: 7 } });
+    const realLoad = store.loadWorldState.bind(store);
+    store.loadWorldState = async (p) => { const snap = await realLoad(p); await sleep(30); return snap; };
+
+    const t = makeTransport();
+    const room = new ServerGameRoom('ds-srv-start','ds-start-race', repo, t.transport, false, { datastore: store });
+    room.addPlayer('p1', 0, null, 'Pilot', defaultAvatar());
+    room.stepServerTick(); // the live tick loop runs the game-start thread while the load is pending
+    await room.initPersistence();
+    assert.equal(room.scriptRuntime.getGlobalVar('seen'), 7, 'saved value must win over the start script default');
+    assert.equal((room as unknown as { pendingWorld: unknown }).pendingWorld, null);
+    await room.flushAllPersistence();
+    assert.equal((await store.loadWorldState('ds-start-race')).globalVars.seen, 7, 'the default must not flush over the saved value');
+    room.dispose();
+  });
+});
+
+test('DataStore reset race: a load that resolves after a world reset does not restore the old version', async () => {
+  await withRepo(async (repo) => {
+    repo.upsertPlace(makeWorldPlace('ds-reset-race', []));
+    const store = new InMemoryDataStore();
+    await store.mergeWorldDelta('ds-reset-race', { version: 1, globalVars: { seen: 7 } });
+    const realLoad = store.loadWorldState.bind(store);
+    store.loadWorldState = async (p) => { const snap = await realLoad(p); await sleep(30); return snap; }; // read before the reset, resolve after
+
+    const t = makeTransport();
+    const room = new ServerGameRoom('ds-srv-reset','ds-reset-race', repo, t.transport, false, { datastore: store });
+    const init = room.initPersistence();
+    const newVersion = await store.resetWorldState('ds-reset-race');
+    room.applyWorldReset(newVersion);
+    await init;
+    assert.equal(room.scriptRuntime.getGlobalVar('seen'), undefined, 'old-version globals must not be restored');
+    assert.equal((room as unknown as { worldVersion: number }).worldVersion, 2);
+    room.dispose();
+  });
+});
+
+test('DataStore leaderboard writes: 10 rapid sets reach the backend at most twice and the last score wins', async () => {
+  await withRepo(async (repo) => {
+    const user = repo.createUser('Eve', 'secret1234', 0);
+    repo.upsertPlace(makePlace('ds-lb-burst', false));
+    const store = new InMemoryDataStore();
+    const written: number[] = [];
+    const realSet = store.setLeaderboardScore.bind(store);
+    store.setLeaderboardScore = async (p, b, u, name, score) => { written.push(score); return realSet(p, b, u, name, score); };
+
+    const t = makeTransport();
+    const room = new ServerGameRoom('ds-srv-lb', 'ds-lb-burst', repo, t.transport, false, { datastore: store });
+    await room.addPlayerAsync('e1', 0, user.id, 'Eve', defaultAvatar());
+    const hooks = (room.scriptRuntime as unknown as {
+      hooks: { onLeaderboardSet: (slot: number, board: string, score: number) => void };
+    }).hooks;
+    for (let i = 1; i <= 10; i++) hooks.onLeaderboardSet(0, 'coins', i);
+    await sleep(1100); // the trailing write lands when the 1 s window closes
+    assert.ok(written.length <= 2, `expected at most 2 backend writes, got ${written.length}`);
+    assert.equal(written[written.length - 1], 10);
+    room.dispose();
+  });
+});

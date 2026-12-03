@@ -1,6 +1,8 @@
 // DataStore: per-player data, per-place leaderboards and shared persistent world state.
 // InMemoryDataStore serves tests and non-Postgres mode; PostgresDataStore serves production.
 // Only type imports here: this module must never load 'pg' at runtime.
+import fs from 'node:fs';
+import path from 'node:path';
 import type { PgQueryable } from './db';
 import type {
   DataStoreBackend,
@@ -88,11 +90,84 @@ function playerKey(placeId: string, userId: string): string {
 
 interface BoardEntry { username: string; score: number; seq: number }
 
+// Maps are stored as entry arrays so the snapshot survives JSON.
+interface DataStoreSnapshot {
+  seq: number;
+  players: Array<[string, PlayerDataMap]>;
+  boards: Array<[string, Array<[string, Array<[string, BoardEntry]>]>]>;
+  worlds: Array<[string, PersistedWorldState]>;
+}
+
+const SNAPSHOT_SAVE_DELAY_MS = 2_000;
+
 export class InMemoryDataStore implements DataStoreBackend {
   private players = new Map<string, PlayerDataMap>();
   private boards = new Map<string, Map<string, Map<string, BoardEntry>>>(); // place -> board -> user
   private worlds = new Map<string, PersistedWorldState>();
   private seq = 0;
+  private readonly snapshotPath: string | undefined;
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private writing: Promise<void> = Promise.resolve();
+
+  // With a snapshot path the state is restored from that file and debounce-saved after mutations (the fallback
+  // store when no Postgres is configured). Without one it stays in memory, as tests expect.
+  constructor(snapshotPath?: string) {
+    this.snapshotPath = snapshotPath;
+    if (snapshotPath) this.restore(snapshotPath);
+  }
+
+  private restore(file: string): void {
+    if (!fs.existsSync(file)) return;
+    // A corrupt file throws instead of starting empty: the next save would otherwise overwrite the real data.
+    const snap = JSON.parse(fs.readFileSync(file, 'utf8')) as DataStoreSnapshot;
+    this.seq = snap.seq;
+    this.players = new Map(snap.players);
+    this.boards = new Map(snap.boards.map(([place, bs]): [string, Map<string, Map<string, BoardEntry>>] => [
+      place,
+      new Map(bs.map(([b, users]): [string, Map<string, BoardEntry>] => [b, new Map(users)])),
+    ]));
+    this.worlds = new Map(snap.worlds);
+  }
+
+  private snapshot(): DataStoreSnapshot {
+    return {
+      seq: this.seq,
+      players: [...this.players],
+      boards: [...this.boards].map(([place, bs]): DataStoreSnapshot['boards'][number] => [
+        place,
+        [...bs].map(([b, users]): [string, Array<[string, BoardEntry]>] => [b, [...users]]),
+      ]),
+      worlds: [...this.worlds],
+    };
+  }
+
+  private scheduleSave(): void {
+    if (!this.snapshotPath || this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      this.flush().catch((err) => console.error('[datastore] snapshot write failed:', err));
+    }, SNAPSHOT_SAVE_DELAY_MS);
+    this.saveTimer.unref?.();
+  }
+
+  /** Writes the pending snapshot now (call on shutdown). Resolves at once when there is no snapshot path. */
+  public flush(): Promise<void> {
+    if (!this.snapshotPath) return Promise.resolve();
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    const file = this.snapshotPath;
+    // Chained so concurrent flushes never share the tmp file; a failed write does not break later ones.
+    const run = this.writing.then(async () => {
+      await fs.promises.mkdir(path.dirname(file), { recursive: true });
+      const tmp = `${file}.tmp`;
+      await fs.promises.writeFile(tmp, JSON.stringify(this.snapshot()));
+      await fs.promises.rename(tmp, file);
+    });
+    this.writing = run.catch(() => undefined);
+    return run;
+  }
 
   private world(placeId: string): PersistedWorldState {
     let w = this.worlds.get(placeId);
@@ -115,6 +190,7 @@ export class InMemoryDataStore implements DataStoreBackend {
 
   public async savePlayerData(placeId: string, userId: string, data: PlayerDataMap): Promise<void> {
     this.players.set(playerKey(placeId, userId), fitRecord(primitiveEntries(data), PLAYER_MAX_KEYS, PLAYER_MAX_BYTES));
+    this.scheduleSave();
   }
 
   public async setLeaderboardScore(placeId: string, boardKey: string, userId: string, username: string, score: number): Promise<void> {
@@ -131,6 +207,7 @@ export class InMemoryDataStore implements DataStoreBackend {
       places.set(boardKey, board);
     }
     board.set(userId, { username, score, seq: ++this.seq });
+    this.scheduleSave();
   }
 
   public async getLeaderboardTop(placeId: string, boardKey: string, limit = 10): Promise<LeaderboardEntry[]> {
@@ -155,6 +232,7 @@ export class InMemoryDataStore implements DataStoreBackend {
     w.globalVars = fitRecord(Object.entries({ ...w.globalVars, ...d.globalVars }), GLOBAL_MAX_KEYS, GLOBAL_MAX_BYTES);
     w.tagState = fitRecord(Object.entries({ ...w.tagState, ...d.tagState }), TAG_MAX_KEYS, TAG_MAX_BYTES);
     w.envState = { ...w.envState, ...d.envState };
+    this.scheduleSave();
     return { applied: true, currentVersion: w.version };
   }
 
@@ -164,6 +242,7 @@ export class InMemoryDataStore implements DataStoreBackend {
     w.globalVars = {};
     w.tagState = {};
     w.envState = {};
+    this.scheduleSave();
     return w.version;
   }
 }

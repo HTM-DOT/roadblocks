@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { InMemoryDataStore, PostgresDataStore, sanitizeDataStoreValue } from './datastore';
 
 test('sanitizes strings to 256 chars and rejects NaN/Infinity/objects', () => {
@@ -80,4 +83,28 @@ test('Postgres world merge sends the cap guard and rejects non-integer versions 
   const bad = await ds.mergeWorldDelta('p1', { version: Number.NaN, globalVars: {} });
   assert.equal(bad.applied, false);
   assert.equal(sqls.some((s) => s.includes('UPDATE roadblocks_world_state')), false);
+});
+
+test('file-backed InMemoryDataStore survives a restart: player data, leaderboard tie-break order, world state', async () => {
+  const file = path.join(os.tmpdir(), `rb-ds-snap-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
+  try {
+    const first = new InMemoryDataStore(file);
+    await first.savePlayerData('p1', 'u1', { coins: 7 });
+    await first.setLeaderboardScore('p1', 'coins', 'u1', 'Ana', 90);
+    await first.setLeaderboardScore('p1', 'coins', 'u2', 'Bob', 90);
+    await first.mergeWorldDelta('p1', { version: 1, globalVars: { bossHp: 500 } });
+    await first.flush();
+
+    const restarted = new InMemoryDataStore(file);
+    assert.deepEqual(await restarted.loadPlayerData('p1', 'u1'), { coins: 7 });
+    assert.equal(await restarted.getLeaderboardRank('p1', 'coins', 'u1'), 1, 'equal scores keep the earlier writer first');
+    assert.equal(await restarted.getLeaderboardRank('p1', 'coins', 'u2'), 2);
+    const world = await restarted.loadWorldState('p1');
+    assert.equal(world.version, 1);
+    assert.deepEqual(world.globalVars, { bossHp: 500 });
+  } finally {
+    for (const f of [file, `${file}.tmp`]) {
+      try { fs.unlinkSync(f); } catch { /* not written */ }
+    }
+  }
 });

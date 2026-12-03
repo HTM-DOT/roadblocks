@@ -123,6 +123,7 @@ const SERVER_ONLY_OPS = new Set<string>([
 ]);
 
 // Text sockets yield strings; numeric text becomes a number ("007" becomes 7).
+// "007" becomes 7 and "0x1F" becomes 31 (Number() parsing); scripts see these coerced values.
 function coerceNumericText(v: number | string | boolean): number | string | boolean {
   return typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : v;
 }

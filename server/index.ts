@@ -201,7 +201,10 @@ export async function startServer(
 
   const httpServer = http.createServer(app);
   const pg = await repo.getPgPool().catch(() => null);
-  const datastore = pg ? new PostgresDataStore(pg) : new InMemoryDataStore();
+  // Without Postgres the in-memory store is file-backed beside the repo data file, so player data and worlds survive restarts.
+  const datastoreFile = process.env.ROADBLOCKS_DATASTORE_PATH || path.resolve(process.cwd(), 'data', 'roadblocks-datastore.json');
+  const datastore = pg ? new PostgresDataStore(pg) : new InMemoryDataStore(datastoreFile);
+  console.log(pg ? '[datastore] using Postgres' : `[datastore] using file-backed in-memory store: ${datastoreFile}`);
   const hub = new WsRoomHub(options?.attachWs === false ? null : httpServer, repo, { datastore });
   const authUser = (req: Request): UserRecord | null => repo.getUserByToken(extractToken(req));
 
@@ -744,7 +747,7 @@ export async function startServer(
     res.status(existing ? 200 : 201).json({ place: rec });
   });
 
-  app.post('/api/places/:id/world/reset', async (req, res) => {
+  app.post('/api/places/:id/world/reset', rateLimit('worldreset', 5, 60_000), async (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to reset a world.' }); return; }
     const place = repo.state.places[req.params.id];

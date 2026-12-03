@@ -280,6 +280,7 @@ export class WsRoomHub {
           const m = batch[i].msg;
           m.seq = ++this.busSeq;
           const payload = JSON.stringify(m);
+          // Dropped world_delta only matters when isolates sync over pg_notify (multi-isolate mode).
           if (payload.length > 7900) {
             const now = Date.now();
             if (now - this.lastTooBigWarnMs > 5000) {
@@ -424,7 +425,7 @@ export class WsRoomHub {
       },
     });
     this.gameRooms.set(serverId, gameRoom);
-    void gameRoom.initPersistence();
+    void gameRoom.initPersistence().catch((e) => console.error('[world] initPersistence failed', placeId, e));
     // Without a listener this isolate would never receive world deltas or resets from its sibling rooms.
     void this.ensureListener();
     return gameRoom;
