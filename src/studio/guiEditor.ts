@@ -38,6 +38,15 @@ const nextId = (els: GuiElement[]): string => {
   return `g${n}`;
 };
 
+// Renames an element, and every grid whose gridTemplate named its old name (the template link is by name).
+export function renameElement(els: GuiElement[], id: string, name: string): GuiElement[] {
+  const old = els.find((e) => e.id === id)?.name;
+  return els.map((e) => {
+    if (e.id === id) return { ...e, name };
+    return old !== undefined && e.gridTemplate === old ? { ...e, gridTemplate: name } : e;
+  });
+}
+
 const nextName = (els: GuiElement[], kind: GuiKind): string => {
   const base = kind.charAt(0).toUpperCase() + kind.slice(1);
   let n = 1;
@@ -422,7 +431,7 @@ export class GuiEditor {
     const raw = inp.value;
     if (f === 'name') {
       const name = raw.trim();
-      if (name) this.patch(id, { name: name.slice(0, GUI_LIMITS.maxName) });
+      if (name) this.commit(renameElement(this.els, id, name.slice(0, GUI_LIMITS.maxName)));
       else this.render();
       return;
     }

@@ -27,6 +27,12 @@ export function anchorStyle(el: GuiElement): Record<string, string> {
   return s;
 }
 
+// Hotkey letter or digit for a physical key code; the game binds by e.code, so layouts like AZERTY agree.
+export function hotkeyOf(code: string): string | null {
+  const m = /^Key([A-Z])$/.exec(code) ?? /^Digit([0-9])$/.exec(code);
+  return m ? m[1] : null;
+}
+
 // True when keystrokes belong to a text field, so hotkeys must not fire.
 export function isTypingTarget(t: EventTarget | null): boolean {
   if (!t || typeof t !== 'object') return false;
@@ -82,12 +88,14 @@ export class GameGuiLayer {
   private readonly hotkeys = new Map<string, Entry[]>();
   private readonly kids = new Map<string, GuiElement[]>();
   private readonly onKey = (e: KeyboardEvent) => this.handleKey(e);
+  private readonly canHotkey: (() => boolean) | undefined;
   private destroyed = false;
 
-  constructor(host: HTMLElement, defs: GuiElement[], onClick: (name: string, itemId?: string) => void) {
+  constructor(host: HTMLElement, defs: GuiElement[], onClick: (name: string, itemId?: string) => void, canHotkey?: () => boolean) {
     this.host = host;
     this.defs = defs;
     this.onClick = onClick;
+    this.canHotkey = canHotkey;
     for (const d of defs) {
       if (d.parent === undefined) continue;
       const list = this.kids.get(d.parent);
@@ -269,7 +277,8 @@ export class GameGuiLayer {
     if (g.tpl) {
       const out: Entry[] = [];
       const root = this.build(g.tpl, cellEl, out, false);
-      Object.assign(root.el.style, { position: 'relative', left: '', top: '', right: '', bottom: '', transform: '', width: '100%', height: '100%' });
+      // display: '' so a hidden template root doesn't hide every clone.
+      Object.assign(root.el.style, { position: 'relative', left: '', top: '', right: '', bottom: '', transform: '', width: '100%', height: '100%', display: '' });
       cell = {
         el: cellEl,
         icon: out.find((n) => n.def.kind === 'icon')?.icon ?? null,
@@ -356,7 +365,9 @@ export class GameGuiLayer {
 
   private handleKey(e: KeyboardEvent): void {
     if (this.destroyed || e.repeat || e.ctrlKey || e.metaKey || e.altKey || isTypingTarget(e.target)) return;
-    const list = this.hotkeys.get(String(e.key).toUpperCase());
+    if (this.canHotkey && !this.canHotkey()) return;
+    const key = hotkeyOf(String(e.code));
+    const list = key ? this.hotkeys.get(key) : undefined;
     if (!list) return;
     const hit = list.find((entry) => this.effectivelyVisible(entry));
     if (hit) this.onClick(hit.def.name);

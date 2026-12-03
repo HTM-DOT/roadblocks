@@ -375,7 +375,7 @@ export const SCRIPT_TEMPLATES: readonly ScriptTemplateDef[] = [
   {
     id: 'tpl_rpg_hud',
     name: 'RPG HUD',
-    desc: 'Ability bar (Z/X/C, cooldown bars), coin counter, and B-toggled inventory grid. Applies its sample GUI to an empty place.',
+    desc: 'Ability bar (Z/X/C, cooldown bars), coin counter, and B-toggled inventory grid. Applies its sample GUI to an empty place. The banner shows to everyone in multiplayer.',
     build: () => ({
       id: 'scr-' + Math.random().toString(36).slice(2, 8),
       name: 'RPG HUD',

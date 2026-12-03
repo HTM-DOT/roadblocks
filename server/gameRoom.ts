@@ -290,6 +290,8 @@ export class ServerGameRoom {
         }
       },
       onGuiOp: (slot, op) => {
+        // A per-slot op for a slot with no client would be inherited by the next player who takes it.
+        if (slot !== GUI_ALL && !this.slotToClient.has(slot)) return;
         const applied = this.gui.apply(slot, op);
         if (!applied) return;
         const pkt = Buffer.from(encodeGuiOpPacket(applied));
@@ -653,6 +655,7 @@ export class ServerGameRoom {
 
     this.world.bSyncAllDynTicks = 6;
     this.world.bSyncAllBricksTicks = Math.min(30, Math.ceil(this.world.bChangedCount / 160) + 2);
+    this.gui.dropPlayer(slot); // a new player must not inherit the previous occupant's GUI overrides
     this.sendWelcomeToClient(clientId, slot);
     this.sendGuiSnapshot(clientId, slot); // after welcome: the client resets GUI state on welcome
     this.transport.broadcastBinaryToRoom(Buffer.from(encodeAvatarPacket(slot, safeAv, safeName)));
@@ -1043,6 +1046,7 @@ export class ServerGameRoom {
       // Re-send welcome on join retry / reconnect (only if client hasn't simulated inputs yet)
       if (p.lastSeq === 0) {
         this.sendWelcomeToClient(clientId, s);
+        this.sendGuiSnapshot(clientId, s);
       }
       return;
     }
@@ -1130,6 +1134,12 @@ export class ServerGameRoom {
       p.guiTokens -= 1;
       // Click targets come from the server's own GUI state; the slot is the room's, never the packet's.
       if (!this.gui.isClickable(s, click.name)) return;
+      // Grid clicks must name an item this slot can see; button clicks carry no item.
+      const isGrid = this.guiDefs.find((g) => g.name === click.name)?.kind === 'grid';
+      const itemOk = isGrid
+        ? click.itemId !== undefined && this.gui.hasItem(s, click.name, click.itemId)
+        : click.itemId === undefined;
+      if (!itemOk) return;
       this.scriptRuntime.triggerGuiClick(s, click.name, click.itemId);
       return;
     }

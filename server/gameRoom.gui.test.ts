@@ -7,7 +7,8 @@ import { packBricks, type PublishedPlaceRecord } from './types';
 import { RoadblocksRepository } from './db';
 import { ServerGameRoom, type ServerGameRoomTransport } from './gameRoom';
 import { BF_SOLID } from '../src/engine/physics';
-import { PKT_GUI_OP, PKT_WELCOME, decodeGuiOpPacket, encodeGuiClickPacket } from '../src/engine/netcode';
+import { PKT_GUI_OP, PKT_WELCOME, decodeGuiOpPacket, encodeGuiClickPacket, encodeJoinPacket } from '../src/engine/netcode';
+import { GUI_ALL } from '../src/engine/gui';
 import { defaultAvatar } from '../src/engine/avatar';
 import { makeBlock } from '../src/studio/blockScript';
 
@@ -289,6 +290,89 @@ test('world reset resends a fresh GUI snapshot after the welcome', async () => {
     assert.ok(snap > welcome, 'a fresh snapshot follows the reset welcome');
     const s = guiOpsTo(t.unicast, 'a').map((m) => (m && m.t === 'snapshot' ? m.s : {}));
     assert.notEqual(s[0].Score?.text, 'bought', 'stale per-slot override must not survive the reset');
+    room.dispose();
+  });
+});
+
+test('a per-slot op emitted after the slot is vacated is not inherited by the next player', async () => {
+  await withRepo(async (repo) => {
+    // Thread survives the leave: its wait finishes after the slot is empty. A second player keeps ticks running.
+    const late = {
+      id: 'gs-late', name: 'Late', enabled: true, runContext: 'server' as const,
+      stacks: [[
+        makeBlock('ev_gui_click', { name: 'Buy' }),
+        makeBlock('ctrl_wait', { sec: 0.5 }),
+        makeBlock('gui_set_text', { name: 'Score', text: 'ghost' }),
+      ]],
+    };
+    repo.upsertPlace({ ...makePlace('comm-gui-ghost', GUI_DEFS), scripts: [late] });
+    const t = guiTransport();
+    const room = new ServerGameRoom('gui-srv-ghost', 'comm-gui-ghost', repo, t.transport, false);
+    room.addPlayer('a', 0, null, 'Ann', defaultAvatar());
+    room.addPlayer('keeper', 1, null, 'Kim', defaultAvatar());
+    room.handleClientBinary('a', encodeGuiClickPacket('Buy'));
+    room.stepServerTick();
+    room.removePlayer('a');
+    for (let i = 0; i < 60; i++) room.stepServerTick();
+    t.unicast.length = 0;
+    room.addPlayer('b', 0, null, 'Ben', defaultAvatar());
+    const merged: Record<string, { text?: string }> = {};
+    for (const m of guiOpsTo(t.unicast, 'b')) if (m && m.t === 'snapshot') Object.assign(merged, m.s);
+    assert.equal(merged.Score, undefined, 'the vacated slot must not leak its override');
+    room.dispose();
+  });
+});
+
+const GRID_SCRIPTS = [{
+  id: 'gs-grid', name: 'Grid', enabled: true, runContext: 'server' as const,
+  stacks: [
+    [makeBlock('ev_gui_grid_click', { grid: 'Shop' }), makeBlock('gui_set_text', { name: 'Score', text: 'got' })],
+    [makeBlock('ev_gui_click', { name: 'Buy' }), makeBlock('gui_set_text', { name: 'Score', text: 'btn' })],
+  ],
+}];
+
+test('grid clicks need an item the slot can see; buttons reject an item id', async () => {
+  await withRepo(async (repo) => {
+    const grid = { id: 'g-shop', name: 'Shop', kind: 'grid' };
+    repo.upsertPlace({ ...makePlace('comm-gui-grid', [...GUI_DEFS, grid]), scripts: GRID_SCRIPTS });
+    const t = guiTransport();
+    const room = new ServerGameRoom('gui-srv-grid', 'comm-gui-grid', repo, t.transport, false);
+    room.addPlayer('a', 0, null, 'Ann', defaultAvatar());
+    room.gui.apply(GUI_ALL, { t: 'gridAdd', n: 'Shop', id: 'sword', icon: 'sword', text: '' });
+    const fire = (buf: Uint8Array) => {
+      t.unicast.length = 0;
+      room.handleClientBinary('a', buf);
+      room.stepServerTick();
+      return guiOpsTo(t.unicast, 'a');
+    };
+    assert.deepEqual(fire(encodeGuiClickPacket('Shop', 'forged')), [], 'forged item id is dropped');
+    assert.deepEqual(fire(encodeGuiClickPacket('Shop')), [], 'grid click without an item is dropped');
+    assert.deepEqual(fire(encodeGuiClickPacket('Buy', 'sword')), [], 'button click carrying an item is dropped');
+    assert.deepEqual(fire(encodeGuiClickPacket('Shop', 'sword')), [{ t: 'text', n: 'Score', v: 'got' }], 'real item fires');
+    room.dispose();
+  });
+});
+
+test('join retry re-sends the GUI snapshot after the welcome', async () => {
+  await withRepo(async (repo) => {
+    repo.upsertPlace(guiPlace('comm-gui-retry'));
+    const t = guiTransport();
+    const room = new ServerGameRoom('gui-srv-retry', 'comm-gui-retry', repo, t.transport, false);
+    room.addPlayer('a', 0, null, 'Ann', defaultAvatar());
+    t.unicast.length = 0;
+    room.handleClientBinary('a', encodeJoinPacket('Ann', 0));
+    const mine = t.unicast.filter((u) => u.cid === 'a').map((u) => u.data[0]);
+    assert.ok(mine.indexOf(PKT_WELCOME) >= 0, 'retry welcome is sent');
+    assert.ok(mine.indexOf(PKT_GUI_OP) > mine.indexOf(PKT_WELCOME), 'snapshot follows the retry welcome');
+    room.dispose();
+  });
+});
+
+test('prototype-like GUI element names are rejected on the server', async () => {
+  await withRepo(async (repo) => {
+    repo.upsertPlace(makePlace('comm-gui-proto', [{ id: 'p', name: '__proto__', kind: 'frame' }]));
+    const room = new ServerGameRoom('gui-srv-proto', 'comm-gui-proto', repo, noopTransport, false);
+    assert.deepEqual(room.guiDefs, []);
     room.dispose();
   });
 });

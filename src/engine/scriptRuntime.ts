@@ -84,6 +84,7 @@ interface ScriptThread {
   brickIdx: number;
   stopped: boolean;
   noPlayer: boolean; // true when playerSlot is a placeholder (game/round start, brick events, timers)
+  guiItem?: string; // grid click: the clicked item id, read by s_gui_item
 }
 
 export interface ScriptRuntimeHooks {
@@ -231,7 +232,7 @@ export class BlockScriptRuntime {
     return Object.fromEntries(this.globals.entries());
   }
 
-  private spawnThread(scriptName: string, nodes: BlockNode[], playerSlot = 0, brickIdx = -1, noPlayer = false): void {
+  private spawnThread(scriptName: string, nodes: BlockNode[], playerSlot = 0, brickIdx = -1, noPlayer = false, guiItem?: string): void {
     if (nodes.length === 0 || this.threads.length >= MAX_THREADS) return;
     this.threads.push({
       scriptName,
@@ -241,6 +242,7 @@ export class BlockScriptRuntime {
       brickIdx,
       stopped: false,
       noPlayer,
+      guiItem,
     });
   }
 
@@ -370,15 +372,10 @@ export class BlockScriptRuntime {
   // Runs in every mode (no client/server guard): GUI clicks are player input, not authoritative ops.
   public triggerGuiClick(slot: number, name: string, itemId?: string): void {
     const s = slot >= 0 ? Math.min(MAX_PLAYERS - 1, slot) : -1;
-    const item = itemId ?? '';
-    if (s >= 0) {
-      this.globals.set('gui_item', item);
-      this.playerVars[s].set('gui_item', item);
-    }
     if (itemId === undefined) {
       this.triggerHat('ev_gui_click', (hat) => String(hat.fields.name || '').trim() === name, s, -1);
     } else {
-      this.triggerHat('ev_gui_grid_click', (hat) => String(hat.fields.grid || '').trim() === name, s, -1);
+      this.triggerHat('ev_gui_grid_click', (hat) => String(hat.fields.grid || '').trim() === name, s, -1, false, itemId);
     }
   }
 
@@ -397,14 +394,15 @@ export class BlockScriptRuntime {
     match: (hat: BlockNode) => boolean,
     playerSlot: number,
     brickIdx: number,
-    noPlayer = false
+    noPlayer = false,
+    guiItem?: string
   ): void {
     for (const doc of this.scripts) {
       for (const stack of doc.stacks) {
         if (!stack || stack.length < 2) continue;
         const hat = stack[0];
         if (hat.op === op && match(hat)) {
-          this.spawnThread(doc.name, stack.slice(1), playerSlot, brickIdx, noPlayer);
+          this.spawnThread(doc.name, stack.slice(1), playerSlot, brickIdx, noPlayer, guiItem);
         }
       }
     }
@@ -600,7 +598,7 @@ export class BlockScriptRuntime {
       case 's_last_event_data':
         return this.lastEventData;
       case 's_gui_item':
-        return this.playerVars[s]?.get('gui_item') ?? '';
+        return th.guiItem ?? '';
       case 'ds_load_pvar': {
         const def = coerceNumericText(this.evalValue(node, 'def', world, th));
         const key = String(node.fields.key || '').trim();

@@ -702,7 +702,6 @@ export function decodeGuiClickPacket(buf: Uint8Array): { name: string; itemId?: 
 }
 
 /**
- * Server -> Client replicated audio/fx packet:/**
  * Server -> Client replicated audio/fx packet:
  * fxKind: 1 = 3D built-in SFX (id, x, y, z), 2 = custom SFX (name), 3 = ambient layer (kindIdx, vol)
  */

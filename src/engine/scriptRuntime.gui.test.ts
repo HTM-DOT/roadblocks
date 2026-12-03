@@ -145,3 +145,20 @@ test('round start hat GUI op targets GUI_ALL', () => {
   rt.tick(world, 1 / 30);
   assert.deepEqual(ops, [{ slot: GUI_ALL, op: { t: 'text', n: 'Status', v: 'Go!' } }]);
 });
+
+test('grid click does not clobber a creator variable named gui_item', () => {
+  const { rt } = makeRuntime();
+  const world = new WorldState();
+  rt.loadScripts([{
+    id: 'g6', name: 'shop', enabled: true, runContext: 'server',
+    stacks: [[
+      makeBlock('ev_gui_grid_click', { grid: 'Shop' }),
+      makeBlock('var_set', { name: 'picked' }, { val: makeBlock('s_gui_item') }),
+    ]],
+  }], 'server');
+  rt.hydrateGlobalVars({ gui_item: 'mine' });
+  rt.triggerGuiClick(3, 'Shop', 'sword');
+  rt.tick(world, 1 / 30);
+  assert.equal(rt.getGlobalVar('picked'), 'sword');
+  assert.equal(rt.getGlobalVar('gui_item'), 'mine');
+});

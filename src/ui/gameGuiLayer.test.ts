@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { anchorStyle, isTypingTarget } from './gameGuiLayer';
+import { anchorStyle, hotkeyOf, isTypingTarget } from './gameGuiLayer';
 import type { GuiElement } from '../engine/gui';
 
 const base = (over: Partial<GuiElement> = {}): GuiElement => ({
@@ -42,4 +42,13 @@ test('isTypingTarget true for input/textarea/contenteditable, false for div', ()
   assert.equal(isTypingTarget({ tagName: 'DIV' } as unknown as EventTarget), false);
   assert.equal(isTypingTarget({ tagName: 'CANVAS' } as unknown as EventTarget), false);
   assert.equal(isTypingTarget(null), false);
+});
+
+test('hotkeyOf reads the physical key, so AZERTY W (KeyW, typed as z) binds W', () => {
+  assert.equal(hotkeyOf('KeyW'), 'W');
+  assert.equal(hotkeyOf('KeyZ'), 'Z');
+  assert.equal(hotkeyOf('Digit3'), '3');
+  assert.equal(hotkeyOf('Numpad3'), null);
+  assert.equal(hotkeyOf('ShiftLeft'), null);
+  assert.equal(hotkeyOf(''), null);
 });

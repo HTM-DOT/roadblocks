@@ -193,6 +193,7 @@ export class BloxGameEngine {
   public readonly scriptRuntime: BlockScriptRuntime;
   private readonly gui: GuiState;
   private guiLayer: GameGuiLayer | null = null;
+  private clientWelcomed = false;
   private readonly playtestStore = new PlaytestDataStore();
 
   public phase: AppPhase = 'title';
@@ -299,7 +300,7 @@ export class BloxGameEngine {
     this.opts = opts;
     this.gui = new GuiState(opts.customPlace?.customGui ?? []);
     const guiHost = this.canvas.parentElement?.querySelector<HTMLElement>('#gc-gui-layer') ?? null;
-    if (guiHost) this.guiLayer = new GameGuiLayer(guiHost, opts.customPlace?.customGui ?? [], (name, itemId) => this.onGuiClick(name, itemId));
+    if (guiHost) this.guiLayer = new GameGuiLayer(guiHost, opts.customPlace?.customGui ?? [], (name, itemId) => this.onGuiClick(name, itemId), () => this.phase === 'playing');
     if (opts.localName) this.localName = opts.localName.trim().slice(0, 16) || 'Player 10001';
     if (opts.localAvatar) this.localAvatar = sanitizeAvatar(opts.localAvatar);
     if (typeof opts.qualityScale === 'number') this.qualityScale = clamp(opts.qualityScale, 0.5, 2.0);
@@ -386,7 +387,12 @@ export class BloxGameEngine {
         if (msg.t === 'snapshot') this.guiLayer?.applySnapshot(msg.s);
         else this.guiLayer?.applyOp(msg);
       },
-      onWelcome: () => this.guiLayer?.reset(),
+      onWelcome: () => {
+        this.guiLayer?.reset();
+        this.clientWelcomed = true;
+        // Client-mode game-start hats that ran before the welcome reset would lose their GUI ops; re-run them.
+        if (this.scriptRuntime.mode === 'client') this.scriptRuntime.triggerGameStart();
+      },
       onChat: (slot, text) => {
         const name = this.world.pNames[slot] || `Player ${10000 + slot}`;
         this.world.pSpeech[slot] = text;
@@ -1353,7 +1359,8 @@ export class BloxGameEngine {
       if (this.scriptRuntime.mode !== 'client') {
         this.customSfxPlayer.stop();
         this.scriptRuntime.setMode('client');
-        this.scriptRuntime.triggerGameStart();
+        // Waits for the welcome, whose GUI reset would otherwise wipe the hats' ops (see onWelcome).
+        if (this.clientWelcomed) this.scriptRuntime.triggerGameStart();
       }
       if (this.net.isReadyForPrediction()) {
         stepWorld(this.world, dt, this.simCallbacks, true, this.net.localSlot);

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { GUI_ALL, GUI_LIMITS, GuiState, RESERVED_HOTKEYS, sanitizeGui, type GuiOp } from './gui';
+import { renameElement } from '../studio/guiEditor';
 
 const base = (o: Record<string, unknown> = {}) => ({
   id: 'a', name: 'A', kind: 'frame', anchor: 'tl',
@@ -255,4 +256,56 @@ test('malformed or wrong-kind ops return null without throwing', () => {
   ];
   for (const op of bad) assert.equal(s.apply(1, op as GuiOp), null, JSON.stringify(op));
   assert.deepEqual(s.snapshot(1), {});
+});
+
+test('shared op beats an earlier slot override (latest op wins)', () => {
+  const s = scene();
+  s.apply(1, { t: 'vis', n: 'Panel', v: 'hide' });
+  assert.equal(s.isClickable(1, 'Buy'), false);
+  s.apply(GUI_ALL, { t: 'vis', n: 'Panel', v: 'show' });
+  assert.equal(s.isClickable(1, 'Buy'), true);
+  assert.equal(s.snapshot(1).Panel.visible, true);
+});
+
+test('shared gridAdd also reaches an existing slot items list', () => {
+  const s = scene();
+  s.apply(1, { t: 'gridAdd', n: 'Inv', id: 'sword', icon: 'sword', text: '' });
+  s.apply(GUI_ALL, { t: 'gridAdd', n: 'Inv', id: 'potion', icon: 'sword', text: '' });
+  assert.deepEqual((s.snapshot(1).Inv.items ?? []).map((i) => i.id), ['sword', 'potion']);
+});
+
+test('per-slot gridRemove of an absent id is a no-op and creates no slot copy', () => {
+  const s = scene();
+  assert.equal(s.apply(1, { t: 'gridRemove', n: 'Inv', id: 'ghost' }), null);
+  assert.deepEqual(Object.keys(s.snapshot(1)), []);
+});
+
+test('hasItem checks shared and slot items', () => {
+  const s = scene();
+  s.apply(GUI_ALL, { t: 'gridAdd', n: 'Inv', id: 'a', icon: 'sword', text: '' });
+  s.apply(2, { t: 'gridAdd', n: 'Inv', id: 'b', icon: 'sword', text: '' });
+  assert.equal(s.hasItem(2, 'Inv', 'a'), true);
+  assert.equal(s.hasItem(2, 'Inv', 'b'), true);
+  assert.equal(s.hasItem(3, 'Inv', 'b'), false);
+  assert.equal(s.hasItem(2, 'Inv', 'forged'), false);
+  assert.equal(s.hasItem(2, 'Buy', 'a'), false);
+});
+
+test('prototype-like element names are dropped', () => {
+  assert.deepEqual(sanitizeGui([
+    base({ id: 'p', name: '__proto__' }),
+    base({ id: 'c', name: 'constructor' }),
+    base({ id: 'r', name: 'prototype' }),
+  ]), []);
+});
+
+test('renaming a template child re-points the grids that used its name', () => {
+  const els = sanitizeGui([
+    base({ id: 'g', name: 'Grid', kind: 'grid', gridTemplate: 'Cell' }),
+    base({ id: 't', name: 'Cell', kind: 'frame', parent: 'g', template: true }),
+  ]);
+  const out = renameElement(els, 't', 'Slot');
+  assert.equal(out.find((e) => e.id === 't')?.name, 'Slot');
+  assert.equal(out.find((e) => e.id === 'g')?.gridTemplate, 'Slot');
+  assert.equal(sanitizeGui(out).find((e) => e.id === 'g')?.gridTemplate, 'Slot', 'link stays valid');
 });
