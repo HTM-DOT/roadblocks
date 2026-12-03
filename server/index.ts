@@ -30,7 +30,21 @@ import {
   TSHIRT_DEFS,
   BUNDLE_DEFS,
   sanitizeAvatar,
+  isItemFree,
+  formatItemPrice,
+  getOfficialItemDef,
 } from '../src/engine/avatar';
+import { computeRap } from '../src/platform/economy';
+import {
+  finalizeDueLimiteds,
+  buyOfficialCatalogItem,
+  listInstanceForResale,
+  cancelResaleListing,
+  buyResaleInstance,
+  createTradeOffer,
+  respondToTrade,
+  promoteItemToLimited,
+} from './economy';
 import { ALL_BADGES, PLACE_BY_ID, PLACES } from '../src/platform/places';
 import { sanitizeCustomSfxList } from '../src/engine/audio/sfxAsset';
 
@@ -79,6 +93,7 @@ function sanitizeUserForSelf(user: UserRecord, repo: RoadblocksRepository) {
     ownedFaces: user.ownedFaces,
     ownedTShirts: user.ownedTShirts,
     ownedCustomTShirts: user.ownedCustomTShirts,
+    limitedInstances: Object.values(repo.state.limitedInstances || {}).filter((i) => i.ownerId === user.id),
     badges: user.badges,
     favorites: user.favorites,
     votes: user.votes,
@@ -288,9 +303,12 @@ export async function startServer(
     if (typeof statusBlurb === 'string') user.statusBlurb = statusBlurb.trim().slice(0, 140);
     if (avatar && typeof avatar === 'object') {
       const next = sanitizeAvatar(avatar);
-      if (!user.ownedHats.includes(next.hat) && (HAT_DEFS[next.hat]?.costTix || 0) > 0) next.hat = user.avatar.hat;
-      if (!user.ownedFaces.includes(next.face) && (FACE_DEFS[next.face]?.costTix || 0) > 0) next.face = user.avatar.face;
-      if (!user.ownedTShirts.includes(next.tshirt) && (TSHIRT_DEFS[next.tshirt]?.costTix || 0) > 0) next.tshirt = user.avatar.tshirt;
+      const hatDef = HAT_DEFS.find((h) => h.id === next.hat);
+      const faceDef = FACE_DEFS.find((f) => f.id === next.face);
+      const tshirtDef = TSHIRT_DEFS.find((t) => t.id === next.tshirt);
+      if (!user.ownedHats.includes(next.hat) && hatDef && !isItemFree(hatDef)) next.hat = user.avatar.hat;
+      if (!user.ownedFaces.includes(next.face) && faceDef && !isItemFree(faceDef)) next.face = user.avatar.face;
+      if (!user.ownedTShirts.includes(next.tshirt) && tshirtDef && !isItemFree(tshirtDef)) next.tshirt = user.avatar.tshirt;
       user.avatar = next;
     }
     if (customTShirtId === null) {
@@ -804,9 +822,31 @@ export async function startServer(
 
   // --- Catalog & Custom 16x16 T-Shirts ---
   app.get('/api/catalog', (_req, res) => {
+    if (finalizeDueLimiteds(repo.state)) repo.scheduleSave();
+    const limitedMeta = repo.state.limitedMeta || {};
+    const instances = Object.values(repo.state.limitedInstances || {});
+    const resaleListings = instances
+      .filter((i) => i.resalePriceBux !== null)
+      .map((i) => ({
+        instanceId: i.id,
+        itemKey: i.itemKey,
+        sellerId: i.ownerId,
+        sellerName: repo.state.users[i.ownerId]?.username || 'Unknown',
+        serial: i.serial,
+        priceBux: i.resalePriceBux!,
+        listedAt: i.listedAt || i.acquiredAt,
+      }))
+      .sort((a, b) => a.priceBux - b.priceBux || a.listedAt - b.listedAt);
+    const rapByItem: Record<string, number | null> = {};
+    for (const [k, m] of Object.entries(limitedMeta)) {
+      rapByItem[k] = computeRap(m.recentSales);
+    }
     res.json({
       customItems: Object.values(repo.state.customCatalog).sort((a, b) => b.createdAt - a.createdAt),
       sales: repo.state.catalogSales,
+      limitedMeta,
+      resaleListings,
+      rapByItem,
     });
   });
 
@@ -842,94 +882,196 @@ export async function startServer(
     res.status(201).json({ item, user: sanitizeUserForSelf(user, repo) });
   });
 
-  app.post('/api/catalog/buy', rateLimit('economy', 30, 60_000), (req, res) => {
-    const user = authUser(req);
-    if (!user) { res.status(401).json({ error: 'Sign in to purchase items.' }); return; }
-    const { kind, itemId, currency = 'tix' } = req.body || {};
+  app.post('/api/catalog/buy', rateLimit('economy', 30, 60_000), async (req, res) => {
+    const auth = authUser(req);
+    if (!auth) { res.status(401).json({ error: 'Sign in to purchase items.' }); return; }
+    const { kind, itemId } = req.body || {};
 
-    if (kind === 'hat') {
-      const id = Number(itemId);
-      const def = HAT_DEFS.find((h) => h.id === id);
-      if (!def) { res.status(404).json({ error: 'Hat not found.' }); return; }
-      if (def.buxOnly && currency !== 'bux' && !user.ownedHats.includes(id)) { res.status(400).json({ error: 'This special item can only be bought with R$ (Roadbux).' }); return; }
-      if (!user.ownedHats.includes(id)) {
-        const useBux = currency === 'bux' && def.costBux;
-        if (useBux) {
-          if (user.roadbux < def.costBux!) { res.status(400).json({ error: 'Not enough Roadbux.' }); return; }
-          user.roadbux -= def.costBux!;
-        } else {
-          if (user.tix < def.costTix) { res.status(400).json({ error: 'Not enough Tix.' }); return; }
-          user.tix -= def.costTix;
-        }
-        user.ownedHats.push(id);
-        repo.state.catalogSales[`hat-${id}`] = (repo.state.catalogSales[`hat-${id}`] || 0) + 1;
+    const out = await repo.withEconomyLock(() => {
+      const user = repo.findUserById(auth.id);
+      if (!user) return { ok: false as const, status: 401, error: 'Sign in to purchase items.' };
+      const r = buyOfficialCatalogItem(repo.state, user, kind, itemId);
+      if (!r.ok) return r;
+      if (r.creatorPayout) {
+        const n = repo.addNotification(
+          r.creatorPayout.creatorId,
+          'sale',
+          `${user.username} bought your T-Shirt "${r.creatorPayout.itemName}"! You earned +${r.creatorPayout.payoutTix} Tix (70% creator share).`
+        );
+        hub.notifyUser(r.creatorPayout.creatorId, n);
       }
-      user.avatar.hat = id;
-    } else if (kind === 'face') {
-      const id = Number(itemId);
-      const def = FACE_DEFS.find((f) => f.id === id);
-      if (!def) { res.status(404).json({ error: 'Face not found.' }); return; }
-      if (!user.ownedFaces.includes(id)) {
-        if (user.tix < def.costTix) { res.status(400).json({ error: 'Not enough Tix.' }); return; }
-        user.tix -= def.costTix;
-        user.ownedFaces.push(id);
-        repo.state.catalogSales[`face-${id}`] = (repo.state.catalogSales[`face-${id}`] || 0) + 1;
+      return { ok: true as const, user: sanitizeUserForSelf(user, repo), instance: r.instance };
+    });
+
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    res.json({ ok: true, user: out.user, instance: out.instance });
+  });
+
+  app.post('/api/catalog/resale', rateLimit('economy', 30, 60_000), async (req, res) => {
+    const auth = authUser(req);
+    if (!auth) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const { instanceId, priceBux } = req.body || {};
+    const out = await repo.withEconomyLock(() => {
+      const user = repo.findUserById(auth.id);
+      if (!user) return { ok: false as const, status: 401, error: 'Sign in required.' };
+      const r = listInstanceForResale(repo.state, user, String(instanceId || ''), priceBux);
+      if (!r.ok) return r;
+      return { ok: true as const, instance: r.instance, user: sanitizeUserForSelf(user, repo) };
+    });
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    res.json({ ok: true, instance: out.instance, user: out.user });
+  });
+
+  app.delete('/api/catalog/resale/:instanceId', rateLimit('economy', 30, 60_000), async (req, res) => {
+    const auth = authUser(req);
+    if (!auth) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const out = await repo.withEconomyLock(() => {
+      const user = repo.findUserById(auth.id);
+      if (!user) return { ok: false as const, status: 401, error: 'Sign in required.' };
+      const r = cancelResaleListing(repo.state, user, req.params.instanceId);
+      if (!r.ok) return r;
+      return { ok: true as const, instance: r.instance, user: sanitizeUserForSelf(user, repo) };
+    });
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    res.json({ ok: true, instance: out.instance, user: out.user });
+  });
+
+  app.post('/api/catalog/resale/:instanceId/buy', rateLimit('economy', 30, 60_000), async (req, res) => {
+    const auth = authUser(req);
+    if (!auth) { res.status(401).json({ error: 'Sign in to buy resale items.' }); return; }
+    const out = await repo.withEconomyLock(() => {
+      const buyer = repo.findUserById(auth.id);
+      if (!buyer) return { ok: false as const, status: 401, error: 'Sign in required.' };
+      const r = buyResaleInstance(repo.state, buyer, req.params.instanceId);
+      if (!r.ok) return r;
+      const itemName = getOfficialItemDef(r.instance.itemKey)?.name || r.instance.itemKey;
+      const serialTag = r.instance.serial !== null ? ` (#${r.instance.serial})` : '';
+      const n = repo.addNotification(
+        r.sellerId,
+        'sale',
+        `${buyer.username} bought your Limited ${itemName}${serialTag} for ${r.priceBux} R$! You received +${r.sellerNet} R$ (after 30% fee).`,
+        buyer.username,
+        `#catalog/${encodeURIComponent(r.instance.itemKey)}`
+      );
+      hub.notifyUser(r.sellerId, n);
+      return { ok: true as const, instance: r.instance, user: sanitizeUserForSelf(buyer, repo) };
+    });
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    res.json({ ok: true, instance: out.instance, user: out.user });
+  });
+
+  app.get('/api/users/:username/limiteds', (req, res) => {
+    if (finalizeDueLimiteds(repo.state)) repo.scheduleSave();
+    const target = repo.findUserByUsername(req.params.username);
+    if (!target || target.isOfficial) { res.status(404).json({ error: 'Player not found.' }); return; }
+    const instances = Object.values(repo.state.limitedInstances || {})
+      .filter((i) => i.ownerId === target.id)
+      .sort((a, b) => a.itemKey.localeCompare(b.itemKey) || (a.serial ?? 0) - (b.serial ?? 0));
+    res.json({ userId: target.id, username: target.username, instances });
+  });
+
+  app.get('/api/trades', (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const now = Date.now();
+    const allTrades = Object.values(repo.state.trades || {})
+      .filter((t) => t.fromUserId === user.id || t.toUserId === user.id)
+      .sort((a, b) => b.createdAt - a.createdAt);
+    let dirty = false;
+    for (const tr of allTrades) {
+      if (tr.status === 'pending' && now >= tr.expiresAt) {
+        tr.status = 'expired';
+        tr.updatedAt = now;
+        dirty = true;
       }
-      user.avatar.face = id;
-    } else if (kind === 'tshirt') {
-      const id = Number(itemId);
-      const def = TSHIRT_DEFS.find((t) => t.id === id);
-      if (!def) { res.status(404).json({ error: 'T-Shirt not found.' }); return; }
-      if (!user.ownedTShirts.includes(id)) {
-        if (user.tix < def.costTix) { res.status(400).json({ error: 'Not enough Tix.' }); return; }
-        user.tix -= def.costTix;
-        user.ownedTShirts.push(id);
-        repo.state.catalogSales[`tshirt-${id}`] = (repo.state.catalogSales[`tshirt-${id}`] || 0) + 1;
+    }
+    if (dirty) repo.scheduleSave();
+    const usersById: Record<string, { id: string; username: string; avatar: UserRecord['avatar'] }> = {};
+    const instancesById: Record<string, NonNullable<typeof repo.state.limitedInstances>[string]> = {};
+    for (const tr of allTrades) {
+      for (const uid of [tr.fromUserId, tr.toUserId]) {
+        const u = repo.state.users[uid];
+        if (u && !usersById[uid]) usersById[uid] = { id: u.id, username: u.username, avatar: u.avatar };
       }
-      user.avatar.tshirt = id;
-      user.customTShirtId = null;
-    } else if (kind === 'bundle') {
-      const def = BUNDLE_DEFS.find((b) => b.id === String(itemId));
-      if (!def) { res.status(404).json({ error: 'Bundle not found.' }); return; }
-      const useBux = currency === 'bux' && def.costBux;
-      if (useBux) {
-        if (user.roadbux < def.costBux!) { res.status(400).json({ error: 'Not enough Roadbux.' }); return; }
-        user.roadbux -= def.costBux!;
-      } else {
-        if (user.tix < def.costTix) { res.status(400).json({ error: 'Not enough Tix.' }); return; }
-        user.tix -= def.costTix;
+      for (const iid of [...tr.offerInstanceIds, ...tr.requestInstanceIds]) {
+        const inst = repo.state.limitedInstances?.[iid];
+        if (inst) instancesById[iid] = inst;
       }
-      if (!user.ownedHats.includes(def.hatId)) user.ownedHats.push(def.hatId);
-      if (!user.ownedFaces.includes(def.faceId)) user.ownedFaces.push(def.faceId);
-      if (!user.ownedTShirts.includes(def.tshirtId)) user.ownedTShirts.push(def.tshirtId);
-      user.avatar = { ...user.avatar, ...def.colors, hat: def.hatId, face: def.faceId, tshirt: def.tshirtId };
-      user.customTShirtId = null;
-      repo.state.catalogSales[def.id] = (repo.state.catalogSales[def.id] || 0) + 1;
-    } else if (kind === 'custom-tshirt') {
-      const item = repo.state.customCatalog[String(itemId)];
-      if (!item) { res.status(404).json({ error: 'Community T-Shirt not found.' }); return; }
-      if (!user.ownedCustomTShirts.includes(item.id)) {
-        if (user.tix < item.priceTix) { res.status(400).json({ error: 'Not enough Tix.' }); return; }
-        user.tix -= item.priceTix;
-        user.ownedCustomTShirts.push(item.id);
-        item.sales++;
-        const creator = repo.findUserById(item.creatorId);
-        if (creator && creator.id !== user.id && item.priceTix > 0) {
-          const payout = Math.max(1, Math.floor(item.priceTix * 0.7));
-          creator.tix += payout;
-          const n = repo.addNotification(creator.id, 'sale', `${user.username} bought your T-Shirt "${item.name}"! You earned +${payout} Tix (70% creator share).`);
-          hub.notifyUser(creator.id, n);
-        }
-      }
-      user.customTShirtId = item.id;
-      user.avatar.tshirt = 0;
-    } else {
-      res.status(400).json({ error: 'Unknown item kind.' });
+    }
+    res.json({ trades: allTrades, usersById, instancesById });
+  });
+
+  app.post('/api/trades', rateLimit('economy', 20, 60_000), async (req, res) => {
+    const auth = authUser(req);
+    if (!auth) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const { toUsername, offerInstanceIds, offerBux, requestInstanceIds, requestBux } = req.body || {};
+    const out = await repo.withEconomyLock(() => {
+      const fromUser = repo.findUserById(auth.id);
+      if (!fromUser) return { ok: false as const, status: 401, error: 'Sign in required.' };
+      const toUser = repo.findUserByUsername(String(toUsername || ''));
+      if (!toUser) return { ok: false as const, status: 404, error: 'Recipient not found.' };
+      const r = createTradeOffer(repo.state, fromUser, toUser, {
+        offerInstanceIds: Array.isArray(offerInstanceIds) ? offerInstanceIds : [],
+        offerBux: Number(offerBux) || 0,
+        requestInstanceIds: Array.isArray(requestInstanceIds) ? requestInstanceIds : [],
+        requestBux: Number(requestBux) || 0,
+      });
+      if (!r.ok) return r;
+      const n = repo.addNotification(
+        toUser.id,
+        'trade',
+        `${fromUser.username} sent you a Limited trade offer.`,
+        fromUser.username,
+        '#trades'
+      );
+      hub.notifyUser(toUser.id, n);
+      return { ok: true as const, trade: r.trade };
+    });
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    res.status(201).json({ ok: true, trade: out.trade });
+  });
+
+  for (const action of ['accept', 'decline', 'cancel'] as const) {
+    app.post(`/api/trades/:id/${action}`, rateLimit('economy', 30, 60_000), async (req, res) => {
+      const auth = authUser(req);
+      if (!auth) { res.status(401).json({ error: 'Sign in required.' }); return; }
+      const out = await repo.withEconomyLock(() => {
+        const actor = repo.findUserById(auth.id);
+        if (!actor) return { ok: false as const, status: 401, error: 'Sign in required.' };
+        const r = respondToTrade(repo.state, actor, req.params.id, action);
+        if (!r.ok) return r;
+        const otherId = actor.id === r.trade.fromUserId ? r.trade.toUserId : r.trade.fromUserId;
+        const verb = action === 'accept' ? 'accepted' : action === 'decline' ? 'declined' : 'cancelled';
+        const n = repo.addNotification(
+          otherId,
+          'trade',
+          `${actor.username} ${verb} your Limited trade.`,
+          actor.username,
+          '#trades'
+        );
+        hub.notifyUser(otherId, n);
+        return { ok: true as const, trade: r.trade, user: sanitizeUserForSelf(actor, repo) };
+      });
+      if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+      res.json({ ok: true, trade: out.trade, user: out.user });
+    });
+  }
+
+  app.post('/api/admin/catalog/promote', rateLimit('economy', 10, 60_000), async (req, res) => {
+    const adminKey = process.env.ROADBLOCKS_ADMIN_KEY?.trim();
+    if (!adminKey) { res.status(404).json({ error: 'Not found.' }); return; }
+    const header = String(req.headers.authorization || '');
+    const supplied = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    const a = Buffer.from(supplied);
+    const b = Buffer.from(adminKey);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+      res.status(403).json({ error: 'Forbidden.' });
       return;
     }
-
-    repo.scheduleSave();
-    res.json({ ok: true, user: sanitizeUserForSelf(user, repo) });
+    const itemKey = String(req.body?.itemKey || '').trim();
+    const out = await repo.withEconomyLock(() => promoteItemToLimited(repo.state, itemKey));
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    res.json({ ok: true, meta: out.meta, mintedOwners: out.mintedOwners });
   });
 
   app.get('/api/catalog/:id/comments', (req, res) => {
@@ -1168,12 +1310,12 @@ export async function startServer(
       .map((u) => toPublicSummary(u, repo, hub));
 
     const catalog = [
-      ...HAT_DEFS.filter((h) => h.id > 0 && h.name.toLowerCase().includes(q)).map((h) => ({ key: `hat:${h.id}`, name: h.name, kind: 'Hat', price: h.costTix })),
-      ...FACE_DEFS.filter((fa) => fa.name.toLowerCase().includes(q)).map((fa) => ({ key: `face:${fa.id}`, name: fa.name, kind: 'Face', price: fa.costTix })),
-      ...TSHIRT_DEFS.filter((t) => t.id > 0 && t.name.toLowerCase().includes(q)).map((t) => ({ key: `tshirt:${t.id}`, name: t.name, kind: 'T-Shirt', price: t.costTix })),
+      ...HAT_DEFS.filter((h) => h.id > 0 && h.name.toLowerCase().includes(q)).map((h) => ({ key: `hat:${h.id}`, name: h.name, kind: 'Hat', price: h.price, currency: h.currency, priceLabel: formatItemPrice(h) })),
+      ...FACE_DEFS.filter((fa) => fa.name.toLowerCase().includes(q)).map((fa) => ({ key: `face:${fa.id}`, name: fa.name, kind: 'Face', price: fa.price, currency: fa.currency, priceLabel: formatItemPrice(fa) })),
+      ...TSHIRT_DEFS.filter((t) => t.id > 0 && t.name.toLowerCase().includes(q)).map((t) => ({ key: `tshirt:${t.id}`, name: t.name, kind: 'T-Shirt', price: t.price, currency: t.currency, priceLabel: formatItemPrice(t) })),
       ...Object.values(repo.state.customCatalog)
         .filter((c) => c.name.toLowerCase().includes(q) || c.creatorName.toLowerCase().includes(q))
-        .map((c) => ({ key: `custom-tshirt:${c.id}`, name: c.name, kind: 'Custom T-Shirt', price: c.priceTix })),
+        .map((c) => ({ key: `custom-tshirt:${c.id}`, name: c.name, kind: 'Custom T-Shirt', price: c.priceTix, currency: c.priceTix === 0 ? 'free' : 'tix', priceLabel: c.priceTix === 0 ? 'Free' : `${c.priceTix} Tix` })),
     ].slice(0, 8);
 
     res.json({

@@ -242,3 +242,140 @@ test('promoteItemToLimited converts paid official item one-way and skips officia
   // Second promote rejected (already limited)
   assert.equal(promoteItemToLimited(state, 'hat:14', t0 + 1).ok, false);
 });
+
+test('HTTP economy routes: catalog limitedMeta, profile R$-only guard, admin promote auth, resale & trade flow', async () => {
+  const os = await import('node:os');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const tmpDb = path.join(os.tmpdir(), `roadblocks-econ-test-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevKey = process.env.ROADBLOCKS_ADMIN_KEY;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.ROADBLOCKS_ADMIN_KEY;
+
+  const { startServer } = await import('./index');
+  const srv = await startServer(0, { host: '127.0.0.1', attachWs: false });
+  const base = `http://127.0.0.1:${srv.port}`;
+
+  try {
+    // 1. GET /api/catalog includes limitedMeta & rapByItem
+    const catRes = await fetch(`${base}/api/catalog`);
+    assert.equal(catRes.status, 200);
+    const cat = await catRes.json() as any;
+    assert.equal(cat.limitedMeta['hat:7'].status, 'scheduled');
+    assert.equal(cat.limitedMeta['hat:15'].status, 'limited-u');
+
+    // 2. Register Alice & Bob
+    const reg = async (username: string) => {
+      const r = await fetch(`${base}/api/auth/signup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username, password: 'password123' }),
+      });
+      assert.equal(r.status, 201);
+      const cookie = r.headers.get('set-cookie')!.split(';')[0];
+      const data = await r.json() as any;
+      return { cookie, user: data.user };
+    };
+    const alice = await reg('EconAlice');
+    const bob = await reg('EconBob');
+
+    // Give both R$ directly in repo for test
+    srv.repo.state.users[alice.user.id].roadbux = 3000;
+    srv.repo.state.users[bob.user.id].roadbux = 3000;
+
+    // 3. PATCH /api/me/profile must reject unowned R$-only hat (hat:14 Neon Visor)
+    const profRes = await fetch(`${base}/api/me/profile`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: alice.cookie },
+      body: JSON.stringify({ avatar: { ...alice.user.avatar, hat: 14 } }),
+    });
+    const profData = await profRes.json() as any;
+    assert.notEqual(profData.user.avatar.hat, 14);
+
+    // 4. Admin promote returns 404 when env key unset, 403 when wrong, 200 when valid
+    const p404 = await fetch(`${base}/api/admin/catalog/promote`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ itemKey: 'hat:14' }),
+    });
+    assert.equal(p404.status, 404);
+
+    process.env.ROADBLOCKS_ADMIN_KEY = 'super-secret-key';
+    const p403 = await fetch(`${base}/api/admin/catalog/promote`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer wrong' },
+      body: JSON.stringify({ itemKey: 'hat:14' }),
+    });
+    assert.equal(p403.status, 403);
+
+    const p200 = await fetch(`${base}/api/admin/catalog/promote`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer super-secret-key' },
+      body: JSON.stringify({ itemKey: 'hat:14' }),
+    });
+    assert.equal(p200.status, 200);
+
+    // 5. Alice buys Limited-U Ice Crown (#1), lists for 100 R$, Bob buys it
+    const buyRes = await fetch(`${base}/api/catalog/buy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: alice.cookie },
+      body: JSON.stringify({ kind: 'hat', itemId: 15 }),
+    });
+    assert.equal(buyRes.status, 200);
+    const buyData = await buyRes.json() as any;
+    const instId = buyData.instance.id;
+    assert.equal(buyData.instance.serial, 1);
+
+    const listRes = await fetch(`${base}/api/catalog/resale`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: alice.cookie },
+      body: JSON.stringify({ instanceId: instId, priceBux: 100 }),
+    });
+    assert.equal(listRes.status, 200);
+
+    const buyResaleRes = await fetch(`${base}/api/catalog/resale/${instId}/buy`, {
+      method: 'POST',
+      headers: { Cookie: bob.cookie },
+    });
+    assert.equal(buyResaleRes.status, 200);
+    const buyResaleData = await buyResaleRes.json() as any;
+    assert.equal(buyResaleData.user.roadbux, 2900);
+
+    // 6. Alice buys Ice Crown #2, proposes trade to Bob for #1, Bob accepts
+    const buy2 = await fetch(`${base}/api/catalog/buy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: alice.cookie },
+      body: JSON.stringify({ kind: 'hat', itemId: 15 }),
+    });
+    const inst2Id = ((await buy2.json()) as any).instance.id;
+
+    const trCreate = await fetch(`${base}/api/trades`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: alice.cookie },
+      body: JSON.stringify({
+        toUsername: 'EconBob',
+        offerInstanceIds: [inst2Id],
+        offerBux: 0,
+        requestInstanceIds: [instId],
+        requestBux: 0,
+      }),
+    });
+    assert.equal(trCreate.status, 201);
+    const tradeId = ((await trCreate.json()) as any).trade.id;
+
+    const trAcc = await fetch(`${base}/api/trades/${tradeId}/accept`, {
+      method: 'POST',
+      headers: { Cookie: bob.cookie },
+    });
+    assert.equal(trAcc.status, 200);
+    assert.equal(srv.repo.state.limitedInstances![instId].ownerId, alice.user.id);
+    assert.equal(srv.repo.state.limitedInstances![inst2Id].ownerId, bob.user.id);
+  } finally {
+    srv.httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.httpServer.close(() => resolve()));
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevKey === undefined) delete process.env.ROADBLOCKS_ADMIN_KEY; else process.env.ROADBLOCKS_ADMIN_KEY = prevKey;
+  }
+});
