@@ -20,6 +20,8 @@ import {
   FACE_DEFS,
   HAT_DEFS,
   hatPriceLabel,
+  formatItemPrice,
+  isItemFree,
   TSHIRT_DEFS,
   type AvatarConfig,
 } from '../engine/avatar';
@@ -47,6 +49,7 @@ import {
   type StudioMountHandle,
 } from './studioViews';
 import { renderPeopleDirectoryView, renderUserProfileView } from './socialViews';
+import { renderTradesPageView, openTradeComposerModal } from './tradeViews';
 import {
   renderDailyQuestsCardHtml,
   wireDailyQuestsCard,
@@ -72,6 +75,7 @@ type PortalPage =
   | 'avatar'
   | 'servers'
   | 'messages'
+  | 'trades'
   | 'leaderboards';
 
 type DetailTab = 'about' | 'servers' | 'leaderboard';
@@ -199,6 +203,7 @@ export class BloxPortalApp {
     if (h.startsWith('user/')) { this.page = 'user-profile'; this.activeProfileUsername = decodeURIComponent(h.slice(5)); return; }
     if (h === 'avatar') { this.page = 'avatar'; return; }
     if (h === 'servers') { this.page = 'servers'; return; }
+    if (h === 'trades') { this.page = 'trades'; return; }
     if (h === 'leaderboards') { this.page = 'leaderboards'; return; }
     if (h === 'messages' || h.startsWith('messages?')) {
       this.page = 'messages';
@@ -409,6 +414,7 @@ export class BloxPortalApp {
             ${navBtn('home', 'Home')}
             ${navBtn('games', 'Games')}
             ${navBtn('catalog', 'Catalog')}
+            ${!isOffline && user ? navBtn('trades', 'Trades') : ''}
             ${navBtn('create', 'Create')}
             ${!isOffline ? navBtn('people', 'People', pendingFr) : ''}
             ${navBtn('leaderboards', 'Ranks')}
@@ -487,6 +493,7 @@ export class BloxPortalApp {
             ${navBtn('home', 'Home')}
             ${navBtn('games', 'Games')}
             ${navBtn('catalog', 'Catalog')}
+            ${!isOffline && user ? navBtn('trades', 'Trades') : ''}
             ${navBtn('create', 'Create')}
             ${!isOffline ? navBtn('people', 'People', pendingFr) : ''}
             ${!isOffline && user ? navBtn('messages', 'Messages', unreadMsg) : ''}
@@ -528,7 +535,7 @@ export class BloxPortalApp {
               resultsEl.innerHTML = `
                 ${res.places.length ? `<div class="px-2.5 py-1 bg-[#eef2f6] font-extrabold text-rb-sm uppercase text-[#134a8a]">Places</div>` + res.places.map((p) => `<button data-gs-place="${esc(p.id)}" type="button" class="w-full text-left px-3 py-1.5 hover:bg-[#eff6ff] flex justify-between cursor-pointer"><span class="font-bold truncate">${esc(p.title)}</span><span class="text-rb-sm text-[#556375] ml-2">${esc(p.genre)}</span></button>`).join('') : ''}
                 ${res.users.length ? `<div class="px-2.5 py-1 bg-[#eef2f6] font-extrabold text-rb-sm uppercase text-[#134a8a]">Players</div>` + res.users.map((u) => `<button data-gs-user="${esc(u.username)}" type="button" class="w-full text-left px-3 py-1.5 hover:bg-[#eff6ff] font-bold cursor-pointer">${esc(u.username)}</button>`).join('') : ''}
-                ${res.catalog.length ? `<div class="px-2.5 py-1 bg-[#eef2f6] font-extrabold text-rb-sm uppercase text-[#134a8a]">Catalog</div>` + res.catalog.map((c) => `<button data-gs-item="${esc(c.key)}" type="button" class="w-full text-left px-3 py-1.5 hover:bg-[#eff6ff] flex justify-between cursor-pointer"><span class="font-bold truncate">${esc(c.name)}</span><span class="text-rb-sm text-[#9a6700]">${c.price === 0 ? 'Free' : c.price + ' Tix'}</span></button>`).join('') : ''}
+                ${res.catalog.length ? `<div class="px-2.5 py-1 bg-[#eef2f6] font-extrabold text-rb-sm uppercase text-[#134a8a]">Catalog</div>` + res.catalog.map((c) => `<button data-gs-item="${esc(c.key)}" type="button" class="w-full text-left px-3 py-1.5 hover:bg-[#eff6ff] flex justify-between cursor-pointer"><span class="font-bold truncate">${esc(c.name)}</span><span class="text-rb-sm ${c.currency === 'bux' ? 'text-[#15803d]' : 'text-[#9a6700]'}">${esc(c.priceLabel || (c.price === 0 ? 'Free' : `${c.price} Tix`))}</span></button>`).join('') : ''}
               `;
               const pick = (fn: () => void) => (ev: MouseEvent) => {
                 ev.preventDefault();
@@ -639,6 +646,13 @@ export class BloxPortalApp {
       renderUserProfileView(this.mainEl, this.activeProfileUsername, this.socialCallbacks());
     } else if (this.page === 'messages') {
       renderMessagesView(this.mainEl, this.messageComposeTo, this.platformCallbacks());
+    } else if (this.page === 'trades') {
+      renderTradesPageView(this.mainEl, {
+        onOpenItem: (itemKey) => this.navigate('catalog-item', { itemKey }),
+        onOpenUser: (username) => this.navigate('user-profile', { username }),
+        onToast: (m) => this.showToast(m),
+        onChanged: () => this.renderTopbar(),
+      });
     } else if (this.page === 'leaderboards') {
       renderLeaderboardsView(this.mainEl, this.platformCallbacks());
     } else if (this.page === 'avatar') {
@@ -689,6 +703,12 @@ export class BloxPortalApp {
       onOpenMessages: (toUsername: string) => {
         this.messageComposeTo = toUsername;
         this.navigate('messages');
+      },
+      onOpenTrade: (toUsername: string) => {
+        openTradeComposerModal(this.modalHostEl, toUsername, {
+          onCreated: () => this.navigate('trades'),
+          onToast: (m) => this.showToast(m),
+        });
       },
       onOpenUser: (username: string) => this.navigate('user-profile', { username }),
       onOpenPlace: (placeId: string) => this.navigate('game-detail', { placeId }),
@@ -1685,19 +1705,19 @@ export class BloxPortalApp {
       }));
     } else if (this.avatarTab === 'faces') {
       body.innerHTML = `<div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">${FACE_DEFS.map((f) => {
-        const owned = f.costTix === 0 || (platformApi.isOfflineMode() ? store.isFaceUnlocked(f.id) : (u ? u.ownedFaces.includes(f.id) : false));
+        const owned = isItemFree(f) || (platformApi.isOfflineMode() ? store.isFaceUnlocked(f.id) : (u ? u.ownedFaces.includes(f.id) : false));
         const active = av.face === f.id;
         return `<div class="rbx-subpanel p-2.5 flex flex-col justify-between gap-1.5 ${active ? 'border-2 border-[#196ec7] bg-[#eef5ff]' : ''}">
           <div><div class="text-xs font-extrabold">${esc(f.name)}</div><div class="text-[11px] text-[#556375]">${esc(f.desc)}</div></div>
           ${owned ? `<button data-wear-face="${f.id}" class="${active ? 'rbx-btn-grey' : 'rbx-btn-blue'} py-1 rounded text-xs">${active ? 'Wearing' : 'Wear'}</button>`
-                  : `<button data-shop-item="face:${f.id}" class="rbx-btn-play py-1 rounded text-xs">Shop (${f.costTix} Tix)</button>`}
+                  : `<button data-shop-item="face:${f.id}" class="rbx-btn-play py-1 rounded text-xs">Shop (${formatItemPrice(f)})</button>`}
         </div>`;
       }).join('')}</div>`;
       body.querySelectorAll<HTMLButtonElement>('[data-wear-face]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), face: Number(b.dataset.wearFace) }); this.renderAvatarTabBody(applyAvatar); }));
       body.querySelectorAll<HTMLButtonElement>('[data-shop-item]').forEach((b) => b.addEventListener('click', () => this.navigate('catalog-item', { itemKey: b.dataset.shopItem! })));
     } else if (this.avatarTab === 'hats') {
       body.innerHTML = `<div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[380px] overflow-y-auto">${HAT_DEFS.map((h) => {
-        const owned = h.costTix === 0 || (u ? u.ownedHats.includes(h.id) : store.isHatUnlocked(h.id));
+        const owned = isItemFree(h) || (u ? u.ownedHats.includes(h.id) : store.isHatUnlocked(h.id));
         const active = av.hat === h.id;
         return `<div class="rbx-subpanel p-2.5 flex items-center justify-between gap-2 ${active ? 'border-2 border-[#196ec7] bg-[#eef5ff]' : ''}">
           <div class="flex items-center gap-2 min-w-0">
@@ -1729,12 +1749,12 @@ export class BloxPortalApp {
           ` : ''}
           <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
             ${TSHIRT_DEFS.map((t) => {
-              const owned = t.costTix === 0 || (platformApi.isOfflineMode() ? store.isTShirtUnlocked(t.id) : (u ? u.ownedTShirts.includes(t.id) : false));
+              const owned = isItemFree(t) || (platformApi.isOfflineMode() ? store.isTShirtUnlocked(t.id) : (u ? u.ownedTShirts.includes(t.id) : false));
               const active = !u?.customTShirtId && av.tshirt === t.id;
               return `<div class="rbx-subpanel p-2.5 flex flex-col justify-between gap-1.5 ${active ? 'border-2 border-[#196ec7] bg-[#eef5ff]' : ''}">
                 <div class="text-xs font-extrabold">${esc(t.name)}</div>
                 ${owned ? `<button data-wear-tsh="${t.id}" class="${active ? 'rbx-btn-grey' : 'rbx-btn-blue'} py-1 rounded text-xs">${active ? 'Wearing' : 'Wear'}</button>`
-                        : `<button data-shop-item="tshirt:${t.id}" class="rbx-btn-play py-1 rounded text-xs">${t.costTix} Tix</button>`}
+                        : `<button data-shop-item="tshirt:${t.id}" class="rbx-btn-play py-1 rounded text-xs">${formatItemPrice(t)}</button>`}
               </div>`;
             }).join('')}
           </div>

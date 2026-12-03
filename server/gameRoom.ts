@@ -58,6 +58,7 @@ import {
   AVATAR_BYTES,
   HAT_DEFS,
   FACE_DEFS,
+  isItemFree,
   TSHIRT_DEFS,
   sanitizeAvatar,
   unpackAvatarBytes,
@@ -382,17 +383,20 @@ export class ServerGameRoom {
 
   private enforceOwnedAvatar(userId: string | null, raw: AvatarConfig): AvatarConfig {
     const av = sanitizeAvatar(raw);
+    const hatDef = HAT_DEFS.find((h) => h.id === av.hat);
+    const faceDef = FACE_DEFS.find((f) => f.id === av.face);
+    const tshirtDef = TSHIRT_DEFS.find((t) => t.id === av.tshirt);
     if (!userId) {
-      if ((HAT_DEFS[av.hat]?.costTix || 0) > 0) av.hat = 0;
-      if ((FACE_DEFS[av.face]?.costTix || 0) > 0) av.face = 0;
-      if ((TSHIRT_DEFS[av.tshirt]?.costTix || 0) > 0) av.tshirt = 0;
+      if (hatDef && !isItemFree(hatDef)) av.hat = 0;
+      if (faceDef && !isItemFree(faceDef)) av.face = 0;
+      if (tshirtDef && !isItemFree(tshirtDef)) av.tshirt = 0;
       return av;
     }
     const user = this.repo.findUserById(userId);
     if (!user) return av;
-    if (!user.ownedHats.includes(av.hat) && (HAT_DEFS[av.hat]?.costTix || 0) > 0) av.hat = user.avatar.hat;
-    if (!user.ownedFaces.includes(av.face) && (FACE_DEFS[av.face]?.costTix || 0) > 0) av.face = user.avatar.face;
-    if (!user.ownedTShirts.includes(av.tshirt) && (TSHIRT_DEFS[av.tshirt]?.costTix || 0) > 0) av.tshirt = user.avatar.tshirt;
+    if (!user.ownedHats.includes(av.hat) && hatDef && !isItemFree(hatDef)) av.hat = user.avatar.hat;
+    if (!user.ownedFaces.includes(av.face) && faceDef && !isItemFree(faceDef)) av.face = user.avatar.face;
+    if (!user.ownedTShirts.includes(av.tshirt) && tshirtDef && !isItemFree(tshirtDef)) av.tshirt = user.avatar.tshirt;
     return av;
   }
 

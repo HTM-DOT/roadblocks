@@ -3,7 +3,7 @@
 
 import { rbConfirm } from './rbDialog';
 import { renderAvatarPortrait, generateBadgeIcon, getCachedPlaceThumb } from '../engine/thumbnails';
-import { OFFICIAL_ACCOUNTS, HAT_DEFS, hatPriceLabel, FACE_DEFS, TSHIRT_DEFS, BUNDLE_DEFS, defaultAvatar } from '../engine/avatar';
+import { OFFICIAL_ACCOUNTS, HAT_DEFS, formatItemPrice, FACE_DEFS, TSHIRT_DEFS, BUNDLE_DEFS, defaultAvatar } from '../engine/avatar';
 import { ALL_BADGES, PLACES } from '../platform/places';
 import { platformApi } from '../platform/api';
 import { drawPixels16 } from './studioViews';
@@ -22,6 +22,7 @@ export interface SocialCallbacks {
   onToast: (msg: string) => void;
   onRequireAuth: () => void;
   onOpenMessages?: (toUsername: string) => void;
+  onOpenTrade?: (toUsername: string) => void;
 }
 
 export async function renderPeopleDirectoryView(
@@ -226,11 +227,11 @@ export async function renderUserProfileView(
   const officialCatalogCards: Array<{ key: string; name: string; priceLabel: string; avatar: typeof user.avatar; mode: 'bust' | 'full' }> = [];
   const mannequin = defaultAvatar();
   if (lower === 'klautthe') {
-    for (const h of HAT_DEFS) if (h.id > 0) officialCatalogCards.push({ key: `hat:${h.id}`, name: h.name, priceLabel: hatPriceLabel(h), avatar: { ...mannequin, hat: h.id }, mode: 'bust' });
-    for (const t of TSHIRT_DEFS) if (t.id > 0) officialCatalogCards.push({ key: `tshirt:${t.id}`, name: t.name, priceLabel: t.costTix === 0 ? 'Free' : `${t.costTix} Tix`, avatar: { ...mannequin, tshirt: t.id }, mode: 'full' });
-    for (const b of BUNDLE_DEFS) officialCatalogCards.push({ key: `bundle:${b.id}`, name: b.name, priceLabel: `${b.costTix} Tix`, avatar: { ...b.colors, hat: b.hatId, face: b.faceId, tshirt: b.tshirtId }, mode: 'full' });
+    for (const h of HAT_DEFS) if (h.id > 0) officialCatalogCards.push({ key: `hat:${h.id}`, name: h.name, priceLabel: formatItemPrice(h), avatar: { ...mannequin, hat: h.id }, mode: 'bust' });
+    for (const t of TSHIRT_DEFS) if (t.id > 0) officialCatalogCards.push({ key: `tshirt:${t.id}`, name: t.name, priceLabel: formatItemPrice(t), avatar: { ...mannequin, tshirt: t.id }, mode: 'full' });
+    for (const b of BUNDLE_DEFS) officialCatalogCards.push({ key: `bundle:${b.id}`, name: b.name, priceLabel: formatItemPrice(b), avatar: { ...b.colors, hat: b.hatId, face: b.faceId, tshirt: b.tshirtId }, mode: 'full' });
   } else if (lower === 'jemni') {
-    for (const f of FACE_DEFS) if (f.id > 0) officialCatalogCards.push({ key: `face:${f.id}`, name: f.name, priceLabel: f.costTix === 0 ? 'Free' : `${f.costTix} Tix`, avatar: { ...mannequin, face: f.id }, mode: 'bust' });
+    for (const f of FACE_DEFS) if (f.id > 0) officialCatalogCards.push({ key: `face:${f.id}`, name: f.name, priceLabel: formatItemPrice(f), avatar: { ...mannequin, face: f.id }, mode: 'bust' });
   }
 
   const statusHtml = user.isOfficial
@@ -266,6 +267,7 @@ export async function renderUserProfileView(
                 ${!user.isOfficial && !isSelf && !isFriend && platformApi.isOnline() ? `<button id="up-add-fr" type="button" class="rbx-btn-blue px-3.5 py-1 rounded text-xs">+ Add Friend</button>` : ''}
                 ${isFriend ? `<span class="text-xs font-bold text-rb-success px-2 inline-flex items-center gap-1">Friends ${uiIcon('check', 'w-3.5 h-3.5')}</span><button id="up-unfriend" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs text-[#b91c1c]">Unfriend</button>` : ''}
                 ${!user.isOfficial && !isSelf && platformApi.isOnline() ? `<button id="up-msg-user" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs inline-flex items-center gap-1">${uiIcon('mail')} Message</button>` : ''}
+                ${!user.isOfficial && !isSelf && platformApi.isOnline() ? `<button id="up-trade-user" type="button" class="rbx-btn-play px-3 py-1 rounded text-xs">Trade</button>` : ''}
               </div>
             </div>
 
@@ -417,6 +419,10 @@ export async function renderUserProfileView(
   container.querySelector('#up-msg-user')?.addEventListener('click', () => {
     if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
     cb.onOpenMessages?.(user!.username);
+  });
+  container.querySelector('#up-trade-user')?.addEventListener('click', () => {
+    if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
+    cb.onOpenTrade?.(user!.username);
   });
   container.querySelector('#up-bio-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
