@@ -1398,11 +1398,30 @@ export async function startServer(
   const addr = httpServer.address();
   const boundPort = typeof addr === 'object' && addr ? addr.port : port;
   console.log(`[Roadblocks Server] Listening on http://${host}:${boundPort} (storage=${repo.storageKind})`);
-  return { httpServer, hub, repo, port: boundPort };
+  // Rooms first (their dirty caches flow into the datastore), then the datastore's file snapshot.
+  const flushPersistence = async (): Promise<void> => {
+    await hub.flushPersistence();
+    if (datastore instanceof InMemoryDataStore) await datastore.flush();
+  };
+  return { httpServer, hub, repo, port: boundPort, flushPersistence };
 }
 
 if (process.argv[1] && (process.argv[1].endsWith('index.ts') || process.argv[1].endsWith('index.mjs') || process.argv[1].endsWith('index.js'))) {
-  startServer().catch((err) => {
+  startServer().then((srv) => {
+    let stopping = false;
+    const stop = (): void => {
+      if (stopping) return;
+      stopping = true;
+      const force = setTimeout(() => process.exit(0), 5000);
+      srv.flushPersistence()
+        .catch((err) => console.error('[Roadblocks Server] Shutdown flush failed:', err))
+        .finally(() => { clearTimeout(force); process.exit(0); });
+    };
+    process.on('SIGINT', stop);
+    process.on('SIGTERM', stop);
+    // host-pc.mjs asks over IPC because child.kill() on Windows terminates without running signal handlers.
+    process.on('message', (m) => { if (m === 'shutdown') stop(); });
+  }).catch((err) => {
     console.error('[Roadblocks Server] Fatal startup error:', err);
     process.exit(1);
   });

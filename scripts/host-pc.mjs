@@ -119,17 +119,27 @@ async function main() {
   const serverProc = spawn(process.execPath, [path.join(ROOT, 'dist-server', 'index.mjs')], {
     cwd: ROOT,
     env: serverEnv,
-    stdio: 'inherit',
+    stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
   });
 
   let tunnelProc = null;
+  let shuttingDown = false;
   const shutdown = (code = 0) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     clearInterval(backupTimer);
     if (tunnelProc && !tunnelProc.killed) {
       try { tunnelProc.kill(); } catch { /* ignore */ }
     }
-    if (serverProc && !serverProc.killed) {
-      try { serverProc.kill(); } catch { /* ignore */ }
+    if (serverProc && serverProc.exitCode === null && !serverProc.killed) {
+      // Ask the server to flush DataStore/room saves first (kill() on Windows skips its handlers); force after 6 s.
+      const force = setTimeout(() => {
+        try { serverProc.kill(); } catch { /* ignore */ }
+        process.exit(code);
+      }, 6000);
+      serverProc.once('exit', () => { clearTimeout(force); process.exit(code); });
+      try { serverProc.send('shutdown'); } catch { serverProc.kill(); }
+      return;
     }
     process.exit(code);
   };

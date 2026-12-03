@@ -189,6 +189,11 @@ export class WsRoomHub {
     };
   }
 
+  /** Awaitable: pushes every room's dirty player/world/leaderboard data into the datastore (call before shutdown). */
+  public async flushPersistence(): Promise<void> {
+    await Promise.allSettled([...this.gameRooms.values()].map((gr) => gr.flushAllPersistence()));
+  }
+
   public dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
