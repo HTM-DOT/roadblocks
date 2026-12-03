@@ -7,7 +7,7 @@ import { packBricks, type PublishedPlaceRecord } from './types';
 import { RoadblocksRepository } from './db';
 import { ServerGameRoom, type ServerGameRoomTransport } from './gameRoom';
 import { BF_SOLID } from '../src/engine/physics';
-import { PKT_GUI_OP, decodeGuiOpPacket, encodeGuiClickPacket } from '../src/engine/netcode';
+import { PKT_GUI_OP, PKT_WELCOME, decodeGuiOpPacket, encodeGuiClickPacket } from '../src/engine/netcode';
 import { defaultAvatar } from '../src/engine/avatar';
 import { makeBlock } from '../src/studio/blockScript';
 
@@ -252,6 +252,43 @@ test('rate limits clicks (25 in one tick → 20 fire)', async (t) => {
     for (let i = 0; i < 25; i++) room.handleClientBinary('a', encodeGuiClickPacket('Buy'));
     room.stepServerTick();
     assert.equal(guiOpsTo(tr.unicast, 'a').length, 20);
+    room.dispose();
+  });
+});
+
+test('join snapshot is sent after the welcome packet', async () => {
+  await withRepo(async (repo) => {
+    repo.upsertPlace(guiPlace('comm-gui-order'));
+    const t = guiTransport();
+    const room = new ServerGameRoom('gui-srv-order', 'comm-gui-order', repo, t.transport, false);
+    room.addPlayer('a', 0, null, 'Ann', defaultAvatar());
+    const mine = t.unicast.filter((u) => u.cid === 'a').map((u) => u.data[0]);
+    const welcome = mine.indexOf(PKT_WELCOME);
+    const snap = mine.indexOf(PKT_GUI_OP);
+    assert.ok(welcome >= 0 && snap >= 0, 'both packets are sent on join');
+    assert.ok(snap > welcome, 'the GUI snapshot must follow the welcome');
+    room.dispose();
+  });
+});
+
+test('world reset resends a fresh GUI snapshot after the welcome', async () => {
+  await withRepo(async (repo) => {
+    repo.upsertPlace(guiPlace('comm-gui-reset'));
+    const t = guiTransport();
+    const room = new ServerGameRoom('gui-srv-reset', 'comm-gui-reset', repo, t.transport, false);
+    room.addPlayer('a', 0, null, 'Ann', defaultAvatar());
+    room.stepServerTick();
+    room.handleClientBinary('a', encodeGuiClickPacket('Buy'));
+    room.stepServerTick(); // per-slot override Score=bought now exists
+    t.unicast.length = 0;
+    room.applyWorldReset(2);
+    const mine = t.unicast.filter((u) => u.cid === 'a').map((u) => u.data[0]);
+    const welcome = mine.indexOf(PKT_WELCOME);
+    const snap = mine.indexOf(PKT_GUI_OP);
+    assert.ok(welcome >= 0, 'reset re-welcomes the client');
+    assert.ok(snap > welcome, 'a fresh snapshot follows the reset welcome');
+    const s = guiOpsTo(t.unicast, 'a').map((m) => (m && m.t === 'snapshot' ? m.s : {}));
+    assert.notEqual(s[0].Score?.text, 'bought', 'stale per-slot override must not survive the reset');
     room.dispose();
   });
 });

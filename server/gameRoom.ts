@@ -628,7 +628,6 @@ export class ServerGameRoom {
       guiRefillMs: now,
     });
     this.slotToClient.set(slot, clientId);
-    this.sendGuiSnapshot(clientId, slot);
 
     this.world.pConnected[slot] = 1;
     this.world.pIsBot[slot] = 0;
@@ -655,6 +654,7 @@ export class ServerGameRoom {
     this.world.bSyncAllDynTicks = 6;
     this.world.bSyncAllBricksTicks = Math.min(30, Math.ceil(this.world.bChangedCount / 160) + 2);
     this.sendWelcomeToClient(clientId, slot);
+    this.sendGuiSnapshot(clientId, slot); // after welcome: the client resets GUI state on welcome
     this.transport.broadcastBinaryToRoom(Buffer.from(encodeAvatarPacket(slot, safeAv, safeName)));
     if (customTShirtPixels && customTShirtPixels.length === 256) {
       this.transport.broadcastBinaryToRoom(Buffer.from(encodeCustomTShirtPacket(slot, customTShirtPixels)));
@@ -897,6 +897,7 @@ export class ServerGameRoom {
       this.world.pConnected[p.slot] = 1;
       this.world.spawnPlayerAtMapSpawn(p.slot, this.simCallbacks);
       this.sendWelcomeToClient(p.clientId, p.slot);
+      this.sendGuiSnapshot(p.clientId, p.slot); // loadPlaceWorld rebuilt GuiState, so re-sync every client
     }
     this.world.bSyncAllDynTicks = 6;
     this.world.bSyncAllBricksTicks = 30;
