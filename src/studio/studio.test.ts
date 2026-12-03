@@ -40,7 +40,8 @@ import {
 } from '../engine/netcode';
 import { CUSTOM_TOOL_PRESETS } from './toolEditor';
 import { BLOCK_SPECS, SCRIPT_TEMPLATES } from './blockScript';
-import { packBricks, unpackBricks, type PublishedPlaceRecord } from '../../server/types';
+import { packBricks, unpackBricks, sanitizePlaceForPlay, type PublishedPlaceRecord } from '../../server/types';
+import { PlaytestDataStore } from '../engine/playtestDataStore';
 import { RoadblocksRepository } from '../../server/db';
 import { ServerGameRoom } from '../../server/gameRoom';
 
@@ -605,4 +606,63 @@ test('Studio incremental world patching avoids resetPools on in-place edits and 
 
   studio.addBrickDirect(mk(20, 1, 0));
   assert.equal((studio as any).worldDirty, true, 'Adding a brick must mark worldDirty for full sync');
+});
+
+test('Persistent world flag: round-trips when true and defaults to false when omitted', () => {
+  const base = {
+    id: 'pw-place',
+    creatorId: 'owner-1',
+    creatorName: 'Owner',
+    title: 'PW',
+    description: '',
+    genre: 'Social',
+    maxPlayers: 8,
+    tools: [],
+    packedBricks: packBricks([]),
+    brickCount: 0,
+    scripts: [],
+    joints: [],
+    copyLocked: false,
+    thumbCamera: { eye: [0, 0, 0], target: [0, 0, 0] },
+    thumbDataUrl: '',
+    visits: 0,
+    likes: 0,
+    dislikes: 0,
+    favorites: 0,
+    createdAt: 1,
+    updatedAt: 1,
+  } as unknown as PublishedPlaceRecord;
+  assert.equal(sanitizePlaceForPlay({ ...base, persistentWorld: true }, 'owner-1').persistentWorld, true);
+  assert.equal(sanitizePlaceForPlay({ ...base, persistentWorld: true }, 'someone-else').persistentWorld, true);
+  assert.equal(sanitizePlaceForPlay(base, 'owner-1').persistentWorld, false);
+});
+
+test('Playtest DataStore: saves/loads player keys, ranks leaderboards, clear() wipes everything', () => {
+  const store = new PlaytestDataStore();
+  const h = store.hooks();
+  h.onDataStoreSave!(0, 'coins', 5);
+  h.onDataStoreSave!(0, 'name', 'Ana');
+  h.onDataStoreSave!(1, 'coins', 9);
+  h.onDataStoreSave!(0, 'bad', Number.NaN);
+  assert.equal(h.onDataStoreLoad!(0, 'coins'), 5);
+  assert.equal(h.onDataStoreLoad!(1, 'coins'), 9);
+  assert.equal(h.onDataStoreLoad!(0, 'name'), 'Ana');
+  assert.equal(h.onDataStoreLoad!(0, 'bad'), undefined);
+  h.onDataStoreSave!(0, 'long', 'x'.repeat(400));
+  assert.equal((h.onDataStoreLoad!(0, 'long') as string).length, 256);
+
+  h.onLeaderboardSet!(0, 'wins', 3);
+  h.onLeaderboardSet!(1, 'wins', 7);
+  h.onLeaderboardSet!(1, 'wins', 2); // overwrites, like the server board
+  assert.equal(h.onLeaderboardTopScore!('wins', 1), 3);
+  assert.equal(h.onLeaderboardTopName!('wins', 1), 'Player 1');
+  assert.equal(h.onLeaderboardRank!(0, 'wins'), 1);
+  assert.equal(h.onLeaderboardRank!(1, 'wins'), 2);
+  assert.equal(h.onLeaderboardRank!(5, 'wins'), 0);
+  assert.equal(h.onLeaderboardTopScore!('wins', 9), 0);
+
+  store.clear();
+  assert.equal(h.onDataStoreLoad!(0, 'coins'), undefined);
+  assert.equal(h.onLeaderboardTopScore!('wins', 1), 0);
+  assert.equal(h.onLeaderboardRank!(0, 'wins'), 0);
 });

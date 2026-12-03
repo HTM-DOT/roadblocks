@@ -71,6 +71,7 @@ import type { SerializedBrick, BlockScriptDoc, CustomSfxAsset, CustomToolDef } f
 import { CustomSfxPlayer } from '../studio/sfxSynth';
 import { initRapierPhysics, RapierPhysicsBackend } from './physicsBackend';
 import { BlockScriptRuntime } from './scriptRuntime';
+import { PlaytestDataStore } from './playtestDataStore';
 import { BotController } from './bots';
 import { NetworkManager, encodeChatPacket, encodeAvatarPacket, encodeScriptHudPacket, encodeTagOpsPacket } from './netcode';
 import { type AvatarConfig, CLASSIC_AVATAR_PRESETS, defaultAvatar, sanitizeAvatar } from './avatar';
@@ -105,6 +106,8 @@ export interface EngineOptions {
   qualityScale?: number;
   volume?: number;
   shiftLock?: boolean;
+  /** Studio playtest only: local in-memory DataStore + ev_world_loaded. Online clients never set this. */
+  playtestDataStore?: boolean;
   onPortalPrompt?: (targetMode: number) => void;
   onSessionEvent?: (ev: SessionEvent) => void;
   onPlayersChanged?: () => void;
@@ -186,6 +189,7 @@ export class BloxGameEngine {
   public readonly atmosphere: AtmosphereState = cloneAtmosphere();
   public readonly net: NetworkManager;
   public readonly scriptRuntime: BlockScriptRuntime;
+  private readonly playtestStore = new PlaytestDataStore();
 
   public phase: AppPhase = 'title';
   public shiftLock = false;
@@ -299,6 +303,7 @@ export class BloxGameEngine {
     if (typeof opts.botCount === 'number') this.world.botCount = clamp(Math.round(opts.botCount), 0, MAX_PLAYERS - 1);
 
     this.scriptRuntime = new BlockScriptRuntime({
+      ...(opts.playtestDataStore ? this.playtestStore.hooks() : {}),
       onAnnouncement: (text) => {
         this.hud.onAnnouncement(text);
         if (this.net.role === 'host') this.net.broadcastRaw(encodeScriptHudPacket(1, text));
@@ -462,6 +467,7 @@ export class BloxGameEngine {
       this.scriptRuntime.loadScripts(this.opts.customPlace.scripts || []);
       this.scriptRuntime.triggerGameStart();
       this.scriptRuntime.triggerRoundStart();
+      if (this.opts.playtestDataStore) this.scriptRuntime.fireWorldLoaded();
     } else {
       loadMap(this.world, startMode);
       this.scriptRuntime.loadScripts([]);
@@ -595,6 +601,11 @@ export class BloxGameEngine {
     this.sound.unlock();
     this.sound.playRoundChime();
     this.setPhase('playing');
+  }
+
+  /** Studio playtest: wipes the in-memory DataStore only (never Postgres). */
+  public clearPlaytestData(): void {
+    this.playtestStore.clear();
   }
 
   public selectMinigame(mode: number, disasterOverride?: number, mapOverride?: number): void {

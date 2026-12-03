@@ -257,6 +257,7 @@ export function mountBloxStudioView(
   let viewMode: '3d' | 'scripts' | 'tools' | 'sfx' | 'split' = '3d';
   let customSfxList: CustomSfxAsset[] = existingPlace?.customSfx ? [...existingPlace.customSfx] : [];
   let customToolsList: CustomToolDef[] = existingPlace?.customTools ? existingPlace.customTools.map((t) => ({ ...t })) : [];
+  let persistentWorld = existingPlace?.persistentWorld ?? false;
 
   container.innerHTML = `
     <div class="st-root flex flex-col gap-2">
@@ -498,6 +499,13 @@ export function mountBloxStudioView(
                   </label>
                 `).join('')}
               </div>
+            </div>
+            <div class="space-y-1.5">
+              <label class="flex items-center gap-1.5 text-xs font-bold text-[#354354] cursor-pointer">
+                <input id="st-persistent-world" type="checkbox" ${persistentWorld ? 'checked' : ''} />
+                <span title="Shared world state saved on the server and kept between sessions">Mundo Persistente (Online)</span>
+              </label>
+              ${existingPlace?.persistentWorld === true ? `<button id="st-reset-world" type="button" class="rbx-btn-red w-full py-1 rounded text-[11px]">Resetar Mundo</button>` : ''}
             </div>
             <div id="st-thumb-preview" class="${thumbDataUrl ? '' : 'hidden'}">
               <div class="text-[11px] font-bold text-[#1c822f] mb-1">Captured 3D Thumbnail:</div>
@@ -969,6 +977,7 @@ export function mountBloxStudioView(
     maxPlayers = Math.min(8, Math.max(2, Number((container.querySelector('#st-maxp') as HTMLInputElement).value) || 8));
     const kp = Number((container.querySelector('#st-killplane') as HTMLInputElement | null)?.value);
     if (Number.isFinite(kp)) studio.killPlaneY = Math.max(-256, Math.min(256, kp));
+    persistentWorld = (container.querySelector('#st-persistent-world') as HTMLInputElement | null)?.checked ?? persistentWorld;
     tools = Array.from(container.querySelectorAll<HTMLInputElement>('input[data-sttool]:checked'))
       .map((el) => Number(el.dataset.sttool))
       .slice(0, 5);
@@ -995,6 +1004,7 @@ export function mountBloxStudioView(
       customTools: toolEditor.getTools(),
       joints: studio.joints.map((j) => ({ ...j })),
       killPlaneY: studio.killPlaneY,
+      persistentWorld,
       thumbCamera: studio.thumbCamera,
       thumbDataUrl,
       visits: existingPlace?.visits || 0,
@@ -1238,6 +1248,16 @@ export function mountBloxStudioView(
   container.querySelector('#st-test')?.addEventListener('click', () => {
     cb.onTestPlay(getDraftPlace());
   });
+  container.querySelector('#st-reset-world')?.addEventListener('click', async () => {
+    if (!existingPlace) return;
+    if (!(await rbConfirm('Resetar Mundo', `Apagar todo o estado salvo do mundo de "${existingPlace.title}"? Esta ação não pode ser desfeita.`, 'Resetar', true))) return;
+    try {
+      await platformApi.resetPlaceWorld(existingPlace.id);
+      cb.onToast('Mundo resetado com sucesso.');
+    } catch (err) {
+      cb.onToast((err as Error).message);
+    }
+  });
   container.querySelector('#st-publish')?.addEventListener('click', async () => {
     if (platformApi.isOnlineMode() && !platformApi.currentUser) {
       cb.onRequireAuth();
@@ -1258,6 +1278,7 @@ export function mountBloxStudioView(
         customTools: draft.customTools,
         joints: draft.joints,
         killPlaneY: draft.killPlaneY,
+        persistentWorld: draft.persistentWorld,
         thumbCamera: draft.thumbCamera,
         thumbDataUrl: draft.thumbDataUrl,
       });

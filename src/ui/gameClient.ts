@@ -211,6 +211,7 @@ export class InPageGameClient implements HudBridge {
       localCustomTShirt: platformApi.getActiveCustomTShirtPixels(),
       customPlace: req.customPlace ? { title: req.customPlace.title, bricks: req.customPlace.bricks || [], tools: req.customPlace.tools, scripts: req.customPlace.scripts, customSfx: req.customPlace.customSfx, customTools: req.customPlace.customTools, joints: req.customPlace.joints, killPlaneY: req.customPlace.killPlaneY } : undefined,
       onScriptLog: (line) => this.appendScriptLog(line),
+      playtestDataStore: !!req.isStudioTest,
       qualityScale: prof.settings.qualityScale,
       volume: prof.settings.volume,
       shiftLock: prof.settings.shiftLock,
@@ -390,7 +391,7 @@ export class InPageGameClient implements HudBridge {
             <span id="gc-perf" class="hidden text-[11px] font-mono bg-[#0c315e] hud-tag px-2 py-0.5 text-[#bbf7d0]"></span>
             <button id="gc-shiftlock" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Shift-Lock</button>
             <button id="gc-audio" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">SFX On</button>
-            ${this.req.isStudioTest ? `<button id="gc-stop-test" type="button" tabindex="-1" class="rbx-btn-red text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer">Stop Testing</button>` : ""}<button id="gc-reset" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Reset [R]</button>
+            ${this.req.isStudioTest ? `<button id="gc-stop-test" type="button" tabindex="-1" class="rbx-btn-red text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer">Stop Testing</button><button id="gc-clear-test-data" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Limpar Dados de Teste</button>` : ""}<button id="gc-reset" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Reset [R]</button>
           </div>
         </div>
 
@@ -588,6 +589,7 @@ export class InPageGameClient implements HudBridge {
       this.audioBtn.textContent = this.engine.sound.isMuted() ? 'SFX Off' : 'SFX On';
     });
     this.container.querySelector('#gc-stop-test')?.addEventListener('click', () => this.leaveGame());
+    this.container.querySelector('#gc-clear-test-data')?.addEventListener('click', () => this.engine.clearPlaytestData());
     this.container.querySelector('#gc-reset')?.addEventListener('click', () => {
       this.engine.triggerResetCharacter();
     });

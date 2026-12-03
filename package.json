@@ -16,7 +16,7 @@
     "build:inline": "node scripts/deploy-neon.mjs --no-deploy",
     "deploy:neon": "node scripts/deploy-neon.mjs",
     "host:pc": "node scripts/host-pc.mjs",
-    "test": "tsx --test src/engine/physics.test.ts src/engine/netcode.test.ts src/engine/physicsBackend.test.ts src/studio/sfxSynth.test.ts src/engine/audio/audio.test.ts"
+    "test": "tsx --test src/engine/physics.test.ts src/engine/netcode.test.ts src/engine/physicsBackend.test.ts src/studio/sfxSynth.test.ts src/engine/audio/audio.test.ts server/datastore.test.ts src/engine/scriptRuntime.datastore.test.ts server/gameRoom.datastore.test.ts server/multiRoomWorld.test.ts"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.21.0",

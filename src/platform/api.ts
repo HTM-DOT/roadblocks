@@ -865,6 +865,7 @@ export class PlatformClient {
     bricks: SerializedBrick[];
     scripts?: BlockScriptDoc[];
     killPlaneY?: number;
+    persistentWorld?: boolean;
     customSfx?: CustomSfxAsset[];
     customTools?: CustomToolDef[];
     joints?: JointDef[];
@@ -897,6 +898,7 @@ export class PlatformClient {
           customTools: cleanCustomTools,
           joints: cleanJoints,
           killPlaneY: payload.killPlaneY ?? -28,
+          persistentWorld: payload.persistentWorld,
           thumbCamera: payload.thumbCamera,
           thumbDataUrl: payload.thumbDataUrl,
         }),
@@ -947,6 +949,7 @@ export class PlatformClient {
       customTools: cleanCustomTools,
       joints: cleanJoints,
       killPlaneY: payload.killPlaneY ?? -28,
+      persistentWorld: payload.persistentWorld ?? false,
       thumbCamera: payload.thumbCamera,
       thumbDataUrl: payload.thumbDataUrl,
       visits: 0,
@@ -992,9 +995,14 @@ export class PlatformClient {
       customTools: draft.customTools || [],
       joints: draft.joints || [],
       killPlaneY: draft.killPlaneY ?? -28,
+      persistentWorld: draft.persistentWorld,
       thumbCamera: draft.thumbCamera,
       thumbDataUrl: draft.thumbDataUrl,
     });
+  }
+
+  public async resetPlaceWorld(placeId: string): Promise<{ ok: boolean; version: number }> {
+    return this.apiFetch<{ ok: boolean; version: number }>(`/api/places/${encodeURIComponent(placeId)}/world/reset`, { method: 'POST' });
   }
 
   public async visitPlace(placeId: string): Promise<void> {
