@@ -372,4 +372,50 @@ export const SCRIPT_TEMPLATES: readonly ScriptTemplateDef[] = [
       ]],
     }),
   },
+  {
+    id: 'tpl_rpg_hud',
+    name: 'RPG HUD',
+    desc: 'Ability bar (Z/X/C, cooldown bars), coin counter, and B-toggled inventory grid. Applies its sample GUI to an empty place.',
+    build: () => ({
+      id: 'scr-' + Math.random().toString(36).slice(2, 8),
+      name: 'RPG HUD',
+      enabled: true,
+      targetTag: 'coin',
+      stacks: [
+        [
+          makeBlock('ev_player_spawn'),
+          makeBlock('gui_set_text', { name: 'Coins' }, { text: makeBlock('ds_load_pvar', { key: 'coins', def: '0' }) }),
+        ],
+        [
+          makeBlock('ev_gui_click', { name: 'AbilityZ' }),
+          makeBlock('ui_banner', { text: 'Fire!' }),
+          makeBlock('gui_set_bar', { name: 'CooldownZ', val: 0 }),
+        ],
+        [
+          makeBlock('ev_gui_click', { name: 'AbilityX' }),
+          makeBlock('ui_banner', { text: 'Ice!' }),
+          makeBlock('gui_set_bar', { name: 'CooldownX', val: 0 }),
+        ],
+        [
+          makeBlock('ev_gui_click', { name: 'AbilityC' }),
+          makeBlock('ui_banner', { text: 'Lightning!' }),
+          makeBlock('gui_set_bar', { name: 'CooldownC', val: 0 }),
+        ],
+        [
+          makeBlock('ev_gui_click', { name: 'BagButton' }),
+          makeBlock('gui_visible', { name: 'InventoryPanel', mode: 'toggle' }),
+        ],
+        [
+          makeBlock('ev_brick_touched', { tag: 'coin' }),
+          makeBlock('ds_add_pvar', { key: 'coins', by: 1 }),
+          makeBlock('gui_set_text', { name: 'Coins' }, { text: makeBlock('ds_load_pvar', { key: 'coins', def: '0' }) }),
+          makeBlock('gui_grid_add', { grid: 'Inventory', id: 'coin', icon: 'coin', text: 'Coin' }),
+        ],
+        [
+          makeBlock('ev_gui_grid_click', { grid: 'Inventory' }),
+          makeBlock('ui_banner', {}, { text: makeBlock('op_join', { a: 'Picked: ', b: '' }, { b: makeBlock('s_gui_item') }) }),
+        ],
+      ],
+    }),
+  },
 ];

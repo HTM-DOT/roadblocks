@@ -18,6 +18,7 @@ export interface BlockEditorCallbacks {
   setScripts: (scripts: BlockScriptDoc[]) => void;
   getBrickTags: () => string[];
   getDebugLogs?: () => string[];
+  onTemplateApplied?: (templateId: string) => void;
 }
 
 export class VisualBlockEditor {
@@ -142,6 +143,7 @@ export class VisualBlockEditor {
       this.activeScriptIdx = next.length - 1;
       this.activeStackIdx = 0;
       this.commit(next);
+      this.cb.onTemplateApplied?.(found.id);
     };
     tplWrap.appendChild(tplSel);
     scriptCol.appendChild(tplWrap);

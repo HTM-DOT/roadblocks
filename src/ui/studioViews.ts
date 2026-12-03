@@ -39,6 +39,7 @@ import { uiIcon } from './uiIcons';
 import { CustomSfxEditor } from '../studio/sfxEditor';
 import { CustomToolEditor } from '../studio/toolEditor';
 import { GuiEditor } from '../studio/guiEditor';
+import { RPG_HUD_GUI } from '../studio/rpgHudTemplate';
 import type { GuiElement } from '../engine/gui';
 import { AvatarViewport } from './avatarViewport';
 import { platformApi } from '../platform/api';
@@ -901,6 +902,10 @@ export function mountBloxStudioView(
       updateInspector();
     },
     getBrickTags: () => studio.getNamedTags(),
+    onTemplateApplied: (id) => {
+      // Starter HUD only fills an empty place; never clobbers a GUI the creator already drew.
+      if (id === 'tpl_rpg_hud' && guiEditor.getElements().length === 0) guiEditor.setElements(RPG_HUD_GUI);
+    },
   });
 
   const toolEditor = new CustomToolEditor(

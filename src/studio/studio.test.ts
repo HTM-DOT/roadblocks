@@ -42,7 +42,8 @@ import {
 } from '../engine/netcode';
 import { CUSTOM_TOOL_PRESETS } from './toolEditor';
 import { BLOCK_SPECS, SCRIPT_TEMPLATES } from './blockScript';
-import { packBricks, unpackBricks, sanitizePlaceForPlay, type PublishedPlaceRecord } from '../../server/types';
+import { RPG_HUD_GUI } from './rpgHudTemplate';
+import { packBricks, unpackBricks, sanitizePlaceForPlay, type BlockNode, type PublishedPlaceRecord } from '../../server/types';
 import { PlaytestDataStore } from '../engine/playtestDataStore';
 import { RoadblocksRepository } from '../../server/db';
 import { ServerGameRoom } from '../../server/gameRoom';
@@ -693,4 +694,33 @@ test('sanitizeGui round-trip keeps an editor-shaped ability bar with Z/X/C butto
   const buttons = twice.filter((e) => e.kind === 'button' && e.parent === 'g1');
   assert.equal(buttons.length, 3);
   assert.deepEqual(buttons.map((b) => b.key), ['Z', 'X', 'C']);
+});
+
+test('RPG HUD template references only element names present in its sample GUI', () => {
+  const tpl = SCRIPT_TEMPLATES.find((t) => t.id === 'tpl_rpg_hud');
+  assert.ok(tpl, 'Missing RPG HUD template');
+  const names = new Set(RPG_HUD_GUI.map((e) => e.name));
+  const refs: string[] = [];
+  const walk = (node: BlockNode | null | undefined): void => {
+    if (!node) return;
+    if (node.op.startsWith('gui_') || node.op.startsWith('ev_gui_')) {
+      for (const key of ['name', 'grid'] as const) {
+        const v = node.fields[key];
+        if (typeof v === 'string') refs.push(v);
+      }
+    }
+    for (const input of Object.values(node.inputs ?? {})) walk(input);
+    node.body?.forEach(walk);
+    node.elseBody?.forEach(walk);
+  };
+  for (const stack of tpl.build().stacks) stack.forEach(walk);
+  assert.ok(refs.length >= 6, 'Template should reference the GUI');
+  for (const ref of refs) assert.ok(names.has(ref), `Template references unknown GUI element "${ref}"`);
+});
+
+test('RPG_HUD_GUI survives sanitizeGui unchanged', () => {
+  const clean = sanitizeGui(RPG_HUD_GUI);
+  assert.equal(clean.length, RPG_HUD_GUI.length);
+  assert.deepEqual(clean.map((e) => e.name), RPG_HUD_GUI.map((e) => e.name));
+  assert.deepEqual(clean, RPG_HUD_GUI);
 });
