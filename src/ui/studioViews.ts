@@ -505,7 +505,7 @@ export function mountBloxStudioView(
                 <input id="st-persistent-world" type="checkbox" ${persistentWorld ? 'checked' : ''} />
                 <span title="Shared world state saved on the server and kept between sessions">Mundo Persistente (Online)</span>
               </label>
-              ${existingPlace?.persistentWorld === true ? `<button id="st-reset-world" type="button" class="rbx-btn-red w-full py-1 rounded text-[11px]">Resetar Mundo</button>` : ''}
+              ${existingPlace?.persistentWorld === true && !isOffline ? `<button id="st-reset-world" type="button" class="rbx-btn-red w-full py-1 rounded text-[11px]">Resetar Mundo</button>` : ''}
             </div>
             <div id="st-thumb-preview" class="${thumbDataUrl ? '' : 'hidden'}">
               <div class="text-[11px] font-bold text-[#1c822f] mb-1">Captured 3D Thumbnail:</div>
