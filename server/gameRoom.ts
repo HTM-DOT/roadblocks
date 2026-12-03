@@ -720,12 +720,15 @@ export class ServerGameRoom {
     if (!this.datastore || !this.pendingWorld) return;
     const pending = this.pendingWorld;
     this.pendingWorld = null;
-    const delta: WorldStateDelta = { ...pending, version: this.worldVersion };
+    const version = this.worldVersion;
+    const delta: WorldStateDelta = { ...pending, version };
     let res: { applied: boolean; currentVersion: number };
     try {
       res = await this.datastore.mergeWorldDelta(this.placeId, delta);
     } catch (err) {
       console.error(`[datastore] world flush failed (${this.placeId}):`, err);
+      // A reset during the write makes this pre-reset data stale: re-queuing it would write it into the new world.
+      if (this.worldVersion !== version) return;
       // Re-queue; edits made while the write was in flight win on conflicts.
       const newer: Omit<WorldStateDelta, 'version'> = this.pendingWorld ?? {};
       this.pendingWorld = {
@@ -735,7 +738,8 @@ export class ServerGameRoom {
       };
       return;
     }
-    // A version mismatch means the world was reset mid-session, so the stale delta is dropped on purpose.
+    // The write may have landed just before a reset; its result belongs to the old world, so drop it.
+    if (this.worldVersion !== version) return;
     this.worldVersion = res.currentVersion;
     if (res.applied) this.onWorldDelta?.(this.placeId, this.serverId, delta);
   }

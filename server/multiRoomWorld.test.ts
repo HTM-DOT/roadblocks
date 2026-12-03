@@ -264,3 +264,78 @@ test('reset endpoint: 401 when signed out, 403 for a non-creator, 200 with the n
     if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
   }
 });
+
+test('flush across reset: a write in flight during a reset is dropped, whether it resolves or rejects', async () => {
+  for (const mode of ['resolve', 'reject'] as const) {
+    await withRepo(async (repo) => {
+      const placeId = `mrw-flush-${mode}`;
+      repo.upsertPlace(makePlace(placeId, 'user-creator'));
+      const store = new InMemoryDataStore();
+      const realMerge = store.mergeWorldDelta.bind(store);
+      store.mergeWorldDelta = async (p, d) => {
+        await sleep(40);
+        if (mode === 'reject') throw new Error('write failed');
+        return realMerge(p, d);
+      };
+      const transport: ServerGameRoomTransport = { sendBinaryToClient: () => {}, broadcastBinaryToRoom: () => {} };
+      const room = new ServerGameRoom(`mrw-f-${mode}`, placeId, repo, transport, false, { datastore: store });
+      await room.initPersistence();
+      joinPilot(room);
+      fire(room, 'gold');
+
+      const flushing = room.flushAllPersistence();
+      await sleep(5); // the write is now in flight
+      room.applyWorldReset(2);
+      await flushing;
+
+      assert.equal((room as unknown as { worldVersion: number }).worldVersion, 2, `${mode}: reset version must not regress`);
+      assert.equal((room as unknown as { pendingWorld: unknown }).pendingWorld, null, `${mode}: pre-reset delta must not be re-queued`);
+    });
+  }
+});
+
+test('publish keeps persistentWorld when a republish omits the flag', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-mrw-publish-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+
+  const { startServer } = await import('./index');
+  const srv = await startServer(0, { host: '127.0.0.1', attachWs: false });
+  const base = `http://127.0.0.1:${srv.port}`;
+
+  try {
+    const r = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'FlagOwner', password: 'password123' }),
+    });
+    assert.equal(r.status, 201);
+    const cookie = r.headers.get('set-cookie')!.split(';')[0];
+    const publish = (body: Record<string, unknown>) => fetch(`${base}/api/places`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ title: 'Flag Test', bricks: [{ x: 0, y: 0, z: 0, sx: 4, sy: 2, sz: 4 }], ...body }),
+    });
+
+    const created = await publish({ persistentWorld: true });
+    assert.equal(created.status, 201);
+    const { place } = await created.json() as { place: { id: string } };
+    const flagOf = () => srv.repo.state.places[place.id].persistentWorld;
+    assert.equal(flagOf(), true);
+
+    assert.equal((await publish({ id: place.id })).status, 200);
+    assert.equal(flagOf(), true, 'a republish that omits the flag must keep persistence');
+
+    await publish({ id: place.id, persistentWorld: false });
+    assert.equal(flagOf(), false, 'an explicit false must turn persistence off');
+  } finally {
+    srv.hub.dispose();
+    srv.httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.httpServer.close(() => resolve()));
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+  }
+});

@@ -719,7 +719,8 @@ export async function startServer(
       })(),
       killPlaneY: typeof body.killPlaneY === 'number' && Number.isFinite(body.killPlaneY) ? Math.max(-256, Math.min(256, body.killPlaneY)) : -28,
       copyLocked: body.copyLocked === false ? false : true,
-      persistentWorld: Boolean(body.persistentWorld),
+      // A republish that omits the flag must not silently turn persistence off.
+      persistentWorld: typeof body.persistentWorld === 'boolean' ? body.persistentWorld : (existing?.persistentWorld ?? false),
       thumbCamera: body.thumbCamera &&
         Array.isArray(body.thumbCamera.eye) && body.thumbCamera.eye.length === 3 && body.thumbCamera.eye.every((v: unknown) => typeof v === 'number' && Number.isFinite(v)) &&
         Array.isArray(body.thumbCamera.target) && body.thumbCamera.target.length === 3 && body.thumbCamera.target.every((v: unknown) => typeof v === 'number' && Number.isFinite(v))
