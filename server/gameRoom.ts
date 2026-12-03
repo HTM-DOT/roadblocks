@@ -78,6 +78,7 @@ import type {
   WorldStateDelta,
 } from './types';
 import { fitPlayerData, sanitizeDataStoreValue } from './datastore';
+import { sanitizeGui, type GuiElement } from '../src/engine/gui';
 import type { RoadblocksRepository } from './db';
 
 const FIXED_DT = 1 / 30;
@@ -189,6 +190,7 @@ export class ServerGameRoom {
   private simAccum = 0;
   private disposed = false;
   private allowedToolCount = 3;
+  public guiDefs: GuiElement[] = [];
   private pendingTagOps: TagOpEntry[] = [];
   private readonly latestTagState = new Map<string, TagStateRecord>();
 
@@ -455,6 +457,7 @@ export class ServerGameRoom {
         community.customTools
       );
       this.allowedToolCount = Math.min(6, this.world.customTools ? this.world.customTools.length : 0);
+      this.guiDefs = sanitizeGui(community.customGui);
       // Load ONLY 'server'-context scripts on the authoritative server
       this.scriptRuntime.loadScripts(community.scripts || [], 'server');
       this.scriptRuntime.triggerGameStart();

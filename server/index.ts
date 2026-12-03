@@ -49,6 +49,7 @@ import {
 } from './economy';
 import { ALL_BADGES, PLACE_BY_ID, PLACES } from '../src/platform/places';
 import { sanitizeCustomSfxList } from '../src/engine/audio/sfxAsset';
+import { sanitizeGui } from '../src/engine/gui';
 
 const PORT = Number(process.env.PORT || 3000);
 
@@ -695,6 +696,8 @@ export async function startServer(
           ...(typeof t.scriptEvent === 'string' && t.scriptEvent.trim() ? { scriptEvent: t.scriptEvent.trim().slice(0, 48) } : {}),
         }));
       })(),
+      // A republish that omits the array keeps the stored GUI, like persistentWorld.
+      customGui: Array.isArray(body.customGui) ? sanitizeGui(body.customGui) : (existing?.customGui ?? []),
       joints: (() => {
         if (!Array.isArray(body.joints)) return [];
         const maxB = packed.rows.length;

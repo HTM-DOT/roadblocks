@@ -100,7 +100,7 @@ export interface EngineOptions {
   localName?: string;
   localAvatar?: AvatarConfig;
   localCustomTShirt?: number[] | null;
-  customPlace?: { title: string; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; customSfx?: CustomSfxAsset[]; customTools?: CustomToolDef[]; joints?: import('../../server/types').JointDef[]; killPlaneY?: number };
+  customPlace?: { title: string; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; customSfx?: CustomSfxAsset[]; customTools?: CustomToolDef[]; customGui?: import('./gui').GuiElement[]; joints?: import('../../server/types').JointDef[]; killPlaneY?: number };
   onScriptLog?: (line: string) => void;
   onAwardTix?: (amount: number) => void;
   qualityScale?: number;

@@ -41,6 +41,7 @@ import {
   isItemFree,
 } from '../engine/avatar';
 import { store, getOrCreateDefaultPlayerName } from './store';
+import { sanitizeGui, type GuiElement } from '../engine/gui';
 
 export interface ResaleListingView {
   instanceId: string;
@@ -868,6 +869,7 @@ export class PlatformClient {
     persistentWorld?: boolean;
     customSfx?: CustomSfxAsset[];
     customTools?: CustomToolDef[];
+    customGui?: GuiElement[];
     joints?: JointDef[];
     thumbCamera: StudioCameraPose;
     thumbDataUrl: string;
@@ -876,6 +878,8 @@ export class PlatformClient {
     const cleanScripts = payload.scripts || [];
     const cleanSfx = (payload.customSfx || []).slice(0, 32);
     const cleanCustomTools = (payload.customTools || []).slice(0, 16);
+    // undefined = not supplied, so the server keeps the stored GUI on republish.
+    const cleanGui = payload.customGui === undefined ? undefined : sanitizeGui(payload.customGui);
     const cleanJoints = (payload.joints || []).slice(0, 256);
 
     if (this.isOnlineMode()) {
@@ -896,6 +900,7 @@ export class PlatformClient {
           scripts: cleanScripts,
           customSfx: cleanSfx,
           customTools: cleanCustomTools,
+          customGui: cleanGui,
           joints: cleanJoints,
           killPlaneY: payload.killPlaneY ?? -28,
           persistentWorld: payload.persistentWorld,
@@ -903,7 +908,7 @@ export class PlatformClient {
           thumbDataUrl: payload.thumbDataUrl,
         }),
       });
-      const full: PublishedPlaceRecord = { ...res.place, bricks: cleanBricks, scripts: cleanScripts, customSfx: cleanSfx, customTools: cleanCustomTools, joints: cleanJoints };
+      const full: PublishedPlaceRecord = { ...res.place, bricks: cleanBricks, scripts: cleanScripts, customSfx: cleanSfx, customTools: cleanCustomTools, customGui: cleanGui ?? res.place.customGui, joints: cleanJoints };
       this.fullPlaceCache.set(full.id, full);
       const summary: PublishedPlaceSummary = {
         id: full.id,
@@ -947,6 +952,7 @@ export class PlatformClient {
       scripts: cleanScripts,
       customSfx: cleanSfx,
       customTools: cleanCustomTools,
+      customGui: cleanGui ?? [],
       joints: cleanJoints,
       killPlaneY: payload.killPlaneY ?? -28,
       persistentWorld: payload.persistentWorld ?? false,
@@ -993,6 +999,7 @@ export class PlatformClient {
       scripts: draft.scripts || [],
       customSfx: draft.customSfx || [],
       customTools: draft.customTools || [],
+      customGui: draft.customGui,
       joints: draft.joints || [],
       killPlaneY: draft.killPlaneY ?? -28,
       persistentWorld: draft.persistentWorld,
