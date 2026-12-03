@@ -480,11 +480,19 @@ export function encodeCustomTShirtPacket(slot: number, pixels: ArrayLike<number>
   return TX_TSHIRT_U8.subarray(0, 258);
 }
 
-export function encodeAvatarPacket(slot: number, avatar: AvatarConfig): Uint8Array<ArrayBuffer> {
+export function encodeAvatarPacket(slot: number, avatar: AvatarConfig, name?: string): Uint8Array<ArrayBuffer> {
   TX_EVENT_VIEW.setUint8(0, PKT_AVATAR);
   TX_EVENT_VIEW.setUint8(1, slot);
   packAvatarBytes(avatar, TX_EVENT_U8, 2);
-  return TX_EVENT_U8.subarray(0, 2 + AVATAR_BYTES);
+  let o = 2 + AVATAR_BYTES;
+  if (name) {
+    const raw = TEXT_ENC.encode(name.slice(0, 24));
+    const nb = raw.length > 24 ? raw.subarray(0, 24) : raw;
+    TX_EVENT_VIEW.setUint8(o++, nb.length);
+    TX_EVENT_U8.set(nb, o);
+    o += nb.length;
+  }
+  return TX_EVENT_U8.subarray(0, o);
 }
 
 export function encodeWelcomePacket(
@@ -2793,9 +2801,7 @@ export class NetworkManager {
           }
         }
         if (!already) {
-          if (joinAvatar) {
-            this.broadcastRaw(encodeAvatarPacket(peer.slot, joinAvatar));
-          }
+          this.broadcastRaw(encodeAvatarPacket(peer.slot, joinAvatar || this.world.getPlayerAvatar(peer.slot), this.world.pNames[peer.slot]));
           this.broadcastRaw(encodeChatPacket(peer.slot, `${name} joined the game!`));
           this.cb.onChat(peer.slot, `${name} joined the game!`);
         }
@@ -2806,7 +2812,7 @@ export class NetworkManager {
       if (slot >= 0 && slot < MAX_PLAYERS && u8.length >= 2 + AVATAR_BYTES) {
         const av = unpackAvatarBytes(u8, 2);
         this.world.setPlayerAvatar(slot, av);
-        this.broadcastRaw(encodeAvatarPacket(slot, av));
+        this.broadcastRaw(encodeAvatarPacket(slot, av, this.world.pNames[slot]));
       }
     } else if (kind === PKT_CUSTOM_TSHIRT) {
       const peer = this.peers.find((p) => p.id === peerId);
@@ -2970,6 +2976,13 @@ export class NetworkManager {
       const slot = view.getUint8(1);
       if (slot >= 0 && slot < MAX_PLAYERS && u8.length >= 2 + AVATAR_BYTES) {
         this.world.setPlayerAvatar(slot, unpackAvatarBytes(u8, 2));
+        const nameOff = 2 + AVATAR_BYTES;
+        if (u8.length > nameOff) {
+          const nameLen = view.getUint8(nameOff);
+          if (nameLen > 0 && nameOff + 1 + nameLen <= u8.length) {
+            this.world.pNames[slot] = TEXT_DEC.decode(u8.subarray(nameOff + 1, nameOff + 1 + nameLen));
+          }
+        }
       }
     } else if (kind === PKT_CUSTOM_TSHIRT) {
       const slot = view.getUint8(1);

@@ -516,7 +516,7 @@ export class BloxGameEngine {
     this.world.pNames[s] = clean;
     this.world.setPlayerAvatar(s, this.localAvatar);
     if (this.net.role === 'host') {
-      this.net.broadcastRaw(encodeAvatarPacket(s, this.localAvatar));
+      this.net.broadcastRaw(encodeAvatarPacket(s, this.localAvatar, clean));
     }
     this.opts.onPlayersChanged?.();
     this.syncHudNow();

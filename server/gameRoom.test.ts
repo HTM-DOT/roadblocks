@@ -13,6 +13,7 @@ import { RoadblocksRepository } from './db';
 import { ServerGameRoom } from './gameRoom';
 import { encodeBusBinary, decodeBusBinary } from './rooms';
 import {
+  NetworkManager,
   encodeInputPacket,
   encodeRemoteEventPacket,
   encodePingPacket,
@@ -602,6 +603,58 @@ test('ServerGameRoom emits steady 30 Hz snapshots (every tick) and syncs sleepin
     applySnapshotPacket(v, lateClient, 0);
     assert.ok(Math.abs(lateClient.bPosX[1] - 11.5) < 0.05, 'Late joiner must receive sleeping dynamic brick X');
     assert.ok(Math.abs(lateClient.bPosZ[1] - 4.25) < 0.05, 'Late joiner must receive sleeping dynamic brick Z');
+
+    room.dispose();
+  } finally {
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});
+
+test('Late-joining player broadcasts real username to already-connected clients (not Bot_N)', async () => {
+  const tmpDb = path.join(os.tmpdir(), `roadblocks-late-name-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  try {
+    const repo = await RoadblocksRepository.init();
+    const clientAWorld = new WorldState();
+    const clientANet = new NetworkManager(clientAWorld, {
+      onChat: () => {},
+      onStatusChange: () => {},
+      onPeerCountChange: () => {},
+      onRoundSync: () => {},
+    });
+    clientANet.role = 'client';
+    clientANet.transport = 'ws';
+    const deliverToA = (buf: Uint8Array) => {
+      const ab = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+      clientANet.handleWebSocketBinary(ab as ArrayBuffer);
+    };
+
+    const room = new ServerGameRoom(
+      'room-late-name',
+      'hub',
+      repo,
+      {
+        sendBinaryToClient: (cid, buf) => {
+          if (cid === 'c1') deliverToA(buf);
+        },
+        broadcastBinaryToRoom: (buf) => {
+          deliverToA(buf);
+        },
+      },
+      false
+    );
+
+    room.addPlayer('c1', 0, null, 'Alice', defaultAvatar());
+    assert.equal(clientAWorld.pNames[0], 'Alice');
+
+    // Second player joins later into slot 1; existing clientA must see 'LateJoiner', not 'Bot_2'
+    room.addPlayer('c2', 1, null, 'LateJoiner', defaultAvatar());
+    assert.equal(clientAWorld.pNames[1], 'LateJoiner', 'Already-connected client must update late-joiner username');
 
     room.dispose();
   } finally {

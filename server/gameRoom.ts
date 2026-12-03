@@ -456,7 +456,7 @@ export class ServerGameRoom {
     this.world.bSyncAllDynTicks = 6;
     this.world.bSyncAllBricksTicks = Math.min(30, Math.ceil(this.world.bChangedCount / 160) + 2);
     this.sendWelcomeToClient(clientId, slot);
-    this.transport.broadcastBinaryToRoom(Buffer.from(encodeAvatarPacket(slot, safeAv)));
+    this.transport.broadcastBinaryToRoom(Buffer.from(encodeAvatarPacket(slot, safeAv, safeName)));
     if (customTShirtPixels && customTShirtPixels.length === 256) {
       this.transport.broadcastBinaryToRoom(Buffer.from(encodeCustomTShirtPacket(slot, customTShirtPixels)));
     }
@@ -659,7 +659,7 @@ export class ServerGameRoom {
       p.lastAvatarMs = now;
       const av = this.enforceOwnedAvatar(p.userId, unpackAvatarBytes(buf, 2));
       this.world.setPlayerAvatar(s, av);
-      this.transport.broadcastBinaryToRoom(Buffer.from(encodeAvatarPacket(s, av)));
+      this.transport.broadcastBinaryToRoom(Buffer.from(encodeAvatarPacket(s, av, p.username)));
       return;
     }
 
