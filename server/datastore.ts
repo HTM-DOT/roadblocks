@@ -1,0 +1,344 @@
+// DataStore: per-player data, per-place leaderboards and shared persistent world state.
+// InMemoryDataStore serves tests and non-Postgres mode; PostgresDataStore serves production.
+// Only type imports here: this module must never load 'pg' at runtime.
+import type { PgQueryable } from './db';
+import type {
+  DataStoreBackend,
+  DataStorePrimitive,
+  LeaderboardEntry,
+  PersistedEnvState,
+  PersistedTagEntry,
+  PersistedWorldState,
+  PlayerDataMap,
+  WorldStateDelta,
+} from './types';
+
+const PLAYER_MAX_KEYS = 64;
+const PLAYER_MAX_BYTES = 16 * 1024;
+const BOARDS_MAX_PER_PLACE = 8;
+const GLOBAL_MAX_KEYS = 128;
+const GLOBAL_MAX_BYTES = 32 * 1024;
+const TAG_MAX_KEYS = 512;
+const TAG_MAX_BYTES = 64 * 1024;
+
+export function sanitizeDataStoreValue(val: unknown): DataStorePrimitive | null {
+  if (typeof val === 'string') return val.slice(0, 256);
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val === 'boolean') return val;
+  return null;
+}
+
+function primitiveEntries(src: Record<string, unknown> | undefined): Array<[string, DataStorePrimitive]> {
+  const out: Array<[string, DataStorePrimitive]> = [];
+  for (const [k, v] of Object.entries(src ?? {})) {
+    const s = sanitizeDataStoreValue(v);
+    if (s !== null) out.push([k, s]);
+  }
+  return out;
+}
+
+// Keeps entries in insertion order until the key or JSON byte budget would be exceeded; later keys are dropped.
+function fitRecord<T>(entries: Array<[string, T]>, maxKeys: number, maxBytes: number): Record<string, T> {
+  const out: Record<string, T> = {};
+  let count = 0;
+  for (const [k, v] of entries) {
+    if (count >= maxKeys) break;
+    out[k] = v;
+    if (Buffer.byteLength(JSON.stringify(out)) > maxBytes) {
+      delete out[k];
+      break;
+    }
+    count++;
+  }
+  return out;
+}
+
+function sanitizeEnvState(e: PersistedEnvState | undefined): PersistedEnvState {
+  const out: PersistedEnvState = {};
+  if (typeof e?.atmosphere === 'string') out.atmosphere = e.atmosphere.slice(0, 256);
+  if (typeof e?.gravity === 'number' && Number.isFinite(e.gravity)) out.gravity = e.gravity;
+  if (typeof e?.fluidLevel === 'number' && Number.isFinite(e.fluidLevel)) out.fluidLevel = e.fluidLevel;
+  return out;
+}
+
+function sanitizeWorldDelta(delta: WorldStateDelta) {
+  const tagEntries = Object.entries(delta.tagState ?? {}).filter(
+    ([, v]) => v !== null && typeof v === 'object' && !Array.isArray(v)
+  );
+  return {
+    globalVars: Object.fromEntries(primitiveEntries(delta.globalVars)) as Record<string, DataStorePrimitive>,
+    tagState: Object.fromEntries(tagEntries) as Record<string, PersistedTagEntry>,
+    envState: sanitizeEnvState(delta.envState),
+  };
+}
+
+function clampLimit(limit: number | undefined): number {
+  const n = Number.isFinite(limit) ? Math.floor(limit as number) : 10;
+  return Math.max(1, Math.min(100, n));
+}
+
+function playerKey(placeId: string, userId: string): string {
+  return JSON.stringify([placeId, userId]);
+}
+
+interface BoardEntry { username: string; score: number; seq: number }
+
+export class InMemoryDataStore implements DataStoreBackend {
+  private players = new Map<string, PlayerDataMap>();
+  private boards = new Map<string, Map<string, Map<string, BoardEntry>>>(); // place -> board -> user
+  private worlds = new Map<string, PersistedWorldState>();
+  private seq = 0;
+
+  private world(placeId: string): PersistedWorldState {
+    let w = this.worlds.get(placeId);
+    if (!w) {
+      w = { version: 1, globalVars: {}, tagState: {}, envState: {} };
+      this.worlds.set(placeId, w);
+    }
+    return w;
+  }
+
+  private ranked(placeId: string, boardKey: string): Array<[string, BoardEntry]> {
+    const board = this.boards.get(placeId)?.get(boardKey);
+    if (!board) return [];
+    return [...board.entries()].sort((a, b) => b[1].score - a[1].score || a[1].seq - b[1].seq);
+  }
+
+  public async loadPlayerData(placeId: string, userId: string): Promise<PlayerDataMap> {
+    return { ...(this.players.get(playerKey(placeId, userId)) ?? {}) };
+  }
+
+  public async savePlayerData(placeId: string, userId: string, data: PlayerDataMap): Promise<void> {
+    this.players.set(playerKey(placeId, userId), fitRecord(primitiveEntries(data), PLAYER_MAX_KEYS, PLAYER_MAX_BYTES));
+  }
+
+  public async setLeaderboardScore(placeId: string, boardKey: string, userId: string, username: string, score: number): Promise<void> {
+    if (!Number.isFinite(score)) return;
+    let places = this.boards.get(placeId);
+    if (!places) {
+      places = new Map();
+      this.boards.set(placeId, places);
+    }
+    let board = places.get(boardKey);
+    if (!board) {
+      if (places.size >= BOARDS_MAX_PER_PLACE) return;
+      board = new Map();
+      places.set(boardKey, board);
+    }
+    board.set(userId, { username, score, seq: ++this.seq });
+  }
+
+  public async getLeaderboardTop(placeId: string, boardKey: string, limit = 10): Promise<LeaderboardEntry[]> {
+    return this.ranked(placeId, boardKey)
+      .slice(0, clampLimit(limit))
+      .map(([userId, e], i) => ({ userId, username: e.username, score: e.score, rank: i + 1 }));
+  }
+
+  public async getLeaderboardRank(placeId: string, boardKey: string, userId: string): Promise<number> {
+    const i = this.ranked(placeId, boardKey).findIndex(([id]) => id === userId);
+    return i < 0 ? 0 : i + 1;
+  }
+
+  public async loadWorldState(placeId: string): Promise<PersistedWorldState> {
+    return structuredClone(this.world(placeId));
+  }
+
+  public async mergeWorldDelta(placeId: string, delta: WorldStateDelta): Promise<{ applied: boolean; currentVersion: number }> {
+    const w = this.world(placeId);
+    if (delta.version !== w.version) return { applied: false, currentVersion: w.version };
+    const d = sanitizeWorldDelta(delta);
+    w.globalVars = fitRecord(Object.entries({ ...w.globalVars, ...d.globalVars }), GLOBAL_MAX_KEYS, GLOBAL_MAX_BYTES);
+    w.tagState = fitRecord(Object.entries({ ...w.tagState, ...d.tagState }), TAG_MAX_KEYS, TAG_MAX_BYTES);
+    w.envState = { ...w.envState, ...d.envState };
+    return { applied: true, currentVersion: w.version };
+  }
+
+  public async resetWorldState(placeId: string): Promise<number> {
+    const w = this.world(placeId);
+    w.version += 1;
+    w.globalVars = {};
+    w.tagState = {};
+    w.envState = {};
+    return w.version;
+  }
+}
+
+export class PostgresDataStore implements DataStoreBackend {
+  private pool: PgQueryable;
+  private ready: Promise<void> | null = null;
+
+  constructor(pool: PgQueryable) {
+    this.pool = pool;
+  }
+
+  // Lazy and retryable: a failed attempt clears the cache so the next call tries again.
+  private ensureTables(): Promise<void> {
+    if (!this.ready) {
+      this.ready = this.createTables().catch((err) => {
+        this.ready = null;
+        throw err;
+      });
+    }
+    return this.ready;
+  }
+
+  private async createTables(): Promise<void> {
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS roadblocks_player_data (
+        place_id TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        data JSONB NOT NULL DEFAULT '{}'::jsonb,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (place_id, user_id)
+      );
+    `);
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS roadblocks_place_leaderboard (
+        place_id TEXT NOT NULL,
+        board_key TEXT NOT NULL,
+        user_id TEXT NOT NULL,
+        username TEXT NOT NULL,
+        score DOUBLE PRECISION NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (place_id, board_key, user_id)
+      );
+    `);
+    await this.pool.query(`
+      CREATE INDEX IF NOT EXISTS roadblocks_place_leaderboard_rank_idx
+        ON roadblocks_place_leaderboard (place_id, board_key, score DESC, updated_at ASC);
+    `);
+    await this.pool.query(`
+      CREATE TABLE IF NOT EXISTS roadblocks_world_state (
+        place_id TEXT PRIMARY KEY,
+        version INTEGER NOT NULL DEFAULT 1,
+        global_vars JSONB NOT NULL DEFAULT '{}'::jsonb,
+        tag_state JSONB NOT NULL DEFAULT '{}'::jsonb,
+        env_state JSONB NOT NULL DEFAULT '{}'::jsonb,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+  }
+
+  public async loadPlayerData(placeId: string, userId: string): Promise<PlayerDataMap> {
+    await this.ensureTables();
+    const res = await this.pool.query(
+      `SELECT data FROM roadblocks_player_data WHERE place_id = $1 AND user_id = $2`,
+      [placeId, userId]
+    );
+    return (res.rows[0]?.data as PlayerDataMap | undefined) ?? {};
+  }
+
+  public async savePlayerData(placeId: string, userId: string, data: PlayerDataMap): Promise<void> {
+    await this.ensureTables();
+    const clean = fitRecord(primitiveEntries(data), PLAYER_MAX_KEYS, PLAYER_MAX_BYTES);
+    await this.pool.query(
+      `INSERT INTO roadblocks_player_data (place_id, user_id, data, updated_at) VALUES ($1, $2, $3::jsonb, NOW())
+       ON CONFLICT (place_id, user_id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
+      [placeId, userId, JSON.stringify(clean)]
+    );
+  }
+
+  // shortcut: board-count check and insert are not one transaction, so two racing first-writes can exceed 8 boards; upgrade to a CTE/advisory lock if that matters.
+  public async setLeaderboardScore(placeId: string, boardKey: string, userId: string, username: string, score: number): Promise<void> {
+    if (!Number.isFinite(score)) return;
+    await this.ensureTables();
+    const boards = await this.pool.query(
+      `SELECT DISTINCT board_key FROM roadblocks_place_leaderboard WHERE place_id = $1`,
+      [placeId]
+    );
+    const known = boards.rows.some((r) => r.board_key === boardKey);
+    if (!known && boards.rows.length >= BOARDS_MAX_PER_PLACE) return;
+    await this.pool.query(
+      `INSERT INTO roadblocks_place_leaderboard (place_id, board_key, user_id, username, score, updated_at)
+       VALUES ($1, $2, $3, $4, $5, NOW())
+       ON CONFLICT (place_id, board_key, user_id)
+       DO UPDATE SET username = EXCLUDED.username, score = EXCLUDED.score, updated_at = NOW()`,
+      [placeId, boardKey, userId, username, score]
+    );
+  }
+
+  public async getLeaderboardTop(placeId: string, boardKey: string, limit = 10): Promise<LeaderboardEntry[]> {
+    await this.ensureTables();
+    const res = await this.pool.query(
+      `SELECT user_id, username, score FROM roadblocks_place_leaderboard
+       WHERE place_id = $1 AND board_key = $2
+       ORDER BY score DESC, updated_at ASC LIMIT $3`,
+      [placeId, boardKey, clampLimit(limit)]
+    );
+    return res.rows.map((r, i) => ({
+      userId: String(r.user_id),
+      username: String(r.username),
+      score: Number(r.score),
+      rank: i + 1,
+    }));
+  }
+
+  public async getLeaderboardRank(placeId: string, boardKey: string, userId: string): Promise<number> {
+    await this.ensureTables();
+    const res = await this.pool.query(
+      `SELECT (
+         SELECT COUNT(*) FROM roadblocks_place_leaderboard o
+         WHERE o.place_id = me.place_id AND o.board_key = me.board_key
+           AND (o.score > me.score OR (o.score = me.score AND o.updated_at < me.updated_at))
+       ) + 1 AS rank
+       FROM roadblocks_place_leaderboard me
+       WHERE me.place_id = $1 AND me.board_key = $2 AND me.user_id = $3`,
+      [placeId, boardKey, userId]
+    );
+    return res.rows[0] ? Number(res.rows[0].rank) : 0;
+  }
+
+  public async loadWorldState(placeId: string): Promise<PersistedWorldState> {
+    await this.ensureTables();
+    const res = await this.pool.query(
+      `SELECT version, global_vars, tag_state, env_state FROM roadblocks_world_state WHERE place_id = $1`,
+      [placeId]
+    );
+    const row = res.rows[0];
+    if (!row) return { version: 1, globalVars: {}, tagState: {}, envState: {} };
+    return {
+      version: Number(row.version),
+      globalVars: row.global_vars as PersistedWorldState['globalVars'],
+      tagState: row.tag_state as PersistedWorldState['tagState'],
+      envState: row.env_state as PersistedWorldState['envState'],
+    };
+  }
+
+  public async mergeWorldDelta(placeId: string, delta: WorldStateDelta): Promise<{ applied: boolean; currentVersion: number }> {
+    await this.ensureTables();
+    await this.pool.query(
+      `INSERT INTO roadblocks_world_state (place_id) VALUES ($1) ON CONFLICT (place_id) DO NOTHING`,
+      [placeId]
+    );
+    const d = sanitizeWorldDelta(delta);
+    const res = await this.pool.query(
+      `UPDATE roadblocks_world_state
+       SET global_vars = global_vars || $2::jsonb,
+           tag_state = tag_state || $3::jsonb,
+           env_state = env_state || $4::jsonb,
+           updated_at = NOW()
+       WHERE place_id = $1 AND version = $5
+       RETURNING version`,
+      [placeId, JSON.stringify(d.globalVars), JSON.stringify(d.tagState), JSON.stringify(d.envState), delta.version]
+    );
+    if (res.rows[0]) return { applied: true, currentVersion: Number(res.rows[0].version) };
+    const cur = await this.pool.query(`SELECT version FROM roadblocks_world_state WHERE place_id = $1`, [placeId]);
+    return { applied: false, currentVersion: Number(cur.rows[0]?.version ?? 1) };
+  }
+
+  public async resetWorldState(placeId: string): Promise<number> {
+    await this.ensureTables();
+    const res = await this.pool.query(
+      `INSERT INTO roadblocks_world_state (place_id, version) VALUES ($1, 2)
+       ON CONFLICT (place_id) DO UPDATE
+         SET version = roadblocks_world_state.version + 1,
+             global_vars = '{}'::jsonb,
+             tag_state = '{}'::jsonb,
+             env_state = '{}'::jsonb,
+             updated_at = NOW()
+       RETURNING version`,
+      [placeId]
+    );
+    return Number(res.rows[0].version);
+  }
+}

@@ -157,7 +157,7 @@ class LocalFileBackend implements PersistenceBackend {
   }
 }
 
-type PgQueryable = {
+export type PgQueryable = {
   query: (sql: string, params?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }>;
   connect?: () => Promise<{
     query: (sql: string, params?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }>;
@@ -218,6 +218,11 @@ export class PostgresBackend implements PersistenceBackend {
       this.tablesReady = true;
     }
     return this.pool;
+  }
+
+  /** Shared pool for sibling stores (DataStore); creates it and the base tables on first call. */
+  public async getPool(): Promise<PgQueryable> {
+    return this.ensurePool();
   }
 
   public async load(): Promise<DbStateSnapshot | null> {
@@ -320,6 +325,11 @@ export class RoadblocksRepository {
 
   public get storageKind(): 'local-file' | 'postgres' {
     return this.backend.kind;
+  }
+
+  /** Returns the Postgres pool when the active backend is Postgres, else null (file/memory mode). */
+  public async getPgPool(): Promise<PgQueryable | null> {
+    return this.backend instanceof PostgresBackend ? this.backend.getPool() : null;
   }
 
   public static async initWithBackend(backend: PersistenceBackend): Promise<RoadblocksRepository> {

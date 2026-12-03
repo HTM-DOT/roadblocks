@@ -156,6 +156,7 @@ export interface PublishedPlaceSummary {
   brickCount: number;
   scriptCount: number;
   copyLocked?: boolean;
+  persistentWorld?: boolean;
   thumbDataUrl: string;
   visits: number;
   likes: number;
@@ -183,6 +184,7 @@ export interface PublishedPlaceRecord {
   joints?: JointDef[];
   killPlaneY?: number;
   copyLocked?: boolean; // default true: prevents other users from opening/copying in Studio or viewing server scripts
+  persistentWorld?: boolean;
   thumbCamera: StudioCameraPose;
   thumbDataUrl: string;
   visits: number;
@@ -191,6 +193,53 @@ export interface PublishedPlaceRecord {
   favorites: number;
   createdAt: number;
   updatedAt: number;
+}
+
+export type DataStorePrimitive = number | string | boolean;
+export type PlayerDataMap = Record<string, DataStorePrimitive>;
+
+export interface LeaderboardEntry { userId: string; username: string; score: number; rank: number }
+
+export interface PersistedTagEntry {
+  active?: number;
+  color?: [number, number, number];
+  alpha?: number;
+  solid?: number;
+  pos?: [number, number, number];
+  moveOffset?: [number, number, number];
+  anchored?: number;
+  kill?: number;
+  mat?: number;
+  scale?: [number, number, number];
+  rot?: number;
+  prompt?: string;
+}
+
+export interface PersistedEnvState { atmosphere?: string; gravity?: number; fluidLevel?: number }
+
+export interface PersistedWorldState {
+  version: number;
+  globalVars: Record<string, DataStorePrimitive>;
+  tagState: Record<string, PersistedTagEntry>;
+  envState: PersistedEnvState;
+}
+
+export interface WorldStateDelta {
+  version: number;
+  globalVars?: Record<string, DataStorePrimitive>;
+  tagState?: Record<string, PersistedTagEntry>;
+  envState?: PersistedEnvState;
+}
+
+export interface DataStoreBackend {
+  loadPlayerData(placeId: string, userId: string): Promise<PlayerDataMap>;
+  savePlayerData(placeId: string, userId: string, data: PlayerDataMap): Promise<void>;
+  setLeaderboardScore(placeId: string, boardKey: string, userId: string, username: string, score: number): Promise<void>;
+  getLeaderboardTop(placeId: string, boardKey: string, limit?: number): Promise<LeaderboardEntry[]>;
+  getLeaderboardRank(placeId: string, boardKey: string, userId: string): Promise<number>;
+  loadWorldState(placeId: string): Promise<PersistedWorldState>;
+  mergeWorldDelta(placeId: string, delta: WorldStateDelta): Promise<{ applied: boolean; currentVersion: number }>;
+  resetWorldState(placeId: string): Promise<number>;
 }
 
 export interface CustomCatalogItem {
@@ -533,6 +582,7 @@ export function sanitizePlaceForPublicSummary(p: PublishedPlaceRecord): Publishe
     brickCount: p.brickCount ?? p.packedBricks?.rows?.length ?? p.bricks?.length ?? 0,
     scriptCount: p.scripts?.length ?? 0,
     copyLocked: p.copyLocked !== false,
+    persistentWorld: Boolean(p.persistentWorld),
     thumbDataUrl: p.thumbDataUrl,
     visits: p.visits,
     likes: p.likes,
@@ -558,11 +608,12 @@ export function sanitizePlaceForPlay(
   const isOwner = !!viewerUserId && viewerUserId === p.creatorId;
   const isCopyLocked = p.copyLocked !== false;
   if (isOwner || isAdmin || !isCopyLocked) {
-    return { ...p, copyLocked: isCopyLocked };
+    return { ...p, copyLocked: isCopyLocked, persistentWorld: Boolean(p.persistentWorld) };
   }
   return {
     ...p,
     copyLocked: true,
+    persistentWorld: Boolean(p.persistentWorld),
     scripts: (p.scripts || []).filter((s) => s && s.runContext === 'client'),
     joints: [],
   };
