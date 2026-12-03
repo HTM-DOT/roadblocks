@@ -40,37 +40,51 @@ export const BRICK_PALETTE: readonly BrickSwatch[] = [
   { id: 23, name: 'Crimson',             rgb: [0.59, 0.09, 0.09], hex: '#971717' },
 ];
 
-export interface FaceDef {
+export type ItemCurrency = 'free' | 'tix' | 'bux';
+
+export interface PricedItemDef {
+  currency: ItemCurrency;
+  price: number;
+}
+
+export const isItemFree = (def: PricedItemDef): boolean =>
+  def.currency === 'free' || def.price <= 0;
+
+export const formatItemPrice = (def: PricedItemDef): string => {
+  if (isItemFree(def)) return 'Free';
+  const num = def.price.toLocaleString('en-US');
+  return def.currency === 'bux' ? `${num} R$` : `${num} Tix`;
+};
+
+export interface FaceDef extends PricedItemDef {
   id: number;
   name: string;
-  costTix: number;
-  costBux?: number;
   creator: 'Jemni';
   desc: string;
   featured?: boolean;
 }
 
 export const FACE_DEFS: readonly FaceDef[] = [
-  { id: 0, name: 'Friendly Smile', costTix: 0,  creator: 'Jemni', desc: 'A cheerful everyday smile.' },
-  { id: 1, name: 'Chill',          costTix: 0,  creator: 'Jemni', desc: 'Laid-back cool expression.' },
-  { id: 2, name: 'Determined',     costTix: 0,  creator: 'Jemni', desc: 'Focused and ready for Brickbattle.' },
-  { id: 3, name: 'Wink',           costTix: 0,  creator: 'Jemni', desc: 'Friendly wink.' },
-  { id: 4, name: 'Epic Grin',      costTix: 0,  creator: 'Jemni', desc: 'Wide :D excitement.', featured: true },
-  { id: 5, name: 'Robot',          costTix: 0,  creator: 'Jemni', desc: 'Glowing visor display face.' },
-  { id: 6, name: 'Surprised :O',   costTix: 15, creator: 'Jemni', desc: 'Watch out for that rocket!' },
-  { id: 7, name: 'Cat Smirk :3',   costTix: 20, creator: 'Jemni', desc: 'Playful :3 smirk.' },
-  { id: 8, name: 'Starry Eyes',    costTix: 30, costBux: 4, creator: 'Jemni', desc: 'Bright starry expression.', featured: true },
-  { id: 9, name: 'Cool Brows',     costTix: 25, creator: 'Jemni', desc: 'Confident raised brow look.' },
+  { id: 0, name: 'Friendly Smile', currency: 'free', price: 0,  creator: 'Jemni', desc: 'A cheerful everyday smile.' },
+  { id: 1, name: 'Chill',          currency: 'free', price: 0,  creator: 'Jemni', desc: 'Laid-back cool expression.' },
+  { id: 2, name: 'Determined',     currency: 'free', price: 0,  creator: 'Jemni', desc: 'Focused and ready for Brickbattle.' },
+  { id: 3, name: 'Wink',           currency: 'free', price: 0,  creator: 'Jemni', desc: 'Friendly wink.' },
+  { id: 4, name: 'Epic Grin',      currency: 'free', price: 0,  creator: 'Jemni', desc: 'Wide :D excitement.', featured: true },
+  { id: 5, name: 'Robot',          currency: 'free', price: 0,  creator: 'Jemni', desc: 'Glowing visor display face.' },
+  { id: 6, name: 'Surprised :O',   currency: 'tix',  price: 15, creator: 'Jemni', desc: 'Watch out for that rocket!' },
+  { id: 7, name: 'Cat Smirk :3',   currency: 'tix',  price: 20, creator: 'Jemni', desc: 'Playful :3 smirk.' },
+  { id: 8, name: 'Starry Eyes',    currency: 'bux',  price: 4,  creator: 'Jemni', desc: 'Bright starry expression.', featured: true },
+  { id: 9, name: 'Cool Brows',     currency: 'tix',  price: 25, creator: 'Jemni', desc: 'Confident raised brow look.' },
 ];
 
-export interface HatDef {
+export interface HatDef extends PricedItemDef {
   id: number;
   name: string;
-  costTix: number;
-  costBux?: number;
   badgeReq?: string;
-  /** Special item sold only for R$ (Roadbux); Tix purchases are rejected client- and server-side. */
-  buxOnly?: boolean;
+  /** Hours from initial server boot until this item becomes Limited (off-sale & tradable). */
+  limitedScheduleHours?: number;
+  /** Fixed serial stock for items born as Limited-U. */
+  limitedUStock?: number;
   creator: 'Klautthe';
   desc: string;
   previewHex: string;
@@ -78,33 +92,30 @@ export interface HatDef {
 }
 
 export const HAT_DEFS: readonly HatDef[] = [
-  { id: 0,  name: 'No Hat',             costTix: 0,   creator: 'Klautthe', desc: 'Bare head with no headwear.',                  previewHex: '#cccccc' },
-  { id: 1,  name: 'Red Cap',            costTix: 0,   creator: 'Klautthe', desc: 'Tall rounded red crown with a stitched button, thick curved bill, crest and back adjuster.',                     previewHex: '#c4281c' },
-  { id: 2,  name: "Builder's Hard Hat", costTix: 0,   creator: 'Klautthe', desc: 'Safety-orange shell with center ridge, reflective stripe and a glowing headlamp.',               previewHex: '#f5cd30', featured: true },
-  { id: 3,  name: 'Top Hat',            costTix: 25,  creator: 'Klautthe', desc: 'Tall silk crown, wide brim, crimson band and a polished gold ring buckle.',    previewHex: '#1b2a35' },
-  { id: 4,  name: 'Shades',             costTix: 30,  creator: 'Klautthe', desc: 'Gunmetal aviators with big gradient teardrop lenses and ear hooks.',                previewHex: '#111114' },
-  { id: 5,  name: 'Viking Helm',        costTix: 45,  creator: 'Klautthe', desc: 'Stepped steel dome, bronze crest, nose guard and curved ivory horns.',    previewHex: '#8d9299', featured: true },
-  { id: 6,  name: 'Golden Crown',       costTix: 60,  costBux: 8,  badgeReq: 'sfoth_champion', creator: 'Klautthe', desc: 'Velvet-lined champion crown with ruby, sapphire and emerald inlays, pearl points and orb.', previewHex: '#f5c52b', featured: true },
-  { id: 7,  name: 'Domino Crown',       costTix: 120, costBux: 15, creator: 'Klautthe', desc: 'Obsidian crown of four domino tiles with glowing pips and a radiant core.', previewHex: '#12151c', featured: true },
-  { id: 8,  name: 'Wizard Hat',         costTix: 55,  creator: 'Klautthe', desc: 'Towering midnight spire that bends into a star-lit tip, with a violet and gold band.',  previewHex: '#1d3c85', featured: true },
-  { id: 9,  name: 'Valkyrie Helm',      costTix: 95,  costBux: 12, creator: 'Klautthe', desc: 'Steel helm with gold crest, cyan brow gem and large fanned feather wings.',           previewHex: '#d4af37', featured: true },
-  { id: 10, name: 'Pirate Tricorne',    costTix: 40,  creator: 'Klautthe', desc: 'Classic three-cornered leather tricorne with gold piping, skull & crossbones and red plume.', previewHex: '#4f311d' },
-  { id: 11, name: 'Propeller Beanie',   costTix: 35,  creator: 'Klautthe', desc: 'Four-color quartered beanie with gold hub and a spinning tipped propeller.',  previewHex: '#e13a2d' },
-  { id: 12, name: 'Charcoal Fedora',    costTix: 50,  creator: 'Klautthe', desc: 'Grey snap-brim fedora with a pinched crown, black band and teal feather.',    previewHex: '#2e3440' },
-  { id: 13, name: 'Studio Headphones',  costTix: 45,  creator: 'Klautthe', desc: 'Padded arched headband, silver sliders and red cups with a glowing logo.',                previewHex: '#cc2419' },
-  { id: 14, name: 'Neon Visor',         costTix: 65,  costBux: 8,  creator: 'Klautthe', desc: 'Wraparound cyan visor with magenta emitters and a sweeping scanline.',   previewHex: '#10d8f5', featured: true },
-  { id: 15, name: 'Ice Crown',          costTix: 100000, costBux: 1000, buxOnly: true, creator: 'Klautthe', desc: 'SPECIAL ITEM. A jagged crown of living glacier ice that constantly sheds glittering frost particles.', previewHex: '#9fd8ff', featured: true },
+  { id: 0,  name: 'No Hat',             currency: 'free', price: 0,    creator: 'Klautthe', desc: 'Bare head with no headwear.',                  previewHex: '#cccccc' },
+  { id: 1,  name: 'Red Cap',            currency: 'free', price: 0,    creator: 'Klautthe', desc: 'Tall rounded red crown with a stitched button, thick curved bill, crest and back adjuster.',                     previewHex: '#c4281c' },
+  { id: 2,  name: "Builder's Hard Hat", currency: 'free', price: 0,    creator: 'Klautthe', desc: 'Safety-orange shell with center ridge, reflective stripe and a glowing headlamp.',               previewHex: '#f5cd30', featured: true },
+  { id: 3,  name: 'Top Hat',            currency: 'tix',  price: 25,   creator: 'Klautthe', desc: 'Tall silk crown, wide brim, crimson band and a polished gold ring buckle.',    previewHex: '#1b2a35' },
+  { id: 4,  name: 'Shades',             currency: 'tix',  price: 30,   creator: 'Klautthe', desc: 'Gunmetal aviators with big gradient teardrop lenses and ear hooks.',                previewHex: '#111114' },
+  { id: 5,  name: 'Viking Helm',        currency: 'tix',  price: 45,   creator: 'Klautthe', desc: 'Stepped steel dome, bronze crest, nose guard and curved ivory horns.',    previewHex: '#8d9299', featured: true },
+  { id: 6,  name: 'Golden Crown',       currency: 'tix',  price: 60,   badgeReq: 'sfoth_champion', creator: 'Klautthe', desc: 'Velvet-lined champion crown with ruby, sapphire and emerald inlays, pearl points and orb.', previewHex: '#f5c52b', featured: true },
+  { id: 7,  name: 'Domino Crown',       currency: 'bux',  price: 15,   limitedScheduleHours: 24, creator: 'Klautthe', desc: 'Obsidian crown of four domino tiles with glowing pips and a radiant core.', previewHex: '#12151c', featured: true },
+  { id: 8,  name: 'Wizard Hat',         currency: 'tix',  price: 55,   creator: 'Klautthe', desc: 'Towering midnight spire that bends into a star-lit tip, with a violet and gold band.',  previewHex: '#1d3c85', featured: true },
+  { id: 9,  name: 'Valkyrie Helm',      currency: 'bux',  price: 12,   limitedScheduleHours: 24, creator: 'Klautthe', desc: 'Steel helm with gold crest, cyan brow gem and large fanned feather wings.',           previewHex: '#d4af37', featured: true },
+  { id: 10, name: 'Pirate Tricorne',    currency: 'tix',  price: 40,   creator: 'Klautthe', desc: 'Classic three-cornered leather tricorne with gold piping, skull & crossbones and red plume.', previewHex: '#4f311d' },
+  { id: 11, name: 'Propeller Beanie',   currency: 'tix',  price: 35,   creator: 'Klautthe', desc: 'Four-color quartered beanie with gold hub and a spinning tipped propeller.',  previewHex: '#e13a2d' },
+  { id: 12, name: 'Charcoal Fedora',    currency: 'tix',  price: 50,   creator: 'Klautthe', desc: 'Grey snap-brim fedora with a pinched crown, black band and teal feather.',    previewHex: '#2e3440' },
+  { id: 13, name: 'Studio Headphones',  currency: 'tix',  price: 45,   creator: 'Klautthe', desc: 'Padded arched headband, silver sliders and red cups with a glowing logo.',                previewHex: '#cc2419' },
+  { id: 14, name: 'Neon Visor',         currency: 'bux',  price: 8,    creator: 'Klautthe', desc: 'Wraparound cyan visor with magenta emitters and a sweeping scanline.',   previewHex: '#10d8f5', featured: true },
+  { id: 15, name: 'Ice Crown',          currency: 'bux',  price: 1000, limitedUStock: 25, creator: 'Klautthe', desc: 'LIMITED-U. A jagged crown of living glacier ice that constantly sheds glittering frost particles.', previewHex: '#9fd8ff', featured: true },
 ];
 
-/** Shop label for a hat: R$-only specials, Free, or Tix. */
-export const hatPriceLabel = (h: HatDef): string =>
-  h.buxOnly ? `${h.costBux} R$` : h.costTix === 0 ? 'Free' : `${h.costTix} Tix`;
+/** Shop label for a hat: Free, Tix, or R$. */
+export const hatPriceLabel = (h: HatDef): string => formatItemPrice(h);
 
-export interface TShirtDef {
+export interface TShirtDef extends PricedItemDef {
   id: number;
   name: string;
-  costTix: number;
-  costBux?: number;
   creator: 'Klautthe';
   desc: string;
   previewHex: string;
@@ -112,24 +123,22 @@ export interface TShirtDef {
 }
 
 export const TSHIRT_DEFS: readonly TShirtDef[] = [
-  { id: 0,  name: 'None',            costTix: 0,  creator: 'Klautthe', desc: 'Plain torso BrickColor.',        previewHex: '#9aa4b2' },
-  { id: 1,  name: 'Roadblocks "R"',  costTix: 0,  creator: 'Klautthe', desc: 'Official red Roadblocks crest.', previewHex: '#c4281c', featured: true },
-  { id: 2,  name: 'Roady Cola',      costTix: 0,  creator: 'Klautthe', desc: 'Fizzy red-and-gold soda badge.', previewHex: '#a82218' },
-  { id: 3,  name: 'Sword Crest',     costTix: 0,  creator: 'Klautthe', desc: 'Crossed blades shield emblem.',  previewHex: '#2563eb' },
-  { id: 4,  name: 'Checkerboard',    costTix: 0,  creator: 'Klautthe', desc: 'Crisp black and white checks.',  previewHex: '#222222' },
-  { id: 5,  name: 'Tuxedo',          costTix: 0,  creator: 'Klautthe', desc: 'Formal jacket and red bowtie.',  previewHex: '#15181e', featured: true },
-  { id: 6,  name: 'Gold Star',       costTix: 15, creator: 'Klautthe', desc: 'Bright golden 5-point star.',    previewHex: '#eab308' },
-  { id: 7,  name: 'Brick Wall',      costTix: 15, creator: 'Klautthe', desc: 'Red masonry brick pattern.',     previewHex: '#b91c1c' },
-  { id: 8,  name: 'Lightning Bolt',  costTix: 20, creator: 'Klautthe', desc: 'High-voltage yellow bolt.',      previewHex: '#f59e0b', featured: true },
-  { id: 9,  name: 'Skull Cross',     costTix: 25, creator: 'Klautthe', desc: 'Pirate skull emblem.',           previewHex: '#1f2937' },
-  { id: 10, name: 'Rainbow Stripes', costTix: 30, creator: 'Klautthe', desc: 'Vibrant 5-band color stripes.',  previewHex: '#ec4899' },
+  { id: 0,  name: 'None',            currency: 'free', price: 0,  creator: 'Klautthe', desc: 'Plain torso BrickColor.',        previewHex: '#9aa4b2' },
+  { id: 1,  name: 'Roadblocks "R"',  currency: 'free', price: 0,  creator: 'Klautthe', desc: 'Official red Roadblocks crest.', previewHex: '#c4281c', featured: true },
+  { id: 2,  name: 'Roady Cola',      currency: 'free', price: 0,  creator: 'Klautthe', desc: 'Fizzy red-and-gold soda badge.', previewHex: '#a82218' },
+  { id: 3,  name: 'Sword Crest',     currency: 'free', price: 0,  creator: 'Klautthe', desc: 'Crossed blades shield emblem.',  previewHex: '#2563eb' },
+  { id: 4,  name: 'Checkerboard',    currency: 'free', price: 0,  creator: 'Klautthe', desc: 'Crisp black and white checks.',  previewHex: '#222222' },
+  { id: 5,  name: 'Tuxedo',          currency: 'free', price: 0,  creator: 'Klautthe', desc: 'Formal jacket and red bowtie.',  previewHex: '#15181e', featured: true },
+  { id: 6,  name: 'Gold Star',       currency: 'tix',  price: 15, creator: 'Klautthe', desc: 'Bright golden 5-point star.',    previewHex: '#eab308' },
+  { id: 7,  name: 'Brick Wall',      currency: 'tix',  price: 15, creator: 'Klautthe', desc: 'Red masonry brick pattern.',     previewHex: '#b91c1c' },
+  { id: 8,  name: 'Lightning Bolt',  currency: 'tix',  price: 20, creator: 'Klautthe', desc: 'High-voltage yellow bolt.',      previewHex: '#f59e0b', featured: true },
+  { id: 9,  name: 'Skull Cross',     currency: 'tix',  price: 25, creator: 'Klautthe', desc: 'Pirate skull emblem.',           previewHex: '#1f2937' },
+  { id: 10, name: 'Rainbow Stripes', currency: 'tix',  price: 30, creator: 'Klautthe', desc: 'Vibrant 5-band color stripes.',  previewHex: '#ec4899' },
 ];
 
-export interface BundleDef {
+export interface BundleDef extends PricedItemDef {
   id: string;
   name: string;
-  costTix: number;
-  costBux?: number;
   creator: 'Klautthe';
   desc: string;
   hatId: number;
@@ -142,7 +151,8 @@ export const BUNDLE_DEFS: readonly BundleDef[] = [
   {
     id: 'bundle-knight',
     name: 'Knight of the Heights',
-    costTix: 65,
+    currency: 'tix',
+    price: 65,
     creator: 'Klautthe',
     desc: 'Includes Viking Helm, Sword Crest T-Shirt, Determined face, and steel armor colors.',
     hatId: 5, faceId: 2, tshirtId: 3,
@@ -151,7 +161,8 @@ export const BUNDLE_DEFS: readonly BundleDef[] = [
   {
     id: 'bundle-wizard',
     name: 'Master Wizard Pack',
-    costTix: 75,
+    currency: 'tix',
+    price: 75,
     creator: 'Klautthe',
     desc: 'Includes Wizard Hat, Starry Eyes face, Gold Star T-Shirt, and mystic violet robes.',
     hatId: 8, faceId: 8, tshirtId: 6,
@@ -160,8 +171,8 @@ export const BUNDLE_DEFS: readonly BundleDef[] = [
   {
     id: 'bundle-domino',
     name: 'Domino Champion Bundle',
-    costTix: 140,
-    costBux: 18,
+    currency: 'bux',
+    price: 18,
     creator: 'Klautthe',
     desc: 'Includes Domino Crown, Tuxedo T-Shirt, Epic Grin, and obsidian tones.',
     hatId: 7, faceId: 4, tshirtId: 5,
@@ -170,14 +181,46 @@ export const BUNDLE_DEFS: readonly BundleDef[] = [
   {
     id: 'bundle-cyber',
     name: 'Cyber Runner Bundle',
-    costTix: 80,
-    costBux: 10,
+    currency: 'bux',
+    price: 10,
     creator: 'Klautthe',
     desc: 'Includes Neon Visor, Robot face, Lightning Bolt T-Shirt, and teal cyber chassis.',
     hatId: 14, faceId: 5, tshirtId: 8,
     colors: { head: 10, torso: 6, leftArm: 11, rightArm: 11, leftLeg: 12, rightLeg: 12 },
   },
 ];
+
+export interface OfficialItemRef extends PricedItemDef {
+  kind: 'hat' | 'face' | 'tshirt';
+  id: number;
+  itemKey: string;
+  name: string;
+  badgeReq?: string;
+  limitedScheduleHours?: number;
+  limitedUStock?: number;
+}
+
+export function getOfficialItemDef(itemKey: string): OfficialItemRef | null {
+  const [kind, rawId] = itemKey.split(':');
+  const id = Number(rawId);
+  if (!Number.isInteger(id) || id <= 0) return null;
+  if (kind === 'hat') {
+    const h = HAT_DEFS.find((x) => x.id === id);
+    if (!h) return null;
+    return { kind: 'hat', id: h.id, itemKey, name: h.name, currency: h.currency, price: h.price, badgeReq: h.badgeReq, limitedScheduleHours: h.limitedScheduleHours, limitedUStock: h.limitedUStock };
+  }
+  if (kind === 'face') {
+    const f = FACE_DEFS.find((x) => x.id === id);
+    if (!f) return null;
+    return { kind: 'face', id: f.id, itemKey, name: f.name, currency: f.currency, price: f.price };
+  }
+  if (kind === 'tshirt') {
+    const t = TSHIRT_DEFS.find((x) => x.id === id);
+    if (!t) return null;
+    return { kind: 'tshirt', id: t.id, itemKey, name: t.name, currency: t.currency, price: t.price };
+  }
+  return null;
+}
 
 export interface AvatarConfig {
   head: number;

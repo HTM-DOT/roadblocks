@@ -8,6 +8,7 @@ import {
   TSHIRT_DEFS,
   defaultAvatar,
   sanitizeAvatar,
+  isItemFree,
 } from '../engine/avatar';
 import { ALL_BADGES, type PlaceId } from './places';
 import {
@@ -214,8 +215,15 @@ class OfflineSandboxStore {
     if (!def) return false;
     if (this.profile.ownedHats.includes(hatId)) return true;
     const hasBadge = def.badgeReq ? !!this.profile.badges[def.badgeReq] : false;
-    if (!hasBadge && this.profile.tix < def.costTix) return false;
-    if (!hasBadge) this.profile.tix -= def.costTix;
+    if (!hasBadge && !isItemFree(def)) {
+      if (def.currency === 'bux') {
+        if (this.profile.roadbux < def.price) return false;
+        this.profile.roadbux -= def.price;
+      } else {
+        if (this.profile.tix < def.price) return false;
+        this.profile.tix -= def.price;
+      }
+    }
     this.profile.ownedHats.push(hatId);
     this.profile.avatar.hat = hatId;
     this.save();
@@ -226,8 +234,15 @@ class OfflineSandboxStore {
     const def = FACE_DEFS.find((f) => f.id === faceId);
     if (!def) return false;
     if (this.profile.ownedFaces.includes(faceId)) return true;
-    if (this.profile.tix < def.costTix) return false;
-    this.profile.tix -= def.costTix;
+    if (!isItemFree(def)) {
+      if (def.currency === 'bux') {
+        if (this.profile.roadbux < def.price) return false;
+        this.profile.roadbux -= def.price;
+      } else {
+        if (this.profile.tix < def.price) return false;
+        this.profile.tix -= def.price;
+      }
+    }
     this.profile.ownedFaces.push(faceId);
     this.profile.avatar.face = faceId;
     this.save();
@@ -238,8 +253,15 @@ class OfflineSandboxStore {
     const def = TSHIRT_DEFS.find((t) => t.id === tshirtId);
     if (!def) return false;
     if (this.profile.ownedTShirts.includes(tshirtId)) return true;
-    if (this.profile.tix < def.costTix) return false;
-    this.profile.tix -= def.costTix;
+    if (!isItemFree(def)) {
+      if (def.currency === 'bux') {
+        if (this.profile.roadbux < def.price) return false;
+        this.profile.roadbux -= def.price;
+      } else {
+        if (this.profile.tix < def.price) return false;
+        this.profile.tix -= def.price;
+      }
+    }
     this.profile.ownedTShirts.push(tshirtId);
     this.profile.avatar.tshirt = tshirtId;
     this.save();
@@ -255,13 +277,13 @@ class OfflineSandboxStore {
 
   public isFaceUnlocked(faceId: number): boolean {
     const def = FACE_DEFS.find((f) => f.id === faceId);
-    if (!def || def.costTix === 0) return true;
+    if (!def || isItemFree(def)) return true;
     return this.profile.ownedFaces.includes(faceId);
   }
 
   public isTShirtUnlocked(tshirtId: number): boolean {
     const def = TSHIRT_DEFS.find((t) => t.id === tshirtId);
-    if (!def || def.costTix === 0) return true;
+    if (!def || isItemFree(def)) return true;
     return this.profile.ownedTShirts.includes(tshirtId);
   }
 
@@ -288,7 +310,7 @@ class OfflineSandboxStore {
   public isHatUnlocked(hatId: number): boolean {
     const def = HAT_DEFS.find((h) => h.id === hatId);
     if (!def) return false;
-    if (def.costTix === 0 || this.profile.ownedHats.includes(hatId)) return true;
+    if (isItemFree(def) || this.profile.ownedHats.includes(hatId)) return true;
     if (def.badgeReq && this.profile.badges[def.badgeReq]) return true;
     return false;
   }
