@@ -16,6 +16,15 @@ function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+function bindKeyActivate(el: HTMLElement, handler: () => void): void {
+  el.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.target !== el && (e.target as HTMLElement).closest('button, a, input, select, textarea')) return;
+    e.preventDefault();
+    handler();
+  });
+}
+
 export interface PlatformViewCallbacks {
   onOpenUser: (username: string) => void;
   onOpenPlace: (placeId: string) => void;
@@ -105,13 +114,31 @@ export function openTradeCurrencyModal(
   modalHost: HTMLElement,
   onCompleted: () => void,
   onToast: (msg: string) => void
-): void {
+): () => void {
+  let escBound = false;
+  const onEsc = (ev: KeyboardEvent) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      close();
+    }
+  };
+  const cleanup = () => {
+    if (escBound) {
+      window.removeEventListener('keydown', onEsc);
+      escBound = false;
+    }
+  };
+  const close = () => {
+    cleanup();
+    modalHost.innerHTML = '';
+  };
+
   const render = () => {
     const tix = platformApi.getActiveTix();
     const bux = platformApi.getActiveRoadbux();
     modalHost.innerHTML = `
-      <div class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4" id="tc-backdrop">
-        <div class="w-full max-w-md bg-white border-2 border-[#134a8a] rounded shadow-2xl overflow-hidden text-[#16202c]">
+      <div class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4" id="tc-backdrop" role="dialog" aria-modal="true" aria-label="Trade Currency">
+        <div class="w-full max-w-md rbx-panel overflow-hidden text-[#16202c]">
           <div class="bg-[#18569c] text-white px-4 py-2.5 flex items-center justify-between">
             <span class="font-extrabold text-sm">Trade Currency (Tix &rarr; Roadbux)</span>
             <button id="tc-close" type="button" class="text-xs font-bold text-blue-100 hover:text-white cursor-pointer">Close</button>
@@ -145,7 +172,10 @@ export function openTradeCurrencyModal(
       </div>
     `;
 
-    const close = () => { modalHost.innerHTML = ''; };
+    if (!escBound) {
+      window.addEventListener('keydown', onEsc);
+      escBound = true;
+    }
     modalHost.querySelector('#tc-close')?.addEventListener('click', close);
     modalHost.querySelector('#tc-backdrop')?.addEventListener('click', (e) => {
       if (e.target === e.currentTarget) close();
@@ -178,6 +208,7 @@ export function openTradeCurrencyModal(
     });
   };
   render();
+  return cleanup;
 }
 
 /**
@@ -205,7 +236,7 @@ export function renderSavedOutfitsPanelHtml(outfits: readonly SavedOutfitRecord[
                 </div>
                 <div class="flex gap-1">
                   <button data-wear-outfit="${esc(o.id)}" type="button" class="rbx-btn-play flex-1 py-0.5 rounded text-rb-sm">Wear</button>
-                  <button data-del-outfit="${esc(o.id)}" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-rb-sm text-[#b91c1c]">&times;</button>
+                  <button data-del-outfit="${esc(o.id)}" type="button" aria-label="Delete outfit ${esc(o.name)}" class="rbx-btn-grey px-2 py-0.5 rounded text-rb-sm text-[#b91c1c]">&times;</button>
                 </div>
               </div>
             `).join('')}
@@ -221,7 +252,8 @@ export function renderSavedOutfitsPanelHtml(outfits: readonly SavedOutfitRecord[
 export async function renderMessagesView(
   container: HTMLElement,
   initialComposeTo: string,
-  cb: PlatformViewCallbacks
+  cb: PlatformViewCallbacks,
+  isStale?: () => boolean
 ): Promise<void> {
   if (!platformApi.isOnline()) {
     container.innerHTML = `
@@ -247,9 +279,26 @@ export async function renderMessagesView(
   let activeTab: 'inbox' | 'sent' | 'compose' = initialComposeTo ? 'compose' : 'inbox';
   let composeTo = initialComposeTo;
   let composeSubject = '';
+  let innerSeq = 0;
 
   const load = async () => {
-    const data = await platformApi.fetchMessages();
+    const mySeq = ++innerSeq;
+    let data: Awaited<ReturnType<typeof platformApi.fetchMessages>>;
+    try {
+      data = await platformApi.fetchMessages();
+    } catch (err) {
+      if (isStale?.() || mySeq !== innerSeq) return;
+      container.innerHTML = `
+        <div class="rbx-panel p-6 text-center space-y-3">
+          <div class="text-sm font-extrabold text-[#b91c1c]">Failed to load Messages</div>
+          <p class="text-xs text-[#556375]">${esc((err as Error)?.message || 'Unexpected error.')}</p>
+          <button id="pm-retry" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs">Retry</button>
+        </div>
+      `;
+      container.querySelector('#pm-retry')?.addEventListener('click', () => { load(); });
+      return;
+    }
+    if (isStale?.() || mySeq !== innerSeq) return;
     container.innerHTML = `
       <div class="space-y-4">
         <div class="rbx-panel p-4 flex flex-wrap items-center justify-between gap-2">
@@ -344,9 +393,14 @@ export async function renderMessagesView(
     });
     container.querySelectorAll<HTMLButtonElement>('[data-mark-read]').forEach((b) => {
       b.addEventListener('click', async () => {
-        await platformApi.markMessageRead(b.dataset.markRead!);
-        cb.onRefreshTopbar();
-        load();
+        try {
+          await platformApi.markMessageRead(b.dataset.markRead!);
+          if (isStale?.() || mySeq !== innerSeq) return;
+          cb.onRefreshTopbar();
+          load();
+        } catch (err) {
+          cb.onToast((err as Error).message);
+        }
       });
     });
     container.querySelectorAll<HTMLButtonElement>('[data-reply-to]').forEach((b) => {
@@ -365,6 +419,7 @@ export async function renderMessagesView(
       const body = (container.querySelector('#pm-body') as HTMLTextAreaElement).value.trim();
       try {
         await platformApi.sendMessage(to, subj, body);
+        if (isStale?.() || mySeq !== innerSeq) return;
         cb.onToast(`Message sent to ${to}!`);
         composeTo = '';
         composeSubject = '';
@@ -383,9 +438,11 @@ export async function renderMessagesView(
  */
 export async function renderLeaderboardsView(
   container: HTMLElement,
-  cb: PlatformViewCallbacks
+  cb: PlatformViewCallbacks,
+  isStale?: () => boolean
 ): Promise<void> {
   const data = await platformApi.fetchLeaderboards();
+  if (isStale?.()) return;
 
   const renderPlayerList = (
     title: string,
@@ -399,7 +456,7 @@ export async function renderLeaderboardsView(
           ? `<div class="py-5 text-center text-[#556375]">No records yet. Play rounds to claim the #1 spot!</div>`
           : rows.map((r, i) => `
               <div class="py-2 flex items-center justify-between gap-2">
-                <div class="flex items-center gap-2.5 min-w-0 cursor-pointer" data-open-user="${esc(r.username)}">
+                <div class="flex items-center gap-2.5 min-w-0 cursor-pointer" role="button" tabindex="0" data-open-user="${esc(r.username)}">
                   <span class="w-6 text-center font-mono font-black ${i === 0 ? 'text-[#ca8a04]' : i === 1 ? 'text-[#64748b]' : i === 2 ? 'text-[#b45309]' : 'text-[#94a3b8]'}">#${i + 1}</span>
                   <img src="${renderAvatarPortrait(r.avatar, 'bust', r.customTShirtPixels)}" alt="" class="w-8 h-8 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0" />
                   <span class="font-extrabold text-[#196ec7] hover:underline truncate">${esc(r.username)}</span>
@@ -428,7 +485,7 @@ export async function renderLeaderboardsView(
             ${data.topPlaces.length === 0
               ? `<div class="py-5 text-center text-[#556375]">No Place visits recorded yet.</div>`
               : data.topPlaces.map((p, i) => `
-                  <div class="py-2 flex items-center justify-between gap-2 cursor-pointer hover:bg-[#f8fafc] px-1 rounded" data-open-place="${esc(p.id)}">
+                  <div class="py-2 flex items-center justify-between gap-2 cursor-pointer hover:bg-[#f8fafc] px-1 rounded" role="button" tabindex="0" data-open-place="${esc(p.id)}">
                     <div class="flex items-center gap-2 min-w-0">
                       <span class="w-6 text-center font-mono font-black text-[#64748b]">#${i + 1}</span>
                       <div class="min-w-0">
@@ -447,9 +504,13 @@ export async function renderLeaderboardsView(
   `;
 
   container.querySelectorAll<HTMLElement>('[data-open-user]').forEach((el) => {
-    el.addEventListener('click', () => cb.onOpenUser(el.dataset.openUser!));
+    const open = () => cb.onOpenUser(el.dataset.openUser!);
+    el.addEventListener('click', open);
+    bindKeyActivate(el, open);
   });
   container.querySelectorAll<HTMLElement>('[data-open-place]').forEach((el) => {
-    el.addEventListener('click', () => cb.onOpenPlace(el.dataset.openPlace!));
+    const open = () => cb.onOpenPlace(el.dataset.openPlace!);
+    el.addEventListener('click', open);
+    bindKeyActivate(el, open);
   });
 }

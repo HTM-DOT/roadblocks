@@ -26,6 +26,15 @@ function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+function bindKeyActivate(el: HTMLElement, handler: () => void): void {
+  el.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.target !== el && (e.target as HTMLElement).closest('button, a, input, select, textarea')) return;
+    e.preventDefault();
+    handler();
+  });
+}
+
 export type CatalogCategory = 'featured' | 'limiteds' | 'hats' | 'faces' | 'tshirts' | 'bundles' | 'community';
 
 export interface UnifiedCatalogItem {
@@ -408,7 +417,7 @@ export function renderCatalogBrowseView(
                 ? `<span class="text-[#0f766e]">RAP ${item.rapBux.toLocaleString('en-US')} R$</span>`
                 : `<span class="text-[#64748b] font-normal">${item.sales} sold</span>`;
               return `
-                <article class="rbx-card overflow-hidden flex flex-col cursor-pointer" data-open-item="${esc(item.key)}">
+                <article class="rbx-card overflow-hidden flex flex-col cursor-pointer" role="button" tabindex="0" data-open-item="${esc(item.key)}">
                   <div class="relative aspect-square bg-gradient-to-b from-[#98c8f2] to-[#d9ebfa] border-b border-[#c4ccd6] overflow-hidden">
                     <img src="${img}" alt="${esc(item.name)}" class="w-full h-full object-cover" />
                     ${owned ? `<span class="absolute top-2 right-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#1d8a34] text-white">Owned</span>` : ''}
@@ -436,8 +445,16 @@ export function renderCatalogBrowseView(
   `;
 
   container.querySelector('#catm-search')?.addEventListener('input', (e) => {
-    state.search = (e.target as HTMLInputElement).value;
+    const inp = e.target as HTMLInputElement;
+    const start = inp.selectionStart;
+    const end = inp.selectionEnd;
+    state.search = inp.value;
     onStateChange();
+    const next = container.querySelector('#catm-search') as HTMLInputElement | null;
+    if (next) {
+      next.focus();
+      if (start !== null && end !== null) next.setSelectionRange(start, end);
+    }
   });
   container.querySelector('#catm-cur')?.addEventListener('change', (e) => {
     state.currency = (e.target as HTMLSelectElement).value as CatalogFilterState['currency'];
@@ -455,7 +472,9 @@ export function renderCatalogBrowseView(
     });
   });
   container.querySelectorAll<HTMLElement>('[data-open-item]').forEach((el) => {
-    el.addEventListener('click', () => cb.onOpenItem(el.dataset.openItem!));
+    const open = () => cb.onOpenItem(el.dataset.openItem!);
+    el.addEventListener('click', open);
+    bindKeyActivate(el, open);
   });
 }
 
@@ -599,7 +618,7 @@ export function mountCatalogItemDetailView(
                           <div class="flex items-center gap-2 shrink-0">
                             <span class="font-extrabold text-[#15803d]">${l.priceBux.toLocaleString('en-US')} R$</span>
                             ${isMine
-                              ? `<button type="button" data-cancel-resale="${esc(l.instanceId)}" class="px-2.5 py-1 rounded text-[11px] font-bold bg-[#e2e8f0] text-[#334155] hover:bg-[#cbd5e1] cursor-pointer">Unlist</button>`
+                              ? `<button type="button" data-cancel-resale="${esc(l.instanceId)}" class="rbx-btn-grey px-2.5 py-1 rounded text-[11px]">Unlist</button>`
                               : `<button type="button" data-buy-resale="${esc(l.instanceId)}" class="rbx-btn-play px-3 py-1 rounded text-[11px]">Buy</button>`
                             }
                           </div>
@@ -626,7 +645,7 @@ export function mountCatalogItemDetailView(
                               class="w-24 bg-white border border-[#aeb7c4] rounded px-2 py-1 text-xs font-bold" />
                             <span class="text-[11px] text-[#64748b]" data-resale-net="${esc(inst.id)}">Net: ${netPreview} R$</span>
                             <button type="button" data-list-resale="${esc(inst.id)}" class="rbx-btn-blue px-2.5 py-1 rounded text-[11px]">${inst.resalePriceBux !== null ? 'Update' : 'Sell'}</button>
-                            ${inst.resalePriceBux !== null ? `<button type="button" data-cancel-resale="${esc(inst.id)}" class="px-2 py-1 rounded text-[11px] font-bold bg-[#e2e8f0] text-[#334155] cursor-pointer">Unlist</button>` : ''}
+                            ${inst.resalePriceBux !== null ? `<button type="button" data-cancel-resale="${esc(inst.id)}" class="rbx-btn-grey px-2 py-1 rounded text-[11px]">Unlist</button>` : ''}
                           </div>
                         </div>`;
                     }).join('')}
@@ -655,7 +674,7 @@ export function mountCatalogItemDetailView(
         <div class="rbx-panel-header px-4 py-2 text-sm">More from ${esc(item.creator)}</div>
         <div class="p-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
           ${moreItems.map((m) => `
-            <article class="rbx-card overflow-hidden cursor-pointer" data-open-item="${esc(m.key)}">
+            <article class="rbx-card overflow-hidden cursor-pointer" role="button" tabindex="0" data-open-item="${esc(m.key)}">
               <div class="aspect-square bg-gradient-to-b from-[#98c8f2] to-[#d9ebfa] border-b border-[#c4ccd6]">
                 <img src="${renderAvatarPortrait(m.previewAvatar, m.portraitMode ?? (m.kind === 'bundle' || m.kind === 'tshirt' || m.kind === 'custom-tshirt' ? 'full' : 'bust'), m.customPixels)}" alt="${esc(m.name)}" class="w-full h-full object-cover" />
               </div>
@@ -670,7 +689,9 @@ export function mountCatalogItemDetailView(
   `;
 
   container.querySelectorAll<HTMLElement>('[data-open-item]').forEach((el) => {
-    el.addEventListener('click', () => cb.onOpenItem(el.dataset.openItem!));
+    const open = () => cb.onOpenItem(el.dataset.openItem!);
+    el.addEventListener('click', open);
+    bindKeyActivate(el, open);
   });
   container.querySelectorAll<HTMLElement>('[data-open-user]').forEach((el) => {
     el.addEventListener('click', () => cb.onOpenUser(el.dataset.openUser!));
@@ -815,7 +836,7 @@ export function mountCatalogItemDetailView(
       }
       listEl.innerHTML = comments.map((c) => `
         <div class="rbx-subpanel p-2 flex items-start gap-2">
-          <img src="${renderAvatarPortrait(c.avatar, 'bust')}" class="w-7 h-7 rounded-xs border border-[#b6bec9] bg-[#9ec5eb]" />
+          <img src="${renderAvatarPortrait(c.avatar, 'bust')}" alt="" class="w-7 h-7 rounded-xs border border-[#b6bec9] bg-[#9ec5eb]" />
           <div>
             <strong class="text-[#196ec7]">${esc(c.author)}</strong>
             <p class="text-[#243040]">${esc(c.text)}</p>

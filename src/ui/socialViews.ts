@@ -14,6 +14,15 @@ function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+function bindKeyActivate(el: HTMLElement, handler: () => void): void {
+  el.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.target !== el && (e.target as HTMLElement).closest('button, a, input, select, textarea')) return;
+    e.preventDefault();
+    handler();
+  });
+}
+
 export interface SocialCallbacks {
   onOpenUser: (username: string) => void;
   onOpenPlace: (placeId: string) => void;
@@ -28,7 +37,8 @@ export interface SocialCallbacks {
 export async function renderPeopleDirectoryView(
   container: HTMLElement,
   initialQuery: string,
-  cb: SocialCallbacks
+  cb: SocialCallbacks,
+  isStale?: () => boolean
 ): Promise<void> {
   if (!platformApi.isOnline()) {
     container.innerHTML = `
@@ -41,8 +51,26 @@ export async function renderPeopleDirectoryView(
   }
 
   let query = initialQuery;
+  let innerSeq = 0;
   const load = async () => {
-    const users = await platformApi.fetchUsers(query);
+    const mySeq = ++innerSeq;
+    let users: UserPublicSummary[];
+    try {
+      users = await platformApi.fetchUsers(query);
+    } catch (err) {
+      if (isStale?.() || mySeq !== innerSeq) return;
+      container.innerHTML = `
+        <div class="rbx-panel p-6 text-center space-y-3">
+          <div class="text-sm font-extrabold text-[#b91c1c]">Failed to load People directory</div>
+          <p class="text-xs text-[#556375]">${esc((err as Error)?.message || 'Unexpected error.')}</p>
+          <button id="ppl-retry" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs">Retry</button>
+        </div>
+      `;
+      container.querySelector('#ppl-retry')?.addEventListener('click', () => { load(); });
+      return;
+    }
+    if (isStale?.() || mySeq !== innerSeq) return;
+
     const { friends, incoming } = platformApi.friendsData;
     const friendIds = new Set(friends.map((f) => f.id));
     const selfId = platformApi.currentUser?.id;
@@ -67,8 +95,8 @@ export async function renderPeopleDirectoryView(
             <div class="p-3.5 space-y-2">
               ${incoming.map((req) => `
                 <div class="rbx-subpanel p-2.5 flex items-center justify-between gap-3">
-                  <div class="flex items-center gap-2.5 cursor-pointer" data-open-user="${esc(req.user.username)}">
-                    <img src="${renderAvatarPortrait(req.user.avatar, 'bust', req.user.customTShirtPixels)}" class="w-10 h-10 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb]" />
+                  <div class="flex items-center gap-2.5 cursor-pointer" role="button" tabindex="0" data-open-user="${esc(req.user.username)}">
+                    <img src="${renderAvatarPortrait(req.user.avatar, 'bust', req.user.customTShirtPixels)}" alt="" class="w-10 h-10 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb]" />
                     <div>
                       <div class="text-xs font-extrabold text-[#196ec7]">${esc(req.user.username)}</div>
                       <div class="text-[11px] text-[#556375]">${esc(req.user.statusBlurb)}</div>
@@ -98,15 +126,22 @@ export async function renderPeopleDirectoryView(
       load();
     });
     container.querySelectorAll<HTMLElement>('[data-open-user]').forEach((el) => {
-      el.addEventListener('click', () => cb.onOpenUser(el.dataset.openUser!));
+      const open = () => cb.onOpenUser(el.dataset.openUser!);
+      el.addEventListener('click', open);
+      bindKeyActivate(el, open);
     });
     container.querySelectorAll<HTMLButtonElement>('[data-add-friend]').forEach((b) => {
       b.addEventListener('click', async (e) => {
         e.stopPropagation();
         if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
-        await platformApi.sendFriendRequest(b.dataset.addFriend!);
-        cb.onToast(`Friend Request sent to ${b.dataset.addFriend}!`);
-        load();
+        try {
+          await platformApi.sendFriendRequest(b.dataset.addFriend!);
+          if (isStale?.() || mySeq !== innerSeq) return;
+          cb.onToast(`Friend Request sent to ${b.dataset.addFriend}!`);
+          load();
+        } catch (err) {
+          cb.onToast((err as Error).message);
+        }
       });
     });
     container.querySelectorAll<HTMLButtonElement>('[data-join-friend]').forEach((b) => {
@@ -117,15 +152,25 @@ export async function renderPeopleDirectoryView(
     });
     container.querySelectorAll<HTMLButtonElement>('[data-fr-acc]').forEach((b) => {
       b.addEventListener('click', async () => {
-        await platformApi.respondFriendRequest(b.dataset.frAcc!, 'accept');
-        cb.onToast('Friend Request accepted!');
-        load();
+        try {
+          await platformApi.respondFriendRequest(b.dataset.frAcc!, 'accept');
+          if (isStale?.() || mySeq !== innerSeq) return;
+          cb.onToast('Friend Request accepted!');
+          load();
+        } catch (err) {
+          cb.onToast((err as Error).message);
+        }
       });
     });
     container.querySelectorAll<HTMLButtonElement>('[data-fr-dec]').forEach((b) => {
       b.addEventListener('click', async () => {
-        await platformApi.respondFriendRequest(b.dataset.frDec!, 'decline');
-        load();
+        try {
+          await platformApi.respondFriendRequest(b.dataset.frDec!, 'decline');
+          if (isStale?.() || mySeq !== innerSeq) return;
+          load();
+        } catch (err) {
+          cb.onToast((err as Error).message);
+        }
       });
     });
   };
@@ -143,7 +188,7 @@ function renderPersonCard(u: UserPublicSummary, selfId: string | undefined, isFr
         : `<span class="text-rb-sm font-bold text-[#64748b] inline-flex items-center gap-1"><span class="rb-dot rb-dot-hollow"></span>Offline</span>`;
 
   return `
-    <div class="rbx-subpanel p-3 flex items-center justify-between gap-2.5 cursor-pointer hover:border-[#196ec7]" data-open-user="${esc(u.username)}">
+    <div class="rbx-subpanel p-3 flex items-center justify-between gap-2.5 cursor-pointer hover:border-[#196ec7]" role="button" tabindex="0" data-open-user="${esc(u.username)}">
       <div class="flex items-center gap-2.5 min-w-0">
         <img src="${img}" alt="" class="w-12 h-12 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
         <div class="min-w-0">
@@ -172,7 +217,8 @@ function renderPersonCard(u: UserPublicSummary, selfId: string | undefined, isFr
 export async function renderUserProfileView(
   container: HTMLElement,
   username: string,
-  cb: SocialCallbacks
+  cb: SocialCallbacks,
+  isStale?: () => boolean
 ): Promise<void> {
   let user: UserPublicSummary | null = null;
   let createdPlaces: PublishedPlaceSummary[] = [];
@@ -181,6 +227,7 @@ export async function renderUserProfileView(
 
   if (platformApi.isOnline()) {
     const data = await platformApi.fetchUserProfile(username);
+    if (isStale?.()) return;
     if (data) {
       user = data.user;
       createdPlaces = data.createdPlaces;
@@ -188,6 +235,7 @@ export async function renderUserProfileView(
       friends = data.friends;
     }
   }
+  if (isStale?.()) return;
 
   // Fallback for official accounts (Roadblocks, Klautthe, Jemni) so their profiles work in Offline Sandbox too!
   if (!user) {
@@ -300,9 +348,9 @@ export async function renderUserProfileView(
             ${officialOwnedPlaces.map((p) => {
               const thumb = getCachedPlaceThumb(p.id, 0);
               return `
-                <div class="rbx-subpanel overflow-hidden cursor-pointer hover:border-[#196ec7]" data-open-place="${esc(p.id)}">
+                <div class="rbx-subpanel overflow-hidden cursor-pointer hover:border-[#196ec7]" role="button" tabindex="0" data-open-place="${esc(p.id)}">
                   <div class="aspect-video bg-[#cdd6e0] border-b border-[#c3cbd6] overflow-hidden">
-                    ${thumb ? `<img src="${thumb}" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-xs text-[#556375]">${esc(p.title)}</div>`}
+                    ${thumb ? `<img src="${thumb}" alt="${esc(p.title)}" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-xs text-[#556375]">${esc(p.title)}</div>`}
                   </div>
                   <div class="p-2.5">
                     <div class="text-xs font-extrabold text-[#143d70] truncate">${esc(p.title)}</div>
@@ -320,8 +368,8 @@ export async function renderUserProfileView(
           <div class="rbx-panel-header px-4 py-2 text-sm">Official Catalog Items (${officialCatalogCards.length})</div>
           <div class="p-4 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
             ${officialCatalogCards.map((it) => `
-              <div class="rbx-subpanel p-2 text-center cursor-pointer hover:border-[#196ec7]" data-open-item="${esc(it.key)}">
-                <img src="${renderAvatarPortrait(it.avatar, it.mode)}" class="w-16 h-16 mx-auto rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] object-cover" />
+              <div class="rbx-subpanel p-2 text-center cursor-pointer hover:border-[#196ec7]" role="button" tabindex="0" data-open-item="${esc(it.key)}">
+                <img src="${renderAvatarPortrait(it.avatar, it.mode)}" alt="${esc(it.name)}" class="w-16 h-16 mx-auto rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] object-cover" />
                 <div class="text-[11px] font-bold text-[#143d70] truncate mt-1">${esc(it.name)}</div>
                 <div class="text-rb-sm font-bold text-[#b45309]">${esc(it.priceLabel)}</div>
               </div>
@@ -338,8 +386,8 @@ export async function renderUserProfileView(
               ${friends.length === 0
                 ? `<div class="col-span-full text-xs text-[#556375]">No friends yet.</div>`
                 : friends.map((f) => `
-                    <div class="rbx-subpanel p-2 text-center cursor-pointer hover:border-[#196ec7]" data-open-user="${esc(f.username)}">
-                      <img src="${renderAvatarPortrait(f.avatar, 'bust', f.customTShirtPixels)}" class="w-12 h-12 mx-auto rounded-xs border border-[#aeb7c4] bg-[#9ec5eb]" />
+                    <div class="rbx-subpanel p-2 text-center cursor-pointer hover:border-[#196ec7]" role="button" tabindex="0" data-open-user="${esc(f.username)}">
+                      <img src="${renderAvatarPortrait(f.avatar, 'bust', f.customTShirtPixels)}" alt="" class="w-12 h-12 mx-auto rounded-xs border border-[#aeb7c4] bg-[#9ec5eb]" />
                       <div class="text-[11px] font-bold text-[#143d70] truncate mt-1">${esc(f.username)}</div>
                     </div>
                   `).join('')
@@ -354,7 +402,7 @@ export async function renderUserProfileView(
                 ? `<div class="col-span-full text-xs text-[#556375]">No badges unlocked yet.</div>`
                 : unlockedBadges.map((b) => `
                     <div class="rbx-subpanel p-2 text-center">
-                      <img src="${generateBadgeIcon(b, true)}" class="w-11 h-11 mx-auto" />
+                      <img src="${generateBadgeIcon(b, true)}" alt="${esc(b.name)}" class="w-11 h-11 mx-auto" />
                       <div class="text-rb-sm font-bold text-[#16202c] truncate mt-1">${esc(b.name)}</div>
                     </div>
                   `).join('')
@@ -370,8 +418,8 @@ export async function renderUserProfileView(
               ${createdPlaces.length === 0
                 ? `<div class="col-span-full text-xs text-[#556375]">No Studio Places published yet.</div>`
                 : createdPlaces.map((p) => `
-                    <div class="rbx-subpanel overflow-hidden cursor-pointer hover:border-[#196ec7]" data-open-place="${esc(p.id)}">
-                      ${p.thumbDataUrl ? `<img src="${esc(p.thumbDataUrl)}" class="w-full aspect-video object-cover border-b border-[#c3cbd6]" />` : ''}
+                    <div class="rbx-subpanel overflow-hidden cursor-pointer hover:border-[#196ec7]" role="button" tabindex="0" data-open-place="${esc(p.id)}">
+                      ${p.thumbDataUrl ? `<img src="${esc(p.thumbDataUrl)}" alt="${esc(p.title)}" class="w-full aspect-video object-cover border-b border-[#c3cbd6]" />` : ''}
                       <div class="p-2 text-xs font-extrabold text-[#143d70] truncate">${esc(p.title)}</div>
                     </div>
                   `).join('')
@@ -385,7 +433,7 @@ export async function renderUserProfileView(
               ${createdItems.length === 0
                 ? `<div class="col-span-full text-xs text-[#556375]">No Catalog items published yet.</div>`
                 : createdItems.map((it) => `
-                    <div class="rbx-subpanel p-2 text-center cursor-pointer hover:border-[#196ec7]" data-open-item="custom-tshirt:${esc(it.id)}">
+                    <div class="rbx-subpanel p-2 text-center cursor-pointer hover:border-[#196ec7]" role="button" tabindex="0" data-open-item="custom-tshirt:${esc(it.id)}">
                       <canvas data-up-px="${esc(it.id)}" width="56" height="56" class="w-14 h-14 mx-auto border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas>
                       <div class="text-[11px] font-bold text-[#143d70] truncate mt-1">${esc(it.name)}</div>
                       <div class="text-rb-sm font-bold text-[#b45309]">${it.priceTix} Tix</div>
@@ -412,9 +460,15 @@ export async function renderUserProfileView(
   container.querySelector('#up-unfriend')?.addEventListener('click', async () => {
     if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
     if (!(await rbConfirm('Unfriend', `Remove ${user!.username} from your Friends list?`, 'Unfriend', true))) return;
-    await platformApi.removeFriend(user!.username);
-    cb.onToast(`Removed ${user!.username} from Friends.`);
-    renderUserProfileView(container, username, cb);
+    if (isStale?.()) return;
+    try {
+      await platformApi.removeFriend(user!.username);
+      if (isStale?.()) return;
+      cb.onToast(`Removed ${user!.username} from Friends.`);
+      renderUserProfileView(container, username, cb, isStale);
+    } catch (err) {
+      cb.onToast((err as Error).message);
+    }
   });
   container.querySelector('#up-msg-user')?.addEventListener('click', () => {
     if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
@@ -428,18 +482,29 @@ export async function renderUserProfileView(
     e.preventDefault();
     const statusBlurb = (container.querySelector('#up-status-in') as HTMLInputElement).value;
     const bio = (container.querySelector('#up-bio-in') as HTMLTextAreaElement).value;
-    await platformApi.updateProfile({ statusBlurb, bio });
-    cb.onToast('Profile saved!');
-    renderUserProfileView(container, username, cb);
+    try {
+      await platformApi.updateProfile({ statusBlurb, bio });
+      if (isStale?.()) return;
+      cb.onToast('Profile saved!');
+      renderUserProfileView(container, username, cb, isStale);
+    } catch (err) {
+      cb.onToast((err as Error).message);
+    }
   });
   container.querySelectorAll<HTMLElement>('[data-open-user]').forEach((el) => {
-    el.addEventListener('click', () => cb.onOpenUser(el.dataset.openUser!));
+    const open = () => cb.onOpenUser(el.dataset.openUser!);
+    el.addEventListener('click', open);
+    bindKeyActivate(el, open);
   });
   container.querySelectorAll<HTMLElement>('[data-open-place]').forEach((el) => {
-    el.addEventListener('click', () => cb.onOpenPlace(el.dataset.openPlace!));
+    const open = () => cb.onOpenPlace(el.dataset.openPlace!);
+    el.addEventListener('click', open);
+    bindKeyActivate(el, open);
   });
   container.querySelectorAll<HTMLElement>('[data-open-item]').forEach((el) => {
-    el.addEventListener('click', () => cb.onOpenCatalogItem(el.dataset.openItem!));
+    const open = () => cb.onOpenCatalogItem(el.dataset.openItem!);
+    el.addEventListener('click', open);
+    bindKeyActivate(el, open);
   });
   container.querySelectorAll<HTMLCanvasElement>('canvas[data-up-px]').forEach((c) => {
     const it = createdItems.find((x) => x.id === c.dataset.upPx);

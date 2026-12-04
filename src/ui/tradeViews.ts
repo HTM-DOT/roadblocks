@@ -11,6 +11,15 @@ function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+function bindKeyActivate(el: HTMLElement, handler: () => void): void {
+  el.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    if (e.target !== el && (e.target as HTMLElement).closest('button, a, input, select, textarea')) return;
+    e.preventDefault();
+    handler();
+  });
+}
+
 function itemAvatarFor(itemKey: string): AvatarConfig {
   const base = defaultAvatar();
   const def = getOfficialItemDef(itemKey);
@@ -30,7 +39,7 @@ function renderInstanceChip(inst: LimitedInstanceRecord | undefined, idFallback:
   const rap = platformApi.rapByItem[inst.itemKey];
   const img = renderAvatarPortrait(itemAvatarFor(inst.itemKey), def?.kind === 'tshirt' ? 'full' : 'bust');
   return `
-    <div class="rbx-subpanel p-1.5 flex items-center gap-2 cursor-pointer hover:border-[#196ec7]" data-trade-item="${esc(inst.itemKey)}">
+    <div class="rbx-subpanel p-1.5 flex items-center gap-2 cursor-pointer hover:border-[#196ec7]" role="button" tabindex="0" data-trade-item="${esc(inst.itemKey)}">
       <img src="${img}" alt="${esc(name)}" class="w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
       <div class="min-w-0">
         <div class="text-[11px] font-extrabold text-[#143d70] truncate">${esc(name)}</div>
@@ -60,7 +69,8 @@ export async function renderTradesPageView(
     onOpenUser: (username: string) => void;
     onToast: (msg: string) => void;
     onChanged: () => void;
-  }
+  },
+  isStale?: () => boolean
 ): Promise<void> {
   if (!platformApi.isOnline() || !platformApi.currentUser) {
     container.innerHTML = `
@@ -74,9 +84,26 @@ export async function renderTradesPageView(
 
   let activeTab: 'inbound' | 'outbound' | 'completed' = 'inbound';
   const myId = platformApi.currentUser.id;
+  let innerSeq = 0;
 
   const draw = async () => {
-    const data = await platformApi.fetchTrades();
+    const mySeq = ++innerSeq;
+    let data: Awaited<ReturnType<typeof platformApi.fetchTrades>>;
+    try {
+      data = await platformApi.fetchTrades();
+    } catch (err) {
+      if (isStale?.() || mySeq !== innerSeq) return;
+      container.innerHTML = `
+        <div class="rbx-panel p-6 text-center space-y-3">
+          <div class="text-sm font-extrabold text-[#b91c1c]">Failed to load Trades</div>
+          <p class="text-xs text-[#556375]">${esc((err as Error)?.message || 'Unexpected error.')}</p>
+          <button id="tr-retry" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs">Retry</button>
+        </div>
+      `;
+      container.querySelector('#tr-retry')?.addEventListener('click', () => { draw(); });
+      return;
+    }
+    if (isStale?.() || mySeq !== innerSeq) return;
     const inbound = data.trades.filter((t) => t.status === 'pending' && t.toUserId === myId);
     const outbound = data.trades.filter((t) => t.status === 'pending' && t.fromUserId === myId);
     const completed = data.trades.filter((t) => t.status !== 'pending');
@@ -167,7 +194,9 @@ export async function renderTradesPageView(
       b.addEventListener('click', () => { activeTab = b.dataset.ttab as typeof activeTab; draw(); });
     });
     container.querySelectorAll<HTMLElement>('[data-trade-item]').forEach((el) => {
-      el.addEventListener('click', () => cb.onOpenItem(el.dataset.tradeItem!));
+      const open = () => cb.onOpenItem(el.dataset.tradeItem!);
+      el.addEventListener('click', open);
+      bindKeyActivate(el, open);
     });
     container.querySelectorAll<HTMLElement>('[data-trade-user]').forEach((el) => {
       el.addEventListener('click', () => cb.onOpenUser(el.dataset.tradeUser!));
@@ -179,6 +208,7 @@ export async function renderTradesPageView(
         const act = b.dataset.trAct as 'accept' | 'decline' | 'cancel';
         try {
           await platformApi.respondToTrade(b.dataset.trId!, act);
+          if (isStale?.() || mySeq !== innerSeq) return;
           cb.onToast(`Trade ${act === 'accept' ? 'accepted' : act === 'decline' ? 'declined' : 'cancelled'}!`);
           cb.onChanged();
           draw();
@@ -197,7 +227,7 @@ export async function openTradeComposerModal(
   host: HTMLElement,
   targetUsername: string,
   cb: { onCreated: () => void; onToast: (msg: string) => void }
-): Promise<void> {
+): Promise<(() => void) | void> {
   if (!platformApi.isOnline() || !platformApi.currentUser) {
     cb.onToast('Sign in to Roadblocks Online to trade.');
     return;
@@ -218,7 +248,23 @@ export async function openTradeComposerModal(
   let offerBux = 0;
   let requestBux = 0;
 
-  const close = () => { host.innerHTML = ''; };
+  let escBound = false;
+  const onEsc = (ev: KeyboardEvent) => {
+    if (ev.key === 'Escape') {
+      ev.preventDefault();
+      close();
+    }
+  };
+  const cleanup = () => {
+    if (escBound) {
+      window.removeEventListener('keydown', onEsc);
+      escBound = false;
+    }
+  };
+  const close = () => {
+    cleanup();
+    host.innerHTML = '';
+  };
 
   const render = () => {
     const pickGrid = (list: LimitedInstanceRecord[], selected: Set<string>, side: 'mine' | 'theirs') => {
@@ -245,7 +291,7 @@ export async function openTradeComposerModal(
     };
 
     host.innerHTML = `
-      <div class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4" id="trc-backdrop">
+      <div class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4" id="trc-backdrop" role="dialog" aria-modal="true" aria-label="Trade with ${esc(targetUsername)}">
         <div class="rbx-panel w-full max-w-3xl max-h-[90vh] overflow-y-auto p-5 space-y-4">
           <div class="flex items-center justify-between border-b border-[#cfd6e0] pb-2">
             <h2 class="text-lg font-extrabold text-[#16202c]">Trade with ${esc(targetUsername)}</h2>
@@ -284,6 +330,10 @@ export async function openTradeComposerModal(
       </div>
     `;
 
+    if (!escBound) {
+      window.addEventListener('keydown', onEsc);
+      escBound = true;
+    }
     host.querySelector('#trc-close')?.addEventListener('click', close);
     host.querySelector('#trc-cancel')?.addEventListener('click', close);
     host.querySelector('#trc-backdrop')?.addEventListener('click', (e) => { if (e.target === e.currentTarget) close(); });
@@ -336,4 +386,5 @@ export async function openTradeComposerModal(
   };
 
   render();
+  return cleanup;
 }

@@ -65,7 +65,7 @@
   position: fixed;
   right: 20px;
   bottom: 20px;
-  z-index: 50;
+  z-index: 80;
   max-width: min(360px, calc(100vw - 40px));
   display: flex;
   align-items: center;
@@ -82,8 +82,8 @@
   animation: rbx-toast-in 0.18s ease-out;
 }
 .rbx-toast.hidden { display: none; }
+#portal-shell:has(.rbx-topbar-offline) .rbx-toast { border-color: #262d38; border-top-color: #f59e0b; }
 @keyframes rbx-toast-in { from { transform: translateY(12px); opacity: 0; } to { transform: none; opacity: 1; } }
-@media (prefers-reduced-motion: reduce) { .rbx-toast { animation: none; } }
 
 /* Portal footer: navy band mirroring the topbar, centered link row */
 .rbx-footer {
@@ -165,10 +165,23 @@
   vertical-align: middle;
 }
 
+.rb-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.rb-dot-hollow {
+  background: transparent;
+  border: 2px solid currentColor;
+}
+
 .rbx-panel {
   background: #ffffff;
-  border: 1px solid var(--color-rb-border);
-  border-radius: 3px;
+  border: 2px solid var(--color-rb-border);
+  border-radius: 6px;
   box-shadow: inset 0 1px 0 #ffffff, 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
@@ -178,86 +191,92 @@
   color: #1f2b3a;
   font-weight: 700;
 }
+.rbx-panel > .rbx-panel-header:first-child { border-radius: 4px 4px 0 0; }
 
 .rbx-subpanel {
   background: var(--color-rb-surface-2);
   border: 1px solid var(--color-rb-border-soft);
-  border-radius: 3px;
+  border-radius: 6px;
 }
 
 .rbx-card {
   background: #ffffff;
-  border: 1px solid var(--color-rb-border);
-  border-radius: 3px;
+  border: 2px solid var(--color-rb-border);
+  border-radius: 6px;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.07);
   transition: transform 110ms ease, box-shadow 110ms ease, border-color 110ms ease;
 }
 
 .rbx-card:hover {
   border-color: #2173c9;
-  box-shadow: 0 3px 10px rgba(17, 68, 128, 0.16);
-  transform: translateY(-1px);
+  transform: translateY(-2px);
+  box-shadow: 0 5px 0 rgba(17, 68, 128, 0.12), 0 6px 14px rgba(17, 68, 128, 0.18);
+}
+
+/* Cartoon pass buttons: chunky 2px borders, 6px corners, 12% top gloss, WCAG AA >= 4.5:1 */
+.rbx-btn-play, .rbx-btn-blue, .rb-btn-blue, .classic-btn-blue, .rbx-btn-amber, .rbx-btn-red, .rbx-btn-grey {
+  border-width: 2px;
+  border-style: solid;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.rbx-btn-play, .rbx-btn-blue, .rb-btn-blue, .classic-btn-blue, .rbx-btn-amber, .rbx-btn-red {
+  color: #ffffff;
+  box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.4), inset 0 -3px 0 rgba(0, 0, 0, 0.2), 0 2px 3px rgba(0, 0, 0, 0.22);
 }
 
 .rbx-btn-play {
-  background: linear-gradient(180deg, #2ba543 0%, #1e8a33 55%, #176f29 100%); /* darker top: white text >= 4.5:1 mid-button */
-  border: 1px solid #136122;
-  color: #ffffff;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 50%, rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, #16722a 0%, #125e22 55%, #0e4c1b 100%);
+  border-color: #0f4f1c;
   font-weight: 800;
   text-shadow: 0 1px 1px rgba(0, 0, 0, 0.45);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.42), 0 2px 4px rgba(0, 0, 0, 0.22);
-  cursor: pointer;
   transition: filter 90ms ease, transform 80ms ease;
 }
-
 .rbx-btn-play:hover { filter: brightness(1.07); }
-.rbx-btn-play:active { transform: translateY(1px); filter: brightness(0.95); }
 
 .rbx-btn-amber {
-  background: linear-gradient(180deg, #f59e0b 0%, #d97706 60%, #b45309 100%);
-  border: 1px solid #92400e;
-  color: #ffffff;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 50%, rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, #9c4a07 0%, #853d04 55%, #6d3103 100%);
+  border-color: #6b2f0a;
   font-weight: 800;
   text-shadow: 0 1px 1px rgba(0, 0, 0, 0.35);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 2px 4px rgba(0, 0, 0, 0.2);
-  cursor: pointer;
 }
 .rbx-btn-amber:hover { filter: brightness(1.07); }
 
-.rbx-btn-blue, .rb-btn-blue {
-  background: linear-gradient(180deg, #2580d8 0%, #1866b8 55%, #12539a 100%);
-  border: 1px solid #0d4480;
-  color: #ffffff;
+.rbx-btn-blue, .rb-btn-blue, .classic-btn-blue {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 50%, rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, #1560b3 0%, #104e94 55%, #0c3d75 100%);
+  border-color: #0b3d72;
   font-weight: 700;
   text-shadow: 0 1px 1px rgba(0, 0, 0, 0.35);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 1px 3px rgba(0, 0, 0, 0.18);
-  cursor: pointer;
 }
-.rbx-btn-blue:hover, .rb-btn-blue:hover { filter: brightness(1.08); }
+.rbx-btn-blue:hover, .rb-btn-blue:hover, .classic-btn-blue:hover { filter: brightness(1.08); }
 
-.rb-btn { border-radius: 3px; font-weight: 700; cursor: pointer; }
-.rb-btn-sm { padding: 4px 8px; font-size: 11px; }
-.rb-input { background: #ffffff; border: 1px solid var(--color-rb-border); border-radius: 3px; padding: 3px 6px; font-size: 12px; color: #16202c; }
-.rb-muted { color: var(--color-rb-text-3); }
+.rbx-btn-red {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 50%, rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, #c4281d 0%, #a31d14 55%, #82150e 100%);
+  border-color: #6e130c;
+  font-weight: 700;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.45);
+}
+.rbx-btn-red:hover { filter: brightness(1.08); }
 
 .rbx-btn-grey {
   background: linear-gradient(180deg, #fafbfc 0%, #e1e6ec 100%);
-  border: 1px solid var(--color-rb-border);
+  border-color: #9aa5b4;
   color: #243040;
   font-weight: 700;
-  box-shadow: inset 0 1px 0 #ffffff;
-  cursor: pointer;
+  box-shadow: inset 0 2px 0 #ffffff, inset 0 -3px 0 rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.12);
 }
 .rbx-btn-grey:hover { background: linear-gradient(180deg, #ffffff 0%, #d5dde7 100%); }
 
-.rbx-btn-red {
-  background: linear-gradient(180deg, #e0463a 0%, #b8251a 100%);
-  border: 1px solid #8a160e;
-  color: #ffffff;
-  font-weight: 700;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.32);
-  cursor: pointer;
+.rbx-btn-play:active, .rbx-btn-blue:active, .rb-btn-blue:active, .classic-btn-blue:active, .rbx-btn-amber:active, .rbx-btn-red:active, .rbx-btn-grey:active {
+  transform: translateY(1px);
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.3);
 }
+
+.rb-btn { border-radius: 3px; font-weight: 700; cursor: pointer; }
+.rb-btn-sm { padding: 4px 8px; font-size: 11px; }
+.rb-input { background: #ffffff; border: 2px solid var(--color-rb-border); border-radius: 5px; padding: 3px 6px; font-size: 12px; color: #16202c; }
+.rb-muted { color: var(--color-rb-text-3); }
 
 .rbx-tab-btn {
   padding: 8px 16px;
@@ -488,8 +507,8 @@
   padding: 1px 6px;
   font-size: 11px;
   font-weight: 700;
-  outline: none;
 }
+.rb-block-input:focus-visible { outline: 2px solid #ffdf33; outline-offset: 1px; }
 
 .rb-block-actions {
   margin-left: auto;
@@ -666,8 +685,6 @@
   pointer-events: none;
 }
 
-.classic-bevel { box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 3px 8px rgba(0, 0, 0, 0.35); }
-
 /* Topbar buttons: frosted white on the navy bar, same 2px cartoon border as the site buttons */
 .classic-btn {
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.3) 0%, rgba(255, 255, 255, 0.12) 50%, rgba(255, 255, 255, 0.06) 100%);
@@ -679,20 +696,6 @@
 }
 .classic-btn:hover { filter: brightness(1.15); }
 .classic-btn:active { transform: translateY(1px); filter: brightness(0.95); }
-
-.classic-btn-green {
-  background: linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.04) 50%, rgba(255,255,255,0) 50%), linear-gradient(180deg, #27993e 0%, #1a7f2e 55%, #146a26 100%);
-  border: 2px solid #0f4f1c;
-  border-radius: 6px;
-  box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.35), 0 3px 8px rgba(0, 0, 0, 0.42);
-}
-
-.classic-btn-blue {
-  background: linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.04) 50%, rgba(255,255,255,0) 50%), linear-gradient(180deg, #2580d8 0%, #1866b8 55%, #12539a 100%);
-  border: 2px solid #072a52;
-  border-radius: 6px;
-  box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.35), 0 2px 6px rgba(0, 0, 0, 0.38);
-}
 
 /* Tool hotbar slots: navy cartoon tiles; the equipped one turns gold like a selected backpack slot */
 .classic-slot {
@@ -709,7 +712,7 @@
   transform: translateY(-3px);
 }
 .classic-slot-active .hud-slot-label { color: #3d2600; text-shadow: none; }
-.classic-slot-active .hud-slot-key { color: #6b4300; }
+.classic-slot-active .hud-slot-key { color: #452900; }
 
 .hud-text-shadow {
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9), 0 0 1px rgba(0, 0, 0, 0.95);
@@ -748,24 +751,6 @@
   box-shadow: 1px 0 0 rgba(255, 255, 255, 0.85);
 }
 .aero-group:last-child { border-right: 0; box-shadow: none; }
-/* Narrow desktops: tighten the ribbon so it stays on one row */
-@media (max-width: 1279px) {
-  .aero-group { padding: 0 3px; }
-  .aero-btn { min-width: 34px; padding: 3px 2px 2px; }
-  .aero-group [data-vmode] { padding-left: 6px; padding-right: 6px; }
-  /* Undo/Redo/Rotate/Clone/Focus go icon-only (the tooltip and group caption still name them) */
-  .aero-group[data-cap="History"] .aero-btn > span,
-  .aero-group[data-cap="Selection"] .aero-btn > span { display: none; }
-  .aero-group[data-cap="History"] .aero-btn,
-  .aero-group[data-cap="Selection"] .aero-btn { min-width: 30px; }
-  /* Split view is too cramped below 1280px anyway */
-  .aero-group [data-vmode="split"] { display: none; }
-  #st-tpl { max-width: 70px; }
-  #st-snap { max-width: 42px; }
-  .aero-group[data-cap="World"], .aero-group[data-cap="Place"] { gap: 3px; }
-  .aero-group[data-cap="Tools"] { gap: 0; }
-  .aero-bar { padding-left: 3px; padding-right: 3px; }
-}
 /* Ribbon group caption ("Tools", "Selection"...) so related buttons read as one set */
 .aero-group[data-cap] { position: relative; padding-bottom: 15px; }
 .aero-group[data-cap]::after {
@@ -778,7 +763,7 @@
   font-size: 11px;
   font-weight: 700;
   line-height: 13px;
-  color: #4f6a8c;
+  color: #264266;
   white-space: nowrap;
 }
 .aero-btn {
@@ -815,14 +800,33 @@
 .aero-btn:active { transform: translateY(1px); }
 .aero-btn kbd {
   position: absolute;
-  top: 1px;
-  right: 3px;
-  font-size: 8px;
+  top: -1px;
+  right: 2px;
+  font-size: 11px;
   font-weight: 800;
   line-height: 1;
-  color: #5a7aa0;
+  color: #1e3a5f;
 }
 .aero-btn.is-go { color: #0f4d17; }
+/* Narrow desktops: tighten the ribbon so it stays on one row */
+@media (max-width: 1279px) {
+  .aero-group { padding: 0 3px; }
+  .aero-btn { min-width: 34px; padding: 3px 2px 2px; }
+  .aero-group [data-vmode] { padding-left: 6px; padding-right: 6px; }
+  /* Undo/Redo/Rotate/Clone/Focus go icon-only (the tooltip and group caption still name them) */
+  .aero-group[data-cap="History"] .aero-btn > span,
+  .aero-group[data-cap="Selection"] .aero-btn > span { display: none; }
+  .aero-group[data-cap="History"] .aero-btn,
+  .aero-group[data-cap="Selection"] .aero-btn { min-width: 30px; }
+  /* Split view is too cramped below 1280px anyway */
+  .aero-group [data-vmode="split"] { display: none; }
+  #st-tpl { max-width: 70px; }
+  #st-snap { max-width: 42px; }
+  #st-cam-preset { max-width: 78px; }
+  .aero-group[data-cap="World"], .aero-group[data-cap="Place"] { gap: 3px; }
+  .aero-group[data-cap="Tools"] { gap: 0; }
+  .aero-bar { padding-left: 3px; padding-right: 3px; }
+}
 .aero-select {
   background: linear-gradient(180deg, #ffffff 0%, #eef4fb 50%, #e1ebf7 51%, #f4f8fc 100%);
   border: 1px solid #9db8d8;
@@ -867,7 +871,8 @@
   color: #3a2500;
   font-weight: 800;
 }
-.aero-axis { display: inline-block; width: 14px; text-align: center; border-radius: 3px; color: #fff; font-weight: 800; font-size: 10px; }
+.aero-chip.hidden { display: none; }
+.aero-axis { display: inline-block; width: 16px; text-align: center; border-radius: 3px; color: #fff; font-weight: 800; font-size: 11px; }
 .aero-keys { background: rgba(14, 24, 38, 0.86); border: 1px solid rgba(140, 190, 255, 0.45); border-radius: 6px; box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35); backdrop-filter: blur(4px); }
 .aero-keys kbd { display: inline-block; min-width: 18px; padding: 0 4px; border-radius: 3px; background: linear-gradient(180deg, #ffffff, #cfd9e6); color: #142235; font-size: 11px; font-weight: 800; line-height: 16px; text-align: center; box-shadow: 0 1px 0 #6b7f99; }
 
@@ -884,6 +889,7 @@
 .aero-menu > summary::-webkit-details-marker { display: none; }
 .aero-menu[open] > summary { border-color: #2f6fb8; background: linear-gradient(180deg, #d9eeff 0%, #9dcfff 48%, #6fb2f5 52%, #a8d7ff 100%); }
 .aero-menu-list { position: absolute; right: 0; top: calc(100% + 4px); z-index: 40; min-width: 170px; padding: 4px; display: flex; flex-direction: column; gap: 2px; background: #f6fbff; border: 1px solid #8fb0d6; border-radius: 6px; box-shadow: 0 6px 18px rgba(20, 60, 110, 0.28); }
+@media (max-width: 639px) { .aero-menu-list { left: 0; right: auto; } }
 .aero-menu-list > * { display: block; padding: 6px 10px; border-radius: 4px; font-size: 12px; font-weight: 700; color: #1d3554; text-align: left; cursor: pointer; }
 .aero-menu-list > *:hover { background: #ddefff; }
 .st-part-grid .aero-part { flex-direction: column; justify-content: center; gap: 2px; padding: 5px 3px; font-size: 11px; line-height: 1.15; text-align: center; }
@@ -896,30 +902,82 @@
 /* Inline icons sit on the text baseline (Tailwind preflight makes svg display:block). */
 .rb-icon { display: inline-block; vertical-align: -0.2em; flex-shrink: 0; overflow: visible; }
 
-/* ---------- Cartoon pass (classic-Roblox, toy-like): chunky borders, rounder corners, glossy top + bottom lip ---------- */
-.rbx-btn-play, .rbx-btn-blue, .rb-btn-blue, .rbx-btn-amber, .rbx-btn-red, .rbx-btn-grey { border-width: 2px; border-radius: 6px; }
-.rbx-btn-play  { background: linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.04) 50%, rgba(255,255,255,0) 50%), linear-gradient(180deg, #27993e 0%, #1a7f2e 55%, #146a26 100%); border-color: #0f4f1c; }
-.rbx-btn-blue, .rb-btn-blue { background: linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.04) 50%, rgba(255,255,255,0) 50%), linear-gradient(180deg, #2580d8 0%, #1866b8 55%, #12539a 100%); border-color: #0b3d72; }
-.rbx-btn-amber { background: linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.04) 50%, rgba(255,255,255,0) 50%), linear-gradient(180deg, #d97706 0%, #b45309 55%, #92400e 100%); border-color: #6b2f0a; }
-.rbx-btn-red   { background: linear-gradient(180deg, rgba(255,255,255,0.22) 0%, rgba(255,255,255,0.04) 50%, rgba(255,255,255,0) 50%), linear-gradient(180deg, #e0463a 0%, #c0281c 55%, #9e1d13 100%); border-color: #6e130c; }
-.rbx-btn-play, .rbx-btn-blue, .rb-btn-blue, .rbx-btn-amber, .rbx-btn-red { box-shadow: inset 0 2px 0 rgba(255,255,255,0.4), inset 0 -3px 0 rgba(0,0,0,0.2), 0 2px 3px rgba(0,0,0,0.22); }
-.rbx-btn-grey  { border-color: #9aa5b4; box-shadow: inset 0 2px 0 #ffffff, inset 0 -3px 0 rgba(0,0,0,0.08), 0 1px 2px rgba(0,0,0,0.12); }
-.rbx-btn-play:active, .rbx-btn-blue:active, .rb-btn-blue:active, .rbx-btn-amber:active, .rbx-btn-red:active, .rbx-btn-grey:active { transform: translateY(1px); box-shadow: inset 0 2px 4px rgba(0,0,0,0.3); }
-.rbx-panel, .rbx-card { border-width: 2px; border-radius: 6px; }
-.rbx-panel > .rbx-panel-header:first-child { border-radius: 4px 4px 0 0; }
-.rbx-subpanel { border-radius: 6px; }
-.rbx-card:hover { transform: translateY(-2px); box-shadow: 0 5px 0 rgba(17, 68, 128, 0.12), 0 6px 14px rgba(17, 68, 128, 0.18); }
-.rb-input { border-width: 2px; border-radius: 5px; }
-
-/* Studio ribbon hints legible (single-key only, see aeroBtn) */
-.aero-btn kbd { font-size: 11px; top: -1px; right: 2px; }
-.aero-axis { width: 16px; font-size: 11px; }
-
-/* Studio Scripts pane fills the full-height workspace */
+/* Studio full-height workspace panes on desktop */
 @media (min-width: 1024px) {
-  #portal-shell[data-page="studio"] #st-scripts-pane:not(.hidden) { display: flex; flex-direction: column; }
-  #portal-shell[data-page="studio"] #st-blocks-host { flex: 1; min-height: 0; }
+  #portal-shell[data-page="studio"] #st-scripts-pane:not(.hidden),
+  #portal-shell[data-page="studio"] #st-tools-pane:not(.hidden),
+  #portal-shell[data-page="studio"] #st-gui-pane:not(.hidden),
+  #portal-shell[data-page="studio"] #st-sfx-pane:not(.hidden) { display: flex; flex-direction: column; }
+  #portal-shell[data-page="studio"] #st-blocks-host,
+  #portal-shell[data-page="studio"] #st-tools-host,
+  #portal-shell[data-page="studio"] #st-gui-host,
+  #portal-shell[data-page="studio"] #st-sfx-host { flex: 1; min-height: 0; }
   #portal-shell[data-page="studio"] #st-blocks-host > .rb-blocks-ide { height: 100%; min-height: 0; }
   #portal-shell[data-page="studio"] .rb-blocks-palette { max-height: none; }
   #portal-shell[data-page="studio"] .rb-blocks-workspace { min-height: 0; }
+}
+
+/* Global keyboard focus indicators */
+.rbx-nav-tab:focus-visible,
+.rbx-btn-play:focus-visible,
+.rbx-btn-blue:focus-visible,
+.rb-btn-blue:focus-visible,
+.rbx-btn-amber:focus-visible,
+.rbx-btn-red:focus-visible,
+.rbx-btn-grey:focus-visible,
+.rbx-tab-btn:focus-visible,
+.rb-chip:focus-visible,
+.aero-btn:focus-visible,
+.aero-part:focus-visible,
+.aero-menu-list > *:focus-visible,
+.classic-btn:focus-visible,
+.classic-btn-blue:focus-visible,
+.rb-blocks-cat-btn:focus-visible,
+.rb-block-act:focus-visible,
+.rb-input:focus-visible,
+[role="button"]:focus-visible {
+  outline: 2px solid var(--color-rb-blue);
+  outline-offset: 2px;
+}
+.rbx-topbar :focus-visible,
+.hud-topbar :focus-visible,
+.hud-panel :focus-visible {
+  outline-color: var(--color-rb-tix);
+}
+.rbx-topbar-offline :focus-visible {
+  outline-color: #f59e0b;
+}
+
+/* Respect reduced motion across animations, hover lifts, and active presses */
+@media (prefers-reduced-motion: reduce) {
+  .rbx-toast,
+  .rbx-shimmer,
+  .animate-spin,
+  .animate-pulse {
+    animation: none;
+  }
+  .rbx-card,
+  .rbx-btn-play,
+  .rbx-btn-blue,
+  .rb-btn-blue,
+  .classic-btn-blue,
+  .rbx-btn-amber,
+  .rbx-btn-red,
+  .rbx-btn-grey,
+  .classic-btn,
+  .aero-btn {
+    transition: none;
+  }
+  .rbx-card:hover,
+  .rbx-btn-play:active,
+  .rbx-btn-blue:active,
+  .rb-btn-blue:active,
+  .classic-btn-blue:active,
+  .rbx-btn-amber:active,
+  .rbx-btn-red:active,
+  .rbx-btn-grey:active,
+  .classic-btn:active,
+  .aero-btn:active {
+    transform: none;
+  }
 }

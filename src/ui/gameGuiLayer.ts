@@ -215,8 +215,17 @@ export class GameGuiLayer {
       if (def.kind === 'button') {
         el.style.pointerEvents = 'auto';
         el.style.cursor = 'pointer';
+        el.setAttribute('role', 'button');
+        el.tabIndex = 0;
         el.addEventListener('pointerdown', stopPointer);
         el.addEventListener('click', (e) => { e.stopPropagation(); this.onClick(def.name); });
+        el.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            e.stopPropagation();
+            this.onClick(def.name);
+          }
+        });
       }
       if (def.key && def.kind === 'button') {
         const list = this.hotkeys.get(def.key);
@@ -264,6 +273,8 @@ export class GameGuiLayer {
     e.el.prepend(inner);
     e.el.style.overflowY = 'auto';
     e.el.style.touchAction = 'pan-y';
+    e.el.style.pointerEvents = '';
+    e.el.addEventListener('wheel', stopPointer, { passive: true });
     const tpl = d.gridTemplate !== undefined
       ? (this.kids.get(d.id) ?? []).find((c) => c.template === true && c.name === d.gridTemplate) ?? null
       : null;
@@ -289,8 +300,17 @@ export class GameGuiLayer {
       cellEl.appendChild(lbl.wrap);
       cell = { el: cellEl, icon: lbl.icon, text: lbl.text };
     }
+    cellEl.setAttribute('role', 'button');
+    cellEl.tabIndex = 0;
     cellEl.addEventListener('pointerdown', stopPointer);
     cellEl.addEventListener('click', (e) => { e.stopPropagation(); this.onClick(gridName, id); });
+    cellEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.onClick(gridName, id);
+      }
+    });
     return cell;
   }
 
@@ -336,6 +356,7 @@ export class GameGuiLayer {
     setTextEl(cell.text, text.slice(0, GUI_LIMITS.maxText));
     g.cells.set(id, cell);
     g.inner.appendChild(cell.el);
+    e.el.style.pointerEvents = g.cells.size > 0 ? 'auto' : '';
   }
 
   private gridRemove(e: Entry, id: string): void {
@@ -344,6 +365,7 @@ export class GameGuiLayer {
     if (!g || !cell) return;
     cell.el.remove();
     g.cells.delete(id);
+    e.el.style.pointerEvents = g.cells.size > 0 ? 'auto' : '';
   }
 
   private gridClear(e: Entry): void {
@@ -351,6 +373,7 @@ export class GameGuiLayer {
     if (!g) return;
     g.inner.replaceChildren();
     g.cells.clear();
+    e.el.style.pointerEvents = '';
   }
 
   private effectivelyVisible(e: Entry): boolean {

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { anchorStyle, hotkeyOf, isTypingTarget } from './gameGuiLayer';
+import { anchorStyle, GameGuiLayer, hotkeyOf, isTypingTarget } from './gameGuiLayer';
 import type { GuiElement } from '../engine/gui';
 
 const base = (over: Partial<GuiElement> = {}): GuiElement => ({
@@ -8,6 +8,114 @@ const base = (over: Partial<GuiElement> = {}): GuiElement => ({
   x: 10, y: 20, w: 30, h: 40, ox: 5, oy: -6, ow: 0, oh: 0,
   visible: true, z: 3, ...over,
 });
+
+interface MockEvent {
+  type: string;
+  key?: string;
+  code?: string;
+  defaultPrevented: boolean;
+  stopped: boolean;
+  preventDefault: () => void;
+  stopPropagation: () => void;
+}
+
+function makeEvent(type: string, extra: Partial<Pick<MockEvent, 'key' | 'code'>> = {}): MockEvent {
+  const evt: MockEvent = {
+    type,
+    ...extra,
+    defaultPrevented: false,
+    stopped: false,
+    preventDefault() { evt.defaultPrevented = true; },
+    stopPropagation() { evt.stopped = true; },
+  };
+  return evt;
+}
+
+class MockEl {
+  tagName: string;
+  style: Record<string, string> = {};
+  children: MockEl[] = [];
+  parent: MockEl | null = null;
+  attrs = new Map<string, string>();
+  listeners = new Map<string, Array<(e: MockEvent) => void>>();
+  tabIndex = -1;
+  textContent = '';
+  innerHTML = '';
+
+  constructor(tag: string) {
+    this.tagName = tag.toUpperCase();
+  }
+
+  setAttribute(name: string, value: string): void {
+    this.attrs.set(name, value);
+  }
+
+  getAttribute(name: string): string | null {
+    return this.attrs.get(name) ?? null;
+  }
+
+  appendChild(child: MockEl): MockEl {
+    child.parent = this;
+    this.children.push(child);
+    return child;
+  }
+
+  append(...nodes: MockEl[]): void {
+    for (const n of nodes) this.appendChild(n);
+  }
+
+  prepend(child: MockEl): void {
+    child.parent = this;
+    this.children.unshift(child);
+  }
+
+  replaceChildren(): void {
+    for (const c of this.children) c.parent = null;
+    this.children = [];
+  }
+
+  remove(): void {
+    if (!this.parent) return;
+    const idx = this.parent.children.indexOf(this);
+    if (idx >= 0) this.parent.children.splice(idx, 1);
+    this.parent = null;
+  }
+
+  addEventListener(type: string, fn: (e: MockEvent) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+
+  dispatch(evt: MockEvent): void {
+    for (const fn of this.listeners.get(evt.type) ?? []) fn(evt);
+  }
+}
+
+function withMockDom(fn: (host: MockEl) => void): void {
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const winListeners = new Map<string, Set<(...args: unknown[]) => void>>();
+  (globalThis as unknown as { document: unknown }).document = {
+    createElement: (tag: string) => new MockEl(tag),
+  };
+  (globalThis as unknown as { window: unknown }).window = {
+    addEventListener: (type: string, cb: (...args: unknown[]) => void) => {
+      const s = winListeners.get(type) ?? new Set();
+      s.add(cb);
+      winListeners.set(type, s);
+    },
+    removeEventListener: (type: string, cb: (...args: unknown[]) => void) => {
+      winListeners.get(type)?.delete(cb);
+    },
+  };
+  try {
+    fn(new MockEl('div'));
+  } finally {
+    (globalThis as unknown as { document: unknown }).document = prevDoc;
+    (globalThis as unknown as { window: unknown }).window = prevWin;
+  }
+}
 
 test('anchorStyle br uses right/bottom', () => {
   const s = anchorStyle(base({ anchor: 'br', x: 90, y: 80 }));
@@ -51,4 +159,79 @@ test('hotkeyOf reads the physical key, so AZERTY W (KeyW, typed as z) binds W', 
   assert.equal(hotkeyOf('Numpad3'), null);
   assert.equal(hotkeyOf('ShiftLeft'), null);
   assert.equal(hotkeyOf(''), null);
+});
+
+test('GameGuiLayer grid toggles pointerEvents with cell count and stops wheel propagation', () => {
+  withMockDom((host) => {
+    const clicks: Array<[string, string | undefined]> = [];
+    const layer = new GameGuiLayer(
+      host as unknown as HTMLElement,
+      [base({ id: 'inv', name: 'Inventory', kind: 'grid', gridCols: 4, cellW: 48, cellH: 48 })],
+      (name, itemId) => clicks.push([name, itemId]),
+    );
+
+    const gridEl = host.children[0];
+    assert.ok(gridEl, 'grid element mounted');
+    assert.notEqual(gridEl.style.pointerEvents, 'auto', 'empty grid does not block pointer events');
+
+    const wheelEvt = makeEvent('wheel');
+    gridEl.dispatch(wheelEvt);
+    assert.equal(wheelEvt.stopped, true, 'wheel event stops propagation so 3D camera does not zoom');
+
+    layer.applyOp({ t: 'gridAdd', n: 'Inventory', id: 'sword', icon: '', text: 'Sword' });
+    assert.equal(gridEl.style.pointerEvents, 'auto', 'non-empty grid enables pointerEvents');
+
+    const inner = gridEl.children[0];
+    const cellEl = inner.children[0];
+    assert.equal(cellEl.getAttribute('role'), 'button', 'grid cell has role="button"');
+    assert.equal(cellEl.tabIndex, 0, 'grid cell is keyboard focusable');
+
+    const spaceEvt = makeEvent('keydown', { key: ' ' });
+    cellEl.dispatch(spaceEvt);
+    assert.equal(spaceEvt.defaultPrevented, true, 'Space prevents default');
+    assert.equal(spaceEvt.stopped, true, 'Space stops propagation');
+    assert.deepEqual(clicks, [['Inventory', 'sword']], 'Space activates grid cell');
+
+    layer.applyOp({ t: 'gridRemove', n: 'Inventory', id: 'sword' });
+    assert.equal(gridEl.style.pointerEvents, '', 'removing last item clears pointerEvents');
+
+    layer.applyOp({ t: 'gridAdd', n: 'Inventory', id: 'shield', icon: '', text: 'Shield' });
+    assert.equal(gridEl.style.pointerEvents, 'auto');
+    layer.applyOp({ t: 'gridClear', n: 'Inventory' });
+    assert.equal(gridEl.style.pointerEvents, '', 'gridClear clears pointerEvents');
+
+    layer.destroy();
+  });
+});
+
+test('GameGuiLayer buttons expose role="button", tabIndex=0, and activate on Enter/Space', () => {
+  withMockDom((host) => {
+    const clicks: Array<[string, string | undefined]> = [];
+    const layer = new GameGuiLayer(
+      host as unknown as HTMLElement,
+      [base({ id: 'btn1', name: 'ShopBtn', kind: 'button', text: 'Shop' })],
+      (name, itemId) => clicks.push([name, itemId]),
+    );
+
+    const btnEl = host.children[0];
+    assert.equal(btnEl.getAttribute('role'), 'button');
+    assert.equal(btnEl.tabIndex, 0);
+
+    const enterEvt = makeEvent('keydown', { key: 'Enter' });
+    btnEl.dispatch(enterEvt);
+    assert.equal(enterEvt.defaultPrevented, true);
+    assert.equal(enterEvt.stopped, true);
+
+    const spaceEvt = makeEvent('keydown', { key: ' ' });
+    btnEl.dispatch(spaceEvt);
+    assert.equal(spaceEvt.defaultPrevented, true);
+    assert.equal(spaceEvt.stopped, true);
+
+    const otherEvt = makeEvent('keydown', { key: 'a' });
+    btnEl.dispatch(otherEvt);
+    assert.equal(otherEvt.defaultPrevented, false);
+
+    assert.deepEqual(clicks, [['ShopBtn', undefined], ['ShopBtn', undefined]]);
+    layer.destroy();
+  });
 });

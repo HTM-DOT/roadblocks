@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { GAME_ICON_NAMES, GAME_ICON_CATEGORIES, gameIconSvg, isGameIcon } from './gameIcons';
+import { STUDIO_ICONS } from './studioIcons';
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const cssPath = resolve(__dirname, '../index.css');
 
 const UI_ICON_NAMES = [
   'menu', 'search', 'bell', 'mail', 'thumbUp', 'thumbDown', 'flame', 'party',
@@ -53,4 +60,38 @@ test('every icon has unique ids, resolvable url refs and a gloss', () => {
     }
     assert.match(svg, /<linearGradient[^>]*><stop offset="0" stop-color="#fff" stop-opacity="\.95"\/>/, `${n} has no gloss`);
   }
+});
+
+test('STUDIO_ICONS SVGs include focusable="false" and class="rb-icon"', () => {
+  const entries = Object.entries(STUDIO_ICONS);
+  assert.ok(entries.length > 0, 'STUDIO_ICONS should not be empty');
+  for (const [name, svg] of entries) {
+    assert.ok(svg.includes('focusable="false"'), `STUDIO_ICONS.${name} missing focusable="false"`);
+    assert.ok(svg.includes('class="rb-icon"'), `STUDIO_ICONS.${name} missing class="rb-icon"`);
+  }
+});
+
+test('src/index.css satisfies Task 1 design system, cascade, contrast, and accessibility invariants', () => {
+  const css = readFileSync(cssPath, 'utf8');
+
+  assert.match(css, /\.aero-chip\.hidden\s*\{\s*display:\s*none;\s*\}/, 'missing .aero-chip.hidden');
+  assert.match(css, /\.rb-dot\s*\{/, 'missing .rb-dot');
+  assert.match(css, /\.rb-dot-hollow\s*\{/, 'missing .rb-dot-hollow');
+  assert.match(css, /\.rbx-toast\s*\{[^}]*z-index:\s*80;/, '.rbx-toast must have z-index: 80');
+  assert.match(css, /:focus-visible/, 'missing :focus-visible rules');
+  assert.match(css, /\.rbx-topbar-offline[^{]*:focus-visible/, 'missing .rbx-topbar-offline :focus-visible rule');
+  assert.match(css, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.rbx-shimmer/, 'prefers-reduced-motion must cover .rbx-shimmer');
+
+  const baseAeroBtnIdx = css.indexOf('.aero-btn {');
+  const narrowMediaIdx = css.indexOf('@media (max-width: 1279px)');
+  assert.ok(baseAeroBtnIdx !== -1, 'missing base .aero-btn { rule');
+  assert.ok(narrowMediaIdx !== -1, 'missing @media (max-width: 1279px) rule');
+  assert.ok(narrowMediaIdx > baseAeroBtnIdx, '@media (max-width: 1279px) must appear AFTER base .aero-btn { rule');
+
+  assert.ok(css.includes('#st-tools-host'), 'missing #st-tools-host');
+  assert.ok(css.includes('#st-gui-host'), 'missing #st-gui-host');
+  assert.ok(css.includes('#st-sfx-host'), 'missing #st-sfx-host');
+
+  assert.ok(!css.includes('.classic-bevel'), 'dead .classic-bevel selector must be removed');
+  assert.ok(!css.includes('.classic-btn-green'), 'dead .classic-btn-green selector must be removed');
 });

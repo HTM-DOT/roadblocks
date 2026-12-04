@@ -145,7 +145,7 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
             ? `<div class="rbx-subpanel p-4 text-center text-xs text-[#556375]">No custom T-Shirts yet. Click <strong>+ Create 16×16 T-Shirt</strong> above to design one.</div>`
             : `<div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 ${myTShirts.map((t) => `
-                  <div class="rbx-subpanel p-3 flex flex-col items-center gap-2 cursor-pointer hover:border-[#196ec7]" data-open-tsh="${esc(t.id)}">
+                  <div role="button" tabindex="0" class="rbx-subpanel p-3 flex flex-col items-center gap-2 cursor-pointer hover:border-[#196ec7]" data-open-tsh="${esc(t.id)}">
                     <canvas data-px-preview="${esc(t.id)}" width="64" height="64" class="w-16 h-16 border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas>
                     <div class="text-xs font-extrabold text-[#16202c] truncate w-full text-center">${esc(t.name)}</div>
                     <div class="text-[11px] font-bold text-[#9a6700]">${t.priceTix} Tix · ${t.sales} sales</div>
@@ -196,7 +196,14 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
     });
   });
   container.querySelectorAll<HTMLElement>('[data-open-tsh]').forEach((el) => {
-    el.addEventListener('click', () => cb.onOpenCatalogItem(`custom-tshirt:${el.dataset.openTsh}`));
+    const openItem = () => cb.onOpenCatalogItem(`custom-tshirt:${el.dataset.openTsh}`);
+    el.addEventListener('click', openItem);
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        openItem();
+      }
+    });
   });
   container.querySelectorAll<HTMLCanvasElement>('canvas[data-px-preview]').forEach((c) => {
     const item = myTShirts.find((x) => x.id === c.dataset.pxPreview);
@@ -235,7 +242,7 @@ const TOOL_UI: Record<StudioTool, { label: string; tip: string; hint: string }> 
 
 /** Aero ribbon button: icon first (the global language), short label second, shortcut badge in the corner. */
 function aeroBtn(attrs: string, icon: string, label: string, tip: string, kbd = '', extra = ''): string {
-  return `<button ${attrs} type="button" class="aero-btn ${extra}" title="${esc(tip)}${kbd ? ` (${kbd})` : ''}">${kbd.length === 1 ? `<kbd>${kbd}</kbd>` : ''}${STUDIO_ICONS[icon]}<span>${esc(label)}</span></button>`;
+  return `<button ${attrs} type="button" class="aero-btn ${extra}" aria-label="${esc(label)}" title="${esc(tip)}${kbd ? ` (${kbd})` : ''}">${kbd.length === 1 ? `<kbd>${kbd}</kbd>` : ''}${STUDIO_ICONS[icon]}<span>${esc(label)}</span></button>`;
 }
 
 export interface StudioMountHandle {
@@ -295,7 +302,7 @@ export function mountBloxStudioView(
           </div>
           <div class="aero-group items-center gap-2" data-cap="World">
             <label class="flex flex-col items-center gap-0.5 text-rb-sm font-bold text-[#1d3554]" title="Grid snap for placing, moving and scaling">
-              <span class="flex items-center gap-1"><span class="w-[18px] h-[18px] [&>svg]:w-full [&>svg]:h-full">${STUDIO_ICONS.snap}</span>
+              <span class="flex items-center gap-1"><span class="inline-flex items-center justify-center w-[18px] h-[18px] [&>svg]:w-full [&>svg]:h-full">${STUDIO_ICONS.snap}</span>
                 <select id="st-snap" class="aero-select">
                   <option value="0.5">0.5</option>
                   <option value="1" selected>1</option>
@@ -305,7 +312,7 @@ export function mountBloxStudioView(
               Snap
             </label>
             <label class="flex flex-col items-center gap-0.5 text-rb-sm font-bold text-[#1d3554]" title="Camera view preset">
-              <span class="flex items-center gap-1"><span class="w-[18px] h-[18px] [&>svg]:w-full [&>svg]:h-full">${STUDIO_ICONS.camera}</span>
+              <span class="flex items-center gap-1"><span class="inline-flex items-center justify-center w-[18px] h-[18px] [&>svg]:w-full [&>svg]:h-full">${STUDIO_ICONS.camera}</span>
                 <select id="st-cam-preset" class="aero-select">
                   <option value="">View…</option>
                   <option value="iso">Isometric</option>
@@ -317,7 +324,7 @@ export function mountBloxStudioView(
               Camera
             </label>
             <label class="flex flex-col items-center gap-0.5 text-rb-sm font-bold text-[#1d3554]" title="Start from a template (replaces the world; Ctrl+Z to undo)">
-              <span class="flex items-center gap-1"><span class="w-[18px] h-[18px] [&>svg]:w-full [&>svg]:h-full">${STUDIO_ICONS.template}</span>
+              <span class="flex items-center gap-1"><span class="inline-flex items-center justify-center w-[18px] h-[18px] [&>svg]:w-full [&>svg]:h-full">${STUDIO_ICONS.template}</span>
                 <select id="st-tpl" class="aero-select">
                   <option value="">Pick…</option>
                   <option value="baseplate">Baseplate</option>
@@ -360,7 +367,7 @@ export function mountBloxStudioView(
             <div class="font-extrabold text-[#16202c] mb-1.5">BrickColor</div>
             <div class="grid grid-cols-6 lg:grid-cols-4 gap-1">
               ${BRICK_PALETTE.map((sw) => `
-                <button data-scol="${sw.id}" type="button" title="${esc(sw.name)}" style="background:${sw.hex}"
+                <button data-scol="${sw.id}" type="button" aria-label="${esc(sw.name)}" title="${esc(sw.name)}" style="background:${sw.hex}"
                   class="h-6 rounded-xs border cursor-pointer ${sw.id === 3 ? 'border-2 border-black ring-1 ring-[#196ec7]' : 'border-black/30'}"></button>
               `).join('')}
             </div>
@@ -373,7 +380,7 @@ export function mountBloxStudioView(
             <span class="flex items-center gap-2 min-w-0"><span id="st-drag" class="aero-chip hidden"></span><span id="st-hint" class="line-clamp-2 leading-snug"></span></span>
             <span class="flex items-center gap-2 shrink-0">
               <span id="st-count" class="font-mono font-bold text-[#ffdf33] whitespace-nowrap">0 / 12,000 bricks</span>
-              <button id="st-keys-btn" type="button" title="Keyboard & mouse shortcuts" class="w-6 h-6 rounded border border-white/25 bg-white/10 hover:bg-white/25 cursor-pointer [&>svg]:w-full [&>svg]:h-full p-0.5">${STUDIO_ICONS.keys}</button>
+              <button id="st-keys-btn" type="button" aria-label="Keyboard and mouse shortcuts" title="Keyboard & mouse shortcuts" class="inline-flex items-center justify-center w-6 h-6 rounded border border-white/25 bg-white/10 hover:bg-white/25 cursor-pointer [&>svg]:w-full [&>svg]:h-full p-0.5">${STUDIO_ICONS.keys}</button>
             </span>
           </div>
           <div class="relative flex-1 min-h-[500px] lg:min-h-0 bg-[#6eb2ee]">
@@ -402,11 +409,11 @@ export function mountBloxStudioView(
           </div>
           <!-- Studio Command Bar -->
           <div class="bg-[#132236] border-t border-[#2d486b] px-2.5 py-1.5 text-[11px] text-white space-y-1 shrink-0">
-            <div class="flex items-center gap-1.5">
+            <div class="flex flex-wrap items-center gap-1.5">
               <span class="font-mono font-extrabold text-[#ffdf33] select-none" title="Studio Command Bar (Ctrl+K or /)">&gt;_</span>
               <input id="st-cmd-input" type="text" autocomplete="off" spellcheck="false"
                 placeholder="Command (Ctrl+K): drop · mirror x · align miny · stack 4 y · select tag door · mat neon · help"
-                class="flex-1 min-w-0 bg-[#0b1523] border border-[#34547d] rounded px-2 py-1 text-[11px] font-mono text-white placeholder-[#7f9bc0] focus:outline-none focus:border-[#4fa3ff]" />
+                class="flex-1 min-w-[140px] bg-[#0b1523] border border-[#34547d] rounded px-2 py-1 text-[11px] font-mono text-white placeholder-[#7f9bc0] focus:outline-none focus:border-[#4fa3ff]" />
               <button id="st-cmd-run" type="button" class="rbx-btn-blue px-2.5 py-1 rounded text-[11px] font-bold">Run</button>
               <button data-qcmd="drop" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#cfe4ff] cursor-pointer" title="Drop selection to ground">Drop</button>
               <button data-qcmd="mirror x" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#cfe4ff] cursor-pointer" title="Mirror X">Mirror</button>
@@ -513,13 +520,13 @@ export function mountBloxStudioView(
             <div class="space-y-1.5">
               <label class="flex items-center gap-1.5 text-xs font-bold text-[#354354] cursor-pointer">
                 <input id="st-persistent-world" type="checkbox" ${persistentWorld ? 'checked' : ''} />
-                <span title="Shared world state saved on the server and kept between sessions">Mundo Persistente (Online)</span>
+                <span title="Shared world state saved on the server and kept between sessions">Persistent World (Online)</span>
               </label>
-              ${existingPlace?.persistentWorld === true && !isOffline ? `<button id="st-reset-world" type="button" class="rbx-btn-red w-full py-1 rounded text-[11px]">Resetar Mundo</button>` : ''}
+              ${existingPlace?.persistentWorld === true && !isOffline ? `<button id="st-reset-world" type="button" class="rbx-btn-red w-full py-1 rounded text-[11px]">Reset World</button>` : ''}
             </div>
             <div id="st-thumb-preview" class="${thumbDataUrl ? '' : 'hidden'}">
               <div class="text-[11px] font-bold text-[#1c822f] mb-1">Captured 3D Thumbnail:</div>
-              <img id="st-thumb-img" src="${esc(thumbDataUrl)}" class="w-full aspect-video object-cover rounded-xs border border-[#aeb7c4]" />
+              <img id="st-thumb-img" src="${esc(thumbDataUrl)}" alt="Captured 3D place thumbnail" class="w-full aspect-video object-cover rounded-xs border border-[#aeb7c4]" />
             </div>
           </div>
         </aside>
@@ -1011,7 +1018,7 @@ export function mountBloxStudioView(
     persistentWorld = (container.querySelector('#st-persistent-world') as HTMLInputElement | null)?.checked ?? persistentWorld;
     tools = Array.from(container.querySelectorAll<HTMLInputElement>('input[data-sttool]:checked'))
       .map((el) => Number(el.dataset.sttool))
-      .slice(0, 5);
+      .slice(0, 3);
   };
 
   const getDraftPlace = (): PublishedPlaceRecord => {
@@ -1290,10 +1297,10 @@ export function mountBloxStudioView(
   });
   container.querySelector('#st-reset-world')?.addEventListener('click', async () => {
     if (!existingPlace) return;
-    if (!(await rbConfirm('Resetar Mundo', `Apagar todo o estado salvo do mundo de "${existingPlace.title}"? Esta ação não pode ser desfeita.`, 'Resetar', true))) return;
+    if (!(await rbConfirm('Reset World', `Erase all saved world state for "${existingPlace.title}"? This action cannot be undone.`, 'Reset', true))) return;
     try {
       await platformApi.resetPlaceWorld(existingPlace.id);
-      cb.onToast('Mundo resetado com sucesso.');
+      cb.onToast('World reset successfully.');
     } catch (err) {
       cb.onToast((err as Error).message);
     }
@@ -1377,13 +1384,13 @@ export function mountTShirtMakerView(
         </div>
 
         <div class="flex flex-col sm:flex-row gap-4 items-start">
-          <canvas id="tm-grid" width="320" height="320" class="w-[320px] h-[320px] border-2 border-[#134a8a] bg-white cursor-crosshair shrink-0" style="image-rendering:pixelated"></canvas>
+          <canvas id="tm-grid" width="320" height="320" class="w-full max-w-[320px] aspect-square touch-none border-2 border-[#134a8a] bg-white cursor-crosshair shrink-0" style="image-rendering:pixelated"></canvas>
           <div class="space-y-2.5 flex-1">
             <div class="text-xs font-extrabold text-[#16202c]">Palette (Click to Paint)</div>
             <div class="grid grid-cols-5 gap-1.5">
-              <button data-tcol="0" type="button" title="Eraser (Transparent)" class="h-8 rounded-xs border-2 border-black/40 bg-white text-rb-sm font-bold text-[#c4281c] cursor-pointer">CLR</button>
+              <button data-tcol="0" type="button" aria-label="Eraser (Transparent)" title="Eraser (Transparent)" class="h-8 rounded-xs border-2 border-black/40 bg-white text-rb-sm font-bold text-[#c4281c] cursor-pointer">CLR</button>
               ${BRICK_PALETTE.map((sw) => `
-                <button data-tcol="${sw.id + 1}" type="button" title="${esc(sw.name)}" style="background:${sw.hex}"
+                <button data-tcol="${sw.id + 1}" type="button" aria-label="${esc(sw.name)}" title="${esc(sw.name)}" style="background:${sw.hex}"
                   class="h-8 rounded-xs border cursor-pointer ${sw.id + 1 === activeColor ? 'border-2 border-black ring-2 ring-[#196ec7]' : 'border-black/25'}"></button>
               `).join('')}
             </div>
@@ -1433,7 +1440,7 @@ export function mountTShirtMakerView(
   };
   redrawGrid();
 
-  const paintAt = (e: MouseEvent) => {
+  const paintAt = (e: PointerEvent) => {
     const rect = grid.getBoundingClientRect();
     const c = Math.floor(((e.clientX - rect.left) / rect.width) * 16);
     const r = Math.floor(((e.clientY - rect.top) / rect.height) * 16);
@@ -1442,9 +1449,27 @@ export function mountTShirtMakerView(
       redrawGrid();
     }
   };
-  grid.addEventListener('mousedown', (e) => { painting = true; paintAt(e); });
-  grid.addEventListener('mousemove', (e) => { if (painting) paintAt(e); });
-  window.addEventListener('mouseup', () => { painting = false; });
+  const onPointerDown = (e: PointerEvent) => {
+    painting = true;
+    try {
+      grid.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events without an active pointer
+    }
+    paintAt(e);
+  };
+  const onPointerMove = (e: PointerEvent) => {
+    if (painting) paintAt(e);
+  };
+  const onPointerUp = () => {
+    painting = false;
+  };
+  grid.addEventListener('pointerdown', onPointerDown);
+  grid.addEventListener('pointermove', onPointerMove);
+  grid.addEventListener('pointerup', onPointerUp);
+  grid.addEventListener('pointercancel', onPointerUp);
+  window.addEventListener('pointerup', onPointerUp);
+  window.addEventListener('pointercancel', onPointerUp);
 
   container.querySelectorAll<HTMLButtonElement>('[data-tcol]').forEach((b) => {
     b.addEventListener('click', () => {
@@ -1476,7 +1501,15 @@ export function mountTShirtMakerView(
   });
 
   return {
-    dispose: () => vp.dispose(),
+    dispose: () => {
+      grid.removeEventListener('pointerdown', onPointerDown);
+      grid.removeEventListener('pointermove', onPointerMove);
+      grid.removeEventListener('pointerup', onPointerUp);
+      grid.removeEventListener('pointercancel', onPointerUp);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+      vp.dispose();
+    },
     setPixels: (px: number[]) => {
       for (let i = 0; i < 256; i++) pixels[i] = px[i] || 0;
       redrawGrid();

@@ -29,6 +29,7 @@ export class AvatarViewport {
   private pitch = 0.14;
   private autoSpin = true;
   private dragging = false;
+  private activePointerId: number | null = null;
   private lastX = 0;
   private lastY = 0;
   private pose: AvatarPose = 'idle';
@@ -85,21 +86,29 @@ export class AvatarViewport {
   }
 
   private bindEvents(): void {
-    this.canvas.addEventListener('mousedown', this.onDown);
-    window.addEventListener('mousemove', this.onMove);
-    window.addEventListener('mouseup', this.onUp);
+    this.canvas.style.touchAction = 'none';
+    this.canvas.addEventListener('pointerdown', this.onDown);
+    this.canvas.addEventListener('pointermove', this.onMove);
+    this.canvas.addEventListener('pointerup', this.onUp);
+    this.canvas.addEventListener('pointercancel', this.onUp);
     window.addEventListener('resize', this.onResize);
   }
 
-  private onDown = (e: MouseEvent): void => {
+  private onDown = (e: PointerEvent): void => {
     this.dragging = true;
+    this.activePointerId = e.pointerId;
     this.autoSpin = false;
     this.lastX = e.clientX;
     this.lastY = e.clientY;
+    try {
+      this.canvas.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic events without an active pointer
+    }
   };
 
-  private onMove = (e: MouseEvent): void => {
-    if (!this.dragging) return;
+  private onMove = (e: PointerEvent): void => {
+    if (!this.dragging || (this.activePointerId !== null && e.pointerId !== this.activePointerId)) return;
     const dx = e.clientX - this.lastX;
     const dy = e.clientY - this.lastY;
     this.lastX = e.clientX;
@@ -108,8 +117,17 @@ export class AvatarViewport {
     this.pitch = clamp(this.pitch + dy * 0.008, -0.35, 0.72);
   };
 
-  private onUp = (): void => {
+  private onUp = (e: PointerEvent): void => {
+    if (this.activePointerId !== null && e.pointerId !== this.activePointerId) return;
     this.dragging = false;
+    this.activePointerId = null;
+    try {
+      if (this.canvas.hasPointerCapture(e.pointerId)) {
+        this.canvas.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore if pointer capture already released
+    }
   };
 
   private onResize = (): void => {
@@ -193,9 +211,10 @@ export class AvatarViewport {
   public dispose(): void {
     this.disposed = true;
     cancelAnimationFrame(this.rafId);
-    this.canvas.removeEventListener('mousedown', this.onDown);
-    window.removeEventListener('mousemove', this.onMove);
-    window.removeEventListener('mouseup', this.onUp);
+    this.canvas.removeEventListener('pointerdown', this.onDown);
+    this.canvas.removeEventListener('pointermove', this.onMove);
+    this.canvas.removeEventListener('pointerup', this.onUp);
+    this.canvas.removeEventListener('pointercancel', this.onUp);
     window.removeEventListener('resize', this.onResize);
     this.renderer?.dispose();
     this.renderer = null;

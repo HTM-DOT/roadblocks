@@ -21,7 +21,7 @@ ${grad('aeN', '#e7c8a0', '#a8743f', '#6b4520')}
 <linearGradient id="aeGl" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".9"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></linearGradient>
 </defs></svg>`;
 
-const svg = (body: string) => `<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">${body}</svg>`;
+const svg = (body: string) => `<svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg" class="rb-icon" aria-hidden="true" focusable="false">${body}</svg>`;
 
 /** Isometric block: top/left/right fills, height h, optional studs on top. */
 function iso(top: string, left: string, right: string, h = 8, y0 = 4, studs = false): string {

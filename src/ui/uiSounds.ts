@@ -1,14 +1,16 @@
 // Toy UI sounds for the portal, dialogs and the in-game HUD.
 import { getSoundEngine } from '../engine/audio';
 
-const CLICKABLE = 'button, [role="button"], .rb-chip, a[href]';
+const CLICKABLE = 'button, [role="button"], .rb-chip, a[href], summary';
 const installed = new WeakSet<HTMLElement>();
 
 /** One delegated click sound per root; add data-no-click-sound to opt an element out (it plays its own cue). */
 export function installUiSounds(root: HTMLElement): void {
   if (installed.has(root)) return;
   installed.add(root);
-  root.addEventListener('pointerdown', () => getSoundEngine().unlock(), { capture: true });
+  const unlock = () => getSoundEngine().unlock();
+  root.addEventListener('pointerdown', unlock, { capture: true });
+  root.addEventListener('keydown', unlock, { once: true, capture: true });
   root.addEventListener('click', (e) => {
     const el = (e.target as Element | null)?.closest?.(CLICKABLE);
     if (!el || el.closest('[data-no-click-sound]')) return;
