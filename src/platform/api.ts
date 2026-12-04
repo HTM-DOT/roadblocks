@@ -169,6 +169,8 @@ export class PlatformClient {
   private ws: WebSocket | null = null;
   private reconnectTimer = 0;
   private wsHeartbeatTimer = 0;
+  // Friends/presence are re-fetched on a timer: presence_list events can be missed (WS drop, hidden tab).
+  private socialPollTimer = 0;
   private activeRoomSession: { serverId: string; sessionToken: string } | null = null;
   private listeners = new Set<Listener>();
   private binaryHandler: BinaryHandler | null = null;
@@ -539,6 +541,8 @@ export class PlatformClient {
         this.wsHeartbeatTimer = window.setInterval(() => {
           this.sendWsJson({ type: 'ping', ts: Date.now() });
         }, 10_000);
+        window.clearInterval(this.socialPollTimer);
+        this.socialPollTimer = window.setInterval(() => { void this.refreshSocial(); }, 20_000);
       };
       ws.onmessage = (ev) => {
         if (ev.data instanceof ArrayBuffer) {
@@ -552,6 +556,7 @@ export class PlatformClient {
         try {
           const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
           if (msg.type === 'auth_ok') {
+            void this.refreshSocial();
             // Rejoin ONLY after server confirms auth so player rejoins authenticated (not as guest!)
             if (this.activeRoomSession) {
               this.sendWsJson({
@@ -592,6 +597,8 @@ export class PlatformClient {
         this.ws = null;
         window.clearInterval(this.wsHeartbeatTimer);
         this.wsHeartbeatTimer = 0;
+        window.clearInterval(this.socialPollTimer);
+        this.socialPollTimer = 0;
         if (this.activeRoomSession) {
           this.roomEventHandler?.({ type: 'ws_disconnected' });
         }
@@ -612,6 +619,8 @@ export class PlatformClient {
     this.reconnectTimer = 0;
     window.clearInterval(this.wsHeartbeatTimer);
     this.wsHeartbeatTimer = 0;
+    window.clearInterval(this.socialPollTimer);
+    this.socialPollTimer = 0;
     if (this.ws) {
       try { this.ws.onclose = null; this.ws.close(); } catch { /* ignore */ }
       this.ws = null;
