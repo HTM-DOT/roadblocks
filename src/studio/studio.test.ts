@@ -728,6 +728,18 @@ test('RPG_HUD_GUI survives sanitizeGui unchanged', () => {
     if (e.icon !== undefined) assert.ok(isGameIcon(e.icon), `${e.name} has unknown icon ${e.icon}`);
     if (e.key !== undefined) assert.equal(hotkeyError(e.key), null, `${e.name} has bad key ${e.key}`);
   }
+  const byName = new Map(RPG_HUD_GUI.map((e) => [e.name, e]));
+  for (const name of ['AbilityBar', 'CoinFrame', 'InventoryPanel']) {
+    assert.equal(byName.get(name)?.style, 'classic-navy', `${name} must use classic-navy`);
+  }
+  for (const name of ['AbilityZ', 'AbilityX', 'AbilityC']) {
+    assert.equal(byName.get(name)?.style, 'classic-btn', `${name} must use classic-btn`);
+  }
+  assert.equal(byName.get('BagButton')?.style, 'classic-btn-amber', 'BagButton must use classic-btn-amber');
+  for (const name of ['CooldownZ', 'CooldownX', 'CooldownC']) {
+    assert.equal(byName.get(name)?.style, 'classic-bar', `${name} must use classic-bar`);
+  }
+  assert.equal(byName.get('Slot')?.style, 'classic-pill', 'Slot must use classic-pill');
 });
 
 test('RPG_HUD_GUI root boxes keep clear of the platform top bar and tool hotbar', () => {
@@ -762,7 +774,15 @@ test('GuiEditor buildGuiPreset creates sanitized, non-colliding Roadblocks-style
     const added = buildGuiPreset(all, kind);
     assert.ok(added.length >= 1, `${kind} produces elements`);
     assert.ok(added.some((e) => e.style && e.style !== 'flat'), `${kind} uses native Roadblocks style`);
-    for (const e of added) if (e.icon !== undefined) assert.ok(isGameIcon(e.icon), `${kind} icon ${e.icon} must be valid`);
+    for (const e of added) {
+      if (e.icon !== undefined) assert.ok(isGameIcon(e.icon), `${kind} icon ${e.icon} must be valid`);
+      if (e.kind === 'text' && e.style === 'classic-pill') {
+        assert.equal(e.oh, 28, `${kind} text pill ${e.name} must use oh: 28`);
+      }
+      if ((e.name.startsWith('PanelTitle') || e.name.startsWith('InfoTitle')) && e.text) {
+        assert.notEqual(e.text, e.text.toUpperCase(), `${kind} title "${e.text}" must not be ALL-CAPS`);
+      }
+    }
     const merged = sanitizeGui([...all, ...added]);
     assert.equal(merged.length, all.length + added.length, `${kind} has unique ids/names and valid depth`);
     all = merged;
@@ -781,7 +801,8 @@ test('all 6 official places customGui use native Roadblocks classic-navy style a
     'spleef.json': ['SpleefBar', 'SpleefAlive', 'SpleefTimer'],
   };
   for (const [file, reqNames] of Object.entries(expected)) {
-    const rawJson = JSON.parse(fs.readFileSync(path.join('src/platform/officialPlaces', file), 'utf8'));
+    const rawText = fs.readFileSync(path.join('src/platform/officialPlaces', file), 'utf8');
+    const rawJson = JSON.parse(rawText);
     const clean = sanitizeGui(rawJson.customGui);
     assert.equal(clean.length, rawJson.customGui.length, `${file} customGui must pass sanitizeGui without drops`);
     const root = clean.find((e) => e.parent === undefined);
@@ -790,5 +811,13 @@ test('all 6 official places customGui use native Roadblocks classic-navy style a
     const names = new Set(clean.map((e) => e.name));
     for (const n of reqNames) assert.ok(names.has(n), `${file} missing script-referenced element ${n}`);
     for (const e of rawJson.customGui) if (e.icon !== undefined) assert.ok(isGameIcon(e.icon), `${file} icon ${e.icon} must be valid`);
+    for (const e of clean) {
+      if (e.kind === 'text' && e.style === 'classic-pill') {
+        assert.ok(e.oh >= 28, `${file} text status pill ${e.name} must have oh >= 28 (got ${e.oh})`);
+      }
+    }
+    if (file === 'doomspire.json') {
+      assert.equal(rawText.toLowerCase().includes('#475569'), false, 'doomspire.json must not use low-contrast #475569');
+    }
   }
 });

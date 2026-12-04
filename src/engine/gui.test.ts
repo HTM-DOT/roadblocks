@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { GUI_ALL, GUI_LIMITS, GuiState, RESERVED_HOTKEYS, sanitizeGui, type GuiOp } from './gui';
+import { GUI_ALL, GUI_LIMITS, GUI_PALETTE, GUI_PILL_HEIGHT, GuiState, RESERVED_HOTKEYS, sanitizeGui, type GuiOp } from './gui';
 import { renameElement } from '../studio/guiEditor';
 
 const base = (o: Record<string, unknown> = {}) => ({
@@ -493,4 +493,20 @@ test('sanitizeGui validates optional style, auto-layout, textAlign, and wrap fie
   assert.equal('style' in plain, false, 'omitted style must not add key');
   assert.equal('layout' in plain, false, 'omitted layout must not add key');
   assert.equal('wrap' in plain, false, 'omitted wrap must not add key');
+});
+
+test('sanitizeGui accepts all semantic classic-btn variants and GUI_PALETTE exports valid hex tokens', () => {
+  const variants = ['classic-btn-green', 'classic-btn-red', 'classic-btn-amber', 'classic-btn-grey'] as const;
+  const out = sanitizeGui(
+    variants.map((style, i) => base({ id: `btn-${i}`, name: `Btn${i}`, kind: 'button', style })),
+  );
+  assert.equal(out.length, variants.length);
+  for (let i = 0; i < variants.length; i++) {
+    assert.equal(out[i].style, variants[i]);
+  }
+  assert.equal(GUI_PILL_HEIGHT, 28);
+  assert.ok(GUI_PALETTE.length > 0);
+  for (const hex of GUI_PALETTE) {
+    assert.match(hex, /^#[0-9a-f]{6}$/i, `invalid palette hex: ${hex}`);
+  }
 });

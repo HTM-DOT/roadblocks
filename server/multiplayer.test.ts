@@ -6,8 +6,9 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { WebSocket } from 'ws';
 import { RoadblocksRepository } from './db';
-import { packBricks, type PublishedPlaceRecord } from './types';
+import { packBricks, unpackBricks, type PublishedPlaceRecord } from './types';
 import { WsRoomHub, type BusAdapter, type SharedRoom } from './rooms';
+import { getOfficialPlaceRecord } from '../src/platform/officialPlaces';
 import {
   WorldState,
   stepWorld,
@@ -21,7 +22,7 @@ import {
   MAX_PROJECTILES,
   MAX_DEBRIS,
 } from '../src/engine/physics';
-import { loadMap } from '../src/engine/maps';
+import { loadMap, loadCustomPlace } from '../src/engine/maps';
 import {
   NetworkManager,
   PKT_SNAPSHOT,
@@ -53,12 +54,25 @@ interface ConnectedTestClient {
 async function createWsGameClient(url: string, label: string, initialMode = MODE_DOOMSPIRE): Promise<ConnectedTestClient> {
   const world = new WorldState();
   world.botCount = 0;
-  loadMap(world, initialMode);
+  const officialDoomspire = initialMode === MODE_DOOMSPIRE ? getOfficialPlaceRecord('doomspire') : null;
+  if (officialDoomspire) {
+    loadCustomPlace(
+      world,
+      unpackBricks(officialDoomspire.packedBricks),
+      officialDoomspire.tools,
+      officialDoomspire.killPlaneY ?? -28,
+      officialDoomspire.joints,
+      officialDoomspire.customTools
+    );
+  } else {
+    loadMap(world, initialMode);
+  }
 
   const sfxRx: number[] = [];
   const net = new NetworkManager(world, {
     onChat: () => {},
     onRoundSync: (m, d, _w, mapId) => {
+      if (world.standalonePlace) return;
       if (m !== world.mode) loadMap(world, m, d, mapId);
     },
     onStatusChange: () => {},

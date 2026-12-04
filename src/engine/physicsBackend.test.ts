@@ -529,3 +529,63 @@ test('Real-Physics Explosions (Scalability): generic Studio structure collapses 
 
   backend.dispose();
 });
+
+test('Workstream A (P0 #3): RapierPhysicsBackend lazy static collider streaming and sleeping fast-path on large world', async () => {
+  await initRapierPhysics();
+  const w = new WorldState();
+  w.resetPools();
+  const backend = new RapierPhysicsBackend();
+  w.physicsBackend = backend;
+
+  // Build 10,000 static floor tiles spread across 1000x1000 studs + 1 dynamic block at origin
+  for (let i = 0; i < 10000; i++) {
+    const gx = (i % 100) * 10 - 500;
+    const gz = Math.floor(i / 100) * 10 - 500;
+    w.addBrick(gx, -1, gz, 10, 2, 10, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  }
+  const dyn = w.addBrick(0, 3, 0, 2, 2, 2, 0.9, 0.3, 0.2, MAT_STUDDED, BF_SOLID | BF_DYNAMIC);
+  w.rebuildSpatialGrid();
+
+  backend.syncWorld(w);
+  // Only dynamic body + local spatial neighborhood static colliders should be inserted (far fewer than 10,000)
+  const initialBodies = backend.getBodyCount();
+  assert.ok(initialBodies > 1 && initialBodies < 200, `Expected lazy local static colliders (<200), got ${initialBodies}`);
+
+  // Step until the dynamic block lands on the streamed static floor and goes to sleep
+  for (let t = 0; t < 90; t++) backend.step(w, 1 / 30);
+  assert.ok(w.bPosY[dyn] >= 0.8 && w.bPosY[dyn] <= 1.25, `Dynamic block must land accurately on streamed floor (y=${w.bPosY[dyn].toFixed(3)})`);
+  assert.equal(w.bAwake[dyn], 0, 'Settled dynamic block must enter sleep state');
+
+  // Verify sleeping fast-path completes 60 idle ticks well under 5ms total
+  const t0 = performance.now();
+  for (let t = 0; t < 60; t++) backend.step(w, 1 / 30);
+  const elapsedMs = performance.now() - t0;
+  assert.ok(elapsedMs < 15, `Sleeping fast-path 60 ticks should be near-instant (got ${elapsedMs.toFixed(2)} ms)`);
+
+  backend.dispose();
+});
+
+test('P2 regression: updateBrickSize rebuilds Rapier collider so scaled bricks collide at new extents', async () => {
+  await initRapierPhysics();
+  const world = new WorldState();
+  // Floor centered at Y=0 with initial size 20x2x20 (top at Y=1)
+  const floor = world.addBrick(0, 0, 0, 20, 2, 20, 0.5, 0.5, 0.5, 0, BF_SOLID);
+  // Dynamic cube centered at Y=12 with size 2x2x2 (halfY=1)
+  const box = world.addBrick(0, 12, 0, 2, 2, 2, 0.9, 0.2, 0.2, 0, BF_SOLID | BF_DYNAMIC);
+  world.rebuildSpatialGrid();
+  const backend = new RapierPhysicsBackend();
+  world.physicsBackend = backend;
+  backend.syncWorld(world);
+  // Step once to ensure floor static collider is streamed around box
+  backend.step(world, 1 / 30);
+
+  // Now scale floor height from 2 -> 10 (halfY = 5, new top at Y = 5)
+  world.bHalfY[floor] = 5;
+  world.updateBrickInGrid(floor);
+  backend.updateBrickSize(world, floor);
+
+  // Drop box for 90 ticks (3 seconds) — should settle on Y = 5 + 1 = 6.0 (not Y = 2.0!)
+  for (let t = 0; t < 90; t++) backend.step(world, 1 / 30);
+  assert.ok(world.bPosY[box] > 5.5 && world.bPosY[box] < 6.5, `Dynamic box must rest on resized floor top (~6.0), got Y=${world.bPosY[box]}`);
+  backend.dispose();
+});

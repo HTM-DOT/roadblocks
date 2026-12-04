@@ -12,7 +12,7 @@ import {
   type PlaceId,
 } from '../platform/places';
 import { store } from '../platform/store';
-import { getOfficialPlaceRecord } from '../platform/officialPlaces';
+import { loadOfficialPlaceRecord } from '../platform/officialPlaces/lazy';
 import { platformApi } from '../platform/api';
 import { ServerDiscovery, type DiscoveredServer } from '../platform/discovery';
 import {
@@ -20,6 +20,7 @@ import {
   CLASSIC_AVATAR_PRESETS,
   FACE_DEFS,
   HAT_DEFS,
+  defaultAvatar,
   hatPriceLabel,
   formatItemPrice,
   isItemFree,
@@ -27,28 +28,26 @@ import {
   type AvatarConfig,
 } from '../engine/avatar';
 import {
+  AVATAR_PLACEHOLDER_SVG,
+  disposeThumbnailRenderer,
+  getCachedAvatarPortrait,
   getCachedPlaceThumb,
+  hydrateAvatarImages,
   renderPlaceHeroThumbnail,
   renderPlaceThumbnails,
-  renderAvatarPortrait,
   generateBadgeIcon,
   getLastThumbGenMs,
+  type AvatarHydrationSpec,
 } from '../engine/thumbnails';
 import { drawQRToCanvas } from '../engine/qrcode';
 import { AvatarViewport, type AvatarPose } from './avatarViewport';
-import { InPageGameClient, type LaunchRequest, type SessionSummary } from './gameClient';
+import type { InPageGameClient, LaunchRequest, SessionSummary } from './gameClient';
 import {
   renderCatalogBrowseView,
   mountCatalogItemDetailView,
   type CatalogFilterState,
 } from './catalogViews';
-import {
-  renderCreateHubView,
-  mountBloxStudioView,
-  mountTShirtMakerView,
-  type StudioMountHandle,
-} from './studioViews';
-import { renderPeopleDirectoryView, renderUserProfileView } from './socialViews';
+import type { StudioMountHandle } from './studioViews';
 import { renderTradesPageView, openTradeComposerModal } from './tradeViews';
 import {
   renderDailyQuestsCardHtml,
@@ -142,7 +141,14 @@ export class BloxPortalApp {
   private activeClient: InPageGameClient | null = null;
   private joiningCancelled = false;
   private renderSeq = 0;
+  private thumbHydrateSeq = 0;
   private lastRouteKey = '';
+  private cancelTopbarAvatars: (() => void) | null = null;
+  private cancelPageAvatars: (() => void) | null = null;
+  private cancelAvatarTabHydrate: (() => void) | null = null;
+  private gamesSearchTimer = 0;
+  private syncFrameId = 0;
+  private pendingSync = { modeChooser: false, topbar: false, coldBanner: false, page: false };
 
   // DOM containers
   private topbarEl!: HTMLElement;
@@ -153,6 +159,7 @@ export class BloxPortalApp {
   private toastTimer = 0;
 
   private placeGalleries = new Map<string, string[]>();
+  private pendingServerAvatarSpecs = new Map<string, AvatarHydrationSpec>();
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -175,27 +182,23 @@ export class BloxPortalApp {
 
     store.subscribe(() => {
       if (this.activeClient) return;
-      this.renderTopbar();
+      this.scheduleSync({ topbar: true });
     });
 
     this.discovery.subscribe(() => {
       if (this.activeClient) return;
-      this.renderTopbar();
-      if (this.isSearchInputFocused()) return;
-      if (this.page === 'home' || this.page === 'games' || this.page === 'servers' || (this.page === 'game-detail' && this.detailTab === 'servers')) {
-        this.renderPage();
-      }
+      const shouldRenderPage =
+        !this.isSearchInputFocused() &&
+        (this.page === 'home' || this.page === 'games' || this.page === 'servers' || (this.page === 'game-detail' && this.detailTab === 'servers'));
+      this.scheduleSync({ topbar: true, page: shouldRenderPage });
     });
 
     platformApi.subscribe(() => {
       if (this.activeClient) return;
-      this.renderModeChooserIfNeeded();
-      this.renderTopbar();
-      this.renderColdBanner();
-      if (this.isSearchInputFocused()) return;
-      if (this.page === 'home' || this.page === 'games' || this.page === 'servers' || this.page === 'create' || this.page === 'catalog' || this.page === 'trades' || (this.page === 'game-detail' && this.detailTab === 'servers')) {
-        this.renderPage();
-      }
+      const shouldRenderPage =
+        !this.isSearchInputFocused() &&
+        (this.page === 'home' || this.page === 'games' || this.page === 'servers' || this.page === 'create' || this.page === 'catalog' || this.page === 'trades' || (this.page === 'game-detail' && this.detailTab === 'servers'));
+      this.scheduleSync({ modeChooser: true, topbar: true, coldBanner: true, page: shouldRenderPage });
     });
 
     this.exposePlatformAPI();
@@ -203,6 +206,30 @@ export class BloxPortalApp {
     if (platformApi.appMode === 'online') {
       platformApi.connect();
     }
+  }
+
+  private scheduleSync(opts: { modeChooser?: boolean; topbar?: boolean; coldBanner?: boolean; page?: boolean }): void {
+    if (opts.modeChooser) this.pendingSync.modeChooser = true;
+    if (opts.topbar) this.pendingSync.topbar = true;
+    if (opts.coldBanner) this.pendingSync.coldBanner = true;
+    if (opts.page) this.pendingSync.page = true;
+    if (this.syncFrameId !== 0) return;
+    const flush = () => {
+      this.syncFrameId = 0;
+      if (this.activeClient) return;
+      const todo = { ...this.pendingSync };
+      this.pendingSync.modeChooser = false;
+      this.pendingSync.topbar = false;
+      this.pendingSync.coldBanner = false;
+      this.pendingSync.page = false;
+      if (todo.modeChooser) this.renderModeChooserIfNeeded();
+      if (todo.topbar) this.renderTopbar();
+      if (todo.coldBanner) this.renderColdBanner();
+      if (todo.page && !this.isSearchInputFocused()) this.renderPage();
+    };
+    this.syncFrameId = typeof requestAnimationFrame === 'function'
+      ? requestAnimationFrame(flush)
+      : window.setTimeout(flush, 0);
   }
 
   private parseHashRoute(): void {
@@ -342,7 +369,7 @@ export class BloxPortalApp {
                 <div class="bg-gradient-to-b from-[#343d4b] to-[#1d232c] border-t-4 border-[#f59e0b] text-white px-4 py-3">
                   <div class="flex items-center justify-between">
                     <span class="font-extrabold text-base">Offline Sandbox</span>
-                    <span class="px-2 py-0.5 rounded-full bg-[#d97706] text-rb-sm font-extrabold inline-flex items-center gap-1"><span class="rb-dot"></span>LOCAL</span>
+                    <span class="px-2 py-0.5 rounded-full bg-rb-warning text-rb-sm font-extrabold inline-flex items-center gap-1"><span class="rb-dot"></span>LOCAL</span>
                   </div>
                   <div class="text-xs text-amber-200 mt-0.5">Zero Server Required · Local Builds &amp; Bots</div>
                 </div>
@@ -421,7 +448,10 @@ export class BloxPortalApp {
     }
     const user = platformApi.currentUser;
     const uname = platformApi.getActiveUsername();
-    const headshot = renderAvatarPortrait(platformApi.getActiveAvatar(), 'bust', platformApi.getActiveCustomTShirtPixels());
+    const selfAv = platformApi.getActiveAvatar();
+    const selfPx = platformApi.getActiveCustomTShirtPixels();
+    const cachedHeadshot = getCachedAvatarPortrait(selfAv, 'bust', selfPx);
+    const headshot = cachedHeadshot || AVATAR_PLACEHOLDER_SVG;
     const tix = platformApi.getActiveTix();
     const bux = platformApi.getActiveRoadbux();
     const isOffline = platformApi.isOfflineMode();
@@ -440,7 +470,7 @@ export class BloxPortalApp {
         (id === 'create' && (this.page === 'studio' || this.page === 'tshirt-maker')) ||
         (id === 'people' && this.page === 'user-profile');
       return `<button data-nav="${id}" type="button" class="rbx-nav-tab ${active ? 'rbx-nav-tab-active' : ''} relative">
-        ${label}${badge > 0 ? `<span class="ml-1 inline-block px-1.5 py-0.2 rounded-full bg-[#e03a2a] text-white text-rb-sm">${badge}</span>` : ''}
+        ${label}${badge > 0 ? `<span class="ml-1 inline-block px-1.5 py-0.5 rounded-full bg-rb-danger text-white text-rb-sm tabular-nums">${badge}</span>` : ''}
       </button>`;
     };
 
@@ -469,7 +499,7 @@ export class BloxPortalApp {
           <button id="nav-search-toggle" type="button" aria-label="Search" title="Search" class="hidden ${isOffline ? '' : 'xl:inline-flex'} bg-white/15 hover:bg-white/25 border border-white/25 rounded px-1.5 py-1 text-white text-xs cursor-pointer">${uiIcon('search')}</button>
           ${isOffline ? `<div class="relative hidden xl:block ml-1">
             <input id="nav-global-search" type="search" placeholder="Search games"
-              class="w-36 2xl:w-52 bg-black/25 border border-white/25 rounded px-2.5 py-1 text-[11px] text-white placeholder-white/65 outline-none focus:bg-black/40 focus:border-[#7dd3fc]" />
+              class="w-36 2xl:w-52 bg-black/25 border border-white/25 rounded px-2.5 py-1 text-[11px] text-white placeholder-white/65 focus-visible:outline-2 focus-visible:outline-rb-tix focus-visible:outline-offset-1 focus:bg-black/40 focus:border-[#7dd3fc]" />
             <div id="nav-search-results" class="hidden absolute left-0 top-full mt-1 w-72 bg-white text-[#16202c] border-2 ${isOffline ? 'border-[#343d4b]' : 'border-[#134a8a]'} rounded shadow-2xl z-50 max-h-80 overflow-y-auto text-xs"></div>
           </div>` : ''}
         </div>
@@ -482,17 +512,17 @@ export class BloxPortalApp {
                <button id="nav-go-online" type="button" class="js-go-online hidden sm:inline-block rbx-btn-blue px-2.5 py-1 rounded text-[11px]">Go Online</button>`
             : `<button id="nav-conn-pill" type="button" title="Mode & Server Settings"
                  class="hidden md:inline-flex items-center gap-1.5 bg-[#0b2a52] hover:bg-[#0e3568] border border-white/25 rounded-full px-2.5 py-0.5 text-rb-sm font-extrabold text-emerald-300 cursor-pointer">
-                 <span class="w-2 h-2 rounded-full ${platformApi.mode === 'online' ? 'bg-[#2ecc40]' : 'bg-[#38bdf8] animate-pulse'}"></span>
+                 <span class="w-2 h-2 rounded-full ${platformApi.mode === 'online' ? 'bg-[#2ecc40]' : 'bg-[#38bdf8]'}"></span>
                  <span class="hidden 2xl:inline">${platformApi.mode === 'online' ? 'ONLINE' : 'CONNECTING'}</span>
                </button>`
           }
 
           ${!isOffline && user ? `
             <button id="nav-msg-btn" type="button" title="Private Messages" aria-label="Private Messages" class="hidden sm:inline-flex items-center whitespace-nowrap relative ${pillBg} hover:bg-[#11407a] border border-white/20 rounded px-2 py-1 text-xs text-white cursor-pointer">
-              ${uiIcon('mail')}${unreadMsg > 0 ? `<span class="ml-1 px-1 rounded-full bg-[#e03a2a] text-rb-sm font-bold">${unreadMsg}</span>` : ''}
+              ${uiIcon('mail')}${unreadMsg > 0 ? `<span class="ml-1 px-1 rounded-full bg-rb-danger text-rb-sm font-bold tabular-nums">${unreadMsg}</span>` : ''}
             </button>
             <button id="nav-ntf-btn" type="button" title="Notifications" aria-label="Notifications" class="hidden sm:inline-flex items-center whitespace-nowrap relative ${pillBg} hover:bg-[#11407a] border border-white/20 rounded px-2 py-1 text-xs text-white cursor-pointer">
-              ${uiIcon('bell')}${unreadNtf > 0 ? `<span class="ml-1 px-1 rounded-full bg-[#e03a2a] text-rb-sm font-bold">${unreadNtf}</span>` : ''}
+              ${uiIcon('bell')}${unreadNtf > 0 ? `<span class="ml-1 px-1 rounded-full bg-rb-danger text-rb-sm font-bold tabular-nums">${unreadNtf}</span>` : ''}
             </button>
           ` : ''}
 
@@ -504,12 +534,12 @@ export class BloxPortalApp {
 
           ${isOffline
             ? `<div class="flex items-center gap-1.5 ${pillBg} border border-white/20 rounded pl-1 pr-2 py-0.5">
-                 <img id="nav-headshot" src="${headshot}" alt="Avatar" role="button" tabindex="0" class="w-7 h-7 rounded-xs bg-[#8ec2f0] border border-white/30 object-cover cursor-pointer" />
+                 <img id="nav-headshot" ${cachedHeadshot ? '' : 'data-avatar-key="nav-self"'} src="${headshot}" alt="Avatar" role="button" tabindex="0" class="w-7 h-7 rounded-xs bg-[#8ec2f0] border border-white/30 object-cover cursor-pointer" />
                  <span class="hidden sm:inline text-xs font-bold text-amber-200 max-w-[110px] truncate">${esc(uname)}</span>
                </div>`
             : user
               ? `<div class="flex items-center gap-1.5 ${pillBg} border border-white/20 rounded pl-1 pr-2 py-0.5">
-                   <img id="nav-headshot" src="${headshot}" alt="Avatar" role="button" tabindex="0" class="w-7 h-7 rounded-xs bg-[#8ec2f0] border border-white/30 object-cover cursor-pointer" />
+                   <img id="nav-headshot" ${cachedHeadshot ? '' : 'data-avatar-key="nav-self"'} src="${headshot}" alt="Avatar" role="button" tabindex="0" class="w-7 h-7 rounded-xs bg-[#8ec2f0] border border-white/30 object-cover cursor-pointer" />
                    <button id="nav-user-link" type="button" class="hidden sm:inline-block text-xs font-bold text-white hover:underline cursor-pointer max-w-[96px] truncate">${esc(user.username)}</button>
                    <button id="nav-logout" type="button" class="js-logout hidden 2xl:inline-block text-rb-sm font-bold text-white bg-white/15 hover:bg-white/25 px-1.5 py-0.5 rounded-xs ml-1 cursor-pointer">Log Out</button>
                  </div>`
@@ -524,7 +554,7 @@ export class BloxPortalApp {
         <div id="nav-mobile-drawer" class="${isOffline ? '2xl:hidden' : ''} ${isOffline ? 'bg-[#1d232c]' : 'bg-[#0f294a]'} border-t border-white/15 px-4 py-2.5 space-y-2 text-xs">
           <div class="relative">
             <input id="nav-mobile-search" type="search" placeholder="Search places, items, players..."
-              class="w-full bg-black/30 border border-white/25 rounded px-2.5 py-1.5 text-xs text-white placeholder-white/65 outline-none focus:border-[#7dd3fc]" />
+              class="w-full bg-black/30 border border-white/25 rounded px-2.5 py-1.5 text-xs text-white placeholder-white/65 focus-visible:outline-2 focus-visible:outline-rb-tix focus-visible:outline-offset-1 focus:border-[#7dd3fc]" />
             <div id="nav-mobile-search-results" class="hidden mt-1 w-full bg-white text-[#16202c] border-2 ${isOffline ? 'border-[#343d4b]' : 'border-[#134a8a]'} rounded shadow-xl max-h-64 overflow-y-auto text-xs"></div>
           </div>
           <div class="flex flex-wrap gap-1.5">
@@ -634,6 +664,13 @@ export class BloxPortalApp {
     this.topbarEl.querySelectorAll<HTMLButtonElement>('[data-nav]').forEach((b) => {
       b.addEventListener('click', () => { this.mobileMenuOpen = false; const p = b.dataset.nav as PortalPage; if (p === 'messages') this.messageComposeTo = ''; this.navigate(p); });
     });
+    if (this.cancelTopbarAvatars) { this.cancelTopbarAvatars(); this.cancelTopbarAvatars = null; }
+    if (!cachedHeadshot) {
+      const specs = new Map<string, AvatarHydrationSpec>([
+        ['nav-self', { cfg: selfAv, mode: 'bust', customPixels: selfPx, priority: 'high' }],
+      ]);
+      this.cancelTopbarAvatars = hydrateAvatarImages(this.topbarEl, specs);
+    }
   }
 
   public navigate(
@@ -665,6 +702,16 @@ export class BloxPortalApp {
 
   private teardownActiveView(): void {
     this.renderSeq++;
+    this.thumbHydrateSeq++;
+    window.clearTimeout(this.gamesSearchTimer);
+    if (this.cancelPageAvatars) {
+      this.cancelPageAvatars();
+      this.cancelPageAvatars = null;
+    }
+    if (this.cancelAvatarTabHydrate) {
+      this.cancelAvatarTabHydrate();
+      this.cancelAvatarTabHydrate = null;
+    }
     if (this.activeCleanup) {
       this.activeCleanup();
       this.activeCleanup = null;
@@ -708,23 +755,44 @@ export class BloxPortalApp {
     else if (this.page === 'games') this.renderGamesCatalogPage();
     else if (this.page === 'game-detail') this.renderGameDetailPage();
     else if (this.page === 'catalog') {
-      renderCatalogBrowseView(this.mainEl, this.catalogFilter, () => this.renderPage(), this.catalogCallbacks());
+      const h = renderCatalogBrowseView(this.mainEl, this.catalogFilter, () => this.renderPage(), this.catalogCallbacks());
+      this.activeCleanup = () => h.dispose();
     } else if (this.page === 'catalog-item') {
       const h = mountCatalogItemDetailView(this.mainEl, this.activeCatalogItemKey, this.catalogCallbacks());
       this.activeCleanup = () => h.dispose();
     } else if (this.page === 'create') {
-      renderCreateHubView(this.mainEl, this.studioCallbacks());
+      runAsyncView('Create Hub', async () => {
+        const { renderCreateHubView } = await import('./studioViews');
+        if (isStale()) return;
+        renderCreateHubView(this.mainEl, this.studioCallbacks());
+      });
     } else if (this.page === 'studio') {
-      const h = mountBloxStudioView(this.mainEl, this.editingStudioPlace, this.studioCallbacks());
-      this.activeStudioHandle = h;
-      this.activeCleanup = () => h.dispose();
+      runAsyncView('Roadblocks Studio', async () => {
+        const { mountBloxStudioView } = await import('./studioViews');
+        if (isStale()) return;
+        const h = mountBloxStudioView(this.mainEl, this.editingStudioPlace, this.studioCallbacks());
+        this.activeStudioHandle = h;
+        this.activeCleanup = () => h.dispose();
+      });
     } else if (this.page === 'tshirt-maker') {
-      const h = mountTShirtMakerView(this.mainEl, this.studioCallbacks());
-      this.activeCleanup = () => h.dispose();
+      runAsyncView('T-Shirt Designer', async () => {
+        const { mountTShirtMakerView } = await import('./studioViews');
+        if (isStale()) return;
+        const h = mountTShirtMakerView(this.mainEl, this.studioCallbacks());
+        this.activeCleanup = () => h.dispose();
+      });
     } else if (this.page === 'people') {
-      runAsyncView('People & Friends', () => renderPeopleDirectoryView(this.mainEl, '', this.socialCallbacks(), isStale));
+      runAsyncView('People & Friends', async () => {
+        const { renderPeopleDirectoryView } = await import('./socialViews');
+        if (isStale()) return;
+        await renderPeopleDirectoryView(this.mainEl, '', this.socialCallbacks(), isStale);
+      });
     } else if (this.page === 'user-profile') {
-      runAsyncView('Player Profile', () => renderUserProfileView(this.mainEl, this.activeProfileUsername, this.socialCallbacks(), isStale));
+      runAsyncView('Player Profile', async () => {
+        const { renderUserProfileView } = await import('./socialViews');
+        if (isStale()) return;
+        await renderUserProfileView(this.mainEl, this.activeProfileUsername, this.socialCallbacks(), isStale);
+      });
     } else if (this.page === 'messages') {
       runAsyncView('Messages', () => renderMessagesView(this.mainEl, this.messageComposeTo, this.platformCallbacks(), isStale));
     } else if (this.page === 'trades') {
@@ -871,7 +939,14 @@ export class BloxPortalApp {
   private renderHomePage(): void {
     const user = platformApi.currentUser;
     const uname = platformApi.getActiveUsername();
-    const portrait = renderAvatarPortrait(platformApi.getActiveAvatar(), 'full', platformApi.getActiveCustomTShirtPixels());
+    const homeSpecs = new Map<string, AvatarHydrationSpec>();
+    const homeSelfAv = platformApi.getActiveAvatar();
+    const homeSelfPx = platformApi.getActiveCustomTShirtPixels();
+    const cachedHomePortrait = getCachedAvatarPortrait(homeSelfAv, 'full', homeSelfPx);
+    if (!cachedHomePortrait) {
+      homeSpecs.set('home-self', { cfg: homeSelfAv, mode: 'full', customPixels: homeSelfPx, priority: 'high' });
+    }
+    const portrait = cachedHomePortrait || AVATAR_PLACEHOLDER_SVG;
     const stats = user ? user.stats : store.get().stats;
     const badgesMap = user ? user.badges : store.get().badges;
     const unlockedBadges = Object.values(badgesMap).filter(Boolean).length;
@@ -900,10 +975,10 @@ export class BloxPortalApp {
         <section class="rbx-panel p-4 grid grid-cols-1 lg:grid-cols-12 gap-5 items-center">
           <div class="lg:col-span-7 flex flex-col sm:flex-row items-center gap-4">
             <div class="w-28 h-28 rounded border border-[#b6bec9] bg-gradient-to-b from-[#98c8f2] to-[#d9ebfa] overflow-hidden shrink-0 cursor-pointer" id="home-avatar-box" role="button" tabindex="0">
-              <img src="${portrait}" alt="${esc(uname)}" class="w-full h-full object-cover" />
+              <img ${cachedHomePortrait ? '' : 'data-avatar-key="home-self"'} src="${portrait}" alt="${esc(uname)}" class="w-full h-full object-cover" />
             </div>
             <div class="flex-1 min-w-0 text-center sm:text-left">
-              <div class="text-[11px] font-bold uppercase tracking-wider ${isOffline ? 'text-[#b45309]' : 'text-[#196ec7]'}">${isOffline ? '<span class="hidden sm:inline">Roadblocks </span>Offline Sandbox<span class="hidden sm:inline"> · Local Mode</span>' : 'Roadblocks Online Platform'}</div>
+              <div class="text-[11px] font-bold uppercase ${isOffline ? 'text-[#b45309]' : 'text-[#196ec7]'}">${isOffline ? '<span class="hidden sm:inline">Roadblocks </span>Offline Sandbox<span class="hidden sm:inline"> · Local Mode</span>' : 'Roadblocks Online Platform'}</div>
               <h1 class="text-2xl font-extrabold text-[#16202c]">Hello, ${esc(uname)}!</h1>
               <div class="mt-2 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:justify-start">
                 <button id="home-play-xr" type="button" class="rbx-btn-play px-4 py-1.5 rounded text-xs inline-flex items-center justify-center gap-1.5 whitespace-nowrap col-span-2">${uiIcon('play', 'w-3.5 h-3.5 shrink-0')}<span>${isOffline ? 'Play Offline (Bots)' : 'Play Online'}</span></button>
@@ -929,16 +1004,21 @@ export class BloxPortalApp {
           <div class="p-3.5 flex gap-3 overflow-x-auto">
             ${friends.length === 0
               ? `<div class="text-xs text-[#556375]">${user ? 'No friends added yet — visit the People tab to connect with players.' : 'Sign in to add Friends and Follow them directly into live servers!'}</div>`
-              : friends.map((f) => `
+              : friends.map((f, fIdx) => {
+                  const fKey = `home-friend-${fIdx}`;
+                  const fCached = getCachedAvatarPortrait(f.avatar, 'bust', f.customTShirtPixels);
+                  if (!fCached) homeSpecs.set(fKey, { cfg: f.avatar, mode: 'bust', customPixels: f.customTShirtPixels });
+                  return `
                   <div class="rbx-subpanel p-2.5 w-36 shrink-0 flex flex-col items-center text-center gap-1 cursor-pointer hover:border-[#196ec7]" role="button" tabindex="0" data-open-user="${esc(f.username)}">
-                    <img src="${renderAvatarPortrait(f.avatar, 'bust', f.customTShirtPixels)}" alt="" class="w-12 h-12 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb]" />
+                    <img ${fCached ? '' : `data-avatar-key="${fKey}"`} src="${fCached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-12 h-12 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb]" />
                     <div class="text-xs font-extrabold text-[#143d70] truncate w-full">${esc(f.username)}</div>
                     ${f.presence.status === 'playing' && f.presence.roomId
                       ? `<button data-follow-room="${esc(f.presence.roomId)}" data-follow-place="${esc(f.presence.placeId || 'crossroads')}" type="button" class="rbx-btn-play w-full py-0.5 rounded text-rb-sm">Join ${esc(f.presence.placeTitle || 'Game')}</button>`
-                      : `<span class="text-rb-sm font-bold ${f.presence.status === 'online' ? 'text-[#196ec7]' : 'text-[#64748b]'}">${f.presence.status === 'online' ? 'Online' : 'Offline'}</span>`
+                      : `<span class="text-rb-sm font-bold ${f.presence.status === 'online' ? 'text-[#196ec7]' : 'text-rb-text-3'}">${f.presence.status === 'online' ? 'Online' : 'Offline'}</span>`
                     }
                   </div>
-                `).join('')
+                `;
+                }).join('')
             }
           </div>
         </section>` : ''}
@@ -977,21 +1057,26 @@ export class BloxPortalApp {
               <div class="p-3 space-y-2.5">
                 <form id="home-feed-form" class="flex gap-1.5">
                   <input id="home-feed-in" type="text" maxlength="160" placeholder="What are you building or playing?"
-                    class="flex-1 bg-white border border-[#aeb7c4] rounded px-2 py-1 text-xs" />
+                    class="flex-1 rb-input px-2 py-1 text-xs" />
                   <button type="submit" class="rbx-btn-blue px-2.5 py-1 rounded text-xs">Share</button>
                 </form>
                 <div class="space-y-2 max-h-52 overflow-y-auto">
                   ${platformApi.feed.length === 0
                     ? `<div class="rbx-subpanel p-3 text-center text-xs text-[#556375]">No activity posts yet.</div>`
-                    : platformApi.feed.slice(0, 6).map((post) => `
+                    : platformApi.feed.slice(0, 6).map((post, pIdx) => {
+                        const pKey = `home-feed-${pIdx}`;
+                        const pCached = getCachedAvatarPortrait(post.avatar, 'bust');
+                        if (!pCached) homeSpecs.set(pKey, { cfg: post.avatar, mode: 'bust' });
+                        return `
                         <div class="rbx-subpanel p-2 flex items-start gap-2 text-xs">
-                          <img src="${renderAvatarPortrait(post.avatar, 'bust')}" alt="${esc(post.username)}" role="button" tabindex="0" class="w-8 h-8 rounded-xs border border-[#b6bec9] bg-[#9ec5eb] shrink-0 cursor-pointer" data-open-user="${esc(post.username)}" />
+                          <img ${pCached ? '' : `data-avatar-key="${pKey}"`} src="${pCached || AVATAR_PLACEHOLDER_SVG}" alt="${esc(post.username)}" role="button" tabindex="0" class="w-8 h-8 rounded-xs border border-[#b6bec9] bg-[#9ec5eb] shrink-0 cursor-pointer" data-open-user="${esc(post.username)}" />
                           <div class="min-w-0 flex-1">
                             <button data-open-user="${esc(post.username)}" type="button" class="font-extrabold text-[#196ec7] hover:underline cursor-pointer">${esc(post.username)}</button>
                             <p class="text-[11px] text-[#243040] break-words">${esc(post.text)}</p>
                           </div>
                         </div>
-                      `).join('')
+                      `;
+                      }).join('')
                   }
                 </div>
               </div>
@@ -1087,55 +1172,15 @@ export class BloxPortalApp {
     this.wireGameCards(this.mainEl);
     this.wireUnifiedJoinButtons(this.mainEl);
     this.hydrateVisibleThumbnails(this.mainEl);
+    if (homeSpecs.size > 0) {
+      this.cancelPageAvatars = hydrateAvatarImages(this.mainEl, homeSpecs);
+    }
   }
 
   // ==================== 2. GAMES CATALOG (OFFICIAL + COMMUNITY) ====================
   private renderGamesCatalogPage(): void {
-    const genres: Array<'All' | PlaceGenre> = ['All', 'Fighting', 'Obby', 'Destruction', 'Survival', 'Social'];
-    const q = this.searchQuery.toLowerCase();
-
-    const officialList = this.gamesSourceTab === 'community' ? [] : PLACES.filter((p) => {
-      if (this.genreFilter !== 'All' && p.genre !== this.genreFilter) return false;
-      if (q && !p.title.toLowerCase().includes(q) && !p.creator.toLowerCase().includes(q)) return false;
-      return true;
-    });
-
+    const genres: Array<'All' | PlaceGenre> = ['All', 'Social', 'Obby', 'Fighting', 'Destruction', 'Survival'];
     const visibleComm = platformApi.getVisibleCommunityPlaces();
-    const communityList = this.gamesSourceTab === 'official' ? [] : visibleComm.filter((p) => {
-      if (this.genreFilter !== 'All' && p.genre !== this.genreFilter) return false;
-      if (q && !p.title.toLowerCase().includes(q) && !p.creatorName.toLowerCase().includes(q)) return false;
-      return true;
-    });
-
-    const activePlayersOf = (pid: string) =>
-      this.getUnifiedServers().filter((s) => s.placeId === pid).reduce((acc, s) => acc + s.players.length, 0);
-    const visitsOfOfficial = (pid: PlaceId) =>
-      platformApi.isOnline() ? (platformApi.officialCounters[pid]?.visits || 0) : store.getPlaceVisits(pid);
-    const approvalOfOfficial = (pid: PlaceId) => {
-      if (platformApi.isOnline()) {
-        const c = platformApi.officialCounters[pid];
-        if (!c || (c.likes + c.dislikes) === 0) return -1;
-        return c.likes / (c.likes + c.dislikes);
-      }
-      const a = store.getApproval(pid);
-      return a.pct === null ? -1 : a.pct / 100;
-    };
-    if (this.sortBy === 'popular') {
-      officialList.sort((a, b) => visitsOfOfficial(b.id) - visitsOfOfficial(a.id));
-      communityList.sort((a, b) => b.visits - a.visits);
-    } else if (this.sortBy === 'active') {
-      officialList.sort((a, b) => activePlayersOf(b.id) - activePlayersOf(a.id));
-      communityList.sort((a, b) => activePlayersOf(b.id) - activePlayersOf(a.id));
-    } else if (this.sortBy === 'rated') {
-      officialList.sort((a, b) => approvalOfOfficial(b.id) - approvalOfOfficial(a.id));
-      communityList.sort((a, b) => {
-        const ra = (a.likes + a.dislikes) > 0 ? a.likes / (a.likes + a.dislikes) : -1;
-        const rb = (b.likes + b.dislikes) > 0 ? b.likes / (b.likes + b.dislikes) : -1;
-        return rb - ra;
-      });
-    } else if (this.sortBy === 'newest') {
-      communityList.sort((a, b) => b.updatedAt - a.updatedAt);
-    }
 
     this.mainEl.innerHTML = `
       <div class="space-y-4">
@@ -1146,8 +1191,8 @@ export class BloxPortalApp {
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <input id="cat-search" type="search" value="${esc(this.searchQuery)}" placeholder="Search Places or Creators..."
-              class="bg-white border border-[#aeb7c4] rounded px-3 py-1.5 text-xs w-52 outline-none focus:border-[#196ec7]" />
-            <select id="cat-sort" class="bg-white border border-[#aeb7c4] rounded px-2.5 py-1.5 text-xs font-bold">
+              class="rb-input px-3 py-1.5 text-xs w-52" />
+            <select id="cat-sort" class="rb-input px-2.5 py-1.5 text-xs font-bold">
               <option value="popular" ${this.sortBy === 'popular' ? 'selected' : ''}>Popular</option>
               <option value="active" ${this.sortBy === 'active' ? 'selected' : ''}>Most Active</option>
               <option value="rated" ${this.sortBy === 'rated' ? 'selected' : ''}>Top Rated</option>
@@ -1170,46 +1215,100 @@ export class BloxPortalApp {
           </div>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4" id="catalog-grid">
-          ${communityList.map((p) => this.renderCommunityCardHtml(p, false)).join('')}
-          ${officialList.map((p) => this.renderOfficialCardHtml(p, false)).join('')}
-          ${officialList.length === 0 && communityList.length === 0 ? `<div class="col-span-full rbx-panel p-8 text-center text-xs text-[#556375]">No Places match your filters.</div>` : ''}
-        </div>
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4" id="catalog-grid"></div>
       </div>
     `;
 
+    const gridEl = this.mainEl.querySelector('#catalog-grid') as HTMLElement;
+    const renderGamesGrid = () => {
+      const q = this.searchQuery.toLowerCase();
+      const officialList = this.gamesSourceTab === 'community' ? [] : PLACES.filter((p) => {
+        if (this.genreFilter !== 'All' && p.genre !== this.genreFilter) return false;
+        if (q && !p.title.toLowerCase().includes(q) && !p.creator.toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      const currentComm = platformApi.getVisibleCommunityPlaces();
+      const communityList = this.gamesSourceTab === 'official' ? [] : currentComm.filter((p) => {
+        if (this.genreFilter !== 'All' && p.genre !== this.genreFilter) return false;
+        if (q && !p.title.toLowerCase().includes(q) && !p.creatorName.toLowerCase().includes(q)) return false;
+        return true;
+      });
+
+      const activePlayersOf = (pid: string) =>
+        this.getUnifiedServers().filter((s) => s.placeId === pid).reduce((acc, s) => acc + s.players.length, 0);
+      const visitsOfOfficial = (pid: PlaceId) =>
+        platformApi.isOnline() ? (platformApi.officialCounters[pid]?.visits || 0) : store.getPlaceVisits(pid);
+      const approvalOfOfficial = (pid: PlaceId) => {
+        if (platformApi.isOnline()) {
+          const c = platformApi.officialCounters[pid];
+          if (!c || (c.likes + c.dislikes) === 0) return -1;
+          return c.likes / (c.likes + c.dislikes);
+        }
+        const a = store.getApproval(pid);
+        return a.pct === null ? -1 : a.pct / 100;
+      };
+      if (this.sortBy === 'popular') {
+        officialList.sort((a, b) => visitsOfOfficial(b.id) - visitsOfOfficial(a.id));
+        communityList.sort((a, b) => b.visits - a.visits);
+      } else if (this.sortBy === 'active') {
+        officialList.sort((a, b) => activePlayersOf(b.id) - activePlayersOf(a.id));
+        communityList.sort((a, b) => activePlayersOf(b.id) - activePlayersOf(a.id));
+      } else if (this.sortBy === 'rated') {
+        officialList.sort((a, b) => approvalOfOfficial(b.id) - approvalOfOfficial(a.id));
+        communityList.sort((a, b) => {
+          const ra = (a.likes + a.dislikes) > 0 ? a.likes / (a.likes + a.dislikes) : -1;
+          const rb = (b.likes + b.dislikes) > 0 ? b.likes / (b.likes + b.dislikes) : -1;
+          return rb - ra;
+        });
+      } else if (this.sortBy === 'newest') {
+        communityList.sort((a, b) => b.updatedAt - a.updatedAt);
+      }
+
+      gridEl.innerHTML = `
+        ${communityList.map((p) => this.renderCommunityCardHtml(p, false)).join('')}
+        ${officialList.map((p) => this.renderOfficialCardHtml(p, false)).join('')}
+        ${officialList.length === 0 && communityList.length === 0 ? `<div class="col-span-full rbx-panel p-8 text-center text-xs text-[#556375]">No Places match your filters.</div>` : ''}
+      `;
+      this.wireGameCards(gridEl);
+      this.hydrateVisibleThumbnails(gridEl);
+    };
+
+    renderGamesGrid();
+
     this.mainEl.querySelector('#cat-search')?.addEventListener('input', (e) => {
       const inp = e.target as HTMLInputElement;
-      const start = inp.selectionStart;
-      const end = inp.selectionEnd;
       this.searchQuery = inp.value;
-      this.renderGamesCatalogPage();
-      const next = this.mainEl.querySelector('#cat-search') as HTMLInputElement | null;
-      if (next) {
-        next.focus();
-        if (start !== null && end !== null) next.setSelectionRange(start, end);
-      }
+      window.clearTimeout(this.gamesSearchTimer);
+      this.gamesSearchTimer = window.setTimeout(() => {
+        renderGamesGrid();
+      }, 120);
     });
     this.mainEl.querySelector('#cat-sort')?.addEventListener('change', (e) => {
       this.sortBy = (e.target as HTMLSelectElement).value as typeof this.sortBy;
-      this.renderGamesCatalogPage();
+      renderGamesGrid();
     });
     this.mainEl.querySelector('#cat-create-btn')?.addEventListener('click', () => this.navigate('studio', { studioPlace: undefined }));
     this.mainEl.querySelectorAll<HTMLButtonElement>('[data-gsource]').forEach((b) => {
       b.addEventListener('click', () => {
         this.gamesSourceTab = b.dataset.gsource as typeof this.gamesSourceTab;
-        this.renderGamesCatalogPage();
+        this.mainEl.querySelectorAll<HTMLButtonElement>('[data-gsource]').forEach((x) => {
+          x.classList.toggle('rbx-tab-btn-active', x.dataset.gsource === this.gamesSourceTab);
+        });
+        renderGamesGrid();
       });
     });
     this.mainEl.querySelectorAll<HTMLButtonElement>('[data-genre]').forEach((b) => {
       b.addEventListener('click', () => {
         this.genreFilter = b.dataset.genre as typeof this.genreFilter;
-        this.renderGamesCatalogPage();
+        this.mainEl.querySelectorAll<HTMLButtonElement>('[data-genre]').forEach((x) => {
+          const active = x.dataset.genre === this.genreFilter;
+          x.classList.toggle('rb-chip-active', active);
+          x.setAttribute('aria-pressed', String(active));
+        });
+        renderGamesGrid();
       });
     });
-
-    this.wireGameCards(this.mainEl);
-    this.hydrateVisibleThumbnails(this.mainEl);
   }
 
   private renderOfficialCardHtml(p: PlaceDef, compact: boolean): string {
@@ -1243,7 +1342,7 @@ export class BloxPortalApp {
           </div>
           <div class="pt-1.5 border-t border-[#e5e9ef] space-y-1">
             <div class="flex items-center justify-between text-[11px] font-bold">
-              <span class="${activePlayers > 0 ? 'text-[#1c822f]' : 'text-[#556375]'}">${activePlayers > 0 ? `${activePlayers} Playing` : '0 Playing'}</span>
+              <span class="tabular-nums ${activePlayers > 0 ? 'text-[#1c822f]' : 'text-[#556375]'}">${activePlayers > 0 ? `${activePlayers} Playing` : '0 Playing'}</span>
               <span class="tabular-nums text-[#556375] inline-flex items-center gap-1 whitespace-nowrap">${pct === null ? 'No ratings yet' : `${pct}% ${uiIcon('thumbUp', 'w-3.5 h-3.5')}`}</span>
             </div>
             ${pct === null
@@ -1265,7 +1364,7 @@ export class BloxPortalApp {
       <article class="rbx-card overflow-hidden flex flex-col group cursor-pointer border-[#7aa9e0]" role="button" tabindex="0" data-open-place="${esc(p.id)}">
         <div class="relative aspect-video bg-[#cdd6e0] overflow-hidden border-b border-[#c4ccd6]">
           ${p.thumbDataUrl ? `<img src="${esc(p.thumbDataUrl)}" alt="${esc(p.title)}" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-xs font-bold text-[#526072]">Studio Place (${p.brickCount} bricks)</div>`}
-          <span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#6b327c] text-white">${platformApi.isOfflineMode() ? 'Offline' : 'Community'} · ${p.genre}</span>
+          <span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-rb-navy text-white">${platformApi.isOfflineMode() ? 'Offline' : 'Community'} · ${p.genre}</span>
           <div class="absolute inset-0 bg-black/0 group-hover:bg-black/25 transition-colors flex items-center justify-center">
             <button data-quick-play="${esc(p.id)}" type="button" class="rbx-btn-play px-4 py-1.5 rounded text-xs opacity-0 group-hover:opacity-100">${platformApi.isOfflineMode() ? 'Play Offline' : 'Play Online'}</button>
           </div>
@@ -1278,7 +1377,7 @@ export class BloxPortalApp {
           </div>
           <div class="pt-1.5 border-t border-[#e5e9ef] space-y-1">
             <div class="flex items-center justify-between text-[11px] font-bold">
-              <span class="${activePlayers > 0 ? 'text-[#1c822f]' : 'text-[#556375]'}">${activePlayers > 0 ? `${activePlayers} Playing` : `${p.brickCount.toLocaleString()} Bricks`}</span>
+              <span class="tabular-nums ${activePlayers > 0 ? 'text-[#1c822f]' : 'text-[#556375]'}">${activePlayers > 0 ? `${activePlayers} Playing` : `${p.brickCount.toLocaleString()} Bricks`}</span>
               <span class="tabular-nums text-[#556375] inline-flex items-center gap-1 whitespace-nowrap">${pct === null ? 'No ratings yet' : `${pct}% ${uiIcon('thumbUp', 'w-3.5 h-3.5')}`}</span>
             </div>
             ${pct === null
@@ -1315,14 +1414,16 @@ export class BloxPortalApp {
   }
 
   private hydrateVisibleThumbnails(scope: HTMLElement): void {
+    const seq = ++this.thumbHydrateSeq;
     const imgs = Array.from(scope.querySelectorAll<HTMLImageElement>('img[data-thumb-place]'));
     const needed = Array.from(new Set(imgs.map((el) => el.dataset.thumbPlace as PlaceId).filter((id) => PLACE_BY_ID[id] && !getCachedPlaceThumb(id, 0))));
     if (needed.length === 0) return;
     let idx = 0;
     const step = async () => {
-      if (idx >= needed.length) return;
+      if (seq !== this.thumbHydrateSeq || !scope.isConnected || idx >= needed.length) return;
       const pid = needed[idx++];
       const url = await renderPlaceHeroThumbnail(pid);
+      if (seq !== this.thumbHydrateSeq || !scope.isConnected) return;
       if (url) {
         scope.querySelectorAll<HTMLImageElement>(`img[data-thumb-place="${pid}"]`).forEach((img) => {
           img.src = url;
@@ -1330,7 +1431,7 @@ export class BloxPortalApp {
         });
         scope.querySelectorAll<HTMLElement>(`[data-shimmer="${pid}"]`).forEach((sh) => sh.remove());
       }
-      window.setTimeout(step, 16);
+      if (idx < needed.length) window.setTimeout(step, 16);
     };
     window.setTimeout(step, 10);
   }
@@ -1391,7 +1492,7 @@ export class BloxPortalApp {
                 <h1 class="text-2xl font-extrabold text-[#16202c]">${esc(title)}</h1>
                 <div class="text-xs text-[#556375] mt-1">
                   By <button id="gd-creator" type="button" class="text-[#196ec7] font-bold hover:underline cursor-pointer">${esc(creator)}</button>
-                  ${official ? `<span class="rb-official-pill ml-1">OFFICIAL</span>` : `<span class="ml-1.5 px-1.5 py-0.5 rounded bg-[#6b327c] text-white text-rb-sm font-bold">Studio Place</span>`}
+                  ${official ? `<span class="rb-official-pill ml-1">OFFICIAL</span>` : `<span class="ml-1.5 px-1.5 py-0.5 rounded bg-rb-navy text-white text-rb-sm font-bold">Studio Place</span>`}
                 </div>
               </div>
 
@@ -1404,10 +1505,10 @@ export class BloxPortalApp {
               <div class="rbx-subpanel p-3 space-y-2">
                 <div class="flex items-center justify-between text-xs font-bold">
                   <div class="flex gap-1.5">
-                    <button id="gd-like" type="button" class="rbx-btn-grey px-2 py-0.5 rounded inline-flex items-center gap-1" aria-label="Like">${uiIcon('thumbUp')} ${fmtNum(likes)}</button>
-                    <button id="gd-dislike" type="button" class="rbx-btn-grey px-2 py-0.5 rounded inline-flex items-center gap-1" aria-label="Dislike">${uiIcon('thumbDown')} ${fmtNum(dislikes)}</button>
+                    <button id="gd-like" type="button" class="rbx-btn-grey px-2 py-0.5 rounded inline-flex items-center gap-1 tabular-nums" aria-label="Like">${uiIcon('thumbUp')} ${fmtNum(likes)}</button>
+                    <button id="gd-dislike" type="button" class="rbx-btn-grey px-2 py-0.5 rounded inline-flex items-center gap-1 tabular-nums" aria-label="Dislike">${uiIcon('thumbDown')} ${fmtNum(dislikes)}</button>
                   </div>
-                  <span class="${pct === null ? 'text-[#556375]' : 'text-[#1c822f]'}">${pct === null ? 'No ratings yet' : `${pct}% Approval`}</span>
+                  <span class="tabular-nums ${pct === null ? 'text-[#556375]' : 'text-[#1c822f]'}">${pct === null ? 'No ratings yet' : `${pct}% Approval`}</span>
                 </div>
                 ${pct === null
                   ? `<div class="h-2 bg-[#cbd5e1] rounded-full overflow-hidden"></div>`
@@ -1417,9 +1518,9 @@ export class BloxPortalApp {
             </div>
 
             <div class="grid grid-cols-4 border-t border-b border-[#cfd6e0] py-2.5 text-center">
-              <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Active</div><div class="text-xs font-extrabold text-[#1c822f]">${activePlayers}</div></div>
-              <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Visits</div><div class="text-xs font-extrabold">${fmtNum(visits)}</div></div>
-              <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Max</div><div class="text-xs font-extrabold">${maxPlayers}</div></div>
+              <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Active</div><div class="text-xs font-extrabold text-[#1c822f] tabular-nums">${activePlayers}</div></div>
+              <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Visits</div><div class="text-xs font-extrabold tabular-nums">${fmtNum(visits)}</div></div>
+              <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Max</div><div class="text-xs font-extrabold tabular-nums">${maxPlayers}</div></div>
               <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Genre</div><div class="text-xs font-extrabold text-[#196ec7]">${genre}</div></div>
             </div>
           </div>
@@ -1441,8 +1542,8 @@ export class BloxPortalApp {
     this.mainEl.querySelector('#gd-play')?.addEventListener('click', () => this.playBestServer(this.activePlaceId));
     this.mainEl.querySelector('#gd-host')?.addEventListener('click', () => this.openHostModal(this.activePlaceId));
     if (official) {
-      this.mainEl.querySelector('#gd-fork-studio')?.addEventListener('click', () => {
-        const rec = getOfficialPlaceRecord(official.id);
+      this.mainEl.querySelector('#gd-fork-studio')?.addEventListener('click', async () => {
+        const rec = await loadOfficialPlaceRecord(official.id);
         if (!rec) return;
         const remixDraft: PublishedPlaceRecord = {
           ...rec,
@@ -1469,21 +1570,45 @@ export class BloxPortalApp {
     };
     this.mainEl.querySelector('#gd-like')?.addEventListener('click', () => handleVote('up'));
     this.mainEl.querySelector('#gd-dislike')?.addEventListener('click', () => handleVote('down'));
-    this.mainEl.querySelector('#gd-prev')?.addEventListener('click', () => { this.galleryIdx = (this.galleryIdx + 2) % 3; this.renderGameDetailPage(); });
-    this.mainEl.querySelector('#gd-next')?.addEventListener('click', () => { this.galleryIdx = (this.galleryIdx + 1) % 3; this.renderGameDetailPage(); });
+    const updateGalleryView = () => {
+      const currentGallery = official
+        ? (this.placeGalleries.get(official.id) || gallery)
+        : gallery;
+      const nextHero = currentGallery[this.galleryIdx % currentGallery.length] || '';
+      const hero = this.mainEl.querySelector('#gd-hero-img') as HTMLImageElement | null;
+      if (hero && nextHero) {
+        hero.src = nextHero;
+        hero.classList.remove('opacity-0');
+      }
+      this.mainEl.querySelectorAll<HTMLButtonElement>('[data-gidx]').forEach((btn) => {
+        const active = Number(btn.dataset.gidx) === this.galleryIdx;
+        btn.classList.toggle('border-[#196ec7]', active);
+        btn.classList.toggle('border-[#c3cbd6]', !active);
+        btn.classList.toggle('opacity-80', !active);
+      });
+    };
+    this.mainEl.querySelector('#gd-prev')?.addEventListener('click', () => { this.galleryIdx = (this.galleryIdx + 2) % 3; updateGalleryView(); });
+    this.mainEl.querySelector('#gd-next')?.addEventListener('click', () => { this.galleryIdx = (this.galleryIdx + 1) % 3; updateGalleryView(); });
     this.mainEl.querySelectorAll<HTMLButtonElement>('[data-gidx]').forEach((b) => {
-      b.addEventListener('click', () => { this.galleryIdx = Number(b.dataset.gidx) || 0; this.renderGameDetailPage(); });
+      b.addEventListener('click', () => { this.galleryIdx = Number(b.dataset.gidx) || 0; updateGalleryView(); });
     });
     this.mainEl.querySelectorAll<HTMLButtonElement>('[data-dtab]').forEach((b) => {
-      b.addEventListener('click', () => { this.detailTab = b.dataset.dtab as DetailTab; this.renderGameDetailPage(); });
+      b.addEventListener('click', () => {
+        this.detailTab = b.dataset.dtab as DetailTab;
+        this.mainEl.querySelectorAll<HTMLButtonElement>('[data-dtab]').forEach((x) => {
+          x.classList.toggle('rbx-tab-btn-active', x.dataset.dtab === this.detailTab);
+        });
+        this.renderDetailTabBody(official, community, desc);
+      });
     });
 
     this.renderDetailTabBody(official, community, desc);
 
     if (official && (!gallery[0] || !gallery[1] || !gallery[2])) {
+      const detailSeq = this.renderSeq;
       renderPlaceThumbnails(official.id).then((urls) => {
         this.placeGalleries.set(official.id, urls);
-        if (this.page === 'game-detail' && this.activePlaceId === official.id) {
+        if (detailSeq === this.renderSeq && this.page === 'game-detail' && this.activePlaceId === official.id) {
           const hero = this.mainEl.querySelector('#gd-hero-img') as HTMLImageElement | null;
           if (hero && urls[this.galleryIdx]) { hero.src = urls[this.galleryIdx]; hero.classList.remove('opacity-0'); }
           urls.forEach((u, i) => {
@@ -1551,7 +1676,7 @@ export class BloxPortalApp {
             <div class="rbx-subpanel p-3 space-y-2 text-xs">
               <div class="font-extrabold text-[#134a8a]">Offline / LAN / Serverless P2P</div>
               <div class="flex gap-2">
-                <input id="srv-room-code" type="text" maxlength="8" placeholder="4-Letter LAN Code" class="flex-1 bg-white border border-[#aeb7c4] rounded px-2 py-1 uppercase font-mono" />
+                <input id="srv-room-code" type="text" maxlength="8" placeholder="4-Letter LAN Code" class="flex-1 rb-input px-2 py-1 uppercase font-mono" />
                 <button id="srv-join-code" type="button" class="rbx-btn-play px-3 py-1 rounded">Join Code</button>
                 <button id="srv-p2p-wiz" type="button" class="rbx-btn-grey px-2.5 py-1 rounded">QR / P2P</button>
               </div>
@@ -1602,19 +1727,34 @@ export class BloxPortalApp {
             <div class="space-y-2.5">
               <h2 class="text-sm font-extrabold text-[#16202c]">Guestbook Comments</h2>
               <form id="gb-form" class="flex gap-2">
-                <input id="gb-input" type="text" maxlength="200" placeholder="Leave a comment..." class="flex-1 bg-white border border-[#aeb7c4] rounded px-2 py-1" />
+                <input id="gb-input" type="text" maxlength="200" placeholder="Leave a comment..." class="flex-1 rb-input px-2 py-1" />
                 <button type="submit" class="rbx-btn-blue px-3 py-1 rounded">Post</button>
               </form>
               <div class="space-y-2 max-h-56 overflow-y-auto">
-                ${comments.map((c) => `
+                ${(() => {
+                  const gbSpecs = new Map<string, AvatarHydrationSpec>();
+                  const html = comments.map((c, idx) => {
+                    const k = `gb-c-${idx}`;
+                    const cached = getCachedAvatarPortrait(c.avatar, 'bust');
+                    if (!cached) gbSpecs.set(k, { cfg: c.avatar, mode: 'bust' });
+                    return `
                   <div class="rbx-subpanel p-2 flex items-start gap-2">
-                    <img src="${renderAvatarPortrait(c.avatar, 'bust')}" alt="" class="w-8 h-8 rounded-xs border border-[#b6bec9] bg-[#9ec5eb]" />
+                    <img ${cached ? '' : `data-avatar-key="${k}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-8 h-8 rounded-xs border border-[#b6bec9] bg-[#9ec5eb]" />
                     <div>
                       <button data-open-user="${esc(c.author)}" class="font-extrabold text-[#196ec7] hover:underline cursor-pointer">${esc(c.author)}</button>
                       <p class="text-[#243040]">${esc(c.text)}</p>
                     </div>
                   </div>
-                `).join('')}
+                `;
+                  }).join('');
+                  if (gbSpecs.size > 0) {
+                    queueMicrotask(() => {
+                      if (this.cancelPageAvatars) this.cancelPageAvatars();
+                      this.cancelPageAvatars = hydrateAvatarImages(body, gbSpecs);
+                    });
+                  }
+                  return html;
+                })()}
               </div>
             </div>
           </div>
@@ -1645,11 +1785,16 @@ export class BloxPortalApp {
 
   private renderUnifiedServerRowHtml(s: ReturnType<BloxPortalApp['getUnifiedServers']>[number]): string {
     const badge = s.transport === 'online'
-      ? `<span class="px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#1d8a34] text-white">Online Server</span>`
+      ? `<span class="px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-rb-success text-white">Online Server</span>`
       : s.transport === 'lan'
-        ? `<span class="px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#0284c7] text-white">LAN</span>`
+        ? `<span class="px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-rb-blue text-white">LAN</span>`
         : `<span class="px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#196ec7] text-white">Local Tab</span>`;
-    const portraits = s.players.slice(0, 8).map((pl) => `<img src="${renderAvatarPortrait(pl.avatar, 'bust', pl.customTShirtPixels)}" alt="${esc(pl.name)}" title="${esc(pl.name)}" class="w-8 h-8 rounded-xs border border-[#b6bec9] bg-[#9ec5eb] object-cover" />`).join('');
+    const portraits = s.players.slice(0, 8).map((pl, idx) => {
+      const cached = getCachedAvatarPortrait(pl.avatar, 'bust', pl.customTShirtPixels);
+      const key = `srv-${s.serverId}-${idx}`;
+      if (!cached) this.pendingServerAvatarSpecs.set(key, { cfg: pl.avatar, mode: 'bust', customPixels: pl.customTShirtPixels });
+      return `<img ${cached ? '' : `data-avatar-key="${esc(key)}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="${esc(pl.name)}" title="${esc(pl.name)}" class="w-8 h-8 rounded-xs border border-[#b6bec9] bg-[#9ec5eb] object-cover" />`;
+    }).join('');
     return `
       <div class="rbx-subpanel p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3" data-server-row="${esc(s.serverId)}">
         <div class="space-y-1">
@@ -1659,8 +1804,8 @@ export class BloxPortalApp {
             <span class="text-[11px] text-[#556375]">Host: <strong>${esc(s.hostName)}</strong></span>
           </div>
           <div class="flex items-center gap-2">
-            <span class="text-[11px] font-bold text-[#243040]">${s.players.length} of ${s.maxPlayers} players</span>
-            <span class="text-[11px] text-[#1c822f] font-bold">· ${s.pingMs} ms</span>
+            <span class="text-[11px] font-bold text-[#243040] tabular-nums">${s.players.length} of ${s.maxPlayers} players</span>
+            <span class="text-[11px] text-[#1c822f] font-bold tabular-nums">· ${s.pingMs} ms</span>
             <div class="flex items-center gap-1 ml-1">${portraits}</div>
           </div>
         </div>
@@ -1670,6 +1815,16 @@ export class BloxPortalApp {
   }
 
   private wireUnifiedJoinButtons(scope: HTMLElement): void {
+    if (this.pendingServerAvatarSpecs.size > 0) {
+      const specs = new Map(this.pendingServerAvatarSpecs);
+      this.pendingServerAvatarSpecs.clear();
+      const prevCancel = this.cancelPageAvatars;
+      const nextCancel = hydrateAvatarImages(scope, specs);
+      this.cancelPageAvatars = () => {
+        if (prevCancel) prevCancel();
+        nextCancel();
+      };
+    }
     scope.querySelectorAll<HTMLButtonElement>('[data-join-unified]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const sid = btn.dataset.joinUnified!;
@@ -1810,11 +1965,11 @@ export class BloxPortalApp {
   }
 
   /** One item tile, same pattern as community T-shirts: preview thumbnail with the name beside it. Wear tile when owned, shop tile when not. */
-  private avatarItemTile(o: { name: string; preview: string; active?: boolean; wearAttr?: string; shopAttr?: string; price?: string }): string {
+  private avatarItemTile(o: { name: string; preview: string; avatarKey?: string; active?: boolean; wearAttr?: string; shopAttr?: string; price?: string }): string {
     const label = o.wearAttr ? (o.active ? 'Wearing' : 'Wear') : (o.price ?? '');
     const labelCls = o.active ? 'text-[#196ec7]' : o.wearAttr ? 'text-[#556375]' : 'text-[#15803d]';
     return `<button ${o.wearAttr ?? o.shopAttr} type="button" class="rbx-subpanel p-2 flex items-center gap-2.5 text-left cursor-pointer ${o.active ? 'border-2 border-[#196ec7] bg-[#eef5ff]' : ''}">
-      <img src="${o.preview}" alt="" class="w-12 h-12 rounded border border-[#aeb7c4] bg-[#9ec5eb] shrink-0" />
+      <img ${o.avatarKey ? `data-avatar-key="${esc(o.avatarKey)}"` : ''} src="${o.preview}" alt="" class="w-12 h-12 rounded border border-[#aeb7c4] bg-[#9ec5eb] shrink-0" />
       <span class="min-w-0 flex-1">
         <span class="block text-xs font-extrabold truncate">${esc(o.name)}</span>
         <span class="block text-rb-sm font-bold ${labelCls}">${esc(label)}</span>
@@ -1853,9 +2008,28 @@ export class BloxPortalApp {
   }
 
   private renderAvatarTabBody(applyAvatar: (next: AvatarConfig, customId?: string | null) => Promise<void>): void {
+    if (this.cancelAvatarTabHydrate) {
+      this.cancelAvatarTabHydrate();
+      this.cancelAvatarTabHydrate = null;
+    }
     const body = this.mainEl.querySelector('#avatar-tab-body') as HTMLElement;
     const av = platformApi.getActiveAvatar();
     const u = platformApi.currentUser;
+    const baseMannequin = defaultAvatar();
+    const tabSpecs = new Map<string, AvatarHydrationSpec>();
+
+    const itemPreview = (
+      itemKey: string,
+      cfg: AvatarConfig,
+      mode: 'bust' | 'full' = 'bust',
+      customPixels?: number[] | null
+    ): { preview: string; avatarKey?: string } => {
+      const cacheKey = `catalog:${itemKey}`;
+      const cached = getCachedAvatarPortrait(cfg, mode, customPixels, cacheKey);
+      if (cached) return { preview: cached };
+      tabSpecs.set(itemKey, { cfg, mode, customPixels, cacheKey });
+      return { preview: AVATAR_PLACEHOLDER_SVG, avatarKey: itemKey };
+    };
 
     if (this.avatarTab === 'colors') {
       const hex = (k: BodyPartKey) => BRICK_PALETTE[av[k]]?.hex || '#f5cd30';
@@ -1884,8 +2058,14 @@ export class BloxPortalApp {
       const owned = FACE_DEFS.filter((f) => isItemFree(f) || (platformApi.isOfflineMode() ? store.isFaceUnlocked(f.id) : (u ? u.ownedFaces.includes(f.id) : false)));
       const pool = FACE_DEFS.filter((f) => !owned.includes(f) && !f.bundleOnly);
       body.innerHTML = this.avatarItemsHtml(
-        owned.map((f) => this.avatarItemTile({ name: f.name, preview: renderAvatarPortrait({ ...av, face: f.id }), active: av.face === f.id, wearAttr: `data-wear-face="${f.id}"` })),
-        this.pickAvatarRecommended('faces', pool).map((f) => this.avatarItemTile({ name: f.name, preview: renderAvatarPortrait({ ...av, face: f.id }), shopAttr: `data-shop-item="face:${f.id}"`, price: formatItemPrice(f) })),
+        owned.map((f) => {
+          const pv = itemPreview(`face:${f.id}`, { ...baseMannequin, face: f.id }, 'bust');
+          return this.avatarItemTile({ name: f.name, ...pv, active: av.face === f.id, wearAttr: `data-wear-face="${f.id}"` });
+        }),
+        this.pickAvatarRecommended('faces', pool).map((f) => {
+          const pv = itemPreview(`face:${f.id}`, { ...baseMannequin, face: f.id }, 'bust');
+          return this.avatarItemTile({ name: f.name, ...pv, shopAttr: `data-shop-item="face:${f.id}"`, price: formatItemPrice(f) });
+        }),
         "You don't own any faces yet.",
       );
       body.querySelectorAll<HTMLButtonElement>('[data-wear-face]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), face: Number(b.dataset.wearFace) }); this.renderAvatarTabBody(applyAvatar); }));
@@ -1894,8 +2074,14 @@ export class BloxPortalApp {
       const owned = HAT_DEFS.filter((h) => isItemFree(h) || (platformApi.isOfflineMode() ? store.isHatUnlocked(h.id) : (u ? u.ownedHats.includes(h.id) : false)));
       const pool = HAT_DEFS.filter((h) => !owned.includes(h) && !h.bundleOnly);
       body.innerHTML = this.avatarItemsHtml(
-        owned.map((h) => this.avatarItemTile({ name: h.name, preview: renderAvatarPortrait({ ...av, hat: h.id }), active: av.hat === h.id, wearAttr: `data-wear-hat="${h.id}"` })),
-        this.pickAvatarRecommended('hats', pool).map((h) => this.avatarItemTile({ name: h.name, preview: renderAvatarPortrait({ ...av, hat: h.id }), shopAttr: `data-shop-item="hat:${h.id}"`, price: hatPriceLabel(h) })),
+        owned.map((h) => {
+          const pv = itemPreview(`hat:${h.id}`, { ...baseMannequin, hat: h.id }, h.portraitMode ?? 'bust');
+          return this.avatarItemTile({ name: h.name, ...pv, active: av.hat === h.id, wearAttr: `data-wear-hat="${h.id}"` });
+        }),
+        this.pickAvatarRecommended('hats', pool).map((h) => {
+          const pv = itemPreview(`hat:${h.id}`, { ...baseMannequin, hat: h.id }, h.portraitMode ?? 'bust');
+          return this.avatarItemTile({ name: h.name, ...pv, shopAttr: `data-shop-item="hat:${h.id}"`, price: hatPriceLabel(h) });
+        }),
         "You don't own any hats yet.",
       );
       body.querySelectorAll<HTMLButtonElement>('[data-wear-hat]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), hat: Number(b.dataset.wearHat) }); this.renderAvatarTabBody(applyAvatar); }));
@@ -1908,15 +2094,28 @@ export class BloxPortalApp {
       const poolTs = TSHIRT_DEFS.filter((t) => !ownedTs.includes(t) && !t.bundleOnly);
       body.innerHTML = this.avatarItemsHtml(
         [
-          ...myCustom.map((c) => this.avatarItemTile({ name: c.name, preview: renderAvatarPortrait({ ...av, tshirt: 0 }, 'bust', c.pixels16), active: activeCustomTShirtId === c.id, wearAttr: `data-wear-custom="${esc(c.id)}"` })),
-          ...ownedTs.map((t) => this.avatarItemTile({ name: t.name, preview: renderAvatarPortrait({ ...av, tshirt: t.id }), active: !activeCustomTShirtId && av.tshirt === t.id, wearAttr: `data-wear-tsh="${t.id}"` })),
+          ...myCustom.map((c) => {
+            const pv = itemPreview(`custom-tshirt:${c.id}`, { ...baseMannequin, tshirt: 0 }, 'full', c.pixels16);
+            return this.avatarItemTile({ name: c.name, ...pv, active: activeCustomTShirtId === c.id, wearAttr: `data-wear-custom="${esc(c.id)}"` });
+          }),
+          ...ownedTs.map((t) => {
+            const pv = itemPreview(`tshirt:${t.id}`, { ...baseMannequin, tshirt: t.id }, 'full');
+            return this.avatarItemTile({ name: t.name, ...pv, active: !activeCustomTShirtId && av.tshirt === t.id, wearAttr: `data-wear-tsh="${t.id}"` });
+          }),
         ],
-        this.pickAvatarRecommended('tshirts', poolTs).map((t) => this.avatarItemTile({ name: t.name, preview: renderAvatarPortrait({ ...av, tshirt: t.id }), shopAttr: `data-shop-item="tshirt:${t.id}"`, price: formatItemPrice(t) })),
+        this.pickAvatarRecommended('tshirts', poolTs).map((t) => {
+          const pv = itemPreview(`tshirt:${t.id}`, { ...baseMannequin, tshirt: t.id }, 'full');
+          return this.avatarItemTile({ name: t.name, ...pv, shopAttr: `data-shop-item="tshirt:${t.id}"`, price: formatItemPrice(t) });
+        }),
         "You don't own any T-shirts yet.",
       );
       body.querySelectorAll<HTMLButtonElement>('[data-wear-custom]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), tshirt: 0 }, b.dataset.wearCustom!); this.renderAvatarTabBody(applyAvatar); }));
       body.querySelectorAll<HTMLButtonElement>('[data-wear-tsh]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), tshirt: Number(b.dataset.wearTsh) }, null); this.renderAvatarTabBody(applyAvatar); }));
       body.querySelectorAll<HTMLButtonElement>('[data-shop-item]').forEach((b) => b.addEventListener('click', () => this.navigate('catalog-item', { itemKey: b.dataset.shopItem! })));
+    }
+
+    if (tabSpecs.size > 0) {
+      this.cancelAvatarTabHydrate = hydrateAvatarImages(body, tabSpecs);
     }
   }
 
@@ -1931,7 +2130,7 @@ export class BloxPortalApp {
             <p class="text-xs text-[#556375]">Shows live Online WebSocket servers, Local Tabs (BroadcastChannel), and LAN Directory rooms.</p>
           </div>
           <div class="flex gap-2">
-            <select id="gs-filter" class="bg-white border border-[#aeb7c4] rounded px-2.5 py-1.5 text-xs font-bold">
+            <select id="gs-filter" class="rb-input px-2.5 py-1.5 text-xs font-bold">
               <option value="all" ${this.serversPlaceFilter === 'all' ? 'selected' : ''}>All Places</option>
               ${PLACES.map((p) => `<option value="${p.id}" ${this.serversPlaceFilter === p.id ? 'selected' : ''}>${esc(p.title)}</option>`).join('')}
               ${platformApi.getVisibleCommunityPlaces().map((p) => `<option value="${esc(p.id)}" ${this.serversPlaceFilter === p.id ? 'selected' : ''}>[Community] ${esc(p.title)}</option>`).join('')}
@@ -1964,7 +2163,7 @@ export class BloxPortalApp {
       this.modalHostEl.innerHTML = `
         <div id="am-backdrop" role="dialog" aria-modal="true" aria-label="Roadblocks Account" class="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <div class="w-full max-w-md rbx-panel overflow-hidden">
-            <div class="bg-[#18569c] text-white px-4 py-2.5 flex items-center justify-between font-bold text-sm">
+            <div class="rbx-modal-header px-4 py-2.5 flex items-center justify-between font-bold text-sm">
               <span>Roadblocks Account — ${tab === 'login' ? 'Sign In' : 'Create Free Account'}</span>
               <button id="am-close" type="button" class="text-xs text-blue-100 hover:text-white cursor-pointer">Close</button>
             </div>
@@ -1976,16 +2175,16 @@ export class BloxPortalApp {
               ${!platformApi.isOnline() ? `<div class="bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] p-2 rounded">Server is currently Offline. You can play as Guest offline or configure your server URL.</div>` : ''}
               <div>
                 <label class="block font-bold mb-1">Username (3–18 letters/numbers/_)</label>
-                <input id="am-user" type="text" required maxlength="18" class="w-full bg-white border border-[#aeb7c4] rounded px-2.5 py-1.5" />
+                <input id="am-user" type="text" required maxlength="18" class="w-full rb-input px-2.5 py-1.5" />
               </div>
               <div>
                 <label class="block font-bold mb-1">Password</label>
-                <input id="am-pass" type="password" required minlength="4" class="w-full bg-white border border-[#aeb7c4] rounded px-2.5 py-1.5" />
+                <input id="am-pass" type="password" required minlength="4" class="w-full rb-input px-2.5 py-1.5" />
               </div>
               ${tab === 'signup' ? `
                 <div>
                   <label class="block font-bold mb-1">Starter Avatar</label>
-                  <select id="am-preset" class="w-full bg-white border border-[#aeb7c4] rounded px-2.5 py-1.5">
+                  <select id="am-preset" class="w-full rb-input px-2.5 py-1.5">
                     ${CLASSIC_AVATAR_PRESETS.slice(0, 5).map((p, i) => `<option value="${i}">${esc(p.name)}</option>`).join('')}
                   </select>
                 </div>
@@ -2037,7 +2236,7 @@ export class BloxPortalApp {
     this.modalHostEl.innerHTML = `
       <div id="cm-backdrop" role="dialog" aria-modal="true" aria-label="Server and Mode Settings" class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
         <div class="w-full max-w-md rbx-panel overflow-hidden text-xs">
-          <div class="bg-[#18569c] text-white px-4 py-2.5 flex items-center justify-between font-bold text-sm">
+          <div class="rbx-modal-header px-4 py-2.5 flex items-center justify-between font-bold text-sm">
             <span>Roadblocks Server & Mode Settings</span>
             <button id="cm-close" type="button" class="text-xs text-blue-100 cursor-pointer">Close</button>
           </div>
@@ -2045,7 +2244,7 @@ export class BloxPortalApp {
             <div>
               <label class="block font-bold mb-1">Roadblocks Online Server URL</label>
               <div class="flex gap-2">
-                <input id="cm-srv" type="text" value="${esc(platformApi.serverUrl)}" placeholder="https://your-app.onrender.com" class="flex-1 bg-white border border-[#aeb7c4] rounded px-2 py-1 font-mono" />
+                <input id="cm-srv" type="text" value="${esc(platformApi.serverUrl)}" placeholder="https://your-app.onrender.com" class="flex-1 rb-input px-2 py-1 font-mono" />
                 <button id="cm-srv-go" type="button" class="rbx-btn-blue px-3 py-1 rounded">Connect</button>
               </div>
             </div>
@@ -2056,7 +2255,7 @@ export class BloxPortalApp {
             <div class="pt-2 border-t border-[#d0d7e0]">
               <label class="block font-bold mb-1">Optional Local LAN Directory (lan-signal.mjs)</label>
               <div class="flex gap-2">
-                <input id="cm-lan" type="text" value="${esc(lanUrl)}" class="flex-1 bg-white border border-[#aeb7c4] rounded px-2 py-1 font-mono" />
+                <input id="cm-lan" type="text" value="${esc(lanUrl)}" class="flex-1 rb-input px-2 py-1 font-mono" />
                 <button id="cm-lan-go" type="button" class="rbx-btn-grey px-3 py-1 rounded">Connect LAN</button>
               </div>
             </div>
@@ -2091,7 +2290,7 @@ export class BloxPortalApp {
     this.modalHostEl.innerHTML = `
       <div id="nm-backdrop" role="dialog" aria-modal="true" aria-label="Notifications" class="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4">
         <div class="w-full max-w-md rbx-panel overflow-hidden text-xs">
-          <div class="bg-[#18569c] text-white px-4 py-2.5 flex items-center justify-between font-bold text-sm">
+          <div class="rbx-modal-header px-4 py-2.5 flex items-center justify-between font-bold text-sm">
             <span>Notifications (${list.length})</span>
             <button id="nm-close" type="button" class="text-xs text-blue-100 cursor-pointer">Close</button>
           </div>
@@ -2099,7 +2298,7 @@ export class BloxPortalApp {
             ${list.length === 0 ? `<div class="text-[#556375]">No notifications yet.</div>` : list.map((n) => `
               <button data-ntf-link="${esc(n.linkHash || '')}" type="button" class="w-full text-left rbx-subpanel p-2.5 ${n.read ? '' : 'border-[#196ec7] bg-[#eef5ff]'} ${n.linkHash ? 'hover:border-[#196ec7] cursor-pointer' : ''}">
                 <div class="text-[#16202c] font-bold">${esc(n.text)}</div>
-                <div class="text-rb-sm text-[#64748b] mt-0.5 flex justify-between">
+                <div class="text-rb-sm text-rb-text-3 mt-0.5 flex justify-between">
                   <span>${new Date(n.createdAt).toLocaleString()}</span>
                   ${n.linkHash ? `<span class="text-[#196ec7] font-bold">Open &raquo;</span>` : ''}
                 </div>
@@ -2138,15 +2337,15 @@ export class BloxPortalApp {
     this.modalHostEl.innerHTML = `
       <div id="hm-backdrop" role="dialog" aria-modal="true" aria-label="Host Server" class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
         <div class="w-full max-w-md rbx-panel overflow-hidden text-xs">
-          <div class="bg-[#18569c] text-white px-4 py-2.5 flex items-center justify-between font-bold text-sm">
+          <div class="rbx-modal-header px-4 py-2.5 flex items-center justify-between font-bold text-sm">
             <span>Host Server — ${esc(title)}</span>
             <button id="hm-close" type="button" class="text-xs text-blue-100 cursor-pointer">Close</button>
           </div>
           <form id="hm-form" class="p-4 space-y-3">
-            <div><label class="block font-bold mb-1">Server Name</label><input id="hm-name" type="text" maxlength="42" value="${esc(`${uname}'s ${official?.shortTitle || title}`)}" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1.5" /></div>
+            <div><label class="block font-bold mb-1">Server Name</label><input id="hm-name" type="text" maxlength="42" value="${esc(`${uname}'s ${official?.shortTitle || title}`)}" class="w-full rb-input px-2 py-1.5" /></div>
             <div class="grid grid-cols-2 gap-3">
-              <div><label class="block font-bold mb-1">Max Players</label><input id="hm-max" type="number" min="2" max="8" value="8" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1.5" /></div>
-              <div><label class="block font-bold mb-1">AI Bots (0–7)</label><input id="hm-bots" type="number" min="0" max="7" value="${official?.defaultBots ?? 3}" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1.5" /></div>
+              <div><label class="block font-bold mb-1">Max Players</label><input id="hm-max" type="number" min="2" max="8" value="8" class="w-full rb-input px-2 py-1.5 tabular-nums" /></div>
+              <div><label class="block font-bold mb-1">AI Bots (0–7)</label><input id="hm-bots" type="number" min="0" max="7" value="${official?.defaultBots ?? 3}" class="w-full rb-input px-2 py-1.5 tabular-nums" /></div>
             </div>
             <label class="flex items-center gap-2 font-bold cursor-pointer"><input id="hm-priv" type="checkbox" /><span>Private Server (hidden from public list)</span></label>
             <div class="flex justify-end gap-2 pt-2">
@@ -2190,7 +2389,7 @@ export class BloxPortalApp {
     this.modalHostEl.innerHTML = `
       <div id="p2p-backdrop" role="dialog" aria-modal="true" aria-label="Serverless WebRTC P2P Wizard" class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
         <div class="w-full max-w-lg rbx-panel overflow-hidden text-xs">
-          <div class="bg-[#18569c] text-white px-4 py-2.5 flex items-center justify-between font-bold text-sm">
+          <div class="rbx-modal-header px-4 py-2.5 flex items-center justify-between font-bold text-sm">
             <span>Serverless WebRTC P2P / QR Wizard</span>
             <button id="p2p-close" type="button" class="text-xs text-blue-100 cursor-pointer">Close</button>
           </div>
@@ -2199,15 +2398,15 @@ export class BloxPortalApp {
               <div class="font-extrabold text-[#134a8a]">Host P2P</div>
               <button id="p2p-host-go" type="button" class="rbx-btn-blue w-full py-1.5 rounded">Generate Offer & QR</button>
               <canvas id="p2p-qr" width="128" height="128" class="mx-auto bg-white border hidden"></canvas>
-              <textarea id="p2p-offer-out" rows="2" readonly class="w-full bg-white border rounded p-1 font-mono text-rb-sm"></textarea>
-              <textarea id="p2p-ans-in" rows="2" placeholder="Paste Friend Answer..." class="w-full bg-white border rounded p-1 font-mono text-rb-sm"></textarea>
+              <textarea id="p2p-offer-out" rows="2" readonly class="w-full rb-input p-1 font-mono text-rb-sm"></textarea>
+              <textarea id="p2p-ans-in" rows="2" placeholder="Paste Friend Answer..." class="w-full rb-input p-1 font-mono text-rb-sm"></textarea>
               <button id="p2p-accept-ans" type="button" class="rbx-btn-play w-full py-1.5 rounded">Accept Answer</button>
             </div>
             <div class="rbx-subpanel p-3 space-y-2">
               <div class="font-extrabold text-[#134a8a]">Join P2P</div>
-              <textarea id="p2p-join-in" rows="3" placeholder="Paste Host Offer..." class="w-full bg-white border rounded p-1 font-mono text-rb-sm"></textarea>
+              <textarea id="p2p-join-in" rows="3" placeholder="Paste Host Offer..." class="w-full rb-input p-1 font-mono text-rb-sm"></textarea>
               <button id="p2p-join-go" type="button" class="rbx-btn-play w-full py-1.5 rounded">Join & Get Answer</button>
-              <textarea id="p2p-join-out" rows="3" readonly class="w-full bg-white border rounded p-1 font-mono text-rb-sm"></textarea>
+              <textarea id="p2p-join-out" rows="3" readonly class="w-full rb-input p-1 font-mono text-rb-sm"></textarea>
             </div>
           </div>
         </div>
@@ -2246,7 +2445,7 @@ export class BloxPortalApp {
     this.modalHostEl.innerHTML = `
       <div id="joining-modal" role="dialog" aria-modal="true" aria-label="Joining Server" class="fixed inset-0 z-[60] bg-black/65 flex items-center justify-center p-4">
         <div class="w-full max-w-md rbx-panel overflow-hidden text-[#1d2430]">
-          <div class="bg-gradient-to-b from-[#1d64b3] to-[#0f3d73] text-white px-4 py-2.5 font-extrabold text-sm flex items-center justify-between">
+          <div class="rbx-modal-header px-4 py-2.5 font-extrabold text-sm flex items-center justify-between">
             <span>ROADBLOCKS — Joining Server...</span>
             <span class="text-[11px] font-normal text-blue-100">Game Client</span>
           </div>
@@ -2298,10 +2497,11 @@ export class BloxPortalApp {
   public async launchGame(req: LaunchRequest, keepModal = false): Promise<void> {
     if (this.activeClient) { this.activeClient.dispose(); this.activeClient = null; }
     this.teardownActiveView();
+    disposeThumbnailRenderer();
     this.joiningCancelled = false;
 
     const official = PLACE_BY_ID[req.placeId as PlaceId];
-    const customPlace = req.customPlace || (official ? getOfficialPlaceRecord(official.id) || undefined : (await platformApi.fetchPlaceFull(req.placeId)) || undefined);
+    const customPlace = req.customPlace || (official ? (await loadOfficialPlaceRecord(official.id)) || undefined : (await platformApi.fetchPlaceFull(req.placeId)) || undefined);
     const title = customPlace?.title || official?.title || req.placeId;
     const thumb = customPlace?.thumbDataUrl || (official ? getCachedPlaceThumb(official.id, 0) || '' : '');
     const serverLabel = req.serverName || req.targetServer?.serverName || (req.mode.startsWith('ws') ? 'Roadblocks Online Server' : 'Solo + AI Bots');
@@ -2316,6 +2516,8 @@ export class BloxPortalApp {
     setStatus(`Connecting to ${serverLabel}...`);
 
     const wasStudioTest = !!req.isStudioTest;
+    const { InPageGameClient } = await import('./gameClient');
+    if (this.joiningCancelled) return;
     const client = new InPageGameClient(
       document.body,
       { ...req, customPlace },

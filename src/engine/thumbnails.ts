@@ -1,6 +1,7 @@
 // Procedural Offscreen 3D Thumbnail, R6 Portrait, and Classic Badge Icon Generator.
 // Reuses a single offscreen WebGL2 renderer (zero context leaks!) with real maps.ts geometry,
-// RenderBatches, and custom R6 avatars. Caches results in memory + localStorage.
+// RenderBatches, and custom R6 avatars. Supports time-sliced async portrait hydration,
+// IntersectionObserver prioritization, bounded LRU caching, and clean WebGL lifecycle recovery.
 
 import { WebGL2FallbackRenderer } from './rendererWebGL2';
 import { RenderBatches, HAT_TOP } from './instanceBuilder';
@@ -21,7 +22,7 @@ import {
   avatarKey,
 } from './avatar';
 import { PLACE_BY_ID, type PlaceId, type BadgeDef } from '../platform/places';
-import { OFFICIAL_PLACE_JSON_BY_ID, getOfficialPlaceRecord } from '../platform/officialPlaces';
+import { loadOfficialPlaceJson, loadOfficialPlaceRecord } from '../platform/officialPlaces/lazy';
 import { buildCorridorRound } from '../platform/obbyCorridor';
 import { BRICK_COLOR } from './colors';
 
@@ -31,12 +32,45 @@ const THUMB_H = 360;
 const PORTRAIT_SIZE = 224;
 const IDLE_DISPOSE_MS = 30_000;
 
-// Lazily allocated offscreen rendering resources (auto-disposed after idle!)
+const MAX_THUMB_CACHE = 48;
+const MAX_PORTRAIT_CACHE = 180;
+const MAX_BADGE_CACHE = 96;
+const MAX_PORTRAITS_PER_FRAME = 2;
+const FRAME_BUDGET_MS = 10;
+
+// Lightweight inline SVG placeholder so queued <img> elements never flash broken icons
+export const AVATAR_PLACEHOLDER_SVG =
+  'data:image/svg+xml,' +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#98c8f2"/><stop offset="100%" stop-color="#d9ebfa"/></linearGradient></defs><rect width="64" height="64" fill="url(#g)"/><circle cx="32" cy="24" r="10" fill="#ffffff" fill-opacity="0.45"/><rect x="18" y="37" width="28" height="20" rx="4" fill="#ffffff" fill-opacity="0.45"/></svg>'
+  );
+
+// Lazily allocated offscreen rendering resources (auto-disposed after idle or on game launch!)
 let offCanvas: HTMLCanvasElement | null = null;
 let offRenderer: WebGL2FallbackRenderer | null = null;
+let offContextLost = false;
 let scratchWorld: WorldState | null = null;
 let scratchBatches: RenderBatches | null = null;
 let idleDisposeTimer: ReturnType<typeof setTimeout> | null = null;
+
+function lruGet(map: Map<string, string>, key: string): string | undefined {
+  const val = map.get(key);
+  if (val !== undefined) {
+    map.delete(key);
+    map.set(key, val);
+  }
+  return val;
+}
+
+function lruSet(map: Map<string, string>, key: string, val: string, maxEntries: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(key, val);
+}
 
 function getScratchWorld(): WorldState {
   if (!scratchWorld) scratchWorld = new WorldState();
@@ -80,19 +114,48 @@ const memThumbCache = new Map<string, string>();
 const memPortraitCache = new Map<string, string>();
 const memBadgeCache = new Map<string, string>();
 let lastThumbGenMs = 0;
+let placeRenderDepth = 0;
+let scratchWorldEpoch = 0;
 
 export function getLastThumbGenMs(): number {
   return lastThumbGenMs;
 }
 
-function ensureOffscreenRenderer(w: number, h: number): WebGL2FallbackRenderer | null {
-  if (!offCanvas) {
-    offCanvas = document.createElement('canvas');
-    offCanvas.width = w;
-    offCanvas.height = h;
-    offRenderer = WebGL2FallbackRenderer.create(offCanvas, true);
+function onOffCanvasContextLost(e: Event): void {
+  e.preventDefault();
+  offContextLost = true;
+  if (offRenderer) {
+    try { offRenderer.dispose(); } catch { /* ignore */ }
+    offRenderer = null;
   }
-  if (!offRenderer || !offCanvas) return null;
+}
+
+function ensureOffscreenRenderer(w: number, h: number): WebGL2FallbackRenderer | null {
+  // Recover cleanly if a previous WebGL context failed or was lost (never latch failure forever)
+  if (!offCanvas || !offRenderer || offContextLost) {
+    if (offRenderer) {
+      try { offRenderer.dispose(); } catch { /* ignore */ }
+      offRenderer = null;
+    }
+    if (offCanvas) {
+      offCanvas.removeEventListener('webglcontextlost', onOffCanvasContextLost);
+      offCanvas = null;
+    }
+    offContextLost = false;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    canvas.addEventListener('webglcontextlost', onOffCanvasContextLost, false);
+    const created = WebGL2FallbackRenderer.create(canvas, true);
+    if (!created) {
+      canvas.removeEventListener('webglcontextlost', onOffCanvasContextLost);
+      return null;
+    }
+    offCanvas = canvas;
+    offRenderer = created;
+    return offRenderer;
+  }
+
   if (offCanvas.width !== w || offCanvas.height !== h) {
     offCanvas.width = w;
     offCanvas.height = h;
@@ -214,11 +277,11 @@ function placeShowcaseAvatar(
   world.setPlayerAvatar(slot, CLASSIC_AVATAR_PRESETS[presetIdx % CLASSIC_AVATAR_PRESETS.length].config);
 }
 
-function stagePlaceScene(placeId: PlaceId): void {
+async function stagePlaceScene(placeId: PlaceId): Promise<void> {
   const world = getScratchWorld();
   world.pConnected.fill(0);
   world.pAlive.fill(0);
-  const rec = getOfficialPlaceRecord(placeId);
+  const rec = await loadOfficialPlaceRecord(placeId);
   if (rec) {
     loadCustomPlace(
       world,
@@ -253,66 +316,138 @@ function stagePlaceScene(placeId: PlaceId): void {
 
 export function getCachedPlaceThumb(placeId: PlaceId, poseIdx = 0): string | null {
   const key = `roadblocks_thumb_${THUMB_VERSION}_${placeId}_${poseIdx}`;
-  const mem = memThumbCache.get(key);
+  const mem = lruGet(memThumbCache, key);
   if (mem) return mem;
   try {
     const ls = localStorage.getItem(key);
     if (ls && ls.startsWith('data:image/')) {
-      memThumbCache.set(key, ls);
+      lruSet(memThumbCache, key, ls, MAX_THUMB_CACHE);
       return ls;
     }
   } catch { /* ignore */ }
   return null;
 }
 
+function yieldMacrotask(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
 export async function renderPlaceThumbnails(placeId: PlaceId, force = false): Promise<string[]> {
   const place = PLACE_BY_ID[placeId];
-  const urls: string[] = [];
-  let needRender = force;
+  const cachedUrls: Array<string | null> = [null, null, null];
+  let needAny = force;
   for (let i = 0; i < 3; i++) {
     const cached = force ? null : getCachedPlaceThumb(placeId, i);
-    if (!cached) {
-      needRender = true;
-      break;
-    }
-    urls.push(cached);
+    cachedUrls[i] = cached;
+    if (!cached) needAny = true;
   }
-  if (!needRender && urls.length === 3) return urls;
+  if (!needAny) return cachedUrls as string[];
 
   const t0 = performance.now();
-  stagePlaceScene(placeId);
+  const placeJson = await loadOfficialPlaceJson(placeId);
+  const poses = placeJson?.cameraPoses || place.cameraPoses;
   const out: string[] = [];
-  const poses = OFFICIAL_PLACE_JSON_BY_ID[placeId]?.cameraPoses || place.cameraPoses;
-  for (let i = 0; i < 3; i++) {
-    const pose = poses[i] || place.cameraPoses[i];
-    const dataUrl = renderSceneToDataUrl(THUMB_W, THUMB_H, pose.eye, pose.target, 56, 2.4 + i * 0.5);
-    const key = `roadblocks_thumb_${THUMB_VERSION}_${placeId}_${i}`;
-    if (dataUrl) {
-      memThumbCache.set(key, dataUrl);
-      try { localStorage.setItem(key, dataUrl); } catch { /* ignore quota */ }
+  placeRenderDepth++;
+  try {
+    await stagePlaceScene(placeId);
+    let stagedEpoch = ++scratchWorldEpoch;
+    for (let i = 0; i < 3; i++) {
+      if (!force && cachedUrls[i]) {
+        out.push(cachedUrls[i]!);
+        continue;
+      }
+      if (i > 0) await yieldMacrotask();
+      if (scratchWorldEpoch !== stagedEpoch) {
+        await stagePlaceScene(placeId);
+        stagedEpoch = ++scratchWorldEpoch;
+      }
+      const pose = poses[i] || place.cameraPoses[i];
+      const dataUrl = renderSceneToDataUrl(THUMB_W, THUMB_H, pose.eye, pose.target, 56, 2.4 + i * 0.5);
+      const key = `roadblocks_thumb_${THUMB_VERSION}_${placeId}_${i}`;
+      if (dataUrl) {
+        lruSet(memThumbCache, key, dataUrl, MAX_THUMB_CACHE);
+        try { localStorage.setItem(key, dataUrl); } catch { /* ignore quota */ }
+      }
+      out.push(dataUrl);
     }
-    out.push(dataUrl);
+  } finally {
+    placeRenderDepth--;
+    if (placeRenderDepth === 0 && (portraitQueueHigh.length > 0 || portraitQueueNormal.length > 0)) {
+      schedulePortraitFlush();
+    }
   }
   lastThumbGenMs = +(performance.now() - t0).toFixed(1);
   return out;
 }
 
+/**
+ * Renders ONLY the single hero pose (pose 0) for cards — 3x faster than rendering all 3 poses.
+ */
 export async function renderPlaceHeroThumbnail(placeId: PlaceId): Promise<string> {
   const cached = getCachedPlaceThumb(placeId, 0);
   if (cached) return cached;
-  const all = await renderPlaceThumbnails(placeId);
-  return all[0] || '';
+
+  const place = PLACE_BY_ID[placeId];
+  const t0 = performance.now();
+  const placeJson = await loadOfficialPlaceJson(placeId);
+  const poses = placeJson?.cameraPoses || place.cameraPoses;
+  const pose = poses[0] || place.cameraPoses[0];
+  let dataUrl = '';
+  placeRenderDepth++;
+  try {
+    await stagePlaceScene(placeId);
+    scratchWorldEpoch++;
+    dataUrl = renderSceneToDataUrl(THUMB_W, THUMB_H, pose.eye, pose.target, 56, 2.4);
+  } finally {
+    placeRenderDepth--;
+    if (placeRenderDepth === 0 && (portraitQueueHigh.length > 0 || portraitQueueNormal.length > 0)) {
+      schedulePortraitFlush();
+    }
+  }
+  const key = `roadblocks_thumb_${THUMB_VERSION}_${placeId}_0`;
+  if (dataUrl) {
+    lruSet(memThumbCache, key, dataUrl, MAX_THUMB_CACHE);
+    try { localStorage.setItem(key, dataUrl); } catch { /* ignore quota */ }
+  }
+  lastThumbGenMs = +(performance.now() - t0).toFixed(1);
+  return dataUrl;
+}
+
+function buildPortraitCacheKey(
+  cfg: AvatarConfig,
+  mode: 'bust' | 'full',
+  customPixels?: number[] | null,
+  cacheKeyOverride?: string
+): string {
+  if (cacheKeyOverride) return `${mode}:${cacheKeyOverride}`;
+  const cKey = customPixels ? customPixels.join(',') : '';
+  return `${mode}:${avatarKey(cfg, cKey)}`;
+}
+
+export function getCachedAvatarPortrait(
+  cfg: AvatarConfig,
+  mode: 'bust' | 'full' = 'bust',
+  customPixels?: number[] | null,
+  cacheKeyOverride?: string
+): string | null {
+  const key = buildPortraitCacheKey(cfg, mode, customPixels, cacheKeyOverride);
+  return lruGet(memPortraitCache, key) ?? null;
 }
 
 /**
  * Renders a crisp 3D R6 Avatar Bust or Full-Body Portrait using the real engine.
  */
-export function renderAvatarPortrait(cfg: AvatarConfig, mode: 'bust' | 'full' = 'bust', customPixels?: number[] | null): string {
-  const cKey = customPixels ? customPixels.join(',') : '';
-  const key = `${mode}:${avatarKey(cfg, cKey)}`;
-  const cached = memPortraitCache.get(key);
+export function renderAvatarPortrait(
+  cfg: AvatarConfig,
+  mode: 'bust' | 'full' = 'bust',
+  customPixels?: number[] | null,
+  cacheKeyOverride?: string
+): string {
+  const key = buildPortraitCacheKey(cfg, mode, customPixels, cacheKeyOverride);
+  const cached = lruGet(memPortraitCache, key);
   if (cached) return cached;
 
+  scratchWorldEpoch++;
   const world = getScratchWorld();
   world.resetPools();
   world.pConnected.fill(0);
@@ -354,8 +489,215 @@ export function renderAvatarPortrait(cfg: AvatarConfig, mode: 'bust' | 'full' = 
   const baseTargetY = bust ? 4.72 : 2.75;
   const eye: [number, number, number] = [base[0] * k, target[1] + (base[1] - baseTargetY) * k, base[2] * k];
   const dataUrl = renderSceneToDataUrl(PORTRAIT_SIZE, PORTRAIT_SIZE, eye, target, 40, 1.2);
-  if (dataUrl) memPortraitCache.set(key, dataUrl);
+  if (dataUrl) lruSet(memPortraitCache, key, dataUrl, MAX_PORTRAIT_CACHE);
   return dataUrl;
+}
+
+// --- Time-sliced asynchronous Avatar Portrait Queue ---
+interface QueuedPortraitJob {
+  key: string;
+  cfg: AvatarConfig;
+  mode: 'bust' | 'full';
+  customPixels?: number[] | null;
+  cacheKeyOverride?: string;
+  priority: 'high' | 'normal';
+  waiters: Array<{ resolve: (url: string) => void; signal?: AbortSignal }>;
+}
+
+const portraitQueueHigh: QueuedPortraitJob[] = [];
+const portraitQueueNormal: QueuedPortraitJob[] = [];
+const inflightPortraits = new Map<string, QueuedPortraitJob>();
+let queueScheduled = false;
+
+function schedulePortraitFlush(): void {
+  if (queueScheduled) return;
+  queueScheduled = true;
+  const run = () => {
+    queueScheduled = false;
+    flushPortraitQueue();
+  };
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(run);
+  } else {
+    setTimeout(run, 0);
+  }
+}
+
+function flushPortraitQueue(): void {
+  if (placeRenderDepth > 0) {
+    schedulePortraitFlush();
+    return;
+  }
+  const start = performance.now();
+  let rendered = 0;
+
+  while (rendered < MAX_PORTRAITS_PER_FRAME && (portraitQueueHigh.length > 0 || portraitQueueNormal.length > 0)) {
+    const job = portraitQueueHigh.length > 0 ? portraitQueueHigh.shift()! : portraitQueueNormal.shift()!;
+    inflightPortraits.delete(job.key);
+
+    // Filter out aborted waiters before spending GPU time
+    const activeWaiters = job.waiters.filter((w) => !w.signal?.aborted);
+    if (activeWaiters.length === 0) continue;
+
+    let url = lruGet(memPortraitCache, job.key) ?? '';
+    if (!url) {
+      url = renderAvatarPortrait(job.cfg, job.mode, job.customPixels, job.cacheKeyOverride);
+      rendered++;
+    }
+    for (let i = 0; i < activeWaiters.length; i++) {
+      activeWaiters[i].resolve(url);
+    }
+    if (performance.now() - start >= FRAME_BUDGET_MS) break;
+  }
+
+  if (portraitQueueHigh.length > 0 || portraitQueueNormal.length > 0) {
+    schedulePortraitFlush();
+  }
+}
+
+export function clearAvatarPortraitQueue(): void {
+  while (portraitQueueHigh.length > 0) {
+    const job = portraitQueueHigh.shift()!;
+    inflightPortraits.delete(job.key);
+    for (const w of job.waiters) w.resolve('');
+  }
+  while (portraitQueueNormal.length > 0) {
+    const job = portraitQueueNormal.shift()!;
+    inflightPortraits.delete(job.key);
+    for (const w of job.waiters) w.resolve('');
+  }
+}
+
+export function requestAvatarPortraitAsync(
+  cfg: AvatarConfig,
+  mode: 'bust' | 'full' = 'bust',
+  customPixels?: number[] | null,
+  opts?: { cacheKey?: string; priority?: 'high' | 'normal'; signal?: AbortSignal }
+): Promise<string> {
+  if (opts?.signal?.aborted) return Promise.resolve('');
+  const key = buildPortraitCacheKey(cfg, mode, customPixels, opts?.cacheKey);
+  const cached = lruGet(memPortraitCache, key);
+  if (cached) return Promise.resolve(cached);
+
+  const priority = opts?.priority ?? 'normal';
+  return new Promise<string>((resolve) => {
+    const existing = inflightPortraits.get(key);
+    if (existing) {
+      existing.waiters.push({ resolve, signal: opts?.signal });
+      if (priority === 'high' && existing.priority !== 'high') {
+        const idx = portraitQueueNormal.indexOf(existing);
+        if (idx >= 0) {
+          portraitQueueNormal.splice(idx, 1);
+          existing.priority = 'high';
+          portraitQueueHigh.push(existing);
+        }
+      }
+      return;
+    }
+
+    const job: QueuedPortraitJob = {
+      key,
+      cfg: { ...cfg },
+      mode,
+      customPixels: customPixels ? [...customPixels] : null,
+      cacheKeyOverride: opts?.cacheKey,
+      priority,
+      waiters: [{ resolve, signal: opts?.signal }],
+    };
+    inflightPortraits.set(key, job);
+    if (priority === 'high') portraitQueueHigh.push(job);
+    else portraitQueueNormal.push(job);
+    schedulePortraitFlush();
+  });
+}
+
+export interface AvatarHydrationSpec {
+  cfg: AvatarConfig;
+  mode: 'bust' | 'full';
+  customPixels?: number[] | null;
+  cacheKey?: string;
+  priority?: 'high' | 'normal';
+}
+
+/**
+ * Lazily hydrates `img[data-avatar-key]` elements inside `scope` using IntersectionObserver
+ * (with graceful fallback) and time-sliced async portrait rendering. Returns a cancel/cleanup fn.
+ */
+export function hydrateAvatarImages(
+  scope: HTMLElement,
+  specs: Map<string, AvatarHydrationSpec>,
+  opts?: { rootMargin?: string }
+): () => void {
+  const imgs = Array.from(scope.querySelectorAll<HTMLImageElement>('img[data-avatar-key]'));
+  if (imgs.length === 0 || specs.size === 0) return () => {};
+
+  const ctrl = new AbortController();
+  const { signal } = ctrl;
+  let observer: IntersectionObserver | null = null;
+
+  const hydrateImg = (img: HTMLImageElement, priority: 'high' | 'normal') => {
+    if (signal.aborted || !img.isConnected) return;
+    const key = img.dataset.avatarKey;
+    if (!key) return;
+    const spec = specs.get(key);
+    if (!spec) return;
+    const cached = getCachedAvatarPortrait(spec.cfg, spec.mode, spec.customPixels, spec.cacheKey);
+    if (cached) {
+      if (img.src !== cached) img.src = cached;
+      img.removeAttribute('data-avatar-key');
+      return;
+    }
+    requestAvatarPortraitAsync(spec.cfg, spec.mode, spec.customPixels, {
+      cacheKey: spec.cacheKey,
+      priority: spec.priority ?? priority,
+      signal,
+    }).then((url) => {
+      if (signal.aborted || !url || !img.isConnected) return;
+      img.src = url;
+      img.removeAttribute('data-avatar-key');
+    });
+  };
+
+  if (typeof IntersectionObserver !== 'undefined') {
+    observer = new IntersectionObserver(
+      (entries) => {
+        if (signal.aborted) return;
+        for (let i = 0; i < entries.length; i++) {
+          const entry = entries[i];
+          if (!entry.isIntersecting) continue;
+          const img = entry.target as HTMLImageElement;
+          observer?.unobserve(img);
+          hydrateImg(img, 'high');
+        }
+      },
+      { rootMargin: opts?.rootMargin ?? '160px' }
+    );
+    for (let i = 0; i < imgs.length; i++) {
+      const img = imgs[i];
+      const key = img.dataset.avatarKey;
+      const spec = key ? specs.get(key) : undefined;
+      if (!spec) continue;
+      const cached = getCachedAvatarPortrait(spec.cfg, spec.mode, spec.customPixels, spec.cacheKey);
+      if (cached) {
+        if (img.src !== cached) img.src = cached;
+        img.removeAttribute('data-avatar-key');
+      } else {
+        observer.observe(img);
+      }
+    }
+  } else {
+    for (let i = 0; i < imgs.length; i++) {
+      hydrateImg(imgs[i], 'normal');
+    }
+  }
+
+  return () => {
+    ctrl.abort();
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+  };
 }
 
 /**
@@ -363,7 +705,7 @@ export function renderAvatarPortrait(cfg: AvatarConfig, mode: 'bust' | 'full' = 
  */
 export function generateBadgeIcon(badge: BadgeDef, unlocked: boolean): string {
   const key = `${badge.id}:${unlocked ? '1' : '0'}`;
-  const cached = memBadgeCache.get(key);
+  const cached = lruGet(memBadgeCache, key);
   if (cached) return cached;
 
   const c = document.createElement('canvas');
@@ -502,17 +844,22 @@ export function generateBadgeIcon(badge: BadgeDef, unlocked: boolean): string {
   ctx.restore();
 
   const url = c.toDataURL('image/png');
-  memBadgeCache.set(key, url);
+  lruSet(memBadgeCache, key, url, MAX_BADGE_CACHE);
   return url;
 }
 
 export function disposeThumbnailRenderer(): void {
   clearIdleDisposeTimer();
+  clearAvatarPortraitQueue();
+  offContextLost = false;
   if (offRenderer) {
-    offRenderer.dispose();
+    try { offRenderer.dispose(); } catch { /* ignore */ }
     offRenderer = null;
   }
-  offCanvas = null;
+  if (offCanvas) {
+    offCanvas.removeEventListener('webglcontextlost', onOffCanvasContextLost);
+    offCanvas = null;
+  }
   scratchWorld = null;
   scratchBatches = null;
 }

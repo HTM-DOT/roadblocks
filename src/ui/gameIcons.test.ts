@@ -94,4 +94,18 @@ test('src/index.css satisfies Task 1 design system, cascade, contrast, and acces
 
   assert.ok(!css.includes('.classic-bevel'), 'dead .classic-bevel selector must be removed');
   assert.ok(!css.includes('.classic-btn-green'), 'dead .classic-btn-green selector must be removed');
+
+  // Task 2 design system & GameGuiLayer invariants
+  assert.match(css, /\.rb-gui-style-classic-btn-green\b/, 'missing .rb-gui-style-classic-btn-green');
+  assert.match(css, /\.rb-gui-style-classic-btn-red\b/, 'missing .rb-gui-style-classic-btn-red');
+  assert.match(css, /\.rb-gui-style-classic-btn-amber\b/, 'missing .rb-gui-style-classic-btn-amber');
+  assert.match(css, /\.rb-gui-style-classic-btn-grey\b/, 'missing .rb-gui-style-classic-btn-grey');
+  assert.match(css, /\.rb-badge\s*\{/, 'missing .rb-badge');
+  assert.match(css, /\.rb-input-sm\s*\{/, 'missing .rb-input-sm');
+  assert.match(css, /\.rbx-modal-header\s*\{/, 'missing .rbx-modal-header');
+  assert.match(css, /\.rb-gui-host\s*\{/, 'missing .rb-gui-host');
+
+  assert.ok(!css.includes('.rb-btn-blue'), 'dead .rb-btn-blue selector must be removed');
+  assert.ok(!css.includes('.rb-muted'), 'dead .rb-muted selector must be removed');
+  assert.ok(!css.includes('.classic-btn-blue'), 'dead .classic-btn-blue selector must be removed');
 });

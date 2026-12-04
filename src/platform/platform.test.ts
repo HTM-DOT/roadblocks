@@ -297,3 +297,60 @@ test('PlatformClient Offline Sandbox: place gamepasses CRUD, purchase, ownsGamep
   assert.equal(client.ownsGamepass(vip.id), false);
   assert.equal(client.ownsGamepass('super vip', place.id), false);
 });
+
+test('Offline publishPlace preserves existing customGui and customAnimations when omitted on republish', async () => {
+  const mem = new Map<string, string>();
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, String(v)); },
+    removeItem: (k: string) => { mem.delete(k); },
+  };
+  (globalThis as any).window = {
+    location: { origin: 'http://localhost:3000', protocol: 'http:', host: 'localhost:3000', hostname: 'localhost', search: '' },
+  };
+  const { PlatformClient } = await import('./api');
+  const client = new PlatformClient();
+  client.appMode = 'offline';
+  client.mode = 'offline';
+
+  const initialGui = [{
+    id: 'hud-1', name: 'StatusPill', kind: 'text' as const, anchor: 'tl' as const,
+    x: 0, y: 0, w: 10, h: 10, ox: 12, oy: 12, ow: 120, oh: 28, visible: true, z: 1,
+    style: 'classic-pill' as const, text: 'Ready',
+  }];
+  const initialAnims = [{
+    id: 'anim-1', name: 'Wave', duration: 1, loop: false,
+    keys: [{ t: 0, p: [0, 0, 0, 0, 45, 0, 0, 0, 0, 0, 0] }],
+  }];
+
+  const created = await client.publishPlace({
+    title: 'Offline GUI Place',
+    description: 'Initial publish',
+    genre: 'Social',
+    maxPlayers: 8,
+    tools: [],
+    bricks: [{ x: 0, y: 1, z: 0, sx: 4, sy: 2, sz: 4, colorIdx: 0, mat: 0, flags: 1 }],
+    customGui: initialGui,
+    customAnimations: initialAnims,
+    thumbCamera: { eye: [10, 10, 10], target: [0, 0, 0] },
+    thumbDataUrl: '',
+  });
+  assert.equal(created.customGui?.length, 1);
+  assert.equal(created.customAnimations?.length, 1);
+
+  const republished = await client.publishPlace({
+    id: created.id,
+    title: 'Offline GUI Place v2',
+    description: 'Republished without gui/anims fields',
+    genre: 'Social',
+    maxPlayers: 8,
+    tools: [],
+    bricks: [{ x: 0, y: 1, z: 0, sx: 4, sy: 2, sz: 4, colorIdx: 0, mat: 0, flags: 1 }],
+    thumbCamera: { eye: [10, 10, 10], target: [0, 0, 0] },
+    thumbDataUrl: '',
+  });
+  assert.equal(republished.customGui?.length, 1, 'omitted customGui must preserve stored offline GUI');
+  assert.equal(republished.customGui?.[0].name, 'StatusPill');
+  assert.equal(republished.customAnimations?.length, 1, 'omitted customAnimations must preserve stored offline animations');
+  assert.equal(republished.customAnimations?.[0].name, 'Wave');
+});

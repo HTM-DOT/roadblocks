@@ -1,12 +1,11 @@
 import tailwindcss from '@tailwindcss/vite';
-import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
 import { defineConfig, type Plugin } from 'vite';
 
 /**
  * Inlines built JS and CSS assets directly into dist/index.html so the
- * production deliverable is a single self-contained offline HTML file.
+ * offline deliverable (SINGLE_FILE=1) is a single self-contained HTML file.
  */
 function singleFileOfflinePlugin(): Plugin {
   return {
@@ -24,7 +23,7 @@ function singleFileOfflinePlugin(): Plugin {
         if (fileName === 'index.html') continue;
         if (item.type === 'chunk' && fileName.endsWith('.js')) {
           const scriptRe = new RegExp(`<script[^>]*src=["']\\/?${fileName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}["'][^>]*><\\/script>`, 'g');
-          const safeCode = item.code.replace(/<\/script/gi, '<\\/script');
+          const safeCode = item.code.replace(/__VITE_PRELOAD__/g, 'void 0').replace(/<\/script/gi, '<\\/script');
           html = html.replace(scriptRe, () => `<script type="module">${safeCode}</script>`);
           delete bundle[fileName];
         } else if (item.type === 'asset' && fileName.endsWith('.css') && typeof item.source === 'string') {
@@ -40,11 +39,13 @@ function singleFileOfflinePlugin(): Plugin {
 }
 
 export default defineConfig(() => {
+  const isSingleFile = process.env.SINGLE_FILE === '1';
+
   return {
+    base: isSingleFile ? '/' : './',
     plugins: [
-      react(),
       tailwindcss(),
-      singleFileOfflinePlugin(),
+      ...(isSingleFile ? [singleFileOfflinePlugin()] : []),
       {
         name: 'copy-unbundled-src-assets',
         apply: 'build' as const,
@@ -61,12 +62,19 @@ export default defineConfig(() => {
     ],
     build: {
       target: 'es2022',
-      cssCodeSplit: false,
-      assetsInlineLimit: 100000000,
+      cssCodeSplit: !isSingleFile,
+      ...(isSingleFile ? { assetsInlineLimit: 100000000, modulePreload: false } : {}),
       rollupOptions: {
-        output: {
-          inlineDynamicImports: true,
-        },
+        output: isSingleFile
+          ? {
+              inlineDynamicImports: true,
+            }
+          : {
+              manualChunks(id) {
+                if (id.includes('@dimforge/rapier3d-compat')) return 'rapier3d';
+                return undefined;
+              },
+            },
       },
     },
     resolve: {

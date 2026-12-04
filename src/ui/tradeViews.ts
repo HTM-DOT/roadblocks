@@ -32,7 +32,7 @@ function itemAvatarFor(itemKey: string): AvatarConfig {
 
 function renderInstanceChip(inst: LimitedInstanceRecord | undefined, idFallback: string): string {
   if (!inst) {
-    return `<div class="rbx-subpanel p-1.5 text-[11px] text-[#64748b]">Item (${esc(idFallback.slice(0, 8))})</div>`;
+    return `<div class="rbx-subpanel p-1.5 text-[11px] text-rb-text-3">Item (${esc(idFallback.slice(0, 8))})</div>`;
   }
   const def = getOfficialItemDef(inst.itemKey);
   const name = def?.name || inst.itemKey;
@@ -43,7 +43,7 @@ function renderInstanceChip(inst: LimitedInstanceRecord | undefined, idFallback:
       <img src="${img}" alt="${esc(name)}" class="w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
       <div class="min-w-0">
         <div class="text-[11px] font-extrabold text-[#143d70] truncate">${esc(name)}</div>
-        <div class="text-[10px] text-[#556375] flex items-center gap-1">
+        <div class="text-rb-sm text-[#556375] flex items-center gap-1 tabular-nums">
           ${inst.serial !== null ? `<span class="font-bold text-[#b45309]">#${inst.serial}</span>` : `<span>Limited</span>`}
           ${rap !== null && rap !== undefined ? `<span>· RAP ${rap} R$</span>` : ''}
         </div>
@@ -114,7 +114,7 @@ export async function renderTradesPageView(
         s === 'accepted' ? 'bg-[#dcfce7] text-[#15803d]'
         : s === 'pending' ? 'bg-[#dbeafe] text-[#1d4ed8]'
         : 'bg-[#f1f5f9] text-[#475569]';
-      return `<span class="px-2 py-0.5 rounded-xs text-[10px] font-extrabold uppercase ${cls}">${esc(s)}</span>`;
+      return `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-extrabold uppercase ${cls}">${esc(s)}</span>`;
     };
 
     container.innerHTML = `
@@ -164,22 +164,22 @@ export async function renderTradesPageView(
 
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                       <div class="space-y-1.5">
-                        <div class="text-[11px] font-extrabold uppercase text-[#475569]">${esc(fromName)} Gives (RAP ${offerRap} R$)</div>
+                        <div class="text-[11px] font-extrabold uppercase text-[#475569] tabular-nums">${esc(fromName)} Gives (RAP ${offerRap} R$)</div>
                         <div class="grid grid-cols-2 gap-1.5">
                           ${tr.offerInstanceIds.length
                             ? tr.offerInstanceIds.map((id) => renderInstanceChip(data.instancesById[id], id)).join('')
-                            : `<div class="text-[11px] text-[#64748b] italic col-span-2">No items</div>`}
+                            : `<div class="text-[11px] text-rb-text-3 italic col-span-2">No items</div>`}
                         </div>
-                        ${tr.offerBux > 0 ? `<div class="text-xs font-extrabold text-[#15803d]">+ ${tr.offerBux} R$ <span class="text-[11px] font-normal text-[#556375]">(Recipient gets ${computeSellerPayout(tr.offerBux).net} R$ after 30% fee)</span></div>` : ''}
+                        ${tr.offerBux > 0 ? `<div class="text-xs font-extrabold text-[#15803d] tabular-nums">+ ${tr.offerBux} R$ <span class="text-[11px] font-normal text-[#556375]">(Recipient gets ${computeSellerPayout(tr.offerBux).net} R$ after 30% fee)</span></div>` : ''}
                       </div>
                       <div class="space-y-1.5">
-                        <div class="text-[11px] font-extrabold uppercase text-[#475569]">${esc(toName)} Gives (RAP ${reqRap} R$)</div>
+                        <div class="text-[11px] font-extrabold uppercase text-[#475569] tabular-nums">${esc(toName)} Gives (RAP ${reqRap} R$)</div>
                         <div class="grid grid-cols-2 gap-1.5">
                           ${tr.requestInstanceIds.length
                             ? tr.requestInstanceIds.map((id) => renderInstanceChip(data.instancesById[id], id)).join('')
-                            : `<div class="text-[11px] text-[#64748b] italic col-span-2">No items</div>`}
+                            : `<div class="text-[11px] text-rb-text-3 italic col-span-2">No items</div>`}
                         </div>
-                        ${tr.requestBux > 0 ? `<div class="text-xs font-extrabold text-[#15803d]">+ ${tr.requestBux} R$ <span class="text-[11px] font-normal text-[#556375]">(Recipient gets ${computeSellerPayout(tr.requestBux).net} R$ after 30% fee)</span></div>` : ''}
+                        ${tr.requestBux > 0 ? `<div class="text-xs font-extrabold text-[#15803d] tabular-nums">+ ${tr.requestBux} R$ <span class="text-[11px] font-normal text-[#556375]">(Recipient gets ${computeSellerPayout(tr.requestBux).net} R$ after 30% fee)</span></div>` : ''}
                       </div>
                     </div>
                   </article>
@@ -283,7 +283,7 @@ export async function openTradeComposerModal(
               <img src="${img}" alt="${esc(name)}" class="w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
               <div class="min-w-0">
                 <div class="text-[11px] font-extrabold text-[#143d70] truncate">${esc(name)}</div>
-                <div class="text-[10px] text-[#556375]">${inst.serial !== null ? `#${inst.serial}` : 'Limited'}</div>
+                <div class="text-rb-sm text-[#556375] tabular-nums">${inst.serial !== null ? `#${inst.serial}` : 'Limited'}</div>
               </div>
             </button>`;
         }).join('')}
@@ -305,20 +305,20 @@ export async function openTradeComposerModal(
               <label class="block text-xs font-bold text-[#334155]">
                 Add R$ (you have ${platformApi.currentUser!.roadbux} R$):
                 <input id="trc-offer-bux" type="number" min="0" max="${platformApi.currentUser!.roadbux}" step="1" value="${offerBux}"
-                  class="mt-1 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1 text-xs" />
+                  class="mt-1 w-full rb-input px-2 py-1 text-xs tabular-nums" />
               </label>
-              <div id="trc-offer-net" class="text-[11px] text-[#15803d] min-h-[16px]">${offerBux > 0 ? `${esc(targetUsername)} receives ${computeSellerPayout(offerBux).net} R$ (30% fee)` : ''}</div>
+              <div id="trc-offer-net" class="text-[11px] text-[#15803d] min-h-[16px] tabular-nums">${offerBux > 0 ? `${esc(targetUsername)} receives ${computeSellerPayout(offerBux).net} R$ (30% fee)` : ''}</div>
             </div>
 
             <div class="space-y-2">
-              <div class="text-xs font-extrabold text-[#134a8a]">${esc(targetUsername)}'s Items (${selectedTheirs.size}/${MAX_TRADE_ITEMS_PER_SIDE})</div>
+              <div class="text-xs font-extrabold text-[#134a8a] tabular-nums">${esc(targetUsername)}'s Items (${selectedTheirs.size}/${MAX_TRADE_ITEMS_PER_SIDE})</div>
               ${pickGrid(theirTradable, selectedTheirs, 'theirs')}
               <label class="block text-xs font-bold text-[#334155]">
                 Request R$:
                 <input id="trc-req-bux" type="number" min="0" max="1000000" step="1" value="${requestBux}"
-                  class="mt-1 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1 text-xs" />
+                  class="mt-1 w-full rb-input px-2 py-1 text-xs tabular-nums" />
               </label>
-              <div id="trc-req-net" class="text-[11px] text-[#15803d] min-h-[16px]">${requestBux > 0 ? `You receive ${computeSellerPayout(requestBux).net} R$ (30% fee)` : ''}</div>
+              <div id="trc-req-net" class="text-[11px] text-[#15803d] min-h-[16px] tabular-nums">${requestBux > 0 ? `You receive ${computeSellerPayout(requestBux).net} R$ (30% fee)` : ''}</div>
             </div>
           </div>
 

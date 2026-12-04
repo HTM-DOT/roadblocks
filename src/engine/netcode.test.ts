@@ -54,6 +54,7 @@ import {
   MAX_DEBRIS,
 } from './physics';
 import { loadMap } from './maps';
+import { packBricks, unpackBricks, type SerializedBrick } from '../../server/types';
 import { encodeQR } from './qrcode';
 
 test('binary input packet encodes and decodes with exact values and compact 24-byte size', () => {
@@ -967,4 +968,96 @@ test('Real-Physics Explosions: unanchoring BF_DESTRUCTIBLE bricks replicates BF_
   assert.ok(dynSeen.has(wallIdx), 'Client DynamicBodyInterpolator callback must receive unanchored brick');
   assert.ok(Math.abs(client.bPosY[wallIdx] - host.bPosY[wallIdx]) < 0.08, 'Client dynamic Y must match host');
   backend.dispose();
+});
+
+test('Workstream C P1 #7 regression: applySnapshotPacket on identical bricks produces 0 renderStaticVersion bumps and idle snapshots send 0 brick deltas', () => {
+  const host = new WorldState();
+  const client = new WorldState();
+  host.resetPools();
+  client.resetPools();
+  for (let i = 0; i < 40; i++) {
+    host.addBrick(i * 2, 2, 0, 2, 2, 2, 0.5, 0.25, 0.75, 0, BF_SOLID);
+    client.addBrick(i * 2, 2, 0, 2, 2, 2, 0.5, 0.25, 0.75, 0, BF_SOLID);
+  }
+
+  // Mark 24 bricks changed on host and trigger a late-joiner sync snapshot so all 24 are encoded
+  for (let i = 0; i < 24; i++) host.markBrickChanged(i);
+  const firstSnap = new Uint8Array(encodeSnapshotPacket(host, 1));
+  applySnapshotPacket(new DataView(firstSnap.buffer, firstSnap.byteOffset, firstSnap.byteLength), client, 0);
+
+  // Now re-apply the EXACT same snapshot containing 24 identical bricks -> must produce 0 renderStaticVersion bumps
+  const verBefore = client.renderStaticVersion;
+  applySnapshotPacket(new DataView(firstSnap.buffer, firstSnap.byteOffset, firstSnap.byteLength), client, 0);
+  assert.equal(client.renderStaticVersion - verBefore, 0, 'Identical brick deltas must produce 0 renderStaticVersion bumps');
+
+  // With bDirtyCount drained and bSyncAllBricksTicks === 0, idle snapshots must NOT re-send unchanged bricks
+  host.bSyncAllBricksTicks = 0;
+  const idleSnap = new Uint8Array(encodeSnapshotPacket(host, 2));
+  assert.ok(idleSnap.byteLength < firstSnap.byteLength - 300, `Idle snapshot should drop unchanged Priority 2 brick deltas (first=${firstSnap.byteLength}B, idle=${idleSnap.byteLength}B)`);
+
+  // When a late-joiner arrives (bSyncAllBricksTicks > 0), Priority 2 must still replicate bChangedList cleanly
+  host.bSyncAllBricksTicks = 5;
+  host.setBrickActive(3, 0);
+  while (host.bDirtyCount > 0) encodeSnapshotPacket(host, 3);
+  const lateClient = new WorldState();
+  lateClient.resetPools();
+  for (let i = 0; i < 40; i++) {
+    lateClient.addBrick(i * 2, 2, 0, 2, 2, 2, 0.5, 0.25, 0.75, 0, BF_SOLID);
+  }
+  const catchupSnap = new Uint8Array(encodeSnapshotPacket(host, 4));
+  applySnapshotPacket(new DataView(catchupSnap.buffer, catchupSnap.byteOffset, catchupSnap.byteLength), lateClient, 0);
+  assert.equal(lateClient.bActive[3], 0, 'Late-joiner catch-up snapshot must still deliver bChangedList state');
+});
+
+test('Workstream C P2 #28 regression: packBricks / unpackBricks round-trip numeric equivalence', () => {
+  const input: SerializedBrick[] = [
+    {
+      x: 12.3456, y: -0.004, z: -99.999,
+      sx: 4.125, sy: 1.5, sz: 8.666,
+      colorIdx: 5, mat: 2, flags: BF_SOLID,
+      alpha: 0.754, param: 3,
+      moveAxis: 2, moveAmp: 6.256, moveFreq: 1.555, movePhase: 0.789,
+      tag: '  elevator_1  ',
+    },
+    {
+      x: 0, y: 10.25, z: 0,
+      sx: 2, sy: 2, sz: 2,
+      colorIdx: 1, mat: 0, flags: BF_SOLID,
+      alpha: 1, param: 0,
+      shape: 2, rotY: 3,
+      prompt: 'Press E to Open',
+      anchored: false,
+      quat: [0, 0.7071, 0, 0.7071],
+      density: 2.5, friction: 0.4, restitution: 0.2, clickDist: 24,
+    },
+  ];
+  const packed = packBricks(input);
+  assert.equal(packed.rows.length, 2);
+  assert.equal(packed.rows[0].length, 16);
+  assert.equal(packed.rows[1].length, 19);
+  // Ensure -0.004 rounds to +0 (not -0)
+  assert.ok(Object.is(packed.rows[0][1], 0), 'Near-zero negative must normalize to +0');
+
+  const unpacked = unpackBricks(packed);
+  assert.equal(unpacked.length, 2);
+  assert.equal(unpacked[0].x, 12.35);
+  assert.equal(unpacked[0].y, 0);
+  assert.equal(unpacked[0].z, -100);
+  assert.equal(unpacked[0].sx, 4.13);
+  assert.equal(unpacked[0].sy, 1.5);
+  assert.equal(unpacked[0].sz, 8.67);
+  assert.equal(unpacked[0].alpha, 0.75);
+  assert.equal(unpacked[0].moveAmp, 6.26);
+  assert.equal(unpacked[0].moveFreq, 1.56);
+  assert.equal(unpacked[0].movePhase, 0.79);
+  assert.equal(unpacked[0].tag, 'elevator_1');
+  assert.equal(unpacked[1].shape, 2);
+  assert.equal(unpacked[1].rotY, 3);
+  assert.equal(unpacked[1].prompt, 'Press E to Open');
+  assert.equal(unpacked[1].anchored, false);
+  assert.deepEqual(unpacked[1].quat, [0, 0.7071, 0, 0.7071]);
+  assert.equal(unpacked[1].density, 2.5);
+  assert.equal(unpacked[1].friction, 0.4);
+  assert.equal(unpacked[1].restitution, 0.2);
+  assert.equal(unpacked[1].clickDist, 24);
 });

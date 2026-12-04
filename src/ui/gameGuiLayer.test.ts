@@ -325,3 +325,72 @@ test('GameGuiLayer applies Roadblocks style classes, auto-layout, textAlign/wrap
     layer.destroy();
   });
 });
+
+test('GameGuiLayer adds rb-gui-host to host, preserves CSS cascade for classic-card/classic-btn-grey, omits inline font-weight:800, and formats styled bg shorthand without comma', () => {
+  withMockDom((host) => {
+    host.className = 'existing-layer';
+    const layer = new GameGuiLayer(
+      host as unknown as HTMLElement,
+      [
+        base({
+          id: 'card', name: 'Card', kind: 'frame', style: 'classic-card',
+          layout: 'col', pad: 8, gap: 6, w: 0, h: 0, ow: 240, oh: 0,
+        }),
+        base({
+          id: 'cardText', name: 'CardText', kind: 'text', parent: 'card',
+          text: 'Hello', w: 0, h: 0, ow: 0, oh: 0,
+        }),
+        base({
+          id: 'greyBtn', name: 'GreyBtn', kind: 'button', parent: 'card', style: 'classic-btn-grey',
+          text: 'Cancel', w: 0, h: 0, ow: 0, oh: 32,
+        }),
+        base({
+          id: 'blueBtn', name: 'BlueBtn', kind: 'button', style: 'classic-btn',
+          text: 'Action', bg: '#2563eb', w: 0, h: 0, ow: 120, oh: 32,
+        }),
+      ],
+      () => {},
+    );
+
+    // (a) host gets rb-gui-host class without clobbering existing class
+    assert.ok(host.className.split(/\s+/).includes('rb-gui-host'), 'host must include rb-gui-host class');
+    assert.ok(host.className.split(/\s+/).includes('existing-layer'), 'host must keep existing classes');
+
+    const [cardEl, blueBtnEl] = host.children;
+    const [cardTextEl, greyBtnEl] = cardEl.children;
+
+    // (b) classic-card child and classic-btn-grey do NOT get inline #ffffff color
+    const cardTextLabel = cardTextEl.children[0];
+    const greyBtnLabel = greyBtnEl.children[0];
+    assert.notEqual(cardTextLabel.style.color, '#ffffff', 'classic-card child label must not hardcode inline #ffffff');
+    assert.notEqual(greyBtnLabel.style.color, '#ffffff', 'classic-btn-grey label must not hardcode inline #ffffff');
+
+    // (c) makeLabel does NOT hardcode font-weight:800 inline
+    assert.ok(!cardTextLabel.style.cssText?.includes('font-weight:800'), 'makeLabel must not hardcode inline font-weight:800');
+    assert.ok(!greyBtnLabel.style.cssText?.includes('font-weight:800'), 'makeLabel must not hardcode inline font-weight:800');
+
+    // (d) setColor('bg') on a styled element preserves valid linear-gradient(...) #hex without comma before color
+    assert.match(
+      blueBtnEl.style.background,
+      /^linear-gradient\(.+\) #2563eb$/,
+      'styled initial bg must be valid CSS shorthand linear-gradient(...) #hex without comma before color',
+    );
+    layer.applyOp({ t: 'color', n: 'BlueBtn', part: 'bg', v: '#16a34a' });
+    assert.match(
+      blueBtnEl.style.background,
+      /^linear-gradient\(.+\) #16a34a$/,
+      'styled runtime bg op must be valid CSS shorthand linear-gradient(...) #hex without comma before color',
+    );
+    assert.ok(!blueBtnEl.style.background.includes(', #'), 'must not have comma before background color');
+
+    layer.destroy();
+  });
+});
+
+test('GameGuiLayer adds rb-gui-has-kbd class on buttons with a hotkey', () => {
+  withMockDom(() => {
+    const host = new MockEl('div');
+    new GameGuiLayer(host as unknown as HTMLElement, [base({ id: 'b1', name: 'Dash', kind: 'button', text: 'Dash', key: 'F' })], () => {});
+    assert.ok(host.children[0].className.split(/\s+/).includes('rb-gui-has-kbd'));
+  });
+});

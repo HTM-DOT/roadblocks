@@ -507,59 +507,70 @@ export interface DbStateSnapshot {
   gamepasses?: Record<string, PlaceGamepassRecord>;
 }
 
+function round2(v: number): number {
+  return Math.round(v * 100) / 100 || 0;
+}
+
 export function packBricks(bricks: readonly SerializedBrick[]): PackedPlaceBricks {
+  const len = bricks.length;
   const tagMap = new Map<string, number>();
   const tags: string[] = [];
   const promptMap = new Map<string, number>();
   const prompts: string[] = [];
-  const rows: PackedBrickTuple[] = new Array(bricks.length);
-  const phys: Record<number, { a?: boolean; q?: [number, number, number, number]; d?: number; f?: number; r?: number; cd?: number }> = {};
-  let hasPhys = false;
-  for (let i = 0; i < bricks.length; i++) {
+  const rows: PackedBrickTuple[] = new Array(len);
+  let phys: Record<number, { a?: boolean; q?: [number, number, number, number]; d?: number; f?: number; r?: number; cd?: number }> | undefined;
+  for (let i = 0; i < len; i++) {
     const b = bricks[i];
     let tagIdx = -1;
-    if (b.tag && b.tag.trim()) {
-      const clean = b.tag.trim().slice(0, 32);
-      const existing = tagMap.get(clean);
-      if (existing !== undefined) tagIdx = existing;
-      else {
-        tagIdx = tags.length;
-        tags.push(clean);
-        tagMap.set(clean, tagIdx);
+    if (b.tag) {
+      const trimmed = b.tag.trim();
+      if (trimmed) {
+        const clean = trimmed.length > 32 ? trimmed.slice(0, 32) : trimmed;
+        const existing = tagMap.get(clean);
+        if (existing !== undefined) tagIdx = existing;
+        else {
+          tagIdx = tags.length;
+          tags.push(clean);
+          tagMap.set(clean, tagIdx);
+        }
       }
     }
     let promptIdx = -1;
-    if (b.prompt && b.prompt.trim()) {
-      const cleanP = b.prompt.trim().slice(0, 48);
-      const existingP = promptMap.get(cleanP);
-      if (existingP !== undefined) promptIdx = existingP;
-      else {
-        promptIdx = prompts.length;
-        prompts.push(cleanP);
-        promptMap.set(cleanP, promptIdx);
+    if (b.prompt) {
+      const trimmedP = b.prompt.trim();
+      if (trimmedP) {
+        const cleanP = trimmedP.length > 48 ? trimmedP.slice(0, 48) : trimmedP;
+        const existingP = promptMap.get(cleanP);
+        if (existingP !== undefined) promptIdx = existingP;
+        else {
+          promptIdx = prompts.length;
+          prompts.push(cleanP);
+          promptMap.set(cleanP, promptIdx);
+        }
       }
     }
     const shape = (b.shape ?? 0) | 0;
     const rotY = ((b.rotY ?? 0) & 3);
     const flags = (b.flags | 0) | (b.anchored === false ? (1 << 15) : 0);
-    const row: PackedBrickTuple = [
-      +b.x.toFixed(2), +b.y.toFixed(2), +b.z.toFixed(2),
-      +b.sx.toFixed(2), +b.sy.toFixed(2), +b.sz.toFixed(2),
-      b.colorIdx | 0, b.mat | 0, flags,
-      b.alpha !== undefined ? +b.alpha.toFixed(2) : 1,
-      (b.param ?? 0) | 0,
-      (b.moveAxis ?? 0) | 0,
-      b.moveAmp ? +b.moveAmp.toFixed(2) : 0,
-      b.moveFreq ? +b.moveFreq.toFixed(2) : 0,
-      b.movePhase ? +b.movePhase.toFixed(2) : 0,
-      tagIdx,
-    ];
-    if (shape !== 0 || rotY !== 0 || promptIdx >= 0) {
-      row.push(shape, rotY, promptIdx);
-    }
-    rows[i] = row;
+    const x = round2(b.x);
+    const y = round2(b.y);
+    const z = round2(b.z);
+    const sx = round2(b.sx);
+    const sy = round2(b.sy);
+    const sz = round2(b.sz);
+    const colorIdx = b.colorIdx | 0;
+    const mat = b.mat | 0;
+    const alpha = b.alpha !== undefined ? round2(b.alpha) : 1;
+    const param = (b.param ?? 0) | 0;
+    const moveAxis = (b.moveAxis ?? 0) | 0;
+    const moveAmp = b.moveAmp ? round2(b.moveAmp) : 0;
+    const moveFreq = b.moveFreq ? round2(b.moveFreq) : 0;
+    const movePhase = b.movePhase ? round2(b.movePhase) : 0;
+    rows[i] = (shape !== 0 || rotY !== 0 || promptIdx >= 0)
+      ? [x, y, z, sx, sy, sz, colorIdx, mat, flags, alpha, param, moveAxis, moveAmp, moveFreq, movePhase, tagIdx, shape, rotY, promptIdx]
+      : [x, y, z, sx, sy, sz, colorIdx, mat, flags, alpha, param, moveAxis, moveAmp, moveFreq, movePhase, tagIdx];
     if (b.anchored === false || b.quat || b.density !== undefined || b.friction !== undefined || b.restitution !== undefined || b.clickDist !== undefined) {
-      hasPhys = true;
+      if (!phys) phys = {};
       const entry: { a?: boolean; q?: [number, number, number, number]; d?: number; f?: number; r?: number; cd?: number } = {};
       if (b.anchored === false) entry.a = false;
       if (b.quat) entry.q = b.quat;
@@ -571,7 +582,7 @@ export function packBricks(bricks: readonly SerializedBrick[]): PackedPlaceBrick
     }
   }
   const out: PackedPlaceBricks = prompts.length > 0 ? { v: 1, tags, prompts, rows } : { v: 1, tags, rows };
-  if (hasPhys) out.phys = phys;
+  if (phys) out.phys = phys;
   return out;
 }
 
@@ -579,16 +590,21 @@ export function unpackBricks(packed: PackedPlaceBricks | undefined, fallback?: S
   if (!packed || !Array.isArray(packed.rows)) {
     return Array.isArray(fallback) ? fallback : [];
   }
+  const rows = packed.rows;
+  const len = rows.length;
   const tags = Array.isArray(packed.tags) ? packed.tags : [];
+  const tagsLen = tags.length;
   const prompts = Array.isArray(packed.prompts) ? packed.prompts : [];
-  const phys = packed.phys || {};
-  const out: SerializedBrick[] = new Array(packed.rows.length);
-  for (let i = 0; i < packed.rows.length; i++) {
-    const r = packed.rows[i];
+  const promptsLen = prompts.length;
+  const phys = packed.phys;
+  const out: SerializedBrick[] = new Array(len);
+  for (let i = 0; i < len; i++) {
+    const r = rows[i];
+    const tIdx = r[15];
     const pIdx = r[18] ?? -1;
-    const pm = phys[i];
     const flags = r[8];
-    const anchored = pm?.a === false || ((flags & (1 << 15)) !== 0) ? false : undefined;
+    const pm = phys ? phys[i] : undefined;
+    const anchored = (pm !== undefined && pm.a === false) || ((flags & (1 << 15)) !== 0) ? false : undefined;
     out[i] = {
       x: r[0], y: r[1], z: r[2],
       sx: r[3], sy: r[4], sz: r[5],
@@ -598,16 +614,16 @@ export function unpackBricks(packed: PackedPlaceBricks | undefined, fallback?: S
       moveAmp: r[12] || undefined,
       moveFreq: r[13] || undefined,
       movePhase: r[14] || undefined,
-      tag: r[15] >= 0 && r[15] < tags.length ? tags[r[15]] : undefined,
+      tag: tIdx >= 0 && tIdx < tagsLen ? tags[tIdx] : undefined,
       shape: r[16] || undefined,
       rotY: r[17] || undefined,
-      prompt: pIdx >= 0 && pIdx < prompts.length ? prompts[pIdx] : undefined,
+      prompt: pIdx >= 0 && pIdx < promptsLen ? prompts[pIdx] : undefined,
       anchored,
-      quat: pm?.q,
-      density: pm?.d,
-      friction: pm?.f,
-      restitution: pm?.r,
-      clickDist: pm?.cd,
+      quat: pm ? pm.q : undefined,
+      density: pm ? pm.d : undefined,
+      friction: pm ? pm.f : undefined,
+      restitution: pm ? pm.r : undefined,
+      clickDist: pm ? pm.cd : undefined,
     };
   }
   return out;

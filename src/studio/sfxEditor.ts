@@ -331,7 +331,7 @@ export class CustomSfxEditor {
                 <span id="sfx-clip" class="hidden px-1 rounded bg-[#ef4444] text-white text-rb-sm">CLIP!</span>
               </div>
               <div class="h-4 bg-[#1e293b] rounded overflow-hidden border border-[#334155]">
-                <div id="sfx-peak-fill" class="h-full transition-all duration-75" style="width:0%;background:#22c55e"></div>
+                <div id="sfx-peak-fill" class="h-full transition-[width] duration-75" style="width:0%;background:#22c55e"></div>
               </div>
               <div class="text-rb-sm text-[#cbd5e1] leading-tight">
                 Hear &amp; see every edit live — zero guesswork.

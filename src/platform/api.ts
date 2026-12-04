@@ -36,7 +36,7 @@ import {
 import { computeSellerPayout } from './economy';
 import { createDailyQuestState, type DailyQuestState } from './quests';
 import { PLACE_BY_ID, PLACES, type PlaceId } from './places';
-import { getOfficialPlaceRecord } from './officialPlaces';
+import { loadOfficialPlaceRecord } from './officialPlaces/lazy';
 import {
   type AvatarConfig,
   HAT_DEFS,
@@ -862,7 +862,7 @@ export class PlatformClient {
   // --- Places & Studio Publishing (up to 12,000 bricks + Scratch scripts) ---
   public async fetchPlaceFull(placeId: string): Promise<PublishedPlaceRecord | null> {
     if (PLACE_BY_ID[placeId as PlaceId]) {
-      const official = getOfficialPlaceRecord(placeId as PlaceId);
+      const official = await loadOfficialPlaceRecord(placeId as PlaceId);
       if (official) {
         const c = this.officialCounters[placeId];
         return {
@@ -979,6 +979,7 @@ export class PlatformClient {
 
     // Offline Sandbox isolated local save
     const now = Date.now();
+    const existing = payload.id ? this.offlinePlaces.find((p) => p.id === payload.id) : undefined;
     const rec: PublishedPlaceRecord = {
       id: payload.id || 'offline-' + Math.random().toString(36).slice(2, 9),
       creatorId: 'offline-local',
@@ -993,8 +994,8 @@ export class PlatformClient {
       scripts: cleanScripts,
       customSfx: cleanSfx,
       customTools: cleanCustomTools,
-      customGui: cleanGui ?? [],
-      customAnimations: cleanAnims ?? [],
+      customGui: cleanGui !== undefined ? cleanGui : (existing?.customGui ?? []),
+      customAnimations: cleanAnims !== undefined ? cleanAnims : (existing?.customAnimations ?? []),
       joints: cleanJoints,
       killPlaneY: payload.killPlaneY ?? -28,
       persistentWorld: payload.persistentWorld ?? false,

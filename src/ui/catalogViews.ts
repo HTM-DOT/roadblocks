@@ -3,6 +3,7 @@ import { uiSound } from './uiSounds';
 // Single-currency pricing, Limited / Limited-U / 24h countdown, RAP, and R$ Resale market.
 
 import {
+  BRICK_PALETTE,
   HAT_DEFS,
   FACE_DEFS,
   TSHIRT_DEFS,
@@ -14,11 +15,34 @@ import {
   type ItemCurrency,
 } from '../engine/avatar';
 import { computeSellerPayout, formatCountdown, MIN_RESALE_PRICE_BUX } from '../platform/economy';
-import { renderAvatarPortrait } from '../engine/thumbnails';
+import {
+  AVATAR_PLACEHOLDER_SVG,
+  getCachedAvatarPortrait,
+  hydrateAvatarImages,
+  type AvatarHydrationSpec,
+} from '../engine/thumbnails';
 import { AvatarViewport } from './avatarViewport';
 import { platformApi } from '../platform/api';
 import { store } from '../platform/store';
-import { drawPixels16 } from './studioViews';
+
+function drawPixels16(canvas: HTMLCanvasElement, pixels: number[]): void {
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  const cw = w / 16;
+  const ch = h / 16;
+  for (let r = 0; r < 16; r++) {
+    for (let c = 0; c < 16; c++) {
+      const v = pixels[r * 16 + c] || 0;
+      if (v > 0 && v <= BRICK_PALETTE.length) {
+        ctx.fillStyle = BRICK_PALETTE[v - 1].hex;
+        ctx.fillRect(Math.floor(c * cw), Math.floor(r * ch), Math.ceil(cw), Math.ceil(ch));
+      }
+    }
+  }
+}
 import { uiIcon } from './uiIcons';
 import type { LimitedItemMeta } from '../../server/types';
 
@@ -301,15 +325,15 @@ function renderLimitedBadge(item: UnifiedCatalogItem): string {
   if (!m) {
     if (item.bundleStockMeta) {
       const left = Math.max(0, item.bundleStockMeta.stock - item.bundleStockMeta.minted);
-      return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-extrabold bg-[#d97706] text-white inline-flex items-center gap-1">${uiIcon('sparkle', 'w-3 h-3')}LIMITED U · ${left > 0 ? `${left}/${item.bundleStockMeta.stock}` : 'SOLD OUT'}</span>`;
+      return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-extrabold bg-rb-warning text-white inline-flex items-center gap-1 tabular-nums">${uiIcon('sparkle', 'w-3 h-3')}LIMITED U · ${left > 0 ? `${left}/${item.bundleStockMeta.stock}` : 'SOLD OUT'}</span>`;
     }
     if (item.offSale) return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#475569] text-white">OFF SALE</span>`;
-    if (item.kind === 'custom-tshirt') return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#6b327c] text-white">Community</span>`;
+    if (item.kind === 'custom-tshirt') return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-rb-navy text-white">Community</span>`;
     return '';
   }
   if (m.status === 'limited-u') {
     const left = Math.max(0, (m.stock ?? 0) - m.minted);
-    return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-extrabold bg-[#d97706] text-white inline-flex items-center gap-1">${uiIcon('sparkle', 'w-3 h-3')}LIMITED U · ${left > 0 ? `${left}/${m.stock}` : 'SOLD OUT'}</span>`;
+    return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-extrabold bg-rb-warning text-white inline-flex items-center gap-1 tabular-nums">${uiIcon('sparkle', 'w-3 h-3')}LIMITED U · ${left > 0 ? `${left}/${m.stock}` : 'SOLD OUT'}</span>`;
   }
   if (m.status === 'limited') {
     return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-extrabold bg-[#15803d] text-white inline-flex items-center gap-1">${uiIcon('sparkle', 'w-3 h-3')}LIMITED</span>`;
@@ -333,29 +357,11 @@ function sortPriceValue(item: UnifiedCatalogItem): number {
 export function renderCatalogBrowseView(
   container: HTMLElement,
   state: CatalogFilterState,
-  onStateChange: () => void,
+  _onStateChange: () => void,
   cb: CatalogCallbacks
-): void {
+): { dispose: () => void } {
   const isOffline = platformApi.isOfflineMode();
   const all = getAllCatalogItems();
-  const filtered = all.filter((item) => {
-    if (state.category === 'featured' && !item.featured) return false;
-    if (state.category === 'limiteds' && !isItemLimitedOrScheduled(item.limitedMeta) && !item.bundleStockMeta) return false;
-    if (state.category !== 'featured' && state.category !== 'limiteds' && item.category !== state.category) return false;
-    if (state.currency === 'free' && !isItemFree(item)) return false;
-    if (state.currency === 'tix' && item.currency !== 'tix') return false;
-    if (state.currency === 'bux' && item.currency !== 'bux') return false;
-    if (state.search) {
-      const q = state.search.toLowerCase();
-      if (!item.name.toLowerCase().includes(q) && !item.creator.toLowerCase().includes(q)) return false;
-    }
-    return true;
-  }).sort((a, b) => {
-    if (state.sort === 'price-asc') return sortPriceValue(a) - sortPriceValue(b);
-    if (state.sort === 'price-desc') return sortPriceValue(b) - sortPriceValue(a);
-    if (state.sort === 'newest') return b.createdAt - a.createdAt;
-    return b.sales - a.sales;
-  });
 
   const cats: Array<[CatalogCategory, string]> = [
     ['featured', 'Featured'],
@@ -376,14 +382,14 @@ export function renderCatalogBrowseView(
         </div>
         <div class="flex flex-wrap lg:flex-nowrap items-center gap-1.5 shrink-0">
           <input id="catm-search" type="search" value="${esc(state.search)}" placeholder="Search Catalog..."
-            class="bg-white border border-[#aeb7c4] rounded px-2.5 py-1.5 text-xs w-36 outline-none focus:border-[#196ec7]" />
-          <select id="catm-cur" class="bg-white border border-[#aeb7c4] rounded px-2 py-1.5 text-xs font-bold">
+            class="rb-input px-2.5 py-1.5 text-xs w-36" />
+          <select id="catm-cur" class="rb-input px-2 py-1.5 text-xs font-bold">
             <option value="all" ${state.currency === 'all' ? 'selected' : ''}>All Currencies</option>
             <option value="free" ${state.currency === 'free' ? 'selected' : ''}>Free</option>
             <option value="tix" ${state.currency === 'tix' ? 'selected' : ''}>Tix</option>
             <option value="bux" ${state.currency === 'bux' ? 'selected' : ''}>R$ (Roadbux)</option>
           </select>
-          <select id="catm-sort" class="bg-white border border-[#aeb7c4] rounded px-2 py-1.5 text-xs font-bold">
+          <select id="catm-sort" class="rb-input px-2 py-1.5 text-xs font-bold">
             <option value="popular" ${state.sort === 'popular' ? 'selected' : ''}>Popular</option>
             <option value="price-asc" ${state.sort === 'price-asc' ? 'selected' : ''}>Price: Low to High</option>
             <option value="price-desc" ${state.sort === 'price-desc' ? 'selected' : ''}>Price: High to Low</option>
@@ -399,83 +405,138 @@ export function renderCatalogBrowseView(
         `).join('')}
       </div>
 
-      <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5">
-        ${filtered.length === 0
-          ? `<div class="col-span-full rbx-panel p-8 text-center text-xs text-[#556375]">No Catalog items match your filter.</div>`
-          : filtered.map((item) => {
-              const owned = isItemOwned(item);
-              const img = renderAvatarPortrait(item.previewAvatar, item.portraitMode ?? (item.kind === 'bundle' || item.kind === 'tshirt' || item.kind === 'custom-tshirt' ? 'full' : 'bust'), item.customPixels);
-              const priceColor = item.currency === 'bux' ? 'text-[#15803d]' : 'text-[#b45309]';
-              const footerLeft = item.offSale
-                ? (item.bestResaleBux !== null
-                    ? `<span class="text-[#15803d]">From ${item.bestResaleBux.toLocaleString('en-US')} R$</span>`
-                    : `<span class="text-[#64748b]">Off Sale</span>`)
-                : (item.bundleOnly
-                    ? `<span class="text-[#6b327c]">Bundle Only</span>`
-                    : `<span class="${priceColor}">${formatItemPrice(item)}</span>`);
-              const footerRight = item.rapBux !== null
-                ? `<span class="text-[#0f766e]">RAP ${item.rapBux.toLocaleString('en-US')} R$</span>`
-                : `<span class="text-[#64748b] font-normal">${item.sales} sold</span>`;
-              return `
-                <article class="rbx-card overflow-hidden flex flex-col cursor-pointer" role="button" tabindex="0" data-open-item="${esc(item.key)}">
-                  <div class="relative aspect-square bg-gradient-to-b from-[#98c8f2] to-[#d9ebfa] border-b border-[#c4ccd6] overflow-hidden">
-                    <img src="${img}" alt="${esc(item.name)}" class="w-full h-full object-cover" />
-                    ${owned ? `<span class="absolute top-2 right-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#1d8a34] text-white">Owned</span>` : ''}
-                    ${renderLimitedBadge(item)}
-                  </div>
-                  <div class="p-2.5 flex-1 flex flex-col justify-between gap-1">
-                    <div>
-                      <div class="text-xs font-extrabold text-[#143d70] truncate">${esc(item.name)}</div>
-                      <div class="text-[11px] text-[#5d6b7d] flex items-center gap-1">
-                        <span>By <span class="text-[#196ec7] font-bold">${esc(item.creator)}</span></span>
-                        ${item.isOfficialCreator ? '<span class="rb-official-pill">OFFICIAL</span>' : ''}
-                      </div>
-                    </div>
-                    <div class="flex items-center justify-between text-[11px] font-bold pt-1 border-t border-[#e5e9ef]">
-                      ${footerLeft}
-                      ${footerRight}
-                    </div>
-                  </div>
-                </article>
-              `;
-            }).join('')
-        }
-      </div>
+      <div id="catm-grid" class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3.5"></div>
     </div>
   `;
 
+  const gridEl = container.querySelector('#catm-grid') as HTMLElement;
+  let cancelHydrate: (() => void) | null = null;
+  let searchDebounce = 0;
+
+  const renderGrid = () => {
+    if (cancelHydrate) {
+      cancelHydrate();
+      cancelHydrate = null;
+    }
+
+    const filtered = all.filter((item) => {
+      if (state.category === 'featured' && !item.featured) return false;
+      if (state.category === 'limiteds' && !isItemLimitedOrScheduled(item.limitedMeta) && !item.bundleStockMeta) return false;
+      if (state.category !== 'featured' && state.category !== 'limiteds' && item.category !== state.category) return false;
+      if (state.currency === 'free' && !isItemFree(item)) return false;
+      if (state.currency === 'tix' && item.currency !== 'tix') return false;
+      if (state.currency === 'bux' && item.currency !== 'bux') return false;
+      if (state.search) {
+        const q = state.search.toLowerCase();
+        if (!item.name.toLowerCase().includes(q) && !item.creator.toLowerCase().includes(q)) return false;
+      }
+      return true;
+    }).sort((a, b) => {
+      if (state.sort === 'price-asc') return sortPriceValue(a) - sortPriceValue(b);
+      if (state.sort === 'price-desc') return sortPriceValue(b) - sortPriceValue(a);
+      if (state.sort === 'newest') return b.createdAt - a.createdAt;
+      return b.sales - a.sales;
+    });
+
+    const hydrationSpecs = new Map<string, AvatarHydrationSpec>();
+    gridEl.innerHTML = filtered.length === 0
+      ? `<div class="col-span-full rbx-panel p-8 text-center text-xs text-[#556375]">No Catalog items match your filter.</div>`
+      : filtered.map((item) => {
+          const owned = isItemOwned(item);
+          const mode: 'bust' | 'full' = item.portraitMode ?? (item.kind === 'bundle' || item.kind === 'tshirt' || item.kind === 'custom-tshirt' ? 'full' : 'bust');
+          const cacheKey = `catalog:${item.key}`;
+          const cached = getCachedAvatarPortrait(item.previewAvatar, mode, item.customPixels, cacheKey);
+          if (!cached) {
+            hydrationSpecs.set(item.key, {
+              cfg: item.previewAvatar,
+              mode,
+              customPixels: item.customPixels,
+              cacheKey,
+            });
+          }
+          const priceColor = item.currency === 'bux' ? 'text-[#15803d]' : 'text-[#b45309]';
+          const footerLeft = item.offSale
+            ? (item.bestResaleBux !== null
+                ? `<span class="text-[#15803d] tabular-nums">From ${item.bestResaleBux.toLocaleString('en-US')} R$</span>`
+                : `<span class="text-[#64748b]">Off Sale</span>`)
+            : (item.bundleOnly
+                ? `<span class="text-rb-blue-dark">Bundle Only</span>`
+                : `<span class="${priceColor} tabular-nums">${formatItemPrice(item)}</span>`);
+          const footerRight = item.rapBux !== null
+            ? `<span class="text-[#0f766e] tabular-nums">RAP ${item.rapBux.toLocaleString('en-US')} R$</span>`
+            : `<span class="text-[#64748b] font-normal tabular-nums">${item.sales} sold</span>`;
+          return `
+            <article class="rbx-card overflow-hidden flex flex-col cursor-pointer" role="button" tabindex="0" data-open-item="${esc(item.key)}">
+              <div class="relative aspect-square bg-gradient-to-b from-[#98c8f2] to-[#d9ebfa] border-b border-[#c4ccd6] overflow-hidden">
+                <img ${cached ? '' : `data-avatar-key="${esc(item.key)}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="${esc(item.name)}" class="w-full h-full object-cover" />
+                ${owned ? `<span class="absolute top-2 right-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-rb-success text-white">Owned</span>` : ''}
+                ${renderLimitedBadge(item)}
+              </div>
+              <div class="p-2.5 flex-1 flex flex-col justify-between gap-1">
+                <div>
+                  <div class="text-xs font-extrabold text-[#143d70] truncate">${esc(item.name)}</div>
+                  <div class="text-[11px] text-[#5d6b7d] flex items-center gap-1">
+                    <span>By <span class="text-[#196ec7] font-bold">${esc(item.creator)}</span></span>
+                    ${item.isOfficialCreator ? '<span class="rb-official-pill">OFFICIAL</span>' : ''}
+                  </div>
+                </div>
+                <div class="flex items-center justify-between text-[11px] font-bold pt-1 border-t border-[#e5e9ef]">
+                  ${footerLeft}
+                  ${footerRight}
+                </div>
+              </div>
+            </article>
+          `;
+        }).join('');
+
+    gridEl.querySelectorAll<HTMLElement>('[data-open-item]').forEach((el) => {
+      const open = () => cb.onOpenItem(el.dataset.openItem!);
+      el.addEventListener('click', open);
+      bindKeyActivate(el, open);
+    });
+    if (hydrationSpecs.size > 0) {
+      cancelHydrate = hydrateAvatarImages(gridEl, hydrationSpecs);
+    }
+  };
+
+  renderGrid();
+
   container.querySelector('#catm-search')?.addEventListener('input', (e) => {
     const inp = e.target as HTMLInputElement;
-    const start = inp.selectionStart;
-    const end = inp.selectionEnd;
     state.search = inp.value;
-    onStateChange();
-    const next = container.querySelector('#catm-search') as HTMLInputElement | null;
-    if (next) {
-      next.focus();
-      if (start !== null && end !== null) next.setSelectionRange(start, end);
-    }
+    window.clearTimeout(searchDebounce);
+    searchDebounce = window.setTimeout(() => {
+      renderGrid();
+    }, 120);
   });
   container.querySelector('#catm-cur')?.addEventListener('change', (e) => {
     state.currency = (e.target as HTMLSelectElement).value as CatalogFilterState['currency'];
-    onStateChange();
+    renderGrid();
   });
   container.querySelector('#catm-sort')?.addEventListener('change', (e) => {
     state.sort = (e.target as HTMLSelectElement).value as CatalogFilterState['sort'];
-    onStateChange();
+    renderGrid();
   });
   container.querySelector('#catm-make-tsh')?.addEventListener('click', () => cb.onOpenTShirtMaker());
   container.querySelectorAll<HTMLButtonElement>('[data-ccat]').forEach((b) => {
     b.addEventListener('click', () => {
       state.category = b.dataset.ccat as CatalogCategory;
-      onStateChange();
+      container.querySelectorAll<HTMLButtonElement>('[data-ccat]').forEach((x) => {
+        x.classList.toggle('rbx-tab-btn-active', x.dataset.ccat === state.category);
+      });
+      renderGrid();
     });
   });
-  container.querySelectorAll<HTMLElement>('[data-open-item]').forEach((el) => {
-    const open = () => cb.onOpenItem(el.dataset.openItem!);
-    el.addEventListener('click', open);
-    bindKeyActivate(el, open);
-  });
+
+  return {
+    dispose: () => {
+      window.clearTimeout(searchDebounce);
+      if (cancelHydrate) {
+        cancelHydrate();
+        cancelHydrate = null;
+      }
+    },
+  };
 }
 
 export function mountCatalogItemDetailView(
@@ -522,9 +583,9 @@ export function mountCatalogItemDetailView(
   };
 
   const statusPillHtml = meta?.status === 'limited-u'
-    ? `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-extrabold uppercase bg-[#d97706] text-white">LIMITED U · ${remainingStock > 0 ? `${remainingStock} / ${meta.stock} LEFT` : 'SOLD OUT'}</span>`
+    ? `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-extrabold uppercase bg-rb-warning text-white tabular-nums">LIMITED U · ${remainingStock > 0 ? `${remainingStock} / ${meta.stock} LEFT` : 'SOLD OUT'}</span>`
     : item.bundleStockMeta
-      ? `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-extrabold uppercase bg-[#d97706] text-white">LIMITED U · ${bundleRemaining > 0 ? `${bundleRemaining} / ${item.bundleStockMeta.stock} LEFT` : 'SOLD OUT'}</span>`
+      ? `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-extrabold uppercase bg-rb-warning text-white tabular-nums">LIMITED U · ${bundleRemaining > 0 ? `${bundleRemaining} / ${item.bundleStockMeta.stock} LEFT` : 'SOLD OUT'}</span>`
       : meta?.status === 'limited'
         ? `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-extrabold uppercase bg-[#15803d] text-white">LIMITED</span>`
         : meta?.status === 'scheduled' && meta.scheduledLimitedAt !== undefined
@@ -534,14 +595,14 @@ export function mountCatalogItemDetailView(
   const priceBlockHtml = item.offSale
     ? (item.bundleOnly && !isLimitedActive && item.bestResaleBux === null
         ? `<span class="text-xl font-extrabold text-[#64748b]">Off Sale (Bundle Sold Out)</span>`
-        : `<span class="text-xl font-extrabold text-[#15803d]">${item.bestResaleBux !== null ? `${item.bestResaleBux.toLocaleString('en-US')} R$` : 'Off Sale'}</span>
+        : `<span class="text-xl font-extrabold text-[#15803d] tabular-nums">${item.bestResaleBux !== null ? `${item.bestResaleBux.toLocaleString('en-US')} R$` : 'Off Sale'}</span>
            ${item.bestResaleBux !== null ? `<span class="text-[11px] font-bold text-[#556375]">Best Reseller Price</span>` : ''}
-           ${item.rapBux !== null ? `<span class="text-xs font-extrabold text-[#0f766e]">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`)
+           ${item.rapBux !== null ? `<span class="text-xs font-extrabold text-[#0f766e] tabular-nums">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`)
     : (item.bundleOnly
-        ? `<span class="text-xl font-extrabold text-[#6b327c]">Bundle Only</span>
-           ${item.rapBux !== null ? `<span class="text-xs font-extrabold text-[#0f766e]">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`
-        : `<span class="text-xl font-extrabold ${item.currency === 'bux' ? 'text-[#15803d]' : 'text-[#b45309]'}">${formatItemPrice(item)}</span>
-           ${item.rapBux !== null ? `<span class="text-xs font-extrabold text-[#0f766e]">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`);
+        ? `<span class="text-xl font-extrabold text-rb-blue-dark">Bundle Only</span>
+           ${item.rapBux !== null ? `<span class="text-xs font-extrabold text-[#0f766e] tabular-nums">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`
+        : `<span class="text-xl font-extrabold tabular-nums ${item.currency === 'bux' ? 'text-[#15803d]' : 'text-[#b45309]'}">${formatItemPrice(item)}</span>
+           ${item.rapBux !== null ? `<span class="text-xs font-extrabold text-[#0f766e] tabular-nums">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`);
 
   container.innerHTML = `
     <div class="space-y-4">
@@ -573,8 +634,8 @@ export function mountCatalogItemDetailView(
               <div class="text-xs text-[#556375] mt-0.5 flex items-center gap-1.5 flex-wrap">
                 <span>By <button id="cid-creator" type="button" class="text-[#196ec7] font-bold hover:underline cursor-pointer">${esc(item.creator)}</button></span>
                 ${item.isOfficialCreator ? '<span class="rb-official-pill">OFFICIAL</span>' : ''}
-                <span>· <strong>${item.sales}</strong> Sales</span>
-                ${myInstances.length > 0 ? `<span>· <strong>${myInstances.length}</strong> Owned ${myInstances.length === 1 ? 'Copy' : 'Copies'}</span>` : ''}
+                <span class="tabular-nums">· <strong>${item.sales}</strong> Sales</span>
+                ${myInstances.length > 0 ? `<span class="tabular-nums">· <strong>${myInstances.length}</strong> Owned ${myInstances.length === 1 ? 'Copy' : 'Copies'}</span>` : ''}
               </div>
             </div>
             <p class="text-xs leading-relaxed text-[#354354] rbx-subpanel p-3">${esc(item.desc)}</p>
@@ -605,18 +666,18 @@ export function mountCatalogItemDetailView(
                 <span class="text-[11px] text-[#556375]">30% marketplace fee · R$ only</span>
               </div>
               ${itemListings.length === 0
-                ? `<div class="rbx-subpanel p-3 text-xs text-[#64748b]">No copies currently listed for resale.</div>`
+                ? `<div class="rbx-subpanel p-3 text-xs text-rb-text-3">No copies currently listed for resale.</div>`
                 : `<div class="space-y-1.5 max-h-52 overflow-y-auto">
                     ${itemListings.map((l) => {
                       const isMine = platformApi.currentUser?.id === l.sellerId;
                       return `
                         <div class="rbx-subpanel p-2.5 flex items-center justify-between gap-2 text-xs">
                           <div class="flex items-center gap-2 min-w-0">
-                            ${l.serial !== null ? `<span class="px-1.5 py-0.5 rounded-xs bg-[#fef3c7] text-[#92400e] font-extrabold text-[11px]">#${l.serial}</span>` : ''}
+                            ${l.serial !== null ? `<span class="px-1.5 py-0.5 rounded-xs bg-[#fef3c7] text-[#92400e] font-extrabold text-[11px] tabular-nums">#${l.serial}</span>` : ''}
                             <button type="button" data-open-user="${esc(l.sellerName)}" class="font-bold text-[#196ec7] hover:underline truncate cursor-pointer">${esc(l.sellerName)}</button>
                           </div>
                           <div class="flex items-center gap-2 shrink-0">
-                            <span class="font-extrabold text-[#15803d]">${l.priceBux.toLocaleString('en-US')} R$</span>
+                            <span class="font-extrabold text-[#15803d] tabular-nums">${l.priceBux.toLocaleString('en-US')} R$</span>
                             ${isMine
                               ? `<button type="button" data-cancel-resale="${esc(l.instanceId)}" class="rbx-btn-grey px-2.5 py-1 rounded text-[11px]">Unlist</button>`
                               : `<button type="button" data-buy-resale="${esc(l.instanceId)}" class="rbx-btn-play px-3 py-1 rounded text-[11px]">Buy</button>`
@@ -637,13 +698,13 @@ export function mountCatalogItemDetailView(
                       return `
                         <div class="rbx-subpanel p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs" data-inst-row="${esc(inst.id)}">
                           <div class="font-bold text-[#1e293b]">
-                            ${inst.serial !== null ? `Serial <span class="text-[#b45309]">#${inst.serial}</span>` : 'Limited Copy'}
-                            ${inst.resalePriceBux !== null ? `<span class="ml-1.5 text-[11px] text-[#15803d]">(Listed: ${inst.resalePriceBux.toLocaleString('en-US')} R$)</span>` : ''}
+                            ${inst.serial !== null ? `Serial <span class="text-[#b45309] tabular-nums">#${inst.serial}</span>` : 'Limited Copy'}
+                            ${inst.resalePriceBux !== null ? `<span class="ml-1.5 text-[11px] text-[#15803d] tabular-nums">(Listed: ${inst.resalePriceBux.toLocaleString('en-US')} R$)</span>` : ''}
                           </div>
                           <div class="flex items-center gap-1.5">
                             <input type="number" min="${MIN_RESALE_PRICE_BUX}" max="1000000" step="1" value="${curVal}" data-resale-input="${esc(inst.id)}"
-                              class="w-24 bg-white border border-[#aeb7c4] rounded px-2 py-1 text-xs font-bold" />
-                            <span class="text-[11px] text-[#64748b]" data-resale-net="${esc(inst.id)}">Net: ${netPreview} R$</span>
+                              class="w-24 rb-input px-2 py-1 text-xs font-bold tabular-nums" />
+                            <span class="text-[11px] text-rb-text-3 tabular-nums" data-resale-net="${esc(inst.id)}">Net: ${netPreview} R$</span>
                             <button type="button" data-list-resale="${esc(inst.id)}" class="rbx-btn-blue px-2.5 py-1 rounded text-[11px]">${inst.resalePriceBux !== null ? 'Update' : 'Sell'}</button>
                             ${inst.resalePriceBux !== null ? `<button type="button" data-cancel-resale="${esc(inst.id)}" class="rbx-btn-grey px-2 py-1 rounded text-[11px]">Unlist</button>` : ''}
                           </div>
@@ -660,7 +721,7 @@ export function mountCatalogItemDetailView(
               <h2 class="text-sm font-extrabold text-[#16202c]">Item Comments</h2>
               <form id="cid-comment-form" class="flex gap-2">
                 <input id="cid-comment-in" type="text" maxlength="200" placeholder="Leave a comment about this item..."
-                  class="flex-1 bg-white border border-[#aeb7c4] rounded px-2.5 py-1.5 text-xs" />
+                  class="flex-1 rb-input px-2.5 py-1.5 text-xs" />
                 <button type="submit" class="rbx-btn-blue px-3.5 py-1.5 rounded text-xs">Post</button>
               </form>
               <div id="cid-comments-list" class="space-y-2 max-h-44 overflow-y-auto text-xs text-[#556375]">Loading comments...</div>
@@ -676,11 +737,16 @@ export function mountCatalogItemDetailView(
           ${moreItems.map((m) => `
             <article class="rbx-card overflow-hidden cursor-pointer" role="button" tabindex="0" data-open-item="${esc(m.key)}">
               <div class="aspect-square bg-gradient-to-b from-[#98c8f2] to-[#d9ebfa] border-b border-[#c4ccd6]">
-                <img src="${renderAvatarPortrait(m.previewAvatar, m.portraitMode ?? (m.kind === 'bundle' || m.kind === 'tshirt' || m.kind === 'custom-tshirt' ? 'full' : 'bust'), m.customPixels)}" alt="${esc(m.name)}" class="w-full h-full object-cover" />
+                ${(() => {
+                  const mMode: 'bust' | 'full' = m.portraitMode ?? (m.kind === 'bundle' || m.kind === 'tshirt' || m.kind === 'custom-tshirt' ? 'full' : 'bust');
+                  const mCacheKey = `catalog:${m.key}`;
+                  const mCached = getCachedAvatarPortrait(m.previewAvatar, mMode, m.customPixels, mCacheKey);
+                  return `<img ${mCached ? '' : `data-avatar-key="${esc(m.key)}"`} src="${mCached || AVATAR_PLACEHOLDER_SVG}" alt="${esc(m.name)}" class="w-full h-full object-cover" />`;
+                })()}
               </div>
               <div class="p-2">
                 <div class="text-xs font-extrabold text-[#143d70] truncate">${esc(m.name)}</div>
-                <div class="text-[11px] font-bold ${m.bundleOnly && !m.offSale ? 'text-[#6b327c]' : (m.currency === 'bux' ? 'text-[#15803d]' : 'text-[#b45309]')}">${m.offSale ? (m.bestResaleBux ? `${m.bestResaleBux} R$` : 'Off Sale') : (m.bundleOnly ? 'Bundle Only' : formatItemPrice(m))}</div>
+                <div class="text-[11px] font-bold tabular-nums ${m.bundleOnly && !m.offSale ? 'text-rb-blue-dark' : (m.currency === 'bux' ? 'text-[#15803d]' : 'text-[#b45309]')}">${m.offSale ? (m.bestResaleBux ? `${m.bestResaleBux} R$` : 'Off Sale') : (m.bundleOnly ? 'Bundle Only' : formatItemPrice(m))}</div>
               </div>
             </article>`).join('')}
         </div>
@@ -700,6 +766,13 @@ export function mountCatalogItemDetailView(
   const canvas = container.querySelector('#cid-3d-canvas') as HTMLCanvasElement;
   const initPv = getPreviewConfig();
   const vp = new AvatarViewport(canvas, initPv.cfg, initPv.px);
+  const moreSpecs = new Map<string, AvatarHydrationSpec>();
+  for (const m of moreItems) {
+    const mMode: 'bust' | 'full' = m.portraitMode ?? (m.kind === 'bundle' || m.kind === 'tshirt' || m.kind === 'custom-tshirt' ? 'full' : 'bust');
+    moreSpecs.set(m.key, { cfg: m.previewAvatar, mode: mMode, customPixels: m.customPixels, cacheKey: `catalog:${m.key}` });
+  }
+  const cancelMoreHydrate = hydrateAvatarImages(container, moreSpecs);
+  let cancelCommentsHydrate: (() => void) | null = null;
 
   let countdownTimer: number | null = null;
   if (meta?.status === 'scheduled' && meta.scheduledLimitedAt !== undefined) {
@@ -834,15 +907,25 @@ export function mountCatalogItemDetailView(
         listEl.innerHTML = `<div class="text-[#64748b]">No comments yet.</div>`;
         return;
       }
-      listEl.innerHTML = comments.map((c) => `
+      if (cancelCommentsHydrate) { cancelCommentsHydrate(); cancelCommentsHydrate = null; }
+      const commentSpecs = new Map<string, AvatarHydrationSpec>();
+      listEl.innerHTML = comments.map((c, idx) => {
+        const cKey = `comment-${idx}`;
+        const cached = getCachedAvatarPortrait(c.avatar, 'bust');
+        if (!cached) commentSpecs.set(cKey, { cfg: c.avatar, mode: 'bust' });
+        return `
         <div class="rbx-subpanel p-2 flex items-start gap-2">
-          <img src="${renderAvatarPortrait(c.avatar, 'bust')}" alt="" class="w-7 h-7 rounded-xs border border-[#b6bec9] bg-[#9ec5eb]" />
+          <img ${cached ? '' : `data-avatar-key="${cKey}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-7 h-7 rounded-xs border border-[#b6bec9] bg-[#9ec5eb]" />
           <div>
             <strong class="text-[#196ec7]">${esc(c.author)}</strong>
             <p class="text-[#243040]">${esc(c.text)}</p>
           </div>
         </div>
-      `).join('');
+      `;
+      }).join('');
+      if (commentSpecs.size > 0) {
+        cancelCommentsHydrate = hydrateAvatarImages(listEl, commentSpecs);
+      }
     };
     renderComments();
 
@@ -860,6 +943,8 @@ export function mountCatalogItemDetailView(
   return {
     dispose: () => {
       if (countdownTimer !== null) clearInterval(countdownTimer);
+      cancelMoreHydrate();
+      if (cancelCommentsHydrate) { cancelCommentsHydrate(); cancelCommentsHydrate = null; }
       vp.dispose();
     },
   };

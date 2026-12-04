@@ -1935,3 +1935,75 @@ test('Wave 4 #45 & #58: Humanoid NPC stops/steers away from cliff edge and BF_KI
     assert.ok(w.nPosZ[npc] > 6.5, `NPC should wall-slide around tall narrow wall at z=5 (got x=${w.nPosX[npc].toFixed(2)}, z=${w.nPosZ[npc].toFixed(2)})`);
   }
 });
+
+test('Workstream A (P0 #4): 60k 20x12x20 bricks grow spatial hash grid dynamically with zero largeBricks spill', () => {
+  const w = new WorldState();
+  w.resetPools();
+  for (let i = 0; i < 60000; i++) {
+    const gx = (i % 250) * 22 - 2750;
+    const gz = Math.floor(i / 250) * 22 - 2640;
+    w.addBrick(gx, 0, gz, 20, 12, 20, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  }
+  w.rebuildSpatialGrid();
+  assert.equal(w.largeBrickCount, 0, `Expected zero largeBricks spill on 60k 20x12x20 bricks, got ${w.largeBrickCount}`);
+  // Verify spatial query still accurately locates a brick in the middle of the 60k field
+  const cnt = w.querySpatialAABB(-2, -8, -2, 2, 8, 2);
+  assert.ok(cnt >= 1 && cnt < 32, `Expected tight filtered candidate set around origin, got ${cnt}`);
+});
+
+test('Workstream A (P1 #6): setBrickActive & markBrickChanged on BF_SPLEEF/BF_DYNAMIC do not bump renderStaticVersion', () => {
+  const w = new WorldState();
+  w.resetPools();
+  const staticB = w.addBrick(0, 0, 0, 4, 2, 4, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  const spleefB = w.addBrick(8, 0, 0, 4, 1, 4, 0.9, 0.9, 1.0, MAT_STUDDED, BF_SOLID | BF_SPLEEF);
+  const dynB = w.addBrick(16, 4, 0, 2, 2, 2, 0.9, 0.2, 0.2, MAT_STUDDED, BF_SOLID | BF_DYNAMIC);
+
+  const vBefore = w.renderStaticVersion;
+  w.setBrickActive(spleefB, 0);
+  w.setBrickActive(spleefB, 1);
+  w.markBrickChanged(spleefB);
+  w.setBrickActive(dynB, 0);
+  w.setBrickActive(dynB, 1);
+  w.markBrickChanged(dynB);
+  assert.equal(w.renderStaticVersion, vBefore, 'Mutating BF_SPLEEF or BF_DYNAMIC bricks must not bump renderStaticVersion');
+
+  // Mutating a true static brick or transitioning anchor state MUST bump renderStaticVersion
+  w.setBrickActive(staticB, 0);
+  assert.ok(w.renderStaticVersion > vBefore, 'Mutating static brick must bump renderStaticVersion');
+  const vAfterStatic = w.renderStaticVersion;
+  w.setBrickAnchored(staticB, false);
+  assert.ok(w.renderStaticVersion > vAfterStatic, 'Transitioning static -> dynamic via setBrickAnchored must bump renderStaticVersion');
+});
+
+test('Workstream A (Shared Contract + P1 #13): dynamicBrickList tracking and updateBrickInGrid deduplication / re-anchor demotion', () => {
+  const w = new WorldState();
+  w.resetPools();
+  const s0 = w.addBrick(0, 0, 0, 4, 2, 4, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  const d0 = w.addBrick(10, 4, 0, 2, 2, 2, 0.9, 0.3, 0.2, MAT_STUDDED, BF_SOLID | BF_DYNAMIC);
+  w.rebuildSpatialGrid();
+
+  assert.equal(w.dynamicBrickCount, 1);
+  assert.equal(w.dynamicBrickFlag[d0], 1);
+  assert.equal(w.dynamicBrickFlag[s0], 0);
+  assert.equal(w.dynamicBrickList[0], d0);
+
+  // Unanchor s0 -> added to dynamicBrickList & largeBricks; repeated updateBrickInGrid must not duplicate
+  w.setBrickAnchored(s0, false);
+  assert.equal(w.dynamicBrickCount, 2);
+  assert.equal(w.dynamicBrickFlag[s0], 1);
+  const largeAfterUnanchor = w.largeBrickCount;
+  for (let k = 0; k < 10; k++) w.updateBrickInGrid(s0);
+  assert.equal(w.largeBrickCount, largeAfterUnanchor, 'Repeated updateBrickInGrid calls must not duplicate largeBricks entries');
+
+  // Re-anchor s0 -> removed from dynamicBrickList and demoted back out of largeBricks
+  w.setBrickAnchored(s0, true);
+  assert.equal(w.dynamicBrickCount, 1);
+  assert.equal(w.dynamicBrickFlag[s0], 0);
+  assert.equal(w.dynamicBrickList[0], d0);
+  assert.equal(w.largeBrickCount, largeAfterUnanchor - 1, 'Re-anchoring brick must demote it out of largeBricks');
+
+  // resetPools clears dynamicBrickList
+  w.resetPools();
+  assert.equal(w.dynamicBrickCount, 0);
+  assert.equal(w.dynamicBrickFlag[d0], 0);
+});

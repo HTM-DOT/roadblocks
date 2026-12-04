@@ -5,7 +5,7 @@ import { isGameIcon, type GameIconName } from '../ui/gameIcons';
 export type GuiKind = 'frame' | 'text' | 'button' | 'bar' | 'grid' | 'icon';
 export type GuiAnchor = 'tl' | 't' | 'tr' | 'l' | 'c' | 'r' | 'bl' | 'b' | 'br';
 export type GuiFontSize = 'sm' | 'md' | 'lg' | 'xl';
-export type GuiStyle = 'flat' | 'classic-navy' | 'classic-card' | 'classic-pill' | 'classic-btn' | 'classic-bar';
+export type GuiStyle = 'flat' | 'classic-navy' | 'classic-card' | 'classic-pill' | 'classic-btn' | 'classic-btn-green' | 'classic-btn-red' | 'classic-btn-amber' | 'classic-btn-grey' | 'classic-bar';
 export type GuiLayout = 'none' | 'row' | 'col' | 'grid';
 export type GuiAlign = 'start' | 'center' | 'end' | 'stretch';
 export type GuiTextAlign = 'left' | 'center' | 'right';
@@ -32,6 +32,12 @@ export const GUI_LIMITS = {
   maxElements: 300, maxDepth: 6, maxName: 32, maxText: 200, maxGridItems: 100, maxClicksPerSec: 20,
 } as const;
 
+export const GUI_PALETTE = [
+  '#134a8a', '#196ec7', '#0c315e', '#ffffff', '#f3f5f8', '#ffdf33',
+  '#18772c', '#cc2419', '#b45309', '#22c55e', '#38bdf8', '#ef4444',
+] as const;
+export const GUI_PILL_HEIGHT = 28;
+
 export const RESERVED_HOTKEYS: ReadonlySet<string> = new Set([
   'W', 'A', 'S', 'D', 'V', 'R', 'M', 'P', '1', '2', '3', '4', '5', '6',
 ]);
@@ -42,7 +48,7 @@ const KINDS: ReadonlySet<string> = new Set(['frame', 'text', 'button', 'bar', 'g
 const ANCHORS: ReadonlySet<string> = new Set(['tl', 't', 'tr', 'l', 'c', 'r', 'bl', 'b', 'br']);
 const FONT_SIZES: ReadonlySet<string> = new Set(['sm', 'md', 'lg', 'xl']);
 const HEX = /^#[0-9a-f]{6}([0-9a-f]{2})?$/i;
-const STYLES: ReadonlySet<string> = new Set(['flat', 'classic-navy', 'classic-card', 'classic-pill', 'classic-btn', 'classic-bar']);
+const STYLES: ReadonlySet<string> = new Set(['flat', 'classic-navy', 'classic-card', 'classic-pill', 'classic-btn', 'classic-btn-green', 'classic-btn-red', 'classic-btn-amber', 'classic-btn-grey', 'classic-bar']);
 const LAYOUTS: ReadonlySet<string> = new Set(['none', 'row', 'col', 'grid']);
 const ALIGNS: ReadonlySet<string> = new Set(['start', 'center', 'end', 'stretch']);
 const TEXT_ALIGNS: ReadonlySet<string> = new Set(['left', 'center', 'right']);

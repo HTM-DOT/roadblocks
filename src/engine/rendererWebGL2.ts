@@ -1086,16 +1086,12 @@ void main() {
   float specStr = 0.34;
   float emissive = 0.0;
 
-  float surfLx = (vLocalPos.x + 0.5) * sc.x;
-  float surfLz = (vLocalPos.z + 0.5) * sc.z;
-  float surfAA = 1.0 - smoothstep(0.18, 0.56, max(fwidth(surfLx), fwidth(surfLz)));
+  float lx = (vLocalPos.x + 0.5) * sc.x;
+  float ly = (vLocalPos.y + 0.5) * sc.y;
+  float lz = (vLocalPos.z + 0.5) * sc.z;
+  float studAA = 1.0 - smoothstep(0.18, 0.56, max(fwidth(lx), fwidth(lz)));
 
   if (matType == 0) {
-    float lx = (vLocalPos.x + 0.5) * sc.x;
-    float ly = (vLocalPos.y + 0.5) * sc.y;
-    float lz = (vLocalPos.z + 0.5) * sc.z;
-    float studFw = max(fwidth(lx), fwidth(lz));
-    float studAA = 1.0 - smoothstep(0.18, 0.56, studFw);
     if (vLocalNorm.y > 0.9) {
       vec2 cell = fract(vec2(lx, lz)) - 0.5;
       float d = length(cell);
@@ -1122,13 +1118,12 @@ void main() {
     emissive = 0.72;
     specStr = 0.55;
   } else if (matType == 3) {
-    vec4 face = evalClassicFace(vLocalPos, vParams.y);
-    baseCol = mix(baseCol, face.rgb, face.a);
-    specStr = 0.40 * (1.0 - face.a * 0.8);
+    if (vLocalPos.z >= 0.20) {
+      vec4 face = evalClassicFace(vLocalPos, vParams.y);
+      baseCol = mix(baseCol, face.rgb, face.a);
+      specStr = 0.40 * (1.0 - face.a * 0.8);
+    }
   } else if (matType == 4) {
-    float lx = (vLocalPos.x + 0.5) * sc.x;
-    float ly = (vLocalPos.y + 0.5) * sc.y;
-    float lz = (vLocalPos.z + 0.5) * sc.z;
     float u = abs(vLocalNorm.x) > 0.5 ? lz : lx;
     float fU = fract(u * 0.5);
     float fY = fract(ly * 0.5);
@@ -1140,9 +1135,7 @@ void main() {
     specStr = 0.48;
   } else if (matType >= 7 && matType <= 10) {
     // Classic surfaces on top/bottom faces: 7 Inlet, 8 Weld, 9 Glue, 10 Universal (keep in sync with WebGPU)
-    float lx = surfLx;
-    float lz = surfLz;
-    float aa = surfAA;
+    float aa = studAA;
     if (abs(vLocalNorm.y) > 0.9) {
       vec2 cell = fract(vec2(lx, lz)) - 0.5;
       float d = length(cell);
@@ -1167,7 +1160,10 @@ void main() {
       baseCol *= 1.0 - shade * aa;
     }
   } else if (matType == 6) {
-    baseCol = evalTShirt(vLocalPos, vLocalNorm, baseCol, int(vParams.y + 0.5));
+    int tshirtId = int(vParams.y + 0.5);
+    if (tshirtId > 0 && vLocalNorm.z >= 0.7) {
+      baseCol = evalTShirt(vLocalPos, vLocalNorm, baseCol, tshirtId);
+    }
   } else if (matType == 5) {
     if (vLocalNorm.y > 0.7) {
       vec2 p = vLocalPos.xz * 2.0;
@@ -1195,20 +1191,22 @@ void main() {
 
   vec3 lit = baseCol * (ambient + sunCol * ndotl * shadow * 0.88) + sunCol * spec;
 
-  for (int pi = 0; pi < 16; pi++) {
-    if (pi >= uPointLightCount) break;
-    vec4 plP = uPointLightPos[pi];
-    vec4 plC = uPointLightCol[pi];
-    vec3 toL = plP.xyz - vWorldPos;
-    float d2 = dot(toL, toL);
-    float r2 = plP.w * plP.w;
-    if (d2 < r2 && d2 > 0.0001) {
-      float d = sqrt(d2);
-      vec3 pL = toL / d;
-      float atten = clamp(1.0 - d / plP.w, 0.0, 1.0);
-      float smoothAtten = atten * atten * plC.w;
-      float pNdotL = max(dot(N, pL), 0.18);
-      lit += baseCol * plC.rgb * pNdotL * smoothAtten;
+  if (matType != 2 && uPointLightCount > 0) {
+    for (int pi = 0; pi < 16; pi++) {
+      if (pi >= uPointLightCount) break;
+      vec4 plP = uPointLightPos[pi];
+      vec4 plC = uPointLightCol[pi];
+      vec3 toL = plP.xyz - vWorldPos;
+      float d2 = dot(toL, toL);
+      float r2 = plP.w * plP.w;
+      if (d2 < r2 && d2 > 0.0001) {
+        float d = sqrt(d2);
+        vec3 pL = toL / d;
+        float atten = clamp(1.0 - d / plP.w, 0.0, 1.0);
+        float smoothAtten = atten * atten * plC.w;
+        float pNdotL = max(dot(N, pL), 0.18);
+        lit += baseCol * plC.rgb * pNdotL * smoothAtten;
+      }
     }
   }
 
@@ -1308,6 +1306,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
   public readonly backend = 'WebGL2' as const;
   public readonly tier = 'webgl2-compat' as const;
   public readonly zeroToOneDepth = false;
+  public readonly shadowRes: number = SHADOW_RES;
 
   private canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext;
@@ -1364,6 +1363,11 @@ export class WebGL2FallbackRenderer implements IRenderer {
   private lastStaticWedgeVer = -1;
   private uploadedSpheresStaticVersion = -1;
   private readonly uploadedPropsStaticVersion = new Int32Array(PROP_MESH_COUNT).fill(-1);
+  private lastStaticBrickTranspVer = -1;
+  private lastWedgeTranspVer = -1;
+  private lastSphereTranspVer = -1;
+  private lastCylTranspVer = -1;
+  private lastCwTranspVer = -1;
   private readonly statsObj: RendererStats = {
     backend: 'WebGL2',
     tier: 'webgl2-compat',
@@ -1389,6 +1393,11 @@ export class WebGL2FallbackRenderer implements IRenderer {
       this.lastStaticWedgeVer = -1;
       this.uploadedSpheresStaticVersion = -1;
       this.uploadedPropsStaticVersion.fill(-1);
+      this.lastStaticBrickTranspVer = -1;
+      this.lastWedgeTranspVer = -1;
+      this.lastSphereTranspVer = -1;
+      this.lastCylTranspVer = -1;
+      this.lastCwTranspVer = -1;
       this.contextLost = false;
     } catch {
       this.contextLost = true;
@@ -1741,8 +1750,18 @@ export class WebGL2FallbackRenderer implements IRenderer {
 
     gl.depthMask(true);
     gl.disable(gl.BLEND);
-    this.drawUploadedMesh(this.meshBrickOpaque, batches.brickOpaqueCount);
-    this.drawUploadedMesh(this.meshWedgeOpaque, batches.wedgeOpaqueCount);
+    const mainBrickCount =
+      batches.staticBrickMainEnd < batches.staticBrickOpaqueCount &&
+      batches.brickOpaqueCount === batches.staticBrickOpaqueCount
+        ? batches.staticBrickMainEnd
+        : batches.brickOpaqueCount;
+    const mainWedgeCount =
+      batches.staticWedgeMainEnd < batches.staticWedgeOpaqueCount &&
+      batches.wedgeOpaqueCount === batches.staticWedgeOpaqueCount
+        ? batches.staticWedgeMainEnd
+        : batches.wedgeOpaqueCount;
+    this.drawUploadedMesh(this.meshBrickOpaque, mainBrickCount);
+    this.drawUploadedMesh(this.meshWedgeOpaque, mainWedgeCount);
     this.drawUploadedMesh(this.meshHead, batches.headCount);
     this.drawUploadedMesh(this.meshSphere, batches.sphereCount);
     for (let k = 0; k < this.meshProps.length; k++) {
@@ -1776,11 +1795,46 @@ export class WebGL2FallbackRenderer implements IRenderer {
       gl.useProgram(this.progMain);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-      this.drawBatch(this.meshBrickTransp, batches.brickTransp, batches.brickTranspCount);
-      this.drawBatch(this.meshWedgeTransp, batches.wedgeTransp, batches.wedgeTranspCount);
-      this.drawBatch(this.meshSphereTransp, batches.sphereTransp, batches.sphereTranspCount);
-      this.drawBatch(this.meshCylTransp, batches.cylTransp, batches.cylTranspCount);
-      this.drawBatch(this.meshCwTransp, batches.cwTransp, batches.cwTranspCount);
+      if (batches.brickTranspCount > 0) {
+        const brickTrPartial = sameBatches && batches.staticBrickTranspVersion === this.lastStaticBrickTranspVer;
+        this.uploadStaticTrackedBatch(
+          this.meshBrickTransp,
+          batches.brickTransp,
+          batches.brickTranspCount,
+          batches.staticBrickTranspCount,
+          brickTrPartial
+        );
+        if (!brickTrPartial) this.lastStaticBrickTranspVer = batches.staticBrickTranspVersion;
+        this.drawUploadedMesh(this.meshBrickTransp, batches.brickTranspCount);
+      }
+      if (batches.wedgeTranspCount > 0) {
+        if (!sameBatches || batches.wedgeTranspVersion !== this.lastWedgeTranspVer) {
+          this.uploadBatch(this.meshWedgeTransp, batches.wedgeTransp, batches.wedgeTranspCount);
+          this.lastWedgeTranspVer = batches.wedgeTranspVersion;
+        }
+        this.drawUploadedMesh(this.meshWedgeTransp, batches.wedgeTranspCount);
+      }
+      if (batches.sphereTranspCount > 0) {
+        if (!sameBatches || batches.sphereTranspVersion !== this.lastSphereTranspVer) {
+          this.uploadBatch(this.meshSphereTransp, batches.sphereTransp, batches.sphereTranspCount);
+          this.lastSphereTranspVer = batches.sphereTranspVersion;
+        }
+        this.drawUploadedMesh(this.meshSphereTransp, batches.sphereTranspCount);
+      }
+      if (batches.cylTranspCount > 0) {
+        if (!sameBatches || batches.cylTranspVersion !== this.lastCylTranspVer) {
+          this.uploadBatch(this.meshCylTransp, batches.cylTransp, batches.cylTranspCount);
+          this.lastCylTranspVer = batches.cylTranspVersion;
+        }
+        this.drawUploadedMesh(this.meshCylTransp, batches.cylTranspCount);
+      }
+      if (batches.cwTranspCount > 0) {
+        if (!sameBatches || batches.cwTranspVersion !== this.lastCwTranspVer) {
+          this.uploadBatch(this.meshCwTransp, batches.cwTransp, batches.cwTranspCount);
+          this.lastCwTranspVer = batches.cwTranspVersion;
+        }
+        this.drawUploadedMesh(this.meshCwTransp, batches.cwTranspCount);
+      }
       gl.disable(gl.BLEND);
     }
     gl.depthMask(true);

@@ -379,7 +379,7 @@ export class InPageGameClient implements HudBridge {
 
         <!-- ClickDetector Hover Badge -->
         <div id="gc-click-hint" class="fixed top-0 left-0 z-[25] hidden px-2.5 py-1 hud-card text-[11px] font-extrabold flex items-center gap-1.5 pointer-events-none">
-          <span class="px-1 py-0.5 rounded bg-[#38bdf8] text-[#082f49] font-mono text-[10px] font-black">CLICK</span>
+          <span class="px-1 py-0.5 rounded bg-[#38bdf8] text-[#082f49] font-mono text-rb-sm font-black">CLICK</span>
           <span id="gc-click-text">Interact</span>
         </div>
 
@@ -387,7 +387,7 @@ export class InPageGameClient implements HudBridge {
         <div class="fixed top-0 left-0 right-0 h-10 hud-topbar px-2.5 flex items-center justify-between gap-3 z-20">
           <div class="flex items-center gap-2.5 min-w-0">
             <button id="gc-btn-menu" type="button" tabindex="-1"
-              class="classic-btn-blue text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer flex items-center gap-1.5 whitespace-nowrap">
+              class="rbx-btn-blue text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer flex items-center gap-1.5 whitespace-nowrap">
               ${uiIcon('menu')}<span class="hidden sm:inline">Menu [Esc]</span><span class="sm:hidden">Menu</span>
             </button>
             <span class="hidden sm:inline-block font-black tracking-wide text-xs bg-[#cc2419] text-white px-1.5 py-0.5 hud-tag whitespace-nowrap">ROADBLOCKS</span>
@@ -395,9 +395,9 @@ export class InPageGameClient implements HudBridge {
             <span id="gc-mode" class="text-xs sm:text-sm font-bold text-white truncate">${escapeHtml(displayTitle)}</span>
             <span class="hidden sm:inline-block text-white/50">·</span>
             <span id="gc-timer" class="text-xs sm:text-sm font-mono font-bold text-[#ffdf33] tabular-nums whitespace-nowrap">0:00</span>
-            <span id="gc-disaster-phase" class="hidden text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 rounded-xs whitespace-nowrap"></span>
+            <span id="gc-disaster-phase" class="hidden text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 hud-tag whitespace-nowrap"></span>
             <span id="gc-disaster" class="hidden text-xs font-bold text-white bg-[#b45309] hud-tag px-1.5 py-0.5 whitespace-nowrap"></span>
-            <span id="gc-disaster-event" class="hidden text-[11px] font-extrabold text-white bg-[#7e22ce] hud-tag px-1.5 py-0.5 whitespace-nowrap">${uiIcon('star', 'w-3.5 h-3.5 mr-1')}<span></span></span>
+            <span id="gc-disaster-event" class="hidden text-[11px] font-extrabold text-white bg-rb-warning hud-tag px-1.5 py-0.5 whitespace-nowrap">${uiIcon('star', 'w-3.5 h-3.5 mr-1')}<span></span></span>
             <span id="gc-script-hud" class="hidden text-xs font-bold text-white bg-[#0c315e] hud-tag px-2 py-0.5 whitespace-nowrap"></span>
           </div>
 
@@ -447,7 +447,7 @@ export class InPageGameClient implements HudBridge {
             <span id="gc-hp-text" class="font-mono tabular-nums">100</span>
           </div>
           <div class="hud-hp-track">
-            <div id="gc-hp-ghost" class="absolute inset-y-0 left-0 bg-[#ff5252] transition-all duration-300" style="width:100%"></div>
+            <div id="gc-hp-ghost" class="absolute inset-y-0 left-0 bg-[#ff5252] transition-[width] duration-300" style="width:100%"></div>
             <div id="gc-hp-fill" class="absolute inset-y-0 left-0 bg-[#2ecc40]" style="width:100%"></div>
             <div class="hud-hp-gloss"></div>
           </div>
@@ -460,7 +460,7 @@ export class InPageGameClient implements HudBridge {
         </div>` : ''}
         <!-- Projected 3D ProximityPrompt [E] Badge -->
         <button id="gc-prompt-badge" type="button" tabindex="-1"
-          class="fixed top-0 left-0 z-[25] hidden px-3 py-1.5 hud-card text-xs font-extrabold flex items-center gap-2 cursor-pointer active:scale-95">
+          class="fixed top-0 left-0 z-[25] hidden px-3 py-1.5 hud-card text-xs font-extrabold flex items-center gap-2 cursor-pointer active:translate-y-px">
           <span class="px-1.5 py-0.5 rounded bg-[#ffd426] border-2 border-[#7a4b00] text-[#3d2600] font-mono text-[11px] font-black">E</span>
           <span id="gc-prompt-text">Interact</span>
         </button>
@@ -473,12 +473,12 @@ export class InPageGameClient implements HudBridge {
           </div>
           <!-- Bottom-Right Tactile Action Buttons -->
           <div class="pointer-events-auto fixed bottom-20 right-5 flex flex-col items-end gap-2.5 touch-none select-none">
-            <button id="gc-t-interact" type="button" class="hidden px-3.5 py-2 rounded-full bg-[#ffd426] border-2 border-[#7a4b00] text-[#3d2600] text-xs font-black shadow-lg active:scale-95">E · INTERACT</button>
+            <button id="gc-t-interact" type="button" class="hidden px-3.5 py-2 rounded-full bg-[#ffd426] border-2 border-[#7a4b00] text-[#3d2600] text-xs font-black shadow-lg active:translate-y-px">E · INTERACT</button>
             <div class="flex items-center gap-2.5">
-              <button id="gc-t-lunge" type="button" class="w-14 h-14 rounded-full bg-[#f59e0bd9] border-2 border-white/50 text-white text-[11px] font-black shadow-lg active:scale-95">LUNGE</button>
-              <button id="gc-t-use" type="button" class="w-16 h-16 rounded-full bg-[#ef4444d9] border-2 border-white/50 text-white text-xs font-black shadow-lg active:scale-95">USE</button>
+              <button id="gc-t-lunge" type="button" class="w-14 h-14 rounded-full bg-[#853d04e6] border-2 border-white/50 text-white text-[11px] font-black shadow-lg active:translate-y-px">LUNGE</button>
+              <button id="gc-t-use" type="button" class="w-16 h-16 rounded-full bg-[#a31d14e6] border-2 border-white/50 text-white text-xs font-black shadow-lg active:translate-y-px">USE</button>
             </div>
-            <button id="gc-t-jump" type="button" class="w-20 h-20 rounded-full bg-[#22c55ed9] border-2 border-white/60 text-white text-sm font-black shadow-xl active:scale-95">JUMP</button>
+            <button id="gc-t-jump" type="button" class="w-20 h-20 rounded-full bg-[#125e22e6] border-2 border-white/60 text-white text-sm font-black shadow-xl active:translate-y-px">JUMP</button>
           </div>
         </div>
 
@@ -1043,11 +1043,11 @@ export class InPageGameClient implements HudBridge {
     const title = sMeta ? `${pMeta.name} + ${sMeta.name}` : pMeta.name;
     this.disasterCardEl.style.borderColor = pMeta.accentColor;
     this.disasterCardEl.innerHTML = `
-      <div class="text-rb-sm font-black uppercase tracking-widest text-rb-danger">DISASTER WARNING · ${escapeHtml(mapName)}</div>
+      <div class="text-rb-sm font-black uppercase text-rb-danger">DISASTER WARNING · ${escapeHtml(mapName)}</div>
       <div class="text-base font-black text-rb-text mt-0.5">${escapeHtml(title)}</div>
       <div class="text-xs text-rb-text-2 mt-0.5">${escapeHtml(pMeta.warning)}</div>
       <div class="text-[11px] font-bold text-rb-warning mt-1">Tip: ${escapeHtml(pMeta.tip)}</div>
-      ${eMeta ? `<div class="mt-1.5 inline-block px-2 py-0.5 bg-[#7e22ce] hud-tag text-rb-sm font-black text-white">EVENT: ${escapeHtml(eMeta.name)} — ${escapeHtml(eMeta.desc)}</div>` : ''}
+      ${eMeta ? `<div class="mt-1.5 inline-block px-2 py-0.5 bg-rb-warning hud-tag text-rb-sm font-black text-white">EVENT: ${escapeHtml(eMeta.name)} — ${escapeHtml(eMeta.desc)}</div>` : ''}
     `;
     this.disasterCardEl.classList.remove('hidden');
     this.disasterAlertActive = true;
@@ -1136,7 +1136,7 @@ export class InPageGameClient implements HudBridge {
         if (world.disasterPhase === DISASTER_PHASE_INTERMISSION) {
           this.disasterCardEl.style.borderColor = '#134a8a';
           this.disasterCardEl.innerHTML = `
-            <div class="text-rb-sm font-black uppercase tracking-widest text-rb-blue">LOBBY INTERMISSION</div>
+            <div class="text-rb-sm font-black uppercase text-rb-blue">LOBBY INTERMISSION</div>
             <div class="text-sm font-black text-rb-text mt-0.5">Next Map: ${escapeHtml(mapMeta.name)}</div>
             <div class="text-[11px] text-rb-text-2 mt-0.5">${escapeHtml(mapMeta.tagline)}</div>
             <div class="text-xs font-mono font-bold text-rb-success mt-1">Deploying in ${sec}s...</div>
@@ -1145,7 +1145,7 @@ export class InPageGameClient implements HudBridge {
         } else if (world.disasterPhase === DISASTER_PHASE_GRACE) {
           this.disasterCardEl.style.borderColor = '#b45309';
           this.disasterCardEl.innerHTML = `
-            <div class="text-rb-sm font-black uppercase tracking-widest text-rb-warning">GET READY · ${escapeHtml(mapMeta.name)}</div>
+            <div class="text-rb-sm font-black uppercase text-rb-warning">GET READY · ${escapeHtml(mapMeta.name)}</div>
             <div class="text-xs font-bold text-rb-text mt-0.5">Explore the map — disaster hits in ${Math.max(1, Math.ceil(world.disasterGraceTimer))}s!</div>
           `;
           this.disasterCardEl.classList.remove('hidden');

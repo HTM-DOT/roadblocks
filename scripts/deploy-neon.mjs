@@ -3,7 +3,10 @@
 import { execFileSync, execSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 
-execSync('npm run build:client', { stdio: 'inherit' });
+execSync('npm run build:client', {
+  stdio: 'inherit',
+  env: { ...process.env, SINGLE_FILE: '1' },
+});
 
 const html = readFileSync('dist/index.html', 'utf8');
 writeFileSync('server/inline-html.ts', `export const INDEX_HTML = ${JSON.stringify(html)};\n`);

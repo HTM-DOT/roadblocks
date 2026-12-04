@@ -5,7 +5,6 @@ import { gameIconSvg, isGameIcon } from './gameIcons';
 import { GUI_LIMITS, type GuiAnchor, type GuiElement, type GuiOp, type GuiResolved } from '../engine/gui';
 
 const HEX = /^#[0-9a-f]{6}([0-9a-f]{2})?$/i;
-const FONT_PX: Record<string, string> = { sm: '11px', md: '13px', lg: '15px', xl: '18px' };
 const H_MODE: Record<GuiAnchor, 'L' | 'R' | 'C'> = { tl: 'L', l: 'L', bl: 'L', tr: 'R', r: 'R', br: 'R', t: 'C', c: 'C', b: 'C' };
 const V_MODE: Record<GuiAnchor, 'T' | 'B' | 'M'> = { tl: 'T', t: 'T', tr: 'T', l: 'M', c: 'M', r: 'M', bl: 'B', b: 'B', br: 'B' };
 const ALIGN_CSS: Record<string, string> = { start: 'flex-start', center: 'center', end: 'flex-end', stretch: 'stretch' };
@@ -151,6 +150,8 @@ export class GameGuiLayer {
 
   constructor(host: HTMLElement, defs: GuiElement[], onClick: (name: string, itemId?: string) => void, canHotkey?: () => boolean) {
     this.host = host;
+    const cls = (this.host.className || '').split(/\s+/).filter(Boolean);
+    if (!cls.includes('rb-gui-host')) this.host.className = [...cls, 'rb-gui-host'].join(' ');
     this.defs = defs;
     this.onClick = onClick;
     this.canHotkey = canHotkey;
@@ -274,7 +275,7 @@ export class GameGuiLayer {
     const classes = ['rb-gui-el'];
     if (register && def.parent === undefined) classes.push('rb-gui-root');
     if (def.style && def.style !== 'flat') classes.push(`rb-gui-style-${def.style}`);
-    if (def.kind === 'button') classes.push('rb-gui-btn');
+    if (def.kind === 'button') { classes.push('rb-gui-btn'); if (def.key) classes.push('rb-gui-has-kbd'); }
     el.className = classes.join(' ');
     const pos = hasAutoLayout(parentDef) ? flowChildStyle(def, parentDef!) : anchorStyle(def);
     Object.assign(el.style, pos, layoutContainerStyle(def));
@@ -286,7 +287,7 @@ export class GameGuiLayer {
     if (def.kind === 'bar') {
       entry.fill = document.createElement('div');
       entry.fill.className = 'rb-gui-bar-fill';
-      entry.fill.style.cssText = 'position:absolute;left:0;top:0;height:100%;width:0%;background:#38bdf8;';
+      entry.fill.style.cssText = 'position:absolute;left:0;top:0;height:100%;width:0%;';
       el.appendChild(entry.fill);
       if (def.style === 'classic-bar') {
         const gloss = document.createElement('div');
@@ -338,7 +339,7 @@ export class GameGuiLayer {
   private makeLabel(): { wrap: HTMLElement; icon: HTMLElement; text: HTMLElement } {
     const wrap = document.createElement('div');
     wrap.className = 'rb-gui-label';
-    wrap.style.cssText = 'position:relative;display:flex;align-items:center;justify-content:center;gap:5px;width:100%;height:100%;overflow:hidden;font-weight:800;';
+    wrap.style.cssText = 'position:relative;display:flex;align-items:center;justify-content:center;gap:5px;width:100%;height:100%;overflow:hidden;';
     const icon = document.createElement('span');
     icon.style.cssText = 'display:none;width:1.25em;height:1.25em;flex:none;';
     const text = document.createElement('span');
@@ -350,7 +351,6 @@ export class GameGuiLayer {
   // Applies the element's own defaults (same setters the ops use).
   private paint(e: Entry): void {
     const d = e.def;
-    if (d.style !== 'classic-card') e.label.style.color = '#ffffff';
     if (d.bg) this.setColor(e, 'bg', d.bg);
     if (d.border) this.setColor(e, 'border', d.border);
     if (d.textColor) this.setColor(e, 'text', d.textColor);
@@ -444,7 +444,7 @@ export class GameGuiLayer {
     if (!HEX.test(v)) return;
     const styled = e.def.style !== undefined && e.def.style !== 'flat';
     if (part === 'bg') {
-      if (styled) e.el.style.background = v;
+      if (styled) e.el.style.background = `linear-gradient(180deg, rgba(255,255,255,0.14) 0%, rgba(255,255,255,0.02) 50%, rgba(255,255,255,0) 50%) ${v}`;
       else e.el.style.backgroundColor = v;
     } else if (part === 'border') {
       if (styled) e.el.style.borderColor = v;

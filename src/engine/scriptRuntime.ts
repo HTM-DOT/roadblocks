@@ -210,6 +210,22 @@ const DISASTER_MAP: Record<string, number> = {
 };
 
 const TEAM_MAP: Record<string, number> = { Red: 0, Blue: 1, Yellow: 2, Green: 3 };
+const TEAM_NAMES: readonly string[] = ['Red', 'Blue', 'Yellow', 'Green'];
+const TOOL_NAMES: readonly string[] = ['', 'Sword', 'Rocket', 'Slingshot', 'Bomb', 'Snowball'];
+const EMPTY_BRICK_LIST: readonly number[] = [];
+
+function round2(v: number): number { return Math.round(v * 100) / 100 || 0; }
+function round3(v: number): number { return Math.round(v * 1000) / 1000 || 0; }
+function round4(v: number): number { return Math.round(v * 10000) / 10000 || 0; }
+
+interface IndexedHat {
+  scriptId: string;
+  scriptName: string;
+  hat: BlockNode;
+  body: BlockNode[];
+  period: number;
+  acc: number;
+}
 
 const DISASTER_EVENT_MAP: Record<string, number> = {
   None: EVENT_NONE,
@@ -238,7 +254,8 @@ export class BlockScriptRuntime {
   private threads: ScriptThread[] = [];
   private globals = new Map<string, number | string>();
   private playerVars: Array<Map<string, number | string>> = Array.from({ length: MAX_PLAYERS }, () => new Map());
-  private everyTimers = new Map<string, number>();
+  private hatsByOp = new Map<string, IndexedHat[]>();
+  private everyHats: IndexedHat[] = [];
   private touchCooldowns = new Map<string, number>();
   private tempBricks: Array<{ idx: number; life: number }> = [];
   private freeTempBrickSlots: number[] = [];
@@ -265,7 +282,39 @@ export class BlockScriptRuntime {
     this.mode = mode;
     this.scripts = this.filterScriptsForMode(this.allScripts, mode);
     this.threads = [];
-    this.everyTimers.clear();
+    this.rebuildHatIndex();
+  }
+
+  private rebuildHatIndex(): void {
+    this.hatsByOp.clear();
+    this.everyHats.length = 0;
+    for (let di = 0; di < this.scripts.length; di++) {
+      const doc = this.scripts[di];
+      const scriptId = doc.id || doc.name;
+      const stacks = doc.stacks;
+      for (let si = 0; si < stacks.length; si++) {
+        const stack = stacks[si];
+        if (!stack || stack.length < 2) continue;
+        const hat = stack[0];
+        const entry: IndexedHat = {
+          scriptId,
+          scriptName: doc.name,
+          hat,
+          body: stack.slice(1),
+          period: hat.op === 'ev_every_sec' ? Math.max(0.1, Number(hat.fields.sec) || 1) : 0,
+          acc: 0,
+        };
+        let bucket = this.hatsByOp.get(hat.op);
+        if (!bucket) {
+          bucket = [];
+          this.hatsByOp.set(hat.op, bucket);
+        }
+        bucket.push(entry);
+        if (hat.op === 'ev_every_sec') {
+          this.everyHats.push(entry);
+        }
+      }
+    }
   }
 
   private filterScriptsForMode(docs: readonly BlockScriptDoc[], mode: ScriptRuntimeMode): BlockScriptDoc[] {
@@ -285,7 +334,7 @@ export class BlockScriptRuntime {
     this.threads = [];
     this.globals.clear();
     for (let i = 0; i < this.playerVars.length; i++) this.playerVars[i].clear();
-    this.everyTimers.clear();
+    this.rebuildHatIndex();
     this.touchCooldowns.clear();
     this.tempBricks = [];
     this.freeTempBrickSlots = [];
@@ -556,13 +605,12 @@ export class BlockScriptRuntime {
     lastClickedTag?: string,
     lastEventData?: string
   ): void {
-    for (const doc of this.scripts) {
-      for (const stack of doc.stacks) {
-        if (!stack || stack.length < 2) continue;
-        const hat = stack[0];
-        if (hat.op === op && match(hat)) {
-          this.spawnThread(doc.id || doc.name, doc.name, stack.slice(1), playerSlot, brickIdx, noPlayer, guiItem, lastClickedTag, lastEventData);
-        }
+    const list = this.hatsByOp.get(op);
+    if (!list) return;
+    for (let i = 0; i < list.length; i++) {
+      const h = list[i];
+      if (match(h.hat)) {
+        this.spawnThread(h.scriptId, h.scriptName, h.body, playerSlot, brickIdx, noPlayer, guiItem, lastClickedTag, lastEventData);
       }
     }
   }
@@ -590,22 +638,17 @@ export class BlockScriptRuntime {
       }
     }
 
-    // Periodic Every [N] Seconds hat blocks
-    for (const doc of this.scripts) {
-      for (let si = 0; si < doc.stacks.length; si++) {
-        const stack = doc.stacks[si];
-        if (!stack || stack.length < 2 || stack[0].op !== 'ev_every_sec') continue;
-        const period = Math.max(0.1, Number(stack[0].fields.sec) || 1);
-        const key = `${doc.id}:${si}`;
-        const acc = (this.everyTimers.get(key) || 0) + dt;
-        if (acc >= period) {
-          let nextAcc = acc - period;
-          if (nextAcc >= period) nextAcc = nextAcc % period;
-          this.everyTimers.set(key, nextAcc);
-          this.spawnThread(doc.id || doc.name, doc.name, stack.slice(1), 0, -1, true);
-        } else {
-          this.everyTimers.set(key, acc);
-        }
+    // Periodic Every [N] Seconds hat blocks (pre-indexed, zero per-tick allocations)
+    for (let i = 0; i < this.everyHats.length; i++) {
+      const h = this.everyHats[i];
+      const acc = h.acc + dt;
+      if (acc >= h.period) {
+        let nextAcc = acc - h.period;
+        if (nextAcc >= h.period) nextAcc = nextAcc % h.period;
+        h.acc = nextAcc;
+        this.spawnThread(h.scriptId, h.scriptName, h.body, 0, -1, true);
+      } else {
+        h.acc = acc;
       }
     }
 
@@ -734,13 +777,13 @@ export class BlockScriptRuntime {
       case 's_player_alive': return !!world.pAlive[s];
       case 's_player_coord': {
         const ax = String(node.fields.axis || 'Y').toUpperCase();
-        if (ax === 'X') return +world.pPosX[s].toFixed(2);
-        if (ax === 'Z') return +world.pPosZ[s].toFixed(2);
-        return +world.pPosY[s].toFixed(2);
+        if (ax === 'X') return round2(world.pPosX[s]);
+        if (ax === 'Z') return round2(world.pPosZ[s]);
+        return round2(world.pPosY[s]);
       }
       case 's_dist_to_tag': {
         const tag = String(node.fields.tag || '').trim();
-        const list = tag ? world.getBricksByTag(tag) : [];
+        const list = tag ? world.getBricksByTag(tag) : EMPTY_BRICK_LIST;
         if (list.length === 0) return 9999;
         let bestSq = Infinity;
         const px = world.pPosX[s], py = world.pPosY[s], pz = world.pPosZ[s];
@@ -751,24 +794,24 @@ export class BlockScriptRuntime {
           const d2 = dx * dx + dy * dy + dz * dz;
           if (d2 < bestSq) bestSq = d2;
         }
-        return bestSq < Infinity ? +Math.sqrt(bestSq).toFixed(2) : 9999;
+        return bestSq < Infinity ? round2(Math.sqrt(bestSq)) : 9999;
       }
       case 's_player_speed':
-        return +Math.hypot(world.pVelX[s], world.pVelZ[s]).toFixed(2);
+        return round2(Math.hypot(world.pVelX[s], world.pVelZ[s]));
       case 's_player_grounded':
         return !!world.pGrounded[s];
       case 's_player_team':
-        return ['Red', 'Blue', 'Yellow', 'Green'][world.pTeam[s] & 3] || 'Red';
+        return TEAM_NAMES[world.pTeam[s] & 3] || 'Red';
       case 's_player_tool': {
         const tid = world.getEquippedToolId(s);
         if (tid === 0) return 'None';
         if (tid >= TOOL_CUSTOM_BASE) return world.getCustomToolDef(tid)?.name || 'Custom';
-        return ['', 'Sword', 'Rocket', 'Slingshot', 'Bomb', 'Snowball'][tid] || 'Tool';
+        return TOOL_NAMES[tid] || 'Tool';
       }
       case 's_player_near_tag': {
         const tag = String(node.fields.tag || '').trim();
         const maxD = Math.max(0, this.evalNum(node, 'dist', world, th, nextDepth));
-        const list = tag ? world.getBricksByTag(tag) : [];
+        const list = tag ? world.getBricksByTag(tag) : EMPTY_BRICK_LIST;
         const px = world.pPosX[s], py = world.pPosY[s], pz = world.pPosZ[s];
         const maxD2 = maxD * maxD;
         for (let i = 0; i < list.length; i++) {
@@ -781,17 +824,17 @@ export class BlockScriptRuntime {
       }
       case 's_brick_coord': {
         const tag = String(node.fields.tag || '').trim();
-        const list = tag ? world.getBricksByTag(tag) : [];
+        const list = tag ? world.getBricksByTag(tag) : EMPTY_BRICK_LIST;
         if (list.length === 0) return 0;
         const bi = list[0];
         const ax = String(node.fields.axis || 'Y').toUpperCase();
-        if (ax === 'X') return +world.bPosX[bi].toFixed(2);
-        if (ax === 'Z') return +world.bPosZ[bi].toFixed(2);
-        return +world.bPosY[bi].toFixed(2);
+        if (ax === 'X') return round2(world.bPosX[bi]);
+        if (ax === 'Z') return round2(world.bPosZ[bi]);
+        return round2(world.bPosY[bi]);
       }
       case 's_tag_count': {
         const tag = String(node.fields.tag || '').trim();
-        const list = tag ? world.getBricksByTag(tag) : [];
+        const list = tag ? world.getBricksByTag(tag) : EMPTY_BRICK_LIST;
         let c = 0;
         for (let i = 0; i < list.length; i++) if (world.bActive[list[i]]) c++;
         return c;
@@ -802,7 +845,7 @@ export class BlockScriptRuntime {
         return c;
       }
       case 's_sim_time':
-        return +world.simTime.toFixed(2);
+        return round2(world.simTime);
       case 's_last_clicked_tag':
         return th.lastClickedTag !== undefined ? th.lastClickedTag : this.lastClickedTag;
       case 's_this_brick_idx':
@@ -865,7 +908,7 @@ export class BlockScriptRuntime {
       case 's_round_time': return Math.max(0, Math.ceil(world.roundTimer));
       case 's_brick_active': {
         const tag = String(node.fields.tag || '').trim();
-        const list = tag ? world.getBricksByTag(tag) : [];
+        const list = tag ? world.getBricksByTag(tag) : EMPTY_BRICK_LIST;
         for (let i = 0; i < list.length; i++) {
           if (world.bActive[list[i]]) return true;
         }
@@ -934,11 +977,11 @@ export class BlockScriptRuntime {
       case 'op_trig': {
         const a = this.evalNum(node, 'a', world, th, nextDepth);
         const fn = String(node.fields.fn || 'sin');
-        if (fn === 'cos') return +Math.cos((a * Math.PI) / 180).toFixed(4);
+        if (fn === 'cos') return round4(Math.cos((a * Math.PI) / 180));
         if (fn === 'sqrt') return a >= 0 ? Math.sqrt(a) : 0;
         if (fn === 'sign') return Math.sign(a);
         if (fn === 'pow2') return a * a;
-        return +Math.sin((a * Math.PI) / 180).toFixed(4);
+        return round4(Math.sin((a * Math.PI) / 180));
       }
       case 'op_minmax': {
         const a = this.evalNum(node, 'a', world, th, nextDepth);
@@ -964,9 +1007,29 @@ export class BlockScriptRuntime {
       case 'op_random_float': {
         const mn = this.evalNum(node, 'min', world, th, nextDepth);
         const mx = this.evalNum(node, 'max', world, th, nextDepth);
-        return +(mn + world.rand() * (mx - mn)).toFixed(3);
+        return round3(mn + world.rand() * (mx - mn));
       }
       default: return 0;
+    }
+  }
+
+  private isThisTarget(tag: string, brickIdx: number): boolean {
+    const clean = tag.trim();
+    return clean === '@this' || (!clean && brickIdx >= 0);
+  }
+
+  private forTagBricks(world: WorldState, th: ScriptThread, tag: string, fn: (idx: number) => void): void {
+    const clean = tag.trim();
+    if (clean === '@this' || (!clean && th.brickIdx >= 0)) {
+      if (th.brickIdx >= 0 && th.brickIdx < world.brickCount) {
+        fn(th.brickIdx);
+      }
+      return;
+    }
+    if (!clean) return;
+    const list = world.getBricksByTag(clean);
+    for (let k = 0; k < list.length; k++) {
+      fn(list[k]);
     }
   }
 
@@ -981,24 +1044,6 @@ export class BlockScriptRuntime {
       return;
     }
     const s = Math.max(0, Math.min(MAX_PLAYERS - 1, th.playerSlot));
-    const isThisTarget = (tag: string): boolean => {
-      const clean = tag.trim();
-      return clean === '@this' || (!clean && th.brickIdx >= 0);
-    };
-    const forTagBricks = (tag: string, fn: (idx: number) => void) => {
-      const clean = tag.trim();
-      if (clean === '@this' || (!clean && th.brickIdx >= 0)) {
-        if (th.brickIdx >= 0 && th.brickIdx < world.brickCount) {
-          fn(th.brickIdx);
-        }
-        return;
-      }
-      if (!clean) return;
-      const list = world.getBricksByTag(clean);
-      for (let k = 0; k < list.length; k++) {
-        fn(list[k]);
-      }
-    };
 
     switch (node.op) {
       case 'ctrl_wait':
@@ -1081,11 +1126,22 @@ export class BlockScriptRuntime {
         const dx = this.evalNum(node, 'dx', world, th);
         const dy = this.evalNum(node, 'dy', world, th);
         const dz = this.evalNum(node, 'dz', world, th);
-        const isThis = isThisTarget(tag);
-        const list = isThis
-          ? (th.brickIdx >= 0 && th.brickIdx < world.brickCount ? [th.brickIdx] : [])
-          : (tag ? world.getBricksByTag(tag) : []);
-        const useTagOp = !isThis && !!this.hooks.onTagOp && tag.length > 0 && list.length > 128;
+        const isThis = this.isThisTarget(tag, th.brickIdx);
+        if (isThis) {
+          const i = th.brickIdx;
+          if (i >= 0 && i < world.brickCount) {
+            world.bPosX[i] += dx; world.bPosY[i] += dy; world.bPosZ[i] += dz;
+            world.markBrickChanged(i);
+            world.updateBrickInGrid(i);
+            world.physicsBackend?.setBrickTransform?.(i, world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
+            world.markRenderStaticDirty();
+          }
+          return;
+        }
+        if (!tag) return;
+        const list = world.getBricksByTag(tag);
+        if (list.length === 0) return;
+        const useTagOp = !!this.hooks.onTagOp;
         for (let k = 0; k < list.length; k++) {
           const i = list[k];
           world.bPosX[i] += dx; world.bPosY[i] += dy; world.bPosZ[i] += dz;
@@ -1093,9 +1149,9 @@ export class BlockScriptRuntime {
           world.updateBrickInGrid(i);
           world.physicsBackend?.setBrickTransform?.(i, world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
         }
-        if (list.length > 0) world.markRenderStaticDirty();
-        if (useTagOp && list.length > 0) this.hooks.onTagOp!(TAG_OP_MOVE, tag, dx, dy, dz);
-        if (!isThis && list.length > 0 && tag.length > 0) this.hooks.onBrickMove?.(tag, dx, dy, dz);
+        world.markRenderStaticDirty();
+        if (useTagOp) this.hooks.onTagOp!(TAG_OP_MOVE, tag, dx, dy, dz);
+        this.hooks.onBrickMove?.(tag, dx, dy, dz);
         return;
       }
       case 'w_set_pos': {
@@ -1105,7 +1161,7 @@ export class BlockScriptRuntime {
         const z = this.evalNum(node, 'z', world, th);
         const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let count = 0;
-        forTagBricks(tag, (i) => {
+        this.forTagBricks(world, th, tag, (i) => {
           world.bPosX[i] = x; world.bPosY[i] = y; world.bPosZ[i] = z;
           if (!useTagOp) world.markBrickChanged(i);
           world.updateBrickInGrid(i);
@@ -1121,7 +1177,7 @@ export class BlockScriptRuntime {
         const m = MAT_MAP[String(node.fields.mat || 'Studded')] ?? MAT_STUDDED;
         const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let changed = false;
-        forTagBricks(tag, (i) => {
+        this.forTagBricks(world, th, tag, (i) => {
           if (world.bMat[i] !== m) {
             changed = true;
             world.bMat[i] = m;
@@ -1137,22 +1193,29 @@ export class BlockScriptRuntime {
         const sx = Math.max(0.2, Math.min(256, this.evalNum(node, 'sx', world, th)));
         const sy = Math.max(0.2, Math.min(256, this.evalNum(node, 'sy', world, th)));
         const sz = Math.max(0.2, Math.min(256, this.evalNum(node, 'sz', world, th)));
+        const hx = sx * 0.5;
+        const hy = sy * 0.5;
+        const hz = sz * 0.5;
         const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
-        let changed = false;
-        forTagBricks(tag, (i) => {
-          changed = true;
-          world.bHalfX[i] = sx * 0.5;
-          world.bHalfY[i] = sy * 0.5;
-          world.bHalfZ[i] = sz * 0.5;
+        let count = 0;
+        this.forTagBricks(world, th, tag, (i) => {
+          if (world.bHalfX[i] === hx && world.bHalfY[i] === hy && world.bHalfZ[i] === hz) return;
+          count++;
+          world.bHalfX[i] = hx;
+          world.bHalfY[i] = hy;
+          world.bHalfZ[i] = hz;
           if (!useTagOp) world.markBrickChanged(i);
           world.updateBrickInGrid(i);
+          world.physicsBackend?.updateBrickSize?.(world, i);
           world.physicsBackend?.setBrickTransform?.(i, world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
         });
-        if (changed) {
-          world.physicsDirty = true;
+        if (count > 0) {
+          if (!world.physicsBackend?.isReady() || !world.physicsBackend.updateBrickSize || count > 64) {
+            world.physicsDirty = true;
+          }
           world.markRenderStaticDirty();
         }
-        if (useTagOp && changed) this.hooks.onTagOp!(TAG_OP_SCALE, tag, sx, sy, sz);
+        if (useTagOp && count > 0) this.hooks.onTagOp!(TAG_OP_SCALE, tag, sx, sy, sz);
         return;
       }
       case 'w_rotate_bricks': {
@@ -1161,7 +1224,7 @@ export class BlockScriptRuntime {
         if (turns === 0) return;
         const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let changed = false;
-        forTagBricks(tag, (i) => {
+        this.forTagBricks(world, th, tag, (i) => {
           changed = true;
           world.setBrickRotation(i, ((world.bRotY[i] || 0) + turns) & 3);
           if (!useTagOp) world.markBrickChanged(i);
@@ -1177,7 +1240,7 @@ export class BlockScriptRuntime {
         const rgb = getBrickRGB(Number(node.fields.colorIdx) || 0);
         const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let changed = false;
-        forTagBricks(tag, (i) => {
+        this.forTagBricks(world, th, tag, (i) => {
           if (Math.abs(world.bColR[i] - rgb[0]) > 1e-3 || Math.abs(world.bColG[i] - rgb[1]) > 1e-3 || Math.abs(world.bColB[i] - rgb[2]) > 1e-3) {
             changed = true;
             world.bColR[i] = rgb[0]; world.bColG[i] = rgb[1]; world.bColB[i] = rgb[2];
@@ -1193,7 +1256,7 @@ export class BlockScriptRuntime {
         const a = Math.max(0.05, Math.min(1, 1 - this.evalNum(node, 'alpha', world, th)));
         const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let changed = false;
-        forTagBricks(tag, (i) => {
+        this.forTagBricks(world, th, tag, (i) => {
           if (Math.abs(world.bAlpha[i] - a) > 1e-3) {
             changed = true;
             world.bAlpha[i] = a;
@@ -1209,7 +1272,7 @@ export class BlockScriptRuntime {
         const on = String(node.fields.val) === 'True' ? 1 : 0;
         const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let changed = false;
-        forTagBricks(tag, (i) => {
+        this.forTagBricks(world, th, tag, (i) => {
           if (world.bActive[i] !== on) {
             changed = true;
             world.setBrickActive(i, on, useTagOp);
@@ -1223,7 +1286,7 @@ export class BlockScriptRuntime {
         const on = String(node.fields.val) === 'True';
         const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let changed = false;
-        forTagBricks(tag, (i) => {
+        this.forTagBricks(world, th, tag, (i) => {
           const was = (world.bFlags[i] & BF_SOLID) !== 0;
           if (was !== on) {
             changed = true;
@@ -1243,7 +1306,7 @@ export class BlockScriptRuntime {
         const anchored = String(node.fields.val) === 'True';
         const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let changed = false;
-        forTagBricks(tag, (i) => {
+        this.forTagBricks(world, th, tag, (i) => {
           const wasAnchored = (world.bFlags[i] & BF_DYNAMIC) === 0;
           if (wasAnchored !== anchored) {
             changed = true;
@@ -1257,13 +1320,13 @@ export class BlockScriptRuntime {
         const ix = this.evalNum(node, 'ix', world, th);
         const iy = this.evalNum(node, 'iy', world, th);
         const iz = this.evalNum(node, 'iz', world, th);
-        forTagBricks(String(node.fields.tag || ''), (i) => {
+        this.forTagBricks(world, th, String(node.fields.tag || ''), (i) => {
           world.physicsBackend?.applyImpulse(i, ix, iy, iz);
         });
         return;
       }
       case 'w_break_joints': {
-        forTagBricks(String(node.fields.tag || ''), (i) => {
+        this.forTagBricks(world, th, String(node.fields.tag || ''), (i) => {
           world.breakJointsForBrick(i);
         });
         return;
@@ -1273,7 +1336,7 @@ export class BlockScriptRuntime {
         const on = String(node.fields.val) === 'True';
         const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let changed = false;
-        forTagBricks(tag, (i) => {
+        this.forTagBricks(world, th, tag, (i) => {
           const was = (world.bFlags[i] & BF_KILL) !== 0;
           if (was !== on) {
             changed = true;
@@ -1350,7 +1413,7 @@ export class BlockScriptRuntime {
       case 'w_set_prompt': {
         const tag = String(node.fields.tag || '').trim();
         const label = this.evalStr(node, 'label', world, th);
-        forTagBricks(tag, (i) => {
+        this.forTagBricks(world, th, tag, (i) => {
           world.setBrickPrompt(i, label);
         });
         if (tag && tag !== '@this') this.hooks.onPromptSync?.(tag, label);
@@ -1455,7 +1518,7 @@ export class BlockScriptRuntime {
         return;
       case 'p_tp_tag': {
         const tag = String(node.fields.tag || '').trim();
-        const list = tag ? world.getBricksByTag(tag) : [];
+        const list = tag ? world.getBricksByTag(tag) : EMPTY_BRICK_LIST;
         for (let k = 0; k < list.length; k++) {
           const i = list[k];
           if (world.bActive[i]) {

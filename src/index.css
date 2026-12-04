@@ -193,6 +193,14 @@
 }
 .rbx-panel > .rbx-panel-header:first-child { border-radius: 4px 4px 0 0; }
 
+.rbx-modal-header {
+  background: linear-gradient(180deg, #1d64b3 0%, #134a8a 52%, #0e3b70 100%);
+  border-bottom: 2px solid #09264a;
+  color: #ffffff;
+  font-weight: 700;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25);
+}
+
 .rbx-subpanel {
   background: var(--color-rb-surface-2);
   border: 1px solid var(--color-rb-border-soft);
@@ -214,14 +222,14 @@
 }
 
 /* Cartoon pass buttons: chunky 2px borders, 6px corners, 12% top gloss, WCAG AA >= 4.5:1 */
-.rbx-btn-play, .rbx-btn-blue, .rb-btn-blue, .classic-btn-blue, .rbx-btn-amber, .rbx-btn-red, .rbx-btn-grey {
+.rbx-btn-play, .rbx-btn-blue, .rbx-btn-amber, .rbx-btn-red, .rbx-btn-grey {
   border-width: 2px;
   border-style: solid;
   border-radius: 6px;
   cursor: pointer;
 }
 
-.rbx-btn-play, .rbx-btn-blue, .rb-btn-blue, .classic-btn-blue, .rbx-btn-amber, .rbx-btn-red {
+.rbx-btn-play, .rbx-btn-blue, .rbx-btn-amber, .rbx-btn-red {
   color: #ffffff;
   box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.4), inset 0 -3px 0 rgba(0, 0, 0, 0.2), 0 2px 3px rgba(0, 0, 0, 0.22);
 }
@@ -243,13 +251,13 @@
 }
 .rbx-btn-amber:hover { filter: brightness(1.07); }
 
-.rbx-btn-blue, .rb-btn-blue, .classic-btn-blue {
+.rbx-btn-blue {
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 50%, rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, #1560b3 0%, #104e94 55%, #0c3d75 100%);
   border-color: #0b3d72;
   font-weight: 700;
   text-shadow: 0 1px 1px rgba(0, 0, 0, 0.35);
 }
-.rbx-btn-blue:hover, .rb-btn-blue:hover, .classic-btn-blue:hover { filter: brightness(1.08); }
+.rbx-btn-blue:hover { filter: brightness(1.08); }
 
 .rbx-btn-red {
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 50%, rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, #c4281d 0%, #a31d14 55%, #82150e 100%);
@@ -268,15 +276,21 @@
 }
 .rbx-btn-grey:hover { background: linear-gradient(180deg, #ffffff 0%, #d5dde7 100%); }
 
-.rbx-btn-play:active, .rbx-btn-blue:active, .rb-btn-blue:active, .classic-btn-blue:active, .rbx-btn-amber:active, .rbx-btn-red:active, .rbx-btn-grey:active {
+.rbx-btn-play:active, .rbx-btn-blue:active, .rbx-btn-amber:active, .rbx-btn-red:active, .rbx-btn-grey:active {
   transform: translateY(1px);
   box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.3);
 }
 
-.rb-btn { border-radius: 3px; font-weight: 700; cursor: pointer; }
-.rb-btn-sm { padding: 4px 8px; font-size: 11px; }
 .rb-input { background: #ffffff; border: 2px solid var(--color-rb-border); border-radius: 5px; padding: 3px 6px; font-size: 12px; color: #16202c; }
-.rb-muted { color: var(--color-rb-text-3); }
+.rb-input-sm { background: #ffffff; border: 2px solid var(--color-rb-border); border-radius: 5px; padding: 2px 6px; font-size: 11px; color: var(--color-rb-text); }
+
+.rb-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: var(--radius-rb); font-size: var(--text-rb-sm); font-weight: 700; line-height: 1.25; color: #ffffff; }
+.rb-badge-blue { background: var(--color-rb-blue); }
+.rb-badge-navy { background: var(--color-rb-navy); }
+.rb-badge-green { background: var(--color-rb-success); }
+.rb-badge-amber { background: var(--color-rb-warning); }
+.rb-badge-red { background: var(--color-rb-danger); }
+.rb-badge-slate { background: var(--color-rb-text-2); }
 
 .rbx-tab-btn {
   padding: 8px 16px;
@@ -641,11 +655,11 @@
 
 /* In-game HUD: cartoon panels in the site's navy, white cards for messages */
 .hud-panel {
-  background: linear-gradient(180deg, rgba(29, 100, 179, 0.9) 0%, rgba(19, 74, 138, 0.9) 50%, rgba(12, 49, 94, 0.92) 100%);
+  background: linear-gradient(180deg, rgba(29, 100, 179, 0.94) 0%, rgba(19, 74, 138, 0.94) 50%, rgba(12, 49, 94, 0.96) 100%);
   border: 2px solid #09264a;
   border-radius: 6px;
   color: #ffffff;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 3px 8px rgba(0, 0, 0, 0.35);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), inset 0 -2px 0 rgba(0, 0, 0, 0.22), 0 3px 9px rgba(0, 0, 0, 0.38);
 }
 .hud-panel-cap {
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0.06) 100%);
@@ -658,7 +672,7 @@
   border-top-width: 5px;
   border-radius: 6px;
   color: var(--color-rb-text);
-  box-shadow: inset 0 1px 0 #ffffff, 0 4px 12px rgba(0, 0, 0, 0.35);
+  box-shadow: inset 0 1px 0 #ffffff, 0 4px 12px rgba(0, 0, 0, 0.32);
 }
 .hud-topbar {
   background: linear-gradient(180deg, rgba(29, 100, 179, 0.94) 0%, rgba(19, 74, 138, 0.94) 52%, rgba(14, 59, 112, 0.95) 100%);
@@ -681,7 +695,7 @@
 .hud-hp-gloss {
   position: absolute;
   inset: 0 0 50% 0;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.45), rgba(255, 255, 255, 0.08));
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.48) 0%, rgba(255, 255, 255, 0.08) 100%);
   pointer-events: none;
 }
 
@@ -719,12 +733,18 @@
 }
 
 /* Custom in-game GUI (GameGuiLayer): native Roadblocks late-2000s cartoon-toy presets */
+.rb-gui-host {
+  color: #ffffff;
+}
+.rb-gui-host.is-mobile {
+  --rb-gui-font-scale: 0.9;
+}
 .rb-gui-el {
   box-sizing: border-box;
   font-family: "Verdana", "Trebuchet MS", "Segoe UI", Tahoma, Arial, sans-serif;
 }
 .rb-gui-root {
-  max-width: calc(100vw - 24px);
+  max-width: calc(100% - 24px);
 }
 .rb-gui-label {
   position: relative;
@@ -735,16 +755,17 @@
   width: 100%;
   height: 100%;
   overflow: hidden;
-  color: #ffffff;
-  font-size: calc(var(--rb-gui-fs, 13px) * var(--rb-gui-font-scale, 1));
-  font-weight: 800;
+  color: inherit;
+  font-size: calc(var(--rb-gui-fs, var(--text-rb-base)) * var(--rb-gui-font-scale, 1));
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
   line-height: 1.25;
   box-sizing: border-box;
 }
-.rb-gui-fs-sm { --rb-gui-fs: 11px; }
-.rb-gui-fs-md { --rb-gui-fs: 13px; }
-.rb-gui-fs-lg { --rb-gui-fs: 15px; }
-.rb-gui-fs-xl { --rb-gui-fs: 18px; }
+.rb-gui-fs-sm { --rb-gui-fs: var(--text-rb-sm); }
+.rb-gui-fs-md { --rb-gui-fs: var(--text-rb-base); }
+.rb-gui-fs-lg { --rb-gui-fs: var(--text-rb-md); }
+.rb-gui-fs-xl { --rb-gui-fs: var(--text-rb-lg); }
 .rb-gui-style-classic-navy {
   background: linear-gradient(180deg, rgba(29, 100, 179, 0.94) 0%, rgba(19, 74, 138, 0.94) 50%, rgba(12, 49, 94, 0.96) 100%);
   border: 2px solid #09264a;
@@ -778,19 +799,61 @@
   text-shadow: 0 1px 1px rgba(0, 0, 0, 0.85);
 }
 .rb-gui-style-classic-btn {
-  background: linear-gradient(180deg, #2b82df 0%, var(--color-rb-blue) 50%, var(--color-rb-blue-dark) 100%);
-  border: 2px solid #09264a;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 50%, rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, #1560b3 0%, #104e94 55%, #0c3d75 100%);
+  border: 2px solid #0b3d72;
   border-radius: 6px;
   color: #ffffff;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45), inset 0 -2px 0 rgba(0, 0, 0, 0.26), 0 2px 5px rgba(0, 0, 0, 0.32);
+  box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.4), inset 0 -3px 0 rgba(0, 0, 0, 0.2), 0 2px 5px rgba(0, 0, 0, 0.32);
 }
 .rb-gui-style-classic-btn > .rb-gui-label {
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.35);
+}
+.rb-gui-style-classic-btn-green {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 50%, rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, #16722a 0%, #125e22 55%, #0e4c1b 100%);
+  border: 2px solid #0f4f1c;
+  border-radius: 6px;
+  color: #ffffff;
+  box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.4), inset 0 -3px 0 rgba(0, 0, 0, 0.2), 0 2px 5px rgba(0, 0, 0, 0.32);
+}
+.rb-gui-style-classic-btn-green > .rb-gui-label {
   text-shadow: 0 1px 1px rgba(0, 0, 0, 0.45);
+}
+.rb-gui-style-classic-btn-red {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 50%, rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, #c4281d 0%, #a31d14 55%, #82150e 100%);
+  border: 2px solid #6e130c;
+  border-radius: 6px;
+  color: #ffffff;
+  box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.4), inset 0 -3px 0 rgba(0, 0, 0, 0.2), 0 2px 5px rgba(0, 0, 0, 0.32);
+}
+.rb-gui-style-classic-btn-red > .rb-gui-label {
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.45);
+}
+.rb-gui-style-classic-btn-amber {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 50%, rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, #9c4a07 0%, #853d04 55%, #6d3103 100%);
+  border: 2px solid #6b2f0a;
+  border-radius: 6px;
+  color: #ffffff;
+  box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.4), inset 0 -3px 0 rgba(0, 0, 0, 0.2), 0 2px 5px rgba(0, 0, 0, 0.32);
+}
+.rb-gui-style-classic-btn-amber > .rb-gui-label {
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.35);
+}
+.rb-gui-style-classic-btn-grey {
+  background: linear-gradient(180deg, #fafbfc 0%, #e1e6ec 100%);
+  border: 2px solid #9aa5b4;
+  border-radius: 6px;
+  color: #243040;
+  box-shadow: inset 0 2px 0 #ffffff, inset 0 -3px 0 rgba(0, 0, 0, 0.08), 0 2px 5px rgba(0, 0, 0, 0.24);
+}
+.rb-gui-style-classic-btn-grey > .rb-gui-label {
+  color: #243040;
+  text-shadow: none;
 }
 .rb-gui-style-classic-bar {
   background: linear-gradient(180deg, #071930 0%, #0d2749 100%);
   border: 2px solid #09264a;
   border-radius: 5px;
+  color: #ffffff;
   overflow: hidden;
   box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.55);
 }
@@ -819,6 +882,9 @@
   transform: translateY(1px);
   filter: brightness(0.95);
 }
+.rb-gui-has-kbd > .rb-gui-label {
+  padding-right: 24px;
+}
 .rb-gui-kbd {
   position: absolute;
   top: 3px;
@@ -829,7 +895,7 @@
   background: linear-gradient(180deg, #ffffff 0%, #d4deea 100%);
   border: 1px solid #09264a;
   color: #0f2440;
-  font-size: 10px;
+  font-size: var(--text-rb-sm);
   font-weight: 800;
   line-height: 14px;
   text-align: center;
@@ -847,10 +913,10 @@
 }
 /* Mobile adaptation: keep custom GUI roots inside viewport without clobbering anchor transforms */
 @media (max-width: 639px) {
-  #gc-gui-layer > .rb-gui-root {
-    max-width: calc(100vw - 16px);
+  .rb-gui-host > .rb-gui-root {
+    max-width: calc(100% - 16px);
   }
-  #gc-gui-layer {
+  .rb-gui-host {
     --rb-gui-font-scale: 0.9;
   }
 }
@@ -1058,7 +1124,6 @@
 .rbx-nav-tab:focus-visible,
 .rbx-btn-play:focus-visible,
 .rbx-btn-blue:focus-visible,
-.rb-btn-blue:focus-visible,
 .rbx-btn-amber:focus-visible,
 .rbx-btn-red:focus-visible,
 .rbx-btn-grey:focus-visible,
@@ -1068,10 +1133,10 @@
 .aero-part:focus-visible,
 .aero-menu-list > *:focus-visible,
 .classic-btn:focus-visible,
-.classic-btn-blue:focus-visible,
 .rb-blocks-cat-btn:focus-visible,
 .rb-block-act:focus-visible,
 .rb-input:focus-visible,
+.rb-input-sm:focus-visible,
 [role="button"]:focus-visible {
   outline: 2px solid var(--color-rb-blue);
   outline-offset: 2px;
@@ -1079,7 +1144,7 @@
 .rbx-topbar :focus-visible,
 .hud-topbar :focus-visible,
 .hud-panel :focus-visible,
-#gc-gui-layer :focus-visible {
+.rb-gui-host :focus-visible {
   outline-color: var(--color-rb-tix);
 }
 .rbx-topbar-offline :focus-visible {
@@ -1097,8 +1162,6 @@
   .rbx-card,
   .rbx-btn-play,
   .rbx-btn-blue,
-  .rb-btn-blue,
-  .classic-btn-blue,
   .rbx-btn-amber,
   .rbx-btn-red,
   .rbx-btn-grey,
@@ -1112,8 +1175,6 @@
   .rbx-card:hover,
   .rbx-btn-play:active,
   .rbx-btn-blue:active,
-  .rb-btn-blue:active,
-  .classic-btn-blue:active,
   .rbx-btn-amber:active,
   .rbx-btn-red:active,
   .rbx-btn-grey:active,

@@ -52,7 +52,7 @@ export function renderDailyQuestsCardHtml(quests: DailyQuestState, streak: numbe
           <div class="h-1 flex-1 bg-[#dbe2eb] rounded-full overflow-hidden">
             <div class="h-full ${done ? 'bg-[#16a34a]' : 'bg-[#196ec7]'}" style="width:${pct}%"></div>
           </div>
-          <span class="text-rb-sm font-bold text-[#9a6700] shrink-0">+${q.rewardTix}T · +${q.rewardBux}R$</span>
+          <span class="text-rb-sm font-bold text-[#854d0e] shrink-0 tabular-nums">+${q.rewardTix}T · +${q.rewardBux}R$</span>
           ${claimed
             ? `<span class="px-1.5 py-0.5 rounded bg-[#dcfce7] text-[#15803d] text-rb-sm font-extrabold shrink-0 inline-flex items-center" aria-label="Done">${uiIcon('check', 'w-3.5 h-3.5')}</span>`
             : done
@@ -139,7 +139,7 @@ export function openTradeCurrencyModal(
     modalHost.innerHTML = `
       <div class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4" id="tc-backdrop" role="dialog" aria-modal="true" aria-label="Trade Currency">
         <div class="w-full max-w-md rbx-panel overflow-hidden text-[#16202c]">
-          <div class="bg-[#18569c] text-white px-4 py-2.5 flex items-center justify-between">
+          <div class="rbx-modal-header px-4 py-2.5 flex items-center justify-between">
             <span class="font-extrabold text-sm">Trade Currency (Tix &rarr; Roadbux)</span>
             <button id="tc-close" type="button" class="text-xs font-bold text-blue-100 hover:text-white cursor-pointer">Close</button>
           </div>
@@ -147,7 +147,7 @@ export function openTradeCurrencyModal(
             <div class="grid grid-cols-2 gap-2.5">
               <div class="rbx-subpanel p-2.5 text-center">
                 <div class="text-rb-sm font-bold uppercase text-[#556375]">Your Tix</div>
-                <div class="text-lg font-black text-[#9a6700] tabular-nums">${tix.toLocaleString()}</div>
+                <div class="text-lg font-black text-[#854d0e] tabular-nums">${tix.toLocaleString()}</div>
               </div>
               <div class="rbx-subpanel p-2.5 text-center">
                 <div class="text-rb-sm font-bold uppercase text-[#556375]">Your Roadbux</div>
@@ -161,7 +161,7 @@ export function openTradeCurrencyModal(
               <div>
                 <label class="block font-bold mb-1">Roadbux to Receive (1 R$ = ${TIX_PER_ROADBUX} Tix)</label>
                 <input id="tc-amt" type="number" min="1" max="10000" step="1" value="1"
-                  class="w-full bg-white border border-[#aeb7c4] rounded px-2.5 py-1.5 text-xs font-mono font-bold" />
+                  class="w-full rb-input px-2.5 py-1.5 text-xs font-mono font-bold tabular-nums" />
               </div>
               <div id="tc-preview" class="text-[11px] font-bold text-[#354354]"></div>
               <div id="tc-err" class="text-xs font-bold text-[#dc2626] hidden"></div>
@@ -222,7 +222,7 @@ export function renderSavedOutfitsPanelHtml(outfits: readonly SavedOutfitRecord[
       </div>
       <form id="av-save-outfit-form" class="flex gap-1.5">
         <input id="av-outfit-name" type="text" maxlength="28" placeholder="Outfit name (e.g. Knight)"
-          class="flex-1 bg-white border border-[#aeb7c4] rounded px-2 py-1 text-xs" />
+          class="flex-1 rb-input px-2 py-1 text-xs" />
         <button type="submit" class="rbx-btn-blue px-3 py-1 rounded text-xs" ${outfits.length >= MAX_SAVED_OUTFITS ? 'disabled' : ''}>Save</button>
       </form>
       ${outfits.length === 0
@@ -325,17 +325,17 @@ export async function renderMessagesView(
                  <div>
                    <label class="block font-bold mb-1">To (Username)</label>
                    <input id="pm-to" type="text" required maxlength="18" value="${esc(composeTo)}" placeholder="Enter username..."
-                     class="w-full bg-white border border-[#aeb7c4] rounded px-2.5 py-1.5" />
+                     class="w-full rb-input px-2.5 py-1.5" />
                  </div>
                  <div>
                    <label class="block font-bold mb-1">Subject</label>
                    <input id="pm-subj" type="text" maxlength="80" value="${esc(composeSubject)}" placeholder="Hello!"
-                     class="w-full bg-white border border-[#aeb7c4] rounded px-2.5 py-1.5" />
+                     class="w-full rb-input px-2.5 py-1.5" />
                  </div>
                  <div>
                    <label class="block font-bold mb-1">Message</label>
                    <textarea id="pm-body" rows="4" required maxlength="600" placeholder="Write your message..."
-                     class="w-full bg-white border border-[#aeb7c4] rounded px-2.5 py-1.5"></textarea>
+                     class="w-full rb-input px-2.5 py-1.5"></textarea>
                  </div>
                  <button type="submit" class="rbx-btn-play px-5 py-2 rounded text-xs">Send Message</button>
                </form>`
@@ -457,11 +457,11 @@ export async function renderLeaderboardsView(
           : rows.map((r, i) => `
               <div class="py-2 flex items-center justify-between gap-2">
                 <div class="flex items-center gap-2.5 min-w-0 cursor-pointer" role="button" tabindex="0" data-open-user="${esc(r.username)}">
-                  <span class="w-6 text-center font-mono font-black ${i === 0 ? 'text-[#ca8a04]' : i === 1 ? 'text-[#64748b]' : i === 2 ? 'text-[#b45309]' : 'text-[#94a3b8]'}">#${i + 1}</span>
+                  <span class="w-6 text-center font-mono font-black tabular-nums ${i === 0 ? 'text-[#854d0e]' : i === 1 ? 'text-[#64748b]' : i === 2 ? 'text-[#b45309]' : 'text-rb-text-3'}">#${i + 1}</span>
                   <img src="${renderAvatarPortrait(r.avatar, 'bust', r.customTShirtPixels)}" alt="" class="w-8 h-8 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0" />
                   <span class="font-extrabold text-[#196ec7] hover:underline truncate">${esc(r.username)}</span>
                 </div>
-                <span class="font-mono font-extrabold text-[#16202c] shrink-0">${esc(r.label || `${r.value} ${unit}`)}</span>
+                <span class="font-mono font-extrabold text-[#16202c] shrink-0 tabular-nums">${esc(r.label || `${r.value} ${unit}`)}</span>
               </div>
             `).join('')
         }
@@ -487,13 +487,13 @@ export async function renderLeaderboardsView(
               : data.topPlaces.map((p, i) => `
                   <div class="py-2 flex items-center justify-between gap-2 cursor-pointer hover:bg-[#f8fafc] px-1 rounded" role="button" tabindex="0" data-open-place="${esc(p.id)}">
                     <div class="flex items-center gap-2 min-w-0">
-                      <span class="w-6 text-center font-mono font-black text-[#64748b]">#${i + 1}</span>
+                      <span class="w-6 text-center font-mono font-black text-[#64748b] tabular-nums">#${i + 1}</span>
                       <div class="min-w-0">
                         <div class="font-extrabold text-[#143d70] truncate">${esc(p.title)}</div>
                         <div class="text-[11px] text-[#556375]">by ${esc(p.creatorName)}</div>
                       </div>
                     </div>
-                    <span class="font-mono font-extrabold text-[#16202c] shrink-0">${p.visits.toLocaleString()} visits</span>
+                    <span class="font-mono font-extrabold text-[#16202c] shrink-0 tabular-nums">${p.visits.toLocaleString()} visits</span>
                   </div>
                 `).join('')
             }

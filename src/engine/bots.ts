@@ -53,6 +53,12 @@ export class BotController {
   private readonly unstuckDirX = new Float32Array(MAX_PLAYERS);
   private readonly unstuckDirZ = new Float32Array(MAX_PLAYERS);
   private readonly steerOut = new Float32Array(3);
+  private readonly steerCacheX = new Float32Array(MAX_PLAYERS);
+  private readonly steerCacheZ = new Float32Array(MAX_PLAYERS);
+  private readonly steerCacheBtns = new Uint8Array(MAX_PLAYERS);
+  private readonly steerCacheInX = new Float32Array(MAX_PLAYERS);
+  private readonly steerCacheInZ = new Float32Array(MAX_PLAYERS);
+  private readonly steerCacheTick = new Int32Array(MAX_PLAYERS).fill(-100);
 
   constructor() {
     for (let i = 0; i < MAX_PLAYERS; i++) {
@@ -76,6 +82,7 @@ export class BotController {
           this.stuckTimer[i] = 0;
           this.unstuckTimer[i] = 0;
           this.goalBrick[i] = -1;
+          this.steerCacheTick[i] = -100;
         }
       }
     }
@@ -285,14 +292,6 @@ export class BotController {
         if (finishList.length > 0) {
           for (let k = 0; k < finishList.length; k++) {
             const b = finishList[k];
-            if (world.bActive[b] && (world.bFlags[b] & BF_FINISH)) {
-              targetX = world.bPosX[b];
-              targetZ = world.bPosZ[b];
-              break;
-            }
-          }
-        } else {
-          for (let b = 0; b < world.brickCount; b++) {
             if (world.bActive[b] && (world.bFlags[b] & BF_FINISH)) {
               targetX = world.bPosX[b];
               targetZ = world.bPosZ[b];
@@ -519,12 +518,13 @@ export class BotController {
   }
 
   /**
-   * Checks that (x, y, z) has a solid, non-kill, non-crumbling landing surface below it,
-   * and that no BF_KILL hazard sits at or above the landing floor.
+   * Single-query ground & BF_KILL probe (zero duplicate spatial queries).
+   * Returns bitmask: bit 0 (1) = safe solid floor without kill hazard; bit 1 (2) = BF_KILL hazard present.
    */
-  private isSafeGroundAt(world: WorldState, x: number, y: number, z: number): boolean {
+  private probeGroundAt(world: WorldState, x: number, y: number, z: number): number {
     const count = world.querySpatialAABB(x - 0.8, y - 6.0, z - 0.8, x + 0.8, y + 2.5, z + 0.8);
     let hasSafeFloor = false;
+    let hasKill = false;
     let highestFloorTop = -1e9;
     let highestKillTop = -1e9;
     for (let c = 0; c < count; c++) {
@@ -539,8 +539,9 @@ export class BotController {
       const bot = world.bPosY[b] - world.bHalfY[b];
       if (fl & BF_KILL) {
         // Conservative PLAYER_HALF_W margin so bot AABB never grazes BF_KILL
-        if (dxB <= hx + 0.75 && dzB <= hz + 0.75 && top >= y - 6.0 && bot <= y + 2.5 && top > highestKillTop) {
-          highestKillTop = top;
+        if (dxB <= hx + 0.75 && dzB <= hz + 0.75 && top >= y - 6.0 && bot <= y + 2.5) {
+          hasKill = true;
+          if (top > highestKillTop) highestKillTop = top;
         }
         continue;
       }
@@ -552,31 +553,21 @@ export class BotController {
         if (top > highestFloorTop) highestFloorTop = top;
       }
     }
-    if (!hasSafeFloor) return false;
-    if (highestKillTop >= highestFloorTop - 0.5) return false;
-    return true;
-  }
-
-  /** Lightweight BF_KILL check for airborne bots so they avoid steering into kill hazards. */
-  private hasKillHazardAt(world: WorldState, x: number, y: number, z: number): boolean {
-    const count = world.querySpatialAABB(x - 0.8, y - 6.0, z - 0.8, x + 0.8, y + 2.5, z + 0.8);
-    for (let c = 0; c < count; c++) {
-      const b = world.queryOut[c];
-      if (!world.bActive[b]) continue;
-      if (!(world.bFlags[b] & BF_KILL)) continue;
-      const hx = world.brickWorldHalfX(b);
-      const hz = world.brickWorldHalfZ(b);
-      if (Math.abs(x - world.bPosX[b]) <= hx + 0.75 && Math.abs(z - world.bPosZ[b]) <= hz + 0.75) {
-        const top = world.bPosY[b] + world.bHalfY[b];
-        const bot = world.bPosY[b] - world.bHalfY[b];
-        if (top >= y - 6.0 && bot <= y + 2.5) return true;
-      }
-    }
-    return false;
+    const safe = hasSafeFloor && highestKillTop < highestFloorTop - 0.5;
+    return (safe ? 1 : 0) | (hasKill ? 2 : 0);
   }
 
   /**
-   * Lightweight 3-ray forward/left/right obstacle & hazard feeler using zero-alloc raycastBrickHit + isSafeGroundAt.
+   * Checks that (x, y, z) has a solid, non-kill, non-crumbling landing surface below it,
+   * and that no BF_KILL hazard sits at or above the landing floor.
+   */
+  private isSafeGroundAt(world: WorldState, x: number, y: number, z: number): boolean {
+    return (this.probeGroundAt(world, x, y, z) & 1) !== 0;
+  }
+
+  /**
+   * Lightweight 3-ray forward/left/right obstacle & hazard feeler using zero-alloc raycastBrickHit + probeGroundAt.
+   * Staggers probes every 2 ticks per bot when moving steadily along a clear path.
    * Writes result into this.steerOut = [mx, mz, btns].
    */
   private applyObstacleAndHazardSteering(
@@ -597,6 +588,26 @@ export class BotController {
       this.steerOut[2] = btns;
       return;
     }
+
+    // Reuse cached steering decision on alternating ticks if direction is steady and bot was not halted
+    const tickAge = world.tick - this.steerCacheTick[slot];
+    if (
+      tickAge === 1 &&
+      ((world.tick + slot) & 1) !== 0 &&
+      (this.steerCacheX[slot] !== 0 || this.steerCacheZ[slot] !== 0) &&
+      Math.abs(mx - this.steerCacheInX[slot]) + Math.abs(mz - this.steerCacheInZ[slot]) < 0.25 &&
+      (btns & BTN_JUMP) === (this.steerCacheBtns[slot] & BTN_JUMP)
+    ) {
+      this.steerOut[0] = this.steerCacheX[slot];
+      this.steerOut[1] = this.steerCacheZ[slot];
+      this.steerOut[2] = (btns & ~BTN_JUMP) | (this.steerCacheBtns[slot] & BTN_JUMP);
+      return;
+    }
+
+    this.steerCacheTick[slot] = world.tick;
+    this.steerCacheInX[slot] = mx;
+    this.steerCacheInZ[slot] = mz;
+
     const fx = mx / mag;
     const fz = mz / mag;
     const grounded = world.pGrounded[slot] === 1;
@@ -604,8 +615,9 @@ export class BotController {
     const probeDist = 2.2;
 
     const fwdWall = world.raycastBrickHit(px, py + 1.4, pz, fx, 0, fz, feelerDist, false);
-    const fwdKill = this.hasKillHazardAt(world, px + fx * probeDist, py, pz + fz * probeDist);
-    const fwdSafe = grounded ? this.isSafeGroundAt(world, px + fx * probeDist, py, pz + fz * probeDist) : !fwdKill;
+    const fwdProbe = this.probeGroundAt(world, px + fx * probeDist, py, pz + fz * probeDist);
+    const fwdKill = (fwdProbe & 2) !== 0;
+    const fwdSafe = grounded ? (fwdProbe & 1) !== 0 : !fwdKill;
 
     if (fwdWall < 0 && fwdSafe) {
       // Prevent random combat/patrol hops from launching the bot onto a hazard or off a cliff
@@ -618,6 +630,9 @@ export class BotController {
       this.steerOut[0] = mx;
       this.steerOut[1] = mz;
       this.steerOut[2] = outBtns;
+      this.steerCacheX[slot] = mx;
+      this.steerCacheZ[slot] = mz;
+      this.steerCacheBtns[slot] = outBtns;
       return;
     }
 
@@ -625,9 +640,13 @@ export class BotController {
     if (fwdWall >= 0 && grounded && !(world.bFlags[fwdWall] & BF_KILL) && !fwdKill) {
       const highClear = world.raycastBrickHit(px, py + 4.2, pz, fx, 0, fz, feelerDist, false) < 0;
       if (highClear && this.isSafeGroundAt(world, px + fx * 3.0, py + 2.0, pz + fz * 3.0)) {
+        const outBtns = btns | BTN_JUMP;
         this.steerOut[0] = mx;
         this.steerOut[1] = mz;
-        this.steerOut[2] = btns | BTN_JUMP;
+        this.steerOut[2] = outBtns;
+        this.steerCacheX[slot] = mx;
+        this.steerCacheZ[slot] = mz;
+        this.steerCacheBtns[slot] = outBtns;
         return;
       }
     }
@@ -638,9 +657,13 @@ export class BotController {
         this.isSafeGroundAt(world, px + fx * 5.0, py, pz + fz * 5.0) ||
         this.isSafeGroundAt(world, px + fx * 7.2, py, pz + fz * 7.2)
       ) {
+        const outBtns = btns | BTN_JUMP;
         this.steerOut[0] = mx;
         this.steerOut[1] = mz;
-        this.steerOut[2] = btns | BTN_JUMP;
+        this.steerOut[2] = outBtns;
+        this.steerCacheX[slot] = mx;
+        this.steerCacheZ[slot] = mz;
+        this.steerCacheBtns[slot] = outBtns;
         return;
       }
     }
@@ -664,23 +687,29 @@ export class BotController {
       }
       const hit = world.raycastBrickHit(px, py + 1.4, pz, cx, 0, cz, feelerDist, false);
       if (hit >= 0) continue;
-      const safe = grounded
-        ? this.isSafeGroundAt(world, px + cx * probeDist, py, pz + cz * probeDist)
-        : !this.hasKillHazardAt(world, px + cx * probeDist, py, pz + cz * probeDist);
+      const pMask = this.probeGroundAt(world, px + cx * probeDist, py, pz + cz * probeDist);
+      const safe = grounded ? (pMask & 1) !== 0 : (pMask & 2) === 0;
       if (safe) {
         let outBtns = btns;
         if (!allowJumpGap) outBtns &= ~BTN_JUMP;
         this.steerOut[0] = cx * mag;
         this.steerOut[1] = cz * mag;
         this.steerOut[2] = outBtns;
+        this.steerCacheX[slot] = cx * mag;
+        this.steerCacheZ[slot] = cz * mag;
+        this.steerCacheBtns[slot] = outBtns;
         return;
       }
     }
 
     // No safe forward or lateral path -> halt safely at the ledge/hazard instead of walking into death
+    const outBtns = btns & ~BTN_JUMP;
     this.steerOut[0] = 0;
     this.steerOut[1] = 0;
-    this.steerOut[2] = btns & ~BTN_JUMP;
+    this.steerOut[2] = outBtns;
+    this.steerCacheX[slot] = 0;
+    this.steerCacheZ[slot] = 0;
+    this.steerCacheBtns[slot] = outBtns;
   }
 
   private chooseUnstuckDirection(
@@ -794,25 +823,7 @@ export class BotController {
       }
       return best >= 0 ? best : fallbackBest;
     }
-    for (let b = 0; b < world.brickCount; b++) {
-      if (!world.bActive[b] || !(world.bFlags[b] & BF_SPLEEF)) continue;
-      if (world.bTimer[b] > 0) continue; // avoid crumbling tile
-      const dx = world.bPosX[b] - px;
-      const dy = (world.bPosY[b] - py) * 2.5;
-      const dz = world.bPosZ[b] - pz;
-      const d2 = dx * dx + dz * dz;
-      const score = d2 + dy * dy;
-      if (score < fallbackScore) {
-        fallbackScore = score;
-        fallbackBest = b;
-      }
-      if (skipCurrent && d2 <= 2.25) continue;
-      if (score < bestScore) {
-        bestScore = score;
-        best = b;
-      }
-    }
-    return best >= 0 ? best : fallbackBest;
+    return -1;
   }
 
   private readonly patrolOut: [number, number] = [0, 0];

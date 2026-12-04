@@ -159,6 +159,7 @@ export interface PhysicsBackendLike {
   setBrickAnchored(world: WorldState, idx: number, anchored: boolean): void;
   setBrickTransform?(idx: number, x: number, y: number, z: number): void;
   updateBrickTransform?(world: WorldState, idx: number): void;
+  updateBrickSize?(world: WorldState, idx: number): void;
   setBrickActive?(idx: number, active: boolean): void;
   setBrickKinematic?(idx: number, isKinematic: boolean): void;
   setBrickSolid?(idx: number, solid: boolean): void;
@@ -370,14 +371,23 @@ const GRID_CELL = 8.0;
 const GRID_INV_CELL = 1.0 / GRID_CELL;
 const GRID_BUCKETS = 16384;
 const GRID_MASK = GRID_BUCKETS - 1;
-const GRID_MAX_NODES = 262144;
+const GRID_INIT_NODES = 262144;
+const GRID_HARD_MAX_NODES = 2097152;
 
 // Two-level spatial grid: Level 1 handles large bricks (cell = 32 studs) before dynamic fallback
 const GRID_CELL_LARGE = 32.0;
 const GRID_INV_CELL_LARGE = 1.0 / GRID_CELL_LARGE;
 const GRID_LARGE_BUCKETS = 4096;
 const GRID_LARGE_MASK = GRID_LARGE_BUCKETS - 1;
-const GRID_LARGE_MAX_NODES = 98304;
+const GRID_LARGE_INIT_NODES = 98304;
+const GRID_LARGE_HARD_MAX_NODES = 1048576;
+
+const STATIC_EXCL_FLAGS = BF_DYNAMIC | BF_MOVING | BF_VANISHING | BF_SPLEEF | BF_BURNING;
+
+const CUSTOM_SFX_MAP: Record<string, number> = {
+  Slash: SFX_SLASH, Lunge: SFX_LUNGE, Rocket: SFX_ROCKET,
+  Slingshot: SFX_SLINGSHOT, Chime: SFX_CHIME, Interact: SFX_INTERACT,
+};
 
 const GRID_INTERACT_MASK =
   BF_SOLID | BF_KILL | BF_BOUNCE | BF_TRUSS | BF_PORTAL | BF_CHECKPOINT |
@@ -508,24 +518,35 @@ export class WorldState {
   public bDirtyCount = 0;
   public bSyncAllBricksTicks = 0;
 
+  // Compact dynamic-brick index list (Shared Contract with netcode O(D) snapshot encoding)
+  public dynamicBrickList = new Uint16Array(MAX_BRICKS);
+  public dynamicBrickCount = 0;
+  public dynamicBrickFlag = new Uint8Array(MAX_BRICKS);
+  private dynamicBrickPos = new Int32Array(MAX_BRICKS).fill(-1);
+
   // Two-level 3D Spatial Hash Grid broadphase (Level 0: 8 studs, Level 1: 32 studs, + dynamic fallback)
   private gridHead = new Int32Array(GRID_BUCKETS);
-  private gridNext = new Int32Array(GRID_MAX_NODES);
-  private gridBrick = new Uint16Array(GRID_MAX_NODES);
+  private gridNext = new Int32Array(GRID_INIT_NODES);
+  private gridBrick = new Uint16Array(GRID_INIT_NODES);
   private gridNodeCount = 0;
   private gridLargeHead = new Int32Array(GRID_LARGE_BUCKETS);
-  private gridLargeNext = new Int32Array(GRID_LARGE_MAX_NODES);
-  private gridLargeBrick = new Uint16Array(GRID_LARGE_MAX_NODES);
+  private gridLargeNext = new Int32Array(GRID_LARGE_INIT_NODES);
+  private gridLargeBrick = new Uint16Array(GRID_LARGE_INIT_NODES);
   private gridLargeNodeCount = 0;
   private largeBricks: number[] = [];
   private inLargeBricks = new Uint8Array(MAX_BRICKS);
   private largeBrickPos = new Int32Array(MAX_BRICKS).fill(-1);
   private brickGridTier = new Uint8Array(MAX_BRICKS); // 0=none, 1=small, 2=large, 3=dynamic list
+  private staleGridNodes = 0;
   public gridBuilt = false;
   private queryStamp = new Uint32Array(MAX_BRICKS);
   private queryToken = 0;
   public queryOut = new Uint16Array(2048);
   public rayHitT = 0;
+
+  public get largeBrickCount(): number {
+    return this.largeBricks.length;
+  }
 
   // Compact active brick lists (eliminates per-tick O(brickCount) scans)
   public movingBricks: number[] = [];
@@ -537,10 +558,16 @@ export class WorldState {
   private inSpleefBricks = new Uint8Array(MAX_BRICKS);
   private inFinishBricks = new Uint8Array(MAX_BRICKS);
 
+  // Compact burning bricks list for DISASTER_INFERNO (zero per-tick O(N) scans)
+  public burningBricks = new Uint16Array(MAX_BRICKS);
+  public burningBrickCount = 0;
+  public inBurningBricks = new Uint8Array(MAX_BRICKS);
+
   // Dynamic rigid-body debris pool (ring buffer)
   public debrisCursor = 0;
   public debrisActiveCount = 0;
   public dActive = new Uint8Array(MAX_DEBRIS);
+  public dSleeping = new Uint8Array(MAX_DEBRIS);
   public dRagdollMask = new Uint8Array(MAX_DEBRIS);
   public dPosX = new Float32Array(MAX_DEBRIS);
   public dPosY = new Float32Array(MAX_DEBRIS);
@@ -663,6 +690,10 @@ export class WorldState {
   public nRespawn = new Float32Array(MAX_NPCS);
   public nAnimPhase = new Float32Array(MAX_NPCS);
   public nHitFlash = new Float32Array(MAX_NPCS);
+  public nSteerX = new Float32Array(MAX_NPCS);
+  public nSteerZ = new Float32Array(MAX_NPCS);
+  public nSteerTick = new Int32Array(MAX_NPCS).fill(-100);
+  public nSteerMode = new Uint8Array(MAX_NPCS);
   public pSquashY = new Float32Array(MAX_PLAYERS);
   public pLastAttacker = new Int8Array(MAX_PLAYERS);
   public pLastHitTime = new Float32Array(MAX_PLAYERS);
@@ -789,6 +820,15 @@ export class WorldState {
     this.markRenderStaticDirty();
     this.npcCount = 0;
     this.nActive.fill(0);
+    this.nSteerX.fill(0);
+    this.nSteerZ.fill(0);
+    this.nSteerTick.fill(-100);
+    this.nSteerMode.fill(0);
+    this.dynamicBrickCount = 0;
+    this.dynamicBrickFlag.fill(0);
+    this.dynamicBrickPos.fill(-1);
+    this.burningBrickCount = 0;
+    this.inBurningBricks.fill(0);
     this.customToolDefs = [];
     this.bActive.fill(0);
     this.bTimer.fill(0);
@@ -833,6 +873,7 @@ export class WorldState {
     this.inLargeBricks.fill(0);
     this.largeBrickPos.fill(-1);
     this.brickGridTier.fill(0);
+    this.staleGridNodes = 0;
     this.gridBuilt = false;
     this.movingBricks.length = 0;
     this.vanishingBricks.length = 0;
@@ -855,6 +896,7 @@ export class WorldState {
     this.debrisCursor = 0;
     this.debrisActiveCount = 0;
     this.dActive.fill(0);
+    this.dSleeping.fill(0);
     this.dRagdollMask.fill(0);
 
     this.projCursor = 0;
@@ -978,6 +1020,9 @@ export class WorldState {
         this.finishBricks.push(idx);
       }
     }
+    if (flags & BF_DYNAMIC) {
+      this.addDynamicBrickTrack(idx);
+    }
     if (this.gridBuilt) {
       this.insertBrickIntoGrid(idx);
     }
@@ -986,7 +1031,9 @@ export class WorldState {
     } else {
       this.physicsDirty = true;
     }
-    this.markRenderStaticDirty();
+    if (!(flags & STATIC_EXCL_FLAGS)) {
+      this.markRenderStaticDirty();
+    }
     return idx;
   }
 
@@ -1004,7 +1051,7 @@ export class WorldState {
     if (idx >= 0) {
       this.bShape[idx] = SHAPE_WEDGE;
       this.setBrickRotation(idx, rotY);
-      this.markRenderStaticDirty();
+      if (!(flags & STATIC_EXCL_FLAGS)) this.markRenderStaticDirty();
     }
     return idx;
   }
@@ -1027,7 +1074,7 @@ export class WorldState {
     } else {
       this.physicsDirty = true;
     }
-    this.markRenderStaticDirty();
+    if (!(this.bFlags[idx] & STATIC_EXCL_FLAGS)) this.markRenderStaticDirty();
   }
 
   public setBrickQuat(idx: number, qx: number, qy: number, qz: number, qw: number): void {
@@ -1046,7 +1093,32 @@ export class WorldState {
     } else {
       this.physicsDirty = true;
     }
-    this.markRenderStaticDirty();
+    if (!(this.bFlags[idx] & STATIC_EXCL_FLAGS)) this.markRenderStaticDirty();
+  }
+
+  public addDynamicBrickTrack(idx: number): void {
+    if (idx < 0 || idx >= MAX_BRICKS || this.dynamicBrickFlag[idx]) return;
+    this.dynamicBrickFlag[idx] = 1;
+    this.dynamicBrickPos[idx] = this.dynamicBrickCount;
+    this.dynamicBrickList[this.dynamicBrickCount++] = idx;
+  }
+
+  public removeDynamicBrickTrack(idx: number): void {
+    if (idx < 0 || idx >= MAX_BRICKS || !this.dynamicBrickFlag[idx]) return;
+    const pos = this.dynamicBrickPos[idx];
+    const lastIdx = this.dynamicBrickList[--this.dynamicBrickCount];
+    if (pos >= 0 && pos < this.dynamicBrickCount) {
+      this.dynamicBrickList[pos] = lastIdx;
+      this.dynamicBrickPos[lastIdx] = pos;
+    }
+    this.dynamicBrickFlag[idx] = 0;
+    this.dynamicBrickPos[idx] = -1;
+  }
+
+  public addBurningBrick(idx: number): void {
+    if (idx < 0 || idx >= MAX_BRICKS || this.inBurningBricks[idx]) return;
+    this.inBurningBricks[idx] = 1;
+    this.burningBricks[this.burningBrickCount++] = idx;
   }
 
   public setBrickAnchored(idx: number, anchored: boolean, skipNetMark = false): void {
@@ -1057,9 +1129,18 @@ export class WorldState {
       this.bVelX[idx] = 0;
       this.bVelY[idx] = 0;
       this.bVelZ[idx] = 0;
+      this.removeDynamicBrickTrack(idx);
+      if (this.inLargeBricks[idx]) {
+        this.removeFromDynamicGridList(idx);
+        this.brickGridTier[idx] = 0;
+        if (this.gridBuilt) {
+          this.insertBrickIntoGrid(idx);
+        }
+      }
     } else {
       this.bFlags[idx] |= BF_DYNAMIC | BF_SOLID;
       this.bAwake[idx] = 1;
+      this.addDynamicBrickTrack(idx);
       this.updateBrickInGrid(idx);
     }
     if (!skipNetMark) this.markBrickChanged(idx);
@@ -1165,7 +1246,7 @@ export class WorldState {
     this.updateBrickInGrid(idx);
   }
 
-  private rayIntersectBrick(
+  public rayIntersectBrick(
     i: number,
     ox: number, oy: number, oz: number,
     dx: number, dy: number, dz: number,
@@ -1353,7 +1434,7 @@ export class WorldState {
           let node = this.gridHead[this.hashCell(cx, cy, cz)];
           while (node !== -1) {
             const i = this.gridBrick[node];
-            if (this.bActive[i] && (this.bFlags[i] & mask) && this.queryStamp[i] !== token) {
+            if (this.bActive[i] && this.brickGridTier[i] === 1 && (this.bFlags[i] & mask) && this.queryStamp[i] !== token) {
               this.queryStamp[i] = token;
               const tmin = this.rayIntersectBrick(i, ox, oy, oz, dx, dy, dz, invX, invY, invZ);
               if (tmin > 0 && (tmin < bestT || (tmin === bestT && (bestIdx < 0 || i < bestIdx)))) {
@@ -1399,7 +1480,7 @@ export class WorldState {
           let node = this.gridLargeHead[this.hashLargeCell(cx, cy, cz)];
           while (node !== -1) {
             const i = this.gridLargeBrick[node];
-            if (this.bActive[i] && (this.bFlags[i] & mask) && this.queryStamp[i] !== token) {
+            if (this.bActive[i] && this.brickGridTier[i] === 2 && (this.bFlags[i] & mask) && this.queryStamp[i] !== token) {
               this.queryStamp[i] = token;
               const tmin = this.rayIntersectBrick(i, ox, oy, oz, dx, dy, dz, invX, invY, invZ);
               if (tmin > 0 && (tmin < bestT || (tmin === bestT && (bestIdx < 0 || i < bestIdx)))) {
@@ -1522,7 +1603,9 @@ export class WorldState {
         this.bDirtyList[this.bDirtyCount++] = idx;
       }
     }
-    this.markRenderStaticDirty();
+    if (!(this.bFlags[idx] & STATIC_EXCL_FLAGS)) {
+      this.markRenderStaticDirty();
+    }
   }
 
   public setBrickActive(idx: number, active: number, skipNetMark = false): void {
@@ -1538,7 +1621,9 @@ export class WorldState {
       }
       this.physicsBackend?.setBrickActive?.(idx, v === 1);
       if (!skipNetMark) this.markBrickChanged(idx);
-      this.markRenderStaticDirty();
+      if (!(this.bFlags[idx] & STATIC_EXCL_FLAGS)) {
+        this.markRenderStaticDirty();
+      }
     }
   }
 
@@ -1568,6 +1653,38 @@ export class WorldState {
     }
     this.inLargeBricks[b] = 0;
     this.largeBrickPos[b] = -1;
+  }
+
+  private ensureGridNodes(needed: number): boolean {
+    if (needed <= this.gridBrick.length) return true;
+    let nextCap = this.gridBrick.length;
+    while (nextCap < needed && nextCap < GRID_HARD_MAX_NODES) {
+      nextCap = Math.min(GRID_HARD_MAX_NODES, nextCap * 2);
+    }
+    if (nextCap < needed) return false;
+    const nextBrick = new Uint16Array(nextCap);
+    nextBrick.set(this.gridBrick);
+    this.gridBrick = nextBrick;
+    const nextPtr = new Int32Array(nextCap);
+    nextPtr.set(this.gridNext);
+    this.gridNext = nextPtr;
+    return true;
+  }
+
+  private ensureGridLargeNodes(needed: number): boolean {
+    if (needed <= this.gridLargeBrick.length) return true;
+    let nextCap = this.gridLargeBrick.length;
+    while (nextCap < needed && nextCap < GRID_LARGE_HARD_MAX_NODES) {
+      nextCap = Math.min(GRID_LARGE_HARD_MAX_NODES, nextCap * 2);
+    }
+    if (nextCap < needed) return false;
+    const nextBrick = new Uint16Array(nextCap);
+    nextBrick.set(this.gridLargeBrick);
+    this.gridLargeBrick = nextBrick;
+    const nextPtr = new Int32Array(nextCap);
+    nextPtr.set(this.gridLargeNext);
+    this.gridLargeNext = nextPtr;
+    return true;
   }
 
   private pushQueryOut(outCount: number, b: number): number {
@@ -1621,7 +1738,7 @@ export class WorldState {
     const maxZ = Math.floor((this.bPosZ[b] + whz) * GRID_INV_CELL);
     const cellCount = (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
 
-    if (cellCount <= 24 && this.gridNodeCount + cellCount < GRID_MAX_NODES) {
+    if (cellCount <= 24 && this.ensureGridNodes(this.gridNodeCount + cellCount)) {
       this.brickGridTier[b] = 1;
       for (let cx = minX; cx <= maxX; cx++) {
         for (let cy = minY; cy <= maxY; cy++) {
@@ -1646,7 +1763,7 @@ export class WorldState {
     const lMaxZ = Math.floor((this.bPosZ[b] + whz) * GRID_INV_CELL_LARGE);
     const lCount = (lMaxX - lMinX + 1) * (lMaxY - lMinY + 1) * (lMaxZ - lMinZ + 1);
 
-    if (lCount <= 24 && this.gridLargeNodeCount + lCount < GRID_LARGE_MAX_NODES) {
+    if (lCount <= 24 && this.ensureGridLargeNodes(this.gridLargeNodeCount + lCount)) {
       this.brickGridTier[b] = 2;
       for (let cx = lMinX; cx <= lMaxX; cx++) {
         for (let cy = lMinY; cy <= lMaxY; cy++) {
@@ -1681,7 +1798,14 @@ export class WorldState {
       this.removeFromDynamicGridList(b);
       return;
     }
+    const prevTier = this.brickGridTier[b];
+    if (prevTier === 1 || prevTier === 2) {
+      this.staleGridNodes++;
+    }
     this.addToDynamicGridList(b);
+    if (this.gridBuilt && this.staleGridNodes > 512) {
+      this.rebuildSpatialGrid();
+    }
   }
 
   public rebuildSpatialGrid(): void {
@@ -1693,6 +1817,7 @@ export class WorldState {
     this.inLargeBricks.fill(0);
     this.largeBrickPos.fill(-1);
     this.brickGridTier.fill(0);
+    this.staleGridNodes = 0;
     for (let b = 0; b < this.brickCount; b++) {
       this.insertBrickIntoGrid(b);
     }
@@ -1752,9 +1877,22 @@ export class WorldState {
           let node = this.gridHead[this.hashCell(cx, cy, cz)];
           while (node !== -1) {
             const b = this.gridBrick[node];
-            if (this.bActive[b] && this.queryStamp[b] !== token) {
+            if (this.bActive[b] && this.brickGridTier[b] === 1 && this.queryStamp[b] !== token) {
               this.queryStamp[b] = token;
-              outCount = this.pushQueryOut(outCount, b);
+              let ex = this.brickWorldHalfX(b);
+              let ey = this.bHalfY[b];
+              let ez = this.brickWorldHalfZ(b);
+              if (isRotatedBrick(this, b)) {
+                const rad = Math.hypot(this.bHalfX[b], ey, this.bHalfZ[b]);
+                ex = rad; ey = rad; ez = rad;
+              }
+              if (
+                this.bPosX[b] + ex >= minX && this.bPosX[b] - ex <= maxX &&
+                this.bPosY[b] + ey >= minY && this.bPosY[b] - ey <= maxY &&
+                this.bPosZ[b] + ez >= minZ && this.bPosZ[b] - ez <= maxZ
+              ) {
+                outCount = this.pushQueryOut(outCount, b);
+              }
             }
             node = this.gridNext[node];
           }
@@ -1777,9 +1915,22 @@ export class WorldState {
             let node = this.gridLargeHead[this.hashLargeCell(cx, cy, cz)];
             while (node !== -1) {
               const b = this.gridLargeBrick[node];
-              if (this.bActive[b] && this.queryStamp[b] !== token) {
+              if (this.bActive[b] && this.brickGridTier[b] === 2 && this.queryStamp[b] !== token) {
                 this.queryStamp[b] = token;
-                outCount = this.pushQueryOut(outCount, b);
+                let ex = this.brickWorldHalfX(b);
+                let ey = this.bHalfY[b];
+                let ez = this.brickWorldHalfZ(b);
+                if (isRotatedBrick(this, b)) {
+                  const rad = Math.hypot(this.bHalfX[b], ey, this.bHalfZ[b]);
+                  ex = rad; ey = rad; ez = rad;
+                }
+                if (
+                  this.bPosX[b] + ex >= minX && this.bPosX[b] - ex <= maxX &&
+                  this.bPosY[b] + ey >= minY && this.bPosY[b] - ey <= maxY &&
+                  this.bPosZ[b] + ez >= minZ && this.bPosZ[b] - ez <= maxZ
+                ) {
+                  outCount = this.pushQueryOut(outCount, b);
+                }
               }
               node = this.gridLargeNext[node];
             }
@@ -1808,6 +1959,11 @@ export class WorldState {
     if ((f & BF_FINISH) && !this.inFinishBricks[idx]) {
       this.inFinishBricks[idx] = 1;
       this.finishBricks.push(idx);
+    }
+    if (f & BF_DYNAMIC) {
+      this.addDynamicBrickTrack(idx);
+    } else {
+      this.removeDynamicBrickTrack(idx);
     }
   }
 
@@ -1879,6 +2035,7 @@ export class WorldState {
     this.debrisCursor = (i + 1) % MAX_DEBRIS;
     if (!this.dActive[i]) this.debrisActiveCount++;
     this.dActive[i] = 1;
+    this.dSleeping[i] = 0;
     this.dRagdollMask[i] = 0;
     this.dPosX[i] = x;
     this.dPosY[i] = y;
@@ -2658,11 +2815,7 @@ export class WorldState {
     } else if (tool >= TOOL_CUSTOM_BASE) {
       const def = this.getCustomToolDef(tool);
       if (!def) return;
-      const customSfxMap: Record<string, number> = {
-        Slash: SFX_SLASH, Lunge: SFX_LUNGE, Rocket: SFX_ROCKET,
-        Slingshot: SFX_SLINGSHOT, Chime: SFX_CHIME, Interact: SFX_INTERACT,
-      };
-      const sfxId = customSfxMap[def.sfx] ?? SFX_SLASH;
+      const sfxId = CUSTOM_SFX_MAP[def.sfx] ?? SFX_SLASH;
       const col = getBrickRGB(def.colorIdx);
       const dmg = clamp(def.damage, 0, 200);
       this.pCooldown[slot] = clamp(def.cooldown, 0.1, 10);
@@ -2703,8 +2856,8 @@ export class WorldState {
       } else if (def.kind === 'beam') {
         const range = clamp(def.range, 10, 400);
         const mx0 = px + fx * 1.8, my0 = py + 3.0 + fy * 1.0, mz0 = pz + fz * 1.8;
-        const bHit = this.raycastBricks(mx0, my0, mz0, fx, fy, fz, range, false);
-        let bestD = bHit ? bHit.dist : range;
+        const bHitIdx = this.raycastBrickHit(mx0, my0, mz0, fx, fy, fz, range, false);
+        let bestD = bHitIdx >= 0 ? this.rayHitT : range;
         let hitP = -1;
         if (!this.pvpDisabled && this.mode !== MODE_DISASTER) {
           for (let j = 0; j < MAX_PLAYERS; j++) {
@@ -2745,8 +2898,11 @@ export class WorldState {
             this.pLastHitTime[hitP] = this.simTime;
             this.pHp[hitP] -= dmg;
             if (this.pHp[hitP] <= 0) this.killPlayer(hitP, slot, cb);
-          } else if (def.blastRadius > 0 && bHit) {
-            this.triggerExplosion(bHit.hx, bHit.hy, bHit.hz, clamp(def.blastRadius, 2, 24), slot, cb);
+          } else if (def.blastRadius > 0 && bHitIdx >= 0) {
+            this.triggerExplosion(
+              mx0 + fx * this.rayHitT, my0 + fy * this.rayHitT, mz0 + fz * this.rayHitT,
+              clamp(def.blastRadius, 2, 24), slot, cb
+            );
           }
         }
         cb?.onSfx?.(sfxId, mx0, my0, mz0, slot);
@@ -2990,6 +3146,23 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
   stepParticles(world, dt);
 }
 
+function hasStepHeadroom(
+  world: WorldState,
+  cands: Uint16Array,
+  candCount: number,
+  tx: number,
+  ty: number,
+  tz: number,
+  skipB: number
+): boolean {
+  for (let k = 0; k < candCount; k++) {
+    const ob = cands[k];
+    if (ob === skipB || !world.bActive[ob] || !(world.bFlags[ob] & BF_SOLID) || isRotatedBrick(world, ob)) continue;
+    if (overlapPlayerBrick(tx, ty, tz, world, ob)) return false;
+  }
+  return true;
+}
+
 export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: SimCallbacks, isClient = false): void {
   const btns = world.inButtons[i];
   const prevBtns = world.inPrevButtons[i];
@@ -3132,7 +3305,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
   const dzStep = world.pVelZ[i] * dt;
   const qMinX = Math.min(px, px + dxStep) - PLAYER_HALF_W - 1.0;
   const qMaxX = Math.max(px, px + dxStep) + PLAYER_HALF_W + 1.0;
-  const qMinY = Math.min(py, py + dyStep) - 1.0;
+  const qMinY = Math.min(py, py + dyStep) - 3.0;
   const qMaxY = Math.max(py, py + dyStep) + PLAYER_HEIGHT + 1.8;
   const qMinZ = Math.min(pz, pz + dzStep) - PLAYER_HALF_W - 1.0;
   const qMaxZ = Math.max(pz, pz + dzStep) + PLAYER_HALF_W + 1.0;
@@ -3193,14 +3366,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     if (!fixedOverlap) break;
   }
 
-  const hasStepHeadroom = (tx: number, ty: number, tz: number, skipB: number): boolean => {
-    for (let k = 0; k < candCount; k++) {
-      const ob = cands[k];
-      if (ob === skipB || !world.bActive[ob] || !(world.bFlags[ob] & BF_SOLID) || isRotatedBrick(world, ob)) continue;
-      if (overlapPlayerBrick(tx, ty, tz, world, ob)) return false;
-    }
-    return true;
-  };
+  // hasStepHeadroom hoisted to module scope (zero per-tick closure allocation)
 
   // X Axis
   const prevPx = px;
@@ -3226,7 +3392,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     if (topY <= py + 0.04) continue;
     const maxStep = isWedge ? 1.55 : 1.15;
     if (topY - py <= maxStep) {
-      if (world.pVelY[i] <= 4 && (isWedge || hasStepHeadroom(px, topY + 0.002, pz, b))) {
+      if (world.pVelY[i] <= 4 && (isWedge || hasStepHeadroom(world, cands, candCount, px, topY + 0.002, pz, b))) {
         py = topY + 0.002;
         if (isWedge) {
           world.pGrounded[i] = 1;
@@ -3298,7 +3464,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     if (topY <= py + 0.04) continue;
     const maxStep = isWedge ? 1.55 : 1.15;
     if (topY - py <= maxStep) {
-      if (world.pVelY[i] <= 4 && (isWedge || hasStepHeadroom(px, topY + 0.002, pz, b))) {
+      if (world.pVelY[i] <= 4 && (isWedge || hasStepHeadroom(world, cands, candCount, px, topY + 0.002, pz, b))) {
         py = topY + 0.002;
         if (isWedge) {
           world.pGrounded[i] = 1;
@@ -4034,51 +4200,71 @@ export function stepNpcs(world: WorldState, dt: number, cb?: SimCallbacks, isCli
       if (gd > 1.0) { wantX = gx / gd; wantZ = gz / gd; world.nYaw[n] = Math.atan2(gx, gz); }
     }
 
-    // Hazard, cliff-edge, and tall-wall lateral steering probe (~1.8 studs ahead, zero allocations)
+    // Hazard, cliff-edge, and tall-wall lateral steering probe (~1.8 studs ahead, staggered every 2 ticks)
     if (wantX !== 0 || wantZ !== 0) {
-      const probeDist = 1.8;
-      const fwdSafe = isNpcStepSafe(world, px + wantX * probeDist, py, pz + wantZ * probeDist);
-      const fwdWall = world.raycastBrickHit(px, py + 1.4, pz, wantX, 0, wantZ, probeDist, false);
-      const tallWall = fwdWall >= 0 && (
-        (world.bFlags[fwdWall] & BF_KILL) !== 0 ||
-        world.raycastBrickHit(px, py + 4.2, pz, wantX, 0, wantZ, 2.2, false) >= 0
-      );
-      if (!fwdSafe || tallWall) {
-        const preferRight = (n & 1) !== 0;
-        let steered = false;
-        for (let pass = 0; pass < 4; pass++) {
-          const right = preferRight ? (pass & 1) === 0 : (pass & 1) !== 0;
-          const wide = pass >= 2;
-          let cx: number;
-          let cz: number;
-          if (wide) {
-            cx = right ? wantZ : -wantZ;
-            cz = right ? -wantX : wantX;
-          } else if (right) {
-            cx = wantX * NPC_COS45 + wantZ * NPC_SIN45;
-            cz = -wantX * NPC_SIN45 + wantZ * NPC_COS45;
-          } else {
-            cx = wantX * NPC_COS45 - wantZ * NPC_SIN45;
-            cz = wantX * NPC_SIN45 + wantZ * NPC_COS45;
+      const needProbe =
+        world.nSteerTick[n] < 0 ||
+        world.tick - world.nSteerTick[n] >= 2 ||
+        ((world.tick + n) & 1) === 0 ||
+        world.nSteerMode[n] === 2;
+      if (needProbe) {
+        world.nSteerTick[n] = world.tick;
+        const probeDist = 1.8;
+        const fwdSafe = isNpcStepSafe(world, px + wantX * probeDist, py, pz + wantZ * probeDist);
+        const fwdWall = world.raycastBrickHit(px, py + 1.4, pz, wantX, 0, wantZ, probeDist, false);
+        const tallWall = fwdWall >= 0 && (
+          (world.bFlags[fwdWall] & BF_KILL) !== 0 ||
+          world.raycastBrickHit(px, py + 4.2, pz, wantX, 0, wantZ, 2.2, false) >= 0
+        );
+        if (!fwdSafe || tallWall) {
+          const preferRight = (n & 1) !== 0;
+          let steered = false;
+          for (let pass = 0; pass < 4; pass++) {
+            const right = preferRight ? (pass & 1) === 0 : (pass & 1) !== 0;
+            const wide = pass >= 2;
+            let cx: number;
+            let cz: number;
+            if (wide) {
+              cx = right ? wantZ : -wantZ;
+              cz = right ? -wantX : wantX;
+            } else if (right) {
+              cx = wantX * NPC_COS45 + wantZ * NPC_SIN45;
+              cz = -wantX * NPC_SIN45 + wantZ * NPC_COS45;
+            } else {
+              cx = wantX * NPC_COS45 - wantZ * NPC_SIN45;
+              cz = wantX * NPC_SIN45 + wantZ * NPC_COS45;
+            }
+            if (
+              world.raycastBrickHit(px, py + 1.4, pz, cx, 0, cz, probeDist, false) < 0 &&
+              isNpcStepSafe(world, px + cx * probeDist, py, pz + cz * probeDist)
+            ) {
+              wantX = cx;
+              wantZ = cz;
+              world.nYaw[n] = Math.atan2(wantX, wantZ);
+              world.nSteerX[n] = cx;
+              world.nSteerZ[n] = cz;
+              world.nSteerMode[n] = 1;
+              steered = true;
+              break;
+            }
           }
-          if (
-            world.raycastBrickHit(px, py + 1.4, pz, cx, 0, cz, probeDist, false) < 0 &&
-            isNpcStepSafe(world, px + cx * probeDist, py, pz + cz * probeDist)
-          ) {
-            wantX = cx;
-            wantZ = cz;
-            world.nYaw[n] = Math.atan2(wantX, wantZ);
-            steered = true;
-            break;
+          if (!steered) {
+            wantX = 0;
+            wantZ = 0;
+            world.nSteerX[n] = 0;
+            world.nSteerZ[n] = 0;
+            world.nSteerMode[n] = 2;
+            world.nVelX[n] *= 0.25;
+            world.nVelZ[n] *= 0.25;
+            if (target < 0) world.nRetarget[n] = 0;
           }
+        } else {
+          world.nSteerMode[n] = 0;
         }
-        if (!steered) {
-          wantX = 0;
-          wantZ = 0;
-          world.nVelX[n] *= 0.25;
-          world.nVelZ[n] *= 0.25;
-          if (target < 0) world.nRetarget[n] = 0;
-        }
+      } else if (world.nSteerMode[n] === 1) {
+        wantX = world.nSteerX[n];
+        wantZ = world.nSteerZ[n];
+        world.nYaw[n] = Math.atan2(wantX, wantZ);
       }
     }
 
@@ -4201,16 +4387,41 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
     const sdy = ny - oy;
     const sdz = nz - oz;
     const segLen = Math.hypot(sdx, sdy, sdz);
+    let sweptCands = -1;
     if (segLen > 1e-4) {
       const dirX = sdx / segLen;
       const dirY = sdy / segLen;
       const dirZ = sdz / segLen;
       let bestHitT = segLen;
 
-      const sweptB = world.raycastBrickHit(ox, oy, oz, dirX, dirY, dirZ, segLen, false);
-      if (sweptB >= 0) {
-        hitBrick = sweptB;
-        bestHitT = world.rayHitT;
+      if (segLen <= 24) {
+        const qMinX = (ox < nx ? ox : nx) - 0.8;
+        const qMaxX = (ox > nx ? ox : nx) + 0.8;
+        const qMinY = (oy < ny ? oy : ny) - 0.8;
+        const qMaxY = (oy > ny ? oy : ny) + 0.8;
+        const qMinZ = (oz < nz ? oz : nz) - 0.8;
+        const qMaxZ = (oz > nz ? oz : nz) + 0.8;
+        sweptCands = world.querySpatialAABB(qMinX, qMinY, qMinZ, qMaxX, qMaxY, qMaxZ);
+        if (sweptCands > 0) {
+          const invX = dirX !== 0 ? 1 / dirX : 1e9;
+          const invY = dirY !== 0 ? 1 / dirY : 1e9;
+          const invZ = dirZ !== 0 ? 1 / dirZ : 1e9;
+          for (let c = 0; c < sweptCands; c++) {
+            const b = world.queryOut[c];
+            if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID)) continue;
+            const tmin = world.rayIntersectBrick(b, ox, oy, oz, dirX, dirY, dirZ, invX, invY, invZ);
+            if (tmin > 0 && tmin < bestHitT) {
+              bestHitT = tmin;
+              hitBrick = b;
+            }
+          }
+        }
+      } else {
+        const sweptB = world.raycastBrickHit(ox, oy, oz, dirX, dirY, dirZ, segLen, false);
+        if (sweptB >= 0) {
+          hitBrick = sweptB;
+          bestHitT = world.rayHitT;
+        }
       }
 
       const dxz2 = dirX * dirX + dirZ * dirZ;
@@ -4279,9 +4490,11 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
       }
     }
 
-    // 2. Discrete endpoint fallback check (brick radius 0.55 & non-box narrowphase)
+    // 2. Discrete endpoint fallback check (reuses swept AABB candidates when available)
     if (hitBrick < 0 && hitPlayer < 0 && hitNpc < 0) {
-      const pCands = world.querySpatialAABB(nx - 0.8, ny - 0.8, nz - 0.8, nx + 0.8, ny + 0.8, nz + 0.8);
+      const pCands = sweptCands >= 0
+        ? sweptCands
+        : world.querySpatialAABB(nx - 0.8, ny - 0.8, nz - 0.8, nx + 0.8, ny + 0.8, nz + 0.8);
       for (let c = 0; c < pCands; c++) {
         const b = world.queryOut[c];
         if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID)) continue;
@@ -4418,10 +4631,12 @@ function stepDebris(world: WorldState, dt: number, cb?: SimCallbacks, isClient =
     const despawnY = world.standalonePlace ? world.killPlaneY - 4 : VOID_Y - 12;
     if (world.dLife[i] <= 0 || world.dPosY[i] < despawnY) {
       world.dActive[i] = 0;
+      world.dSleeping[i] = 0;
       world.dRagdollMask[i] = 0;
       continue;
     }
     active++;
+    if (world.dSleeping[i]) continue;
 
     world.dVelY[i] -= GRAVITY * 0.92 * dt;
     const nx = world.dPosX[i] + world.dVelX[i] * dt;
@@ -4461,6 +4676,15 @@ function stepDebris(world: WorldState, dt: number, cb?: SimCallbacks, isClient =
         world.dAngX[i] *= 0.75;
         world.dAngY[i] *= 0.75;
         world.dAngZ[i] *= 0.75;
+        if (Math.abs(world.dVelY[i]) < 0.8 && Math.abs(world.dVelX[i]) < 0.35 && Math.abs(world.dVelZ[i]) < 0.35) {
+          world.dVelX[i] = 0;
+          world.dVelY[i] = 0;
+          world.dVelZ[i] = 0;
+          world.dAngX[i] = 0;
+          world.dAngY[i] = 0;
+          world.dAngZ[i] = 0;
+          world.dSleeping[i] = 1;
+        }
       }
     }
     // Mode ground planes: fallback when no brick supports the body (standalone Hub is brick-only)
@@ -4548,7 +4772,9 @@ function stepParticles(world: WorldState, dt: number): void {
 
 function hasStructuralRoofOverhead(world: WorldState, px: number, py: number, pz: number): boolean {
   const headY = py + PLAYER_HEIGHT;
-  for (let b = 0; b < world.brickCount; b++) {
+  const cCount = world.querySpatialAABB(px - 0.6, headY - 0.2, pz - 0.6, px + 0.6, headY + 24, pz + 0.6);
+  for (let c = 0; c < cCount; c++) {
+    const b = world.queryOut[c];
     if (!world.bActive[b]) continue;
     const fl = world.bFlags[b];
     if (!(fl & BF_SOLID) || (fl & BF_FOLIAGE)) continue;
@@ -4563,21 +4789,30 @@ function hasStructuralRoofOverhead(world: WorldState, px: number, py: number, pz
 
 function isShelteredUpwind(world: WorldState, px: number, py: number, pz: number, wx: number, wz: number): boolean {
   const ty = py + 2.2;
-  for (let step = 1; step <= 3; step++) {
-    const dist = step * 2.1;
-    const sx = px - wx * dist;
-    const sz = pz - wz * dist;
-    for (let b = 0; b < world.brickCount; b++) {
-      if (!world.bActive[b]) continue;
-      const fl = world.bFlags[b];
-      if (!(fl & BF_SOLID) || (fl & BF_FOLIAGE)) continue;
-      if (
-        Math.abs(sx - world.bPosX[b]) <= world.brickWorldHalfX(b) + 0.5 &&
-        Math.abs(ty - world.bPosY[b]) <= world.bHalfY[b] + 0.5 &&
-        Math.abs(sz - world.bPosZ[b]) <= world.brickWorldHalfZ(b) + 0.5
-      ) {
-        return true;
-      }
+  const x1 = px - wx * 2.1, z1 = pz - wz * 2.1;
+  const x2 = px - wx * 4.2, z2 = pz - wz * 4.2;
+  const x3 = px - wx * 6.3, z3 = pz - wz * 6.3;
+  const minX = (x1 < x3 ? x1 : x3) - 0.5;
+  const maxX = (x1 > x3 ? x1 : x3) + 0.5;
+  const minZ = (z1 < z3 ? z1 : z3) - 0.5;
+  const maxZ = (z1 > z3 ? z1 : z3) + 0.5;
+  const cCount = world.querySpatialAABB(minX, ty - 0.5, minZ, maxX, ty + 0.5, maxZ);
+  for (let c = 0; c < cCount; c++) {
+    const b = world.queryOut[c];
+    if (!world.bActive[b]) continue;
+    const fl = world.bFlags[b];
+    if (!(fl & BF_SOLID) || (fl & BF_FOLIAGE)) continue;
+    if (Math.abs(ty - world.bPosY[b]) > world.bHalfY[b] + 0.5) continue;
+    const bx = world.bPosX[b];
+    const bz = world.bPosZ[b];
+    const ex = world.brickWorldHalfX(b) + 0.5;
+    const ez = world.brickWorldHalfZ(b) + 0.5;
+    if (
+      (Math.abs(x1 - bx) <= ex && Math.abs(z1 - bz) <= ez) ||
+      (Math.abs(x2 - bx) <= ex && Math.abs(z2 - bz) <= ez) ||
+      (Math.abs(x3 - bx) <= ex && Math.abs(z3 - bz) <= ez)
+    ) {
+      return true;
     }
   }
   return false;
@@ -4636,7 +4871,12 @@ function stepSingleDisaster(world: WorldState, d: number, dt: number, mult: numb
     world.tornadoBrickTimer += dt * mult;
     if (world.tornadoBrickTimer > 0.35) {
       world.tornadoBrickTimer = 0;
-      for (let b = 0; b < world.brickCount; b++) {
+      const cCount = world.querySpatialAABB(
+        world.tornadoX - 9.5, -100, world.tornadoZ - 9.5,
+        world.tornadoX + 9.5, 100, world.tornadoZ + 9.5
+      );
+      for (let c = 0; c < cCount; c++) {
+        const b = world.queryOut[c];
         if (!world.bActive[b] || !(world.bFlags[b] & BF_DESTRUCTIBLE)) continue;
         const dist = Math.hypot(world.bPosX[b] - world.tornadoX, world.bPosZ[b] - world.tornadoZ);
         if (dist < 9.5) {
@@ -4725,7 +4965,12 @@ function stepSingleDisaster(world: WorldState, d: number, dt: number, mult: numb
     }
     if ((world.tick % 3) === 0) {
       let smashed = 0;
-      for (let b = 0; b < world.brickCount && smashed < 2; b++) {
+      const cCount = world.querySpatialAABB(
+        world.tsunamiX - 6.5, -40, -38,
+        world.tsunamiX + 6.5, 11.0, 38
+      );
+      for (let c = 0; c < cCount && smashed < 2; c++) {
+        const b = world.queryOut[c];
         if (!world.bActive[b] || !(world.bFlags[b] & BF_DESTRUCTIBLE)) continue;
         if (
           world.bPosY[b] < 11.0 &&
@@ -4829,7 +5074,9 @@ function stepSingleDisaster(world: WorldState, d: number, dt: number, mult: numb
         }
         // Snap lightning strike Y to highest solid surface above (tx, tz) so roofs absorb strikes first!
         let roofY = ty;
-        for (let b = 0; b < world.brickCount; b++) {
+        const lCount = world.querySpatialAABB(tx - 0.5, ty, tz - 0.5, tx + 0.5, 32, tz + 0.5);
+        for (let c = 0; c < lCount; c++) {
+          const b = world.queryOut[c];
           if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID)) continue;
           if (Math.abs(tx - world.bPosX[b]) <= world.brickWorldHalfX(b) + 0.5 && Math.abs(tz - world.bPosZ[b]) <= world.brickWorldHalfZ(b) + 0.5) {
             const topY = world.bShape[b] === SHAPE_WEDGE ? getWedgeSurfaceY(world, b, tx, tz) : world.bPosY[b] + world.bHalfY[b];
@@ -4894,17 +5141,23 @@ function stepSingleDisaster(world: WorldState, d: number, dt: number, mult: numb
       for (let attempt = 0; attempt < 60 && lit < 3; attempt++) {
         const b = Math.floor(world.rand() * world.brickCount);
         if (world.bActive[b] && (world.bFlags[b] & BF_DESTRUCTIBLE) && !(world.bFlags[b] & BF_BURNING)) {
+          const wasStatic = (world.bFlags[b] & STATIC_EXCL_FLAGS) === 0;
           world.bFlags[b] |= BF_BURNING;
           world.bTimer[b] = 5.0;
+          world.addBurningBrick(b);
           world.markBrickChanged(b);
+          if (wasStatic) world.markRenderStaticDirty();
           lit++;
         }
       }
     }
-    let burningCount = 0;
-    for (let b = 0; b < world.brickCount; b++) {
-      if (!world.bActive[b] || !(world.bFlags[b] & BF_BURNING)) continue;
-      burningCount++;
+    for (let k = world.burningBrickCount - 1; k >= 0; k--) {
+      const b = world.burningBricks[k];
+      if (!world.bActive[b] || !(world.bFlags[b] & BF_BURNING)) {
+        world.inBurningBricks[b] = 0;
+        world.burningBricks[k] = world.burningBricks[--world.burningBrickCount];
+        continue;
+      }
       world.bTimer[b] -= dt * mult;
       if ((world.tick + b) % 8 === 0) {
         world.spawnParticle(
@@ -4928,6 +5181,8 @@ function stepSingleDisaster(world: WorldState, d: number, dt: number, mult: numb
       }
       if (world.bTimer[b] <= 0) {
         world.bFlags[b] &= ~BF_BURNING;
+        world.inBurningBricks[b] = 0;
+        world.burningBricks[k] = world.burningBricks[--world.burningBrickCount];
         world.setBrickActive(b, 0);
         world.spawnDebris(
           world.bPosX[b], world.bPosY[b], world.bPosZ[b],
@@ -4937,13 +5192,16 @@ function stepSingleDisaster(world: WorldState, d: number, dt: number, mult: numb
         );
       }
     }
-    if (burningCount === 0) {
+    if (world.burningBrickCount === 0) {
       for (let attempt = 0; attempt < 30; attempt++) {
         const b = Math.floor(world.rand() * world.brickCount);
         if (world.bActive[b] && (world.bFlags[b] & BF_DESTRUCTIBLE) && !(world.bFlags[b] & BF_BURNING)) {
+          const wasStatic = (world.bFlags[b] & STATIC_EXCL_FLAGS) === 0;
           world.bFlags[b] |= BF_BURNING;
           world.bTimer[b] = 5.0;
+          world.addBurningBrick(b);
           world.markBrickChanged(b);
+          if (wasStatic) world.markRenderStaticDirty();
           break;
         }
       }
@@ -4952,7 +5210,9 @@ function stepSingleDisaster(world: WorldState, d: number, dt: number, mult: numb
     if (world.fireSpreadTimer >= 1.15) {
       world.fireSpreadTimer = 0;
       let spread = 0;
-      for (let b = 0; b < world.brickCount && spread < 2; b++) {
+      const curBurning = world.burningBrickCount;
+      for (let k = 0; k < curBurning && spread < 2; k++) {
+        const b = world.burningBricks[k];
         if (!world.bActive[b] || !(world.bFlags[b] & BF_BURNING)) continue;
         const bx = world.bPosX[b], by = world.bPosY[b], bz = world.bPosZ[b];
         const cCount = world.querySpatialAABB(bx - 12, by - 12, bz - 12, bx + 12, by + 12, bz + 12);
@@ -4963,9 +5223,12 @@ function stepSingleDisaster(world: WorldState, d: number, dt: number, mult: numb
           if (!(fl & BF_DESTRUCTIBLE) || (fl & BF_BURNING)) continue;
           const d2 = (world.bPosX[nb] - bx) ** 2 + (world.bPosY[nb] - by) ** 2 + (world.bPosZ[nb] - bz) ** 2;
           if (d2 < 144) {
+            const wasStatic = (fl & STATIC_EXCL_FLAGS) === 0;
             world.bFlags[nb] |= BF_BURNING;
             world.bTimer[nb] = 5.0;
+            world.addBurningBrick(nb);
             world.markBrickChanged(nb);
+            if (wasStatic) world.markRenderStaticDirty();
             spread++;
           }
         }

@@ -757,10 +757,10 @@ test('4. Static version tracking (staticBrickOpaqueVersion / staticWedgeOpaqueVe
   assert.equal(batches.staticWedgeOpaqueCount, wCount1);
   assert.equal(batches.staticWedgeOpaqueVersion, wVer1);
 
-  // Frame 3: camera moves -> versions MUST change
+  // Frame 3: camera moves slightly with all static chunks still resident -> versions MUST NOT needlessly bump (P1 #8)
   batches.buildFromWorld(w, -1, cam2.vp, cam2.camX, cam2.camY, cam2.camZ, cam2.lvp);
-  assert.notEqual(batches.staticBrickOpaqueVersion, bVer1);
-  assert.notEqual(batches.staticWedgeOpaqueVersion, wVer1);
+  assert.equal(batches.staticBrickOpaqueVersion, bVer1);
+  assert.equal(batches.staticWedgeOpaqueVersion, wVer1);
   const bVer3 = batches.staticBrickOpaqueVersion;
   const wVer3 = batches.staticWedgeOpaqueVersion;
 
@@ -961,7 +961,7 @@ test('5. WebGL2 partial GPU upload: full -> partial tail -> zero-upload -> camer
   assert.equal(drawCalls.find((d) => d.vao === brickOpaqueVao)?.instanceCount, 70, 'must still draw static bricks');
   assert.equal(drawCalls.find((d) => d.vao === wedgeOpaqueVao)?.instanceCount, 4, 'must still draw static wedges');
 
-  // Frame 3: Camera moves -> full upload again!
+  // Frame 3: Camera moves slightly while all static chunks stay resident -> ONLY dynamic tail uploaded (P1 #8)!
   batches.buildFromWorld(w, -1, cam2.vp, cam2.camX, cam2.camY, cam2.camZ, cam2.lvp);
   subDataCalls.length = 0;
   renderer.render(cam2.vp, invVP, cam2.lvp, cam2.camX, cam2.camY, cam2.camZ, 0.3, batches);
@@ -969,9 +969,19 @@ test('5. WebGL2 partial GPU upload: full -> partial tail -> zero-upload -> camer
   const f3Brick = subDataCalls.filter((c) => c.buf === brickOpaqueBuf);
   const f3Wedge = subDataCalls.filter((c) => c.buf === wedgeOpaqueBuf);
   assert.equal(f3Brick.length, 1);
-  assert.deepEqual(f3Brick[0], { buf: brickOpaqueBuf, dstByteOffset: 0, srcOffset: 0, length: 72 * INSTANCE_FLOATS });
+  assert.deepEqual(f3Brick[0], {
+    buf: brickOpaqueBuf,
+    dstByteOffset: 70 * INSTANCE_BYTES,
+    srcOffset: 70 * INSTANCE_FLOATS,
+    length: 2 * INSTANCE_FLOATS,
+  });
   assert.equal(f3Wedge.length, 1);
-  assert.deepEqual(f3Wedge[0], { buf: wedgeOpaqueBuf, dstByteOffset: 0, srcOffset: 0, length: 5 * INSTANCE_FLOATS });
+  assert.deepEqual(f3Wedge[0], {
+    buf: wedgeOpaqueBuf,
+    dstByteOffset: 4 * INSTANCE_BYTES,
+    srcOffset: 4 * INSTANCE_FLOATS,
+    length: 1 * INSTANCE_FLOATS,
+  });
 
   // Frame 4: Different RenderBatches instance -> forces full upload!
   const batches2 = new RenderBatches();
@@ -1194,7 +1204,7 @@ test('6. WebGPU partial GPU upload: full -> partial tail -> zero-upload -> shado
     assert.equal(gpuDraws.find((d) => d.pass === 'shadow' && d.bgInstBufId === instWedgeOpaqueId)?.instanceCount, 4);
     assert.equal(gpuDraws.find((d) => d.pass === 'main' && d.bgInstBufId === instWedgeOpaqueId)?.instanceCount, 4);
 
-    // Frame 3: Camera moves -> full upload again!
+    // Frame 3: Camera moves slightly while all static chunks stay resident -> ONLY dynamic tail uploaded (P1 #8)!
     batches.buildFromWorld(w, -1, cam2.vp, cam2.camX, cam2.camY, cam2.camZ, cam2.lvp);
     writeCalls.length = 0;
     renderer.render(cam2.vp, invVP, cam2.lvp, cam2.camX, cam2.camY, cam2.camZ, 0.3, batches);
@@ -1202,11 +1212,11 @@ test('6. WebGPU partial GPU upload: full -> partial tail -> zero-upload -> shado
     const f3Brick = writeCalls.filter((c) => c.bufId === instBrickOpaqueId);
     const f3Wedge = writeCalls.filter((c) => c.bufId === instWedgeOpaqueId);
     assert.equal(f3Brick.length, 1);
-    assert.equal(f3Brick[0].bufferOffset, 0);
-    assert.equal(f3Brick[0].size, 71 * INSTANCE_BYTES);
+    assert.equal(f3Brick[0].bufferOffset, 70 * INSTANCE_BYTES);
+    assert.equal(f3Brick[0].size, 1 * INSTANCE_BYTES);
     assert.equal(f3Wedge.length, 1);
-    assert.equal(f3Wedge[0].bufferOffset, 0);
-    assert.equal(f3Wedge[0].size, 5 * INSTANCE_BYTES);
+    assert.equal(f3Wedge[0].bufferOffset, 4 * INSTANCE_BYTES);
+    assert.equal(f3Wedge[0].size, 1 * INSTANCE_BYTES);
 
     // Frame 4: Different RenderBatches instance -> forces full upload!
     const batches2 = new RenderBatches();
@@ -1610,7 +1620,13 @@ test('14. (#38) Static upload version tracking for spheres & props[]', () => {
   assert.equal(batches.spheresStaticVersion, sVer1);
   assert.equal(batches.propsStaticVersion[PROP_CYL], pVer1);
 
-  // Frame 3: camera moves -> versions increment
+  // Frame 3: small camera move with all chunks resident -> versions stay unchanged (P1 #8)
+  batches.buildFromWorld(w, -1, cam2.vp, cam2.camX, cam2.camY, cam2.camZ, cam2.lvp);
+  assert.equal(batches.spheresStaticVersion, sVer1);
+  assert.equal(batches.propsStaticVersion[PROP_CYL], pVer1);
+
+  // Frame 4: static world mutates -> versions increment
+  w.setBrickActive(0, 0, true);
   batches.buildFromWorld(w, -1, cam2.vp, cam2.camX, cam2.camY, cam2.camZ, cam2.lvp);
   assert.notEqual(batches.spheresStaticVersion, sVer1);
   assert.notEqual(batches.propsStaticVersion[PROP_CYL], pVer1);
@@ -1696,4 +1712,163 @@ test('Wave 3 #41 regression: off-screen dynamic shadow caster inside lightViewPr
   const bWithShadow = new RenderBatches();
   bWithShadow.buildFromWorld(w, -1, vp, 0, 10, 10, lvp, false);
   assert.equal(bWithShadow.sphereCount, 1, 'Off-screen projectile inside shadow frustum must be retained');
+});
+
+test('16. (P1 #8) Moving camera across multi-chunk world does NOT bump static opaque versions every frame', () => {
+  const w = new WorldState();
+  // 400 bricks across a wide 16-chunk grid (-200..+200)
+  for (let i = 0; i < 400; i++) {
+    const gx = (i % 20) * 20 - 200;
+    const gz = Math.floor(i / 20) * 20 - 200;
+    w.addBrick(gx, 2, gz, 4, 2, 4, 0.5, 0.6, 0.7, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  const batches = new RenderBatches();
+  let versionBumps = 0;
+  let prevVer = -1;
+
+  // Pan camera smoothly over 30 frames (1 stud per frame = 30 studs total, within +48 stud hysteresis!)
+  for (let f = 0; f < 30; f++) {
+    const cam = makeCamera(f * 1.0, 28, 80, f * 1.0, 2, 0);
+    batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+    if (batches.staticBrickOpaqueVersion !== prevVer) {
+      versionBumps++;
+      prevVer = batches.staticBrickOpaqueVersion;
+    }
+  }
+  // Frame 0 (initial exact cull) + at most 1 hysteresis upgrade on Frame 1 -> <= 2 bumps across 30 moving frames!
+  assert.ok(versionBumps <= 2, `Expected <= 2 static opaque version bumps across 30 moving frames, got ${versionBumps}`);
+});
+
+test('17. (P1 #9) Grounded player/NPC contact shadows do NOT defeat static-camera transparent sort cache', () => {
+  const w = new WorldState();
+  for (let i = 0; i < 70; i++) {
+    w.addBrick((i % 10) * 3 - 15, 0, Math.floor(i / 10) * 3 - 10, 2, 1, 2, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  // 4 static transparent bricks
+  w.addBrick(0, 3, 10, 2, 2, 2, 0.2, 0.7, 0.9, MAT_SMOOTH, BF_SOLID, 0.5, 0);
+  w.addBrick(0, 3, 0, 2, 2, 2, 0.2, 0.7, 0.9, MAT_SMOOTH, BF_SOLID, 0.5, 0);
+  w.addBrick(0, 3, -10, 2, 2, 2, 0.2, 0.7, 0.9, MAT_SMOOTH, BF_SOLID, 0.5, 0);
+  w.addBrick(0, 3, -20, 2, 2, 2, 0.2, 0.7, 0.9, MAT_SMOOTH, BF_SOLID, 0.5, 0);
+
+  // Grounded player + grounded NPC (both emit contact shadow discs)
+  w.pConnected[0] = 1; w.pAlive[0] = 1; w.pGrounded[0] = 1;
+  w.pPosX[0] = 2; w.pPosY[0] = 1; w.pPosZ[0] = 4;
+  w.npcCount = 1; w.nActive[0] = 1; w.nHp[0] = 100; w.nGrounded[0] = 1;
+  w.nPosX[0] = -2; w.nPosY[0] = 1; w.nPosZ[0] = 4;
+
+  const cam = makeCamera(0, 12, 35, 0, 2, 0);
+  const batches = new RenderBatches();
+
+  // Frame 1: sorts the 4 static transparent bricks, appends 2 contact shadows at tail [4..6)
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(batches.staticBrickTranspCount, 4);
+  assert.equal(batches.brickTranspCount, 6);
+  const ver1 = batches.staticBrickTranspVersion;
+
+  // Frame 2: player moves slightly while grounded, camera stationary -> staticBrickTranspVersion MUST stay unchanged!
+  w.pPosX[0] = 2.5;
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(batches.staticBrickTranspCount, 4);
+  assert.equal(batches.brickTranspCount, 6);
+  assert.equal(batches.staticBrickTranspVersion, ver1, 'grounded avatar contact shadows must not invalidate static transparent sort prefix');
+
+  // Verify the 4 static transparent bricks remain sorted back-to-front at [0..4)
+  const zs = [0, 1, 2, 3].map((i) => batches.brickTransp[i * INSTANCE_FLOATS + 14]);
+  assert.deepEqual(zs, [-20, -10, 0, 10]);
+});
+
+test('18. (P2 #21 & #22) cachedVisibleTransp geometric growth and translucent dirty-tracked GPU uploads', () => {
+  const w = new WorldState();
+  for (let i = 0; i < 70; i++) {
+    w.addBrick((i % 10) * 3 - 15, 0, Math.floor(i / 10) * 3 - 10, 2, 1, 2, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  // Static transparent bricks + wedges + spheres + cylinders + corner wedges
+  for (let i = 0; i < 6; i++) {
+    w.addBrick(i * 2 - 5, 3, 0, 1.5, 1.5, 1.5, 0.2, 0.6, 0.9, MAT_SMOOTH, BF_SOLID, 0.5, 0);
+  }
+  w.addWedge(0, 5, 0, 2, 2, 2, 0.3, 0.8, 0.4, 0, MAT_SMOOTH, BF_SOLID, 0.5, 0);
+  const sp = w.addBrick(3, 5, 0, 2, 2, 2, 0.9, 0.3, 0.3, MAT_SMOOTH, BF_SOLID, 0.5, 0);
+  w.bShape[sp] = SHAPE_SPHERE;
+  const cy = w.addBrick(-3, 5, 0, 2, 2, 2, 0.9, 0.8, 0.2, MAT_SMOOTH, BF_SOLID, 0.5, 0);
+  w.bShape[cy] = SHAPE_CYLINDER;
+  const cw = w.addBrick(0, 7, 0, 2, 2, 2, 0.7, 0.3, 0.9, MAT_SMOOTH, BF_SOLID, 0.5, 0);
+  w.bShape[cw] = SHAPE_CORNER_WEDGE;
+
+  const cam = makeCamera(0, 14, 35, 0, 3, 0);
+  const batches = new RenderBatches();
+
+  // Frame 1: pure static transparents -> cachedVisibleTranspBrick should NOT even be allocated yet (zero wasted copy!)
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal((batches as unknown as { cachedVisibleTranspBrick: Float32Array | null }).cachedVisibleTranspBrick, null);
+  const btVer1 = batches.staticBrickTranspVersion;
+  const wtVer1 = batches.wedgeTranspVersion;
+  const stVer1 = batches.sphereTranspVersion;
+  const ctVer1 = batches.cylTranspVersion;
+  const cwtVer1 = batches.cwTranspVersion;
+
+  // Frame 2: identical static camera -> ALL 5 translucent versions remain unchanged!
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(batches.staticBrickTranspVersion, btVer1);
+  assert.equal(batches.wedgeTranspVersion, wtVer1);
+  assert.equal(batches.sphereTranspVersion, stVer1);
+  assert.equal(batches.cylTranspVersion, ctVer1);
+  assert.equal(batches.cwTranspVersion, cwtVer1);
+
+  // Frame 3: add 1 dynamic particle -> lazily allocates cachedVisibleTranspBrick with geometric capacity (>= 256 * INSTANCE_FLOATS)
+  w.ptActive[0] = 1; w.ptLife[0] = 0.5; w.ptMaxLife[0] = 1.0; w.ptSize[0] = 0.5;
+  w.ptPosX[0] = 0; w.ptPosY[0] = 3; w.ptPosZ[0] = 2;
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  const cacheBuf = (batches as unknown as { cachedVisibleTranspBrick: Float32Array | null }).cachedVisibleTranspBrick;
+  assert.ok(cacheBuf !== null, 'lazy transparent cache should allocate when mixed with dynamic particles');
+  assert.ok(cacheBuf.length >= 256 * INSTANCE_FLOATS, 'geometric growth must allocate >= 256-instance initial capacity');
+  assert.notEqual(batches.staticBrickTranspVersion, btVer1, 'mixing dynamic particle must bump staticBrickTranspVersion');
+  // Other 4 translucent batches were unaffected -> versions stay unchanged!
+  assert.equal(batches.wedgeTranspVersion, wtVer1);
+  assert.equal(batches.sphereTranspVersion, stVer1);
+  assert.equal(batches.cylTranspVersion, ctVer1);
+  assert.equal(batches.cwTranspVersion, cwtVer1);
+});
+
+test('19. (P2 #20 & #23) Decoupled camera/shadow static opaque segments and renderer shadowRes', () => {
+  const w = new WorldState();
+  // 66 bricks in front of camera AND inside shadow frustum (around z = -20)
+  for (let i = 0; i < 66; i++) {
+    w.addBrick((i % 11) * 3 - 15, 2, -20 - Math.floor(i / 11) * 3, 2, 2, 2, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  // 1 far brick inside camera frustum (z = -400) but FAR outside 160x160 shadow frustum -> Segment A (camOnly)
+  w.addBrick(0, 10, -400, 6, 6, 6, 0.2, 0.8, 0.2, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  // 1 behind-camera brick (z = +55) outside camera frustum but inside shadow frustum -> Segment C (shadowOnly)
+  w.addBrick(0, 2, 55, 2, 2, 2, 0.8, 0.2, 0.2, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+
+  const cam = makeCamera(0, 25, 45, 0, 2, 0);
+  const batches = new RenderBatches();
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+
+  assert.equal(batches.staticBrickOpaqueCount, 68);
+  assert.equal(batches.staticBrickShadowStart, 1, 'far camera-only brick must be in Segment A [0..1), skipped by shadow pass');
+  assert.equal(batches.staticBrickMainEnd, 67, 'behind-camera shadow-only brick must be in Segment C [67..68), skipped by main pass');
+});
+
+test('20. (P1 #6) Inactive STATIC_EXCL_FLAGS brick stays tracked in dynamicBrickIds and respawns without static rebuild', () => {
+  const w = new WorldState();
+  for (let i = 0; i < 70; i++) {
+    w.addBrick((i % 10) * 3 - 15, 0, Math.floor(i / 10) * 3 - 10, 2, 1, 2, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  const spleefIdx = w.addBrick(0, 4, 0, 2, 1, 2, 1, 0.2, 0.2, MAT_SMOOTH, BF_SOLID | BF_SPLEEF, 1.0, 0);
+  // Deactivate spleef brick BEFORE first buildFromWorld / rebuildStaticCache
+  w.bActive[spleefIdx] = 0;
+
+  const cam = makeCamera(0, 25, 45, 0, 2, 0);
+  const batches = new RenderBatches();
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(batches.staticBrickOpaqueCount, 70);
+  assert.equal(batches.brickOpaqueCount, 70);
+  const ver1 = batches.staticBrickOpaqueVersion;
+
+  // Re-activate spleef brick WITHOUT bumping renderStaticVersion -> must appear in dynamic tail with 0 static rebuild!
+  w.bActive[spleefIdx] = 1;
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(batches.staticBrickOpaqueCount, 70);
+  assert.equal(batches.brickOpaqueCount, 71, 'respawned spleef brick must render in dynamic tail');
+  assert.equal(batches.staticBrickOpaqueVersion, ver1, 'spleef toggle must not invalidate static opaque cache');
 });

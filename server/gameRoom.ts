@@ -9,7 +9,10 @@ import {
   stepRoundLogic,
   MAX_PLAYERS,
   MODE_HUB,
+  MODE_SFOTH,
+  MODE_DOOMSPIRE,
   MODE_DISASTER,
+  MODE_SPLEEF,
   DISASTER_PHASE_INTERMISSION,
   DISASTER_PHASE_ACTIVE,
   MODE_TOOLS,
@@ -18,6 +21,7 @@ import {
   BF_WATER,
   BF_SEAT,
   BF_CLICKABLE,
+  BTN_JUMP,
   BTN_USE,
   BTN_LUNGE,
   BTN_SHIFTLOCK,
@@ -103,6 +107,21 @@ const TICK_MS = 33;
 const TEXT_DEC = new TextDecoder();
 const AMBIENT_KINDS = ['wind', 'rain', 'water', 'neon', 'cave'] as const;
 const POSE_HISTORY_LEN = 16;
+const INPUT_RING_CAP = 16;
+const INPUT_RING_MASK = INPUT_RING_CAP - 1;
+const SNAP_BUF_INIT_BYTES = 8192;
+
+function asBufferView(u8: Uint8Array): Buffer {
+  return Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
+}
+
+function createInputRing(): QueuedInput[] {
+  const ring: QueuedInput[] = new Array(INPUT_RING_CAP);
+  for (let i = 0; i < INPUT_RING_CAP; i++) {
+    ring[i] = { seq: 0, mx: 0, mz: 0, yaw: 0, pitch: 0, btns: 0, tool: 0 };
+  }
+  return ring;
+}
 const MAX_LAG_COMP_MS = 250;
 const SCRIPT_TIX_HOURLY_CAP = 50;
 const SCRIPT_TIX_PRUNE_THRESHOLD = 256;
@@ -188,7 +207,11 @@ interface RoomPlayerState {
   lastSeq: number;        // last SIMULATED seq (stamped as ackSeq on snapshots)
   lastQueuedSeq: number;  // highest RECEIVED seq (monotonic dedup)
   lastInputMs: number;
-  inputQueue: QueuedInput[];
+  inputRing: QueuedInput[];
+  inputHead: number;
+  inputLen: number;
+  snapBufs: [Buffer, Buffer];
+  snapBufIdx: number;
   // Anti-exploit rate limit buckets
   inputWindowStart: number;
   inputCount: number;
@@ -200,6 +223,7 @@ interface RoomPlayerState {
   guiRefillMs: number;
   stepCredit: number; // token bucket (max 2): +1/tick, allows 1 catch-up step ONLY after a grounded jitter skip
   consecutiveEmptyTicks: number;
+  airborneEmptySteps: number;
   jitterSkipWindowStart: number;
   jitterSkipCount: number;
   rttMs: number;
@@ -422,7 +446,7 @@ export class ServerGameRoom {
         if (slot !== GUI_ALL && !this.slotToClient.has(slot)) return;
         const applied = this.gui.apply(slot, op);
         if (!applied) return;
-        const pkt = Buffer.from(encodeGuiOpPacket(applied));
+        const pkt = asBufferView(encodeGuiOpPacket(applied));
         if (slot === GUI_ALL) {
           this.transport.broadcastBinaryToRoom(pkt);
         } else {
@@ -491,7 +515,9 @@ export class ServerGameRoom {
         const rec = this.playerData.get(slot);
         const clean = sanitizeDataStoreValue(val);
         if (!rec || clean === null) return;
-        rec.data = fitPlayerData({ ...rec.data, [key]: clean });
+        if (rec.data[key] === clean) return;
+        rec.data[key] = clean;
+        rec.data = fitPlayerData(rec.data);
         rec.dirty = true;
       },
       onDataStoreLoad: (slot, key) => this.playerData.get(slot)?.data[key],
@@ -507,7 +533,7 @@ export class ServerGameRoom {
         const userId = this.playerData.get(slot)?.userId;
         if (!this.datastore || !userId || !board) return 0;
         this.touchLeaderboardBoard(board);
-        return this.leaderboardRank.get(JSON.stringify([board, userId])) ?? 0;
+        return this.leaderboardRank.get(`${board}\0${userId}`) ?? 0;
       },
       onGlobalVarChange: (name, val) => this.recordWorldChange((d) => { (d.globalVars ??= {})[name] = val; }),
       onEnvChange: (kind, val) => this.recordWorldChange((d) => {
@@ -526,7 +552,7 @@ export class ServerGameRoom {
         this.transport.sendBinaryToClient(cid, Buffer.from(encodeScriptHudPacket(5, String(placeId).slice(0, 64))));
       },
       onCharLook: (slot) => {
-        this.transport.broadcastBinaryToRoom(Buffer.from(encodeCharLookPacket(slot, this.world.pLook[slot])));
+        this.transport.broadcastBinaryToRoom(asBufferView(encodeCharLookPacket(slot, this.world.pLook[slot])));
       },
       onAwardBadge: (playerSlot, badgeId) => {
         const def = ALL_BADGES.find((b) => b.id === badgeId);
@@ -844,7 +870,11 @@ export class ServerGameRoom {
       lastSeq: 0,
       lastQueuedSeq: 0,
       lastInputMs: now,
-      inputQueue: [],
+      inputRing: createInputRing(),
+      inputHead: 0,
+      inputLen: 0,
+      snapBufs: [Buffer.allocUnsafe(SNAP_BUF_INIT_BYTES), Buffer.allocUnsafe(SNAP_BUF_INIT_BYTES)],
+      snapBufIdx: 0,
       inputWindowStart: now,
       inputCount: 0,
       lastChatMs: 0,
@@ -855,6 +885,7 @@ export class ServerGameRoom {
       guiRefillMs: now,
       stepCredit: 0,
       consecutiveEmptyTicks: 0,
+      airborneEmptySteps: 0,
       jitterSkipWindowStart: now,
       jitterSkipCount: 0,
       rttMs: 0,
@@ -918,6 +949,14 @@ export class ServerGameRoom {
       }
     } else {
       this.world.spawnPlayerAtMapSpawn(slot, this.simCallbacks);
+      const officialMode = PLACE_BY_ID[this.placeId as PlaceId]?.mode;
+      if (
+        this.world.pToolSlot[slot] === 0 &&
+        this.allowedToolCount > 0 &&
+        (officialMode === MODE_SFOTH || officialMode === MODE_DOOMSPIRE || officialMode === MODE_SPLEEF)
+      ) {
+        this.world.pToolSlot[slot] = 1;
+      }
     }
 
     this.world.bSyncAllDynTicks = 6;
@@ -1068,7 +1107,7 @@ export class ServerGameRoom {
 
   // Throttle: the first score writes at once; later scores within the gap collapse into one trailing write of the latest.
   private queueLeaderboardWrite(board: string, userId: string, username: string, score: number): void {
-    const key = JSON.stringify([board, userId]);
+    const key = `${board}\0${userId}`;
     let w = this.leaderboardWrites.get(key);
     if (!w) {
       w = { board, userId, username, score, written: Number.NaN, lastAt: 0 };
@@ -1127,7 +1166,7 @@ export class ServerGameRoom {
       ]);
       this.leaderboardTop.set(board, top);
       for (let i = 0; i < userIds.length; i++) {
-        this.leaderboardRank.set(JSON.stringify([board, userIds[i]]), ranks[i]);
+        this.leaderboardRank.set(`${board}\0${userIds[i]}`, ranks[i]);
       }
     } catch (err) {
       console.error(`[datastore] leaderboard refresh failed (${this.placeId}/${board}):`, err);
@@ -1306,25 +1345,48 @@ export class ServerGameRoom {
     const p = this.players.get(clientId);
     if (!p) return;
 
-    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-    const kind = view.getUint8(0);
+    const kind = buf[0];
     const now = Date.now();
     const s = p.slot;
 
     if (kind === PKT_INPUT && buf.byteLength >= 24) {
-      const inp = decodeInputPacket(view);
+      let inpButtons: number;
+      let inpToolSlot: number;
+      let inpSeq: number;
+      let inpMoveX: number;
+      let inpMoveZ: number;
+      let inpYaw: number;
+      let inpPitch: number;
+      if (Buffer.isBuffer(buf)) {
+        inpButtons = buf[1];
+        inpToolSlot = buf[2];
+        inpSeq = buf.readUInt32LE(4);
+        inpMoveX = buf.readFloatLE(8);
+        inpMoveZ = buf.readFloatLE(12);
+        inpYaw = buf.readFloatLE(16);
+        inpPitch = buf.readFloatLE(20);
+      } else {
+        const inp = decodeInputPacket(new DataView(buf.buffer, buf.byteOffset, buf.byteLength));
+        inpButtons = inp.buttons;
+        inpToolSlot = inp.toolSlot;
+        inpSeq = inp.seq;
+        inpMoveX = inp.moveX;
+        inpMoveZ = inp.moveZ;
+        inpYaw = inp.yaw;
+        inpPitch = inp.pitch;
+      }
       // Drop stale out-of-order input packets (prevents pg_notify reordering from resurrecting old movement!)
-      if (p.lastQueuedSeq > 0 && inp.seq <= p.lastQueuedSeq && (p.lastQueuedSeq - inp.seq) < 0x80000000) return;
+      if (p.lastQueuedSeq > 0 && inpSeq <= p.lastQueuedSeq && (p.lastQueuedSeq - inpSeq) < 0x80000000) return;
 
       // Reject NaN/Infinity and normalize movement vector to unit disk (blocks speedhack/flyhack!)
-      let mx = Number.isFinite(inp.moveX) ? Math.max(-1, Math.min(1, inp.moveX)) : 0;
-      let mz = Number.isFinite(inp.moveZ) ? Math.max(-1, Math.min(1, inp.moveZ)) : 0;
+      let mx = Number.isFinite(inpMoveX) ? Math.max(-1, Math.min(1, inpMoveX)) : 0;
+      let mz = Number.isFinite(inpMoveZ) ? Math.max(-1, Math.min(1, inpMoveZ)) : 0;
       const mag = Math.hypot(mx, mz);
       if (mag > 1.001) {
         mx /= mag;
         mz /= mag;
       }
-      const btns = inp.buttons & 0xff;
+      const btns = inpButtons & 0xff;
       const isRelease = mx === 0 && mz === 0 && btns === 0;
 
       // Anti-exploit rate limit: max 35 input packets/sec, NEVER drop key-release packets
@@ -1334,18 +1396,27 @@ export class ServerGameRoom {
       }
       if (++p.inputCount > 35 && !isRelease) return;
 
-      const yaw = Number.isFinite(inp.yaw) ? inp.yaw : this.world.inYaw[s];
-      const pitch = Number.isFinite(inp.pitch) ? Math.max(-1.55, Math.min(1.55, inp.pitch)) : this.world.inPitch[s];
+      const yaw = Number.isFinite(inpYaw) ? inpYaw : this.world.inYaw[s];
+      const pitch = Number.isFinite(inpPitch) ? Math.max(-1.55, Math.min(1.55, inpPitch)) : this.world.inPitch[s];
       const maxTools = Math.max(this.allowedToolCount, this.world.customTools ? this.world.customTools.length : 0);
-      const safeTool = Math.max(0, Math.min(maxTools, inp.toolSlot));
+      const safeTool = Math.max(0, Math.min(maxTools, inpToolSlot));
 
-      p.lastQueuedSeq = inp.seq;
+      p.lastQueuedSeq = inpSeq;
       p.lastInputMs = now;
-      // Push into per-player FIFO queue so each client seq is simulated EXACTLY ONCE on the server!
-      if (p.inputQueue.length >= 16) {
-        p.inputQueue.shift();
+      // Push into per-player fixed-size ring buffer (O(1), zero heap allocation)
+      if (p.inputLen >= INPUT_RING_CAP) {
+        p.inputHead = (p.inputHead + 1) & INPUT_RING_MASK;
+        p.inputLen--;
       }
-      p.inputQueue.push({ seq: inp.seq, mx, mz, yaw, pitch, btns, tool: safeTool });
+      const slotCmd = p.inputRing[(p.inputHead + p.inputLen) & INPUT_RING_MASK];
+      slotCmd.seq = inpSeq;
+      slotCmd.mx = mx;
+      slotCmd.mz = mz;
+      slotCmd.yaw = yaw;
+      slotCmd.pitch = pitch;
+      slotCmd.btns = btns;
+      slotCmd.tool = safeTool;
+      p.inputLen++;
       // Also mirror latest clamped input on world for immediate inspection/tests before tick
       this.world.inMoveX[s] = mx;
       this.world.inMoveZ[s] = mz;
@@ -1355,6 +1426,8 @@ export class ServerGameRoom {
       this.world.pToolSlot[s] = safeTool;
       return;
     }
+
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
 
     if (kind === PKT_JOIN) {
       // Re-send welcome on join retry / reconnect (only if client hasn't simulated inputs yet)
@@ -1520,25 +1593,38 @@ export class ServerGameRoom {
     for (const p of this.players.values()) {
       const s = p.slot;
       p.stepCredit = Math.min(2, p.stepCredit + 1);
-      if (p.inputQueue.length > 0) {
+      if (this.world.pGrounded[s] === 1) {
+        p.airborneEmptySteps = 0;
+      }
+      if (p.inputLen > 0) {
         p.consecutiveEmptyTicks = 0;
-        let cmd = p.inputQueue.shift()!;
-        if (p.inputQueue.length > 3) {
-          let latchedBtns = cmd.btns;
-          while (p.inputQueue.length > 3) {
-            cmd = p.inputQueue.shift()!;
-            latchedBtns |= cmd.btns;
+        let cmd = p.inputRing[p.inputHead];
+        p.inputHead = (p.inputHead + 1) & INPUT_RING_MASK;
+        p.inputLen--;
+        let btns = cmd.btns;
+        if (p.inputLen > 3) {
+          while (p.inputLen > 3) {
+            cmd = p.inputRing[p.inputHead];
+            p.inputHead = (p.inputHead + 1) & INPUT_RING_MASK;
+            p.inputLen--;
+            btns |= cmd.btns;
           }
-          cmd.btns = latchedBtns;
         }
         this.world.inMoveX[s] = cmd.mx;
         this.world.inMoveZ[s] = cmd.mz;
         this.world.inYaw[s] = cmd.yaw;
         this.world.inPitch[s] = cmd.pitch;
-        this.world.inButtons[s] = cmd.btns;
+        this.world.inButtons[s] = btns;
         this.world.pToolSlot[s] = cmd.tool;
         p.lastSeq = cmd.seq;
-        this.world.pSkipStep[s] = 0;
+        // If an airborne jitter tick already stepped gravity once without an input,
+        // skip double-stepping this delayed packet so physics stays 1:1 with ackSeq.
+        if (p.airborneEmptySteps > 0 && (btns & (BTN_JUMP | BTN_USE | BTN_LUNGE)) === 0) {
+          p.airborneEmptySteps--;
+          this.world.pSkipStep[s] = 1;
+        } else {
+          this.world.pSkipStep[s] = 0;
+        }
         p.stepCredit = Math.max(0, p.stepCredit - 1);
       } else {
         if (now - p.jitterSkipWindowStart >= 1000) {
@@ -1552,10 +1638,17 @@ export class ServerGameRoom {
           p.jitterSkipCount++;
           this.world.pSkipStep[s] = 1;
         } else {
-          // Airborne/consecutive empty ticks or idle: decay inputs to 0 and step normally (gravity & hazards always apply)
+          // Airborne/consecutive empty ticks or idle: ALWAYS step gravity & hazards normally.
+          // On the first airborne jitter tick (<100ms since last input), preserve horizontal air momentum
+          // and track airborneEmptySteps so the delayed packet doesn't double-step gravity.
+          const firstAirJitter = p.lastSeq > 0 && this.world.pGrounded[s] === 0 && p.consecutiveEmptyTicks === 0 && now - p.lastInputMs < 100;
           p.consecutiveEmptyTicks++;
-          this.world.inMoveX[s] = 0;
-          this.world.inMoveZ[s] = 0;
+          if (firstAirJitter) {
+            p.airborneEmptySteps = Math.min(2, p.airborneEmptySteps + 1);
+          } else {
+            this.world.inMoveX[s] = 0;
+            this.world.inMoveZ[s] = 0;
+          }
           this.world.inButtons[s] = 0;
           this.world.pSkipStep[s] = 0;
           p.stepCredit = Math.max(0, p.stepCredit - 1);
@@ -1595,8 +1688,10 @@ export class ServerGameRoom {
     // Spend banked stepCredit (only available after a grounded jitter skip) to catch up 1 delayed packet without exceeding 30 steps/s
     for (const p of this.players.values()) {
       const s = p.slot;
-      if (p.inputQueue.length > 0 && p.stepCredit >= 1 && this.world.pConnected[s] && this.world.pAlive[s]) {
-        const cmd = p.inputQueue.shift()!;
+      if (p.inputLen >= 2 && p.stepCredit >= 1 && this.world.pConnected[s] && this.world.pAlive[s]) {
+        const cmd = p.inputRing[p.inputHead];
+        p.inputHead = (p.inputHead + 1) & INPUT_RING_MASK;
+        p.inputLen--;
         this.world.inMoveX[s] = cmd.mx;
         this.world.inMoveZ[s] = cmd.mz;
         this.world.inYaw[s] = cmd.yaw;
@@ -1619,7 +1714,7 @@ export class ServerGameRoom {
       const chunks = encodeTagOpsPackets(this.pendingTagOps);
       this.pendingTagOps.length = 0;
       for (const chunk of chunks) {
-        this.transport.broadcastBinaryToRoom(Buffer.from(chunk));
+        this.transport.broadcastBinaryToRoom(asBufferView(chunk));
       }
     }
 
@@ -1655,11 +1750,21 @@ export class ServerGameRoom {
     // Encode ONCE per tick (so bChangedCursor / bDynCursor never split across players),
     // then patch only the 4-byte ackSeq at byte offset 8 per player!
     this.tickCounter++;
-    const baseSnap = Buffer.from(encodeSnapshotPacket(this.world, 0));
+    const baseSnap = encodeSnapshotPacket(this.world, 0);
+    const snapLen = baseSnap.byteLength;
     for (const p of this.players.values()) {
-      const pkt = Buffer.from(baseSnap);
-      pkt.writeUInt32LE(p.lastSeq >>> 0, 8);
-      this.transport.sendBinaryToClient(p.clientId, pkt);
+      const slotIdx = p.snapBufIdx;
+      p.snapBufIdx = slotIdx ^ 1;
+      let buf = p.snapBufs[slotIdx];
+      if (buf.byteLength < snapLen) {
+        let nextCap = buf.byteLength;
+        while (nextCap < snapLen) nextCap <<= 1;
+        buf = Buffer.allocUnsafe(nextCap);
+        p.snapBufs[slotIdx] = buf;
+      }
+      buf.set(baseSnap, 0);
+      buf.writeUInt32LE(p.lastSeq >>> 0, 8);
+      this.transport.sendBinaryToClient(p.clientId, buf.subarray(0, snapLen));
     }
   }
 

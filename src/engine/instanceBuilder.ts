@@ -290,8 +290,9 @@ export class RenderBatches {
   private readonly sortScratch = new Float32Array(MAX_TRANSP_INST * INSTANCE_FLOATS);
   private readonly sortStack = new Int32Array(64);
 
-  public readonly swords = new Float32Array(MAX_SWORD_INST * INSTANCE_FLOATS);
-  public swordCount = 0;
+  // Preallocated scratch for grounded avatar contact shadows (appended after static transparent sort)
+  private readonly contactShadowBuf = new Float32Array(128 * INSTANCE_FLOATS);
+  private contactShadowCount = 0;
 
   public readonly props: readonly Float32Array[] = Array.from({ length: PROP_MESH_COUNT }, () => new Float32Array(MAX_PROP_INST * INSTANCE_FLOATS));
   public readonly propCount = new Int32Array(PROP_MESH_COUNT);
@@ -310,12 +311,25 @@ export class RenderBatches {
   // Dirty-tracked static prefix counts & versions for partial GPU uploads
   public staticBrickOpaqueCount = 0;
   public staticBrickOpaqueVersion = 0;
+  public staticBrickShadowStart = 0;
+  public staticBrickMainEnd = 0;
   public staticWedgeOpaqueCount = 0;
   public staticWedgeOpaqueVersion = 0;
+  public staticWedgeShadowStart = 0;
+  public staticWedgeMainEnd = 0;
   public spheresStaticCount = 0;
   public spheresStaticVersion = 0;
   public readonly propsStaticCount = new Int32Array(PROP_MESH_COUNT);
   public readonly propsStaticVersion = new Int32Array(PROP_MESH_COUNT);
+
+  // Dirty-tracked translucent versions (skips unchanged translucent GPU re-uploads)
+  public staticBrickTranspCount = 0;
+  public staticBrickTranspVersion = 0;
+  public brickTranspVersion = 0;
+  public wedgeTranspVersion = 0;
+  public sphereTranspVersion = 0;
+  public cylTranspVersion = 0;
+  public cwTranspVersion = 0;
 
   // Lazy-allocated 32x32 spatial chunk cache (0 bytes allocated in constructor)
   private cachedWorld: WorldState | null = null;
@@ -340,7 +354,6 @@ export class RenderBatches {
   private lastStaticZeroToOneDepth = false;
   private readonly lastViewProj = new Float32Array(16);
   private readonly lastLightViewProj = new Float32Array(16);
-  private staticBrickTranspCount = 0;
   private staticWedgeTranspCount = 0;
   private staticSphereTranspCount = 0;
   private staticCylTranspCount = 0;
@@ -351,6 +364,20 @@ export class RenderBatches {
   private cachedVisibleTranspSphere: Float32Array | null = null;
   private cachedVisibleTranspCyl: Float32Array | null = null;
   private cachedVisibleTranspCw: Float32Array | null = null;
+  private cachedTranspBrickValid = false;
+  private cachedTranspWedgeValid = false;
+  private cachedTranspSphereValid = false;
+  private cachedTranspCylValid = false;
+  private cachedTranspCwValid = false;
+  private lastBrickTranspCount = -1;
+  private lastWedgeTranspCount = -1;
+  private lastSphereTranspCount = -1;
+  private lastCylTranspCount = -1;
+  private lastCwTranspCount = -1;
+  private chunkCamState = new Uint8Array(0);
+  private chunkShadowState = new Uint8Array(0);
+  private chunkTmpCamCls = new Uint8Array(0);
+  private chunkTmpShCls = new Uint8Array(0);
   private staticVisibleNeon: Float32Array | null = null;
   private staticVisibleNeonCount = 0;
   private lastSortCamX = NaN;
@@ -860,24 +887,68 @@ export class RenderBatches {
     else this.wedgeTranspCount = count + 1;
   }
 
-  private pushSword(
+  private pushContactShadow(
     px: number, py: number, pz: number,
-    rx: number, ry: number, rz: number,
-    r: number, g: number, b: number,
-    mat: number
+    yaw: number,
+    sx: number, sy: number, sz: number
   ): void {
-    if (this.swordCount >= MAX_SWORD_INST) return;
-    const o = this.swordCount * INSTANCE_FLOATS;
-    mat4FromPosEulerScale(this.swords, o, px, py, pz, rx, ry, rz, 1.0, 1.0, 1.0);
-    this.swords[o + 16] = r;
-    this.swords[o + 17] = g;
-    this.swords[o + 18] = b;
-    this.swords[o + 19] = 1.0;
-    this.swords[o + 20] = mat;
-    this.swords[o + 21] = 1.0;
-    this.swords[o + 22] = 1.0;
-    this.swords[o + 23] = 1.0;
-    this.swordCount++;
+    if (this.contactShadowCount >= 128) return;
+    const o = this.contactShadowCount * INSTANCE_FLOATS;
+    const buf = this.contactShadowBuf;
+    mat4FromPosEulerScale(buf, o, px, py, pz, 0, yaw, 0, sx, sy, sz);
+    buf[o + 16] = 0.04;
+    buf[o + 17] = 0.06;
+    buf[o + 18] = 0.10;
+    buf[o + 19] = 0.32;
+    buf[o + 20] = MAT_SMOOTH;
+    buf[o + 21] = sx;
+    buf[o + 22] = sy;
+    buf[o + 23] = sz;
+    this.contactShadowCount++;
+  }
+
+  private ensureTranspCacheBuf(cur: Float32Array | null, needFloats: number): Float32Array {
+    if (cur && cur.length >= needFloats) return cur;
+    let cap = cur ? cur.length : 256 * INSTANCE_FLOATS;
+    while (cap < needFloats) cap *= 2;
+    return new Float32Array(cap);
+  }
+
+  private emitChunkOpaqueSubBatches(ch: StaticChunk): void {
+    const cnts = ch.counts;
+    const views = ch.views;
+    if (cnts[SB_BO] > 0) this.brickOpaqueCount = safeBulkCopy(this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, views[SB_BO]!, cnts[SB_BO]);
+    if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = safeBulkCopy(this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, views[SB_WO]!, cnts[SB_WO]);
+    if (cnts[SB_SO] > 0) this.sphereCount = safeBulkCopy(this.spheres, this.sphereCount, MAX_STATIC_SPHERE_INST, views[SB_SO]!, cnts[SB_SO]);
+    if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = safeBulkCopy(this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_STATIC_PROP_INST, views[SB_CO]!, cnts[SB_CO]);
+    if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = safeBulkCopy(this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_STATIC_PROP_INST, views[SB_CWO]!, cnts[SB_CWO]);
+  }
+
+  private emitChunkTranspSubBatchesFull(ch: StaticChunk): void {
+    const cnts = ch.counts;
+    const views = ch.views;
+    if (cnts[SB_BT] > 0) this.brickTranspCount = safeBulkCopy(this.brickTransp, this.brickTranspCount, MAX_TRANSP_INST, views[SB_BT]!, cnts[SB_BT]);
+    if (cnts[SB_WT] > 0) this.wedgeTranspCount = safeBulkCopy(this.wedgeTransp, this.wedgeTranspCount, MAX_WEDGE_TRANSP_INST, views[SB_WT]!, cnts[SB_WT]);
+    if (cnts[SB_ST] > 0) this.sphereTranspCount = safeBulkCopy(this.sphereTransp, this.sphereTranspCount, MAX_SPHERE_TRANSP_INST, views[SB_ST]!, cnts[SB_ST]);
+    if (cnts[SB_CT] > 0) this.cylTranspCount = safeBulkCopy(this.cylTransp, this.cylTranspCount, MAX_CYL_TRANSP_INST, views[SB_CT]!, cnts[SB_CT]);
+    if (cnts[SB_CWT] > 0) this.cwTranspCount = safeBulkCopy(this.cwTransp, this.cwTranspCount, MAX_CW_TRANSP_INST, views[SB_CWT]!, cnts[SB_CWT]);
+  }
+
+  private cullChunkTranspSubBatches(
+    ch: StaticChunk,
+    lightRefX: number,
+    lightRefY: number,
+    lightRefZ: number
+  ): void {
+    const cnts = ch.counts;
+    const views = ch.views;
+    const bnds = ch.bounds;
+    const hasTrNeon = ch.neonTranspCount > 0;
+    if (cnts[SB_BT] > 0) this.brickTranspCount = this.cullSubBatch(views[SB_BT]!, bnds[SB_BT]!, cnts[SB_BT], this.brickTransp, this.brickTranspCount, MAX_TRANSP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
+    if (cnts[SB_WT] > 0) this.wedgeTranspCount = this.cullSubBatch(views[SB_WT]!, bnds[SB_WT]!, cnts[SB_WT], this.wedgeTransp, this.wedgeTranspCount, MAX_WEDGE_TRANSP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
+    if (cnts[SB_ST] > 0) this.sphereTranspCount = this.cullSubBatch(views[SB_ST]!, bnds[SB_ST]!, cnts[SB_ST], this.sphereTransp, this.sphereTranspCount, MAX_SPHERE_TRANSP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
+    if (cnts[SB_CT] > 0) this.cylTranspCount = this.cullSubBatch(views[SB_CT]!, bnds[SB_CT]!, cnts[SB_CT], this.cylTransp, this.cylTranspCount, MAX_CYL_TRANSP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
+    if (cnts[SB_CWT] > 0) this.cwTranspCount = this.cullSubBatch(views[SB_CWT]!, bnds[SB_CWT]!, cnts[SB_CWT], this.cwTransp, this.cwTranspCount, MAX_CW_TRANSP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
   }
 
   // ---- Held tools: multi-part models built in the fist's frame (no per-frame allocation) ----
@@ -2007,7 +2078,6 @@ export class RenderBatches {
     const staticKindArr = new Uint8Array(n);
 
     for (let i = 0; i < n; i++) {
-      if (!bActive[i]) continue;
       if ((bFlags[i] & STATIC_EXCL_FLAGS) !== 0) {
         if (this.dynamicBrickCount >= this.dynamicBrickIds.length) {
           const next = new Int32Array(Math.max(64, this.dynamicBrickIds.length * 2));
@@ -2017,6 +2087,7 @@ export class RenderBatches {
         this.dynamicBrickIds[this.dynamicBrickCount++] = i;
         continue;
       }
+      if (!bActive[i]) continue;
 
       const cxKey = Math.floor(bPosX[i] * CHUNK_INV);
       const czKey = Math.floor(bPosZ[i] * CHUNK_INV);
@@ -2249,10 +2320,25 @@ export class RenderBatches {
     }
 
     this.staticChunks = chunks;
+    if (this.chunkCamState.length < numChunks) {
+      let cap = Math.max(64, this.chunkCamState.length);
+      while (cap < numChunks) cap *= 2;
+      this.chunkCamState = new Uint8Array(cap);
+      this.chunkShadowState = new Uint8Array(cap);
+      this.chunkTmpCamCls = new Uint8Array(cap);
+      this.chunkTmpShCls = new Uint8Array(cap);
+    }
+    this.chunkCamState.fill(0, 0, numChunks);
+    this.chunkShadowState.fill(0, 0, numChunks);
     this.cachedWorld = world;
     this.cachedStaticVersion = world.renderStaticVersion;
     this.cachedBrickCount = n;
     this.staticCachePopulated = false;
+    this.cachedTranspBrickValid = false;
+    this.cachedTranspWedgeValid = false;
+    this.cachedTranspSphereValid = false;
+    this.cachedTranspCylValid = false;
+    this.cachedTranspCwValid = false;
     this.lastTranspBrickSortedPure = false;
     this.lastTranspWedgeSortedPure = false;
     this.lastTranspSphereSortedPure = false;
@@ -2445,7 +2531,7 @@ export class RenderBatches {
     this.sphereTranspCount = 0;
     this.cylTranspCount = 0;
     this.cwTranspCount = 0;
-    this.swordCount = 0;
+    this.contactShadowCount = 0;
     this.propCount.fill(0);
     this.pointLightCount = 0;
     this.lastCulledCount = 0;
@@ -2487,8 +2573,17 @@ export class RenderBatches {
       this.lastTranspCylSortedPure = false;
       this.lastTranspCwSortedPure = false;
       this.staticBrickOpaqueCount = 0;
+      this.staticBrickShadowStart = 0;
+      this.staticBrickMainEnd = 0;
       this.staticWedgeOpaqueCount = 0;
+      this.staticWedgeShadowStart = 0;
+      this.staticWedgeMainEnd = 0;
       this.spheresStaticCount = 0;
+      this.cachedTranspBrickValid = false;
+      this.cachedTranspWedgeValid = false;
+      this.cachedTranspSphereValid = false;
+      this.cachedTranspCylValid = false;
+      this.cachedTranspCwValid = false;
       this.staticBrickOpaqueVersion = (this.staticBrickOpaqueVersion + 1) | 0;
       this.staticWedgeOpaqueVersion = (this.staticWedgeOpaqueVersion + 1) | 0;
       this.spheresStaticVersion = (this.spheresStaticVersion + 1) | 0;
@@ -2591,8 +2686,10 @@ export class RenderBatches {
           }
         }
       } else {
-        // Cache miss: emit visible static bricks via chunked hierarchical culling (or single bulk-copy if !doCull)
+        // Cache miss: check chunk-level opaque residency on moving camera before re-packing static opaques
         this.staticVisibleNeonCount = 0;
+        let opaqueBuffersUpdated = true;
+
         if (!doCull) {
           const tc = this.cacheTotalCounts;
           const fv = this.cacheFullViews;
@@ -2612,53 +2709,214 @@ export class RenderBatches {
           if (this.cacheNeonTranspCount > 0 && this.cacheNeonTranspBuf) {
             this.appendVisibleNeonBlock(this.cacheNeonTranspBuf.subarray(0, this.cacheNeonTranspCount * 8), this.cacheNeonTranspCount, lightRefX, lightRefY, lightRefZ);
           }
+          this.staticBrickShadowStart = 0;
+          this.staticBrickMainEnd = this.brickOpaqueCount;
+          this.staticWedgeShadowStart = 0;
+          this.staticWedgeMainEnd = this.wedgeOpaqueCount;
         } else {
           const chunks = this.staticChunks;
           const numChunks = chunks.length;
           const camP = this.frustumPlanes;
           const shP = this.shadowFrustumPlanes;
+          const tmpCam = this.chunkTmpCamCls;
+          const tmpSh = this.chunkTmpShCls;
+          const camSt = this.chunkCamState;
+          const shSt = this.chunkShadowState;
+
+          const canReuseOpaque =
+            !cacheRebuilt &&
+            this.staticCachePopulated &&
+            doCull === this.lastStaticDoCull &&
+            hasShadowFrustum === this.lastStaticHasShadow &&
+            zeroToOneDepth === this.lastStaticZeroToOneDepth;
+
+          let opaqueResidencyHit = canReuseOpaque;
 
           for (let c = 0; c < numChunks; c++) {
             const ch = chunks[c];
             const cls = this.aabbFrustumClassify(ch.cx, ch.cy, ch.cz, ch.hx, ch.hy, ch.hz, camP);
-            const cnts = ch.counts;
-            const views = ch.views;
+            tmpCam[c] = cls;
+            let sCls = 0;
+            if (hasShadowFrustum && ch.opaqueCount > 0) {
+              sCls = this.aabbFrustumClassify(ch.ocx, ch.ocy, ch.ocz, ch.ohx, ch.ohy, ch.ohz, shP);
+            }
+            tmpSh[c] = sCls;
+            if (opaqueResidencyHit && ch.opaqueCount > 0) {
+              if (cls > 0 && camSt[c] !== 2) opaqueResidencyHit = false;
+              else if (hasShadowFrustum && sCls > 0 && shSt[c] !== 2) opaqueResidencyHit = false;
+            }
+          }
 
-            if (cls === 2) {
-              // Chunk completely INSIDE camera frustum: bulk-copy all non-empty sub-batches
-              if (cnts[SB_BO] > 0) this.brickOpaqueCount = safeBulkCopy(this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, views[SB_BO]!, cnts[SB_BO]);
-              if (cnts[SB_BT] > 0) this.brickTranspCount = safeBulkCopy(this.brickTransp, this.brickTranspCount, MAX_TRANSP_INST, views[SB_BT]!, cnts[SB_BT]);
-              if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = safeBulkCopy(this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, views[SB_WO]!, cnts[SB_WO]);
-              if (cnts[SB_WT] > 0) this.wedgeTranspCount = safeBulkCopy(this.wedgeTransp, this.wedgeTranspCount, MAX_WEDGE_TRANSP_INST, views[SB_WT]!, cnts[SB_WT]);
-              if (cnts[SB_SO] > 0) this.sphereCount = safeBulkCopy(this.spheres, this.sphereCount, MAX_STATIC_SPHERE_INST, views[SB_SO]!, cnts[SB_SO]);
-              if (cnts[SB_ST] > 0) this.sphereTranspCount = safeBulkCopy(this.sphereTransp, this.sphereTranspCount, MAX_SPHERE_TRANSP_INST, views[SB_ST]!, cnts[SB_ST]);
-              if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = safeBulkCopy(this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_STATIC_PROP_INST, views[SB_CO]!, cnts[SB_CO]);
-              if (cnts[SB_CT] > 0) this.cylTranspCount = safeBulkCopy(this.cylTransp, this.cylTranspCount, MAX_CYL_TRANSP_INST, views[SB_CT]!, cnts[SB_CT]);
-              if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = safeBulkCopy(this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_STATIC_PROP_INST, views[SB_CWO]!, cnts[SB_CWO]);
-              if (cnts[SB_CWT] > 0) this.cwTranspCount = safeBulkCopy(this.cwTransp, this.cwTranspCount, MAX_CW_TRANSP_INST, views[SB_CWT]!, cnts[SB_CWT]);
-              if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
-                this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
+          if (opaqueResidencyHit) {
+            // Moving camera hit: all visible & shadow-casting opaque chunks are already resident on GPU!
+            // Zero static opaque copies, zero version bumps, zero static GPU re-uploads.
+            opaqueBuffersUpdated = false;
+            this.brickOpaqueCount = this.staticBrickOpaqueCount;
+            this.wedgeOpaqueCount = this.staticWedgeOpaqueCount;
+            this.sphereCount = this.spheresStaticCount;
+            for (let p = 0; p < PROP_MESH_COUNT; p++) this.propCount[p] = this.propsStaticCount[p];
+
+            // Still cull static transparents & visible neon point lights accurately for the new camera
+            for (let c = 0; c < numChunks; c++) {
+              const ch = chunks[c];
+              const cls = tmpCam[c];
+              if (cls === 2) {
+                if (ch.transpCount > 0) this.emitChunkTranspSubBatchesFull(ch);
+                if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
+                  this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
+                }
+                if (ch.neonTranspCount > 0 && ch.neonTranspData) {
+                  this.appendVisibleNeonBlock(ch.neonTranspData, ch.neonTranspCount, lightRefX, lightRefY, lightRefZ);
+                }
+              } else if (cls === 1) {
+                if (ch.transpCount > 0) this.cullChunkTranspSubBatches(ch, lightRefX, lightRefY, lightRefZ);
+                if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
+                  this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
+                }
+              } else if (hasShadowFrustum && tmpSh[c] > 0) {
+                if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
+                  this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
+                }
+                this.lastCulledCount += ch.transpCount;
+              } else {
+                this.lastCulledCount += ch.totalCount;
               }
-              if (ch.neonTranspCount > 0 && ch.neonTranspData) {
-                this.appendVisibleNeonBlock(ch.neonTranspData, ch.neonTranspCount, lightRefX, lightRefY, lightRefZ);
+            }
+          } else if (canReuseOpaque) {
+            // Moving camera crossed outside hysteresis envelope: re-pack static opaques with +48 stud padded
+            // chunk hysteresis in 3 decoupled segments [A: camOnly | B: camAndShadow | C: shadowOnly] so the
+            // next ~50-100 moving-camera frames hit opaqueResidencyHit with 0 GPU static re-uploads!
+            const HYSTERESIS_PAD = 48.0;
+            for (let c = 0; c < numChunks; c++) {
+              const ch = chunks[c];
+              if (ch.opaqueCount === 0) {
+                camSt[c] = 0;
+                shSt[c] = 0;
+                continue;
               }
-            } else if (cls === 0) {
-              // Chunk completely OUTSIDE camera frustum: check shadow frustum for opaque bricks only
+              const inCamPad = tmpCam[c] > 0 || this.aabbInFrustumFast(ch.ocx, ch.ocy, ch.ocz, ch.ohx + HYSTERESIS_PAD, ch.ohy + HYSTERESIS_PAD, ch.ohz + HYSTERESIS_PAD, camP);
+              const inShPad = hasShadowFrustum && (tmpSh[c] > 0 || this.aabbInFrustumFast(ch.ocx, ch.ocy, ch.ocz, ch.ohx + HYSTERESIS_PAD, ch.ohy + HYSTERESIS_PAD, ch.ohz + HYSTERESIS_PAD, shP));
+              camSt[c] = inCamPad ? 2 : 0;
+              shSt[c] = inShPad ? 2 : 0;
+            }
+            // Segment A: camera-only (far beyond shadow frustum; skipped by shadow pass)
+            if (hasShadowFrustum) {
+              for (let c = 0; c < numChunks; c++) {
+                if (camSt[c] === 2 && shSt[c] === 0) this.emitChunkOpaqueSubBatches(chunks[c]);
+              }
+            }
+            this.staticBrickShadowStart = this.brickOpaqueCount;
+            this.staticWedgeShadowStart = this.wedgeOpaqueCount;
+            // Segment B: visible in both camera and shadow (or all camera chunks when !hasShadowFrustum)
+            for (let c = 0; c < numChunks; c++) {
+              if (camSt[c] === 2 && (!hasShadowFrustum || shSt[c] === 2)) this.emitChunkOpaqueSubBatches(chunks[c]);
+            }
+            this.staticBrickMainEnd = this.brickOpaqueCount;
+            this.staticWedgeMainEnd = this.wedgeOpaqueCount;
+            // Segment C: shadow-only (behind camera; skipped by main pass)
+            if (hasShadowFrustum) {
+              for (let c = 0; c < numChunks; c++) {
+                if (camSt[c] === 0 && shSt[c] === 2) this.emitChunkOpaqueSubBatches(chunks[c]);
+              }
+            }
+            // Exact transparent culling & neon point lights
+            for (let c = 0; c < numChunks; c++) {
+              const ch = chunks[c];
+              const cls = tmpCam[c];
+              if (cls === 2) {
+                if (ch.transpCount > 0) this.emitChunkTranspSubBatchesFull(ch);
+                if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
+                  this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
+                }
+                if (ch.neonTranspCount > 0 && ch.neonTranspData) {
+                  this.appendVisibleNeonBlock(ch.neonTranspData, ch.neonTranspCount, lightRefX, lightRefY, lightRefZ);
+                }
+              } else if (cls === 1) {
+                if (ch.transpCount > 0) this.cullChunkTranspSubBatches(ch, lightRefX, lightRefY, lightRefZ);
+                if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
+                  this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
+                }
+              } else if (hasShadowFrustum && tmpSh[c] > 0) {
+                if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
+                  this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
+                }
+                this.lastCulledCount += ch.transpCount;
+              } else {
+                this.lastCulledCount += ch.totalCount;
+              }
+            }
+          } else {
+            // Initial exact frustum + shadow cull (after rebuildStaticCache or mode change),
+            // emitted in 3 decoupled segments [A: camOnly | B: camAndShadow | C: shadowOnly]
+            // Segment A: fully inside camera, completely outside shadow frustum
+            if (hasShadowFrustum) {
+              for (let c = 0; c < numChunks; c++) {
+                const ch = chunks[c];
+                if (tmpCam[c] === 2 && ch.opaqueCount > 0 && tmpSh[c] === 0) {
+                  this.emitChunkOpaqueSubBatches(ch);
+                  camSt[c] = 2;
+                  shSt[c] = 0;
+                }
+              }
+            }
+            this.staticBrickShadowStart = this.brickOpaqueCount;
+            this.staticWedgeShadowStart = this.wedgeOpaqueCount;
+
+            // Segment B: camera-visible chunks that may also cast shadows (cls === 2 w/ shadow or cls === 1)
+            for (let c = 0; c < numChunks; c++) {
+              const ch = chunks[c];
+              const cls = tmpCam[c];
+              if (cls === 2) {
+                if (!hasShadowFrustum || tmpSh[c] > 0) {
+                  this.emitChunkOpaqueSubBatches(ch);
+                  camSt[c] = 2;
+                  shSt[c] = hasShadowFrustum && ch.opaqueCount > 0 ? 2 : 0;
+                }
+                if (ch.transpCount > 0) this.emitChunkTranspSubBatchesFull(ch);
+                if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
+                  this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
+                }
+                if (ch.neonTranspCount > 0 && ch.neonTranspData) {
+                  this.appendVisibleNeonBlock(ch.neonTranspData, ch.neonTranspCount, lightRefX, lightRefY, lightRefZ);
+                }
+              } else if (cls === 1) {
+                const cnts = ch.counts;
+                const views = ch.views;
+                const bnds = ch.bounds;
+                const hasOpNeon = ch.neonOpaqueCount > 0;
+                if (cnts[SB_BO] > 0) this.brickOpaqueCount = this.cullSubBatch(views[SB_BO]!, bnds[SB_BO]!, cnts[SB_BO], this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
+                if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = this.cullSubBatch(views[SB_WO]!, bnds[SB_WO]!, cnts[SB_WO], this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
+                if (cnts[SB_SO] > 0) this.sphereCount = this.cullSubBatch(views[SB_SO]!, bnds[SB_SO]!, cnts[SB_SO], this.spheres, this.sphereCount, MAX_STATIC_SPHERE_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
+                if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = this.cullSubBatch(views[SB_CO]!, bnds[SB_CO]!, cnts[SB_CO], this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_STATIC_PROP_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
+                if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = this.cullSubBatch(views[SB_CWO]!, bnds[SB_CWO]!, cnts[SB_CWO], this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_STATIC_PROP_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
+                if (ch.transpCount > 0) this.cullChunkTranspSubBatches(ch, lightRefX, lightRefY, lightRefZ);
+                camSt[c] = 1;
+                shSt[c] = hasShadowFrustum && tmpSh[c] > 0 ? 1 : 0;
+              }
+            }
+            this.staticBrickMainEnd = this.brickOpaqueCount;
+            this.staticWedgeMainEnd = this.wedgeOpaqueCount;
+
+            // Segment C: completely outside camera frustum, inside shadow frustum (opaque only)
+            for (let c = 0; c < numChunks; c++) {
+              const ch = chunks[c];
+              if (tmpCam[c] !== 0) continue;
+              camSt[c] = 0;
               if (hasShadowFrustum && ch.opaqueCount > 0) {
-                const sCls = this.aabbFrustumClassify(ch.ocx, ch.ocy, ch.ocz, ch.ohx, ch.ohy, ch.ohz, shP);
+                const sCls = tmpSh[c];
                 if (sCls === 0) {
+                  shSt[c] = 0;
                   this.lastCulledCount += ch.totalCount;
                 } else if (sCls === 2) {
-                  if (cnts[SB_BO] > 0) this.brickOpaqueCount = safeBulkCopy(this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, views[SB_BO]!, cnts[SB_BO]);
-                  if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = safeBulkCopy(this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, views[SB_WO]!, cnts[SB_WO]);
-                  if (cnts[SB_SO] > 0) this.sphereCount = safeBulkCopy(this.spheres, this.sphereCount, MAX_STATIC_SPHERE_INST, views[SB_SO]!, cnts[SB_SO]);
-                  if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = safeBulkCopy(this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_STATIC_PROP_INST, views[SB_CO]!, cnts[SB_CO]);
-                  if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = safeBulkCopy(this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_STATIC_PROP_INST, views[SB_CWO]!, cnts[SB_CWO]);
+                  this.emitChunkOpaqueSubBatches(ch);
                   if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
                     this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
                   }
+                  shSt[c] = 2;
                   this.lastCulledCount += ch.transpCount;
                 } else {
+                  const cnts = ch.counts;
+                  const views = ch.views;
                   const bnds = ch.bounds;
                   const hasOpNeon = ch.neonOpaqueCount > 0;
                   if (cnts[SB_BO] > 0) this.brickOpaqueCount = this.cullSubBatch(views[SB_BO]!, bnds[SB_BO]!, cnts[SB_BO], this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, true, false, true, hasOpNeon, lightRefX, lightRefY, lightRefZ);
@@ -2666,90 +2924,29 @@ export class RenderBatches {
                   if (cnts[SB_SO] > 0) this.sphereCount = this.cullSubBatch(views[SB_SO]!, bnds[SB_SO]!, cnts[SB_SO], this.spheres, this.sphereCount, MAX_STATIC_SPHERE_INST, true, false, true, hasOpNeon, lightRefX, lightRefY, lightRefZ);
                   if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = this.cullSubBatch(views[SB_CO]!, bnds[SB_CO]!, cnts[SB_CO], this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_STATIC_PROP_INST, true, false, true, hasOpNeon, lightRefX, lightRefY, lightRefZ);
                   if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = this.cullSubBatch(views[SB_CWO]!, bnds[SB_CWO]!, cnts[SB_CWO], this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_STATIC_PROP_INST, true, false, true, hasOpNeon, lightRefX, lightRefY, lightRefZ);
+                  shSt[c] = 1;
                   this.lastCulledCount += ch.transpCount;
                 }
               } else {
+                shSt[c] = 0;
                 this.lastCulledCount += ch.totalCount;
               }
-            } else {
-              // Chunk INTERSECTS camera frustum: per-brick precomputed record culling
-              const bnds = ch.bounds;
-              const hasOpNeon = ch.neonOpaqueCount > 0;
-              const hasTrNeon = ch.neonTranspCount > 0;
-              if (cnts[SB_BO] > 0) this.brickOpaqueCount = this.cullSubBatch(views[SB_BO]!, bnds[SB_BO]!, cnts[SB_BO], this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
-              if (cnts[SB_BT] > 0) this.brickTranspCount = this.cullSubBatch(views[SB_BT]!, bnds[SB_BT]!, cnts[SB_BT], this.brickTransp, this.brickTranspCount, MAX_TRANSP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
-              if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = this.cullSubBatch(views[SB_WO]!, bnds[SB_WO]!, cnts[SB_WO], this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
-              if (cnts[SB_WT] > 0) this.wedgeTranspCount = this.cullSubBatch(views[SB_WT]!, bnds[SB_WT]!, cnts[SB_WT], this.wedgeTransp, this.wedgeTranspCount, MAX_WEDGE_TRANSP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
-              if (cnts[SB_SO] > 0) this.sphereCount = this.cullSubBatch(views[SB_SO]!, bnds[SB_SO]!, cnts[SB_SO], this.spheres, this.sphereCount, MAX_STATIC_SPHERE_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
-              if (cnts[SB_ST] > 0) this.sphereTranspCount = this.cullSubBatch(views[SB_ST]!, bnds[SB_ST]!, cnts[SB_ST], this.sphereTransp, this.sphereTranspCount, MAX_SPHERE_TRANSP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
-              if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = this.cullSubBatch(views[SB_CO]!, bnds[SB_CO]!, cnts[SB_CO], this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_STATIC_PROP_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
-              if (cnts[SB_CT] > 0) this.cylTranspCount = this.cullSubBatch(views[SB_CT]!, bnds[SB_CT]!, cnts[SB_CT], this.cylTransp, this.cylTranspCount, MAX_CYL_TRANSP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
-              if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = this.cullSubBatch(views[SB_CWO]!, bnds[SB_CWO]!, cnts[SB_CWO], this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_STATIC_PROP_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
-              if (cnts[SB_CWT] > 0) this.cwTranspCount = this.cullSubBatch(views[SB_CWT]!, bnds[SB_CWT]!, cnts[SB_CWT], this.cwTransp, this.cwTranspCount, MAX_CW_TRANSP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
             }
           }
         }
 
-        // Snapshot static prefix counts & transparent snapshots (pre-dynamic, pre-sort)
-        this.staticBrickOpaqueCount = this.brickOpaqueCount;
-        this.staticWedgeOpaqueCount = this.wedgeOpaqueCount;
+        // Snapshot static prefix counts (translucent snapshots deferred lazily until mixed with dynamic transparents!)
         this.staticBrickTranspCount = this.brickTranspCount;
         this.staticWedgeTranspCount = this.wedgeTranspCount;
-        this.spheresStaticCount = this.sphereCount;
         this.staticSphereTranspCount = this.sphereTranspCount;
         this.staticCylTranspCount = this.cylTranspCount;
         this.staticCwTranspCount = this.cwTranspCount;
-        for (let p = 0; p < PROP_MESH_COUNT; p++) {
-          this.propsStaticCount[p] = this.propCount[p];
-          this.propsStaticVersion[p] = (this.propsStaticVersion[p] + 1) | 0;
-        }
         this.staticLastCulledCount = this.lastCulledCount;
-
-        if (this.staticBrickTranspCount > 0) {
-          const fl = this.staticBrickTranspCount * INSTANCE_FLOATS;
-          if (!this.cachedVisibleTranspBrick || this.cachedVisibleTranspBrick.length < fl) {
-            this.cachedVisibleTranspBrick = new Float32Array(fl);
-          }
-          const dst = this.cachedVisibleTranspBrick;
-          const src = this.brickTransp;
-          for (let k = 0; k < fl; k++) dst[k] = src[k];
-        }
-        if (this.staticWedgeTranspCount > 0) {
-          const fl = this.staticWedgeTranspCount * INSTANCE_FLOATS;
-          if (!this.cachedVisibleTranspWedge || this.cachedVisibleTranspWedge.length < fl) {
-            this.cachedVisibleTranspWedge = new Float32Array(fl);
-          }
-          const dst = this.cachedVisibleTranspWedge;
-          const src = this.wedgeTransp;
-          for (let k = 0; k < fl; k++) dst[k] = src[k];
-        }
-        if (this.staticSphereTranspCount > 0) {
-          const fl = this.staticSphereTranspCount * INSTANCE_FLOATS;
-          if (!this.cachedVisibleTranspSphere || this.cachedVisibleTranspSphere.length < fl) {
-            this.cachedVisibleTranspSphere = new Float32Array(fl);
-          }
-          const dst = this.cachedVisibleTranspSphere;
-          const src = this.sphereTransp;
-          for (let k = 0; k < fl; k++) dst[k] = src[k];
-        }
-        if (this.staticCylTranspCount > 0) {
-          const fl = this.staticCylTranspCount * INSTANCE_FLOATS;
-          if (!this.cachedVisibleTranspCyl || this.cachedVisibleTranspCyl.length < fl) {
-            this.cachedVisibleTranspCyl = new Float32Array(fl);
-          }
-          const dst = this.cachedVisibleTranspCyl;
-          const src = this.cylTransp;
-          for (let k = 0; k < fl; k++) dst[k] = src[k];
-        }
-        if (this.staticCwTranspCount > 0) {
-          const fl = this.staticCwTranspCount * INSTANCE_FLOATS;
-          if (!this.cachedVisibleTranspCw || this.cachedVisibleTranspCw.length < fl) {
-            this.cachedVisibleTranspCw = new Float32Array(fl);
-          }
-          const dst = this.cachedVisibleTranspCw;
-          const src = this.cwTransp;
-          for (let k = 0; k < fl; k++) dst[k] = src[k];
-        }
+        this.cachedTranspBrickValid = false;
+        this.cachedTranspWedgeValid = false;
+        this.cachedTranspSphereValid = false;
+        this.cachedTranspCylValid = false;
+        this.cachedTranspCwValid = false;
 
         this.lastStaticDoCull = doCull;
         this.lastStaticHasShadow = hasShadowFrustum;
@@ -2764,9 +2961,19 @@ export class RenderBatches {
         this.lastTranspSphereSortedPure = false;
         this.lastTranspCylSortedPure = false;
         this.lastTranspCwSortedPure = false;
-        this.staticBrickOpaqueVersion = (this.staticBrickOpaqueVersion + 1) | 0;
-        this.staticWedgeOpaqueVersion = (this.staticWedgeOpaqueVersion + 1) | 0;
-        this.spheresStaticVersion = (this.spheresStaticVersion + 1) | 0;
+
+        if (opaqueBuffersUpdated) {
+          this.staticBrickOpaqueCount = this.brickOpaqueCount;
+          this.staticWedgeOpaqueCount = this.wedgeOpaqueCount;
+          this.spheresStaticCount = this.sphereCount;
+          for (let p = 0; p < PROP_MESH_COUNT; p++) {
+            this.propsStaticCount[p] = this.propCount[p];
+            this.propsStaticVersion[p] = (this.propsStaticVersion[p] + 1) | 0;
+          }
+          this.staticBrickOpaqueVersion = (this.staticBrickOpaqueVersion + 1) | 0;
+          this.staticWedgeOpaqueVersion = (this.staticWedgeOpaqueVersion + 1) | 0;
+          this.spheresStaticVersion = (this.spheresStaticVersion + 1) | 0;
+        }
       }
 
       // Dynamic / moving / burning / vanishing / spleef bricks appended after static prefix
@@ -2996,9 +3203,9 @@ export class RenderBatches {
       }
       if (look) this.pushPartAccessories(world, look.acc, 'rightArm', this.limbCx, this.limbCy, this.limbCz, yaw, rightArmRot, rArmR, sxz, sy);
 
-      // Soft contact shadow disc
+      // Soft contact shadow disc (isolated from static transparent sort cache)
       if (world.pGrounded[i]) {
-        this.pushBrick(false, px, pyBase + 0.04, pz, 0, yaw, 0, 2.1, 0.04, 1.6, 0.04, 0.06, 0.10, 0.32, MAT_SMOOTH);
+        this.pushContactShadow(px, pyBase + 0.04, pz, yaw, 2.1, 0.04, 1.6);
       }
     }
 
@@ -3043,7 +3250,7 @@ export class RenderBatches {
         this.pushToolSword(false);
       }
       if (world.nGrounded[n]) {
-        this.pushBrick(false, px, py + 0.04, pz, 0, yaw, 0, 2.1, 0.04, 1.6, 0.04, 0.06, 0.10, 0.32, MAT_SMOOTH);
+        this.pushContactShadow(px, py + 0.04, pz, yaw, 2.1, 0.04, 1.6);
       }
     }
 
@@ -3127,38 +3334,89 @@ export class RenderBatches {
     }
 
     // 7. Sort transparent batches back-to-front relative to camera (eliminates alpha overlap artifacts)
+    let skipBrickSort = false;
+    let skipWedgeSort = false;
+    let skipSphereSort = false;
+    let skipCylSort = false;
+    let skipCwSort = false;
+    let pureBrick = false;
+    let pureWedge = false;
+    let pureSphere = false;
+    let pureCyl = false;
+    let pureCw = false;
+
     if (camX !== undefined && camY !== undefined && camZ !== undefined) {
-      const pureBrick = this.brickTranspCount === this.staticBrickTranspCount && world.quakeIntensity === 0;
-      const skipBrickSort = staticHit && camSortUnchanged && pureBrick && this.lastTranspBrickSortedPure;
+      pureBrick = this.brickTranspCount === this.staticBrickTranspCount && world.quakeIntensity === 0;
+      skipBrickSort = staticHit && camSortUnchanged && pureBrick && this.lastTranspBrickSortedPure;
       if (!skipBrickSort && this.brickTranspCount > 1) {
+        if (!pureBrick && this.staticBrickTranspCount > 0 && !this.cachedTranspBrickValid) {
+          const fl = this.staticBrickTranspCount * INSTANCE_FLOATS;
+          this.cachedVisibleTranspBrick = this.ensureTranspCacheBuf(this.cachedVisibleTranspBrick, fl);
+          const dst = this.cachedVisibleTranspBrick;
+          const src = this.brickTransp;
+          for (let k = 0; k < fl; k++) dst[k] = src[k];
+          this.cachedTranspBrickValid = true;
+        }
         this.sortBatchBackToFront(this.brickTransp, this.brickTranspCount, camX, camY, camZ);
       }
       this.lastTranspBrickSortedPure = pureBrick;
 
-      const pureWedge = this.wedgeTranspCount === this.staticWedgeTranspCount && world.quakeIntensity === 0;
-      const skipWedgeSort = staticHit && camSortUnchanged && pureWedge && this.lastTranspWedgeSortedPure;
+      pureWedge = this.wedgeTranspCount === this.staticWedgeTranspCount && world.quakeIntensity === 0;
+      skipWedgeSort = staticHit && camSortUnchanged && pureWedge && this.lastTranspWedgeSortedPure;
       if (!skipWedgeSort && this.wedgeTranspCount > 1) {
+        if (!pureWedge && this.staticWedgeTranspCount > 0 && !this.cachedTranspWedgeValid) {
+          const fl = this.staticWedgeTranspCount * INSTANCE_FLOATS;
+          this.cachedVisibleTranspWedge = this.ensureTranspCacheBuf(this.cachedVisibleTranspWedge, fl);
+          const dst = this.cachedVisibleTranspWedge;
+          const src = this.wedgeTransp;
+          for (let k = 0; k < fl; k++) dst[k] = src[k];
+          this.cachedTranspWedgeValid = true;
+        }
         this.sortBatchBackToFront(this.wedgeTransp, this.wedgeTranspCount, camX, camY, camZ);
       }
       this.lastTranspWedgeSortedPure = pureWedge;
 
-      const pureSphere = this.sphereTranspCount === this.staticSphereTranspCount && world.quakeIntensity === 0;
-      const skipSphereSort = staticHit && camSortUnchanged && pureSphere && this.lastTranspSphereSortedPure;
+      pureSphere = this.sphereTranspCount === this.staticSphereTranspCount && world.quakeIntensity === 0;
+      skipSphereSort = staticHit && camSortUnchanged && pureSphere && this.lastTranspSphereSortedPure;
       if (!skipSphereSort && this.sphereTranspCount > 1) {
+        if (!pureSphere && this.staticSphereTranspCount > 0 && !this.cachedTranspSphereValid) {
+          const fl = this.staticSphereTranspCount * INSTANCE_FLOATS;
+          this.cachedVisibleTranspSphere = this.ensureTranspCacheBuf(this.cachedVisibleTranspSphere, fl);
+          const dst = this.cachedVisibleTranspSphere;
+          const src = this.sphereTransp;
+          for (let k = 0; k < fl; k++) dst[k] = src[k];
+          this.cachedTranspSphereValid = true;
+        }
         this.sortBatchBackToFront(this.sphereTransp, this.sphereTranspCount, camX, camY, camZ);
       }
       this.lastTranspSphereSortedPure = pureSphere;
 
-      const pureCyl = this.cylTranspCount === this.staticCylTranspCount && world.quakeIntensity === 0;
-      const skipCylSort = staticHit && camSortUnchanged && pureCyl && this.lastTranspCylSortedPure;
+      pureCyl = this.cylTranspCount === this.staticCylTranspCount && world.quakeIntensity === 0;
+      skipCylSort = staticHit && camSortUnchanged && pureCyl && this.lastTranspCylSortedPure;
       if (!skipCylSort && this.cylTranspCount > 1) {
+        if (!pureCyl && this.staticCylTranspCount > 0 && !this.cachedTranspCylValid) {
+          const fl = this.staticCylTranspCount * INSTANCE_FLOATS;
+          this.cachedVisibleTranspCyl = this.ensureTranspCacheBuf(this.cachedVisibleTranspCyl, fl);
+          const dst = this.cachedVisibleTranspCyl;
+          const src = this.cylTransp;
+          for (let k = 0; k < fl; k++) dst[k] = src[k];
+          this.cachedTranspCylValid = true;
+        }
         this.sortBatchBackToFront(this.cylTransp, this.cylTranspCount, camX, camY, camZ);
       }
       this.lastTranspCylSortedPure = pureCyl;
 
-      const pureCw = this.cwTranspCount === this.staticCwTranspCount && world.quakeIntensity === 0;
-      const skipCwSort = staticHit && camSortUnchanged && pureCw && this.lastTranspCwSortedPure;
+      pureCw = this.cwTranspCount === this.staticCwTranspCount && world.quakeIntensity === 0;
+      skipCwSort = staticHit && camSortUnchanged && pureCw && this.lastTranspCwSortedPure;
       if (!skipCwSort && this.cwTranspCount > 1) {
+        if (!pureCw && this.staticCwTranspCount > 0 && !this.cachedTranspCwValid) {
+          const fl = this.staticCwTranspCount * INSTANCE_FLOATS;
+          this.cachedVisibleTranspCw = this.ensureTranspCacheBuf(this.cachedVisibleTranspCw, fl);
+          const dst = this.cachedVisibleTranspCw;
+          const src = this.cwTransp;
+          for (let k = 0; k < fl; k++) dst[k] = src[k];
+          this.cachedTranspCwValid = true;
+        }
         this.sortBatchBackToFront(this.cwTransp, this.cwTranspCount, camX, camY, camZ);
       }
       this.lastTranspCwSortedPure = pureCw;
@@ -3173,5 +3431,45 @@ export class RenderBatches {
       this.lastTranspCylSortedPure = false;
       this.lastTranspCwSortedPure = false;
     }
+
+    // Append grounded contact shadow discs AFTER static transparent sort so they never invalidate the static prefix
+    if (this.contactShadowCount > 0) {
+      const avail = MAX_TRANSP_INST - this.brickTranspCount;
+      const toCopy = this.contactShadowCount < avail ? this.contactShadowCount : avail;
+      if (toCopy > 0) {
+        const dstOff = this.brickTranspCount * INSTANCE_FLOATS;
+        const copyFloats = toCopy * INSTANCE_FLOATS;
+        const src = this.contactShadowBuf;
+        const dst = this.brickTransp;
+        for (let k = 0; k < copyFloats; k++) dst[dstOff + k] = src[k];
+        this.brickTranspCount += toCopy;
+      }
+    }
+
+    // Translucent dirty version tracking (enables zero-upload / tail-only upload on GPU)
+    const brickPrefixUnchanged = staticHit && skipBrickSort && pureBrick;
+    if (!brickPrefixUnchanged) {
+      this.staticBrickTranspVersion = (this.staticBrickTranspVersion + 1) | 0;
+    }
+    if (!(brickPrefixUnchanged && this.contactShadowCount === 0 && this.lastBrickTranspCount === this.brickTranspCount)) {
+      this.brickTranspVersion = (this.brickTranspVersion + 1) | 0;
+    }
+    if (!(staticHit && skipWedgeSort && pureWedge && this.lastWedgeTranspCount === this.wedgeTranspCount)) {
+      this.wedgeTranspVersion = (this.wedgeTranspVersion + 1) | 0;
+    }
+    if (!(staticHit && skipSphereSort && pureSphere && this.lastSphereTranspCount === this.sphereTranspCount)) {
+      this.sphereTranspVersion = (this.sphereTranspVersion + 1) | 0;
+    }
+    if (!(staticHit && skipCylSort && pureCyl && this.lastCylTranspCount === this.cylTranspCount)) {
+      this.cylTranspVersion = (this.cylTranspVersion + 1) | 0;
+    }
+    if (!(staticHit && skipCwSort && pureCw && this.lastCwTranspCount === this.cwTranspCount)) {
+      this.cwTranspVersion = (this.cwTranspVersion + 1) | 0;
+    }
+    this.lastBrickTranspCount = this.brickTranspCount;
+    this.lastWedgeTranspCount = this.wedgeTranspCount;
+    this.lastSphereTranspCount = this.sphereTranspCount;
+    this.lastCylTranspCount = this.cylTranspCount;
+    this.lastCwTranspCount = this.cwTranspCount;
   }
 }

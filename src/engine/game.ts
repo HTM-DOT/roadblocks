@@ -77,7 +77,7 @@ import { PlaytestDataStore } from './playtestDataStore';
 import { BotController } from './bots';
 import { NetworkManager, encodeChatPacket, encodeAvatarPacket, encodeScriptHudPacket, encodeTagOpsPacket, encodeGuiOpPacket, encodeCharLookPacket } from './netcode';
 import { sanitizeAnimations, type CustomAnimation } from './charLook';
-import { GUI_ALL, GuiState } from './gui';
+import { GUI_ALL, GuiState, sanitizeGui } from './gui';
 import { GameGuiLayer } from '../ui/gameGuiLayer';
 import { type AvatarConfig, CLASSIC_AVATAR_PRESETS, defaultAvatar, sanitizeAvatar } from './avatar';
 import { RenderBatches } from './instanceBuilder';
@@ -261,6 +261,7 @@ export class BloxGameEngine {
   private lastMouseClientY = 0;
   private hasMousePos = false;
   private readonly rayScratch = { ox: 0, oy: 0, oz: 0, dx: 0, dy: 0, dz: 0 };
+  private readonly crosshairScratch = { x: 0, y: 0, freeCursor: false };
   private mouseLeftDown = false;
   private lastClickMs = 0;
   private pendingJump = false;
@@ -320,10 +321,11 @@ export class BloxGameEngine {
     this.canvas = canvas;
     this.hud = hud;
     this.opts = opts;
-    this.gui = new GuiState(opts.customPlace?.customGui ?? []);
+    const cleanGui = sanitizeGui(opts.customPlace?.customGui);
+    this.gui = new GuiState(cleanGui);
     this.world.customAnims = sanitizeAnimations(opts.customPlace?.customAnimations);
     const guiHost = this.canvas.parentElement?.querySelector<HTMLElement>('#gc-gui-layer') ?? null;
-    if (guiHost) this.guiLayer = new GameGuiLayer(guiHost, opts.customPlace?.customGui ?? [], (name, itemId) => this.onGuiClick(name, itemId), () => this.phase === 'playing');
+    if (guiHost) this.guiLayer = new GameGuiLayer(guiHost, cleanGui, (name, itemId) => this.onGuiClick(name, itemId), () => this.phase === 'playing');
     if (opts.localName) this.localName = opts.localName.trim().slice(0, 16) || 'Player 10001';
     if (opts.localAvatar) this.localAvatar = sanitizeAvatar(opts.localAvatar);
     if (typeof opts.qualityScale === 'number') this.qualityScale = clamp(opts.qualityScale, 0.5, 2.0);
@@ -1187,11 +1189,18 @@ export class BloxGameEngine {
   public getCrosshairScreenPos(): { x: number; y: number; freeCursor: boolean } {
     const locked = typeof document !== 'undefined' && document.pointerLockElement === this.canvas;
     const center = locked || this.shiftLock || this.aiming || this.camDist < 1.2 || !this.hasMousePos;
+    const out = this.crosshairScratch;
     if (center) {
       const rect = this.getCanvasRect();
-      return { x: rect.left + rect.width * 0.5, y: rect.top + rect.height * 0.5, freeCursor: false };
+      out.x = rect.left + rect.width * 0.5;
+      out.y = rect.top + rect.height * 0.5;
+      out.freeCursor = false;
+    } else {
+      out.x = this.lastMouseClientX;
+      out.y = this.lastMouseClientY;
+      out.freeCursor = true;
     }
-    return { x: this.lastMouseClientX, y: this.lastMouseClientY, freeCursor: true };
+    return out;
   }
 
   private screenToWorldRay(clientX: number, clientY: number): typeof this.rayScratch {
@@ -1659,7 +1668,8 @@ export class BloxGameEngine {
     const lz = sdz / sunLen;
     const sunDist = 120;
     const orthoSpan = 80;
-    const texelWorldSize = (2 * orthoSpan) / 2048;
+    const shadowRes = this.renderer ? this.renderer.shadowRes : 2048;
+    const texelWorldSize = (2 * orthoSpan) / shadowRes;
     const focusY = clamp(ty, -500, 1000);
     const upX = Math.abs(ly) > 0.98 ? 1 : 0;
     const upY = Math.abs(ly) > 0.98 ? 0 : 1;

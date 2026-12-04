@@ -104,7 +104,7 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
                     </div>
                     <div class="p-3 space-y-2">
                       <div class="font-extrabold text-sm text-[#143d70] truncate">${esc(p.title)}</div>
-                      <div class="text-[11px] text-[#556375]">${p.genre} · ${p.brickCount} bricks · ${p.scriptCount} scripts · ${p.visits} visits</div>
+                      <div class="text-[11px] text-[#556375] tabular-nums">${p.genre} · ${p.brickCount} bricks · ${p.scriptCount} scripts · ${p.visits} visits</div>
                       <div class="flex gap-2">
                         <button data-edit-place="${esc(p.id)}" type="button" class="rbx-btn-blue flex-1 py-1 rounded text-xs">Edit in Studio</button>
                         <button data-view-place="${esc(p.id)}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs">Page</button>
@@ -130,7 +130,7 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
               <div class="rbx-subpanel p-3 flex flex-col justify-between gap-2">
                 <div>
                   <div class="font-extrabold text-xs text-[#16202c] truncate">${esc(d.title)}</div>
-                  <div class="text-[11px] text-[#556375]">${(d.bricks || []).length} bricks · ${d.scripts?.length || 0} scripts</div>
+                  <div class="text-[11px] text-[#556375] tabular-nums">${(d.bricks || []).length} bricks · ${d.scripts?.length || 0} scripts</div>
                 </div>
                 <button data-import-draft="${esc(d.id)}" type="button" class="rbx-btn-play w-full py-1.5 rounded text-xs">Import & Publish Online</button>
               </div>
@@ -150,7 +150,7 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
                   <div role="button" tabindex="0" class="rbx-subpanel p-3 flex flex-col items-center gap-2 cursor-pointer hover:border-[#196ec7]" data-open-tsh="${esc(t.id)}">
                     <canvas data-px-preview="${esc(t.id)}" width="64" height="64" class="w-16 h-16 border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas>
                     <div class="text-xs font-extrabold text-[#16202c] truncate w-full text-center">${esc(t.name)}</div>
-                    <div class="text-[11px] font-bold text-[#9a6700]">${t.priceTix} Tix · ${t.sales} sales</div>
+                    <div class="text-[11px] font-bold text-[#854d0e] tabular-nums">${t.priceTix} Tix · ${t.sales} sales</div>
                   </div>
                 `).join('')}
               </div>`
@@ -382,7 +382,7 @@ export function mountBloxStudioView(
           <div class="aero-hint text-white px-3 py-1.5 text-[11px] flex items-center justify-between gap-2">
             <span class="flex items-center gap-2 min-w-0"><span id="st-drag" class="aero-chip hidden"></span><span id="st-hint" class="line-clamp-2 leading-snug"></span></span>
             <span class="flex items-center gap-2 shrink-0">
-              <span id="st-count" class="font-mono font-bold text-[#ffdf33] whitespace-nowrap">0 / 12,000 bricks</span>
+              <span id="st-count" class="font-mono font-bold text-[#ffdf33] whitespace-nowrap tabular-nums">0 / 12,000 bricks</span>
               <button id="st-keys-btn" type="button" aria-label="Keyboard and mouse shortcuts" title="Keyboard & mouse shortcuts" class="inline-flex items-center justify-center w-6 h-6 rounded border border-white/25 bg-white/10 hover:bg-white/25 cursor-pointer [&>svg]:w-full [&>svg]:h-full p-0.5">${STUDIO_ICONS.keys}</button>
             </span>
           </div>
@@ -416,7 +416,7 @@ export function mountBloxStudioView(
               <span class="font-mono font-extrabold text-[#ffdf33] select-none" title="Studio Command Bar (Ctrl+K or /)">&gt;_</span>
               <input id="st-cmd-input" type="text" autocomplete="off" spellcheck="false"
                 placeholder="Command (Ctrl+K): drop · mirror x · align miny · stack 4 y · select tag door · mat neon · help"
-                class="flex-1 min-w-[140px] bg-[#0b1523] border border-[#34547d] rounded px-2 py-1 text-[11px] font-mono text-white placeholder-[#7f9bc0] focus:outline-none focus:border-[#4fa3ff]" />
+                class="flex-1 min-w-[140px] bg-[#0b1523] border border-[#34547d] rounded px-2 py-1 text-[11px] font-mono text-white placeholder-[#7f9bc0] focus-visible:outline-2 focus-visible:outline-rb-tix focus-visible:outline-offset-1 focus:border-[#4fa3ff]" />
               <button id="st-cmd-run" type="button" class="rbx-btn-blue px-2.5 py-1 rounded text-[11px] font-bold">Run</button>
               <button data-qcmd="drop" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#cfe4ff] cursor-pointer" title="Drop selection to ground">Drop</button>
               <button data-qcmd="mirror x" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#cfe4ff] cursor-pointer" title="Mirror X">Mirror</button>
@@ -424,7 +424,7 @@ export function mountBloxStudioView(
               <button data-qcmd="select all" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#cfe4ff] cursor-pointer" title="Select all bricks">All</button>
               <button data-qcmd="help" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#ffdf33] cursor-pointer" title="List commands">?</button>
             </div>
-            <div id="st-cmd-out" class="text-[10px] font-mono text-[#9fd4ff] truncate hidden"></div>
+            <div id="st-cmd-out" class="text-rb-sm font-mono text-[#9fd4ff] truncate hidden"></div>
           </div>
         </section>
 
@@ -464,7 +464,7 @@ export function mountBloxStudioView(
           <div id="st-tags-panel" class="rbx-subpanel p-2.5 space-y-1.5">
             <div class="flex items-center justify-between">
               <span class="font-extrabold text-[#134a8a]">Tag Explorer</span>
-              <span class="text-[10px] text-[#556375]">Click to select</span>
+              <span class="text-rb-sm text-[#556375]">Click to select</span>
             </div>
             <div id="st-tags-list" class="flex flex-wrap gap-1 text-[11px]"></div>
           </div>
@@ -476,7 +476,7 @@ export function mountBloxStudioView(
             <div class="grid grid-cols-3 gap-1">
               ${([['x', 'Across', 4], ['y', 'Up', 3], ['z', 'Deep', 1]] as const).map(([k, lbl, v]) => `
                 <label class="flex flex-col gap-0.5 font-bold text-[#354354] text-[11px]">${lbl}
-                  <input id="st-bf-${k}" type="number" min="1" max="40" value="${v}" class="bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5 text-xs font-normal" />
+                  <input id="st-bf-${k}" type="number" min="1" max="40" value="${v}" class="rb-input-sm px-1.5 py-0.5 text-xs font-normal tabular-nums" />
                 </label>`).join('')}
             </div>
             <button id="st-bf-run" type="button" class="rbx-btn-blue w-full py-1 rounded text-[11px]">Generate copies</button>
@@ -486,26 +486,26 @@ export function mountBloxStudioView(
             <div class="font-extrabold text-[#16202c]">Place Settings</div>
             <div>
               <label class="block font-bold text-[#354354] mb-0.5">Place Title</label>
-              <input id="st-title" type="text" maxlength="48" value="${esc(title)}" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1" />
+              <input id="st-title" type="text" maxlength="48" value="${esc(title)}" class="w-full rb-input px-2 py-1" />
             </div>
             <div>
               <label class="block font-bold text-[#354354] mb-0.5">Description</label>
-              <textarea id="st-desc" rows="2" maxlength="300" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1">${esc(description)}</textarea>
+              <textarea id="st-desc" rows="2" maxlength="300" class="w-full rb-input px-2 py-1">${esc(description)}</textarea>
             </div>
             <div class="grid grid-cols-3 gap-2">
               <div>
                 <label class="block font-bold text-[#354354] mb-0.5">Genre</label>
-                <select id="st-genre" class="w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-1">
+                <select id="st-genre" class="w-full rb-input px-1.5 py-1">
                   ${(['Social', 'Obby', 'Fighting', 'Destruction', 'Survival'] as const).map((g) => `<option value="${g}" ${g === genre ? 'selected' : ''}>${g}</option>`).join('')}
                 </select>
               </div>
               <div>
                 <label class="block font-bold text-[#354354] mb-0.5">Max Plrs</label>
-                <input id="st-maxp" type="number" min="2" max="8" value="${maxPlayers}" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1" />
+                <input id="st-maxp" type="number" min="2" max="8" value="${maxPlayers}" class="w-full rb-input px-2 py-1 tabular-nums" />
               </div>
               <div>
                 <label class="block font-bold text-[#354354] mb-0.5" title="Void respawn height">Kill Y</label>
-                <input id="st-killplane" type="number" min="-256" max="256" value="${existingPlace?.killPlaneY ?? -28}" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1" />
+                <input id="st-killplane" type="number" min="-256" max="256" value="${existingPlace?.killPlaneY ?? -28}" class="w-full rb-input px-2 py-1 tabular-nums" />
               </div>
             </div>
             <div>
@@ -627,12 +627,12 @@ export function mountBloxStudioView(
     const moveAxis = b.moveAxis || 0;
     inspectorEl.innerHTML = `
       <div class="flex items-center justify-between gap-1">
-        <div class="font-extrabold text-[#134a8a]">${selCount > 1 ? `${selCount} Parts Selected` : `Part #${studio.selectedIdx + 1}`}</div>
+        <div class="font-extrabold text-[#134a8a] tabular-nums">${selCount > 1 ? `${selCount} Parts Selected` : `Part #${studio.selectedIdx + 1}`}</div>
         <div class="flex items-center gap-1">
-          <button id="st-act-copy" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-[10px]" title="Copy (Ctrl+C)">Copy</button>
-          ${studio.clipboardCount > 0 ? `<button id="st-act-paste" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-[10px]" title="Paste (Ctrl+V)">Paste</button>` : ''}
-          <button id="st-act-samecol" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-[10px]" title="Select all bricks of this color">Same Col</button>
-          ${b.tag ? `<button id="st-act-sametag" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-[10px]" title="Select all bricks with this tag">Same Tag</button>` : ''}
+          <button id="st-act-copy" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-rb-sm" title="Copy (Ctrl+C)">Copy</button>
+          ${studio.clipboardCount > 0 ? `<button id="st-act-paste" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-rb-sm" title="Paste (Ctrl+V)">Paste</button>` : ''}
+          <button id="st-act-samecol" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-rb-sm" title="Select all bricks of this color">Same Col</button>
+          ${b.tag ? `<button id="st-act-sametag" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-rb-sm" title="Select all bricks with this tag">Same Tag</button>` : ''}
         </div>
       </div>
       ${(['Position', 'Size'] as const).map((row) => `
@@ -641,7 +641,7 @@ export function mountBloxStudioView(
           <div class="grid grid-cols-3 gap-1">
             ${(['x', 'y', 'z'] as const).map((ax, i) => {
               const field = row === 'Position' ? ax : (`s${ax}` as const);
-              return `<label class="flex items-center gap-0.5"><span class="aero-axis" style="background:${['#e0392b', '#2f9e33', '#2f6fdb'][i]}">${ax.toUpperCase()}</span><input data-field="${field}" type="number" step="${studio.snapGrid}" value="${b[field]}" class="w-full min-w-0 bg-white border border-[#aeb7c4] rounded px-1 py-0.5 text-xs font-mono" /></label>`;
+              return `<label class="flex items-center gap-0.5"><span class="aero-axis" style="background:${['#e0392b', '#2f9e33', '#2f6fdb'][i]}">${ax.toUpperCase()}</span><input data-field="${field}" type="number" step="${studio.snapGrid}" value="${b[field]}" class="w-full min-w-0 rb-input-sm px-1 py-0.5 text-xs font-mono tabular-nums" /></label>`;
             }).join('')}
           </div>
         </div>`).join('')}
@@ -652,17 +652,17 @@ export function mountBloxStudioView(
       </div>
       <div>
         <label class="block text-[11px] font-bold text-[#354354] mb-0.5">Brick Tag (for Scripts)</label>
-        <input id="st-prop-tag" type="text" maxlength="32" value="${esc(b.tag || '')}" placeholder="e.g. button, door, coin" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-0.5 text-xs" />
+        <input id="st-prop-tag" type="text" maxlength="32" value="${esc(b.tag || '')}" placeholder="e.g. button, door, coin" class="w-full rb-input-sm px-2 py-0.5 text-xs" />
       </div>
       <div>
         <label class="block text-[11px] font-bold text-[#354354] mb-0.5">ProximityPrompt [E] Label</label>
-        <input id="st-prop-prompt" type="text" maxlength="48" value="${esc(b.prompt || '')}" placeholder="e.g. Open Door, Activate" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-0.5 text-xs" />
+        <input id="st-prop-prompt" type="text" maxlength="48" value="${esc(b.prompt || '')}" placeholder="e.g. Open Door, Activate" class="w-full rb-input-sm px-2 py-0.5 text-xs" />
       </div>
       <div class="flex items-center justify-between gap-2 text-[11px]">
         <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer" title="Trigger When Brick Clicked on mouse click">
           <input id="st-prop-click" type="checkbox" ${b.flags & BF_CLICKABLE ? 'checked' : ''} /> ClickDetector
         </label>
-        ${b.flags & BF_CLICKABLE ? `<label class="flex items-center gap-1 font-bold text-[#354354]">Dist<input id="st-prop-clickdist" type="number" min="2" max="256" value="${b.clickDist ?? 32}" class="w-14 bg-white border border-[#aeb7c4] rounded px-1 py-0.5 font-mono" /></label>` : ''}
+        ${b.flags & BF_CLICKABLE ? `<label class="flex items-center gap-1 font-bold text-[#354354]">Dist<input id="st-prop-clickdist" type="number" min="2" max="256" value="${b.clickDist ?? 32}" class="w-14 rb-input-sm px-1 py-0.5 font-mono tabular-nums" /></label>` : ''}
       </div>
       <div class="flex items-center justify-between gap-2">
         <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer">
@@ -673,7 +673,7 @@ export function mountBloxStudioView(
         </label>
       </div>
       <div class="grid grid-cols-2 gap-1.5">
-        <select id="st-prop-mat" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5 text-rb-sm font-bold" title="Material">
+        <select id="st-prop-mat" class="rb-input-sm px-1 py-0.5 text-rb-sm font-bold" title="Material">
           <option value="0" ${b.mat === 0 ? 'selected' : ''}>Studded</option>
           <option value="1" ${b.mat === 1 ? 'selected' : ''}>Smooth</option>
           <option value="2" ${b.mat === 2 ? 'selected' : ''}>Neon</option>
@@ -684,7 +684,7 @@ export function mountBloxStudioView(
           <option value="9" ${b.mat === 9 ? 'selected' : ''}>Glue</option>
           <option value="10" ${b.mat === 10 ? 'selected' : ''}>Universal</option>
         </select>
-        <select id="st-prop-shape" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5 text-rb-sm font-bold" title="Shape">
+        <select id="st-prop-shape" class="rb-input-sm px-1 py-0.5 text-rb-sm font-bold" title="Shape">
           <option value="0" ${(b.shape || 0) === 0 ? 'selected' : ''}>Box</option>
           <option value="1" ${b.shape === 1 ? 'selected' : ''}>Wedge</option>
           <option value="2" ${b.shape === 2 ? 'selected' : ''}>Cylinder</option>
@@ -705,9 +705,9 @@ export function mountBloxStudioView(
       </div>
       ${b.flags & BF_NPC_SPAWN ? (() => {
         const npc = decodeNpcParam(b.param ?? 0);
-        const num = 'w-full bg-white border border-[#aeb7c4] rounded px-1 py-0.5 font-mono';
+        const num = 'w-full rb-input-sm px-1 py-0.5 font-mono tabular-nums';
         return `<div class="grid grid-cols-2 gap-1.5 text-[11px] font-bold text-[#354354]" title="Humanoid spawned here in play; torso uses this part's color">
-        <label class="flex flex-col gap-0.5">Behavior<select id="st-npc-mode" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5">
+        <label class="flex flex-col gap-0.5">Behavior<select id="st-npc-mode" class="rb-input-sm px-1 py-0.5">
           <option value="0" ${npc.mode === 0 ? 'selected' : ''}>Idle</option>
           <option value="1" ${npc.mode === 1 ? 'selected' : ''}>Patrol</option>
           <option value="2" ${npc.mode === 2 ? 'selected' : ''}>Enemy</option>
@@ -728,7 +728,7 @@ export function mountBloxStudioView(
       <div class="pt-1 border-t border-[#d8e0eb] space-y-1">
         <div class="flex items-center gap-1.5">
           <span class="text-[11px] font-bold text-[#354354]">Motion</span>
-          <select id="st-prop-moveaxis" class="flex-1 bg-white border border-[#aeb7c4] rounded px-1 py-0.5 text-rb-sm font-bold">
+          <select id="st-prop-moveaxis" class="flex-1 rb-input-sm px-1 py-0.5 text-rb-sm font-bold">
             <option value="0" ${moveAxis === 0 ? 'selected' : ''}>Static</option>
             <option value="1" ${moveAxis === 1 ? 'selected' : ''}>Oscillate X</option>
             <option value="2" ${moveAxis === 2 ? 'selected' : ''}>Oscillate Y</option>
@@ -737,27 +737,27 @@ export function mountBloxStudioView(
         </div>
         ${moveAxis > 0 ? `
           <div class="grid grid-cols-2 gap-1 text-[11px]">
-            <label class="flex items-center gap-1">Amp<input id="st-prop-moveamp" type="number" min="0.5" max="128" step="0.5" value="${b.moveAmp ?? 6}" class="w-full bg-white border border-[#aeb7c4] rounded px-1 py-0.5 font-mono" /></label>
-            <label class="flex items-center gap-1">Freq<input id="st-prop-movefreq" type="number" min="0.2" max="15" step="0.2" value="${b.moveFreq ?? 1.6}" class="w-full bg-white border border-[#aeb7c4] rounded px-1 py-0.5 font-mono" /></label>
+            <label class="flex items-center gap-1">Amp<input id="st-prop-moveamp" type="number" min="0.5" max="128" step="0.5" value="${b.moveAmp ?? 6}" class="w-full rb-input-sm px-1 py-0.5 font-mono tabular-nums" /></label>
+            <label class="flex items-center gap-1">Freq<input id="st-prop-movefreq" type="number" min="0.2" max="15" step="0.2" value="${b.moveFreq ?? 1.6}" class="w-full rb-input-sm px-1 py-0.5 font-mono tabular-nums" /></label>
           </div>
         ` : ''}
       </div>
       ${!isAnchored ? `
-        <div class="pt-1 border-t border-[#d8e0eb] grid grid-cols-3 gap-1 text-[10px]">
-          <label class="flex flex-col font-bold text-[#354354]">Density<input id="st-phys-dens" type="number" min="0.1" max="50" step="0.5" value="${b.density ?? 1}" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5 font-mono font-normal" /></label>
-          <label class="flex flex-col font-bold text-[#354354]">Friction<input id="st-phys-fric" type="number" min="0.05" max="2" step="0.05" value="${b.friction ?? 0.5}" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5 font-mono font-normal" /></label>
-          <label class="flex flex-col font-bold text-[#354354]">Bounce<input id="st-phys-rest" type="number" min="0" max="0.95" step="0.05" value="${b.restitution ?? 0.1}" class="bg-white border border-[#aeb7c4] rounded px-1 py-0.5 font-mono font-normal" /></label>
+        <div class="pt-1 border-t border-[#d8e0eb] grid grid-cols-3 gap-1 text-rb-sm">
+          <label class="flex flex-col font-bold text-[#354354]">Density<input id="st-phys-dens" type="number" min="0.1" max="50" step="0.5" value="${b.density ?? 1}" class="rb-input-sm px-1 py-0.5 font-mono font-normal tabular-nums" /></label>
+          <label class="flex flex-col font-bold text-[#354354]">Friction<input id="st-phys-fric" type="number" min="0.05" max="2" step="0.05" value="${b.friction ?? 0.5}" class="rb-input-sm px-1 py-0.5 font-mono font-normal tabular-nums" /></label>
+          <label class="flex flex-col font-bold text-[#354354]">Bounce<input id="st-phys-rest" type="number" min="0" max="0.95" step="0.05" value="${b.restitution ?? 0.1}" class="rb-input-sm px-1 py-0.5 font-mono font-normal tabular-nums" /></label>
         </div>
       ` : ''}
       ${selCount >= 2 ? `
         <div class="pt-1 border-t border-[#d8e0eb] space-y-1">
-          <div class="text-[10px] font-bold text-[#354354]">Align &amp; Space</div>
+          <div class="text-rb-sm font-bold text-[#354354]">Align &amp; Space</div>
           <div class="grid grid-cols-5 gap-1">
-            <button data-align="minY" type="button" class="rbx-btn-grey py-0.5 rounded text-[10px]" title="Align Bottoms">Floor</button>
-            <button data-align="centerX" type="button" class="rbx-btn-grey py-0.5 rounded text-[10px]" title="Align Center X">Ctr X</button>
-            <button data-align="centerZ" type="button" class="rbx-btn-grey py-0.5 rounded text-[10px]" title="Align Center Z">Ctr Z</button>
-            <button data-dist="x" type="button" class="rbx-btn-grey py-0.5 rounded text-[10px]" title="Distribute along X (3+)">Spc X</button>
-            <button data-dist="z" type="button" class="rbx-btn-grey py-0.5 rounded text-[10px]" title="Distribute along Z (3+)">Spc Z</button>
+            <button data-align="minY" type="button" class="rbx-btn-grey py-0.5 rounded text-rb-sm" title="Align Bottoms">Floor</button>
+            <button data-align="centerX" type="button" class="rbx-btn-grey py-0.5 rounded text-rb-sm" title="Align Center X">Ctr X</button>
+            <button data-align="centerZ" type="button" class="rbx-btn-grey py-0.5 rounded text-rb-sm" title="Align Center Z">Ctr Z</button>
+            <button data-dist="x" type="button" class="rbx-btn-grey py-0.5 rounded text-rb-sm" title="Distribute along X (3+)">Spc X</button>
+            <button data-dist="z" type="button" class="rbx-btn-grey py-0.5 rounded text-rb-sm" title="Distribute along Z (3+)">Spc Z</button>
           </div>
           <div class="grid grid-cols-2 gap-1 pt-0.5">
             <button id="st-joint-weld" type="button" class="rbx-btn-blue py-1 rounded text-[11px] font-bold">Weld (${selCount})</button>
@@ -765,7 +765,7 @@ export function mountBloxStudioView(
             <button id="st-joint-spring" type="button" class="rbx-btn-grey py-1 rounded text-[11px] font-bold">Spring</button>
             <button id="st-joint-rope" type="button" class="rbx-btn-grey py-1 rounded text-[11px] font-bold">Rope</button>
           </div>
-          ${studio.joints.length > 0 ? `<button id="st-joint-clear" type="button" class="rbx-btn-grey w-full py-0.5 rounded text-[10px] text-[#b91c1c]">Remove Joints on Selection</button>` : ''}
+          ${studio.joints.length > 0 ? `<button id="st-joint-clear" type="button" class="rbx-btn-grey w-full py-0.5 rounded text-rb-sm text-[#b91c1c]">Remove Joints on Selection</button>` : ''}
         </div>
       ` : ''}
       <div class="text-[11px] text-[#556375]">Tip: Shift+Click 2+ parts to Align or Joint · ${studio.joints.length} joint${studio.joints.length === 1 ? '' : 's'}</div>
@@ -1118,7 +1118,7 @@ export function mountBloxStudioView(
   const execStudioCmd = (raw: string) => {
     const res = studio.runCommand(raw);
     cmdOutEl.textContent = `${res.ok ? '✓' : '✕'} ${res.message}`;
-    cmdOutEl.className = `text-[10px] font-mono truncate ${res.ok ? 'text-[#9fd4ff]' : 'text-[#fca5a5]'}`;
+    cmdOutEl.className = `text-rb-sm font-mono truncate ${res.ok ? 'text-[#9fd4ff]' : 'text-[#fca5a5]'}`;
     cmdHistPos = studio.commandHistory.length;
     blockEditor?.render();
   };
@@ -1432,11 +1432,11 @@ export function mountTShirtMakerView(
         </div>
         <div>
           <label class="block font-bold text-[#243040] mb-1">T-Shirt Name</label>
-          <input id="tm-name" type="text" maxlength="36" value="${esc(`${platformApi.getActiveUsername()}'s Pixel Tee`)}" class="w-full bg-white border border-[#aeb7c4] rounded px-2.5 py-1.5" />
+          <input id="tm-name" type="text" maxlength="36" value="${esc(`${platformApi.getActiveUsername()}'s Pixel Tee`)}" class="w-full rb-input px-2.5 py-1.5" />
         </div>
         <div>
           <label class="block font-bold text-[#243040] mb-1">Price in Tix (0–100 Tix)</label>
-          <input id="tm-price" type="number" min="0" max="100" value="20" class="w-full bg-white border border-[#aeb7c4] rounded px-2.5 py-1.5" />
+          <input id="tm-price" type="number" min="0" max="100" value="20" class="w-full rb-input px-2.5 py-1.5 tabular-nums" />
         </div>
         <button id="tm-publish" type="button" class="rbx-btn-play w-full py-2.5 rounded text-sm">${isOffline ? 'Save Local T-Shirt' : 'Publish to Catalog'}</button>
       </section>

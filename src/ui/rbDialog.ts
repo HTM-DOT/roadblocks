@@ -20,8 +20,8 @@ export function rbConfirm(title: string, message: string, okLabel = 'OK', danger
           <div class="rbx-panel-header px-4 py-2 font-bold text-rb-text" id="${titleId}">${esc(title)}</div>
           <p class="px-4 py-4 text-rb-text-2" id="${msgId}">${esc(message)}</p>
           <div class="px-4 pb-4 flex justify-end gap-2">
-            <button type="button" data-rb-cancel class="rbx-btn-grey px-4 py-1.5 rounded">Cancel</button>
-            <button type="button" data-rb-ok class="${danger ? 'rbx-btn-red' : 'rbx-btn-blue'} px-4 py-1.5 rounded">${esc(okLabel)}</button>
+            <button type="button" data-rb-cancel class="rbx-btn-grey px-4 py-1.5">Cancel</button>
+            <button type="button" data-rb-ok class="${danger ? 'rbx-btn-red' : 'rbx-btn-blue'} px-4 py-1.5">${esc(okLabel)}</button>
           </div>
         </div>
       </div>`;

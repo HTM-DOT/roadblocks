@@ -48,6 +48,10 @@ export class GraphicsLayer implements IRenderer {
     return this.active.zeroToOneDepth;
   }
 
+  public get shadowRes(): number {
+    return this.active.shadowRes;
+  }
+
   public static async create(
     canvas: HTMLCanvasElement,
     preference: RendererPreference = 'auto',

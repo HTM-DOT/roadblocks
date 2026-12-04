@@ -111,7 +111,7 @@ export class VisualBlockEditor {
     scriptCol.appendChild(hdr);
 
     const newBtn = document.createElement('button');
-    newBtn.className = 'rb-btn rb-btn-blue rb-btn-sm';
+    newBtn.className = 'rbx-btn-blue px-2 py-1 text-rb-sm font-bold';
     newBtn.textContent = '+ New Script';
     newBtn.onclick = () => {
       const next: BlockScriptDoc[] = [...scripts, {
@@ -152,7 +152,7 @@ export class VisualBlockEditor {
     scList.className = 'rb-blocks-script-list';
     if (scripts.length === 0) {
       const empty = document.createElement('div');
-      empty.className = 'rb-muted';
+      empty.className = 'text-rb-text-3';
       empty.style.fontSize = '11px';
       empty.style.padding = '6px';
       empty.textContent = 'No scripts yet. Click + New Script or pick a template.';
@@ -233,7 +233,7 @@ export class VisualBlockEditor {
     paletteCol.appendChild(palHdr);
 
     const palHint = document.createElement('div');
-    palHint.className = 'rb-muted';
+    palHint.className = 'text-rb-text-3';
     palHint.style.fontSize = '10px';
     palHint.style.marginBottom = '4px';
     const hasExpr = this.activeCategory === 'sensing' || this.activeCategory === 'operators' || this.activeCategory === 'variables';
@@ -289,7 +289,7 @@ export class VisualBlockEditor {
       nameInput.onchange = () => { activeScript.name = nameInput.value.trim() || 'Script'; this.commit(scripts); };
 
       const tagHint = document.createElement('span');
-      tagHint.className = 'rb-muted';
+      tagHint.className = 'text-rb-text-3';
       tagHint.style.fontSize = '11px';
       tagHint.textContent = brickTags.length > 0
         ? `Scene Brick Tags: ${brickTags.slice(0, 8).join(', ')}`

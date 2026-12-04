@@ -84,7 +84,7 @@ export async function renderPeopleDirectoryView(
           </div>
           <form id="ppl-search-form" class="flex gap-2">
             <input id="ppl-search-in" type="search" value="${esc(query)}" placeholder="Search username..."
-              class="bg-white border border-[#aeb7c4] rounded px-3 py-1.5 text-xs w-52" />
+              class="rb-input px-3 py-1.5 text-xs w-52" />
             <button type="submit" class="rbx-btn-blue px-3.5 py-1.5 rounded text-xs">Search</button>
           </form>
         </div>
@@ -185,7 +185,7 @@ function renderPersonCard(u: UserPublicSummary, selfId: string | undefined, isFr
       ? `<span class="text-rb-sm font-bold text-[#15803d] inline-flex items-center gap-1"><span class="rb-dot"></span>Playing ${esc(u.presence.placeTitle || u.presence.placeId || 'Place')}</span>`
       : u.presence.status === 'online'
         ? `<span class="text-rb-sm font-bold text-[#196ec7] inline-flex items-center gap-1"><span class="rb-dot"></span>Online</span>`
-        : `<span class="text-rb-sm font-bold text-[#64748b] inline-flex items-center gap-1"><span class="rb-dot rb-dot-hollow"></span>Offline</span>`;
+        : `<span class="text-rb-sm font-bold text-rb-text-3 inline-flex items-center gap-1"><span class="rb-dot rb-dot-hollow"></span>Offline</span>`;
 
   return `
     <div class="rbx-subpanel p-3 flex items-center justify-between gap-2.5 cursor-pointer hover:border-[#196ec7]" role="button" tabindex="0" data-open-user="${esc(u.username)}">
@@ -197,7 +197,7 @@ function renderPersonCard(u: UserPublicSummary, selfId: string | undefined, isFr
             ${u.isOfficial ? '<span class="rb-official-pill">OFFICIAL</span>' : ''}
           </div>
           <div>${badge}</div>
-          <div class="text-[11px] text-[#556375] truncate">${u.isOfficial ? esc(u.statusBlurb) : `${u.stats.totalWins} Wins · ${u.stats.totalKos} KOs`}</div>
+          <div class="text-[11px] text-[#556375] truncate tabular-nums">${u.isOfficial ? esc(u.statusBlurb) : `${u.stats.totalWins} Wins · ${u.stats.totalKos} KOs`}</div>
         </div>
       </div>
       <div class="flex flex-col gap-1 shrink-0">
@@ -323,8 +323,8 @@ export async function renderUserProfileView(
               <div class="font-extrabold text-[#134a8a]">About ${esc(user.username)}</div>
               ${isSelf
                 ? `<form id="up-bio-form" class="space-y-2">
-                     <input id="up-status-in" type="text" maxlength="140" value="${esc(user.statusBlurb)}" placeholder="Status Blurb..." class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1" />
-                     <textarea id="up-bio-in" rows="2" maxlength="300" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1">${esc(user.bio)}</textarea>
+                     <input id="up-status-in" type="text" maxlength="140" value="${esc(user.statusBlurb)}" placeholder="Status Blurb..." class="w-full rb-input px-2 py-1" />
+                     <textarea id="up-bio-in" rows="2" maxlength="300" class="w-full rb-input px-2 py-1">${esc(user.bio)}</textarea>
                      <button type="submit" class="rbx-btn-blue px-3 py-1 rounded text-xs">Save Profile</button>
                    </form>`
                 : `<p class="text-[#354354] leading-relaxed">${esc(user.bio)}</p>`
@@ -334,9 +334,9 @@ export async function renderUserProfileView(
 
           <div class="grid grid-cols-4 border-t border-[#cfd6e0] pt-3 text-center">
             <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Joined</div><div class="text-xs font-extrabold">${new Date(user.createdAt).toLocaleDateString()}</div></div>
-            <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Place Visits</div><div class="text-xs font-extrabold">${totalVisits}</div></div>
-            <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Total Wins</div><div class="text-xs font-extrabold text-[#134a8a]">${user.stats.totalWins}</div></div>
-            <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Total KOs</div><div class="text-xs font-extrabold text-[#c4281c]">${user.stats.totalKos}</div></div>
+            <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Place Visits</div><div class="text-xs font-extrabold tabular-nums">${totalVisits}</div></div>
+            <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Total Wins</div><div class="text-xs font-extrabold text-[#134a8a] tabular-nums">${user.stats.totalWins}</div></div>
+            <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Total KOs</div><div class="text-xs font-extrabold text-[#c4281c] tabular-nums">${user.stats.totalKos}</div></div>
           </div>
         </div>
       </section>
@@ -436,7 +436,7 @@ export async function renderUserProfileView(
                     <div class="rbx-subpanel p-2 text-center cursor-pointer hover:border-[#196ec7]" role="button" tabindex="0" data-open-item="custom-tshirt:${esc(it.id)}">
                       <canvas data-up-px="${esc(it.id)}" width="56" height="56" class="w-14 h-14 mx-auto border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas>
                       <div class="text-[11px] font-bold text-[#143d70] truncate mt-1">${esc(it.name)}</div>
-                      <div class="text-rb-sm font-bold text-[#b45309]">${it.priceTix} Tix</div>
+                      <div class="text-rb-sm font-bold text-[#b45309] tabular-nums">${it.priceTix} Tix</div>
                     </div>
                   `).join('')
               }
