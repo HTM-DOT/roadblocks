@@ -5,6 +5,9 @@ import { clamp, quatIntegrate } from './math';
 import { BRICK_COLOR, BOT_NAMES } from './colors';
 import { AVATAR_BYTES, CLASSIC_AVATAR_PRESETS, packAvatarBytes, unpackAvatarBytes, getBrickRGB, type AvatarConfig } from './avatar';
 import type { CustomToolDef } from '../../server/types';
+import type { CharLook, CustomAnimation } from './charLook';
+
+const EMPTY_IDS: readonly number[] = Object.freeze([]) as readonly number[];
 
 export const MAX_BRICKS = 65_535;
 export const MAX_SPAWNS = 64;
@@ -627,6 +630,10 @@ export class WorldState {
   public pHasCustomTShirt = new Uint8Array(MAX_PLAYERS);
   public pCustomTShirt = new Uint8Array(MAX_PLAYERS * 256);
   public pHitFlash = new Float32Array(MAX_PLAYERS);
+  // Place-scripted character look (runtime only; null = the player's own avatar untouched)
+  public pLook: (CharLook | null)[] = new Array(MAX_PLAYERS).fill(null);
+  public pLookAnimStart = new Float32Array(MAX_PLAYERS);
+  public customAnims: CustomAnimation[] = [];
 
   // Humanoid NPC pool (server-authoritative; clients receive snapshots)
   public npcCount = 0;
@@ -732,6 +739,14 @@ export class WorldState {
       this.pCustomScore[i] = 0;
     }
     this.resetPools();
+  }
+
+  /** Sets a slot's scripted look; a new animSeq restarts its animation clock. */
+  public setPlayerLook(slot: number, look: CharLook | null): void {
+    if (slot < 0 || slot >= MAX_PLAYERS) return;
+    const prev = this.pLook[slot];
+    if (look && look.anim && (!prev || prev.animSeq !== look.animSeq || prev.anim !== look.anim)) this.pLookAnimStart[slot] = this.simTime;
+    this.pLook[slot] = look;
   }
 
   public setPlayerAvatar(slot: number, cfg: AvatarConfig): void {
@@ -1484,8 +1499,8 @@ export class WorldState {
   }
 
   public getBricksByTag(tag: string): readonly number[] {
-    if (!tag) return [];
-    return this.tagToBricks.get(tag) || [];
+    if (!tag) return EMPTY_IDS;
+    return this.tagToBricks.get(tag) || EMPTY_IDS; // shared empty: called per frame by avatar accessories
   }
 
   public getBrickTag(idx: number): string {

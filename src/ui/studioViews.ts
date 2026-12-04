@@ -39,6 +39,8 @@ import { uiIcon } from './uiIcons';
 import { CustomSfxEditor } from '../studio/sfxEditor';
 import { CustomToolEditor } from '../studio/toolEditor';
 import { GuiEditor } from '../studio/guiEditor';
+import { AnimationEditor } from '../studio/animEditor';
+import { sanitizeAnimations } from '../engine/charLook';
 import { RPG_HUD_GUI } from '../studio/rpgHudTemplate';
 import type { GuiElement } from '../engine/gui';
 import { AvatarViewport } from './avatarViewport';
@@ -249,7 +251,7 @@ export interface StudioMountHandle {
   studio: RoadblocksStudioEngine;
   dispose: () => void;
   getDraftPlace: () => PublishedPlaceRecord;
-  setViewMode: (mode: '3d' | 'scripts' | 'tools' | 'sfx' | 'split' | 'gui') => void;
+  setViewMode: (mode: '3d' | 'scripts' | 'tools' | 'sfx' | 'split' | 'gui' | 'anims') => void;
 }
 
 export function mountBloxStudioView(
@@ -264,7 +266,7 @@ export function mountBloxStudioView(
   let maxPlayers = existingPlace?.maxPlayers || 8;
   let tools: number[] = existingPlace?.tools ? [...existingPlace.tools] : [TOOL_SWORD, TOOL_ROCKET];
   let thumbDataUrl = existingPlace?.thumbDataUrl || '';
-  let viewMode: '3d' | 'scripts' | 'tools' | 'sfx' | 'split' | 'gui' = '3d';
+  let viewMode: '3d' | 'scripts' | 'tools' | 'sfx' | 'split' | 'gui' | 'anims' = '3d';
   let customSfxList: CustomSfxAsset[] = existingPlace?.customSfx ? [...existingPlace.customSfx] : [];
   let customToolsList: CustomToolDef[] = existingPlace?.customTools ? existingPlace.customTools.map((t) => ({ ...t })) : [];
   let customGuiList: GuiElement[] = existingPlace?.customGui ? existingPlace.customGui.map((e) => ({ ...e })) : [];
@@ -282,6 +284,7 @@ export function mountBloxStudioView(
               <button data-vmode="scripts" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Scripts</button>
               <button data-vmode="tools" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Tools</button>
               <button data-vmode="gui" type="button" title="UI Editor: draw the in-game GUI" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">UI</button>
+              <button data-vmode="anims" type="button" title="Animation Editor: keyframe avatar animations for scripts" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Anim</button>
               <button data-vmode="sfx" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Audio</button>
               <button data-vmode="split" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Split</button>
             </div>
@@ -440,6 +443,11 @@ export function mountBloxStudioView(
           <div id="st-gui-host" class="min-h-[540px]"></div>
         </section>
 
+        <!-- Animation Editor Pane (keyframe avatar animations) -->
+        <section id="st-anims-pane" class="hidden lg:col-span-12 rbx-panel overflow-hidden lg:overflow-y-auto">
+          <div id="st-anims-host" class="min-h-[540px]"></div>
+        </section>
+
         <!-- Custom Audio / SFX Studio Pane -->
         <section id="st-sfx-pane" class="hidden lg:col-span-12 rbx-panel overflow-hidden lg:overflow-y-auto">
           <div id="st-sfx-host" class="min-h-[540px]"></div>
@@ -551,6 +559,8 @@ export function mountBloxStudioView(
   const toolsHost = container.querySelector('#st-tools-host') as HTMLElement;
   const paneGui = container.querySelector('#st-gui-pane') as HTMLElement;
   const guiHost = container.querySelector('#st-gui-host') as HTMLElement;
+  const paneAnims = container.querySelector('#st-anims-pane') as HTMLElement;
+  const animsHost = container.querySelector('#st-anims-host') as HTMLElement;
   const sfxHost = container.querySelector('#st-sfx-host') as HTMLElement;
 
   let blockEditor: VisualBlockEditor | null = null;
@@ -928,6 +938,8 @@ export function mountBloxStudioView(
     customGuiList = next;
   });
 
+  const animEditor = new AnimationEditor(animsHost, sanitizeAnimations(existingPlace?.customAnimations), () => {});
+
   const sfxEditor = new CustomSfxEditor(
     sfxHost,
     customSfxList,
@@ -937,9 +949,10 @@ export function mountBloxStudioView(
     cb.onToast
   );
 
-  const setViewMode = (mode: '3d' | 'scripts' | 'tools' | 'sfx' | 'split' | 'gui') => {
+  const setViewMode = (mode: '3d' | 'scripts' | 'tools' | 'sfx' | 'split' | 'gui' | 'anims') => {
     viewMode = mode;
     paneGui.classList.add('hidden');
+    paneAnims.classList.add('hidden');
     container.querySelectorAll<HTMLButtonElement>('[data-vmode]').forEach((b) => {
       const active = b.dataset.vmode === viewMode;
       b.className = `px-2.5 py-1 font-bold cursor-pointer ${b.dataset.vmode !== '3d' ? 'border-l border-[#aeb7c4]' : ''} ${
@@ -990,6 +1003,16 @@ export function mountBloxStudioView(
       paneGui.classList.remove('hidden');
       paneGui.className = 'lg:col-span-12 rbx-panel overflow-hidden lg:overflow-y-auto';
       guiEditor.render();
+    } else if (viewMode === 'anims') {
+      leftPane.classList.add('hidden');
+      pane3d.classList.add('hidden');
+      rightPane.classList.add('hidden');
+      paneScripts.classList.add('hidden');
+      paneTools.classList.add('hidden');
+      paneSfx.classList.add('hidden');
+      paneAnims.classList.remove('hidden');
+      paneAnims.className = 'lg:col-span-12 rbx-panel overflow-hidden lg:overflow-y-auto';
+      animEditor.render();
     } else {
       leftPane.classList.add('hidden');
       rightPane.classList.add('hidden');
@@ -1005,7 +1028,7 @@ export function mountBloxStudioView(
   };
 
   container.querySelectorAll<HTMLButtonElement>('[data-vmode]').forEach((b) => {
-    b.addEventListener('click', () => setViewMode(b.dataset.vmode as '3d' | 'scripts' | 'tools' | 'sfx' | 'split' | 'gui'));
+    b.addEventListener('click', () => setViewMode(b.dataset.vmode as '3d' | 'scripts' | 'tools' | 'sfx' | 'split' | 'gui' | 'anims'));
   });
 
   const readConfig = () => {
@@ -1041,6 +1064,7 @@ export function mountBloxStudioView(
       customSfx: sfxEditor.getAssets(),
       customTools: toolEditor.getTools(),
       customGui: guiEditor.getElements(),
+      customAnimations: animEditor.getAnimations(),
       joints: studio.joints.map((j) => ({ ...j })),
       killPlaneY: studio.killPlaneY,
       persistentWorld,
@@ -1155,6 +1179,7 @@ export function mountBloxStudioView(
       customSfx: draft.customSfx || [],
       customTools: draft.customTools || [],
       customGui: draft.customGui || [],
+      customAnimations: draft.customAnimations || [],
       joints: draft.joints || [],
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -1224,6 +1249,7 @@ export function mountBloxStudioView(
       if (Array.isArray(parsed.customSfx) && parsed.customSfx.length > 0) sfxEditor.setAssets(parsed.customSfx);
       if (Array.isArray(parsed.customTools)) toolEditor.setTools(parsed.customTools);
       if (Array.isArray(parsed.customGui)) guiEditor.setElements(parsed.customGui);
+      if (Array.isArray(parsed.customAnimations)) animEditor.setAnimations(sanitizeAnimations(parsed.customAnimations));
       if (Array.isArray(parsed.joints)) studio.joints = parsed.joints.slice(0, 256);
       if (typeof parsed.killPlaneY === 'number' && Number.isFinite(parsed.killPlaneY)) {
         studio.killPlaneY = Math.max(-256, Math.min(256, parsed.killPlaneY));
@@ -1324,6 +1350,7 @@ export function mountBloxStudioView(
         customSfx: draft.customSfx,
         customTools: draft.customTools,
         customGui: draft.customGui,
+        customAnimations: draft.customAnimations,
         joints: draft.joints,
         killPlaneY: draft.killPlaneY,
         persistentWorld: draft.persistentWorld,

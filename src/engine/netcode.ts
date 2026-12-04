@@ -54,6 +54,7 @@ export {
 import { lerpAngle } from './math';
 import { AVATAR_BYTES, type AvatarConfig, defaultAvatar, packAvatarBytes, unpackAvatarBytes } from './avatar';
 import { GUI_LIMITS, type GuiOp, type GuiResolved } from './gui';
+import { sanitizeLook, type CharLook } from './charLook';
 
 export const PKT_INPUT = 1;
 export const PKT_SNAPSHOT = 2;
@@ -74,6 +75,7 @@ export const PKT_TAG_OP = 16;
 export const PKT_CLICK_BRICK = 17;
 export const PKT_GUI_OP = 18;
 export const PKT_GUI_CLICK = 19;
+export const PKT_CHAR_LOOK = 20;
 
 export const INTERP_DELAY_MS = 100;
 export const MAX_EXTRAP_MS = 150;
@@ -725,6 +727,29 @@ export function decodeGuiOpPacket(buf: Uint8Array): GuiWireMsg | null {
     if (typeof t !== 'string' || !GUI_WIRE_TYPES.has(t)) return null;
     if (t === 'snapshot' && (typeof s !== 'object' || s === null || Array.isArray(s))) return null;
     return msg as GuiWireMsg;
+  } catch {
+    return null;
+  }
+}
+
+// Server -> Client: [kind, slot, JSON(CharLook | null)]. The whole look of one slot, so packets are idempotent.
+export function encodeCharLookPacket(slot: number, look: CharLook | null): Uint8Array<ArrayBuffer> {
+  const body = TEXT_ENC.encode(JSON.stringify(look));
+  const out = new Uint8Array(body.length + 2);
+  out[0] = PKT_CHAR_LOOK;
+  out[1] = slot;
+  out.set(body, 2);
+  return out;
+}
+
+// Never throws; sanitizes the look (wire data is a trust boundary).
+export function decodeCharLookPacket(buf: Uint8Array): { slot: number; look: CharLook | null } | null {
+  try {
+    if (buf.length < 3 || buf[0] !== PKT_CHAR_LOOK || buf[1] >= MAX_PLAYERS) return null;
+    const raw: unknown = JSON.parse(TEXT_DEC_STRICT.decode(buf.subarray(2)));
+    if (raw === null) return { slot: buf[1], look: null };
+    const look = sanitizeLook(raw);
+    return look ? { slot: buf[1], look } : null;
   } catch {
     return null;
   }
@@ -3213,6 +3238,11 @@ export class NetworkManager {
         if (!already) {
           this.broadcastRaw(encodeAvatarPacket(peer.slot, joinAvatar || this.world.getPlayerAvatar(peer.slot), this.world.pNames[peer.slot]));
           this.broadcastRaw(encodeChatPacket(peer.slot, `${name} joined the game!`));
+          // Scripted looks: clear the reused slot, then re-send every look (broadcast: idempotent, and the WS unicast buffer is only 520 B)
+          this.world.setPlayerLook(peer.slot, null);
+          for (let i = 0; i < MAX_PLAYERS; i++) {
+            if (i === peer.slot || (this.world.pConnected[i] && this.world.pLook[i])) this.broadcastRaw(encodeCharLookPacket(i, this.world.pLook[i]));
+          }
           this.cb.onChat(peer.slot, `${name} joined the game!`);
         }
       }
@@ -3445,6 +3475,9 @@ export class NetworkManager {
       const tLen = o < u8.length ? view.getUint8(o++) : 0;
       const text = tLen > 0 ? TEXT_DEC.decode(u8.subarray(o, o + tLen)) : '';
       this.cb.onScriptFx?.(fxKind, a, b, c, d, text);
+    } else if (kind === PKT_CHAR_LOOK) {
+      const m = decodeCharLookPacket(u8);
+      if (m) this.world.setPlayerLook(m.slot, m.look);
     } else if (kind === PKT_GUI_OP) {
       const msg = decodeGuiOpPacket(u8);
       if (msg) this.cb.onGuiOp?.(msg);

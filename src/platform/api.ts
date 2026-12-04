@@ -48,6 +48,7 @@ import {
 } from '../engine/avatar';
 import { store, getOrCreateDefaultPlayerName } from './store';
 import { sanitizeGui, type GuiElement } from '../engine/gui';
+import { sanitizeAnimations, type CustomAnimation } from '../engine/charLook';
 
 export type PlaceGamepassView = PlaceGamepassRecord & { owned: boolean };
 
@@ -906,6 +907,7 @@ export class PlatformClient {
     customSfx?: CustomSfxAsset[];
     customTools?: CustomToolDef[];
     customGui?: GuiElement[];
+    customAnimations?: CustomAnimation[];
     joints?: JointDef[];
     thumbCamera: StudioCameraPose;
     thumbDataUrl: string;
@@ -917,6 +919,8 @@ export class PlatformClient {
     // undefined = not supplied, so the server keeps the stored GUI on republish.
     const cleanGui = payload.customGui === undefined ? undefined : sanitizeGui(payload.customGui);
     const cleanJoints = (payload.joints || []).slice(0, 256);
+    // undefined = not supplied, so the server keeps the stored animations on republish (like customGui).
+    const cleanAnims = payload.customAnimations === undefined ? undefined : sanitizeAnimations(payload.customAnimations);
 
     if (this.isOnlineMode()) {
       if (!this.isOnline() || !this.currentUser) {
@@ -937,6 +941,7 @@ export class PlatformClient {
           customSfx: cleanSfx,
           customTools: cleanCustomTools,
           customGui: cleanGui,
+          customAnimations: cleanAnims,
           joints: cleanJoints,
           killPlaneY: payload.killPlaneY ?? -28,
           persistentWorld: payload.persistentWorld,
@@ -944,7 +949,7 @@ export class PlatformClient {
           thumbDataUrl: payload.thumbDataUrl,
         }),
       });
-      const full: PublishedPlaceRecord = { ...res.place, bricks: cleanBricks, scripts: cleanScripts, customSfx: cleanSfx, customTools: cleanCustomTools, customGui: cleanGui ?? res.place.customGui, joints: cleanJoints };
+      const full: PublishedPlaceRecord = { ...res.place, bricks: cleanBricks, scripts: cleanScripts, customSfx: cleanSfx, customTools: cleanCustomTools, customGui: cleanGui ?? res.place.customGui, customAnimations: cleanAnims ?? res.place.customAnimations, joints: cleanJoints };
       this.fullPlaceCache.set(full.id, full);
       const summary: PublishedPlaceSummary = {
         id: full.id,
@@ -989,6 +994,7 @@ export class PlatformClient {
       customSfx: cleanSfx,
       customTools: cleanCustomTools,
       customGui: cleanGui ?? [],
+      customAnimations: cleanAnims ?? [],
       joints: cleanJoints,
       killPlaneY: payload.killPlaneY ?? -28,
       persistentWorld: payload.persistentWorld ?? false,
@@ -1036,6 +1042,7 @@ export class PlatformClient {
       customSfx: draft.customSfx || [],
       customTools: draft.customTools || [],
       customGui: draft.customGui,
+      customAnimations: draft.customAnimations,
       joints: draft.joints || [],
       killPlaneY: draft.killPlaneY ?? -28,
       persistentWorld: draft.persistentWorld,

@@ -16,7 +16,7 @@
     "build:inline": "node scripts/deploy-neon.mjs --no-deploy",
     "deploy:neon": "node scripts/deploy-neon.mjs",
     "host:pc": "node scripts/host-pc.mjs",
-    "test": "tsx --test src/engine/physics.test.ts src/engine/instanceBuilder.test.ts src/engine/netcode.test.ts src/engine/physicsBackend.test.ts src/studio/sfxSynth.test.ts src/engine/audio/audio.test.ts server/datastore.test.ts src/engine/scriptRuntime.datastore.test.ts server/gameRoom.datastore.test.ts server/multiRoomWorld.test.ts server/gameRoom.gui.test.ts src/ui/gameIcons.test.ts src/engine/gui.test.ts src/engine/scriptRuntime.gui.test.ts src/ui/gameGuiLayer.test.ts src/studio/studio.test.ts src/platform/obbyCorridor.test.ts src/platform/officialPlaces.test.ts"
+    "test": "tsx --test src/engine/physics.test.ts src/engine/instanceBuilder.test.ts src/engine/netcode.test.ts src/engine/physicsBackend.test.ts src/studio/sfxSynth.test.ts src/engine/audio/audio.test.ts server/datastore.test.ts src/engine/scriptRuntime.datastore.test.ts server/gameRoom.datastore.test.ts server/multiRoomWorld.test.ts server/gameRoom.gui.test.ts src/ui/gameIcons.test.ts src/engine/gui.test.ts src/engine/scriptRuntime.gui.test.ts src/ui/gameGuiLayer.test.ts src/studio/studio.test.ts src/platform/obbyCorridor.test.ts src/platform/officialPlaces.test.ts src/engine/charLook.test.ts"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.21.0",

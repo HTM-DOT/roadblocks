@@ -8,6 +8,7 @@
 import { mat4FromPosEulerScale, mat4FromPosQuatScale, clamp } from './math';
 import { BRICK_COLOR } from './colors';
 import { AVATAR_BYTES, getBrickRGB } from './avatar';
+import { ANIM_CH_COUNT, MAX_ACCESSORY_BRICKS, findAnimation, sampleAnimation, type CharAccessory, type CharPart, type CharLook, type CustomAnimation } from './charLook';
 import type { CustomToolDef } from '../../server/types';
 import {
   WorldState,
@@ -77,6 +78,9 @@ export const MAX_PROP_INST = 4096;
 export const MAX_STATIC_SPHERE_INST = MAX_SPHERE_INST - 256;
 export const MAX_STATIC_PROP_INST = MAX_PROP_INST - 512;
 export const MAX_POINT_LIGHTS = 16;
+// Accessories leave headroom so hats, projectiles and particles pushed later are never starved
+const ACC_SPHERE_CAP = MAX_SPHERE_INST - 128;
+const ACC_PROP_CAP = MAX_PROP_INST - 128;
 
 // Klautthe accessory palette (RGB 0..1), module-level so hats allocate no color arrays per frame.
 type RGB = readonly [number, number, number];
@@ -881,19 +885,112 @@ export class RenderBatches {
   private tfT = 0; private tfCt = 1; private tfSt = 0;
   private tfYaw = 0; private tfCy = 1; private tfSy = 0;
 
+  // Limb frame left by the last pushR6Limb: center + R = Ry(yaw)·Rx(a)·Rz(r) local Y axis (accessories, tool hand).
+  private limbCx = 0; private limbCy = 0; private limbCz = 0;
+  private limbYx = 0; private limbYy = 1; private limbYz = 0;
+  private readonly animPose = new Float32Array(ANIM_CH_COUNT);
+  private readonly lookAnimSrc: (CharLook | null)[] = new Array(MAX_PLAYERS).fill(null);
+  private readonly lookAnimRef: (CustomAnimation | null)[] = new Array(MAX_PLAYERS).fill(null);
+  private lookAnimList: readonly CustomAnimation[] | null = null;
+  // Accessory frame quaternion (fq*) and composed output (oq*)
+  private fqx = 0; private fqy = 0; private fqz = 0; private fqw = 1;
+
   /** Sets the tool frame: origin at the fist, R = Ry(yaw)·Rx(t). */
-  /** One R6 limb hinged at pivotY (shared by NPCs; flash whitens the color). */
+  /** One R6 limb hinged at pivotY, pitch a, roll r, body scale sxz/sy (flash whitens the color). */
   private pushR6Limb(
     px: number, py: number, pz: number, yaw: number, cy: number, sn: number,
     lx: number, pivotY: number, half: number, len: number, a: number,
-    c: readonly [number, number, number], fl: number
+    c: readonly [number, number, number], fl: number, r = 0, sxz = 1, sy = 1
   ): void {
-    const offY = -half * Math.cos(a);
-    const offZ = -half * Math.sin(a);
+    const ca = Math.cos(a), sa = Math.sin(a), cr = Math.cos(r), sr = Math.sin(r);
+    // Column 1 of mat4FromPosEulerScale(rx=a, ry=yaw, rz=r): the limb's local +Y in world space
+    const yx = -cy * sr + sn * sa * cr, yy = ca * cr, yz = sn * sr + cy * sa * cr;
+    this.limbYx = yx; this.limbYy = yy; this.limbYz = yz;
+    this.limbCx = px + (lx * cy - half * yx) * sxz;
+    this.limbCy = py + (pivotY - half * yy) * sy;
+    this.limbCz = pz + (-lx * sn - half * yz) * sxz;
     this.pushBrick(
-      true, px + lx * cy + offZ * sn, py + pivotY + offY, pz - lx * sn + offZ * cy, a, yaw, 0, 0.98, len, 0.98,
+      true, this.limbCx, this.limbCy, this.limbCz, a, yaw, r, 0.98 * sxz, len * sy, 0.98 * sxz,
       c[0] + (1 - c[0]) * fl, c[1] + (1 - c[1]) * fl, c[2] + (1 - c[2]) * fl, 1.0, MAT_SMOOTH
     );
+  }
+
+  /** Frame quaternion for Euler Ry(yaw)·Rx(pitch)·Rz(roll) (same convention as mat4FromPosEulerScale). */
+  private setFrameQuat(yaw: number, pitch: number, roll: number): void {
+    const hy = yaw * 0.5, hx = pitch * 0.5, hz = roll * 0.5;
+    const ys = Math.sin(hy), yc = Math.cos(hy), xs = Math.sin(hx), xc = Math.cos(hx), zs = Math.sin(hz), zc = Math.cos(hz);
+    // qy·qx
+    const ax = yc * xs, ay = ys * xc, az = -ys * xs, aw = yc * xc;
+    // (qy·qx)·qz
+    this.fqx = ax * zc + ay * zs;
+    this.fqy = ay * zc - ax * zs;
+    this.fqz = aw * zs + az * zc;
+    this.fqw = aw * zc - az * zs;
+  }
+
+  /** Draws every accessory attached to one body part, in that part's frame Ry(yaw)·Rx(pitch)·Rz(roll). */
+  private pushPartAccessories(
+    world: WorldState, acc: readonly CharAccessory[], part: CharPart,
+    ox: number, oy: number, oz: number, yaw: number, pitch: number, roll: number, sxz: number, sy: number
+  ): void {
+    let framed = false;
+    for (let k = 0; k < acc.length; k++) {
+      if (acc[k].part !== part) continue;
+      if (!framed) { this.setFrameQuat(yaw, pitch, roll); framed = true; }
+      this.pushAccessory(world, acc[k], ox, oy, oz, sxz, sy);
+    }
+  }
+
+  /**
+   * Draws the place bricks tagged acc.tag on a body part frame (origin ox/oy/oz, rotation fq*), anchored at the
+   * tagged bricks' bounds center plus the accessory offset, scaled by the body scale. No allocation.
+   */
+  private pushAccessory(world: WorldState, acc: CharAccessory, ox: number, oy: number, oz: number, sxz: number, sy: number): void {
+    const list = world.getBricksByTag(acc.tag);
+    const n = list.length < MAX_ACCESSORY_BRICKS ? list.length : MAX_ACCESSORY_BRICKS;
+    if (n === 0) return;
+    let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    for (let k = 0; k < n; k++) {
+      const b = list[k];
+      const x = world.bPosX[b], y = world.bPosY[b], z = world.bPosZ[b];
+      const hx = world.bHalfX[b], hy = world.bHalfY[b], hz = world.bHalfZ[b];
+      if (x - hx < minX) minX = x - hx; if (x + hx > maxX) maxX = x + hx;
+      if (y - hy < minY) minY = y - hy; if (y + hy > maxY) maxY = y + hy;
+      if (z - hz < minZ) minZ = z - hz; if (z + hz > maxZ) maxZ = z + hz;
+    }
+    const ax = (minX + maxX) * 0.5, ay = (minY + maxY) * 0.5, az = (minZ + maxZ) * 0.5;
+    const qx = this.fqx, qy = this.fqy, qz = this.fqz, qw = this.fqw;
+    for (let k = 0; k < n; k++) {
+      const b = list[k];
+      // Local offset in the part frame (+x right, +y up, +z forward), scaled with the body
+      const lx = (world.bPosX[b] - ax + acc.x) * sxz, ly = (world.bPosY[b] - ay + acc.y) * sy, lz = (world.bPosZ[b] - az + acc.z) * sxz;
+      // v' = v + 2w(q×v) + 2q×(q×v)
+      const tx = 2 * (qy * lz - qz * ly), ty = 2 * (qz * lx - qx * lz), tz = 2 * (qx * ly - qy * lx);
+      const wx = ox + lx + qw * tx + (qy * tz - qz * ty);
+      const wy = oy + ly + qw * ty + (qz * tx - qx * tz);
+      const wz = oz + lz + qw * tz + (qx * ty - qy * tx);
+      // Brick orientation: its quaternion, else its 90° Y steps
+      const bo = b * 4;
+      let bx = world.bQuat[bo], by = world.bQuat[bo + 1], bz = world.bQuat[bo + 2], bw = world.bQuat[bo + 3];
+      if (bx === 0 && by === 0 && bz === 0 && bw === 0) {
+        const h = (world.bRotY[b] & 3) * (Math.PI / 4);
+        by = Math.sin(h); bw = Math.cos(h);
+      }
+      // frame · brick
+      const rx = qw * bx + qx * bw + qy * bz - qz * by;
+      const ry = qw * by - qx * bz + qy * bw + qz * bx;
+      const rz = qw * bz + qx * by - qy * bx + qz * bw;
+      const rw = qw * bw - qx * bx - qy * by - qz * bz;
+      const sx = world.bHalfX[b] * 2 * sxz, sY = world.bHalfY[b] * 2 * sy, sz = world.bHalfZ[b] * 2 * sxz;
+      const a = world.bAlpha[b];
+      const shape = world.bShape[b];
+      const cr = world.bColR[b], cg = world.bColG[b], cb = world.bColB[b], mat = world.bMat[b];
+      if (shape === SHAPE_SPHERE) this.pushPropQuat(PROP_SPHERE, wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat, ACC_SPHERE_CAP);
+      else if (shape === SHAPE_CYLINDER) this.pushPropQuat(PROP_CYL, wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat, ACC_PROP_CAP);
+      else if (shape === SHAPE_CORNER_WEDGE) this.pushPropQuat(PROP_CORNER_WEDGE, wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat, ACC_PROP_CAP);
+      else if (shape === SHAPE_WEDGE) this.pushWedgeQuat(a >= 0.99, wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat);
+      else this.pushBrickQuat(wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat, a >= 0.99);
+    }
   }
 
   private beginTool(x: number, y: number, z: number, t: number, yaw: number): void {
@@ -2733,26 +2830,45 @@ export class RenderBatches {
       if (i === hideLocalSlot) continue;
 
       const ao = i * AVATAR_BYTES;
-      const headRGB = getBrickRGB(world.pAvatar[ao + 0]);
-      const torsoRGB = getBrickRGB(world.pAvatar[ao + 1]);
-      const leftArmRGB = getBrickRGB(world.pAvatar[ao + 2]);
-      const rightArmRGB = getBrickRGB(world.pAvatar[ao + 3]);
-      const leftLegRGB = getBrickRGB(world.pAvatar[ao + 4]);
-      const rightLegRGB = getBrickRGB(world.pAvatar[ao + 5]);
+      // Place-scripted look overrides (colors, scale, hidden items, animation, accessories); null = own avatar
+      const look = world.pLook[i];
+      const lc = look ? look.colors : null;
+      const headRGB = getBrickRGB(lc && lc[0] >= 0 ? lc[0] : world.pAvatar[ao + 0]);
+      const torsoRGB = getBrickRGB(lc && lc[1] >= 0 ? lc[1] : world.pAvatar[ao + 1]);
+      const leftArmRGB = getBrickRGB(lc && lc[2] >= 0 ? lc[2] : world.pAvatar[ao + 2]);
+      const rightArmRGB = getBrickRGB(lc && lc[3] >= 0 ? lc[3] : world.pAvatar[ao + 3]);
+      const leftLegRGB = getBrickRGB(lc && lc[4] >= 0 ? lc[4] : world.pAvatar[ao + 4]);
+      const rightLegRGB = getBrickRGB(lc && lc[5] >= 0 ? lc[5] : world.pAvatar[ao + 5]);
       const faceStyle = world.pAvatar[ao + 6];
-      const hatId = world.pAvatar[ao + 7];
-      const tshirtId = world.pHasCustomTShirt[i] ? 0 : world.pAvatar[ao + 8];
+      const hatId = look && look.hideHat ? 0 : world.pAvatar[ao + 7];
+      const showCustomShirt = world.pHasCustomTShirt[i] && !(look && look.hideShirt);
+      const tshirtId = world.pHasCustomTShirt[i] || (look && look.hideShirt) ? 0 : world.pAvatar[ao + 8];
 
       const px = world.pPosX[i];
-      const py = world.pPosY[i];
+      const pyBase = world.pPosY[i];
       const pz = world.pPosZ[i];
       const yaw = world.pYaw[i];
-      const sy = world.pSquashY[i];
-      const sxz = 1 / Math.sqrt(Math.max(0.6, sy));
+      const sy = world.pSquashY[i] * (look ? look.h : 1);
+      const sxz = (1 / Math.sqrt(Math.max(0.6, world.pSquashY[i]))) * (look ? look.w : 1);
+      let animOn = false;
+      if (look && look.anim) {
+        // Resolve the name only when the look or the animation list changes (findAnimation lowercases strings)
+        if (this.lookAnimSrc[i] !== look || this.lookAnimList !== world.customAnims) {
+          if (this.lookAnimList !== world.customAnims) this.lookAnimSrc.fill(null);
+          this.lookAnimList = world.customAnims;
+          this.lookAnimSrc[i] = look;
+          this.lookAnimRef[i] = findAnimation(world.customAnims, look.anim);
+        }
+        const anim = this.lookAnimRef[i];
+        if (anim) animOn = sampleAnimation(anim, world.simTime - world.pLookAnimStart[i], this.animPose);
+      }
+      const pose = this.animPose;
+      const py = animOn ? pyBase + pose[10] * sy : pyBase; // pose[10] = rootY
+      const cullK = look && look.acc.length > 0 ? 3 : 1; // accessories can reach past the body box
       if (
         hasFrustum &&
-        !this.aabbInFrustumFast(px, py + 3.5 * sy, pz, 4.0 * sxz, 4.5 * sy, 4.0 * sxz, this.frustumPlanes) &&
-        !(hasShadowFrustum && this.aabbInFrustumFast(px, py + 3.5 * sy, pz, 4.0 * sxz, 4.5 * sy, 4.0 * sxz, this.shadowFrustumPlanes))
+        !this.aabbInFrustumFast(px, py + 3.5 * sy, pz, 4.0 * sxz * cullK, 4.5 * sy * cullK, 4.0 * sxz * cullK, this.frustumPlanes) &&
+        !(hasShadowFrustum && this.aabbInFrustumFast(px, py + 3.5 * sy, pz, 4.0 * sxz * cullK, 4.5 * sy * cullK, 4.0 * sxz * cullK, this.shadowFrustumPlanes))
       ) {
         this.lastCulledCount++;
         continue;
@@ -2793,6 +2909,17 @@ export class RenderBatches {
         }
       }
 
+      // Custom animation replaces the procedural pose (ANIM_CHANNELS order; swing + = forward, raise + = outward)
+      let lLegA = legSwing, rLegA = -legSwing, lArmR = 0, rArmR = 0, lLegR = 0, rLegR = 0, headPitch = 0, headYaw = 0;
+      if (animOn) {
+        const D = Math.PI / 180;
+        headPitch = pose[0] * D; headYaw = pose[1] * D;
+        leftArmRot = -pose[2] * D; lArmR = -pose[3] * D;
+        rightArmRot = -pose[4] * D; rArmR = pose[5] * D;
+        lLegA = -pose[6] * D; lLegR = -pose[7] * D;
+        rLegA = -pose[8] * D; rLegR = pose[9] * D;
+      }
+
       // Torso
       const torsoY = py + 3.0 * sy;
       this.pushBrick(
@@ -2809,7 +2936,7 @@ export class RenderBatches {
       );
 
       // Custom 16x16 Pixel-Art T-Shirt on front chest
-      if (world.pHasCustomTShirt[i]) {
+      if (showCustomShirt) {
         this.pushCustomTShirt(world.pCustomTShirt, i * 256, px, torsoY, pz, yaw, cy, siny, sxz, sy);
       }
 
@@ -2820,106 +2947,58 @@ export class RenderBatches {
       const hb = headRGB[2] + (1.0 - headRGB[2]) * flash;
       this.pushHead(
         px, headY, pz,
-        0, yaw, 0,
+        headPitch, yaw + headYaw, 0,
         1.18 * sxz, 1.18 * sy, 1.18 * sxz,
         hr, hg, hb,
         faceStyle, flash
       );
 
-      // Procedural Hat / Accessory
+      // Procedural Hat / Accessory (follows head yaw only: pushHat's frame has no pitch)
       if (hatId > 0) {
         const hs = this.headRGBScratch;
         hs[0] = hr; hs[1] = hg; hs[2] = hb;
-        this.pushHat(hatId, px, headY, pz, yaw, cy, siny, sxz, sy, world.simTime, hs);
+        const hyaw = yaw + headYaw;
+        this.pushHat(hatId, px, headY, pz, hyaw, headYaw === 0 ? cy : Math.cos(hyaw), headYaw === 0 ? siny : Math.sin(hyaw), sxz, sy, world.simTime, hs);
       }
 
-      // Left Leg
-      {
-        const a = legSwing;
-        const offY = -1.0 * Math.cos(a);
-        const offZ = -1.0 * Math.sin(a);
-        this.pushBrick(
-          true,
-          px + (-0.50 * cy + offZ * siny) * sxz, py + (2.0 + offY) * sy, pz + (0.50 * siny + offZ * cy) * sxz,
-          a, yaw, 0, 0.98 * sxz, 2.0 * sy, 0.98 * sxz,
-          leftLegRGB[0] + (1.0 - leftLegRGB[0]) * flash,
-          leftLegRGB[1] + (1.0 - leftLegRGB[1]) * flash,
-          leftLegRGB[2] + (1.0 - leftLegRGB[2]) * flash,
-          1.0, MAT_SMOOTH
-        );
+      // Accessories on the head (head yaw + pitch) and torso
+      if (look && look.acc.length > 0) {
+        this.pushPartAccessories(world, look.acc, 'head', px, headY, pz, yaw + headYaw, headPitch, 0, sxz, sy);
+        this.pushPartAccessories(world, look.acc, 'torso', px, torsoY, pz, yaw, 0, 0, sxz, sy);
       }
 
-      // Right Leg
-      {
-        const a = -legSwing;
-        const offY = -1.0 * Math.cos(a);
-        const offZ = -1.0 * Math.sin(a);
-        this.pushBrick(
-          true,
-          px + (0.50 * cy + offZ * siny) * sxz, py + (2.0 + offY) * sy, pz + (-0.50 * siny + offZ * cy) * sxz,
-          a, yaw, 0, 0.98 * sxz, 2.0 * sy, 0.98 * sxz,
-          rightLegRGB[0] + (1.0 - rightLegRGB[0]) * flash,
-          rightLegRGB[1] + (1.0 - rightLegRGB[1]) * flash,
-          rightLegRGB[2] + (1.0 - rightLegRGB[2]) * flash,
-          1.0, MAT_SMOOTH
-        );
-      }
+      // Limbs (pitch + roll, body scale); limb accessories ride each limb's frame
+      this.pushR6Limb(px, py, pz, yaw, cy, siny, -0.5, 2.0, 1.0, 2.0, lLegA, leftLegRGB, flash, lLegR, sxz, sy);
+      if (look) this.pushPartAccessories(world, look.acc, 'leftLeg', this.limbCx, this.limbCy, this.limbCz, yaw, lLegA, lLegR, sxz, sy);
+      this.pushR6Limb(px, py, pz, yaw, cy, siny, 0.5, 2.0, 1.0, 2.0, rLegA, rightLegRGB, flash, rLegR, sxz, sy);
+      if (look) this.pushPartAccessories(world, look.acc, 'rightLeg', this.limbCx, this.limbCy, this.limbCz, yaw, rLegA, rLegR, sxz, sy);
+      this.pushR6Limb(px, py, pz, yaw, cy, siny, -1.5, 3.85, 0.92, 1.96, leftArmRot, leftArmRGB, flash, lArmR, sxz, sy);
+      if (look) this.pushPartAccessories(world, look.acc, 'leftArm', this.limbCx, this.limbCy, this.limbCz, yaw, leftArmRot, lArmR, sxz, sy);
+      this.pushR6Limb(px, py, pz, yaw, cy, siny, 1.5, 3.85, 0.92, 1.96, rightArmRot, rightArmRGB, flash, rArmR, sxz, sy);
 
-      // Left Arm
-      {
-        const a = leftArmRot;
-        const offY = -0.92 * Math.cos(a);
-        const offZ = -0.92 * Math.sin(a);
-        this.pushBrick(
-          true,
-          px + (-1.50 * cy + offZ * siny) * sxz, py + (3.85 + offY) * sy, pz + (1.50 * siny + offZ * cy) * sxz,
-          a, yaw, 0, 0.98 * sxz, 1.96 * sy, 0.98 * sxz,
-          leftArmRGB[0] + (1.0 - leftArmRGB[0]) * flash,
-          leftArmRGB[1] + (1.0 - leftArmRGB[1]) * flash,
-          leftArmRGB[2] + (1.0 - leftArmRGB[2]) * flash,
-          1.0, MAT_SMOOTH
-        );
-      }
+      // Equipped tool at the right fist (pivot - 1.82 along the arm = center - 0.90); tool follows arm pitch, not roll
+      if (tool !== 0) {
+        const hx = this.limbCx - 0.90 * this.limbYx * sxz;
+        const hy = this.limbCy - 0.90 * this.limbYy * sy;
+        const hz = this.limbCz - 0.90 * this.limbYz * sxz;
 
-      // Right Arm + Equipped Tool
-      {
-        const a = rightArmRot;
-        const offY = -0.92 * Math.cos(a);
-        const offZ = -0.92 * Math.sin(a);
-        this.pushBrick(
-          true,
-          px + (1.50 * cy + offZ * siny) * sxz, py + (3.85 + offY) * sy, pz + (-1.50 * siny + offZ * cy) * sxz,
-          a, yaw, 0, 0.98 * sxz, 1.96 * sy, 0.98 * sxz,
-          rightArmRGB[0] + (1.0 - rightArmRGB[0]) * flash,
-          rightArmRGB[1] + (1.0 - rightArmRGB[1]) * flash,
-          rightArmRGB[2] + (1.0 - rightArmRGB[2]) * flash,
-          1.0, MAT_SMOOTH
-        );
-
-        if (tool !== 0) {
-          const handY = -1.82 * Math.cos(a);
-          const handZ = -1.82 * Math.sin(a);
-          const hx = px + (1.50 * cy + handZ * siny) * sxz;
-          const hy = py + (3.85 + handY) * sy;
-          const hz = pz + (-1.50 * siny + handZ * cy) * sxz;
-
-          // Tool frame = the fist, rotated with the arm: +y up, +z forward when the arm points forward.
-          this.beginTool(hx, hy, hz, a + Math.PI * 0.5, yaw);
-          if (tool === TOOL_SWORD) this.pushToolSword(world.pLungeTimer[i] > 0);
-          else if (tool === TOOL_ROCKET) this.pushToolRocket();
-          else if (tool === TOOL_SLINGSHOT) this.pushToolSlingshot();
-          else if (tool === TOOL_BOMB) this.pushToolBomb(world.simTime);
-          else if (tool === TOOL_SNOWBALL) this.pushToolSnowball();
-          else if (tool >= TOOL_CUSTOM_BASE) {
-            const cdef = world.getCustomToolDef(tool);
-            if (cdef) this.pushCustomTool(cdef, world.pLungeTimer[i] > 0, world.simTime);
-          }
+        // Tool frame = the fist, rotated with the arm: +y up, +z forward when the arm points forward.
+        this.beginTool(hx, hy, hz, rightArmRot + Math.PI * 0.5, yaw);
+        if (tool === TOOL_SWORD) this.pushToolSword(world.pLungeTimer[i] > 0);
+        else if (tool === TOOL_ROCKET) this.pushToolRocket();
+        else if (tool === TOOL_SLINGSHOT) this.pushToolSlingshot();
+        else if (tool === TOOL_BOMB) this.pushToolBomb(world.simTime);
+        else if (tool === TOOL_SNOWBALL) this.pushToolSnowball();
+        else if (tool >= TOOL_CUSTOM_BASE) {
+          const cdef = world.getCustomToolDef(tool);
+          if (cdef) this.pushCustomTool(cdef, world.pLungeTimer[i] > 0, world.simTime);
         }
       }
+      if (look) this.pushPartAccessories(world, look.acc, 'rightArm', this.limbCx, this.limbCy, this.limbCz, yaw, rightArmRot, rArmR, sxz, sy);
 
       // Soft contact shadow disc
       if (world.pGrounded[i]) {
-        this.pushBrick(false, px, py + 0.04, pz, 0, yaw, 0, 2.1, 0.04, 1.6, 0.04, 0.06, 0.10, 0.32, MAT_SMOOTH);
+        this.pushBrick(false, px, pyBase + 0.04, pz, 0, yaw, 0, 2.1, 0.04, 1.6, 0.04, 0.06, 0.10, 0.32, MAT_SMOOTH);
       }
     }
 

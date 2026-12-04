@@ -4,6 +4,7 @@
 
 import type { AvatarConfig } from '../src/engine/avatar';
 import type { GuiElement } from '../src/engine/gui';
+import type { CustomAnimation } from '../src/engine/charLook';
 import type { SoundPatch } from '../src/engine/audio/patch';
 import type { DailyQuestState } from '../src/platform/quests';
 import type { PlaceGenre, PlaceId } from '../src/platform/places';
@@ -186,6 +187,7 @@ export interface OfficialPlaceJson {
   customSfx: CustomSfxAsset[];
   customTools: CustomToolDef[];
   customGui: GuiElement[];
+  customAnimations?: CustomAnimation[];
   joints: JointDef[];
   thumbCamera: StudioCameraPose;
   cameraPoses: [StudioCameraPose, StudioCameraPose, StudioCameraPose];
@@ -209,6 +211,7 @@ export interface PublishedPlaceRecord {
   customSfx?: CustomSfxAsset[];
   customTools?: CustomToolDef[];
   customGui?: GuiElement[];
+  customAnimations?: CustomAnimation[];
   joints?: JointDef[];
   killPlaneY?: number;
   copyLocked?: boolean; // default true: prevents other users from opening/copying in Studio or viewing server scripts

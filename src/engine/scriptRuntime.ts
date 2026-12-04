@@ -72,7 +72,8 @@ import {
   DISASTER_PHASE_RECAP,
   type SimCallbacks,
 } from './physics';
-import { getBrickRGB } from './avatar';
+import { getBrickRGB, BRICK_PALETTE } from './avatar';
+import { defaultLook, MAX_ACCESSORIES, type CharLook, type CharPart } from './charLook';
 import { GUI_ALL, GUI_LIMITS, type GuiOp } from './gui';
 
 const MAX_OPS_PER_THREAD_TICK = 500;
@@ -133,6 +134,7 @@ export interface ScriptRuntimeHooks {
   onResetMap?: () => void;
   onPortalPlace?: (playerSlot: number, placeId: string) => void;
   onAwardBadge?: (playerSlot: number, badgeId: string) => void;
+  onCharLook?: (playerSlot: number) => void; // world.pLook[slot] changed; hosts replicate it
 }
 
 export type ScriptRuntimeMode = 'solo' | 'server' | 'client';
@@ -151,7 +153,18 @@ const SERVER_ONLY_OPS = new Set<string>([
   'gp_owns_pass',
   'w_reset_map', 'p_portal_place', 'w_disaster_config', 'w_combat_rules', 'p_award_badge',
   'gui_visible', 'gui_grid_add', 'gui_grid_remove', 'gui_grid_clear',
+  'p_play_anim', 'p_stop_anim', 'p_body_color', 'p_body_scale', 'p_add_accessory', 'p_clear_accessories',
+  'p_avatar_item', 'p_reset_character',
 ]);
+
+// Body part select -> CharLook.colors indices (head, torso, leftArm, rightArm, leftLeg, rightLeg).
+const BODY_PART_MAP: Record<string, readonly number[]> = {
+  Head: [0], Torso: [1], 'Left Arm': [2], 'Right Arm': [3], 'Left Leg': [4], 'Right Leg': [5],
+  Shirt: [1, 2, 3], Pants: [4, 5], All: [0, 1, 2, 3, 4, 5],
+};
+const ACC_PART_MAP: Record<string, CharPart> = {
+  Head: 'head', Torso: 'torso', 'Left Arm': 'leftArm', 'Right Arm': 'rightArm', 'Left Leg': 'leftLeg', 'Right Leg': 'rightLeg',
+};
 
 const CANONICAL_DECIMAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
 
@@ -231,6 +244,7 @@ export class BlockScriptRuntime {
   private freeTempBrickSlots: number[] = [];
   private tixAwardedThisRound = 0;
   private lastClickedTag = '';
+  private charDirty = 0; // bitmask of slots whose look changed this tick
   private lastEventData = '';
   private curThreadOps = 0;
   private curGlobalOps = 0;
@@ -484,6 +498,50 @@ export class BlockScriptRuntime {
     this.hooks.onGuiOp?.(target, op);
   }
 
+  private applyCharOp(node: BlockNode, l: CharLook, world: WorldState, th: ScriptThread): void {
+    switch (node.op) {
+      case 'p_play_anim':
+        l.anim = this.evalStr(node, 'name', world, th).trim().slice(0, 32);
+        l.animSeq = (l.animSeq + 1) % 1e9;
+        return;
+      case 'p_stop_anim':
+        l.anim = '';
+        return;
+      case 'p_body_color': {
+        const idx = Math.floor(Number(node.fields.colorIdx));
+        if (!(idx >= 0 && idx < BRICK_PALETTE.length)) return;
+        for (const p of BODY_PART_MAP[String(node.fields.part)] ?? []) l.colors[p] = idx;
+        return;
+      }
+      case 'p_body_scale': {
+        const c = (v: number) => (Number.isFinite(v) ? Math.max(0.5, Math.min(2, v)) : 1);
+        l.w = c(this.evalNum(node, 'w', world, th));
+        l.h = c(this.evalNum(node, 'h', world, th));
+        return;
+      }
+      case 'p_add_accessory': {
+        const tag = this.evalStr(node, 'tag', world, th).trim().slice(0, 32);
+        if (!tag || l.acc.length >= MAX_ACCESSORIES) return;
+        const c = (v: number) => (Number.isFinite(v) ? Math.max(-20, Math.min(20, v)) : 0);
+        l.acc.push({
+          tag,
+          part: ACC_PART_MAP[String(node.fields.part)] ?? 'head',
+          x: c(this.evalNum(node, 'x', world, th)), y: c(this.evalNum(node, 'y', world, th)), z: c(this.evalNum(node, 'z', world, th)),
+        });
+        return;
+      }
+      case 'p_clear_accessories':
+        l.acc.length = 0;
+        return;
+      case 'p_avatar_item': {
+        const hide = String(node.fields.mode) === 'Hide';
+        if (String(node.fields.item) === 'Shirt') l.hideShirt = hide;
+        else l.hideHat = hide;
+        return;
+      }
+    }
+  }
+
   private guiName(node: BlockNode, field: string): string {
     return String(node.fields[field] || '').trim().slice(0, GUI_LIMITS.maxName);
   }
@@ -614,6 +672,13 @@ export class BlockScriptRuntime {
       }
     }
     this.threads.length = writeIdx;
+
+    // One look broadcast per changed slot per tick (a looping script must not flood the network)
+    if (this.charDirty !== 0) {
+      const dirty = this.charDirty;
+      this.charDirty = 0;
+      for (let s = 0; s < MAX_PLAYERS; s++) if (dirty & (1 << s)) this.hooks.onCharLook?.(s);
+    }
   }
 
   private getTeamSpawnBricks(world: WorldState): number[] {
@@ -1489,6 +1554,22 @@ export class BlockScriptRuntime {
         if (badgeId && !th.noPlayer && th.playerSlot >= 0) {
           this.hooks.onAwardBadge?.(th.playerSlot, badgeId);
         }
+        return;
+      }
+
+      // Character look (runtime only, replicated by the host via onCharLook)
+      case 'p_play_anim': case 'p_stop_anim': case 'p_body_color': case 'p_body_scale':
+      case 'p_add_accessory': case 'p_clear_accessories': case 'p_avatar_item': case 'p_reset_character': {
+        if (th.noPlayer || th.playerSlot < 0) return;
+        if (node.op === 'p_reset_character') {
+          world.setPlayerLook(s, null);
+        } else {
+          const cur = world.pLook[s];
+          const l: CharLook = cur ? { ...cur, colors: cur.colors.slice(), acc: cur.acc.slice() } : defaultLook();
+          this.applyCharOp(node, l, world, th);
+          world.setPlayerLook(s, l);
+        }
+        this.charDirty |= 1 << s;
         return;
       }
 

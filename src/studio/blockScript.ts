@@ -53,6 +53,8 @@ const SOUNDS_OPT = ['Jump', 'Bounce', 'Slash', 'Lunge', 'Rocket', 'Explosion', '
 const ATMOSPHERE_OPT = ['day', 'sunset', 'night', 'storm', 'blizzard', 'volcano', 'sandstorm', 'acid', 'auto'];
 const DISASTERS_OPT = ['None', 'Meteor Shower', 'Rising Acid', 'Tornado', 'Earthquake', 'Tsunami', 'Blizzard', 'Volcanic Eruption', 'Thunderstorm', 'Sandstorm', 'Inferno'];
 const TEAMS_OPT = ['Red', 'Blue', 'Yellow', 'Green'];
+const ACC_PARTS_OPT = ['Head', 'Torso', 'Left Arm', 'Right Arm', 'Left Leg', 'Right Leg'];
+const BODY_PARTS_OPT = [...ACC_PARTS_OPT, 'Shirt', 'Pants', 'All'];
 const BOOL_OPT = ['True', 'False'];
 const MAT_OPT = ['Studded', 'Smooth', 'Neon', 'Truss', 'Spawn', 'Inlet', 'Weld', 'Glue', 'Universal'];
 const AXIS_OPT = ['X', 'Y', 'Z'];
@@ -138,6 +140,15 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 'p_eliminate',        category: 'player', shape: 'stack', label: 'Eliminate Player', fields: [] },
   { op: 'p_portal_place',     category: 'player', shape: 'stack', label: 'Portal Player To Place', fields: [{ name: 'place', label: 'placeId', kind: 'text', default: 'crossroads', socket: true }] },
   { op: 'p_award_badge',      category: 'player', shape: 'stack', label: 'Award Badge', fields: [{ name: 'badge', label: 'badgeId', kind: 'text', default: 'obby_nodeath', socket: true }] },
+  // Character look: runtime-only overrides of the player's character (never their saved avatar)
+  { op: 'p_play_anim',        category: 'player', shape: 'stack', label: 'Play Animation', fields: [{ name: 'name', label: 'name', kind: 'text', default: 'Wave', socket: true }] },
+  { op: 'p_stop_anim',        category: 'player', shape: 'stack', label: 'Stop Animation', fields: [] },
+  { op: 'p_body_color',       category: 'player', shape: 'stack', label: 'Set Body Color', fields: [{ name: 'part', kind: 'select', default: 'Shirt', options: BODY_PARTS_OPT }, { name: 'colorIdx', kind: 'color', default: 3 }] },
+  { op: 'p_body_scale',       category: 'player', shape: 'stack', label: 'Set Body Scale', fields: [{ name: 'w', label: 'width', kind: 'number', default: 1, socket: true }, { name: 'h', label: 'height', kind: 'number', default: 1.5, socket: true }] },
+  { op: 'p_add_accessory',    category: 'player', shape: 'stack', label: 'Attach Brick Accessory', fields: [{ name: 'tag', kind: 'text', default: 'crown', socket: true }, { name: 'part', kind: 'select', default: 'Head', options: ACC_PARTS_OPT }, { name: 'x', label: 'X', kind: 'number', default: 0 }, { name: 'y', label: 'Y', kind: 'number', default: 1.4 }, { name: 'z', label: 'Z', kind: 'number', default: 0 }] },
+  { op: 'p_clear_accessories', category: 'player', shape: 'stack', label: 'Clear Brick Accessories', fields: [] },
+  { op: 'p_avatar_item',      category: 'player', shape: 'stack', label: 'Avatar Item', fields: [{ name: 'item', kind: 'select', default: 'Hat', options: ['Hat', 'Shirt'] }, { name: 'mode', kind: 'select', default: 'Hide', options: ['Hide', 'Show'] }] },
+  { op: 'p_reset_character',  category: 'player', shape: 'stack', label: 'Reset Character Look', fields: [] },
 
   // --- SENSING (Reporters & Booleans) ---
   { op: 's_player_name',      category: 'sensing', shape: 'reporter', label: 'Player Name', fields: [] },

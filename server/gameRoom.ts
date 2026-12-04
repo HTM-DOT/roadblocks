@@ -67,6 +67,7 @@ import {
   INTERP_DELAY_MS,
   decodeGuiClickPacket,
   encodeGuiOpPacket,
+  encodeCharLookPacket,
   encodeGuiSnapshotPackets,
 } from '../src/engine/netcode';
 import {
@@ -524,6 +525,9 @@ export class ServerGameRoom {
         if (!cid || !placeId) return;
         this.transport.sendBinaryToClient(cid, Buffer.from(encodeScriptHudPacket(5, String(placeId).slice(0, 64))));
       },
+      onCharLook: (slot) => {
+        this.transport.broadcastBinaryToRoom(Buffer.from(encodeCharLookPacket(slot, this.world.pLook[slot])));
+      },
       onAwardBadge: (playerSlot, badgeId) => {
         const def = ALL_BADGES.find((b) => b.id === badgeId);
         if (!def || def.placeId !== this.placeId) return;
@@ -920,10 +924,16 @@ export class ServerGameRoom {
     this.world.bSyncAllBricksTicks = Math.min(30, Math.ceil(this.world.bChangedCount / 160) + 2);
     if (!restoredState) {
       this.gui.dropPlayer(slot); // a new player must not inherit the previous occupant's GUI overrides
+      this.world.setPlayerLook(slot, null); // nor their scripted character look
     }
     this.sendWelcomeToClient(clientId, slot);
     this.sendGuiSnapshot(clientId, slot); // after welcome: the client resets GUI state on welcome
     this.transport.broadcastBinaryToRoom(Buffer.from(encodeAvatarPacket(slot, safeAv, safeName)));
+    this.transport.broadcastBinaryToRoom(Buffer.from(encodeCharLookPacket(slot, this.world.pLook[slot])));
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      const look = this.world.pLook[i];
+      if (i !== slot && look && this.world.pConnected[i]) this.transport.sendBinaryToClient(clientId, Buffer.from(encodeCharLookPacket(i, look)));
+    }
     if (verifiedTShirt) {
       this.transport.broadcastBinaryToRoom(Buffer.from(encodeCustomTShirtPacket(slot, verifiedTShirt)));
     }

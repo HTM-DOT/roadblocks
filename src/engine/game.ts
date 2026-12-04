@@ -75,7 +75,8 @@ import { initRapierPhysics, RapierPhysicsBackend } from './physicsBackend';
 import { BlockScriptRuntime } from './scriptRuntime';
 import { PlaytestDataStore } from './playtestDataStore';
 import { BotController } from './bots';
-import { NetworkManager, encodeChatPacket, encodeAvatarPacket, encodeScriptHudPacket, encodeTagOpsPacket, encodeGuiOpPacket } from './netcode';
+import { NetworkManager, encodeChatPacket, encodeAvatarPacket, encodeScriptHudPacket, encodeTagOpsPacket, encodeGuiOpPacket, encodeCharLookPacket } from './netcode';
+import { sanitizeAnimations, type CustomAnimation } from './charLook';
 import { GUI_ALL, GuiState } from './gui';
 import { GameGuiLayer } from '../ui/gameGuiLayer';
 import { type AvatarConfig, CLASSIC_AVATAR_PRESETS, defaultAvatar, sanitizeAvatar } from './avatar';
@@ -105,7 +106,7 @@ export interface EngineOptions {
   localName?: string;
   localAvatar?: AvatarConfig;
   localCustomTShirt?: number[] | null;
-  customPlace?: { title: string; corridor?: boolean; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; customSfx?: CustomSfxAsset[]; customTools?: CustomToolDef[]; customGui?: import('./gui').GuiElement[]; joints?: import('../../server/types').JointDef[]; killPlaneY?: number };
+  customPlace?: { title: string; corridor?: boolean; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; customSfx?: CustomSfxAsset[]; customTools?: CustomToolDef[]; customGui?: import('./gui').GuiElement[]; customAnimations?: CustomAnimation[]; joints?: import('../../server/types').JointDef[]; killPlaneY?: number };
   onScriptLog?: (line: string) => void;
   onAwardTix?: (amount: number) => void;
   onHasGamepass?: (passRef: string) => boolean;
@@ -320,6 +321,7 @@ export class BloxGameEngine {
     this.hud = hud;
     this.opts = opts;
     this.gui = new GuiState(opts.customPlace?.customGui ?? []);
+    this.world.customAnims = sanitizeAnimations(opts.customPlace?.customAnimations);
     const guiHost = this.canvas.parentElement?.querySelector<HTMLElement>('#gc-gui-layer') ?? null;
     if (guiHost) this.guiLayer = new GameGuiLayer(guiHost, opts.customPlace?.customGui ?? [], (name, itemId) => this.onGuiClick(name, itemId), () => this.phase === 'playing');
     if (opts.localName) this.localName = opts.localName.trim().slice(0, 16) || 'Player 10001';
@@ -446,6 +448,9 @@ export class BloxGameEngine {
         } else if (this.net.role === 'host') {
           this.net.sendRawToSlot(playerSlot, encodeScriptHudPacket(5, placeId));
         }
+      },
+      onCharLook: (slot) => {
+        if (this.net.role === 'host') this.net.broadcastRaw(encodeCharLookPacket(slot, this.world.pLook[slot]));
       },
       onAwardBadge: (playerSlot, badgeId) => {
         if (playerSlot === this.net.localSlot && this.net.role !== 'client') {

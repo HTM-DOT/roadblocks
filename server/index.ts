@@ -55,6 +55,7 @@ import { ALL_BADGES, PLACE_BY_ID, PLACES, type PlaceId } from '../src/platform/p
 import { getOfficialPlaceRecord } from '../src/platform/officialPlaces';
 import { sanitizeCustomSfxList } from '../src/engine/audio/sfxAsset';
 import { sanitizeGui } from '../src/engine/gui';
+import { sanitizeAnimations } from '../src/engine/charLook';
 
 const PORT = Number(process.env.PORT || 3000);
 
@@ -713,6 +714,7 @@ export async function startServer(
       })(),
       // A republish that omits the array keeps the stored GUI, like persistentWorld.
       customGui: Array.isArray(body.customGui) ? sanitizeGui(body.customGui) : (existing?.customGui ?? []),
+      customAnimations: Array.isArray(body.customAnimations) ? sanitizeAnimations(body.customAnimations) : (existing?.customAnimations ?? []),
       joints: (() => {
         if (!Array.isArray(body.joints)) return [];
         const maxB = packed.rows.length;
