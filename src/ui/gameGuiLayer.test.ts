@@ -41,6 +41,7 @@ class MockEl {
   tabIndex = -1;
   textContent = '';
   innerHTML = '';
+  className = '';
 
   constructor(tag: string) {
     this.tagName = tag.toUpperCase();
@@ -263,6 +264,63 @@ test('Wave 4 #51 regression: GameGuiLayer renders 8-digit RGBA hex and applies r
     assert.equal(el.style.top, 'calc(34% + 0px)');
     assert.equal(el.style.width, 'calc(56% + 0px)');
     assert.equal(el.style.height, 'calc(78% + 0px)');
+  });
+});
+
+test('GameGuiLayer applies Roadblocks style classes, auto-layout, textAlign/wrap, bar gloss, and button hotkey badge', () => {
+  withMockDom((host) => {
+    const layer = new GameGuiLayer(
+      host as unknown as HTMLElement,
+      [
+        base({
+          id: 'p', name: 'Panel', kind: 'frame', style: 'classic-navy',
+          layout: 'col', pad: 8, gap: 6, w: 0, h: 0, ow: 260, oh: 0,
+        }),
+        base({
+          id: 't', name: 'Title', kind: 'text', parent: 'p', style: 'classic-pill',
+          text: 'DOOMSPIRE TOWERS', textAlign: 'left', wrap: true, pad: 6, w: 0, h: 0, ow: 0, oh: 0,
+        }),
+        base({
+          id: 'b', name: 'HpBar', kind: 'bar', parent: 'p', style: 'classic-bar',
+          barValue: 0.75, barColor: '#22c55e', w: 0, h: 0, ow: 0, oh: 14,
+        }),
+        base({
+          id: 'btn', name: 'HealBtn', kind: 'button', parent: 'p', style: 'classic-btn',
+          text: 'Heal', key: 'F', w: 0, h: 0, ow: 0, oh: 32,
+        }),
+      ],
+      () => {},
+    );
+
+    const panel = host.children[0];
+    assert.ok(panel.className.includes('rb-gui-root'));
+    assert.ok(panel.className.includes('rb-gui-style-classic-navy'));
+    assert.equal(panel.style.display, 'flex');
+    assert.equal(panel.style.flexDirection, 'column');
+    assert.equal(panel.style.height, 'auto');
+    assert.equal(panel.style.padding, '8px');
+    assert.equal(panel.style.gap, '6px');
+
+    // Auto-layout frame has only its 3 real children (no empty label div)
+    assert.equal(panel.children.length, 3);
+    const [titleEl, barEl, btnEl] = panel.children;
+
+    assert.equal(titleEl.style.position, 'relative');
+    assert.ok(titleEl.className.includes('rb-gui-style-classic-pill'));
+    const titleLabel = titleEl.children[0];
+    assert.equal(titleLabel.style.justifyContent, 'flex-start');
+    const titleText = titleLabel.children[1];
+    assert.equal(titleText.style.whiteSpace, 'normal');
+
+    assert.equal(barEl.style.height, '14px', 'pct=0 flow child uses pure px so height:auto parents do not collapse it');
+    assert.ok(barEl.className.includes('rb-gui-style-classic-bar'));
+    assert.ok(barEl.children.some((c) => c.className.includes('rb-gui-bar-gloss')), 'classic-bar includes gloss overlay');
+
+    assert.ok(btnEl.className.includes('rb-gui-style-classic-btn'));
+    assert.ok(btnEl.className.includes('rb-gui-btn'));
+    const kbd = btnEl.children.find((c) => c.tagName === 'KBD');
+    assert.ok(kbd, 'button with hotkey renders <kbd> badge');
+    assert.equal(kbd?.textContent, 'F');
 
     layer.destroy();
   });

@@ -457,3 +457,40 @@ test('#51: sanitizeGui drops orphaned subtrees when parent is dropped by dedupe,
   assert.equal(capOut.some((e) => e.id === 'orphan'), false);
   assert.equal(capOut.some((e) => e.id === 'lateParent'), false);
 });
+
+test('sanitizeGui validates optional style, auto-layout, textAlign, and wrap fields without adding undefined keys', () => {
+  const [ok, bad, plain] = sanitizeGui([
+    base({
+      id: 'styled', name: 'Styled', kind: 'frame',
+      style: 'classic-navy', layout: 'grid', layoutCols: 2.4, pad: 10, gap: 6,
+      align: 'stretch', textAlign: 'left', wrap: true,
+    }),
+    {
+      ...base({ id: 'bad', name: 'Bad', kind: 'frame' }),
+      style: 'neon-cyber', layout: 'masonry', layoutCols: 99, pad: -5, gap: 200,
+      align: 'baseline', textAlign: 'justify', wrap: false,
+    },
+    base({ id: 'plain', name: 'Plain', kind: 'text', text: 'Hi' }),
+  ]);
+  assert.equal(ok.style, 'classic-navy');
+  assert.equal(ok.layout, 'grid');
+  assert.equal(ok.layoutCols, 2);
+  assert.equal(ok.pad, 10);
+  assert.equal(ok.gap, 6);
+  assert.equal(ok.align, 'stretch');
+  assert.equal(ok.textAlign, 'left');
+  assert.equal(ok.wrap, true);
+
+  assert.equal(bad.style, undefined);
+  assert.equal(bad.layout, undefined);
+  assert.equal(bad.layoutCols, 6);
+  assert.equal(bad.pad, 0);
+  assert.equal(bad.gap, 48);
+  assert.equal(bad.align, undefined);
+  assert.equal(bad.textAlign, undefined);
+  assert.equal(bad.wrap, undefined);
+
+  assert.equal('style' in plain, false, 'omitted style must not add key');
+  assert.equal('layout' in plain, false, 'omitted layout must not add key');
+  assert.equal('wrap' in plain, false, 'omitted wrap must not add key');
+});

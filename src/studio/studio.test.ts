@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { RoadblocksStudioEngine, STUDIO_PARTS, MAX_STUDIO_BRICKS } from './studio';
-import { hotkeyError } from './guiEditor';
+import { buildGuiPreset, hotkeyError, type GuiPresetKind } from './guiEditor';
 import { isGameIcon } from '../ui/gameIcons';
 import { sanitizeGui } from '../engine/gui';
 import {
@@ -752,5 +752,43 @@ test('RPG_HUD_GUI boxes stay inside their parent (anchor-point coords, 0..100%)'
     const top = V[e.anchor] === 'B' ? e.y - e.h : V[e.anchor] === 'M' ? e.y - e.h / 2 : e.y;
     assert.ok(left >= 0 && left + e.w <= 100, `${e.name} x-span ${left}..${left + e.w} outside parent`);
     assert.ok(top >= 0 && top + e.h <= 100, `${e.name} y-span ${top}..${top + e.h} outside parent`);
+  }
+});
+
+test('GuiEditor buildGuiPreset creates sanitized, non-colliding Roadblocks-styled templates', () => {
+  const kinds: GuiPresetKind[] = ['hud-panel', 'status-grid', 'progress-card', 'action-btn', 'info-card'];
+  let all = [] as ReturnType<typeof sanitizeGui>;
+  for (const kind of kinds) {
+    const added = buildGuiPreset(all, kind);
+    assert.ok(added.length >= 1, `${kind} produces elements`);
+    assert.ok(added.some((e) => e.style && e.style !== 'flat'), `${kind} uses native Roadblocks style`);
+    for (const e of added) if (e.icon !== undefined) assert.ok(isGameIcon(e.icon), `${kind} icon ${e.icon} must be valid`);
+    const merged = sanitizeGui([...all, ...added]);
+    assert.equal(merged.length, all.length + added.length, `${kind} has unique ids/names and valid depth`);
+    all = merged;
+  }
+});
+
+test('all 6 official places customGui use native Roadblocks classic-navy style and preserve script-referenced names', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const expected: Record<string, string[]> = {
+    'doomspire.json': ['TowerRed', 'TowerBlue', 'TowerYellow', 'TowerGreen'],
+    'crossroads.json': ['WeatherVal', 'CrossKos'],
+    'disaster.json': ['DisPhase', 'DisMap', 'DisBar'],
+    'obby.json': ['ObbyBar', 'ObbyStage', 'ObbyTimer'],
+    'sfoth.json': ['SfothBar', 'SfothTimer', 'SfothLeader'],
+    'spleef.json': ['SpleefBar', 'SpleefAlive', 'SpleefTimer'],
+  };
+  for (const [file, reqNames] of Object.entries(expected)) {
+    const rawJson = JSON.parse(fs.readFileSync(path.join('src/platform/officialPlaces', file), 'utf8'));
+    const clean = sanitizeGui(rawJson.customGui);
+    assert.equal(clean.length, rawJson.customGui.length, `${file} customGui must pass sanitizeGui without drops`);
+    const root = clean.find((e) => e.parent === undefined);
+    assert.equal(root?.style, 'classic-navy', `${file} root panel must use classic-navy`);
+    assert.ok(root?.layout && root.layout !== 'none', `${file} root panel must use auto-layout`);
+    const names = new Set(clean.map((e) => e.name));
+    for (const n of reqNames) assert.ok(names.has(n), `${file} missing script-referenced element ${n}`);
+    for (const e of rawJson.customGui) if (e.icon !== undefined) assert.ok(isGameIcon(e.icon), `${file} icon ${e.icon} must be valid`);
   }
 });

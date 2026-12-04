@@ -5,6 +5,10 @@ import { isGameIcon, type GameIconName } from '../ui/gameIcons';
 export type GuiKind = 'frame' | 'text' | 'button' | 'bar' | 'grid' | 'icon';
 export type GuiAnchor = 'tl' | 't' | 'tr' | 'l' | 'c' | 'r' | 'bl' | 'b' | 'br';
 export type GuiFontSize = 'sm' | 'md' | 'lg' | 'xl';
+export type GuiStyle = 'flat' | 'classic-navy' | 'classic-card' | 'classic-pill' | 'classic-btn' | 'classic-bar';
+export type GuiLayout = 'none' | 'row' | 'col' | 'grid';
+export type GuiAlign = 'start' | 'center' | 'end' | 'stretch';
+export type GuiTextAlign = 'left' | 'center' | 'right';
 
 export interface GuiElement {
   id: string; name: string; parent?: string;
@@ -19,6 +23,9 @@ export interface GuiElement {
   barValue?: number; barColor?: string; // 0..1, hex
   template?: boolean; // subtree used as grid cell, not rendered directly
   gridTemplate?: string; gridCols?: number; cellW?: number; cellH?: number;
+  style?: GuiStyle; // native Roadblocks visual surface preset
+  layout?: GuiLayout; layoutCols?: number; pad?: number; gap?: number; align?: GuiAlign;
+  textAlign?: GuiTextAlign; wrap?: boolean;
 }
 
 export const GUI_LIMITS = {
@@ -35,6 +42,10 @@ const KINDS: ReadonlySet<string> = new Set(['frame', 'text', 'button', 'bar', 'g
 const ANCHORS: ReadonlySet<string> = new Set(['tl', 't', 'tr', 'l', 'c', 'r', 'bl', 'b', 'br']);
 const FONT_SIZES: ReadonlySet<string> = new Set(['sm', 'md', 'lg', 'xl']);
 const HEX = /^#[0-9a-f]{6}([0-9a-f]{2})?$/i;
+const STYLES: ReadonlySet<string> = new Set(['flat', 'classic-navy', 'classic-card', 'classic-pill', 'classic-btn', 'classic-bar']);
+const LAYOUTS: ReadonlySet<string> = new Set(['none', 'row', 'col', 'grid']);
+const ALIGNS: ReadonlySet<string> = new Set(['start', 'center', 'end', 'stretch']);
+const TEXT_ALIGNS: ReadonlySet<string> = new Set(['left', 'center', 'right']);
 const MAX_ID = 32;
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -74,6 +85,14 @@ function parseOne(r: Record<string, unknown>): GuiElement | null {
     gridCols: optNum(r.gridCols, 1, 12, true),
     cellW: optNum(r.cellW, 8, 400),
     cellH: optNum(r.cellH, 8, 400),
+    style: oneOf(r.style, STYLES) as GuiElement['style'],
+    layout: oneOf(r.layout, LAYOUTS) as GuiElement['layout'],
+    layoutCols: optNum(r.layoutCols, 1, 6, true),
+    pad: optNum(r.pad, 0, 48, true),
+    gap: optNum(r.gap, 0, 48, true),
+    align: oneOf(r.align, ALIGNS) as GuiElement['align'],
+    textAlign: oneOf(r.textAlign, TEXT_ALIGNS) as GuiElement['textAlign'],
+    wrap: r.wrap === true ? true : undefined,
   };
   for (const k of Object.keys(opt) as (keyof GuiElement)[]) if (opt[k] === undefined) delete opt[k];
 

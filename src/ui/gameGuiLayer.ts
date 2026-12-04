@@ -8,15 +8,21 @@ const HEX = /^#[0-9a-f]{6}([0-9a-f]{2})?$/i;
 const FONT_PX: Record<string, string> = { sm: '11px', md: '13px', lg: '15px', xl: '18px' };
 const H_MODE: Record<GuiAnchor, 'L' | 'R' | 'C'> = { tl: 'L', l: 'L', bl: 'L', tr: 'R', r: 'R', br: 'R', t: 'C', c: 'C', b: 'C' };
 const V_MODE: Record<GuiAnchor, 'T' | 'B' | 'M'> = { tl: 'T', t: 'T', tr: 'T', l: 'M', c: 'M', r: 'M', bl: 'B', b: 'B', br: 'B' };
+const ALIGN_CSS: Record<string, string> = { start: 'flex-start', center: 'center', end: 'flex-end', stretch: 'stretch' };
+const JUSTIFY_CSS: Record<string, string> = { left: 'flex-start', center: 'center', right: 'flex-end' };
+
+export const hasAutoLayout = (el: GuiElement | undefined): boolean =>
+  el?.kind === 'frame' && el.layout !== undefined && el.layout !== 'none';
 
 // Position of an element inside its parent box: the anchor point sits at (x% + ox, y% + oy).
 export function anchorStyle(el: GuiElement): Record<string, string> {
   const hx = H_MODE[el.anchor] ?? 'L';
   const vy = V_MODE[el.anchor] ?? 'T';
+  const autoH = hasAutoLayout(el) && el.h === 0 && el.oh === 0;
   const s: Record<string, string> = {
     position: 'absolute',
     width: `calc(${el.w}% + ${el.ow}px)`,
-    height: `calc(${el.h}% + ${el.oh}px)`,
+    height: autoH ? 'auto' : `calc(${el.h}% + ${el.oh}px)`,
     zIndex: String(el.z),
   };
   if (hx === 'R') s.right = `calc(${100 - el.x}% - ${el.ox}px)`;
@@ -24,6 +30,56 @@ export function anchorStyle(el: GuiElement): Record<string, string> {
   if (vy === 'B') s.bottom = `calc(${100 - el.y}% - ${el.oy}px)`;
   else s.top = `calc(${el.y}% + ${el.oy}px)`;
   if (hx === 'C' || vy === 'M') s.transform = `translate(${hx === 'C' ? '-50%' : '0'}, ${vy === 'M' ? '-50%' : '0'})`;
+  return s;
+}
+
+// Flex/Grid container styles shared by GameGuiLayer and Studio GuiEditor overlay boxes.
+export function layoutContainerStyle(el: GuiElement): Record<string, string> {
+  if (!hasAutoLayout(el)) return {};
+  const pad = el.pad !== undefined ? `${el.pad}px` : '0px';
+  const gap = el.gap !== undefined ? `${el.gap}px` : '0px';
+  if (el.layout === 'grid') {
+    return {
+      display: 'grid',
+      gridTemplateColumns: `repeat(${el.layoutCols ?? 2}, minmax(0, 1fr))`,
+      gap,
+      padding: pad,
+      alignItems: ALIGN_CSS[el.align ?? 'stretch'] ?? 'stretch',
+      boxSizing: 'border-box',
+    };
+  }
+  return {
+    display: 'flex',
+    flexDirection: el.layout === 'row' ? 'row' : 'column',
+    gap,
+    padding: pad,
+    alignItems: ALIGN_CSS[el.align ?? (el.layout === 'row' ? 'center' : 'stretch')] ?? 'stretch',
+    boxSizing: 'border-box',
+  };
+}
+
+// Relative flow styles for children of an auto-layout frame.
+export function flowChildStyle(el: GuiElement, parent: GuiElement): Record<string, string> {
+  const s: Record<string, string> = {
+    position: 'relative',
+    zIndex: String(el.z),
+    minWidth: '0',
+    boxSizing: 'border-box',
+  };
+  const explicitW = el.w !== 0 || el.ow !== 0;
+  const explicitH = el.h !== 0 || el.oh !== 0;
+  const dim = (pct: number, px: number) => (pct === 0 ? `${px}px` : px === 0 ? `${pct}%` : `calc(${pct}% + ${px}px)`);
+  if (explicitW) {
+    s.width = dim(el.w, el.ow);
+    if (parent.layout === 'row') s.flex = '0 0 auto';
+  } else if (parent.layout === 'row') {
+    s.flex = el.kind === 'icon' ? '0 0 auto' : '1 1 0';
+  } else if (parent.layout === 'grid' || !parent.align || parent.align === 'stretch') {
+    s.width = '100%';
+  } else {
+    s.width = 'auto';
+  }
+  s.height = explicitH ? dim(el.h, el.oh) : 'auto';
   return s;
 }
 
@@ -208,14 +264,20 @@ export class GameGuiLayer {
     this.byId.clear();
     this.hotkeys.clear();
     for (const d of this.defs) {
-      if (d.parent === undefined && !d.template) this.build(d, this.host, null, true);
+      if (d.parent === undefined && !d.template) this.build(d, this.host, null, true, undefined);
     }
   }
 
   // Template subtrees are never rendered directly; grid cells clone them with register=false.
-  private build(def: GuiElement, parentEl: HTMLElement, out: Entry[] | null, register: boolean): Entry {
+  private build(def: GuiElement, parentEl: HTMLElement, out: Entry[] | null, register: boolean, parentDef?: GuiElement): Entry {
     const el = document.createElement('div');
-    Object.assign(el.style, anchorStyle(def));
+    const classes = ['rb-gui-el'];
+    if (register && def.parent === undefined) classes.push('rb-gui-root');
+    if (def.style && def.style !== 'flat') classes.push(`rb-gui-style-${def.style}`);
+    if (def.kind === 'button') classes.push('rb-gui-btn');
+    el.className = classes.join(' ');
+    const pos = hasAutoLayout(parentDef) ? flowChildStyle(def, parentDef!) : anchorStyle(def);
+    Object.assign(el.style, pos, layoutContainerStyle(def));
     const lbl = this.makeLabel();
     const entry: Entry = {
       def, el, label: lbl.wrap, icon: lbl.icon, text: lbl.text, fill: null, visible: def.visible, grid: null,
@@ -223,10 +285,22 @@ export class GameGuiLayer {
     };
     if (def.kind === 'bar') {
       entry.fill = document.createElement('div');
+      entry.fill.className = 'rb-gui-bar-fill';
       entry.fill.style.cssText = 'position:absolute;left:0;top:0;height:100%;width:0%;background:#38bdf8;';
       el.appendChild(entry.fill);
+      if (def.style === 'classic-bar') {
+        const gloss = document.createElement('div');
+        gloss.className = 'rb-gui-bar-gloss';
+        el.appendChild(gloss);
+      }
     }
-    if (def.kind !== 'grid') el.appendChild(lbl.wrap);
+    if (def.kind !== 'grid' && !hasAutoLayout(def)) el.appendChild(lbl.wrap);
+    if (def.kind === 'button' && def.key) {
+      const kbd = document.createElement('kbd');
+      kbd.className = 'rb-gui-kbd';
+      kbd.textContent = def.key;
+      el.appendChild(kbd);
+    }
     parentEl.appendChild(el);
     this.paint(entry);
     if (def.kind === 'grid') this.initGrid(entry);
@@ -256,14 +330,15 @@ export class GameGuiLayer {
     }
     out?.push(entry);
     for (const c of this.kids.get(def.id) ?? []) {
-      if (!c.template) this.build(c, el, out, register);
+      if (!c.template) this.build(c, el, out, register, def);
     }
     return entry;
   }
 
   private makeLabel(): { wrap: HTMLElement; icon: HTMLElement; text: HTMLElement } {
     const wrap = document.createElement('div');
-    wrap.style.cssText = 'position:relative;display:flex;align-items:center;justify-content:center;gap:4px;width:100%;height:100%;overflow:hidden;color:#ffffff;font-size:13px;font-weight:800;';
+    wrap.className = 'rb-gui-label';
+    wrap.style.cssText = 'position:relative;display:flex;align-items:center;justify-content:center;gap:5px;width:100%;height:100%;overflow:hidden;font-weight:800;';
     const icon = document.createElement('span');
     icon.style.cssText = 'display:none;width:1.25em;height:1.25em;flex:none;';
     const text = document.createElement('span');
@@ -275,12 +350,27 @@ export class GameGuiLayer {
   // Applies the element's own defaults (same setters the ops use).
   private paint(e: Entry): void {
     const d = e.def;
+    if (d.style !== 'classic-card') e.label.style.color = '#ffffff';
     if (d.bg) this.setColor(e, 'bg', d.bg);
     if (d.border) this.setColor(e, 'border', d.border);
     if (d.textColor) this.setColor(e, 'text', d.textColor);
     if (d.barColor) this.setColor(e, 'bar', d.barColor);
     if (d.radius !== undefined) e.el.style.borderRadius = `${d.radius}px`;
-    if (d.fontSize) e.label.style.fontSize = FONT_PX[d.fontSize] ?? FONT_PX.md;
+    if (d.fontSize) e.label.className = `rb-gui-label rb-gui-fs-${d.fontSize}`;
+    if (d.textAlign) {
+      e.label.style.justifyContent = JUSTIFY_CSS[d.textAlign] ?? 'center';
+      e.label.style.textAlign = d.textAlign;
+    }
+    if (d.wrap) {
+      e.text.style.whiteSpace = 'normal';
+      e.text.style.wordBreak = 'break-word';
+      e.text.style.overflow = 'visible';
+      e.text.style.textOverflow = 'clip';
+    }
+    if (d.pad !== undefined && !hasAutoLayout(d)) {
+      const py = Math.max(2, Math.round(d.pad * 0.65));
+      e.label.style.padding = `${py}px ${d.pad}px`;
+    }
     if (d.barValue !== undefined) this.setBar(e, d.barValue);
     if (d.text !== undefined) this.setText(e, d.text);
     if (d.icon) this.setIcon(e, d.icon);
@@ -304,11 +394,12 @@ export class GameGuiLayer {
 
   private makeCell(gridName: string, g: Grid, id: string): Cell {
     const cellEl = document.createElement('div');
+    cellEl.className = 'rb-gui-cell';
     cellEl.style.cssText = 'position:relative;overflow:hidden;min-width:0;min-height:0;pointer-events:auto;cursor:pointer;';
     let cell: Cell;
     if (g.tpl) {
       const out: Entry[] = [];
-      const root = this.build(g.tpl, cellEl, out, false);
+      const root = this.build(g.tpl, cellEl, out, false, undefined);
       // display: '' so a hidden template root doesn't hide every clone.
       Object.assign(root.el.style, { position: 'relative', left: '', top: '', right: '', bottom: '', transform: '', width: '100%', height: '100%', display: '' });
       cell = {
@@ -351,9 +442,14 @@ export class GameGuiLayer {
 
   private setColor(e: Entry, part: string, v: string): void {
     if (!HEX.test(v)) return;
-    if (part === 'bg') e.el.style.backgroundColor = v;
-    else if (part === 'border') e.el.style.border = `2px solid ${v}`;
-    else if (part === 'text') e.label.style.color = v;
+    const styled = e.def.style !== undefined && e.def.style !== 'flat';
+    if (part === 'bg') {
+      if (styled) e.el.style.background = v;
+      else e.el.style.backgroundColor = v;
+    } else if (part === 'border') {
+      if (styled) e.el.style.borderColor = v;
+      else e.el.style.border = `2px solid ${v}`;
+    } else if (part === 'text') e.label.style.color = v;
     else if (part === 'bar' && e.fill) e.fill.style.backgroundColor = v;
   }
 

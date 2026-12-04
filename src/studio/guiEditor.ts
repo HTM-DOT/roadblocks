@@ -3,10 +3,10 @@
 // Creator text only reaches the DOM via .value or textContent (never innerHTML).
 import {
   GUI_LIMITS, RESERVED_HOTKEYS, sanitizeGui,
-  type GuiAnchor, type GuiElement, type GuiFontSize, type GuiKind,
+  type GuiAlign, type GuiAnchor, type GuiElement, type GuiFontSize, type GuiKind, type GuiLayout, type GuiStyle, type GuiTextAlign,
 } from '../engine/gui';
 import { GAME_ICON_CATEGORIES, GAME_ICON_NAMES, gameIconSvg, type GameIconName } from '../ui/gameIcons';
-import { GameGuiLayer, anchorStyle } from '../ui/gameGuiLayer';
+import { GameGuiLayer, anchorStyle, flowChildStyle, hasAutoLayout, layoutContainerStyle } from '../ui/gameGuiLayer';
 
 /** Empty means no hotkey. Otherwise one letter or digit that is not a reserved game key. */
 export function hotkeyError(key: string): string | null {
@@ -21,7 +21,39 @@ const ANCHORS: GuiAnchor[] = ['tl', 't', 'tr', 'l', 'c', 'r', 'bl', 'b', 'br'];
 const ANCHOR_TIP: Record<GuiAnchor, string> = {
   tl: 'Top left', t: 'Top', tr: 'Top right', l: 'Left', c: 'Center', r: 'Right', bl: 'Bottom left', b: 'Bottom', br: 'Bottom right',
 };
-const COLORS = ['#ffffff', '#000000', '#1d2a3a', '#134a8a', '#196ec7', '#ffdf33', '#e53935', '#43a047', '#8e24aa'];
+export type GuiPresetKind = 'hud-panel' | 'status-grid' | 'progress-card' | 'action-btn' | 'info-card';
+const PRESETS: [GuiPresetKind, string][] = [
+  ['hud-panel', 'HUD Panel'],
+  ['status-grid', 'Status Grid'],
+  ['progress-card', 'Progress Bar'],
+  ['action-btn', 'Action Button'],
+  ['info-card', 'Info Card'],
+];
+const STYLES: [GuiStyle, string][] = [
+  ['classic-navy', 'Classic HUD Navy'],
+  ['classic-card', 'Classic White Card'],
+  ['classic-pill', 'Classic Status Pill'],
+  ['classic-btn', 'Classic Toy Button'],
+  ['classic-bar', 'Classic Glossy Bar'],
+];
+const LAYOUTS: [GuiLayout, string][] = [
+  ['none', 'Absolute (Manual)'],
+  ['col', 'Auto Column'],
+  ['row', 'Auto Row'],
+  ['grid', 'Auto Grid'],
+];
+const ALIGNS: [GuiAlign, string][] = [
+  ['stretch', 'Stretch'],
+  ['start', 'Start'],
+  ['center', 'Center'],
+  ['end', 'End'],
+];
+const TEXT_ALIGNS: [GuiTextAlign, string][] = [
+  ['left', 'Left'],
+  ['center', 'Center'],
+  ['right', 'Right'],
+];
+const COLORS = ['#134a8a', '#196ec7', '#0c315e', '#ffffff', '#f3f5f8', '#ffdf33', '#18772c', '#cc2419', '#f59e0b'];
 const COLOR_FIELDS: [keyof GuiElement, string][] = [['bg', 'Background'], ['border', 'Border'], ['textColor', 'Text color'], ['barColor', 'Bar color']];
 const HEX = /^#[0-9a-f]{6}$/i;
 // x/y/w/h are % of the parent; offsets and sizes are px.
@@ -54,17 +86,91 @@ const nextName = (els: GuiElement[], kind: GuiKind): string => {
   return `${base}${n}`;
 };
 
-function newElement(els: GuiElement[], kind: GuiKind, parent?: string): GuiElement {
-  const el: GuiElement = {
-    id: nextId(els), name: nextName(els, kind), kind, parent, anchor: 'c',
-    x: 50, y: 50, w: 20, h: 12, ox: 0, oy: 0, ow: 0, oh: 0, visible: true, z: 0,
+const nextNamed = (els: GuiElement[], base: string): string => {
+  if (!els.some((e) => e.name === base)) return base;
+  let n = 2;
+  while (els.some((e) => e.name === `${base}${n}`)) n++;
+  return `${base}${n}`;
+};
+
+export function buildGuiPreset(existing: GuiElement[], preset: GuiPresetKind): GuiElement[] {
+  const acc = [...existing];
+  const created: GuiElement[] = [];
+  const push = (baseName: string, spec: Omit<GuiElement, 'id' | 'name'>): GuiElement => {
+    const el: GuiElement = { id: nextId(acc), name: nextNamed(acc, baseName), ...spec };
+    acc.push(el);
+    created.push(el);
+    return el;
   };
-  if (kind === 'frame') el.bg = '#1d2a3a';
-  if (kind === 'text') Object.assign(el, { text: 'Text', fontSize: 'md' });
-  if (kind === 'button') Object.assign(el, { text: 'Button', fontSize: 'md', bg: '#196ec7', textColor: '#ffffff' });
-  if (kind === 'bar') Object.assign(el, { w: 30, h: 4, barValue: 1, barColor: '#43a047' });
+  const zero = { anchor: 'tl' as GuiAnchor, x: 0, y: 0, w: 0, h: 0, ox: 0, oy: 0, ow: 0, oh: 0, visible: true, z: 3 };
+
+  if (preset === 'action-btn') {
+    push('ActionBtn', {
+      kind: 'button', anchor: 'br', x: 98, y: 92, w: 0, h: 0, ox: -8, oy: -8, ow: 136, oh: 40,
+      visible: true, z: 4, style: 'classic-btn', icon: 'lightning', text: 'Dash', fontSize: 'md', key: 'F', pad: 10,
+    });
+    return created;
+  }
+
+  if (preset === 'info-card') {
+    const card = push('InfoCard', {
+      kind: 'frame', anchor: 't', x: 50, y: 11, w: 0, h: 0, ox: 0, oy: 0, ow: 248, oh: 0,
+      visible: true, z: 3, style: 'classic-card', layout: 'col', pad: 10, gap: 6,
+    });
+    push('InfoTitle', { ...zero, parent: card.id, kind: 'text', text: 'OBJECTIVE', fontSize: 'md', textColor: '#134a8a', textAlign: 'left' });
+    push('InfoBody', { ...zero, parent: card.id, kind: 'text', text: 'Defend your base and collect stars across the arena.', fontSize: 'sm', textColor: '#465466', textAlign: 'left', wrap: true });
+    return created;
+  }
+
+  const panel = push(preset === 'status-grid' ? 'StatusPanel' : preset === 'progress-card' ? 'ProgressPanel' : 'HudPanel', {
+    kind: 'frame', anchor: 'l', x: 1, y: 50, w: 0, h: 0, ox: 6, oy: 0, ow: preset === 'status-grid' ? 276 : 252, oh: 0,
+    visible: true, z: 2, style: 'classic-navy', layout: 'col', pad: 8, gap: 6,
+  });
+  const hdr = push('PanelHeader', { ...zero, parent: panel.id, kind: 'frame', layout: 'row', gap: 6, align: 'center' });
+  const iconBox = push('PanelIconBox', { ...zero, parent: hdr.id, kind: 'frame', style: 'classic-pill', ow: 26, oh: 26 });
+  push('PanelIcon', {
+    ...zero, parent: iconBox.id, kind: 'icon', w: 100, h: 100, z: 4,
+    icon: preset === 'status-grid' ? 'shield' : preset === 'progress-card' ? 'star' : 'trophy',
+  });
+  push('PanelTitle', {
+    ...zero, parent: hdr.id, kind: 'text', textAlign: 'left', fontSize: 'md', textColor: '#ffdf33',
+    text: preset === 'status-grid' ? 'TEAM STATUS' : preset === 'progress-card' ? 'PROGRESS' : 'MATCH INFO',
+  });
+
+  if (preset === 'status-grid') {
+    const grid = push('StatusGrid', { ...zero, parent: panel.id, kind: 'frame', layout: 'grid', layoutCols: 2, gap: 6 });
+    push('TeamRed', { ...zero, parent: grid.id, kind: 'text', style: 'classic-pill', border: '#ef4444', textColor: '#f87171', text: 'RED: READY', fontSize: 'sm', pad: 6, oh: 28 });
+    push('TeamBlue', { ...zero, parent: grid.id, kind: 'text', style: 'classic-pill', border: '#3b82f6', textColor: '#60a5fa', text: 'BLUE: READY', fontSize: 'sm', pad: 6, oh: 28 });
+    push('TeamYellow', { ...zero, parent: grid.id, kind: 'text', style: 'classic-pill', border: '#eab308', textColor: '#facc15', text: 'YELLOW: READY', fontSize: 'sm', pad: 6, oh: 28 });
+    push('TeamGreen', { ...zero, parent: grid.id, kind: 'text', style: 'classic-pill', border: '#22c55e', textColor: '#4ade80', text: 'GREEN: READY', fontSize: 'sm', pad: 6, oh: 28 });
+  } else if (preset === 'progress-card') {
+    push('ProgressBar', { ...zero, parent: panel.id, kind: 'bar', style: 'classic-bar', barValue: 0.65, barColor: '#22c55e', oh: 12 });
+    const row = push('ProgressRow', { ...zero, parent: panel.id, kind: 'frame', layout: 'row', gap: 6 });
+    push('StageText', { ...zero, parent: row.id, kind: 'text', style: 'classic-pill', text: 'Stage 4 / 6', fontSize: 'sm', textColor: '#4ade80', pad: 6, oh: 26 });
+    push('TimerText', { ...zero, parent: row.id, kind: 'text', style: 'classic-pill', text: 'Time: 42s', fontSize: 'sm', textColor: '#ffffff', pad: 6, oh: 26 });
+  } else {
+    const row = push('InfoRow', { ...zero, parent: panel.id, kind: 'frame', layout: 'row', gap: 6 });
+    push('StatusText', { ...zero, parent: row.id, kind: 'text', style: 'classic-pill', text: 'Round Active', fontSize: 'sm', textColor: '#e6f0ff', pad: 6, oh: 28 });
+    push('ScoreText', { ...zero, parent: row.id, kind: 'text', style: 'classic-pill', border: '#eab308', text: 'Score: 0', fontSize: 'sm', textColor: '#ffdf33', pad: 6, ow: 84, oh: 28 });
+  }
+  return created;
+}
+
+function newElement(els: GuiElement[], kind: GuiKind, parent?: string): GuiElement {
+  const parentEl = parent ? els.find((e) => e.id === parent) : undefined;
+  const inFlow = hasAutoLayout(parentEl);
+  const el: GuiElement = {
+    id: nextId(els), name: nextName(els, kind), kind, parent, anchor: inFlow ? 'tl' : 'c',
+    x: inFlow ? 0 : 50, y: inFlow ? 0 : 50,
+    w: inFlow ? 0 : 20, h: inFlow ? 0 : 12,
+    ox: 0, oy: 0, ow: 0, oh: inFlow ? (kind === 'bar' ? 12 : 28) : 0, visible: true, z: 0,
+  };
+  if (kind === 'frame') Object.assign(el, { style: 'classic-navy', layout: 'col', pad: 8, gap: 6, ...(inFlow ? { oh: 0 } : {}) });
+  if (kind === 'text') Object.assign(el, { text: 'Text', fontSize: 'md', ...(inFlow ? { style: 'classic-pill', pad: 6 } : {}) });
+  if (kind === 'button') Object.assign(el, { text: 'Button', fontSize: 'md', style: 'classic-btn', pad: 8 });
+  if (kind === 'bar') Object.assign(el, { w: inFlow ? 0 : 30, h: inFlow ? 0 : 4, oh: inFlow ? 12 : 0, style: 'classic-bar', barValue: 1, barColor: '#22c55e' });
   if (kind === 'grid') Object.assign(el, { gridCols: 4, cellW: 40, cellH: 40 });
-  if (kind === 'icon') Object.assign(el, { icon: 'star', w: 8, h: 12 });
+  if (kind === 'icon') Object.assign(el, { icon: 'star', w: inFlow ? 0 : 8, h: inFlow ? 0 : 12, ow: inFlow ? 24 : 0, oh: inFlow ? 24 : 0 });
   return el;
 }
 
@@ -94,6 +200,7 @@ export class GuiEditor {
   private els: GuiElement[];
   private selId: string | null = null;
   private phone = false;
+  private showGuides = true;
   private iconQuery = '';
   private status = '';
   private layer: GameGuiLayer | null = null;
@@ -141,18 +248,33 @@ export class GuiEditor {
           <div id="gu-tree" class="space-y-0.5 max-h-[460px] overflow-y-auto"></div>
         </div>
         <div class="lg:col-span-5 space-y-2">
-          <div class="flex items-center justify-between gap-2">
-            <div class="inline-flex rounded border border-[#8fb0d6] overflow-hidden">
-              <button data-gphone="0" type="button" class="px-2.5 py-1 font-bold ${this.phone ? 'bg-white text-[#243040]' : 'bg-[#196ec7] text-white'}">16:9</button>
-              <button data-gphone="1" type="button" class="px-2.5 py-1 font-bold border-l border-[#aeb7c4] ${this.phone ? 'bg-[#196ec7] text-white' : 'bg-white text-[#243040]'}">Phone 19.5:9</button>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <div class="inline-flex rounded border border-[#8fb0d6] overflow-hidden">
+                <button data-gphone="0" type="button" aria-pressed="${!this.phone}" class="px-2.5 py-1 font-bold ${this.phone ? 'bg-white text-[#243040]' : 'bg-[#196ec7] text-white'}">16:9</button>
+                <button data-gphone="1" type="button" aria-pressed="${this.phone}" class="px-2.5 py-1 font-bold border-l border-[#aeb7c4] ${this.phone ? 'bg-[#196ec7] text-white' : 'bg-white text-[#243040]'}">Phone 19.5:9</button>
+              </div>
+              <button id="gu-guides-btn" type="button" aria-pressed="${this.showGuides}" class="px-2 py-1 rounded border text-[11px] font-bold ${this.showGuides ? 'bg-[#dbeafe] border-[#196ec7] text-[#134a8a]' : 'bg-white border-[#aeb7c4] text-[#465466]'}">HUD Guides</button>
             </div>
             <span id="gu-status" class="text-[#b91c1c] text-[11px] text-right"></span>
           </div>
+          <div class="flex flex-wrap items-center gap-1 bg-[#f3f5f8] border border-[#c9d1dc] rounded px-2 py-1.5">
+            <span class="text-[10px] font-extrabold text-[#134a8a] uppercase tracking-wide mr-1">Roadblocks Presets:</span>
+            ${PRESETS.map(([k, lbl]) => `<button type="button" data-gpreset="${k}" class="rb-chip text-[11px] py-0.5 px-2">+ ${lbl}</button>`).join('')}
+          </div>
           <div id="gu-frame" class="relative w-full overflow-hidden bg-[#6eb2ee] ${this.phone ? 'rounded-[26px] border-[8px] border-[#1d2530]' : 'rounded border border-[#8fb0d6]'}" style="aspect-ratio: ${this.phone ? '19.5 / 9' : '16 / 9'}">
+            ${this.showGuides ? `
+            <div id="gu-guides" class="absolute inset-0 pointer-events-none z-0">
+              <div style="position:absolute;top:0;left:0;right:0;height:8%;background:rgba(19,74,138,0.22);border-bottom:1px dashed rgba(255,255,255,0.75);display:flex;align-items:center;justify-content:center;color:#fff;font-size:9px;font-weight:800;text-shadow:0 1px 2px #000">HUD Topbar</div>
+              <div style="position:absolute;top:10%;right:1.5%;width:17%;height:26%;background:rgba(19,74,138,0.16);border:1px dashed rgba(255,255,255,0.7);border-radius:4px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:9px;font-weight:800;text-shadow:0 1px 2px #000">Players</div>
+              <div style="position:absolute;top:10%;left:1.5%;width:22%;height:24%;background:rgba(19,74,138,0.16);border:1px dashed rgba(255,255,255,0.7);border-radius:4px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:9px;font-weight:800;text-shadow:0 1px 2px #000">Chat</div>
+              <div style="position:absolute;bottom:2%;left:1.5%;width:15%;height:8%;background:rgba(19,74,138,0.16);border:1px dashed rgba(255,255,255,0.7);border-radius:4px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:9px;font-weight:800;text-shadow:0 1px 2px #000">Health</div>
+              <div style="position:absolute;bottom:2%;left:50%;transform:translateX(-50%);width:32%;height:11%;background:rgba(19,74,138,0.18);border:1px dashed rgba(255,255,255,0.75);border-radius:4px;display:flex;align-items:center;justify-content:center;color:#fff;font-size:9px;font-weight:800;text-shadow:0 1px 2px #000">Tool Hotbar</div>
+            </div>` : ''}
             <div id="gu-preview" class="absolute inset-0 pointer-events-none"></div>
             <div id="gu-overlay" class="absolute inset-0 pointer-events-none"></div>
           </div>
-          <div class="text-[10px] text-[#556375]">Click an element to select it. Drag to move; drag the blue corner to resize.</div>
+          <div class="text-[10px] text-[#556375]">Click an element to select it. Drag absolute elements to move or resize; auto-layout frames arrange children automatically.</div>
         </div>
         <div id="gu-props" class="lg:col-span-4 rbx-subpanel p-3 space-y-2.5">
           ${sel ? this.propsHtml(sel) : '<div class="text-[#556375]">Select an element in the tree or on the canvas to edit it.</div>'}
@@ -160,7 +282,7 @@ export class GuiEditor {
       </div>`;
     (this.host.querySelector('#gu-status') as HTMLElement).textContent = this.status;
     this.buildTree();
-    this.mountBoxes(this.host.querySelector('#gu-overlay') as HTMLElement, undefined);
+    this.mountBoxes(this.host.querySelector('#gu-overlay') as HTMLElement, undefined, undefined);
     if (sel) this.fillProps(sel);
     this.bind(sel);
     this.drawPreview();
@@ -230,19 +352,30 @@ export class GuiEditor {
 
   // Transparent boxes mirror the tree (nested, positioned with the preview's anchorStyle) so pointer
   // hits resolve to the element. Template subtrees are not drawn by the layer, so they get no box.
-  private mountBoxes(root: HTMLElement, parent: string | undefined): void {
+  private mountBoxes(root: HTMLElement, parent: string | undefined, parentDef: GuiElement | undefined): void {
     for (const e of this.els) {
       if (e.parent !== parent || e.template) continue;
       const sel = e.id === this.selId;
+      const inFlow = hasAutoLayout(parentDef);
       const box = document.createElement('div');
       box.dataset.gbox = e.id;
-      Object.assign(box.style, anchorStyle(e), {
-        pointerEvents: 'auto', boxSizing: 'border-box', cursor: 'move',
-        opacity: e.visible ? '1' : '0.45',
-        border: sel ? '2px solid #196ec7' : '1px dashed rgba(19,74,138,0.7)',
+      Object.assign(
+        box.style,
+        inFlow ? flowChildStyle(e, parentDef!) : anchorStyle(e),
+        layoutContainerStyle(e),
+        {
+          pointerEvents: 'auto', boxSizing: 'border-box', cursor: inFlow ? 'pointer' : 'move',
+          opacity: e.visible ? '1' : '0.45',
+          outline: sel ? '2px solid #ffdf33' : '1px dashed rgba(19,74,138,0.65)',
+          outlineOffset: '-1px',
+        },
+      );
+      box.addEventListener('pointerdown', (ev) => {
+        ev.stopPropagation();
+        if (inFlow) { this.select(e.id); return; }
+        this.startDrag(ev, e.id, 'move');
       });
-      box.addEventListener('pointerdown', (ev) => { ev.stopPropagation(); this.startDrag(ev, e.id, 'move'); });
-      if (sel) {
+      if (sel && !inFlow) {
         const handle = document.createElement('div');
         Object.assign(handle.style, {
           position: 'absolute', right: '-6px', bottom: '-6px', width: '11px', height: '11px',
@@ -253,7 +386,7 @@ export class GuiEditor {
       }
       root.append(box);
       this.boxes.set(e.id, box);
-      this.mountBoxes(box, e.id);
+      this.mountBoxes(box, e.id, e);
     }
   }
 
@@ -306,12 +439,45 @@ export class GuiEditor {
           <input type="text" data-f="${f}" data-hex="1" maxlength="7" placeholder="#rrggbb" class="w-24 bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5 font-mono" />
         </div>
       </div>`).join('');
+    const styleField = `
+      <label class="block font-bold text-[#354354]">Roadblocks Style
+        <select data-f="style" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-1">
+          <option value="">Flat / Default</option>
+          ${STYLES.map(([k, lbl]) => `<option value="${k}">${lbl}</option>`).join('')}
+        </select></label>`;
+    const layoutFields = e.kind === 'frame' ? `
+      <div class="p-2 rounded bg-[#f3f5f8] border border-[#c9d1dc] space-y-1.5">
+        <div class="font-extrabold text-[11px] text-[#134a8a]">Auto-Layout</div>
+        <div class="grid grid-cols-2 gap-2">
+          <label class="block text-[11px] font-bold text-[#354354]">Layout
+            <select data-f="layout" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5">
+              ${LAYOUTS.map(([k, lbl]) => `<option value="${k}">${lbl}</option>`).join('')}
+            </select></label>
+          <label class="block text-[11px] font-bold text-[#354354]">Align
+            <select data-f="align" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5">
+              <option value="">auto</option>
+              ${ALIGNS.map(([k, lbl]) => `<option value="${k}">${lbl}</option>`).join('')}
+            </select></label>
+          <label class="block text-[11px] font-bold text-[#354354]">Padding px<input type="number" step="1" min="0" max="48" data-f="pad" data-num="1" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5 font-mono" /></label>
+          <label class="block text-[11px] font-bold text-[#354354]">Gap px<input type="number" step="1" min="0" max="48" data-f="gap" data-num="1" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5 font-mono" /></label>
+          ${e.layout === 'grid' ? `<label class="col-span-2 block text-[11px] font-bold text-[#354354]">Grid columns (1..6)<input type="number" step="1" min="1" max="6" data-f="layoutCols" data-num="1" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5 font-mono" /></label>` : ''}
+        </div>
+      </div>` : '';
     const textFields = e.kind === 'text' || e.kind === 'button' ? `
       <label class="block font-bold text-[#354354]">Text<input type="text" data-f="text" maxlength="${GUI_LIMITS.maxText}" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1" /></label>
-      <label class="block font-bold text-[#354354]">Font size
-        <select data-f="fontSize" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-1">
-          <option value="">default</option><option value="sm">sm</option><option value="md">md</option><option value="lg">lg</option><option value="xl">xl</option>
-        </select></label>` : '';
+      <div class="grid grid-cols-3 gap-2">
+        <label class="block text-[11px] font-bold text-[#354354]">Font size
+          <select data-f="fontSize" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-1">
+            <option value="">default</option><option value="sm">sm</option><option value="md">md</option><option value="lg">lg</option><option value="xl">xl</option>
+          </select></label>
+        <label class="block text-[11px] font-bold text-[#354354]">Text align
+          <select data-f="textAlign" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-1">
+            <option value="">center</option>
+            ${TEXT_ALIGNS.map(([k, lbl]) => `<option value="${k}">${lbl}</option>`).join('')}
+          </select></label>
+        <label class="block text-[11px] font-bold text-[#354354]">Padding px<input type="number" step="1" min="0" max="48" data-f="pad" data-num="1" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-1 font-mono" /></label>
+      </div>
+      <label class="flex items-center gap-1.5 font-bold text-[#243040]"><input type="checkbox" data-f="wrap" /> Wrap long text (multi-line)</label>` : '';
     const hotkey = e.kind === 'button' ? `
       <label class="block font-bold text-[#354354]">Hotkey (one letter or digit)<input type="text" data-f="key" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1 font-mono" /></label>
       <div id="gu-keyerr" class="text-[#b91c1c] text-[11px]"></div>` : '';
@@ -326,10 +492,12 @@ export class GuiEditor {
           <select data-f="kind" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-1">${KINDS.map((k) => `<option value="${k}">${k}</option>`).join('')}</select></label>
         <label class="block font-bold text-[#354354]">Parent<select id="gu-parent" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-1"></select></label>
       </div>
+      ${styleField}
       <div class="flex items-center gap-3 font-bold text-[#243040]">
         <label class="flex items-center gap-1"><input type="checkbox" data-f="visible" /> Visible</label>
         <label class="flex items-center gap-1" title="Drawn only as a grid cell, not directly"><input type="checkbox" data-f="template" /> Grid template</label>
       </div>
+      ${layoutFields}
       <div class="grid grid-cols-[auto_1fr] gap-3 items-start">
         <div><div class="font-bold text-[#354354] mb-1">Anchor</div><div class="grid grid-cols-3 gap-1 w-24">${anchors}</div></div>
         <div class="grid grid-cols-2 gap-2">${numFields.map(num).join('')}</div>
@@ -352,7 +520,7 @@ export class GuiEditor {
     props.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-f]').forEach((inp) => {
       const v = (e as unknown as Record<string, unknown>)[inp.dataset.f!];
       if (inp instanceof HTMLInputElement && inp.type === 'checkbox') inp.checked = v === true;
-      else inp.value = typeof v === 'number' ? String(Math.round(v * 100) / 100) : typeof v === 'string' ? v : '';
+      else inp.value = typeof v === 'number' ? String(Math.round(v * 100) / 100) : typeof v === 'string' ? v : (inp.dataset.f === 'layout' ? 'none' : '');
     });
     const parent = props.querySelector('#gu-parent') as HTMLSelectElement;
     const blocked = subtreeIds(this.els, e.id);
@@ -392,6 +560,14 @@ export class GuiEditor {
     });
     this.host.querySelectorAll<HTMLElement>('[data-gphone]').forEach((b) => {
       b.addEventListener('click', () => { this.phone = b.dataset.gphone === '1'; this.render(); });
+    });
+    $('#gu-guides-btn')?.addEventListener('click', () => { this.showGuides = !this.showGuides; this.render(); });
+    this.host.querySelectorAll<HTMLElement>('[data-gpreset]').forEach((b) => {
+      b.addEventListener('click', () => {
+        const added = buildGuiPreset(this.els, b.dataset.gpreset as GuiPresetKind);
+        if (added.length) this.selId = added[0].id;
+        this.commit([...this.els, ...added]);
+      });
     });
     $('#gu-frame')?.addEventListener('pointerdown', (ev) => { if (ev.target === ev.currentTarget) this.select(null); });
     if (!sel) return;
@@ -460,6 +636,10 @@ export class GuiEditor {
     }
     if (f === 'kind') { this.patch(id, { kind: raw as GuiKind }); return; }
     if (f === 'fontSize') { this.patch(id, { fontSize: (raw || undefined) as GuiFontSize | undefined }); return; }
+    if (f === 'style') { this.patch(id, { style: (raw || undefined) as GuiStyle | undefined }); return; }
+    if (f === 'layout') { this.patch(id, { layout: (raw || undefined) as GuiLayout | undefined }); return; }
+    if (f === 'align') { this.patch(id, { align: (raw || undefined) as GuiAlign | undefined }); return; }
+    if (f === 'textAlign') { this.patch(id, { textAlign: (raw || undefined) as GuiTextAlign | undefined }); return; }
     this.patch(id, { [f]: raw } as Partial<GuiElement>);
   }
 }
