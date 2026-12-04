@@ -44,6 +44,12 @@ import {
   SFX_FALL_THUD,
   SHAPE_WEDGE,
   SHAPE_CORNER_WEDGE,
+  SHAPE_SPHERE,
+  SHAPE_CYLINDER,
+  BF_DYNAMIC,
+  BF_DESTRUCTIBLE,
+  PROJ_ROCKET,
+  PROJ_PELLET,
   MAT_STUDDED,
   MAT_NEON,
   BF_FOLIAGE,
@@ -68,6 +74,7 @@ import {
   decodeNpcParam,
 } from './physics';
 import { loadMap, DISASTER_MAP_COUNT, DISASTER_MAPS } from './maps';
+import { BotController } from './bots';
 import {
   buildBeveledBrickMesh,
   buildWedgeMesh,
@@ -1432,4 +1439,322 @@ test('Track B (#17): spatial grid handles >2,048 overlapping bricks without trun
     if (w.queryOut[i] === rtIdx) foundRt = true;
   }
   assert.equal(foundRt, true, 'Runtime addBrick while gridBuilt must be immediately visible to querySpatialAABB');
+});
+
+test('Wave 2 #15: sphere, cylinder, corner-wedge narrowphase, 45-deg static OBB, and NPC tilted dynamic brick collision', () => {
+  // 1. SHAPE_SPHERE narrowphase: corner of sphere AABB must NOT snag player
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.addBrick(0, -1, 0, 40, 2, 40, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    const sph = w.addBrick(0, 5, 0, 10, 10, 10, 1, 0, 0, MAT_STUDDED, BF_SOLID);
+    w.bShape[sph] = SHAPE_SPHERE;
+    w.rebuildSpatialGrid();
+
+    w.pConnected[0] = 1;
+    w.pAlive[0] = 1;
+    // Place player at corner of sphere's 10x10x10 AABB: x=4.6, z=4.6, y=0.05
+    // Closest point on player AABB [3.65..5.55] x [0.05..5.25] x [3.65..5.55] to (0,5,0) is (3.65, 5, 3.65)
+    // Dist^2 = 3.65^2 + 3.65^2 = 26.645 > R^2 (25), so NO overlap with sphere!
+    w.pPosX[0] = 4.6;
+    w.pPosY[0] = 0.05;
+    w.pPosZ[0] = 4.6;
+    w.pVelX[0] = 0; w.pVelY[0] = 0; w.pVelZ[0] = 0;
+    stepWorld(w, 1 / 30);
+    assert.ok(Math.abs(w.pPosX[0] - 4.6) < 0.05 && Math.abs(w.pPosZ[0] - 4.6) < 0.05,
+      `Player in sphere AABB corner should not be pushed out (got ${w.pPosX[0].toFixed(2)}, ${w.pPosZ[0].toFixed(2)})`);
+  }
+
+  // 2. SHAPE_CYLINDER narrowphase: corner of cylinder AABB must NOT snag player
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.addBrick(0, -1, 0, 40, 2, 40, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    const cyl = w.addBrick(0, 5, 0, 10, 10, 10, 0, 1, 0, MAT_STUDDED, BF_SOLID);
+    w.bShape[cyl] = SHAPE_CYLINDER;
+    w.rebuildSpatialGrid();
+
+    w.pConnected[0] = 1;
+    w.pAlive[0] = 1;
+    w.pPosX[0] = 4.6;
+    w.pPosY[0] = 0.05;
+    w.pPosZ[0] = 4.6;
+    w.pVelX[0] = 0; w.pVelY[0] = 0; w.pVelZ[0] = 0;
+    stepWorld(w, 1 / 30);
+    assert.ok(Math.abs(w.pPosX[0] - 4.6) < 0.05 && Math.abs(w.pPosZ[0] - 4.6) < 0.05,
+      `Player in cylinder AABB corner should not be pushed out (got ${w.pPosX[0].toFixed(2)}, ${w.pPosZ[0].toFixed(2)})`);
+  }
+
+  // 3. SHAPE_CORNER_WEDGE narrowphase: upper empty diagonal corner must NOT collide
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.addBrick(0, -1, 0, 40, 2, 40, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    const cw = w.addBrick(0, 4, 0, 8, 8, 8, 0, 0, 1, MAT_STUDDED, BF_SOLID);
+    w.bShape[cw] = SHAPE_CORNER_WEDGE;
+    w.rebuildSpatialGrid();
+
+    w.pConnected[0] = 1;
+    w.pAlive[0] = 1;
+    // rot=0 apex is at (-4, 8, +4). At (+3, 4, -3) the slope surface is near y=1, well below y=5.
+    w.pPosX[0] = 3.0;
+    w.pPosY[0] = 5.0;
+    w.pPosZ[0] = -3.0;
+    w.pVelX[0] = 0; w.pVelY[0] = 0; w.pVelZ[0] = 0;
+    stepWorld(w, 1 / 30);
+    assert.ok(Math.abs(w.pPosX[0] - 3.0) < 0.05 && Math.abs(w.pPosZ[0] - -3.0) < 0.05,
+      `Player in empty upper corner of CornerWedge should not be pushed horizontally (got ${w.pPosX[0].toFixed(2)}, ${w.pPosZ[0].toFixed(2)})`);
+  }
+
+  // 4. 45-degree rotated STATIC brick OBB collision
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.addBrick(0, -1, 0, 60, 2, 60, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    // Long static wall 20x8x2 rotated 45 deg around Y
+    const wall = w.addBrick(0, 4, 0, 20, 8, 2, 0.8, 0.4, 0.2, MAT_STUDDED, BF_SOLID);
+    const ang = Math.PI / 4;
+    w.setBrickQuat(wall, 0, Math.sin(ang * 0.5), 0, Math.cos(ang * 0.5));
+    w.rebuildSpatialGrid();
+
+    w.pConnected[0] = 1;
+    w.pAlive[0] = 1;
+    // Walk into the 45-deg rotated wall from (4, 0.05, 4) toward (-1, 0, -1)
+    // Wall local X is along (cos45, 0, -sin45) = (0.707, 0, -0.707), local Z is along (0.707, 0, 0.707)
+    // So (4, 0, 4) is perpendicular distance 4*sqrt(2) = 5.66 from wall center along local Z.
+    w.pPosX[0] = 2.5;
+    w.pPosY[0] = 0.05;
+    w.pPosZ[0] = 2.5;
+    w.inMoveX[0] = -0.707;
+    w.inMoveZ[0] = -0.707;
+    for (let t = 0; t < 25; t++) stepWorld(w, 1 / 30);
+    // Player must be blocked on the positive side of the 45-deg wall (x + z > 0)
+    assert.ok(w.pPosX[0] + w.pPosZ[0] > 1.5,
+      `Player must be blocked by 45-deg static OBB wall (got ${w.pPosX[0].toFixed(2)}, ${w.pPosZ[0].toFixed(2)})`);
+  }
+
+  // 5. NPC colliding with tilted dynamic brick
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.addBrick(0, -1, 0, 60, 2, 60, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    // Tilted dynamic barrier blocking +Z path at z=5
+    const tilted = w.addBrick(0, 3, 5, 10, 6, 2, 0.9, 0.2, 0.2, MAT_STUDDED, BF_SOLID | BF_DYNAMIC);
+    const tilt = 0.35; // ~20 deg roll around Z
+    w.setBrickQuat(tilted, 0, 0, Math.sin(tilt * 0.5), Math.cos(tilt * 0.5));
+    w.rebuildSpatialGrid();
+
+    // Spawn an enemy NPC at (0, 0.05, 1) and a player behind the tilted brick at (0, 0.05, 12)
+    const npc = w.spawnNpc(0, 0.05, 1, encodeNpcParam(NPC_ENEMY, 100, 16, 10), 1);
+    w.pConnected[0] = 1;
+    w.pAlive[0] = 1;
+    w.pPosX[0] = 0;
+    w.pPosY[0] = 0.05;
+    w.pPosZ[0] = 12;
+
+    for (let t = 0; t < 20; t++) stepWorld(w, 1 / 30);
+    // NPC must NOT pass straight through the tilted dynamic barrier at z=5
+    assert.ok(w.nPosZ[npc] < 4.5,
+      `NPC must collide with tilted dynamic brick instead of walking through (got nPosZ=${w.nPosZ[npc].toFixed(2)})`);
+  }
+});
+
+test('Wave 2 #16: swept CCD for fast projectiles, vertical substepping for fast-falling players, and MODE_OBBY debris floor collision', () => {
+  // 1. Fast projectile (4.67 studs/tick) hits 0.2-stud thin wall without tunneling
+  {
+    const w = new WorldState();
+    w.resetPools();
+    // Thin 0.2-stud wall at x=5
+    w.addBrick(5, 5, 0, 0.2, 10, 10, 0.8, 0.8, 0.8, MAT_STUDDED, BF_SOLID);
+    w.rebuildSpatialGrid();
+
+    // Rocket at x=2 moving at vx=140 studs/s -> 4.67 studs/tick at dt=1/30 (would jump from x=2 to x=6.67!)
+    const pr = w.spawnProjectile(PROJ_ROCKET, 0, 2, 5, 0, 140, 0, 0, 4.0);
+    assert.ok(pr >= 0);
+    stepWorld(w, 1 / 30);
+    assert.equal(w.prActive[pr], 0, 'Fast projectile must hit 0.2-stud thin wall without tunneling');
+  }
+
+  // 1b. Fast projectile (4.67 studs/tick) hits player without tunneling
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.mode = MODE_SFOTH;
+    w.standalonePlace = false;
+    w.addBrick(0, -1, 0, 40, 2, 40, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    w.rebuildSpatialGrid();
+    w.pConnected[0] = 1; w.pAlive[0] = 1; w.pPosX[0] = -10; w.pPosY[0] = 0.05; w.pPosZ[0] = 0;
+    w.pConnected[1] = 1; w.pAlive[1] = 1; w.pHp[1] = 100; w.pMaxHp[1] = 100; w.pPosX[1] = 4.5; w.pPosY[1] = 0.05; w.pPosZ[1] = 0;
+    const pr = w.spawnProjectile(PROJ_PELLET, 0, 2, 2.5, 0, 140, 0, 0, 4.0);
+    stepWorld(w, 1 / 30);
+    assert.equal(w.prActive[pr], 0, 'Fast projectile must hit player along swept segment without tunneling');
+    assert.ok(w.pHp[1] < 100, 'Swept projectile hit must damage player');
+  }
+
+  // 2. Fast-falling player lands on 0.15-stud thin floor without tunneling
+  {
+    const w = new WorldState();
+    w.resetPools();
+    // Ultra-thin 0.15-stud floor at y=0 (top=0.075, bottom=-0.075)
+    w.addBrick(0, 0, 0, 20, 0.15, 20, 0.4, 0.8, 0.4, MAT_STUDDED, BF_SOLID);
+    w.rebuildSpatialGrid();
+
+    w.pConnected[0] = 1;
+    w.pAlive[0] = 1;
+    w.pPosX[0] = 0;
+    w.pPosY[0] = 1.0;
+    w.pPosZ[0] = 0;
+    w.pVelY[0] = -80; // -2.67 studs/tick at dt=1/30
+    // Step with dt=0.05 (-4.0 studs/tick) to stress-test thin floor
+    stepWorld(w, 0.05);
+    assert.equal(w.pGrounded[0], 1, 'Fast-falling player must land on 0.15-stud thin floor');
+    assert.ok(w.pPosY[0] >= 0.05, `Player must not tunnel below thin floor (got y=${w.pPosY[0].toFixed(3)})`);
+  }
+
+  // 3. Debris bounces on elevated floor in MODE_OBBY
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.mode = MODE_OBBY;
+    w.standalonePlace = false;
+    // Elevated floor at y=20 (top=20.5)
+    w.addBrick(0, 20, 0, 20, 1, 20, 0.6, 0.6, 0.9, MAT_STUDDED, BF_SOLID);
+    w.rebuildSpatialGrid();
+
+    w.spawnDebris(0, 22, 0, 0, -10, 0, 0.5, 0.5, 0.5, 1, 0.5, 0, MAT_STUDDED, 5.0);
+    for (let t = 0; t < 20; t++) stepWorld(w, 1 / 30);
+    // Debris should have bounced and stayed above the elevated floor at y=20.5
+    assert.ok(w.dPosY[0] >= 20.4, `Debris in MODE_OBBY must collide with elevated floor at y=20.5 (got y=${w.dPosY[0].toFixed(2)})`);
+  }
+});
+
+test('Wave 2 #19: compact moving/vanishing/spleef brick lists, Inferno spatial spread, and BotController spleef list', () => {
+  const w = new WorldState();
+  w.resetPools();
+  const mover = w.addBrick(0, 2, 0, 4, 1, 4, 0.2, 0.8, 0.2, MAT_STUDDED, BF_SOLID);
+  w.setBrickMotion(mover, 1, 5, 2.0, 0);
+  const van = w.addBrick(10, 2, 0, 4, 1, 4, 0.2, 0.2, 0.8, MAT_STUDDED, BF_SOLID | BF_VANISHING);
+  const spl = w.addBrick(20, 2, 0, 4, 1, 4, 0.8, 0.8, 0.2, MAT_STUDDED, BF_SOLID | BF_SPLEEF);
+  assert.ok(w.movingBricks.includes(mover), 'movingBricks must contain mover');
+  assert.ok(w.vanishingBricks.includes(van), 'vanishingBricks must contain van');
+  assert.ok(w.spleefBricks.includes(spl), 'spleefBricks must contain spl');
+
+  // Verify moving brick actually moves via compact list
+  const startX = w.bPosX[mover];
+  stepWorld(w, 0.1);
+  assert.notEqual(w.bPosX[mover], startX, 'Moving brick must advance via compact movingBricks list');
+
+  // Verify BotController uses spleefBricks cleanly
+  w.mode = MODE_HUB;
+  w.standalonePlace = true;
+  w.pConnected[1] = 1;
+  w.pAlive[1] = 1;
+  w.pIsBot[1] = 1;
+  w.pPosX[1] = 12; w.pPosY[1] = 3; w.pPosZ[1] = 0;
+  const bots = new BotController();
+  bots.update(w, 1 / 30);
+  assert.ok(w.inMoveX[1] > 0.5, `Bot should steer toward spleef tile at x=20 (got inMoveX=${w.inMoveX[1].toFixed(2)})`);
+
+  // Verify Inferno spatial fire spread ignites near brick (dist=6 < 12) and NOT far brick (dist=30 > 12)
+  w.resetPools();
+  assert.equal(w.movingBricks.length, 0, 'resetPools must clear movingBricks');
+  assert.equal(w.vanishingBricks.length, 0, 'resetPools must clear vanishingBricks');
+  assert.equal(w.spleefBricks.length, 0, 'resetPools must clear spleefBricks');
+  w.mode = MODE_DISASTER;
+  w.roundPhase = 'active';
+  w.disasterPhase = DISASTER_PHASE_ACTIVE;
+  w.disasterType = DISASTER_INFERNO;
+  w.fireIgnited = 1;
+  w.fireSpreadTimer = 1.2;
+  const srcB = w.addBrick(0, 2, 0, 4, 4, 4, 1, 0.3, 0, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE | BF_BURNING);
+  w.bTimer[srcB] = 5.0;
+  const nearB = w.addBrick(6, 2, 0, 4, 4, 4, 0.8, 0.8, 0.8, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE);
+  const farB = w.addBrick(30, 2, 0, 4, 4, 4, 0.8, 0.8, 0.8, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE);
+  w.rebuildSpatialGrid();
+  stepWorld(w, 1 / 30);
+  assert.ok((w.bFlags[nearB] & BF_BURNING) !== 0, 'Inferno spatial spread must ignite nearby destructible brick');
+  assert.equal(w.bFlags[farB] & BF_BURNING, 0, 'Inferno spatial spread must not ignite distant brick');
+});
+
+test('Wave 2 #43: per-player pHitstopTimer freezes involved players without freezing unrelated players or projectiles', () => {
+  const w = new WorldState();
+  w.resetPools();
+  w.mode = MODE_SFOTH;
+  w.standalonePlace = false;
+  w.addBrick(0, -1, 0, 80, 2, 80, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  w.rebuildSpatialGrid();
+
+  // Player 0 (attacker) and Player 1 (victim) at origin; Player 2 (bystander) at x=20 walking +X
+  for (let p = 0; p < 3; p++) {
+    w.pConnected[p] = 1;
+    w.pAlive[p] = 1;
+    w.pHp[p] = 100;
+    w.pMaxHp[p] = 100;
+    w.pPosY[p] = 0.05;
+    w.pToolSlot[p] = 1;
+  }
+  w.pPosX[0] = 0; w.pPosZ[0] = 0; w.pYaw[0] = 0;
+  w.pPosX[1] = 0; w.pPosZ[1] = 2.5;
+  w.pPosX[2] = 20; w.pPosZ[2] = 0; w.inMoveX[2] = 1;
+
+  // Spawn an unrelated projectile at x=-20
+  const pr = w.spawnProjectile(PROJ_PELLET, 2, -20, 5, 0, 30, 0, 0, 3.0);
+
+  // Trigger sword lunge hit from Player 0 onto Player 1
+  w.inButtons[0] = BTN_LUNGE;
+  stepWorld(w, 1 / 30);
+  assert.ok(w.pHitstopTimer[0] > 0, 'Attacker should receive per-player hitstop');
+  assert.ok(w.pHitstopTimer[1] > 0, 'Victim should receive per-player hitstop');
+  assert.equal(w.pHitstopTimer[2], 0, 'Unrelated player must NOT receive hitstop');
+
+  // Step again while hitstop is active: Player 2 and projectile must continue moving!
+  const p2XBefore = w.pPosX[2];
+  const prXBefore = w.prPosX[pr];
+  w.inButtons[0] = 0;
+  stepWorld(w, 1 / 30);
+  assert.ok(w.pPosX[2] > p2XBefore + 0.1, `Unrelated player must keep moving during melee hitstop (before=${p2XBefore}, after=${w.pPosX[2]})`);
+  assert.ok(w.prPosX[pr] > prXBefore + 0.5, `Projectile must keep moving during melee hitstop (before=${prXBefore}, after=${w.prPosX[pr]})`);
+});
+
+test('Wave 2 #44: loadCustomPlace rejects/clamps NaN & out-of-bounds coords and projectiles respect custom killPlaneY', () => {
+  const w = new WorldState();
+  loadCustomPlace(
+    w,
+    [
+      { x: Number.NaN, y: 0, z: 0, sx: 4, sy: 1, sz: 4, colorIdx: 0, mat: MAT_STUDDED, flags: BF_SOLID },
+      { x: 0, y: Number.POSITIVE_INFINITY, z: 0, sx: 4, sy: 1, sz: 4, colorIdx: 0, mat: MAT_STUDDED, flags: BF_SOLID },
+      { x: 0, y: 0, z: 0, sx: Number.NaN, sy: 1, sz: 4, colorIdx: 0, mat: MAT_STUDDED, flags: BF_SOLID },
+      { x: 99999, y: -99999, z: 0, sx: 5000, sy: 0.01, sz: 5000, colorIdx: 1, mat: MAT_STUDDED, flags: BF_SOLID },
+    ],
+    [1],
+    -5 // custom killPlaneY = -5
+  );
+  // Only the 4th brick is valid (first 3 have NaN/Infinity and must be rejected)
+  assert.equal(w.brickCount, 1, 'NaN/Infinity bricks must be rejected by loadCustomPlace');
+  assert.equal(w.bPosX[0], 4096, 'Huge X coordinate must be clamped to 4096');
+  assert.equal(w.bPosY[0], -4096, 'Huge negative Y coordinate must be clamped to -4096');
+  assert.equal(w.bHalfX[0], 512, 'Huge sx must be clamped to 1024 (half=512)');
+  assert.ok(Math.abs(w.bHalfY[0] - 0.05) < 1e-6, `Tiny sy must be clamped to 0.1 (half=0.05, got ${w.bHalfY[0]})`);
+  assert.equal(w.killPlaneY, -5);
+
+  // Projectile below custom killPlaneY - 10 (= -15), even though above VOID_Y - 10 (= -38), must despawn!
+  const pr = w.spawnProjectile(PROJ_PELLET, 0, 0, -16, 0, 0, -1, 0, 5.0);
+  stepWorld(w, 1 / 30);
+  assert.equal(w.prActive[pr], 0, 'Projectile below custom killPlaneY - 10 must despawn');
+
+  // Conversely, when killPlaneY = -100, a projectile at y = -50 (below VOID_Y - 10) must stay active!
+  w.killPlaneY = -100;
+  const pr2 = w.spawnProjectile(PROJ_PELLET, 0, 0, -50, 0, 0, -1, 0, 5.0);
+  stepWorld(w, 1 / 30);
+  assert.equal(w.prActive[pr2], 1, 'Projectile above custom killPlaneY - 10 must stay active');
+});
+
+test('Wave 2 #15 regression: raycastBricks hits SHAPE_CYLINDER top cap cleanly', () => {
+  const w = new WorldState();
+  const idx = w.addBrick(0, 2, 0, 4, 4, 4, 1, 1, 1, 0, BF_SOLID, SHAPE_CYLINDER);
+  w.rebuildSpatialGrid();
+  const hit = w.raycastBricks(0, 10, 0, 0, -1, 0, 20, false);
+  assert.ok(hit, 'Downward ray must hit cylinder top cap');
+  assert.equal(hit.brickIdx, idx);
+  assert.ok(Math.abs(hit.hy - 4) < 0.05, `Expected top cap hit at y=4, got ${hit.hy}`);
 });

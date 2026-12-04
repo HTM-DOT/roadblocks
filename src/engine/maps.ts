@@ -976,7 +976,7 @@ export function loadCustomPlace(
     }
   }
   world.customTools = baseTools.slice(0, 6);
-  world.killPlaneY = killPlaneY;
+  world.killPlaneY = Number.isFinite(killPlaneY) ? Math.max(-4096, Math.min(4096, killPlaneY)) : -28;
   world.winnerSlot = -1;
   world.winnerText = '';
   world.roundPhase = 'active';
@@ -995,20 +995,34 @@ export function loadCustomPlace(
   const worldIdx = joints && joints.length > 0 ? new Int32Array(maxLoad).fill(-1) : null;
   for (let i = 0; i < maxLoad; i++) {
     const b = bricks[i];
+    if (
+      !b ||
+      !Number.isFinite(b.x) || !Number.isFinite(b.y) || !Number.isFinite(b.z) ||
+      !Number.isFinite(b.sx) || !Number.isFinite(b.sy) || !Number.isFinite(b.sz)
+    ) {
+      continue;
+    }
+    const bx = Math.max(-4096, Math.min(4096, b.x));
+    const by = Math.max(-4096, Math.min(4096, b.y));
+    const bz = Math.max(-4096, Math.min(4096, b.z));
+    const bsx = Math.max(0.25, Math.min(1024, b.sx));
+    const bsy = Math.max(0.1, Math.min(1024, b.sy));
+    const bsz = Math.max(0.25, Math.min(1024, b.sz));
     if ((b.flags ?? 0) & BF_NPC_SPAWN) {
       // Spawner markers are editor-only: spawn a humanoid with its feet at the marker base instead of building a brick.
-      world.spawnNpc(b.x, b.y - b.sy * 0.5, b.z, b.param ?? NPC_DEFAULT_PARAM, b.colorIdx || 0);
+      world.spawnNpc(bx, by - bsy * 0.5, bz, b.param ?? NPC_DEFAULT_PARAM, b.colorIdx || 0);
       continue;
     }
     const rgb = getBrickRGB(b.colorIdx || 0);
     const baseFlags = (b.flags ?? BF_SOLID) | (b.anchored === false ? (BF_DYNAMIC | BF_SOLID) : 0);
+    const alpha = typeof b.alpha === 'number' && Number.isFinite(b.alpha) ? Math.max(0, Math.min(1, b.alpha)) : 1.0;
     const idx = world.addBrick(
-      b.x, b.y, b.z,
-      Math.max(0.25, b.sx), Math.max(0.1, b.sy), Math.max(0.25, b.sz),
+      bx, by, bz,
+      bsx, bsy, bsz,
       rgb[0], rgb[1], rgb[2],
       b.mat ?? MAT_STUDDED,
       baseFlags,
-      b.alpha ?? 1.0,
+      alpha,
       b.param ?? 0
     );
     if (worldIdx) worldIdx[i] = idx;
@@ -1021,7 +1035,11 @@ export function loadCustomPlace(
         world.markRenderStaticDirty();
       }
       if (b.rotY) world.setBrickRotation(idx, b.rotY);
-      if (Array.isArray(b.quat) && b.quat.length === 4) {
+      if (
+        Array.isArray(b.quat) && b.quat.length === 4 &&
+        Number.isFinite(b.quat[0]) && Number.isFinite(b.quat[1]) &&
+        Number.isFinite(b.quat[2]) && Number.isFinite(b.quat[3])
+      ) {
         world.setBrickQuat(idx, b.quat[0], b.quat[1], b.quat[2], b.quat[3]);
       }
       if (typeof b.density === 'number' && Number.isFinite(b.density)) world.bDensity[idx] = Math.max(0.1, b.density);
@@ -1033,18 +1051,20 @@ export function loadCustomPlace(
         world.bClickDist[idx] = Math.max(2, Math.min(256, b.clickDist));
       }
       if (b.moveAxis && b.moveAxis > 0) {
+        const amp = typeof b.moveAmp === 'number' && Number.isFinite(b.moveAmp) ? b.moveAmp : 6;
+        const freq = typeof b.moveFreq === 'number' && Number.isFinite(b.moveFreq) ? b.moveFreq : 1.5;
         const phase = typeof b.movePhase === 'number' && Number.isFinite(b.movePhase) ? b.movePhase : 0;
-        world.setBrickMotion(idx, b.moveAxis, b.moveAmp || 6, b.moveFreq || 1.5, phase);
+        world.setBrickMotion(idx, b.moveAxis, amp, freq, phase);
       }
     }
     if ((b.mat === MAT_SPAWN || (b.flags & BF_TEAM_SPAWN)) && !(b.flags & BF_CHECKPOINT)) {
-      world.addSpawn(b.x, b.y + b.sy * 0.5 + 1.0, b.z, (b.flags & BF_TEAM_SPAWN) ? (b.param ?? 0) : 0);
+      world.addSpawn(bx, by + bsy * 0.5 + 1.0, bz, (b.flags & BF_TEAM_SPAWN) ? (b.param ?? 0) : 0);
       hasSpawn = true;
     }
     if (b.flags & BF_CHECKPOINT) {
       world.setCheckpointAt(
         typeof b.param === 'number' && b.param >= 0 ? b.param : world.cpCount,
-        b.x, b.y + b.sy * 0.5 + 1.0, b.z
+        bx, by + bsy * 0.5 + 1.0, bz
       );
     }
   }

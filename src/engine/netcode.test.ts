@@ -741,3 +741,180 @@ test('Track C #22: replay reconciliation corrects missed ackSeq >0.5 studs and p
   assert.ok(world.pCoyote[0] > 0.05, `pCoyote must be preserved across replay (got ${world.pCoyote[0]})`);
   assert.ok(world.pJumpBuf[0] > 0.05, `pJumpBuf must be preserved across replay (got ${world.pJumpBuf[0]})`);
 });
+
+test('Wave 2 #22: ReplayBuffer preserves predToolSlot and predSeatedBrick across replay', () => {
+  const world = new WorldState();
+  world.resetPools();
+  world.addBrick(0, -1, 0, 120, 2, 120, 0.5, 0.5, 0.5, 0, BF_SOLID);
+  world.rebuildSpatialGrid();
+  world.pConnected[0] = 1;
+  world.pAlive[0] = 1;
+  world.pPosX[0] = 0; world.pPosY[0] = 2; world.pPosZ[0] = 0;
+
+  const buf: ReplayBuffer = {
+    predSeq: new Uint32Array(64),
+    predX: new Float32Array(64),
+    predY: new Float32Array(64),
+    predZ: new Float32Array(64),
+    predMoveX: new Float32Array(64),
+    predMoveZ: new Float32Array(64),
+    predYaw: new Float32Array(64),
+    predPitch: new Float32Array(64),
+    predButtons: new Uint8Array(64),
+    predPrevButtons: new Uint8Array(64),
+    predCoyote: new Float32Array(64),
+    predJumpBuf: new Float32Array(64),
+    predToolSlot: new Uint8Array(64),
+    predSeatedBrick: new Int32Array(64).fill(-1),
+  };
+
+  const ack = 5;
+  const hi = ack & 63;
+  buf.predSeq[hi] = ack;
+  buf.predX[hi] = 0; buf.predY[hi] = 2; buf.predZ[hi] = 0;
+  buf.predToolSlot![hi] = 2;
+  buf.predSeatedBrick![hi] = 0;
+
+  // Simulate snapshot clobbering toolSlot & seatedBrick before reconciliation
+  world.pToolSlot[0] = 0;
+  world.pSeatedBrick[0] = -1;
+
+  reconcileLocalPlayerWithReplay(
+    world,
+    0,
+    ack,
+    ack,
+    new Float32Array([1.5, 2.0, 0, 0, 0, 0, 1]),
+    buf,
+    [0, 0, 0]
+  );
+
+  assert.equal(world.pToolSlot[0], 2, 'predToolSlot must be restored across replay');
+  assert.equal(world.pSeatedBrick[0], 0, 'predSeatedBrick must be restored across replay');
+});
+
+test('Wave 2 #23: SnapshotInterpolator extrapolates smoothly up to 150ms during jitter and clamps past 150ms', () => {
+  const world = new WorldState();
+  world.resetPools();
+  world.pConnected[0] = 1;
+  world.pConnected[1] = 1;
+  world.pPosX[1] = 10; world.pPosY[1] = 2; world.pPosZ[1] = 0;
+  world.pVelX[1] = 20; world.pVelY[1] = 0; world.pVelZ[1] = 0;
+
+  const interp = new SnapshotInterpolator();
+  interp.pushSnapshot(1000, world);
+
+  world.pPosX[1] = 12;
+  world.pVelX[1] = 20;
+  interp.pushSnapshot(1100, world);
+
+  // Sample at nowMs = 1275 => renderTime = 1175 => 75ms past newest snapshot (1100)
+  // Expected: damping = 1 - 0.5*(75/150) = 0.75; dx = 20 * 0.075 * 0.75 = 1.125 => x = 13.125
+  interp.sampleRemotePlayers(1275, 0, world);
+  assert.ok(
+    Math.abs(world.pPosX[1] - 13.125) < 0.05,
+    `Expected smooth damped extrapolation ~13.125 at +75ms jitter, got ${world.pPosX[1]}`
+  );
+
+  // Sample at nowMs = 1350 => renderTime = 1250 => 150ms past newest snapshot
+  // Expected: damping = 0.5; dx = 20 * 0.15 * 0.5 = 1.5 => x = 13.5
+  interp.sampleRemotePlayers(1350, 0, world);
+  const at150 = world.pPosX[1];
+  assert.ok(
+    Math.abs(at150 - 13.5) < 0.05,
+    `Expected clamped extrapolation ~13.5 at +150ms, got ${at150}`
+  );
+
+  // Sample far past 150ms (nowMs = 5000 => renderTime = 4900): must hold cleanly at 150ms cap
+  interp.sampleRemotePlayers(5000, 0, world);
+  assert.ok(
+    Math.abs(world.pPosX[1] - at150) < 1e-4,
+    `Expected remote player to hold cleanly past 150ms (got ${world.pPosX[1]}, expected ${at150})`
+  );
+});
+
+test('Wave 2 #46: Int16 yaw/velocity clamp & wrap without sign overflow + zero-alloc quat roundtrip', () => {
+  const host = new WorldState();
+  host.resetPools();
+  host.pConnected[0] = 1;
+  host.pAlive[0] = 1;
+  host.pConnected[1] = 1;
+  host.pAlive[1] = 1;
+  // yaw = 100 rad (> 5.2 rotations, previously overflowed Int16!)
+  host.pYaw[1] = 100;
+  // vel = 500 studs/s (> 327.67, previously wrapped sign to negative Int16!)
+  host.pVelX[1] = 500;
+  host.pVelY[1] = -500;
+  host.pVelZ[1] = 400;
+
+  const snap = new Uint8Array(encodeSnapshotPacket(host, 1));
+  const client = new WorldState();
+  client.resetPools();
+  applySnapshotPacket(new DataView(snap.buffer, snap.byteOffset, snap.byteLength), client, 0);
+
+  // Wrapped yaw of 100 rad into [-PI, PI]
+  const expectedYaw = ((100 + Math.PI) % (Math.PI * 2) + Math.PI * 2) % (Math.PI * 2) - Math.PI;
+  assert.ok(
+    Math.abs(client.pYaw[1] - expectedYaw) < 0.005,
+    `Wrapped yaw mismatch: got ${client.pYaw[1]}, expected ${expectedYaw}`
+  );
+  assert.ok(client.pVelX[1] > 327 && client.pVelX[1] <= 327.68, `VelX must clamp positive without sign wrap (got ${client.pVelX[1]})`);
+  assert.ok(client.pVelY[1] < -327 && client.pVelY[1] >= -327.68, `VelY must clamp negative without sign wrap (got ${client.pVelY[1]})`);
+  assert.ok(client.pVelZ[1] > 327 && client.pVelZ[1] <= 327.68, `VelZ must clamp positive without sign wrap (got ${client.pVelZ[1]})`);
+
+  // Smallest-three quaternion roundtrip across all 4 maxIdx branches
+  const qBuf = new ArrayBuffer(24);
+  const qView = new DataView(qBuf);
+  const out = new Float32Array(4);
+  const samples: Array<[number, number, number, number]> = [
+    [0.9, 0.2, -0.3, 0.2],
+    [0.1, -0.95, 0.2, 0.2],
+    [-0.2, 0.1, 0.92, -0.3],
+    [0.25, -0.15, 0.3, 0.9],
+  ];
+  for (const [qx, qy, qz, qw] of samples) {
+    const len = Math.hypot(qx, qy, qz, qw);
+    const nx = qx / len, ny = qy / len, nz = qz / len, nw = qw / len;
+    packSmallestThreeQuat(qView, 0, qx, qy, qz, qw);
+    unpackSmallestThreeQuat(qView, 0, out, 0);
+    const dot = Math.abs(nx * out[0] + ny * out[1] + nz * out[2] + nw * out[3]);
+    assert.ok(dot > 0.9999, `Quaternion roundtrip dot must be >0.9999 (got ${dot})`);
+  }
+});
+
+test('Wave 2 #47: P2P host stamps each peer own peer.lastSeq as ackSeq in snapshots', () => {
+  const world = new WorldState();
+  world.resetPools();
+  world.pConnected[0] = 1;
+  world.pConnected[1] = 1;
+  world.pConnected[2] = 1;
+
+  const net = new NetworkManager(world, {
+    onChat: () => {},
+    onRoundSync: () => {},
+    onStatusChange: () => {},
+    onPeerCountChange: () => {},
+  });
+  net.role = 'host';
+  net.transport = 'webrtc';
+
+  const sentA: Uint8Array[] = [];
+  const sentB: Uint8Array[] = [];
+  const makeDc = (sink: Uint8Array[]) => ({
+    readyState: 'open',
+    send: (d: Uint8Array) => sink.push(d),
+  });
+  (net as unknown as { peers: Array<Record<string, unknown>> }).peers.push(
+    { id: 'peer-a', slot: 1, lastSeq: 17, lastSeenMs: 1000, dc: makeDc(sentA) },
+    { id: 'peer-b', slot: 2, lastSeq: 42, lastSeenMs: 1000, dc: makeDc(sentB) }
+  );
+
+  net.tickNetwork(1033);
+
+  assert.equal(sentA.length, 1, 'Peer A must receive 1 snapshot');
+  assert.equal(sentB.length, 1, 'Peer B must receive 1 snapshot');
+  const ackA = new DataView(sentA[0].buffer, sentA[0].byteOffset, sentA[0].byteLength).getUint32(8, true);
+  const ackB = new DataView(sentB[0].buffer, sentB[0].byteOffset, sentB[0].byteLength).getUint32(8, true);
+  assert.equal(ackA, 17, `Peer A must receive its own ackSeq=17 (got ${ackA})`);
+  assert.equal(ackB, 42, `Peer B must receive its own ackSeq=42 (got ${ackB})`);
+});

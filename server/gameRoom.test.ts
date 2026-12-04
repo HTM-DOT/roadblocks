@@ -11,7 +11,7 @@ import {
   type PublishedPlaceRecord,
 } from './types';
 import { RoadblocksRepository } from './db';
-import { ServerGameRoom } from './gameRoom';
+import { ServerGameRoom, userHourlyScriptTix, pruneExpiredScriptTix } from './gameRoom';
 import { encodeBusBinary, decodeBusBinary, WsRoomHub, type BusAdapter, type SharedRoom } from './rooms';
 import crypto from 'node:crypto';
 import {
@@ -1198,3 +1198,150 @@ test('Track C #5: pg_notify bus chunks payloads >7900 bytes and reassembles loss
     try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
   }
 });
+
+test('Wave 2 #21: ServerGameRoom pose history rewind moves target to historical position and restores exact current position', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-wave2-lagcomp-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  const repo = await RoadblocksRepository.init();
+  try {
+    const room = new ServerGameRoom(
+      'wsrv-lagcomp',
+      'crossroads',
+      repo,
+      { sendBinaryToClient: () => {}, broadcastBinaryToRoom: () => {} },
+      false
+    );
+    room.addPlayer('attacker', 0, null, 'Attacker', defaultAvatar());
+    room.addPlayer('target', 1, null, 'Target', defaultAvatar());
+
+    // Record 6 ticks while target moves steadily along +X
+    const recordedX: number[] = [];
+    for (let t = 0; t < 6; t++) {
+      room.world.pPosX[1] = 10 + t * 2;
+      room.world.pPosY[1] = 5;
+      room.world.pPosZ[1] = 0;
+      room.world.pVelX[1] = 0;
+      room.world.pVelY[1] = 0;
+      room.world.pVelZ[1] = 0;
+      room.stepServerTick();
+      recordedX.push(room.world.pPosX[1]);
+    }
+
+    const currentTargetX = room.world.pPosX[1];
+    const currentAttackerX = room.world.pPosX[0];
+    let rewoundTargetX = -999;
+    let attackerDuringRewindX = -999;
+
+    // Rewind by 100ms (~3 ticks back at 30 Hz)
+    room.withLagCompensatedTargets(0, 100, () => {
+      rewoundTargetX = room.world.pPosX[1];
+      attackerDuringRewindX = room.world.pPosX[0];
+    });
+
+    assert.ok(
+      rewoundTargetX < currentTargetX - 2.0,
+      `Target must be rewound to earlier historical X (got ${rewoundTargetX}, current=${currentTargetX})`
+    );
+    assert.equal(attackerDuringRewindX, currentAttackerX, 'Attacker slot must NOT be rewound');
+    assert.equal(room.world.pPosX[1], currentTargetX, 'Target exact current X must be restored after callback');
+
+    // 11-byte PKT_PING with client-reported RTT populates server-side rttMs
+    room.handleClientBinary('attacker', Buffer.from(encodePingPacket(1234.5, 120)));
+    const internalPlayers = (room as unknown as { players: Map<string, { rttMs: number }> }).players;
+    assert.ok((internalPlayers.get('attacker')?.rttMs ?? 0) > 0, '11-byte PKT_PING must populate player rttMs');
+
+    // Script/KO teleport inside lag-comp callback must NOT be reverted in finally
+    room.withLagCompensatedTargets(0, 100, () => {
+      room.world.pPosX[1] = 99;
+      room.world.pPosY[1] = 5;
+      room.world.pPosZ[1] = 99;
+    });
+    assert.equal(room.world.pPosX[1], 99, 'Teleport inside lag-comp callback must persist after finally');
+    room.world.pPosX[1] = currentTargetX;
+
+    // Even if callback throws, exact position must be restored in finally
+    assert.throws(() => {
+      room.withLagCompensatedTargets(0, 100, () => {
+        throw new Error('boom');
+      });
+    }, /boom/);
+    assert.equal(room.world.pPosX[1], currentTargetX, 'Target position must be restored even when callback throws');
+
+    await room.dispose();
+  } finally {
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});
+
+test('Wave 2 #24: lastRxBinSeq eviction cap, coalesced rooms/presence broadcasts, and expired script Tix pruning', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-wave2-scale-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  const repo = await RoadblocksRepository.init();
+  try {
+    const hub = new WsRoomHub(null, repo);
+    const sentMsgs: Array<{ type?: string }> = [];
+    const fakeWs = {
+      readyState: 1,
+      send: (d: unknown) => {
+        if (typeof d === 'string') {
+          try { sentMsgs.push(JSON.parse(d) as { type?: string }); } catch { /* ignore */ }
+        }
+      },
+      on: () => {},
+      terminate: () => {},
+    };
+    hub.handleConnection(fakeWs as never);
+    await new Promise((r) => setTimeout(r, 15));
+    sentMsgs.length = 0;
+
+    // 1. Burst 20 broadcastRoomsLocal + broadcastPresence calls -> must coalesce into 1 each!
+    const h = hub as unknown as {
+      broadcastRoomsLocal: () => void;
+      broadcastPresence: () => void;
+      handleBusPayload: (raw: string) => void;
+      lastRxBinSeq: Map<string, number>;
+    };
+    for (let i = 0; i < 20; i++) {
+      h.broadcastRoomsLocal();
+      h.broadcastPresence();
+    }
+    await new Promise((r) => setTimeout(r, 260));
+    const roomUpdates = sentMsgs.filter((m) => m.type === 'rooms_update').length;
+    const presenceUpdates = sentMsgs.filter((m) => m.type === 'presence_list').length;
+    assert.equal(roomUpdates, 1, `20 burst broadcastRoomsLocal calls must coalesce to 1 (got ${roomUpdates})`);
+    assert.equal(presenceUpdates, 1, `20 burst broadcastPresence calls must coalesce to 1 (got ${presenceUpdates})`);
+
+    // 2. lastRxBinSeq must stay capped <= 4096 when 4500 distinct remote clients send frames
+    for (let i = 0; i < 4500; i++) {
+      h.handleBusPayload(JSON.stringify({ kind: 'bin', from: 'iso-other', seq: i + 1, toClientId: `c-${i}`, b64: 'AA==' }));
+    }
+    assert.ok(h.lastRxBinSeq.size <= 4096, `lastRxBinSeq must be capped at 4096 (got ${h.lastRxBinSeq.size})`);
+
+    // 3. userHourlyScriptTix prunes expired (>1h) entries once size exceeds 256
+    userHourlyScriptTix.clear();
+    const now = Date.now();
+    for (let i = 0; i < 270; i++) {
+      userHourlyScriptTix.set(`expired-u-${i}`, { windowStart: now - 3600_001, earned: 10 });
+    }
+    userHourlyScriptTix.set('fresh-u', { windowStart: now - 1000, earned: 5 });
+    pruneExpiredScriptTix(now);
+    assert.equal(userHourlyScriptTix.size, 1, `Expired entries must be pruned (got ${userHourlyScriptTix.size})`);
+    assert.ok(userHourlyScriptTix.has('fresh-u'), 'Fresh entry must be retained');
+    userHourlyScriptTix.clear();
+
+    hub.dispose();
+  } finally {
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});
+

@@ -76,6 +76,20 @@ export const PKT_GUI_OP = 18;
 export const PKT_GUI_CLICK = 19;
 
 export const INTERP_DELAY_MS = 100;
+export const MAX_EXTRAP_MS = 150;
+const TWO_PI = Math.PI * 2;
+
+function packYawInt16(yaw: number): number {
+  if (!Number.isFinite(yaw)) return 0;
+  let w = ((yaw + Math.PI) % TWO_PI + TWO_PI) % TWO_PI - Math.PI;
+  if (w < -Math.PI) w += TWO_PI;
+  return Math.max(-32767, Math.min(32767, Math.round(w * 1000)));
+}
+
+function packVelInt16(vel: number): number {
+  if (!Number.isFinite(vel)) return 0;
+  return Math.max(-32767, Math.min(32767, Math.round(vel * 100)));
+}
 const SNAP_RING_SIZE = 16;
 const MAX_SNAP_PROJ = 24;
 const MAX_SNAP_DEBRIS = 48;
@@ -91,6 +105,11 @@ const TX_SNAP_VIEW = new DataView(TX_SNAP_BUF);
 const TX_SNAP_U8 = new Uint8Array(TX_SNAP_BUF);
 
 const TX_EVENT_BUF = new ArrayBuffer(1024);
+const TX_UNICAST_RAW = new ArrayBuffer(8192);
+const TX_UNICAST_BUF = new Uint8Array(TX_UNICAST_RAW);
+const TX_UNICAST_VIEW = new DataView(TX_UNICAST_RAW);
+const TX_PEER_SNAP_U8: Uint8Array<ArrayBuffer>[] = Array.from({ length: MAX_PLAYERS }, () => new Uint8Array(new ArrayBuffer(8192)));
+const TX_PEER_SNAP_VIEW: DataView[] = TX_PEER_SNAP_U8.map((u) => new DataView(u.buffer));
 const TX_EVENT_VIEW = new DataView(TX_EVENT_BUF);
 const TX_EVENT_U8 = new Uint8Array(TX_EVENT_BUF);
 
@@ -222,10 +241,10 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
     v.setFloat32(o, world.pPosX[i], true); o += 4;
     v.setFloat32(o, world.pPosY[i], true); o += 4;
     v.setFloat32(o, world.pPosZ[i], true); o += 4;
-    v.setInt16(o, Math.round(world.pYaw[i] * 1000), true); o += 2;
-    v.setInt16(o, Math.round(world.pVelX[i] * 100), true); o += 2;
-    v.setInt16(o, Math.round(world.pVelY[i] * 100), true); o += 2;
-    v.setInt16(o, Math.round(world.pVelZ[i] * 100), true); o += 2;
+    v.setInt16(o, packYawInt16(world.pYaw[i]), true); o += 2;
+    v.setInt16(o, packVelInt16(world.pVelX[i]), true); o += 2;
+    v.setInt16(o, packVelInt16(world.pVelY[i]), true); o += 2;
+    v.setInt16(o, packVelInt16(world.pVelZ[i]), true); o += 2;
     v.setUint16(o, world.pKos[i], true); o += 2;
     v.setUint16(o, world.pWins[i], true); o += 2;
     v.setUint8(o++, Math.min(255, Math.round(world.pSwingTimer[i] * 200)));
@@ -421,7 +440,7 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
         v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.nPosX[n] * 32))), true); o += 2;
         v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.nPosY[n] * 32))), true); o += 2;
         v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.nPosZ[n] * 32))), true); o += 2;
-        v.setInt16(o, Math.round(world.nYaw[n] * 1000), true); o += 2;
+        v.setInt16(o, packYawInt16(world.nYaw[n]), true); o += 2;
         v.setInt8(o++, Math.max(-127, Math.min(127, Math.round(world.nVelX[n] * 4))));
         v.setInt8(o++, Math.max(-127, Math.min(127, Math.round(world.nVelZ[n] * 4))));
         v.setUint8(o++, Math.min(255, Math.round(world.nSwing[n] * 200)) | 0);
@@ -438,25 +457,29 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
 
 // Smallest-three quaternion compression (6 bytes: 2-bit largest index + three signed 15-bit components in [-1/sqrt2, +1/sqrt2])
 const INV_SQRT2 = Math.SQRT1_2;
+const QUAT_PACK_SCRATCH = new Float32Array(4);
 export function packSmallestThreeQuat(
   view: DataView,
   offset: number,
   qx: number, qy: number, qz: number, qw: number
 ): number {
-  const len = Math.hypot(qx, qy, qz, qw) || 1;
-  const q = [qx / len, qy / len, qz / len, qw / len];
+  const invLen = 1 / (Math.hypot(qx, qy, qz, qw) || 1);
+  QUAT_PACK_SCRATCH[0] = qx * invLen;
+  QUAT_PACK_SCRATCH[1] = qy * invLen;
+  QUAT_PACK_SCRATCH[2] = qz * invLen;
+  QUAT_PACK_SCRATCH[3] = qw * invLen;
   let maxIdx = 0;
-  let maxAbs = Math.abs(q[0]);
+  let maxAbs = Math.abs(QUAT_PACK_SCRATCH[0]);
   for (let i = 1; i < 4; i++) {
-    const a = Math.abs(q[i]);
+    const a = Math.abs(QUAT_PACK_SCRATCH[i]);
     if (a > maxAbs) { maxAbs = a; maxIdx = i; }
   }
-  const sign = q[maxIdx] < 0 ? -1 : 1;
+  const sign = QUAT_PACK_SCRATCH[maxIdx] < 0 ? -1 : 1;
   let c0 = 0, c1 = 0, c2 = 0;
   let k = 0;
   for (let i = 0; i < 4; i++) {
     if (i === maxIdx) continue;
-    const v = Math.max(-INV_SQRT2, Math.min(INV_SQRT2, q[i] * sign));
+    const v = Math.max(-INV_SQRT2, Math.min(INV_SQRT2, QUAT_PACK_SCRATCH[i] * sign));
     const q15 = Math.round(((v / INV_SQRT2) * 0.5 + 0.5) * 16383); // 14-bit unsigned [0..16383]
     if (k === 0) c0 = q15;
     else if (k === 1) c1 = q15;
@@ -480,16 +503,19 @@ export function unpackSmallestThreeQuat(
   const w1 = view.getUint16(offset + 2, true);
   const w2 = view.getUint16(offset + 4, true);
   const maxIdx = (w0 >>> 14) & 3;
-  const vals = [
-    (((w0 & 0x3fff) / 16383) * 2 - 1) * INV_SQRT2,
-    (((w1 & 0x3fff) / 16383) * 2 - 1) * INV_SQRT2,
-    (((w2 & 0x3fff) / 16383) * 2 - 1) * INV_SQRT2,
-  ];
-  const sumSq = vals[0] * vals[0] + vals[1] * vals[1] + vals[2] * vals[2];
+  const v0 = (((w0 & 0x3fff) / 16383) * 2 - 1) * INV_SQRT2;
+  const v1 = (((w1 & 0x3fff) / 16383) * 2 - 1) * INV_SQRT2;
+  const v2 = (((w2 & 0x3fff) / 16383) * 2 - 1) * INV_SQRT2;
+  const sumSq = v0 * v0 + v1 * v1 + v2 * v2;
   const largest = Math.sqrt(Math.max(0, 1 - sumSq));
-  let k = 0;
-  for (let i = 0; i < 4; i++) {
-    out[outOffset + i] = i === maxIdx ? largest : vals[k++];
+  if (maxIdx === 0) {
+    out[outOffset] = largest; out[outOffset + 1] = v0; out[outOffset + 2] = v1; out[outOffset + 3] = v2;
+  } else if (maxIdx === 1) {
+    out[outOffset] = v0; out[outOffset + 1] = largest; out[outOffset + 2] = v1; out[outOffset + 3] = v2;
+  } else if (maxIdx === 2) {
+    out[outOffset] = v0; out[outOffset + 1] = v1; out[outOffset + 2] = largest; out[outOffset + 3] = v2;
+  } else {
+    out[outOffset] = v0; out[outOffset + 1] = v1; out[outOffset + 2] = v2; out[outOffset + 3] = largest;
   }
   return offset + 6;
 }
@@ -767,9 +793,13 @@ export function encodeScriptFxPacket(
   return TX_EVENT_U8.subarray(0, o);
 }
 
-export function encodePingPacket(tsMs: number): Uint8Array<ArrayBuffer> {
+export function encodePingPacket(tsMs: number, rttMs = 0): Uint8Array<ArrayBuffer> {
   TX_EVENT_VIEW.setUint8(0, PKT_PING);
   TX_EVENT_VIEW.setFloat64(1, tsMs, true);
+  if (rttMs > 0) {
+    TX_EVENT_VIEW.setUint16(9, Math.max(0, Math.min(65535, Math.round(rttMs))), true);
+    return TX_EVENT_U8.subarray(0, 11);
+  }
   return TX_EVENT_U8.subarray(0, 9);
 }
 
@@ -944,6 +974,9 @@ export class SnapshotInterpolator {
   private readonly pX = new Float32Array(SNAP_RING_SIZE * MAX_PLAYERS);
   private readonly pY = new Float32Array(SNAP_RING_SIZE * MAX_PLAYERS);
   private readonly pZ = new Float32Array(SNAP_RING_SIZE * MAX_PLAYERS);
+  private readonly pVx = new Float32Array(SNAP_RING_SIZE * MAX_PLAYERS);
+  private readonly pVy = new Float32Array(SNAP_RING_SIZE * MAX_PLAYERS);
+  private readonly pVz = new Float32Array(SNAP_RING_SIZE * MAX_PLAYERS);
   private readonly pYaw = new Float32Array(SNAP_RING_SIZE * MAX_PLAYERS);
   private readonly pPresent = new Uint8Array(SNAP_RING_SIZE * MAX_PLAYERS);
   private head = 0;
@@ -966,21 +999,25 @@ export class SnapshotInterpolator {
       this.pX[base + i] = world.pPosX[i];
       this.pY[base + i] = world.pPosY[i];
       this.pZ[base + i] = world.pPosZ[i];
+      this.pVx[base + i] = world.pVelX[i];
+      this.pVy[base + i] = world.pVelY[i];
+      this.pVz[base + i] = world.pVelZ[i];
       this.pYaw[base + i] = world.pYaw[i];
     }
   }
 
   /**
-   * Smoothly interpolates remote players at (nowMs - INTERP_DELAY_MS) in-place.
+   * Smoothly interpolates remote players at (nowMs - INTERP_DELAY_MS) in-place,
+   * with bounded damped velocity extrapolation (up to MAX_EXTRAP_MS = 150 ms) during snapshot jitter.
    */
   public sampleRemotePlayers(nowMs: number, localSlot: number, world: WorldState): void {
-    if (this.count < 2) return;
+    if (this.count < 1) return;
     const renderTime = nowMs - INTERP_DELAY_MS;
 
     // Find newest snapshot <= renderTime and oldest > renderTime
     let idxA = -1;
     let idxB = -1;
-    let tA = -1;
+    let tA = -1e18;
     let tB = 1e18;
     for (let k = 0; k < this.count; k++) {
       const s = (this.head - 1 - k + SNAP_RING_SIZE) % SNAP_RING_SIZE;
@@ -994,18 +1031,64 @@ export class SnapshotInterpolator {
         idxB = s;
       }
     }
-    if (idxA < 0 || idxB < 0 || idxA === idxB) return;
-    const span = Math.max(1, tB - tA);
-    const alpha = Math.max(0, Math.min(1, (renderTime - tA) / span));
-    const baseA = idxA * MAX_PLAYERS;
-    const baseB = idxB * MAX_PLAYERS;
 
-    for (let i = 0; i < MAX_PLAYERS; i++) {
-      if (i === localSlot || !this.pPresent[baseA + i] || !this.pPresent[baseB + i]) continue;
-      world.pPosX[i] = this.pX[baseA + i] + (this.pX[baseB + i] - this.pX[baseA + i]) * alpha;
-      world.pPosY[i] = this.pY[baseA + i] + (this.pY[baseB + i] - this.pY[baseA + i]) * alpha;
-      world.pPosZ[i] = this.pZ[baseA + i] + (this.pZ[baseB + i] - this.pZ[baseA + i]) * alpha;
-      world.pYaw[i] = lerpAngle(this.pYaw[baseA + i], this.pYaw[baseB + i], alpha);
+    if (idxA >= 0 && idxB >= 0 && idxA !== idxB) {
+      const span = Math.max(1, tB - tA);
+      const alpha = Math.max(0, Math.min(1, (renderTime - tA) / span));
+      const baseA = idxA * MAX_PLAYERS;
+      const baseB = idxB * MAX_PLAYERS;
+      for (let i = 0; i < MAX_PLAYERS; i++) {
+        if (i === localSlot || !this.pPresent[baseA + i] || !this.pPresent[baseB + i]) continue;
+        world.pPosX[i] = this.pX[baseA + i] + (this.pX[baseB + i] - this.pX[baseA + i]) * alpha;
+        world.pPosY[i] = this.pY[baseA + i] + (this.pY[baseB + i] - this.pY[baseA + i]) * alpha;
+        world.pPosZ[i] = this.pZ[baseA + i] + (this.pZ[baseB + i] - this.pZ[baseA + i]) * alpha;
+        world.pYaw[i] = lerpAngle(this.pYaw[baseA + i], this.pYaw[baseB + i], alpha);
+      }
+      return;
+    }
+
+    // Bounded damped extrapolation when renderTime runs past the newest snapshot (jitter > INTERP_DELAY_MS)
+    if (idxA >= 0 && idxB < 0) {
+      const rawExtrapMs = renderTime - tA;
+      if (rawExtrapMs <= 0) return;
+      const extrapMs = Math.min(MAX_EXTRAP_MS, rawExtrapMs);
+      const damping = 1 - 0.5 * (extrapMs / MAX_EXTRAP_MS);
+      const dtEff = (extrapMs * 0.001) * damping;
+      const baseA = idxA * MAX_PLAYERS;
+
+      // Find second-newest snapshot for finite-difference velocity fallback
+      let idxPrev = -1;
+      let tPrev = -1e18;
+      for (let k = 0; k < this.count; k++) {
+        const s = (this.head - 1 - k + SNAP_RING_SIZE) % SNAP_RING_SIZE;
+        if (s === idxA) continue;
+        const t = this.times[s];
+        if (t < tA && t > tPrev) {
+          tPrev = t;
+          idxPrev = s;
+        }
+      }
+      const basePrev = idxPrev >= 0 ? idxPrev * MAX_PLAYERS : -1;
+      const invDtPrev = idxPrev >= 0 && tA - tPrev >= 1 ? 1000 / (tA - tPrev) : 0;
+
+      for (let i = 0; i < MAX_PLAYERS; i++) {
+        if (i === localSlot || !this.pPresent[baseA + i]) continue;
+        let vx = this.pVx[baseA + i];
+        let vy = this.pVy[baseA + i];
+        let vz = this.pVz[baseA + i];
+        if (vx === 0 && vy === 0 && vz === 0 && basePrev >= 0 && invDtPrev > 0 && this.pPresent[basePrev + i]) {
+          const fvx = (this.pX[baseA + i] - this.pX[basePrev + i]) * invDtPrev;
+          const fvy = (this.pY[baseA + i] - this.pY[basePrev + i]) * invDtPrev;
+          const fvz = (this.pZ[baseA + i] - this.pZ[basePrev + i]) * invDtPrev;
+          if (fvx * fvx + fvy * fvy + fvz * fvz <= 10000) {
+            vx = fvx; vy = fvy; vz = fvz;
+          }
+        }
+        world.pPosX[i] = this.pX[baseA + i] + vx * dtEff;
+        world.pPosY[i] = this.pY[baseA + i] + vy * dtEff;
+        world.pPosZ[i] = this.pZ[baseA + i] + vz * dtEff;
+        world.pYaw[i] = this.pYaw[baseA + i];
+      }
     }
   }
 }
@@ -1979,6 +2062,7 @@ export function applySnapshotPacket(
         const moved = Math.abs(world.bPosX[idx] - bx) > 0.04 || Math.abs(world.bPosY[idx] - by) > 0.04 || Math.abs(world.bPosZ[idx] - bz) > 0.04;
         world.bActive[idx] = active;
         world.bFlags[idx] = flagsFull;
+        world.syncBrickBehaviorLists(idx);
         world.bColR[idx] = cr;
         world.bColG[idx] = cg;
         world.bColB[idx] = cb;
@@ -2148,6 +2232,8 @@ export interface ReplayBuffer {
   predPrevButtons: Uint8Array;
   predCoyote?: Float32Array;
   predJumpBuf?: Float32Array;
+  predToolSlot?: Uint8Array;
+  predSeatedBrick?: Int32Array;
 }
 
 /**
@@ -2247,6 +2333,8 @@ export function reconcileLocalPlayerWithReplay(
   world.pGrounded[s] = srvGrounded;
   world.pCoyote[s] = srvGrounded ? 0.11 : (buf.predCoyote ? Math.max(0, Math.min(0.11, buf.predCoyote[hi])) : Math.max(0, Math.min(0.11, prevCoyote)));
   world.pJumpBuf[s] = buf.predJumpBuf ? Math.max(0, Math.min(0.15, buf.predJumpBuf[hi])) : Math.max(0, Math.min(0.15, prevJumpBuf));
+  if (buf.predToolSlot) world.pToolSlot[s] = buf.predToolSlot[hi];
+  if (buf.predSeatedBrick) world.pSeatedBrick[s] = buf.predSeatedBrick[hi];
   buf.predX[hi] = srvPx;
   buf.predY[hi] = srvPy;
   buf.predZ[hi] = srvPz;
@@ -2263,10 +2351,12 @@ export function reconcileLocalPlayerWithReplay(
     world.inPitch[s] = buf.predPitch[ki];
     world.inButtons[s] = buf.predButtons[ki];
     world.inPrevButtons[s] = buf.predPrevButtons[ki];
+    if (buf.predToolSlot) world.pToolSlot[s] = buf.predToolSlot[ki];
     stepSinglePlayer(world, s, 1 / 30, undefined, true);
     buf.predX[ki] = world.pPosX[s];
     buf.predY[ki] = world.pPosY[s];
     buf.predZ[ki] = world.pPosZ[s];
+    if (buf.predSeatedBrick) buf.predSeatedBrick[ki] = world.pSeatedBrick[s];
   }
 
   // Restore live inputs
@@ -2363,6 +2453,8 @@ export class NetworkManager {
   private readonly predPrevButtons = new Uint8Array(64);
   private readonly predCoyote = new Float32Array(64);
   private readonly predJumpBuf = new Float32Array(64);
+  private readonly predToolSlot = new Uint8Array(64);
+  private readonly predSeatedBrick = new Int32Array(64).fill(-1);
   private readonly replayBuf: ReplayBuffer = {
     predSeq: this.predSeq,
     predX: this.predX,
@@ -2376,6 +2468,8 @@ export class NetworkManager {
     predPrevButtons: this.predPrevButtons,
     predCoyote: this.predCoyote,
     predJumpBuf: this.predJumpBuf,
+    predToolSlot: this.predToolSlot,
+    predSeatedBrick: this.predSeatedBrick,
   };
   private readonly srvLocalStateScratch = new Float32Array(7);
   private readonly appliedCorrScratch: [number, number, number] = [0, 0, 0];
@@ -3438,8 +3532,52 @@ export class NetworkManager {
         }
       }
       if (this.peers.length > 0) {
-        const snap = encodeSnapshotPacket(this.world, this.peers[0].lastSeq);
-        this.broadcastRaw(snap);
+        const baseSnap = encodeSnapshotPacket(this.world, 0);
+        if (this.transport === 'ws' && this.wsRoom && this.wsRoom.readyState === WebSocket.OPEN) {
+          const snapLen = baseSnap.byteLength;
+          if (snapLen + 2 <= TX_UNICAST_BUF.byteLength) {
+            TX_UNICAST_BUF[0] = 0xfd;
+            TX_UNICAST_BUF.set(baseSnap, 2);
+            for (let i = 0; i < this.peers.length; i++) {
+              const p = this.peers[i];
+              TX_UNICAST_BUF[1] = p.slot & 0xff;
+              TX_UNICAST_VIEW.setUint32(10, p.lastSeq >>> 0, true);
+              const slice = TX_UNICAST_BUF.subarray(0, snapLen + 2);
+              this.txBytesWindow += slice.byteLength;
+              this.wsRoom.send(slice);
+            }
+          } else {
+            TX_SNAP_VIEW.setUint32(8, this.peers[0].lastSeq >>> 0, true);
+            this.txBytesWindow += baseSnap.byteLength;
+            this.wsRoom.send(baseSnap);
+          }
+        } else {
+          const snapLen = baseSnap.byteLength;
+          for (let i = 0; i < this.peers.length; i++) {
+            const p = this.peers[i];
+            const slotIdx = (p.slot >= 0 && p.slot < MAX_PLAYERS) ? p.slot : (i % MAX_PLAYERS);
+            const peerU8 = TX_PEER_SNAP_U8[slotIdx];
+            const peerView = TX_PEER_SNAP_VIEW[slotIdx];
+            let peerSlice: Uint8Array<ArrayBuffer>;
+            if (snapLen <= peerU8.byteLength) {
+              peerU8.set(baseSnap, 0);
+              peerView.setUint32(8, p.lastSeq >>> 0, true);
+              peerSlice = peerU8.subarray(0, snapLen);
+            } else {
+              TX_SNAP_VIEW.setUint32(8, p.lastSeq >>> 0, true);
+              peerSlice = baseSnap;
+            }
+            if (this.bc) {
+              this.txBytesWindow += peerSlice.byteLength;
+              this.bc.postMessage({ from: 'host', to: p.id, data: peerSlice });
+            }
+            const dc = p.dc;
+            if (dc && dc.readyState === 'open') {
+              this.txBytesWindow += peerSlice.byteLength;
+              dc.send(peerSlice);
+            }
+          }
+        }
       }
     } else if (this.role === 'client') {
       // Retry PKT_JOIN until host sends PKT_WELCOME (prevents lost handshake on UDP DataChannel)
@@ -3486,6 +3624,8 @@ export class NetworkManager {
         this.predPrevButtons[hi] = this.lastSentButtons;
         this.predCoyote[hi] = this.world.pCoyote[s];
         this.predJumpBuf[hi] = this.world.pJumpBuf[s];
+        this.predToolSlot[hi] = this.world.pToolSlot[s];
+        this.predSeatedBrick[hi] = this.world.pSeatedBrick[s];
         this.lastSentButtons = btns;
         const pkt = encodeInputPacket(
           seq,
@@ -3514,7 +3654,7 @@ export class NetworkManager {
       // Send binary RTT ping every 2 seconds
       if (this.clientWelcomed && nowMs - this.lastPingSendMs >= 2000) {
         this.lastPingSendMs = nowMs;
-        const pingPkt = encodePingPacket(nowMs);
+        const pingPkt = encodePingPacket(nowMs, this.pingMs);
         if (this.transport === 'ws' && this.wsRoom && this.wsRoom.readyState === WebSocket.OPEN) {
           this.wsRoom.send(pingPkt);
         } else if (this.clientDC && this.clientDC.readyState === 'open') {

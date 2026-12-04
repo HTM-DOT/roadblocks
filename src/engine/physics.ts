@@ -520,6 +520,17 @@ export class WorldState {
   private queryStamp = new Uint32Array(MAX_BRICKS);
   private queryToken = 0;
   public queryOut = new Uint16Array(2048);
+  public rayHitT = 0;
+
+  // Compact active brick lists (eliminates per-tick O(brickCount) scans)
+  public movingBricks: number[] = [];
+  public vanishingBricks: number[] = [];
+  public spleefBricks: number[] = [];
+  public finishBricks: number[] = [];
+  private inMovingBricks = new Uint8Array(MAX_BRICKS);
+  private inVanishingBricks = new Uint8Array(MAX_BRICKS);
+  private inSpleefBricks = new Uint8Array(MAX_BRICKS);
+  private inFinishBricks = new Uint8Array(MAX_BRICKS);
 
   // Dynamic rigid-body debris pool (ring buffer)
   public debrisCursor = 0;
@@ -602,6 +613,7 @@ export class WorldState {
   public pSwingTimer = new Float32Array(MAX_PLAYERS);
   public pLungeTimer = new Float32Array(MAX_PLAYERS);
   public pCooldown = new Float32Array(MAX_PLAYERS);
+  public pHitstopTimer = new Float32Array(MAX_PLAYERS);
   public pToolSlot = new Uint8Array(MAX_PLAYERS); // 0=none, 1..3=hotbar slot
   public pCheckpoint = new Int8Array(MAX_PLAYERS);
   public pTeam = new Int8Array(MAX_PLAYERS);
@@ -797,6 +809,15 @@ export class WorldState {
     this.largeBrickPos.fill(-1);
     this.brickGridTier.fill(0);
     this.gridBuilt = false;
+    this.movingBricks.length = 0;
+    this.vanishingBricks.length = 0;
+    this.spleefBricks.length = 0;
+    this.finishBricks.length = 0;
+    this.inMovingBricks.fill(0);
+    this.inVanishingBricks.fill(0);
+    this.inSpleefBricks.fill(0);
+    this.inFinishBricks.fill(0);
+    this.pHitstopTimer.fill(0);
     this.gravity = GRAVITY;
     this.killPlaneY = VOID_Y;
     this.hazardFluidActive = false;
@@ -908,6 +929,30 @@ export class WorldState {
     this.bAwake[idx] = (flags & BF_DYNAMIC) ? 1 : 0;
     this.bTagIdx[idx] = 0;
     this.bPromptIdx[idx] = 0;
+    if (flags & BF_MOVING) {
+      if (!this.inMovingBricks[idx]) {
+        this.inMovingBricks[idx] = 1;
+        this.movingBricks.push(idx);
+      }
+    }
+    if (flags & BF_VANISHING) {
+      if (!this.inVanishingBricks[idx]) {
+        this.inVanishingBricks[idx] = 1;
+        this.vanishingBricks.push(idx);
+      }
+    }
+    if (flags & BF_SPLEEF) {
+      if (!this.inSpleefBricks[idx]) {
+        this.inSpleefBricks[idx] = 1;
+        this.spleefBricks.push(idx);
+      }
+    }
+    if (flags & BF_FINISH) {
+      if (!this.inFinishBricks[idx]) {
+        this.inFinishBricks[idx] = 1;
+        this.finishBricks.push(idx);
+      }
+    }
     if (this.gridBuilt) {
       this.insertBrickIntoGrid(idx);
     }
@@ -1095,13 +1140,137 @@ export class WorldState {
     this.updateBrickInGrid(idx);
   }
 
-  public raycastBricks(
+  private rayIntersectBrick(
+    i: number,
+    ox: number, oy: number, oz: number,
+    dx: number, dy: number, dz: number,
+    invX: number, invY: number, invZ: number
+  ): number {
+    const bx = this.bPosX[i];
+    const by = this.bPosY[i];
+    const bz = this.bPosZ[i];
+
+    if (isRotatedBrick(this, i)) {
+      const qo = i * 4;
+      const qx = this.bQuat[qo];
+      const qy = this.bQuat[qo + 1];
+      const qz = this.bQuat[qo + 2];
+      const qw = (qx === 0 && qy === 0 && qz === 0 && this.bQuat[qo + 3] === 0) ? 1 : this.bQuat[qo + 3];
+      // Transform ray origin and direction into brick local space via inv(quat) = (-qx, -qy, -qz, qw)
+      const rx = ox - bx, ry = oy - by, rz = oz - bz;
+      const tOx = 2 * (-qy * rz + qz * ry);
+      const tOy = 2 * (-qz * rx + qx * rz);
+      const tOz = 2 * (-qx * ry + qy * rx);
+      const lox = rx + qw * tOx + (-qy * tOz + qz * tOy);
+      const loy = ry + qw * tOy + (-qz * tOx + qx * tOz);
+      const loz = rz + qw * tOz + (-qx * tOy + qy * tOx);
+
+      const tDx = 2 * (-qy * dz + qz * dy);
+      const tDy = 2 * (-qz * dx + qx * dz);
+      const tDz = 2 * (-qx * dy + qy * dx);
+      const ldx = dx + qw * tDx + (-qy * tDz + qz * tDy);
+      const ldy = dy + qw * tDy + (-qz * tDx + qx * tDz);
+      const ldz = dz + qw * tDz + (-qx * tDy + qy * tDx);
+
+      const lInvX = ldx !== 0 ? 1 / ldx : 1e9;
+      const lInvY = ldy !== 0 ? 1 / ldy : 1e9;
+      const lInvZ = ldz !== 0 ? 1 / ldz : 1e9;
+      const hx = this.bHalfX[i], hy = this.bHalfY[i], hz = this.bHalfZ[i];
+      const t1 = (-hx - lox) * lInvX;
+      const t2 = (hx - lox) * lInvX;
+      const t3 = (-hy - loy) * lInvY;
+      const t4 = (hy - loy) * lInvY;
+      const t5 = (-hz - loz) * lInvZ;
+      const t6 = (hz - loz) * lInvZ;
+      const tmin = Math.max(Math.min(t1, t2), Math.min(t3, t4), Math.min(t5, t6));
+      const tmax = Math.min(Math.max(t1, t2), Math.max(t3, t4), Math.max(t5, t6));
+      if (tmax < 0 || tmin > tmax || tmin <= 0) return -1;
+      return tmin;
+    }
+
+    const whx = this.brickWorldHalfX(i);
+    const hy = this.bHalfY[i];
+    const whz = this.brickWorldHalfZ(i);
+
+    const t1 = (bx - whx - ox) * invX;
+    const t2 = (bx + whx - ox) * invX;
+    const t3 = (by - hy - oy) * invY;
+    const t4 = (by + hy - oy) * invY;
+    const t5 = (bz - whz - oz) * invZ;
+    const t6 = (bz + whz - oz) * invZ;
+
+    const tmin = Math.max(Math.min(t1, t2), Math.min(t3, t4), Math.min(t5, t6));
+    const tmax = Math.min(Math.max(t1, t2), Math.max(t3, t4), Math.max(t5, t6));
+    if (tmax < 0 || tmin > tmax || tmin <= 0) return -1;
+
+    const shape = this.bShape[i];
+    if (shape === SHAPE_SPHERE) {
+      const ix = 1 / Math.max(0.001, whx);
+      const iy = 1 / Math.max(0.001, hy);
+      const iz = 1 / Math.max(0.001, whz);
+      const rox = (ox - bx) * ix, roy = (oy - by) * iy, roz = (oz - bz) * iz;
+      const rdx = dx * ix, rdy = dy * iy, rdz = dz * iz;
+      const a = rdx * rdx + rdy * rdy + rdz * rdz;
+      if (a <= 1e-12) return -1;
+      const b = rox * rdx + roy * rdy + roz * rdz;
+      const c = rox * rox + roy * roy + roz * roz - 1;
+      const disc = b * b - a * c;
+      if (disc < 0) return -1;
+      const sq = Math.sqrt(disc);
+      const ta = (-b - sq) / a;
+      if (ta > 0) return ta;
+      const tb = (-b + sq) / a;
+      return tb > 0 ? tb : -1;
+    }
+    if (shape === SHAPE_CYLINDER) {
+      const ix = 1 / Math.max(0.001, whx);
+      const iz = 1 / Math.max(0.001, whz);
+      const rox = (ox - bx) * ix, roz = (oz - bz) * iz;
+      const rdx = dx * ix, rdz = dz * iz;
+      const tYMin = Math.min(t3, t4);
+      const tYMax = Math.max(t3, t4);
+      const a = rdx * rdx + rdz * rdz;
+      if (a <= 1e-12) {
+        if (rox * rox + roz * roz > 1) return -1;
+        return tYMin > 0 ? tYMin : -1;
+      }
+      const b = rox * rdx + roz * rdz;
+      const c = rox * rox + roz * roz - 1;
+      const disc = b * b - a * c;
+      if (disc < 0) return -1;
+      const sq = Math.sqrt(disc);
+      const tCMin = (-b - sq) / a;
+      const tCMax = (-b + sq) / a;
+      const tEnter = Math.max(tYMin, tCMin);
+      const tExit = Math.min(tYMax, tCMax);
+      if (tExit < 0 || tEnter > tExit || tEnter <= 0) return -1;
+      return tEnter;
+    }
+    if (shape === SHAPE_CORNER_WEDGE) {
+      const hx = ox + dx * tmin;
+      const hyP = oy + dy * tmin;
+      const hz = oz + dz * tmin;
+      if (hyP > getCornerWedgeSurfaceY(this, i, hx, hz) + 0.05) {
+        const tMid = (tmin + tmax) * 0.5;
+        const my = oy + dy * tMid;
+        if (my > getCornerWedgeSurfaceY(this, i, ox + dx * tMid, oz + dz * tMid) + 0.05) {
+          return -1;
+        }
+        return tMid;
+      }
+    }
+    return tmin;
+  }
+
+  /** Zero-allocation raycast returning brick index (-1 on miss) and storing hit distance in this.rayHitT. */
+  public raycastBrickHit(
     ox: number, oy: number, oz: number,
     dx: number, dy: number, dz: number,
     maxDist = 400,
     solidOrClickable = false
-  ): { brickIdx: number; dist: number; hx: number; hy: number; hz: number; nx: number; ny: number; nz: number } | null {
-    if (maxDist <= 0 || (dx === 0 && dy === 0 && dz === 0)) return null;
+  ): number {
+    this.rayHitT = maxDist;
+    if (maxDist <= 0 || (dx === 0 && dy === 0 && dz === 0)) return -1;
     const invX = dx !== 0 ? 1 / dx : 1e9;
     const invY = dy !== 0 ? 1 / dy : 1e9;
     const invZ = dz !== 0 ? 1 / dz : 1e9;
@@ -1113,26 +1282,11 @@ export class WorldState {
     if (!this.gridBuilt || !Number.isFinite(maxDist) || maxDist > 8192) {
       for (let i = 0; i < this.brickCount; i++) {
         if (!this.bActive[i] || !(this.bFlags[i] & mask)) continue;
-        const whx = this.brickWorldHalfX(i);
-        const hy = this.bHalfY[i];
-        const whz = this.brickWorldHalfZ(i);
-        const bx = this.bPosX[i];
-        const by = this.bPosY[i];
-        const bz = this.bPosZ[i];
-
-        const t1 = (bx - whx - ox) * invX;
-        const t2 = (bx + whx - ox) * invX;
-        const t3 = (by - hy - oy) * invY;
-        const t4 = (by + hy - oy) * invY;
-        const t5 = (bz - whz - oz) * invZ;
-        const t6 = (bz + whz - oz) * invZ;
-
-        const tmin = Math.max(Math.min(t1, t2), Math.min(t3, t4), Math.min(t5, t6));
-        const tmax = Math.min(Math.max(t1, t2), Math.max(t3, t4), Math.max(t5, t6));
-        if (tmax < 0 || tmin > tmax || tmin <= 0 || tmin >= bestT) continue;
-
-        bestT = tmin;
-        bestIdx = i;
+        const tmin = this.rayIntersectBrick(i, ox, oy, oz, dx, dy, dz, invX, invY, invZ);
+        if (tmin > 0 && tmin < bestT) {
+          bestT = tmin;
+          bestIdx = i;
+        }
       }
     } else {
       let token = ++this.queryToken;
@@ -1148,24 +1302,8 @@ export class WorldState {
         const i = this.largeBricks[k];
         if (!this.bActive[i] || !(this.bFlags[i] & mask) || this.queryStamp[i] === token) continue;
         this.queryStamp[i] = token;
-        const whx = this.brickWorldHalfX(i);
-        const hy = this.bHalfY[i];
-        const whz = this.brickWorldHalfZ(i);
-        const bx = this.bPosX[i];
-        const by = this.bPosY[i];
-        const bz = this.bPosZ[i];
-
-        const t1 = (bx - whx - ox) * invX;
-        const t2 = (bx + whx - ox) * invX;
-        const t3 = (by - hy - oy) * invY;
-        const t4 = (by + hy - oy) * invY;
-        const t5 = (bz - whz - oz) * invZ;
-        const t6 = (bz + whz - oz) * invZ;
-
-        const tmin = Math.max(Math.min(t1, t2), Math.min(t3, t4), Math.min(t5, t6));
-        const tmax = Math.min(Math.max(t1, t2), Math.max(t3, t4), Math.max(t5, t6));
-        if (tmax < 0 || tmin > tmax || tmin <= 0) continue;
-        if (tmin < bestT || (tmin === bestT && (bestIdx < 0 || i < bestIdx))) {
+        const tmin = this.rayIntersectBrick(i, ox, oy, oz, dx, dy, dz, invX, invY, invZ);
+        if (tmin > 0 && (tmin < bestT || (tmin === bestT && (bestIdx < 0 || i < bestIdx)))) {
           bestT = tmin;
           bestIdx = i;
         }
@@ -1192,23 +1330,8 @@ export class WorldState {
             const i = this.gridBrick[node];
             if (this.bActive[i] && (this.bFlags[i] & mask) && this.queryStamp[i] !== token) {
               this.queryStamp[i] = token;
-              const whx = this.brickWorldHalfX(i);
-              const hy = this.bHalfY[i];
-              const whz = this.brickWorldHalfZ(i);
-              const bx = this.bPosX[i];
-              const by = this.bPosY[i];
-              const bz = this.bPosZ[i];
-
-              const t1 = (bx - whx - ox) * invX;
-              const t2 = (bx + whx - ox) * invX;
-              const t3 = (by - hy - oy) * invY;
-              const t4 = (by + hy - oy) * invY;
-              const t5 = (bz - whz - oz) * invZ;
-              const t6 = (bz + whz - oz) * invZ;
-
-              const tmin = Math.max(Math.min(t1, t2), Math.min(t3, t4), Math.min(t5, t6));
-              const tmax = Math.min(Math.max(t1, t2), Math.max(t3, t4), Math.max(t5, t6));
-              if (tmax >= 0 && tmin <= tmax && tmin > 0 && (tmin < bestT || (tmin === bestT && (bestIdx < 0 || i < bestIdx)))) {
+              const tmin = this.rayIntersectBrick(i, ox, oy, oz, dx, dy, dz, invX, invY, invZ);
+              if (tmin > 0 && (tmin < bestT || (tmin === bestT && (bestIdx < 0 || i < bestIdx)))) {
                 bestT = tmin;
                 bestIdx = i;
               }
@@ -1253,23 +1376,8 @@ export class WorldState {
             const i = this.gridLargeBrick[node];
             if (this.bActive[i] && (this.bFlags[i] & mask) && this.queryStamp[i] !== token) {
               this.queryStamp[i] = token;
-              const whx = this.brickWorldHalfX(i);
-              const hy = this.bHalfY[i];
-              const whz = this.brickWorldHalfZ(i);
-              const bx = this.bPosX[i];
-              const by = this.bPosY[i];
-              const bz = this.bPosZ[i];
-
-              const t1 = (bx - whx - ox) * invX;
-              const t2 = (bx + whx - ox) * invX;
-              const t3 = (by - hy - oy) * invY;
-              const t4 = (by + hy - oy) * invY;
-              const t5 = (bz - whz - oz) * invZ;
-              const t6 = (bz + whz - oz) * invZ;
-
-              const tmin = Math.max(Math.min(t1, t2), Math.min(t3, t4), Math.min(t5, t6));
-              const tmax = Math.min(Math.max(t1, t2), Math.max(t3, t4), Math.max(t5, t6));
-              if (tmax >= 0 && tmin <= tmax && tmin > 0 && (tmin < bestT || (tmin === bestT && (bestIdx < 0 || i < bestIdx)))) {
+              const tmin = this.rayIntersectBrick(i, ox, oy, oz, dx, dy, dz, invX, invY, invZ);
+              if (tmin > 0 && (tmin < bestT || (tmin === bestT && (bestIdx < 0 || i < bestIdx)))) {
                 bestT = tmin;
                 bestIdx = i;
               }
@@ -1294,7 +1402,19 @@ export class WorldState {
       }
     }
 
+    this.rayHitT = bestT;
+    return bestIdx;
+  }
+
+  public raycastBricks(
+    ox: number, oy: number, oz: number,
+    dx: number, dy: number, dz: number,
+    maxDist = 400,
+    solidOrClickable = false
+  ): { brickIdx: number; dist: number; hx: number; hy: number; hz: number; nx: number; ny: number; nz: number } | null {
+    const bestIdx = this.raycastBrickHit(ox, oy, oz, dx, dy, dz, maxDist, solidOrClickable);
     if (bestIdx < 0) return null;
+    const bestT = this.rayHitT;
     const hx = ox + dx * bestT;
     const hyP = oy + dy * bestT;
     const hz = oz + dz * bestT;
@@ -1454,12 +1574,24 @@ export class WorldState {
       this.addToDynamicGridList(b);
       return;
     }
-    const whx = this.brickWorldHalfX(b);
-    const whz = this.brickWorldHalfZ(b);
+    let whx = this.brickWorldHalfX(b);
+    let why = this.bHalfY[b];
+    let whz = this.brickWorldHalfZ(b);
+    if (isRotatedBrick(this, b)) {
+      const qo = b * 4;
+      const qx = this.bQuat[qo], qy = this.bQuat[qo + 1], qz = this.bQuat[qo + 2], qw = this.bQuat[qo + 3];
+      const xx = qx * qx, yy = qy * qy, zz = qz * qz;
+      const xy = qx * qy, xz = qx * qz, yz = qy * qz;
+      const wx = qw * qx, wy = qw * qy, wz = qw * qz;
+      const hx = this.bHalfX[b], hy = this.bHalfY[b], hz = this.bHalfZ[b];
+      whx = Math.abs(1 - 2 * (yy + zz)) * hx + Math.abs(2 * (xy - wz)) * hy + Math.abs(2 * (xz + wy)) * hz;
+      why = Math.abs(2 * (xy + wz)) * hx + Math.abs(1 - 2 * (xx + zz)) * hy + Math.abs(2 * (yz - wx)) * hz;
+      whz = Math.abs(2 * (xz - wy)) * hx + Math.abs(2 * (yz + wx)) * hy + Math.abs(1 - 2 * (xx + yy)) * hz;
+    }
     const minX = Math.floor((this.bPosX[b] - whx) * GRID_INV_CELL);
     const maxX = Math.floor((this.bPosX[b] + whx) * GRID_INV_CELL);
-    const minY = Math.floor((this.bPosY[b] - this.bHalfY[b]) * GRID_INV_CELL);
-    const maxY = Math.floor((this.bPosY[b] + this.bHalfY[b]) * GRID_INV_CELL);
+    const minY = Math.floor((this.bPosY[b] - why) * GRID_INV_CELL);
+    const maxY = Math.floor((this.bPosY[b] + why) * GRID_INV_CELL);
     const minZ = Math.floor((this.bPosZ[b] - whz) * GRID_INV_CELL);
     const maxZ = Math.floor((this.bPosZ[b] + whz) * GRID_INV_CELL);
     const cellCount = (maxX - minX + 1) * (maxY - minY + 1) * (maxZ - minZ + 1);
@@ -1483,8 +1615,8 @@ export class WorldState {
     // Level 1: Coarse 32-stud grid for large terrain/building bricks (eliminates 512 silent drop)
     const lMinX = Math.floor((this.bPosX[b] - whx) * GRID_INV_CELL_LARGE);
     const lMaxX = Math.floor((this.bPosX[b] + whx) * GRID_INV_CELL_LARGE);
-    const lMinY = Math.floor((this.bPosY[b] - this.bHalfY[b]) * GRID_INV_CELL_LARGE);
-    const lMaxY = Math.floor((this.bPosY[b] + this.bHalfY[b]) * GRID_INV_CELL_LARGE);
+    const lMinY = Math.floor((this.bPosY[b] - why) * GRID_INV_CELL_LARGE);
+    const lMaxY = Math.floor((this.bPosY[b] + why) * GRID_INV_CELL_LARGE);
     const lMinZ = Math.floor((this.bPosZ[b] - whz) * GRID_INV_CELL_LARGE);
     const lMaxZ = Math.floor((this.bPosZ[b] + whz) * GRID_INV_CELL_LARGE);
     const lCount = (lMaxX - lMinX + 1) * (lMaxY - lMinY + 1) * (lMaxZ - lMinZ + 1);
@@ -1633,9 +1765,39 @@ export class WorldState {
     return outCount;
   }
 
-  public setBrickMotion(idx: number, axis: number, amp: number, freq: number, phase = 0): void {
+  public syncBrickBehaviorLists(idx: number): void {
+    if (idx < 0 || idx >= this.brickCount) return;
+    const f = this.bFlags[idx];
+    if ((f & BF_MOVING) && !this.inMovingBricks[idx]) {
+      this.inMovingBricks[idx] = 1;
+      this.movingBricks.push(idx);
+    }
+    if ((f & BF_VANISHING) && !this.inVanishingBricks[idx]) {
+      this.inVanishingBricks[idx] = 1;
+      this.vanishingBricks.push(idx);
+    }
+    if ((f & BF_SPLEEF) && !this.inSpleefBricks[idx]) {
+      this.inSpleefBricks[idx] = 1;
+      this.spleefBricks.push(idx);
+    }
+    if ((f & BF_FINISH) && !this.inFinishBricks[idx]) {
+      this.inFinishBricks[idx] = 1;
+      this.finishBricks.push(idx);
+    }
+  }
+
+  public markBrickMoving(idx: number): void {
     if (idx < 0 || idx >= this.brickCount) return;
     this.bFlags[idx] |= BF_MOVING;
+    if (!this.inMovingBricks[idx]) {
+      this.inMovingBricks[idx] = 1;
+      this.movingBricks.push(idx);
+    }
+  }
+
+  public setBrickMotion(idx: number, axis: number, amp: number, freq: number, phase = 0): void {
+    if (idx < 0 || idx >= this.brickCount) return;
+    this.markBrickMoving(idx);
     this.bMoveAxis[idx] = axis;
     this.bMoveAmp[idx] = amp;
     this.bMoveFreq[idx] = freq;
@@ -2223,7 +2385,10 @@ export class WorldState {
             this.pVelX[j] += Math.sin(yaw) * (isLunge ? 18 : 11);
             this.pVelY[j] += isLunge ? 11 : 6;
             this.pVelZ[j] += Math.cos(yaw) * (isLunge ? 18 : 11);
-            this.hitstopTimer = Math.max(this.hitstopTimer, isLunge ? 0.045 : 0.025);
+            const hitstop = isLunge ? 0.045 : 0.025;
+            this.hitstopTimer = Math.max(this.hitstopTimer, hitstop);
+            this.pHitstopTimer[slot] = Math.max(this.pHitstopTimer[slot], hitstop);
+            this.pHitstopTimer[j] = Math.max(this.pHitstopTimer[j], hitstop);
             for (let k = 0; k < 6; k++) {
               this.spawnParticle(
                 this.pPosX[j], this.pPosY[j] + 2.6, this.pPosZ[j],
@@ -2431,50 +2596,51 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
 
   if (world.hitstopTimer > 0) {
     world.hitstopTimer = Math.max(0, world.hitstopTimer - dt);
-    return;
   }
 
-  // 1. Update kinematic/moving, vanishing, and spleef bricks BEFORE Rapier step (eliminates 1-tick kinematic lag)
+  // 1. Update kinematic/moving, vanishing, and spleef bricks via compact active lists BEFORE Rapier step
   const t = world.simTime;
-  for (let i = 0; i < world.brickCount; i++) {
+  const movingList = world.movingBricks;
+  for (let k = 0; k < movingList.length; k++) {
+    const i = movingList[k];
+    if (!world.bActive[i] || !(world.bFlags[i] & BF_MOVING)) continue;
+    const oldX = world.bPosX[i];
+    const oldY = world.bPosY[i];
+    const oldZ = world.bPosZ[i];
+    const off = Math.sin(t * world.bMoveFreq[i] + world.bMovePhase[i]) * world.bMoveAmp[i];
+    const axis = world.bMoveAxis[i];
+    if (axis === 1) world.bPosX[i] = world.bInitX[i] + off;
+    else if (axis === 2) world.bPosY[i] = world.bInitY[i] + off;
+    else if (axis === 3) world.bPosZ[i] = world.bInitZ[i] + off;
+    world.bVelX[i] = (world.bPosX[i] - oldX) / dt;
+    world.bVelY[i] = (world.bPosY[i] - oldY) / dt;
+    world.bVelZ[i] = (world.bPosZ[i] - oldZ) / dt;
+  }
+
+  const vanishingList = world.vanishingBricks;
+  for (let k = 0; k < vanishingList.length; k++) {
+    const i = vanishingList[k];
+    const flags = world.bFlags[i];
+    if (!(flags & BF_VANISHING)) continue;
     if (!world.bActive[i]) {
       // Vanishing platforms respawn after 2.6s (authoritative server/solo only)
-      if (!isClient && (world.bFlags[i] & BF_VANISHING)) {
+      if (!isClient) {
         world.bTimer[i] -= dt;
         if (world.bTimer[i] <= 0) {
           world.setBrickActive(i, 1);
           world.bTimer[i] = 0;
         }
-      } else if (isClient) {
+      } else {
         world.bTimer[i] = 0;
       }
       continue;
     }
-
-    const flags = world.bFlags[i];
-    if (flags & BF_MOVING) {
-      const oldX = world.bPosX[i];
-      const oldY = world.bPosY[i];
-      const oldZ = world.bPosZ[i];
-      const off = Math.sin(t * world.bMoveFreq[i] + world.bMovePhase[i]) * world.bMoveAmp[i];
-      const axis = world.bMoveAxis[i];
-      if (axis === 1) world.bPosX[i] = world.bInitX[i] + off;
-      else if (axis === 2) world.bPosY[i] = world.bInitY[i] + off;
-      else if (axis === 3) world.bPosZ[i] = world.bInitZ[i] + off;
-      world.bVelX[i] = (world.bPosX[i] - oldX) / dt;
-      world.bVelY[i] = (world.bPosY[i] - oldY) / dt;
-      world.bVelZ[i] = (world.bPosZ[i] - oldZ) / dt;
-    }
-
-    if ((flags & (BF_VANISHING | BF_SPLEEF)) && world.bTimer[i] > 0) {
+    if (world.bTimer[i] > 0) {
       world.bTimer[i] -= dt;
       if (!isClient && world.bTimer[i] <= 0) {
         world.setBrickActive(i, 0);
-        if (flags & BF_VANISHING) {
-          world.bTimer[i] = 2.6; // respawn timer
-        }
+        world.bTimer[i] = 2.6; // respawn timer
         if (flags & BF_SPLEEF) {
-          // Drop falling Spleef tile into rigid-body debris!
           world.spawnDebris(
             world.bPosX[i], world.bPosY[i] - 0.1, world.bPosZ[i],
             (world.rand() - 0.5) * 2.5, -2.5, (world.rand() - 0.5) * 2.5,
@@ -2484,6 +2650,27 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
           );
           cb?.onSfx?.(SFX_TILE_DROP, world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
         }
+      }
+    }
+  }
+
+  const spleefList = world.spleefBricks;
+  for (let k = 0; k < spleefList.length; k++) {
+    const i = spleefList[k];
+    const flags = world.bFlags[i];
+    if (!world.bActive[i] || !(flags & BF_SPLEEF) || (flags & BF_VANISHING)) continue;
+    if (world.bTimer[i] > 0) {
+      world.bTimer[i] -= dt;
+      if (!isClient && world.bTimer[i] <= 0) {
+        world.setBrickActive(i, 0);
+        world.spawnDebris(
+          world.bPosX[i], world.bPosY[i] - 0.1, world.bPosZ[i],
+          (world.rand() - 0.5) * 2.5, -2.5, (world.rand() - 0.5) * 2.5,
+          world.brickWorldHalfX(i), world.bHalfY[i], world.brickWorldHalfZ(i),
+          world.bColR[i], world.bColG[i], world.bColB[i],
+          MAT_STUDDED, 2.5
+        );
+        cb?.onSfx?.(SFX_TILE_DROP, world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
       }
     }
   }
@@ -2560,6 +2747,11 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
     // Regenerate HP slowly in Hub/SFOTH or while safely in Disaster Lobby
     if (world.pHp[i] < world.pMaxHp[i] && ((world.mode !== MODE_DISASTER && !world.disasterModeEnabled) || world.isPlayerDisasterImmune(i))) {
       world.pHp[i] = Math.min(world.pMaxHp[i], world.pHp[i] + dt * 2.5);
+    }
+
+    if (world.pHitstopTimer[i] > 0) {
+      world.pHitstopTimer[i] = Math.max(0, world.pHitstopTimer[i] - dt);
+      continue;
     }
 
     stepSinglePlayer(world, i, dt, cb, isClient);
@@ -2749,8 +2941,8 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     let fixedOverlap = false;
     for (let c = 0; c < candCount; c++) {
       const b = cands[c];
-      if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID) || isRotatedDynamicBrick(world, b)) continue;
-      if (world.bShape[b] === SHAPE_WEDGE) continue;
+      if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID) || isRotatedBrick(world, b)) continue;
+      if (world.bShape[b] === SHAPE_WEDGE || world.bShape[b] === SHAPE_CORNER_WEDGE) continue;
       if (!overlapPlayerBrick(px, py, pz, world, b)) continue;
       fixedOverlap = true;
       const whx = world.brickWorldHalfX(b);
@@ -2801,7 +2993,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
   const hasStepHeadroom = (tx: number, ty: number, tz: number, skipB: number): boolean => {
     for (let k = 0; k < candCount; k++) {
       const ob = cands[k];
-      if (ob === skipB || !world.bActive[ob] || !(world.bFlags[ob] & BF_SOLID) || isRotatedDynamicBrick(world, ob)) continue;
+      if (ob === skipB || !world.bActive[ob] || !(world.bFlags[ob] & BF_SOLID) || isRotatedBrick(world, ob)) continue;
       if (overlapPlayerBrick(tx, ty, tz, world, ob)) return false;
     }
     return true;
@@ -2821,8 +3013,13 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
       world.pClimbing[i] = 1;
       continue;
     }
-    const isWedge = world.bShape[b] === SHAPE_WEDGE;
-    const topY = isWedge ? getWedgeSurfaceY(world, b, px, pz) : world.bPosY[b] + world.bHalfY[b];
+    const shape = world.bShape[b];
+    const isWedge = shape === SHAPE_WEDGE || shape === SHAPE_CORNER_WEDGE;
+    const topY = shape === SHAPE_WEDGE
+      ? getWedgeSurfaceY(world, b, px, pz)
+      : shape === SHAPE_CORNER_WEDGE
+        ? getCornerWedgeSurfaceY(world, b, px, pz)
+        : world.bPosY[b] + world.bHalfY[b];
     if (topY <= py + 0.04) continue;
     const maxStep = isWedge ? 1.55 : 1.15;
     if (topY - py <= maxStep) {
@@ -2888,8 +3085,13 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
       world.pClimbing[i] = 1;
       continue;
     }
-    const isWedge = world.bShape[b] === SHAPE_WEDGE;
-    const topY = isWedge ? getWedgeSurfaceY(world, b, px, pz) : world.bPosY[b] + world.bHalfY[b];
+    const shape = world.bShape[b];
+    const isWedge = shape === SHAPE_WEDGE || shape === SHAPE_CORNER_WEDGE;
+    const topY = shape === SHAPE_WEDGE
+      ? getWedgeSurfaceY(world, b, px, pz)
+      : shape === SHAPE_CORNER_WEDGE
+        ? getCornerWedgeSurfaceY(world, b, px, pz)
+        : world.bPosY[b] + world.bHalfY[b];
     if (topY <= py + 0.04) continue;
     const maxStep = isWedge ? 1.55 : 1.15;
     if (topY - py <= maxStep) {
@@ -2942,124 +3144,143 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     }
   }
 
-  // Y Axis (with wedge inclined surface, downward slope snapping, safe jump clearance & fall damage)
+  // Y Axis (substepped when |dyStep| > 0.5 to prevent tunneling through thin 0.1-0.5 stud floors)
   const preLandVelY = world.pVelY[i];
-  const prevPy = py;
-  py += dyStep;
+  const ySubsteps = Math.abs(dyStep) > 0.5 ? Math.min(16, Math.ceil(Math.abs(dyStep) / 0.5)) : 1;
+  const subDy = dyStep / ySubsteps;
   let landedThisTick = false;
   let landedBounce = false;
-  for (let c = 0; c < candCount; c++) {
-    const b = cands[c];
-    if (!world.bActive[b]) continue;
-    const flags = world.bFlags[b];
-    if (!(flags & BF_SOLID)) continue;
-    if (!overlapPlayerBrick(px, py, pz, world, b)) continue;
-    const isWedge = world.bShape[b] === SHAPE_WEDGE;
-    const bx = world.bPosX[b];
-    const by = world.bPosY[b];
-    const bz = world.bPosZ[b];
-    const hy = world.bHalfY[b];
-    const whx = world.brickWorldHalfX(b);
-    const whz = world.brickWorldHalfZ(b);
-    const penLeft = (px + PLAYER_HALF_W) - (bx - whx);
-    const penRight = (bx + whx) - (px - PLAYER_HALF_W);
-    const penX = Math.min(penLeft, penRight);
-    const penBack = (pz + PLAYER_HALF_W) - (bz - whz);
-    const penFront = (bz + whz) - (pz - PLAYER_HALF_W);
-    const penZ = Math.min(penBack, penFront);
+  for (let sub = 0; sub < ySubsteps; sub++) {
+    const prevPy = py;
+    py += subDy;
+    let hitVerticalStop = false;
+    for (let c = 0; c < candCount; c++) {
+      const b = cands[c];
+      if (!world.bActive[b]) continue;
+      const flags = world.bFlags[b];
+      if (!(flags & BF_SOLID)) continue;
+      if (!overlapPlayerBrick(px, py, pz, world, b)) continue;
+      const shape = world.bShape[b];
+      const isWedge = shape === SHAPE_WEDGE || shape === SHAPE_CORNER_WEDGE;
+      const bx = world.bPosX[b];
+      const by = world.bPosY[b];
+      const bz = world.bPosZ[b];
+      const hy = world.bHalfY[b];
+      const whx = world.brickWorldHalfX(b);
+      const whz = world.brickWorldHalfZ(b);
+      const penLeft = (px + PLAYER_HALF_W) - (bx - whx);
+      const penRight = (bx + whx) - (px - PLAYER_HALF_W);
+      const penX = Math.min(penLeft, penRight);
+      const penBack = (pz + PLAYER_HALF_W) - (bz - whz);
+      const penFront = (bz + whz) - (pz - PLAYER_HALF_W);
+      const penZ = Math.min(penBack, penFront);
 
-    if (world.pVelY[i] <= 0) {
-      const surfY = isWedge ? getWedgeSurfaceY(world, b, px, pz) : by + hy;
-      const penUp = surfY - py;
-      if (isWedge) {
-        // Snap smoothly when walking DOWN a ramp (wasGrounded & didn't jump), or landing onto slope
-        const downSnap = wasGrounded && py >= surfY - 0.12 && py - surfY <= 1.25;
-        if (py > surfY + 0.004 && !downSnap) continue;
-      } else if (prevPy < surfY - 0.9 && !(penUp <= penX && penUp <= penZ)) {
-        // Side-wall occlusion while falling: resolve horizontally along min(penX, penZ) instead of roof-teleporting
-        if (penX <= penZ) {
-          if (penLeft < penRight) {
-            px = bx - whx - PLAYER_HALF_W - 0.002;
-            if (world.pVelX[i] > 0) world.pVelX[i] = 0;
-          } else {
-            px = bx + whx + PLAYER_HALF_W + 0.002;
-            if (world.pVelX[i] < 0) world.pVelX[i] = 0;
-          }
-        } else {
-          if (penBack < penFront) {
-            pz = bz - whz - PLAYER_HALF_W - 0.002;
-            if (world.pVelZ[i] > 0) world.pVelZ[i] = 0;
-          } else {
-            pz = bz + whz + PLAYER_HALF_W + 0.002;
-            if (world.pVelZ[i] < 0) world.pVelZ[i] = 0;
-          }
-        }
-        continue;
-      }
-      if (py < surfY + 0.004 || (isWedge && wasGrounded && py - surfY <= 1.25)) {
-        py = surfY + 0.002;
-        if (!wasGrounded && preLandVelY < -14) {
-          world.pSquashY[i] = 0.80;
-        }
-        world.pVelY[i] = 0;
-        world.pGrounded[i] = 1;
-        stoodBrick = b;
-        landedThisTick = true;
-        if (flags & BF_BOUNCE) landedBounce = true;
-        if ((flags & BF_SEAT) && world.pSeatCooldown[i] <= 0 && world.pSeatedBrick[i] < 0) {
-          world.pSeatedBrick[i] = b;
-        }
-      }
-    } else {
-      const botY = by - hy;
-      // Moving upward: for wedges, ONLY collide with flat bottom if head was actually below wedge bottom
-      if (isWedge) {
-        if (prevPy + PLAYER_HEIGHT > botY + 0.08) continue;
-      } else {
-        const penDown = (py + PLAYER_HEIGHT) - botY;
-        if (prevPy + PLAYER_HEIGHT > botY + 0.9 && !(penDown <= penX && penDown <= penZ)) {
-          // Brushing a floor/ledge below while jumping upward: never teleport beneath the floor
-          if (py < by && Math.min(penX, penZ) < 1.5) {
-            if (penX <= penZ) {
-              if (penLeft < penRight) {
-                px = bx - whx - PLAYER_HALF_W - 0.002;
-                if (world.pVelX[i] > 0) world.pVelX[i] = 0;
-              } else {
-                px = bx + whx + PLAYER_HALF_W + 0.002;
-                if (world.pVelX[i] < 0) world.pVelX[i] = 0;
-              }
+      if (world.pVelY[i] <= 0) {
+        const surfY = shape === SHAPE_WEDGE
+          ? getWedgeSurfaceY(world, b, px, pz)
+          : shape === SHAPE_CORNER_WEDGE
+            ? getCornerWedgeSurfaceY(world, b, px, pz)
+            : by + hy;
+        const penUp = surfY - py;
+        if (isWedge) {
+          // Snap smoothly when walking DOWN a ramp (wasGrounded & didn't jump), or landing onto slope
+          const downSnap = wasGrounded && py >= surfY - 0.12 && py - surfY <= 1.25;
+          if (py > surfY + 0.004 && !downSnap) continue;
+        } else if (prevPy < surfY - 0.9 && !(penUp <= penX && penUp <= penZ)) {
+          // Side-wall occlusion while falling: resolve horizontally along min(penX, penZ) instead of roof-teleporting
+          if (penX <= penZ) {
+            if (penLeft < penRight) {
+              px = bx - whx - PLAYER_HALF_W - 0.002;
+              if (world.pVelX[i] > 0) world.pVelX[i] = 0;
             } else {
-              if (penBack < penFront) {
-                pz = bz - whz - PLAYER_HALF_W - 0.002;
-                if (world.pVelZ[i] > 0) world.pVelZ[i] = 0;
-              } else {
-                pz = bz + whz + PLAYER_HALF_W + 0.002;
-                if (world.pVelZ[i] < 0) world.pVelZ[i] = 0;
-              }
+              px = bx + whx + PLAYER_HALF_W + 0.002;
+              if (world.pVelX[i] < 0) world.pVelX[i] = 0;
+            }
+          } else {
+            if (penBack < penFront) {
+              pz = bz - whz - PLAYER_HALF_W - 0.002;
+              if (world.pVelZ[i] > 0) world.pVelZ[i] = 0;
+            } else {
+              pz = bz + whz + PLAYER_HALF_W + 0.002;
+              if (world.pVelZ[i] < 0) world.pVelZ[i] = 0;
             }
           }
           continue;
         }
+        if (py < surfY + 0.004 || (isWedge && wasGrounded && py - surfY <= 1.25)) {
+          py = surfY + 0.002;
+          if (!wasGrounded && preLandVelY < -14) {
+            world.pSquashY[i] = 0.80;
+          }
+          world.pVelY[i] = 0;
+          world.pGrounded[i] = 1;
+          stoodBrick = b;
+          landedThisTick = true;
+          hitVerticalStop = true;
+          if (flags & BF_BOUNCE) landedBounce = true;
+          if ((flags & BF_SEAT) && world.pSeatCooldown[i] <= 0 && world.pSeatedBrick[i] < 0) {
+            world.pSeatedBrick[i] = b;
+          }
+        }
+      } else {
+        const botY = by - hy;
+        // Moving upward: for wedges, ONLY collide with flat bottom if head was actually below wedge bottom
+        if (isWedge) {
+          if (prevPy + PLAYER_HEIGHT > botY + 0.08) continue;
+        } else {
+          const penDown = (py + PLAYER_HEIGHT) - botY;
+          if (prevPy + PLAYER_HEIGHT > botY + 0.9 && !(penDown <= penX && penDown <= penZ)) {
+            // Brushing a floor/ledge below while jumping upward: never teleport beneath the floor
+            if (py < by && Math.min(penX, penZ) < 1.5) {
+              if (penX <= penZ) {
+                if (penLeft < penRight) {
+                  px = bx - whx - PLAYER_HALF_W - 0.002;
+                  if (world.pVelX[i] > 0) world.pVelX[i] = 0;
+                } else {
+                  px = bx + whx + PLAYER_HALF_W + 0.002;
+                  if (world.pVelX[i] < 0) world.pVelX[i] = 0;
+                }
+              } else {
+                if (penBack < penFront) {
+                  pz = bz - whz - PLAYER_HALF_W - 0.002;
+                  if (world.pVelZ[i] > 0) world.pVelZ[i] = 0;
+                } else {
+                  pz = bz + whz + PLAYER_HALF_W + 0.002;
+                  if (world.pVelZ[i] < 0) world.pVelZ[i] = 0;
+                }
+              }
+            }
+            continue;
+          }
+        }
+        py = botY - PLAYER_HEIGHT - 0.002;
+        world.pVelY[i] = 0;
+        hitVerticalStop = true;
       }
-      py = botY - PLAYER_HEIGHT - 0.002;
-      world.pVelY[i] = 0;
     }
+    if (hitVerticalStop) break;
   }
 
-  // Resolve OBB collisions against tilted/rotated dynamic bricks (BF_DYNAMIC with non-identity bQuat)
+  // Resolve OBB collisions against any rotated solid brick (static, kinematic, or dynamic with non-axis-aligned bQuat)
   for (let c = 0; c < candCount; c++) {
     const b = cands[c];
-    if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID) || !isRotatedDynamicBrick(world, b)) continue;
-    if (resolvePlayerDynamicOBB(px, py, pz, world, b)) {
+    if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID) || !isRotatedBrick(world, b)) continue;
+    if (resolvePlayerOBB(px, py, pz, world, b)) {
       px += obbOut[0];
       py += obbOut[1];
       pz += obbOut[2];
-      if (obbOut[4] > 0.5 && world.pVelY[i] <= 0) {
+      const wnx = obbOut[3], wny = obbOut[4], wnz = obbOut[5];
+      if (wny > 0.5 && world.pVelY[i] <= 0) {
         world.pVelY[i] = 0;
         world.pGrounded[i] = 1;
         stoodBrick = b;
-      } else if (obbOut[4] < -0.5 && world.pVelY[i] > 0) {
+      } else if (wny < -0.5 && world.pVelY[i] > 0) {
         world.pVelY[i] = 0;
+      }
+      const vn = world.pVelX[i] * wnx + world.pVelZ[i] * wnz;
+      if (vn < 0) {
+        world.pVelX[i] -= vn * wnx;
+        world.pVelZ[i] -= vn * wnz;
       }
     }
   }
@@ -3228,59 +3449,127 @@ export function getWedgeSurfaceY(w: WorldState, b: number, px: number, pz: numbe
   return (by - hy) + clamp(t, 0, 1) * (hy * 2);
 }
 
-function isRotatedDynamicBrick(world: WorldState, b: number): boolean {
-  if (!(world.bFlags[b] & BF_DYNAMIC)) return false;
+export function getCornerWedgeSurfaceY(w: WorldState, b: number, px: number, pz: number): number {
+  const bx = w.bPosX[b], by = w.bPosY[b], bz = w.bPosZ[b];
+  const hy = w.bHalfY[b];
+  const rot = w.bRotY[b] & 3;
+  const whx = (rot & 1) ? w.bHalfZ[b] : w.bHalfX[b];
+  const whz = (rot & 1) ? w.bHalfX[b] : w.bHalfZ[b];
+  const invX = 1 / Math.max(0.001, whx * 2);
+  const invZ = 1 / Math.max(0.001, whz * 2);
+  let t = 0;
+  if (rot === 0) {
+    // Apex at (-X, +Z)
+    t = Math.min((pz - (bz - whz)) * invZ, ((bx + whx) - px) * invX);
+  } else if (rot === 1) {
+    // Apex at (+X, +Z)
+    t = Math.min((px - (bx - whx)) * invX, (pz - (bz - whz)) * invZ);
+  } else if (rot === 2) {
+    // Apex at (+X, -Z)
+    t = Math.min(((bz + whz) - pz) * invZ, (px - (bx - whx)) * invX);
+  } else {
+    // Apex at (-X, -Z)
+    t = Math.min(((bx + whx) - px) * invX, ((bz + whz) - pz) * invZ);
+  }
+  return (by - hy) + clamp(t, 0, 1) * (hy * 2);
+}
+
+function isRotatedBrick(world: WorldState, b: number): boolean {
   const qo = b * 4;
-  return Math.abs(world.bQuat[qo]) > 0.02 || Math.abs(world.bQuat[qo + 2]) > 0.02;
+  const qx = world.bQuat[qo];
+  const qy = world.bQuat[qo + 1];
+  const qz = world.bQuat[qo + 2];
+  const qw = world.bQuat[qo + 3];
+  if (qx === 0 && qy === 0 && qz === 0) return false;
+  if (Math.abs(qx) > 0.01 || Math.abs(qz) > 0.01) return true;
+  const aqy = Math.abs(qy);
+  const aqw = Math.abs(qw);
+  if (aqy <= 0.01 || aqw <= 0.01) return false;
+  if (Math.abs(aqy - aqw) <= 0.01) return false;
+  return true;
 }
 
 const obbOut = new Float32Array(7); // dx, dy, dz, nx, ny, nz, hit
-function resolvePlayerDynamicOBB(px: number, py: number, pz: number, world: WorldState, b: number): boolean {
+function resolvePlayerOBB(px: number, py: number, pz: number, world: WorldState, b: number): boolean {
   const qo = b * 4;
   const qx = world.bQuat[qo];
   const qy = world.bQuat[qo + 1];
   const qz = world.bQuat[qo + 2];
   const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
 
+  // Build 3x3 rotation matrix columns (brick local X, Y, Z axes in world space)
+  const xx = qx * qx, yy = qy * qy, zz = qz * qz;
+  const xy = qx * qy, xz = qx * qz, yz = qy * qz;
+  const wx = qw * qx, wy = qw * qy, wz = qw * qz;
+  const m00 = 1 - 2 * (yy + zz), m01 = 2 * (xy - wz),     m02 = 2 * (xz + wy);
+  const m10 = 2 * (xy + wz),     m11 = 1 - 2 * (xx + zz), m12 = 2 * (yz - wx);
+  const m20 = 2 * (xz - wy),     m21 = 2 * (yz + wx),     m22 = 1 - 2 * (xx + yy);
+
   const rx = px - world.bPosX[b];
   const ry = (py + PLAYER_HEIGHT * 0.5) - world.bPosY[b];
   const rz = pz - world.bPosZ[b];
 
-  // Rotate into brick local space via inv(quat) = (-qx, -qy, -qz, qw)
-  const tx = 2 * (-qy * rz + qz * ry);
-  const ty = 2 * (-qz * rx + qx * rz);
-  const tz = 2 * (-qx * ry + qy * rx);
-  const lx = rx + qw * tx + (-qy * tz + qz * ty);
-  const ly = ry + qw * ty + (-qz * tx + qx * tz);
-  const lz = rz + qw * tz + (-qx * ty + qy * tx);
+  const pw = PLAYER_HALF_W;
+  const ph = PLAYER_HEIGHT * 0.5;
+  const hx = world.bHalfX[b];
+  const hy = world.bHalfY[b];
+  const hz = world.bHalfZ[b];
 
-  const ex = world.bHalfX[b] + PLAYER_HALF_W;
-  const ey = world.bHalfY[b] + PLAYER_HEIGHT * 0.5;
-  const ez = world.bHalfZ[b] + PLAYER_HALF_W;
-  const penX = ex - Math.abs(lx);
-  const penY = ey - Math.abs(ly);
-  const penZ = ez - Math.abs(lz);
-  if (penX <= 0 || penY <= 0 || penZ <= 0) return false;
+  // Project player center offset onto brick local axes (R^T * r)
+  const lx = m00 * rx + m10 * ry + m20 * rz;
+  const ly = m01 * rx + m11 * ry + m21 * rz;
+  const lz = m02 * rx + m12 * ry + m22 * rz;
 
-  let lnx = 0, lny = 0, lnz = 0, pen = 0;
-  if (penY <= penX && penY <= penZ) {
-    lny = ly >= 0 ? 1 : -1;
-    pen = penY;
-  } else if (penX <= penZ) {
-    lnx = lx >= 0 ? 1 : -1;
-    pen = penX;
-  } else {
-    lnz = lz >= 0 ? 1 : -1;
-    pen = penZ;
+  // Accurately project upright player AABB half-extents (pw, ph, pw) onto brick local axes
+  const pProjX = Math.abs(m00) * pw + Math.abs(m10) * ph + Math.abs(m20) * pw;
+  const pProjY = Math.abs(m01) * pw + Math.abs(m11) * ph + Math.abs(m21) * pw;
+  const pProjZ = Math.abs(m02) * pw + Math.abs(m12) * ph + Math.abs(m22) * pw;
+
+  const penLX = (hx + pProjX) - Math.abs(lx);
+  if (penLX <= 0) return false;
+  const penLY = (hy + pProjY) - Math.abs(ly);
+  if (penLY <= 0) return false;
+  const penLZ = (hz + pProjZ) - Math.abs(lz);
+  if (penLZ <= 0) return false;
+
+  // Also test the 3 world axes (exact SAT for OBB vs upright AABB faces)
+  const bProjX = Math.abs(m00) * hx + Math.abs(m01) * hy + Math.abs(m02) * hz;
+  const penWX = (bProjX + pw) - Math.abs(rx);
+  if (penWX <= 0) return false;
+  const bProjY = Math.abs(m10) * hx + Math.abs(m11) * hy + Math.abs(m12) * hz;
+  const penWY = (bProjY + ph) - Math.abs(ry);
+  if (penWY <= 0) return false;
+  const bProjZ = Math.abs(m20) * hx + Math.abs(m21) * hy + Math.abs(m22) * hz;
+  const penWZ = (bProjZ + pw) - Math.abs(rz);
+  if (penWZ <= 0) return false;
+
+  // Pick minimum-penetration axis among the 3 brick local axes and 3 world axes
+  let pen = penLY;
+  let s = ly >= 0 ? 1 : -1;
+  let wnx = m01 * s, wny = m11 * s, wnz = m21 * s;
+
+  if (penLX < pen) {
+    pen = penLX;
+    s = lx >= 0 ? 1 : -1;
+    wnx = m00 * s; wny = m10 * s; wnz = m20 * s;
   }
-
-  // Rotate local normal back to world space by quat
-  const ntx = 2 * (qy * lnz - qz * lny);
-  const nty = 2 * (qz * lnx - qx * lnz);
-  const ntz = 2 * (qx * lny - qy * lnx);
-  const wnx = lnx + qw * ntx + (qy * ntz - qz * nty);
-  const wny = lny + qw * nty + (qz * ntx - qx * ntz);
-  const wnz = lnz + qw * ntz + (qx * nty - qy * ntx);
+  if (penLZ < pen) {
+    pen = penLZ;
+    s = lz >= 0 ? 1 : -1;
+    wnx = m02 * s; wny = m12 * s; wnz = m22 * s;
+  }
+  if (penWY < pen) {
+    pen = penWY;
+    wnx = 0; wny = ry >= 0 ? 1 : -1; wnz = 0;
+  }
+  if (penWX < pen) {
+    pen = penWX;
+    wnx = rx >= 0 ? 1 : -1; wny = 0; wnz = 0;
+  }
+  if (penWZ < pen) {
+    pen = penWZ;
+    wnx = 0; wny = 0; wnz = rz >= 0 ? 1 : -1;
+  }
 
   obbOut[0] = wnx * (pen + 0.002);
   obbOut[1] = wny * (pen + 0.002);
@@ -3293,17 +3582,43 @@ function resolvePlayerDynamicOBB(px: number, py: number, pz: number, world: Worl
 }
 
 function overlapPlayerBrick(px: number, py: number, pz: number, w: WorldState, b: number): boolean {
-  if (isRotatedDynamicBrick(w, b)) return false;
+  if (isRotatedBrick(w, b)) return false;
   const bx = w.bPosX[b], by = w.bPosY[b], bz = w.bPosZ[b];
   const hx = w.brickWorldHalfX(b), hy = w.bHalfY[b], hz = w.brickWorldHalfZ(b);
-  return (
-    px + PLAYER_HALF_W > bx - hx &&
-    px - PLAYER_HALF_W < bx + hx &&
-    pz + PLAYER_HALF_W > bz - hz &&
-    pz - PLAYER_HALF_W < bz + hz &&
-    py + PLAYER_HEIGHT > by - hy &&
-    py < by + hy
-  );
+  if (
+    px + PLAYER_HALF_W <= bx - hx ||
+    px - PLAYER_HALF_W >= bx + hx ||
+    pz + PLAYER_HALF_W <= bz - hz ||
+    pz - PLAYER_HALF_W >= bz + hz ||
+    py + PLAYER_HEIGHT <= by - hy ||
+    py >= by + hy
+  ) {
+    return false;
+  }
+  const shape = w.bShape[b];
+  if (shape === SHAPE_SPHERE) {
+    const cx = clamp(bx, px - PLAYER_HALF_W, px + PLAYER_HALF_W);
+    const cy = clamp(by, py, py + PLAYER_HEIGHT);
+    const cz = clamp(bz, pz - PLAYER_HALF_W, pz + PLAYER_HALF_W);
+    const nx = (cx - bx) / Math.max(0.001, hx);
+    const ny = (cy - by) / Math.max(0.001, hy);
+    const nz = (cz - bz) / Math.max(0.001, hz);
+    return nx * nx + ny * ny + nz * nz < 1.0;
+  }
+  if (shape === SHAPE_CYLINDER) {
+    const cx = clamp(bx, px - PLAYER_HALF_W, px + PLAYER_HALF_W);
+    const cz = clamp(bz, pz - PLAYER_HALF_W, pz + PLAYER_HALF_W);
+    const nx = (cx - bx) / Math.max(0.001, hx);
+    const nz = (cz - bz) / Math.max(0.001, hz);
+    return nx * nx + nz * nz < 1.0;
+  }
+  if (shape === SHAPE_CORNER_WEDGE) {
+    const rot = w.bRotY[b] & 3;
+    const sx = (rot === 0 || rot === 3) ? px - PLAYER_HALF_W : px + PLAYER_HALF_W;
+    const sz = (rot === 0 || rot === 1) ? pz + PLAYER_HALF_W : pz - PLAYER_HALF_W;
+    if (py >= getCornerWedgeSurfaceY(w, b, sx, sz)) return false;
+  }
+  return true;
 }
 
 function overlapPlayerBrickExpanded(
@@ -3373,6 +3688,30 @@ function moveNpc(world: WorldState, n: number, dt: number): boolean {
       py = world.bPosY[b] - world.bHalfY[b] - PLAYER_HEIGHT - 0.002;
     }
     world.nVelY[n] = 0;
+  }
+  for (let k = 0; k < cnt; k++) {
+    const b = c[k];
+    if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID) || !isRotatedBrick(world, b)) continue;
+    if (resolvePlayerOBB(px, py, pz, world, b)) {
+      px += obbOut[0];
+      py += obbOut[1];
+      pz += obbOut[2];
+      const wnx = obbOut[3], wny = obbOut[4], wnz = obbOut[5];
+      if (wny > 0.5 && world.nVelY[n] <= 0) {
+        world.nVelY[n] = 0;
+        world.nGrounded[n] = 1;
+      } else if (wny < -0.5 && world.nVelY[n] > 0) {
+        world.nVelY[n] = 0;
+      }
+      if (Math.abs(wnx) > 0.35 || Math.abs(wnz) > 0.35) {
+        blocked = true;
+        const vn = world.nVelX[n] * wnx + world.nVelZ[n] * wnz;
+        if (vn < 0) {
+          world.nVelX[n] -= vn * wnx;
+          world.nVelZ[n] -= vn * wnz;
+        }
+      }
+    }
   }
   world.nPosX[n] = px; world.nPosY[n] = py; world.nPosZ[n] = pz;
   return blocked;
@@ -3516,9 +3855,12 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
       world.prVelY[i] -= GRAVITY * 0.55 * dt;
     }
 
-    const nx = world.prPosX[i] + world.prVelX[i] * dt;
-    const ny = world.prPosY[i] + world.prVelY[i] * dt;
-    const nz = world.prPosZ[i] + world.prVelZ[i] * dt;
+    const ox = world.prPosX[i];
+    const oy = world.prPosY[i];
+    const oz = world.prPosZ[i];
+    const nx = ox + world.prVelX[i] * dt;
+    const ny = oy + world.prVelY[i] * dt;
+    const nz = oz + world.prVelZ[i] * dt;
 
     // Rocket, meteor & lava smoke trail
     if ((type === PROJ_ROCKET || type === PROJ_METEOR || type === PROJ_LAVA) && (world.tick & 1) === 0) {
@@ -3533,49 +3875,148 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
       );
     }
 
-    // Brick hit check (spatial-hash accelerated)
+    // 1. Swept CCD segment/ray check BEFORE discrete endpoint check (prevents tunneling through thin walls & players)
     let hitBrick = -1;
-    const pCands = world.querySpatialAABB(nx - 0.8, ny - 0.8, nz - 0.8, nx + 0.8, ny + 0.8, nz + 0.8);
-    for (let c = 0; c < pCands; c++) {
-      const b = world.queryOut[c];
-      if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID)) continue;
-      if (
-        Math.abs(nx - world.bPosX[b]) <= world.brickWorldHalfX(b) + 0.55 &&
-        Math.abs(ny - world.bPosY[b]) <= world.bHalfY[b] + 0.55 &&
-        Math.abs(nz - world.bPosZ[b]) <= world.brickWorldHalfZ(b) + 0.55
-      ) {
-        hitBrick = b;
-        break;
-      }
-    }
-
-    // Player hit check
     let hitPlayer = -1;
+    let hitNpc = -1;
+    let hitX = nx, hitY = ny, hitZ = nz;
     const owner = world.prOwner[i];
-    for (let p = 0; p < MAX_PLAYERS; p++) {
-      if (p === owner || !world.pConnected[p] || !world.pAlive[p]) continue;
-      if (
-        Math.abs(nx - world.pPosX[p]) <= 1.25 &&
-        ny >= world.pPosY[p] && ny <= world.pPosY[p] + PLAYER_HEIGHT &&
-        Math.abs(nz - world.pPosZ[p]) <= 1.25
-      ) {
-        hitPlayer = p;
-        break;
+
+    const sdx = nx - ox;
+    const sdy = ny - oy;
+    const sdz = nz - oz;
+    const segLen = Math.hypot(sdx, sdy, sdz);
+    if (segLen > 1e-4) {
+      const dirX = sdx / segLen;
+      const dirY = sdy / segLen;
+      const dirZ = sdz / segLen;
+      let bestHitT = segLen;
+
+      const sweptB = world.raycastBrickHit(ox, oy, oz, dirX, dirY, dirZ, segLen, false);
+      if (sweptB >= 0) {
+        hitBrick = sweptB;
+        bestHitT = world.rayHitT;
+      }
+
+      const dxz2 = dirX * dirX + dirZ * dirZ;
+      for (let p = 0; p < MAX_PLAYERS; p++) {
+        if (p === owner || !world.pConnected[p] || !world.pAlive[p]) continue;
+        const py0 = world.pPosY[p];
+        const py1 = py0 + PLAYER_HEIGHT;
+        let t0 = 0, t1 = bestHitT;
+        if (Math.abs(dirY) > 1e-6) {
+          const tyA = (py0 - oy) / dirY;
+          const tyB = (py1 - oy) / dirY;
+          const tyMin = tyA < tyB ? tyA : tyB;
+          const tyMax = tyA < tyB ? tyB : tyA;
+          if (tyMin > t0) t0 = tyMin;
+          if (tyMax < t1) t1 = tyMax;
+        } else if (oy < py0 || oy > py1) {
+          continue;
+        }
+        if (t0 > t1) continue;
+        const tx = world.pPosX[p];
+        const tz = world.pPosZ[p];
+        const tC = dxz2 > 1e-8 ? clamp(((tx - ox) * dirX + (tz - oz) * dirZ) / dxz2, t0, t1) : t0;
+        const cx = ox + dirX * tC - tx;
+        const cz = oz + dirZ * tC - tz;
+        if (cx * cx + cz * cz <= 1.25 * 1.25) {
+          hitPlayer = p;
+          hitBrick = -1;
+          bestHitT = tC;
+        }
+      }
+
+      if (hitPlayer < 0) {
+        for (let n = 0; n < world.npcCount; n++) {
+          if (!world.nActive[n] || world.nHp[n] <= 0) continue;
+          const ny0 = world.nPosY[n];
+          const ny1 = ny0 + PLAYER_HEIGHT;
+          let t0 = 0, t1 = bestHitT;
+          if (Math.abs(dirY) > 1e-6) {
+            const tyA = (ny0 - oy) / dirY;
+            const tyB = (ny1 - oy) / dirY;
+            const tyMin = tyA < tyB ? tyA : tyB;
+            const tyMax = tyA < tyB ? tyB : tyA;
+            if (tyMin > t0) t0 = tyMin;
+            if (tyMax < t1) t1 = tyMax;
+          } else if (oy < ny0 || oy > ny1) {
+            continue;
+          }
+          if (t0 > t1) continue;
+          const tx = world.nPosX[n];
+          const tz = world.nPosZ[n];
+          const tC = dxz2 > 1e-8 ? clamp(((tx - ox) * dirX + (tz - oz) * dirZ) / dxz2, t0, t1) : t0;
+          const cx = ox + dirX * tC - tx;
+          const cz = oz + dirZ * tC - tz;
+          if (cx * cx + cz * cz <= 1.25 * 1.25) {
+            hitNpc = n;
+            hitBrick = -1;
+            bestHitT = tC;
+          }
+        }
+      }
+
+      if (hitBrick >= 0 || hitPlayer >= 0 || hitNpc >= 0) {
+        hitX = ox + dirX * bestHitT;
+        hitY = oy + dirY * bestHitT;
+        hitZ = oz + dirZ * bestHitT;
       }
     }
 
-    let hitNpc = -1;
-    if (hitPlayer < 0) {
-      for (let n = 0; n < world.npcCount; n++) {
-        if (!world.nActive[n] || world.nHp[n] <= 0) continue;
-        if (hitBrick >= 0 && world.bPosY[hitBrick] + world.bHalfY[hitBrick] > world.nPosY[n] + 0.5) continue;
-        if (
-          Math.abs(nx - world.nPosX[n]) <= 1.25 &&
-          ny >= world.nPosY[n] && ny <= world.nPosY[n] + PLAYER_HEIGHT &&
-          Math.abs(nz - world.nPosZ[n]) <= 1.25
-        ) {
-          hitNpc = n;
+    // 2. Discrete endpoint fallback check (brick radius 0.55 & non-box narrowphase)
+    if (hitBrick < 0 && hitPlayer < 0 && hitNpc < 0) {
+      const pCands = world.querySpatialAABB(nx - 0.8, ny - 0.8, nz - 0.8, nx + 0.8, ny + 0.8, nz + 0.8);
+      for (let c = 0; c < pCands; c++) {
+        const b = world.queryOut[c];
+        if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID)) continue;
+        const bx = world.bPosX[b], by = world.bPosY[b], bz = world.bPosZ[b];
+        const hx = world.brickWorldHalfX(b) + 0.55;
+        const hy = world.bHalfY[b] + 0.55;
+        const hz = world.brickWorldHalfZ(b) + 0.55;
+        if (Math.abs(nx - bx) <= hx && Math.abs(ny - by) <= hy && Math.abs(nz - bz) <= hz) {
+          const shape = world.bShape[b];
+          if (shape === SHAPE_SPHERE) {
+            const ex = (nx - bx) / Math.max(0.001, hx);
+            const ey = (ny - by) / Math.max(0.001, hy);
+            const ez = (nz - bz) / Math.max(0.001, hz);
+            if (ex * ex + ey * ey + ez * ez > 1.0) continue;
+          } else if (shape === SHAPE_CYLINDER) {
+            const ex = (nx - bx) / Math.max(0.001, hx);
+            const ez = (nz - bz) / Math.max(0.001, hz);
+            if (ex * ex + ez * ez > 1.0) continue;
+          } else if (shape === SHAPE_CORNER_WEDGE) {
+            if (ny > getCornerWedgeSurfaceY(world, b, nx, nz) + 0.55) continue;
+          }
+          hitBrick = b;
           break;
+        }
+      }
+
+      for (let p = 0; p < MAX_PLAYERS; p++) {
+        if (p === owner || !world.pConnected[p] || !world.pAlive[p]) continue;
+        if (
+          Math.abs(nx - world.pPosX[p]) <= 1.25 &&
+          ny >= world.pPosY[p] && ny <= world.pPosY[p] + PLAYER_HEIGHT &&
+          Math.abs(nz - world.pPosZ[p]) <= 1.25
+        ) {
+          hitPlayer = p;
+          break;
+        }
+      }
+
+      if (hitPlayer < 0) {
+        for (let n = 0; n < world.npcCount; n++) {
+          if (!world.nActive[n] || world.nHp[n] <= 0) continue;
+          if (hitBrick >= 0 && world.bPosY[hitBrick] + world.bHalfY[hitBrick] > world.nPosY[n] + 0.5) continue;
+          if (
+            Math.abs(nx - world.nPosX[n]) <= 1.25 &&
+            ny >= world.nPosY[n] && ny <= world.nPosY[n] + PLAYER_HEIGHT &&
+            Math.abs(nz - world.nPosZ[n]) <= 1.25
+          ) {
+            hitNpc = n;
+            break;
+          }
         }
       }
     }
@@ -3598,7 +4039,7 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
         const rad = world.prBlastRadius[i] > 0
           ? world.prBlastRadius[i]
           : (type === PROJ_METEOR ? 9.0 : type === PROJ_LAVA ? 7.5 : 8.0);
-        world.triggerExplosion(nx, ny, nz, rad, owner, cb);
+        world.triggerExplosion(hitX, hitY, hitZ, rad, owner, cb);
       } else if (type === PROJ_SNOWBALL) {
         if (hitBrick >= 0 && (world.bFlags[hitBrick] & BF_SPLEEF)) {
           world.bTimer[hitBrick] = 0.05; // break tile almost immediately!
@@ -3646,7 +4087,7 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
     world.prPosX[i] = nx;
     world.prPosY[i] = ny;
     world.prPosZ[i] = nz;
-    if (ny < VOID_Y - 10) world.prActive[i] = 0;
+    if (ny < world.killPlaneY - 10) world.prActive[i] = 0;
   }
 }
 
@@ -3672,62 +4113,38 @@ function stepDebris(world: WorldState, dt: number, cb?: SimCallbacks, isClient =
     let ny = world.dPosY[i] + world.dVelY[i] * dt;
     const nz = world.dPosZ[i] + world.dVelZ[i] * dt;
 
-    // Fast ground plane / major platform bounce check
+    // Spatial-grid floor collision across ALL modes (supports elevated floors in Obby, SFOTH, Spleef, Doomspire, Disaster, Hub)
     const minExtent = world.dHalfY[i];
-    if (world.mode === MODE_HUB && world.standalonePlace) {
-      if (world.dVelY[i] <= 0) {
-        const cCount = world.querySpatialAABB(
-          nx - world.dHalfX[i], ny - minExtent - 0.5, nz - world.dHalfZ[i],
-          nx + world.dHalfX[i], world.dPosY[i] - minExtent + 0.5, nz + world.dHalfZ[i]
-        );
-        let bestTop = -1e9;
-        for (let c = 0; c < cCount; c++) {
-          const b = world.queryOut[c];
-          if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID)) continue;
-          const hx = world.brickWorldHalfX(b);
-          const hz = world.brickWorldHalfZ(b);
-          if (Math.abs(nx - world.bPosX[b]) > hx + world.dHalfX[i]) continue;
-          if (Math.abs(nz - world.bPosZ[b]) > hz + world.dHalfZ[i]) continue;
-          const top = world.bPosY[b] + world.bHalfY[b];
-          if (ny - minExtent < top && world.dPosY[i] - minExtent >= top - 2.0 && top > bestTop) {
-            bestTop = top;
-          }
-        }
-        if (bestTop > -1e8) {
-          ny = bestTop + minExtent;
-          if (world.dVelY[i] < -5) {
-            cb?.onSfx?.(SFX_CLATTER, nx, ny, nz);
-          }
-          world.dVelY[i] = -world.dVelY[i] * 0.35;
-          world.dVelX[i] *= 0.78;
-          world.dVelZ[i] *= 0.78;
-          world.dAngX[i] *= 0.75;
-          world.dAngY[i] *= 0.75;
-          world.dAngZ[i] *= 0.75;
+    if (world.dVelY[i] <= 0) {
+      const cCount = world.querySpatialAABB(
+        nx - world.dHalfX[i], ny - minExtent - 0.5, nz - world.dHalfZ[i],
+        nx + world.dHalfX[i], world.dPosY[i] - minExtent + 0.5, nz + world.dHalfZ[i]
+      );
+      let bestTop = -1e9;
+      for (let c = 0; c < cCount; c++) {
+        const b = world.queryOut[c];
+        if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID)) continue;
+        const hx = world.brickWorldHalfX(b);
+        const hz = world.brickWorldHalfZ(b);
+        if (Math.abs(nx - world.bPosX[b]) > hx + world.dHalfX[i]) continue;
+        if (Math.abs(nz - world.bPosZ[b]) > hz + world.dHalfZ[i]) continue;
+        const top = world.bPosY[b] + world.bHalfY[b];
+        if (ny - minExtent < top && world.dPosY[i] - minExtent >= top - 2.0 && top > bestTop) {
+          bestTop = top;
         }
       }
-    } else if (world.mode === MODE_HUB && ny - minExtent < 0 && Math.abs(nx) < 70 && Math.abs(nz) < 70) {
-      ny = minExtent;
-      if (world.dVelY[i] < -5) {
-        cb?.onSfx?.(SFX_CLATTER, nx, ny, nz);
+      if (bestTop > -1e8) {
+        ny = bestTop + minExtent;
+        if (world.dVelY[i] < -5) {
+          cb?.onSfx?.(SFX_CLATTER, nx, ny, nz);
+        }
+        world.dVelY[i] = -world.dVelY[i] * 0.35;
+        world.dVelX[i] *= 0.78;
+        world.dVelZ[i] *= 0.78;
+        world.dAngX[i] *= 0.75;
+        world.dAngY[i] *= 0.75;
+        world.dAngZ[i] *= 0.75;
       }
-      world.dVelY[i] = -world.dVelY[i] * 0.36;
-      world.dVelX[i] *= 0.78;
-      world.dVelZ[i] *= 0.78;
-      world.dAngX[i] *= 0.75;
-      world.dAngY[i] *= 0.75;
-      world.dAngZ[i] *= 0.75;
-    } else if (world.mode === MODE_DISASTER && ny - minExtent < 0 && Math.hypot(nx, nz) < 34) {
-      ny = minExtent;
-      if (world.dVelY[i] < -6) cb?.onSfx?.(SFX_CLATTER, nx, ny, nz);
-      world.dVelY[i] = -world.dVelY[i] * 0.34;
-      world.dVelX[i] *= 0.76;
-      world.dVelZ[i] *= 0.76;
-    } else if (world.mode === MODE_DOOMSPIRE && ny - minExtent < 0 && Math.abs(nx) < 12 && Math.abs(nz) < 12) {
-      ny = minExtent;
-      world.dVelY[i] = -world.dVelY[i] * 0.35;
-      world.dVelX[i] *= 0.78;
-      world.dVelZ[i] *= 0.78;
     }
 
     // Falling debris impact damage (authoritative only, active in Natural Disaster when falling fast & large enough)
@@ -4195,7 +4612,9 @@ function stepSingleDisaster(world: WorldState, d: number, dt: number, mult: numb
       for (let b = 0; b < world.brickCount && spread < 2; b++) {
         if (!world.bActive[b] || !(world.bFlags[b] & BF_BURNING)) continue;
         const bx = world.bPosX[b], by = world.bPosY[b], bz = world.bPosZ[b];
-        for (let nb = 0; nb < world.brickCount && spread < 2; nb++) {
+        const cCount = world.querySpatialAABB(bx - 12, by - 12, bz - 12, bx + 12, by + 12, bz + 12);
+        for (let c = 0; c < cCount && spread < 2; c++) {
+          const nb = world.queryOut[c];
           if (nb === b || !world.bActive[nb]) continue;
           const fl = world.bFlags[nb];
           if (!(fl & BF_DESTRUCTIBLE) || (fl & BF_BURNING)) continue;

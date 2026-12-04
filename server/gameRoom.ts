@@ -14,6 +14,10 @@ import {
   MODE_TOOLS,
   BF_DYNAMIC,
   BF_CLICKABLE,
+  BTN_USE,
+  BTN_LUNGE,
+  BTN_SHIFTLOCK,
+  BTN_AIM,
   SFX_INTERACT,
   type SimCallbacks,
 } from '../src/engine/physics';
@@ -56,6 +60,7 @@ import {
   applyTagOpsPacket,
   type TagOpEntry,
   PKT_GUI_CLICK,
+  INTERP_DELAY_MS,
   decodeGuiClickPacket,
   encodeGuiOpPacket,
   encodeGuiSnapshotPackets,
@@ -91,8 +96,20 @@ const FIXED_DT = 1 / 30;
 const TICK_MS = 33;
 const TEXT_DEC = new TextDecoder();
 const AMBIENT_KINDS = ['wind', 'rain', 'water', 'neon', 'cave'] as const;
+const POSE_HISTORY_LEN = 16;
+const MAX_LAG_COMP_MS = 250;
 const SCRIPT_TIX_HOURLY_CAP = 50;
-const userHourlyScriptTix = new Map<string, { windowStart: number; earned: number }>();
+const SCRIPT_TIX_PRUNE_THRESHOLD = 256;
+export const userHourlyScriptTix = new Map<string, { windowStart: number; earned: number }>();
+
+export function pruneExpiredScriptTix(now = Date.now()): void {
+  if (userHourlyScriptTix.size <= SCRIPT_TIX_PRUNE_THRESHOLD) return;
+  for (const [uid, entry] of userHourlyScriptTix.entries()) {
+    if (now - entry.windowStart >= 3600_000) {
+      userHourlyScriptTix.delete(uid);
+    }
+  }
+}
 const PLAYER_FLUSH_MS = 10_000;
 const WORLD_FLUSH_MS = 3_000;
 const LEADERBOARD_REFRESH_MS = 15_000;
@@ -179,6 +196,7 @@ interface RoomPlayerState {
   consecutiveEmptyTicks: number;
   jitterSkipWindowStart: number;
   jitterSkipCount: number;
+  rttMs: number;
 }
 
 const REJOIN_GRACE_MS = 60_000;
@@ -300,6 +318,23 @@ export class ServerGameRoom {
   private worldVersion = 1;
   private pendingWorld: Omit<WorldStateDelta, 'version'> | null = null;
 
+  // Preallocated server-side lag compensation pose history ring buffer (zero per-tick allocations)
+  private readonly histTimeMs = new Float64Array(POSE_HISTORY_LEN);
+  private readonly histPosX = new Float32Array(POSE_HISTORY_LEN * MAX_PLAYERS);
+  private readonly histPosY = new Float32Array(POSE_HISTORY_LEN * MAX_PLAYERS);
+  private readonly histPosZ = new Float32Array(POSE_HISTORY_LEN * MAX_PLAYERS);
+  private readonly histAlive = new Uint8Array(POSE_HISTORY_LEN * MAX_PLAYERS);
+  private histHead = 0;
+  private histCount = 0;
+  private readonly lagSavedX = new Float32Array(MAX_PLAYERS);
+  private readonly lagSavedY = new Float32Array(MAX_PLAYERS);
+  private readonly lagSavedZ = new Float32Array(MAX_PLAYERS);
+  private readonly lagRewoundX = new Float32Array(MAX_PLAYERS);
+  private readonly lagRewoundY = new Float32Array(MAX_PLAYERS);
+  private readonly lagRewoundZ = new Float32Array(MAX_PLAYERS);
+  private readonly lagSavedMask = new Uint8Array(MAX_PLAYERS);
+  private lagCompActive = false;
+
   private readonly simCallbacks: SimCallbacks;
 
   constructor(
@@ -341,6 +376,9 @@ export class ServerGameRoom {
         const user = this.repo.findUserById(p.userId);
         if (!user) return;
         const now = Date.now();
+        if (userHourlyScriptTix.size > SCRIPT_TIX_PRUNE_THRESHOLD) {
+          pruneExpiredScriptTix(now);
+        }
         let rec = userHourlyScriptTix.get(p.userId);
         if (!rec || now - rec.windowStart >= 3600_000) {
           rec = { windowStart: now, earned: 0 };
@@ -625,6 +663,7 @@ export class ServerGameRoom {
     this.pendingWorld = null;
     this.latestTagState.clear();
     this.pendingTagOps.length = 0;
+    this.clearPoseHistory();
     this.rapierBackend?.dispose();
     this.rapierBackend = null;
     this.world.physicsBackend = null;
@@ -808,6 +847,7 @@ export class ServerGameRoom {
       consecutiveEmptyTicks: 0,
       jitterSkipWindowStart: now,
       jitterSkipCount: 0,
+      rttMs: 0,
     });
     this.slotToClient.set(slot, clientId);
 
@@ -1036,11 +1076,17 @@ export class ServerGameRoom {
     }
     this.leaderboardRefreshing.add(board);
     try {
-      this.leaderboardTop.set(board, await datastore.getLeaderboardTop(this.placeId, board, 10));
+      const userIds: string[] = [];
       for (const p of this.players.values()) {
-        if (!p.userId) continue;
-        const rank = await datastore.getLeaderboardRank(this.placeId, board, p.userId);
-        this.leaderboardRank.set(JSON.stringify([board, p.userId]), rank);
+        if (p.userId) userIds.push(p.userId);
+      }
+      const [top, ranks] = await Promise.all([
+        datastore.getLeaderboardTop(this.placeId, board, 10),
+        Promise.all(userIds.map((uid) => datastore.getLeaderboardRank(this.placeId, board, uid))),
+      ]);
+      this.leaderboardTop.set(board, top);
+      for (let i = 0; i < userIds.length; i++) {
+        this.leaderboardRank.set(JSON.stringify([board, userIds[i]]), ranks[i]);
       }
     } catch (err) {
       console.error(`[datastore] leaderboard refresh failed (${this.placeId}/${board}):`, err);
@@ -1084,6 +1130,7 @@ export class ServerGameRoom {
     this.pendingWorld = null;
     this.latestTagState.clear();
     this.pendingTagOps.length = 0;
+    this.clearPoseHistory();
     // The Rapier world still holds the old bricks; loadPlaceWorld rebuilds one if the new map needs it.
     this.rapierBackend?.dispose();
     this.rapierBackend = null;
@@ -1316,6 +1363,14 @@ export class ServerGameRoom {
 
     if (kind === PKT_PING && buf.byteLength >= 9) {
       const ts = view.getFloat64(1, true);
+      if (buf.byteLength >= 11) {
+        this.updatePlayerRtt(p, view.getUint16(9, true));
+      } else if (ts > 1_000_000_000_000) {
+        const oneWay = now - ts;
+        if (oneWay >= 0 && oneWay <= 1000) {
+          this.updatePlayerRtt(p, oneWay * 2);
+        }
+      }
       this.transport.sendBinaryToClient(clientId, Buffer.from(encodePongPacket(ts)));
       return;
     }
@@ -1467,7 +1522,34 @@ export class ServerGameRoom {
       }
     }
 
+    // Lag-compensated melee/weapon attacks for players with observed RTT > 0
+    if (this.histCount > 0) {
+      for (const p of this.players.values()) {
+        if (p.rttMs <= 0) continue;
+        const s = p.slot;
+        const btns = this.world.inButtons[s];
+        if (
+          (btns & (BTN_USE | BTN_LUNGE)) !== 0 &&
+          this.world.pConnected[s] &&
+          this.world.pAlive[s] &&
+          this.world.pCooldown[s] <= 0 &&
+          this.world.pHitstopTimer[s] <= 0 &&
+          !this.world.pSkipStep[s]
+        ) {
+          if ((btns & (BTN_SHIFTLOCK | BTN_AIM)) || this.world.isRangedTool(this.world.getEquippedToolId(s))) {
+            this.world.pYaw[s] = this.world.inYaw[s];
+          }
+          this.world.pPitch[s] = this.world.inPitch[s];
+          const isLunge = (btns & BTN_LUNGE) !== 0;
+          this.withLagCompensatedTargets(s, p.rttMs * 0.5 + INTERP_DELAY_MS, () => {
+            this.world.usePlayerTool(s, isLunge, this.simCallbacks, false);
+          });
+        }
+      }
+    }
+
     stepWorld(this.world, FIXED_DT, this.simCallbacks);
+    this.recordPoseHistory(now);
 
     // Spend banked stepCredit (only available after a grounded jitter skip) to catch up 1 delayed packet without exceeding 30 steps/s
     for (const p of this.players.values()) {
@@ -1533,6 +1615,139 @@ export class ServerGameRoom {
     }
   }
 
+  private clearPoseHistory(): void {
+    this.histHead = 0;
+    this.histCount = 0;
+    this.histAlive.fill(0);
+  }
+
+  private updatePlayerRtt(p: RoomPlayerState, sampleMs: number): void {
+    if (!Number.isFinite(sampleMs)) return;
+    const clamped = Math.max(0, Math.min(MAX_LAG_COMP_MS, sampleMs));
+    p.rttMs = p.rttMs > 0 ? p.rttMs * 0.7 + clamped * 0.3 : clamped;
+  }
+
+  public setPlayerRtt(clientId: string, rttMs: number): void {
+    const p = this.players.get(clientId);
+    if (p) this.updatePlayerRtt(p, rttMs);
+  }
+
+  private recordPoseHistory(rawNowMs: number): void {
+    let ts = rawNowMs;
+    if (this.histCount > 0) {
+      const prevSlot = (this.histHead - 1 + POSE_HISTORY_LEN) % POSE_HISTORY_LEN;
+      const minNext = this.histTimeMs[prevSlot] + 1000 / 30;
+      if (ts < minNext) ts = minNext;
+    }
+    const slot = this.histHead;
+    this.histHead = (this.histHead + 1) % POSE_HISTORY_LEN;
+    if (this.histCount < POSE_HISTORY_LEN) this.histCount++;
+    this.histTimeMs[slot] = ts;
+    const base = slot * MAX_PLAYERS;
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      this.histAlive[base + i] = this.world.pConnected[i] && this.world.pAlive[i] ? 1 : 0;
+      this.histPosX[base + i] = this.world.pPosX[i];
+      this.histPosY[base + i] = this.world.pPosY[i];
+      this.histPosZ[base + i] = this.world.pPosZ[i];
+    }
+  }
+
+  /**
+   * Rewinds other live players' positions to (now - clamp(rewindMs, 0, 250)) using the
+   * preallocated pose history ring buffer (interpolated between bracketing ticks), runs `fn`,
+   * and restores exact current positions in `finally`. Zero allocations.
+   */
+  public withLagCompensatedTargets<T>(attackerSlot: number, rewindMs: number, fn: () => T): T {
+    if (this.lagCompActive || this.histCount === 0 || !Number.isFinite(rewindMs) || rewindMs <= 0) {
+      return fn();
+    }
+    const clampedRewind = Math.max(0, Math.min(MAX_LAG_COMP_MS, rewindMs));
+    const latestSlot = (this.histHead - 1 + POSE_HISTORY_LEN) % POSE_HISTORY_LEN;
+    const latestMs = this.histTimeMs[latestSlot];
+    const nowMs = Math.max(Date.now(), latestMs);
+    const targetMs = nowMs - clampedRewind;
+
+    let idxA = -1;
+    let idxB = -1;
+    let tA = -1e18;
+    let tB = 1e18;
+    let oldestIdx = latestSlot;
+    let oldestMs = latestMs;
+
+    for (let k = 0; k < this.histCount; k++) {
+      const s = (this.histHead - 1 - k + POSE_HISTORY_LEN) % POSE_HISTORY_LEN;
+      const t = this.histTimeMs[s];
+      if (t < oldestMs) {
+        oldestMs = t;
+        oldestIdx = s;
+      }
+      if (t <= targetMs && t > tA) {
+        tA = t;
+        idxA = s;
+      }
+      if (t > targetMs && t < tB) {
+        tB = t;
+        idxB = s;
+      }
+    }
+
+    let alpha = 0;
+    if (idxA < 0) {
+      idxA = oldestIdx;
+      idxB = oldestIdx;
+    } else if (idxB < 0 || idxA === idxB) {
+      idxB = idxA;
+    } else {
+      alpha = Math.max(0, Math.min(1, (targetMs - tA) / Math.max(1e-6, tB - tA)));
+    }
+
+    const baseA = idxA * MAX_PLAYERS;
+    const baseB = idxB * MAX_PLAYERS;
+    this.lagCompActive = true;
+    this.lagSavedMask.fill(0);
+
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      if (i === attackerSlot || !this.world.pConnected[i] || !this.world.pAlive[i]) continue;
+      if (!this.histAlive[baseA + i]) continue;
+      this.lagSavedX[i] = this.world.pPosX[i];
+      this.lagSavedY[i] = this.world.pPosY[i];
+      this.lagSavedZ[i] = this.world.pPosZ[i];
+      this.lagSavedMask[i] = 1;
+      if (alpha > 0 && this.histAlive[baseB + i]) {
+        this.world.pPosX[i] = this.histPosX[baseA + i] + (this.histPosX[baseB + i] - this.histPosX[baseA + i]) * alpha;
+        this.world.pPosY[i] = this.histPosY[baseA + i] + (this.histPosY[baseB + i] - this.histPosY[baseA + i]) * alpha;
+        this.world.pPosZ[i] = this.histPosZ[baseA + i] + (this.histPosZ[baseB + i] - this.histPosZ[baseA + i]) * alpha;
+      } else {
+        this.world.pPosX[i] = this.histPosX[baseA + i];
+        this.world.pPosY[i] = this.histPosY[baseA + i];
+        this.world.pPosZ[i] = this.histPosZ[baseA + i];
+      }
+      this.lagRewoundX[i] = this.world.pPosX[i];
+      this.lagRewoundY[i] = this.world.pPosY[i];
+      this.lagRewoundZ[i] = this.world.pPosZ[i];
+    }
+
+    try {
+      return fn();
+    } finally {
+      for (let i = 0; i < MAX_PLAYERS; i++) {
+        if (!this.lagSavedMask[i]) continue;
+        // Only restore if the callback did not explicitly teleport/reposition this player
+        if (
+          this.world.pPosX[i] === this.lagRewoundX[i] &&
+          this.world.pPosY[i] === this.lagRewoundY[i] &&
+          this.world.pPosZ[i] === this.lagRewoundZ[i]
+        ) {
+          this.world.pPosX[i] = this.lagSavedX[i];
+          this.world.pPosY[i] = this.lagSavedY[i];
+          this.world.pPosZ[i] = this.lagSavedZ[i];
+        }
+        this.lagSavedMask[i] = 0;
+      }
+      this.lagCompActive = false;
+    }
+  }
+
   public dispose(): Promise<void> {
     if (this.disposed) return this.disposeFlushPromise ?? Promise.resolve();
     this.disposed = true;
@@ -1562,6 +1777,7 @@ export class ServerGameRoom {
     this.playerData.clear();
     this.pendingTagOps.length = 0;
     this.latestTagState.clear();
+    this.clearPoseHistory();
     return flushPromise;
   }
 }

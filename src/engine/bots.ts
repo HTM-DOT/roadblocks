@@ -55,15 +55,25 @@ export class BotController {
     }
     if (!hasActiveBot) return;
 
-    // Pre-scan standalonePlace features once per tick (zero allocation)
+    // Query compact spleef/finish lists once per tick (zero allocation, no O(brickCount) scan)
     let standaloneHasSpleef = false;
     let standaloneFinishIdx = -1;
     if (world.mode === MODE_HUB && world.standalonePlace) {
-      for (let b = 0; b < world.brickCount; b++) {
-        if (!world.bActive[b]) continue;
-        const fl = world.bFlags[b];
-        if (fl & BF_SPLEEF) standaloneHasSpleef = true;
-        if ((fl & BF_FINISH) && standaloneFinishIdx < 0) standaloneFinishIdx = b;
+      const spleefList = world.spleefBricks;
+      for (let k = 0; k < spleefList.length; k++) {
+        const b = spleefList[k];
+        if (world.bActive[b] && (world.bFlags[b] & BF_SPLEEF)) {
+          standaloneHasSpleef = true;
+          break;
+        }
+      }
+      const finishList = world.finishBricks;
+      for (let k = 0; k < finishList.length; k++) {
+        const b = finishList[k];
+        if (world.bActive[b] && (world.bFlags[b] & BF_FINISH)) {
+          standaloneFinishIdx = b;
+          break;
+        }
       }
     }
 
@@ -241,11 +251,23 @@ export class BotController {
         // Advance forward along -Z toward finish trophy pad
         let targetX = 0;
         let targetZ = -180;
-        for (let b = 0; b < world.brickCount; b++) {
-          if (world.bActive[b] && (world.bFlags[b] & BF_FINISH)) {
-            targetX = world.bPosX[b];
-            targetZ = world.bPosZ[b];
-            break;
+        const finishList = world.finishBricks;
+        if (finishList.length > 0) {
+          for (let k = 0; k < finishList.length; k++) {
+            const b = finishList[k];
+            if (world.bActive[b] && (world.bFlags[b] & BF_FINISH)) {
+              targetX = world.bPosX[b];
+              targetZ = world.bPosZ[b];
+              break;
+            }
+          }
+        } else {
+          for (let b = 0; b < world.brickCount; b++) {
+            if (world.bActive[b] && (world.bFlags[b] & BF_FINISH)) {
+              targetX = world.bPosX[b];
+              targetZ = world.bPosZ[b];
+              break;
+            }
           }
         }
         const dx = targetX - px + Math.sin(world.simTime * 1.3 + i) * 3.2;
@@ -450,6 +472,23 @@ export class BotController {
   private findNearestSpleefTile(world: WorldState, px: number, py: number, pz: number): number {
     let best = -1;
     let bestScore = 1e9;
+    const spleefList = world.spleefBricks;
+    if (spleefList.length > 0) {
+      for (let k = 0; k < spleefList.length; k++) {
+        const b = spleefList[k];
+        if (!world.bActive[b] || !(world.bFlags[b] & BF_SPLEEF)) continue;
+        if (world.bTimer[b] > 0) continue; // avoid crumbling tile
+        const dx = world.bPosX[b] - px;
+        const dy = (world.bPosY[b] - py) * 2.5;
+        const dz = world.bPosZ[b] - pz;
+        const score = dx * dx + dy * dy + dz * dz;
+        if (score < bestScore) {
+          bestScore = score;
+          best = b;
+        }
+      }
+      return best;
+    }
     for (let b = 0; b < world.brickCount; b++) {
       if (!world.bActive[b] || !(world.bFlags[b] & BF_SPLEEF)) continue;
       if (world.bTimer[b] > 0) continue; // avoid crumbling tile

@@ -1712,6 +1712,8 @@ export class BloxGameEngine {
         this.simAccum -= FIXED_DT;
         steps++;
       }
+    } else if (this.net.role !== 'solo') {
+      this.net.tickNetwork(nowMs);
     }
 
     this.net.decayRenderError(dt);

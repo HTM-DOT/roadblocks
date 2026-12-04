@@ -85,6 +85,8 @@ export const RELAY_UNICAST_TO_CLIENT = 0xfd;
 
 const BUS_CHANNEL = 'roadblocks_bus';
 const ROOM_TTL_MS = 45 * 1000; // Auto-expire ghost rooms if host stops heartbeating for 45s
+const MAX_RX_BIN_SEQ = 4096;
+const BROADCAST_COALESCE_MS = 150;
 
 export function encodeBusBinary(buf: Buffer): { b64: string; z?: 1 } {
   if (buf.length >= 192) {
@@ -132,6 +134,8 @@ export class WsRoomHub {
   private lastTooBigWarnMs = 0;
   private rxChunks = new Map<string, { parts: (string | undefined)[]; received: number; total: number; createdAt: number }>();
   private roomLocks = new Map<string, Promise<void>>();
+  private roomsBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
+  private presenceBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
   private disposed = false;
 
   constructor(httpServer: HttpServer | null, repo: RoadblocksRepository, opts?: WsRoomHubOptions) {
@@ -216,8 +220,17 @@ export class WsRoomHub {
       clearTimeout(this.listenerClosingTimer);
       this.listenerClosingTimer = null;
     }
+    if (this.roomsBroadcastTimer) {
+      clearTimeout(this.roomsBroadcastTimer);
+      this.roomsBroadcastTimer = null;
+    }
+    if (this.presenceBroadcastTimer) {
+      clearTimeout(this.presenceBroadcastTimer);
+      this.presenceBroadcastTimer = null;
+    }
     this.busQueue.length = 0;
     this.rxChunks.clear();
+    this.lastRxBinSeq.clear();
     for (const gr of this.gameRooms.values()) {
       void gr.dispose();
     }
@@ -451,8 +464,8 @@ export class WsRoomHub {
 
   private createGameRoom(serverId: string, placeId: string): ServerGameRoom {
     const gameRoom = new ServerGameRoom(serverId, placeId, this.repo, {
-      sendBinaryToClient: (cid, data) => this.deliverBinaryToClient(cid, Buffer.from(data)),
-      broadcastBinaryToRoom: (data, excludeClientId) => this.broadcastBinaryToRoom(serverId, Buffer.from(data), excludeClientId),
+      sendBinaryToClient: (cid, data) => this.deliverBinaryToClient(cid, Buffer.isBuffer(data) ? data : Buffer.from(data)),
+      broadcastBinaryToRoom: (data, excludeClientId) => this.broadcastBinaryToRoom(serverId, Buffer.isBuffer(data) ? data : Buffer.from(data), excludeClientId),
     }, true, {
       datastore: this.datastore,
       onWorldDelta: (pid, originRoomId, delta) => {
@@ -581,6 +594,10 @@ export class WsRoomHub {
         const key = `${msg.from}:${msg.toClientId || msg.roomId || ''}`;
         const prev = this.lastRxBinSeq.get(key) || 0;
         if (msg.seq < prev && prev - msg.seq < 1000) return; // Drop out-of-order binary frame
+        if (!this.lastRxBinSeq.has(key) && this.lastRxBinSeq.size >= MAX_RX_BIN_SEQ) {
+          const oldest = this.lastRxBinSeq.keys().next().value;
+          if (oldest !== undefined) this.lastRxBinSeq.delete(oldest);
+        }
         this.lastRxBinSeq.set(key, msg.seq);
       }
       let buf: Buffer;
@@ -648,6 +665,7 @@ export class WsRoomHub {
         this.gameRooms.delete(msg.roomId);
       }
       this.rooms.delete(msg.roomId);
+      this.pruneRxBinSeqForTarget(msg.roomId);
       return;
     }
 
@@ -895,6 +913,7 @@ export class WsRoomHub {
     ws.on('close', () => {
       void this.leaveRoom(client);
       this.clients.delete(cid);
+      this.pruneRxBinSeqForTarget(cid);
       this.broadcastPresence();
       this.scheduleCloseListenerIfIdle();
     });
@@ -902,6 +921,7 @@ export class WsRoomHub {
     ws.on('error', () => {
       void this.leaveRoom(client);
       this.clients.delete(cid);
+      this.pruneRxBinSeqForTarget(cid);
       this.scheduleCloseListenerIfIdle();
     });
   }
@@ -921,18 +941,26 @@ export class WsRoomHub {
     }
   }
 
-  private deliverBinaryToClient(clientId: string, buf: Buffer): void {
+  private pruneRxBinSeqForTarget(targetId: string): void {
+    const suffix = `:${targetId}`;
+    for (const k of this.lastRxBinSeq.keys()) {
+      if (k.endsWith(suffix)) this.lastRxBinSeq.delete(k);
+    }
+  }
+
+  private deliverBinaryToClient(clientId: string, buf: Buffer, preEncoded?: { b64: string; z?: 1 }): void {
     const local = this.clients.get(clientId);
     if (local) {
       if (local.ws.readyState === WebSocket.OPEN) {
         local.ws.send(buf, { binary: true });
       }
     } else if (this.pgPool || this.busAdapter) {
-      const enc = encodeBusBinary(buf);
+      const enc = preEncoded ?? encodeBusBinary(buf);
       const msg: BusMessage = { kind: 'bin', from: this.isolateId, toClientId: clientId, b64: enc.b64, ...(enc.z ? { z: 1 } : {}) };
       this.enqueueBus(msg, buf[0] === 2 ? `c:${clientId}` : null);
     }
   }
+
 
   private toSharedMember(client: WsClient): SharedMember {
     return {
@@ -1544,19 +1572,32 @@ export class WsRoomHub {
     this.publishBus({ kind: 'gamepass_grant', from: this.isolateId, userId, passId });
   }
 
-  private broadcastRoomsLocal(): void {
-    const servers = this.getPublicServers();
+  private flushBroadcastRoomsLocal(): void {
+    if (this.disposed || this.clients.size === 0) return;
+    const payload = JSON.stringify({ type: 'rooms_update', servers: this.getPublicServers() });
     for (const c of this.clients.values()) {
-      this.sendJson(c.ws, { type: 'rooms_update', servers });
+      if (c.ws.readyState === WebSocket.OPEN) {
+        c.ws.send(payload);
+      }
     }
+  }
+
+  private broadcastRoomsLocal(): void {
+    if (this.disposed || this.roomsBroadcastTimer) return;
+    this.roomsBroadcastTimer = setTimeout(() => {
+      this.roomsBroadcastTimer = null;
+      this.flushBroadcastRoomsLocal();
+    }, BROADCAST_COALESCE_MS);
+    this.roomsBroadcastTimer.unref?.();
   }
 
   private broadcastRooms(): void {
     this.broadcastRoomsLocal();
-    this.publishBus({ kind: 'rooms_sync', from: this.isolateId });
+    this.enqueueBus({ kind: 'rooms_sync', from: this.isolateId }, 'rooms_sync');
   }
 
-  private broadcastPresence(): void {
+  private flushBroadcastPresence(): void {
+    if (this.disposed || this.clients.size === 0) return;
     const onlineIds = new Set<string>();
     for (const c of this.clients.values()) {
       if (c.userId) onlineIds.add(c.userId);
@@ -1566,9 +1607,20 @@ export class WsRoomHub {
         if (m.userId) onlineIds.add(m.userId);
       }
     }
-    const online = Array.from(onlineIds);
+    const payload = JSON.stringify({ type: 'presence_list', onlineUsers: Array.from(onlineIds) });
     for (const c of this.clients.values()) {
-      this.sendJson(c.ws, { type: 'presence_list', onlineUsers: online });
+      if (c.ws.readyState === WebSocket.OPEN) {
+        c.ws.send(payload);
+      }
     }
+  }
+
+  private broadcastPresence(): void {
+    if (this.disposed || this.presenceBroadcastTimer) return;
+    this.presenceBroadcastTimer = setTimeout(() => {
+      this.presenceBroadcastTimer = null;
+      this.flushBroadcastPresence();
+    }, BROADCAST_COALESCE_MS);
+    this.presenceBroadcastTimer.unref?.();
   }
 }
