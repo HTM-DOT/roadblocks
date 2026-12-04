@@ -474,7 +474,7 @@ function buildSFOTH(w: WorldState): void {
 /**
  * 3. Mini-Doomspire Brickbattle
  * 4 multi-story destructible colored towers linked by bridges around a central hub.
- * Every wall, floor, pillar, and bridge brick detaches into rigid-body debris on blast!
+ * Every wall, floor, pillar, and bridge brick unanchors into real Rapier3D rigid bodies on blast!
  */
 function buildDoomspire(w: WorldState): void {
   // Central indestructible small hub stone pad
@@ -500,6 +500,9 @@ function buildDoomspire(w: WorldState): void {
       const bz = isZ ? sign * dist : 0;
       addBox(w, bx, 0.5, bz, isZ ? 5.2 : 4.2, 1.1, isZ ? 4.2 : 5.2, BRICK_COLOR.LIGHT_STONE_GREY, MAT_STUDDED, flD);
     }
+
+    // Indestructible dark stone foundation plinth under each tower (grounds tower independently of bridge)
+    addBox(w, t.x, -1.2, t.z, 14.4, 1.3, 14.4, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, BF_SOLID);
 
     // 3-story destructible colored brick tower (each story made of distinct detachable bricks)
     for (let floor = 0; floor < 3; floor++) {

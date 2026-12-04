@@ -17,6 +17,8 @@ import {
   PLAYER_HEIGHT,
   BF_SOLID,
   BF_MOVING,
+  BF_DESTRUCTIBLE,
+  BF_TEAM_SPAWN,
   BF_DYNAMIC,
   BF_WATER,
   BF_SEAT,
@@ -482,6 +484,36 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
     rb.applyImpulse({ x: ix, y: iy, z: iz }, true);
   }
 
+  public applyTorqueImpulse(brickIdx: number, tx: number, ty: number, tz: number): void {
+    const rb = this.bodyByBrick.get(brickIdx);
+    if (!rb || !rb.isDynamic()) return;
+    rb.wakeUp();
+    rb.applyTorqueImpulse({ x: tx, y: ty, z: tz }, true);
+  }
+
+  public ensureSynced(world: WorldState): void {
+    if (!rapierReady) return;
+    this.lastWorld = world;
+    if (
+      !this.rWorld ||
+      world.physicsDirty ||
+      this.syncedBrickCount < 0 ||
+      world.brickCount < this.syncedBrickCount ||
+      world.joints.length < this.syncedJointCount
+    ) {
+      this.syncWorld(world);
+    } else if (this.syncedBrickCount < world.brickCount) {
+      const startIdx = this.syncedBrickCount;
+      for (let i = startIdx; i < world.brickCount; i++) {
+        this.addBrickToBackend(world, i);
+        if (world.physicsDirty) break;
+      }
+      if (world.physicsDirty) {
+        this.syncWorld(world);
+      }
+    }
+  }
+
   public breakJointsForBrick(world: WorldState, brickIdx: number): number {
     let broken = 0;
     for (let i = this.jointEntries.length - 1; i >= 0; i--) {
@@ -545,24 +577,60 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       }
     }
 
-    // 2. Apply radial blast impulse to dynamic bodies in radius
+    // 2. Apply radial blast linear + angular torque impulse to dynamic bodies in radius
     for (let i = 0; i < this.dynamicBrickList.length; i++) {
       const b = this.dynamicBrickList[i];
       if (!world.bActive[b]) continue;
       const rb = this.bodyByBrick.get(b);
       if (!rb || !rb.isDynamic()) continue;
       const t = rb.translation();
-      const dx = t.x - ex;
+      const qo = b * 4;
+      const isTilted = Math.abs(world.bQuat[qo]) > 0.01 || Math.abs(world.bQuat[qo + 2]) > 0.01;
+      let hx = world.brickWorldHalfX(b);
+      let hy = world.bHalfY[b];
+      let hz = world.brickWorldHalfZ(b);
+      if (isTilted) {
+        const rad = Math.hypot(world.bHalfX[b], hy, world.bHalfZ[b]);
+        hx = rad; hy = rad; hz = rad;
+      }
+      const nearX = Math.max(t.x - hx, Math.min(t.x + hx, ex));
+      const nearY = Math.max(t.y - hy, Math.min(t.y + hy, ey));
+      const nearZ = Math.max(t.z - hz, Math.min(t.z + hz, ez));
+      const ndx = ex - nearX;
+      const ndy = ey - nearY;
+      const ndz = ez - nearZ;
+      const surfD2 = ndx * ndx + ndy * ndy + ndz * ndz;
+      if (surfD2 > r2) continue;
+      let dx = t.x - ex;
       const dy = t.y - ey + 1.2;
-      const dz = t.z - ez;
-      const d2 = dx * dx + dy * dy + dz * dz;
-      if (d2 > r2 || d2 < 1e-4) continue;
-      const dist = Math.sqrt(d2);
-      const falloff = Math.max(0.1, 1 - dist / radius);
+      let dz = t.z - ez;
+      // Deterministic horizontal outward kick if explosion is dead-center on brick
+      if (dx * dx + dz * dz < 0.09) {
+        const ang = ((b * 2654435761) >>> 0) * (Math.PI * 2 / 4294967296);
+        dx += Math.cos(ang) * 1.4;
+        dz += Math.sin(ang) * 1.4;
+      }
+      const dist = Math.hypot(dx, dy, dz) || 0.5;
+      const surfDist = Math.sqrt(surfD2);
+      const falloff = Math.max(0.18, 1 - surfDist / (radius + 0.5));
       const mass = Math.max(0.5, rb.mass());
-      const imp = (force * 0.035 * falloff) * Math.min(mass, 18);
+      const effMass = Math.min(mass, 140);
+      const imp = (force * 0.038 * falloff) * effMass;
+      const nx = dx / dist;
+      const ny = dy / dist;
+      const nz = dz / dist;
       rb.wakeUp();
-      rb.applyImpulse({ x: (dx / dist) * imp, y: ((dy / dist) * 0.8 + 0.45) * imp, z: (dz / dist) * imp }, true);
+      rb.applyImpulse({ x: nx * imp, y: (ny * 0.68 + 0.42) * imp, z: nz * imp }, true);
+      // Lever-arm tumble torque so blasted slabs & columns spin convincingly
+      const torqueScale = imp * 0.32;
+      rb.applyTorqueImpulse(
+        {
+          x: (nz * 0.85 - ny * 0.25) * torqueScale,
+          y: ((nx - nz) * 0.45) * torqueScale,
+          z: (-nx * 0.85 + ny * 0.25) * torqueScale,
+        },
+        true
+      );
     }
 
     return brokenCount;
@@ -858,8 +926,16 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       world.bQuat[qo + 2] = r.z;
       world.bQuat[qo + 3] = r.w;
 
+      // Team spawn falls into the void -> eliminate team respawn immediately
+      if ((world.bFlags[b] & BF_TEAM_SPAWN) && t.y < world.killPlaneY) {
+        world.markTeamSpawnDestroyed(b, cb);
+      }
+
       // Void cleanup for fallen dynamic bricks
       if (t.y < world.killPlaneY - 30) {
+        if (world.bFlags[b] & BF_TEAM_SPAWN) {
+          world.markTeamSpawnDestroyed(b, cb);
+        }
         world.setBrickActive(b, 0);
         rb.setEnabled(false);
         world.bAwake[b] = 0;
@@ -873,6 +949,43 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       const deltaV = prevSpeed - speed;
       if (deltaV > 7.5) {
         cb?.onBrickImpact?.(b, deltaV, t.x, t.y, t.z, world.bMat[b]);
+      }
+    }
+
+    // 6. Compact deactivated entries & enforce soft cap (220) on sleeping destructible rubble
+    // so massive Studio maps with thousands of destructible bricks never stall the solver.
+    const MAX_EXPLODED_DYNAMIC_BRICKS = 220;
+    if (this.dynamicBrickList.length > MAX_EXPLODED_DYNAMIC_BRICKS) {
+      let write = 0;
+      for (let i = 0; i < this.dynamicBrickList.length; i++) {
+        const b = this.dynamicBrickList[i];
+        if (world.bActive[b] && (world.bFlags[b] & BF_DYNAMIC)) {
+          this.dynamicBrickList[write++] = b;
+        }
+      }
+      this.dynamicBrickList.length = write;
+
+      let excess = this.dynamicBrickList.length - MAX_EXPLODED_DYNAMIC_BRICKS;
+      if (excess > 0) {
+        let w2 = 0;
+        for (let i = 0; i < this.dynamicBrickList.length; i++) {
+          const b = this.dynamicBrickList[i];
+          const fl = world.bFlags[b];
+          if (
+            excess > 0 &&
+            (fl & BF_DESTRUCTIBLE) &&
+            !(fl & (BF_SEAT | BF_TEAM_SPAWN)) &&
+            world.bAwake[b] === 0
+          ) {
+            const rb = this.bodyByBrick.get(b);
+            if (rb) rb.setEnabled(false);
+            world.setBrickActive(b, 0);
+            excess--;
+            continue;
+          }
+          this.dynamicBrickList[w2++] = b;
+        }
+        this.dynamicBrickList.length = w2;
       }
     }
   }

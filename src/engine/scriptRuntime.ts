@@ -153,10 +153,16 @@ const SERVER_ONLY_OPS = new Set<string>([
   'gui_visible', 'gui_grid_add', 'gui_grid_remove', 'gui_grid_clear',
 ]);
 
-// Text sockets yield strings; numeric text becomes a number ("007" becomes 7).
-// "007" becomes 7 and "0x1F" becomes 31 (Number() parsing); scripts see these coerced values.
+const CANONICAL_DECIMAL_RE = /^-?(?:0|[1-9]\d*)(?:\.\d+)?$/;
+
+// Text sockets yield strings; only plain canonical decimal strings become numbers
+// (preserving leading-zero IDs like "007" and hex/binary/octal literals like "0x1F" verbatim).
 function coerceNumericText(v: number | string | boolean): number | string | boolean {
-  return typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v)) ? Number(v) : v;
+  if (typeof v !== 'string') return v;
+  const trimmed = v.trim();
+  if (!CANONICAL_DECIMAL_RE.test(trimmed)) return v;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : v;
 }
 
 const MAT_MAP: Record<string, number> = {
@@ -230,6 +236,7 @@ export class BlockScriptRuntime {
   private curGlobalOps = 0;
   private remoteEventsThisTick = 0;
   private broadcastsThisTick = new Map<string, number>();
+  private teamSpawnCache = new WeakMap<WorldState, { brickCount: number; roundId: number; indices: number[] }>();
 
   public readonly debugLogs: string[] = [];
   public throttledLoopCount = 0;
@@ -275,6 +282,7 @@ export class BlockScriptRuntime {
     this.curGlobalOps = 0;
     this.remoteEventsThisTick = 0;
     this.broadcastsThisTick.clear();
+    this.teamSpawnCache = new WeakMap();
     this.throttledLoopCount = 0;
     this.debugLogs.length = 0;
   }
@@ -533,7 +541,9 @@ export class BlockScriptRuntime {
         const key = `${doc.id}:${si}`;
         const acc = (this.everyTimers.get(key) || 0) + dt;
         if (acc >= period) {
-          this.everyTimers.set(key, acc - period);
+          let nextAcc = acc - period;
+          if (nextAcc >= period) nextAcc = nextAcc % period;
+          this.everyTimers.set(key, nextAcc);
           this.spawnThread(doc.id || doc.name, doc.name, stack.slice(1), 0, -1, true);
         } else {
           this.everyTimers.set(key, acc);
@@ -541,10 +551,12 @@ export class BlockScriptRuntime {
       }
     }
 
-    // Advance active coroutine threads under per-thread (500) and global (4000) op/tick safety budgets
-    for (let ti = this.threads.length - 1; ti >= 0; ti--) {
+    // Advance active coroutine threads in deterministic FIFO order under per-thread (500) and global (4000) op/tick safety budgets
+    const initialCount = this.threads.length;
+    for (let ti = 0; ti < initialCount && ti < this.threads.length; ti++) {
       if (this.curGlobalOps >= MAX_GLOBAL_OPS_PER_TICK) break;
       const th = this.threads[ti];
+      if (th.stopped || th.frames.length === 0) continue;
       if (th.waitSec > 0) {
         th.waitSec = Math.max(0, th.waitSec - dt);
         continue;
@@ -591,10 +603,32 @@ export class BlockScriptRuntime {
         const node = top.nodes[top.ip++];
         this.execStatement(node, world, th, simCb);
       }
-      if (th.stopped || th.frames.length === 0) {
-        this.threads.splice(ti, 1);
+    }
+
+    // Compact finished threads in-place while preserving FIFO order and newly spawned threads
+    let writeIdx = 0;
+    for (let i = 0; i < this.threads.length; i++) {
+      const th = this.threads[i];
+      if (!th.stopped && th.frames.length > 0) {
+        this.threads[writeIdx++] = th;
       }
     }
+    this.threads.length = writeIdx;
+  }
+
+  private getTeamSpawnBricks(world: WorldState): number[] {
+    const cached = this.teamSpawnCache.get(world);
+    if (cached && cached.brickCount === world.brickCount && cached.roundId === world.roundId) {
+      return cached.indices;
+    }
+    const indices: number[] = [];
+    for (let i = 0; i < world.brickCount; i++) {
+      if (world.bFlags[i] & BF_TEAM_SPAWN) {
+        indices.push(i);
+      }
+    }
+    this.teamSpawnCache.set(world, { brickCount: world.brickCount, roundId: world.roundId, indices });
+    return indices;
   }
 
   private evalValue(node: BlockNode, fieldName: string, world: WorldState, th: ScriptThread, depth = 0): number | string | boolean {
@@ -706,6 +740,8 @@ export class BlockScriptRuntime {
         return +world.simTime.toFixed(2);
       case 's_last_clicked_tag':
         return th.lastClickedTag !== undefined ? th.lastClickedTag : this.lastClickedTag;
+      case 's_this_brick_idx':
+        return th.brickIdx;
       case 's_last_event_data':
         return th.lastEventData !== undefined ? th.lastEventData : this.lastEventData;
       case 's_gui_item':
@@ -752,8 +788,10 @@ export class BlockScriptRuntime {
       case 's_player_kos': return world.pRoundKos[s] || 0;
       case 's_team_spawn_alive': {
         const teamIdx = TEAM_MAP[String(node.fields.team || 'Red')] ?? 0;
-        for (let i = 0; i < world.brickCount; i++) {
-          if (world.bActive[i] && (world.bFlags[i] & BF_TEAM_SPAWN) && world.bParam[i] === teamIdx) {
+        const spawns = this.getTeamSpawnBricks(world);
+        for (let i = 0; i < spawns.length; i++) {
+          const bi = spawns[i];
+          if (world.bActive[bi] && (world.bFlags[bi] & BF_TEAM_SPAWN) && world.bParam[bi] === teamIdx) {
             return true;
           }
         }
@@ -878,8 +916,18 @@ export class BlockScriptRuntime {
       return;
     }
     const s = Math.max(0, Math.min(MAX_PLAYERS - 1, th.playerSlot));
+    const isThisTarget = (tag: string): boolean => {
+      const clean = tag.trim();
+      return clean === '@this' || (!clean && th.brickIdx >= 0);
+    };
     const forTagBricks = (tag: string, fn: (idx: number) => void) => {
       const clean = tag.trim();
+      if (clean === '@this' || (!clean && th.brickIdx >= 0)) {
+        if (th.brickIdx >= 0 && th.brickIdx < world.brickCount) {
+          fn(th.brickIdx);
+        }
+        return;
+      }
       if (!clean) return;
       const list = world.getBricksByTag(clean);
       for (let k = 0; k < list.length; k++) {
@@ -934,6 +982,30 @@ export class BlockScriptRuntime {
         this.triggerBroadcast(String(node.fields.msg || ''), th.playerSlot, th.noPlayer, th.guiItem, th.lastClickedTag, th.lastEventData);
         return;
       }
+      case 'ctrl_break': {
+        for (let fi = th.frames.length - 1; fi >= 0; fi--) {
+          const frame = th.frames[fi];
+          if (frame.loopKind) {
+            if (frame.loopKind === 'players') {
+              th.noPlayer = frame.savedNoPlayer ?? false;
+            }
+            th.frames.length = fi;
+            return;
+          }
+        }
+        return;
+      }
+      case 'ctrl_continue': {
+        for (let fi = th.frames.length - 1; fi >= 0; fi--) {
+          const frame = th.frames[fi];
+          if (frame.loopKind) {
+            th.frames.length = fi + 1;
+            frame.ip = frame.nodes.length;
+            return;
+          }
+        }
+        return;
+      }
       case 'ctrl_stop':
         th.stopped = true;
         return;
@@ -944,8 +1016,11 @@ export class BlockScriptRuntime {
         const dx = this.evalNum(node, 'dx', world, th);
         const dy = this.evalNum(node, 'dy', world, th);
         const dz = this.evalNum(node, 'dz', world, th);
-        const list = tag ? world.getBricksByTag(tag) : [];
-        const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && list.length > 128;
+        const isThis = isThisTarget(tag);
+        const list = isThis
+          ? (th.brickIdx >= 0 && th.brickIdx < world.brickCount ? [th.brickIdx] : [])
+          : (tag ? world.getBricksByTag(tag) : []);
+        const useTagOp = !isThis && !!this.hooks.onTagOp && tag.length > 0 && list.length > 128;
         for (let k = 0; k < list.length; k++) {
           const i = list[k];
           world.bPosX[i] += dx; world.bPosY[i] += dy; world.bPosZ[i] += dz;
@@ -955,7 +1030,7 @@ export class BlockScriptRuntime {
         }
         if (list.length > 0) world.markRenderStaticDirty();
         if (useTagOp && list.length > 0) this.hooks.onTagOp!(TAG_OP_MOVE, tag, dx, dy, dz);
-        if (list.length > 0) this.hooks.onBrickMove?.(tag, dx, dy, dz);
+        if (!isThis && list.length > 0 && tag.length > 0) this.hooks.onBrickMove?.(tag, dx, dy, dz);
         return;
       }
       case 'w_set_pos': {
@@ -963,7 +1038,7 @@ export class BlockScriptRuntime {
         const x = this.evalNum(node, 'x', world, th);
         const y = this.evalNum(node, 'y', world, th);
         const z = this.evalNum(node, 'z', world, th);
-        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let count = 0;
         forTagBricks(tag, (i) => {
           world.bPosX[i] = x; world.bPosY[i] = y; world.bPosZ[i] = z;
@@ -979,7 +1054,7 @@ export class BlockScriptRuntime {
       case 'w_set_material': {
         const tag = String(node.fields.tag || '').trim();
         const m = MAT_MAP[String(node.fields.mat || 'Studded')] ?? MAT_STUDDED;
-        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let changed = false;
         forTagBricks(tag, (i) => {
           if (world.bMat[i] !== m) {
@@ -997,7 +1072,7 @@ export class BlockScriptRuntime {
         const sx = Math.max(0.2, Math.min(256, this.evalNum(node, 'sx', world, th)));
         const sy = Math.max(0.2, Math.min(256, this.evalNum(node, 'sy', world, th)));
         const sz = Math.max(0.2, Math.min(256, this.evalNum(node, 'sz', world, th)));
-        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let changed = false;
         forTagBricks(tag, (i) => {
           changed = true;
@@ -1019,7 +1094,7 @@ export class BlockScriptRuntime {
         const tag = String(node.fields.tag || '').trim();
         const turns = ((Math.round(this.evalNum(node, 'turns', world, th)) % 4) + 4) & 3;
         if (turns === 0) return;
-        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let changed = false;
         forTagBricks(tag, (i) => {
           changed = true;
@@ -1035,7 +1110,7 @@ export class BlockScriptRuntime {
       case 'w_set_color': {
         const tag = String(node.fields.tag || '').trim();
         const rgb = getBrickRGB(Number(node.fields.colorIdx) || 0);
-        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let changed = false;
         forTagBricks(tag, (i) => {
           if (Math.abs(world.bColR[i] - rgb[0]) > 1e-3 || Math.abs(world.bColG[i] - rgb[1]) > 1e-3 || Math.abs(world.bColB[i] - rgb[2]) > 1e-3) {
@@ -1051,7 +1126,7 @@ export class BlockScriptRuntime {
       case 'w_set_alpha': {
         const tag = String(node.fields.tag || '').trim();
         const a = Math.max(0.05, Math.min(1, 1 - this.evalNum(node, 'alpha', world, th)));
-        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let changed = false;
         forTagBricks(tag, (i) => {
           if (Math.abs(world.bAlpha[i] - a) > 1e-3) {
@@ -1067,7 +1142,7 @@ export class BlockScriptRuntime {
       case 'w_set_active': {
         const tag = String(node.fields.tag || '').trim();
         const on = String(node.fields.val) === 'True' ? 1 : 0;
-        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let changed = false;
         forTagBricks(tag, (i) => {
           if (world.bActive[i] !== on) {
@@ -1081,7 +1156,7 @@ export class BlockScriptRuntime {
       case 'w_set_solid': {
         const tag = String(node.fields.tag || '').trim();
         const on = String(node.fields.val) === 'True';
-        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let changed = false;
         forTagBricks(tag, (i) => {
           const was = (world.bFlags[i] & BF_SOLID) !== 0;
@@ -1101,7 +1176,7 @@ export class BlockScriptRuntime {
       case 'w_set_anchored': {
         const tag = String(node.fields.tag || '').trim();
         const anchored = String(node.fields.val) === 'True';
-        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let changed = false;
         forTagBricks(tag, (i) => {
           const wasAnchored = (world.bFlags[i] & BF_DYNAMIC) === 0;
@@ -1131,7 +1206,7 @@ export class BlockScriptRuntime {
       case 'w_set_kill': {
         const tag = String(node.fields.tag || '').trim();
         const on = String(node.fields.val) === 'True';
-        const useTagOp = !!this.hooks.onTagOp && tag.length > 0;
+        const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let changed = false;
         forTagBricks(tag, (i) => {
           const was = (world.bFlags[i] & BF_KILL) !== 0;
@@ -1213,7 +1288,7 @@ export class BlockScriptRuntime {
         forTagBricks(tag, (i) => {
           world.setBrickPrompt(i, label);
         });
-        if (tag) this.hooks.onPromptSync?.(tag, label);
+        if (tag && tag !== '@this') this.hooks.onPromptSync?.(tag, label);
         return;
       }
       case 'w_gravity':

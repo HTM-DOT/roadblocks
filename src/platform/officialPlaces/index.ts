@@ -38,6 +38,7 @@ export interface OfficialPlaceJson {
   joints: JointDef[];
   thumbCamera: StudioCameraPose;
   cameraPoses: [StudioCameraPose, StudioCameraPose, StudioCameraPose];
+  corridor?: { sessionsPerRound: number };
 }
 
 export const OFFICIAL_PLACE_JSON_BY_ID: Record<PlaceId, OfficialPlaceJson> = {
@@ -69,6 +70,7 @@ export function getOfficialPlaceRecord(id: PlaceId): PublishedPlaceRecord | null
     customGui: src.customGui,
     joints: src.joints,
     killPlaneY: src.killPlaneY,
+    corridor: src.corridor,
     copyLocked: false,
     thumbCamera: src.thumbCamera,
     thumbDataUrl: '',

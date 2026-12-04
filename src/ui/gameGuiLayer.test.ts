@@ -235,3 +235,35 @@ test('GameGuiLayer buttons expose role="button", tabIndex=0, and activate on Ent
     layer.destroy();
   });
 });
+
+test('Wave 4 #51 regression: GameGuiLayer renders 8-digit RGBA hex and applies runtime move ops & snapshot bounds', () => {
+  withMockDom((host) => {
+    const def = base({ name: 'HudPanel', bg: '#11223380', x: 10, y: 20, w: 30, h: 40, ox: 0, oy: 0, ow: 0, oh: 0 });
+    const layer = new GameGuiLayer(host as unknown as HTMLElement, [def], () => {});
+    const el = host.children[0];
+    assert.equal(el.style.backgroundColor, '#11223380');
+
+    layer.applyOp({ t: 'color', n: 'HudPanel', part: 'bg', v: '#aabbcc99' });
+    assert.equal(el.style.backgroundColor, '#aabbcc99');
+
+    layer.applyOp({ t: 'move', n: 'HudPanel', x: 55, y: 120, w: -5, h: 25 });
+    assert.equal(el.style.left, 'calc(55% + 0px)');
+    assert.equal(el.style.top, 'calc(100% + 0px)');
+    assert.equal(el.style.width, 'calc(0% + 0px)');
+    assert.equal(el.style.height, 'calc(25% + 0px)');
+
+    layer.applySnapshot({
+      HudPanel: {
+        text: '', visible: true, bar: 0, bg: '#00ff0088', icon: '', items: [],
+        x: 12, y: 34, w: 56, h: 78,
+      },
+    });
+    assert.equal(el.style.backgroundColor, '#00ff0088');
+    assert.equal(el.style.left, 'calc(12% + 0px)');
+    assert.equal(el.style.top, 'calc(34% + 0px)');
+    assert.equal(el.style.width, 'calc(56% + 0px)');
+    assert.equal(el.style.height, 'calc(78% + 0px)');
+
+    layer.destroy();
+  });
+});

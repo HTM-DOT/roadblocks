@@ -328,3 +328,132 @@ test('#33: GUI_ALL gridAdd returns null when shared and all overrides are at cap
   assert.equal(s.apply(GUI_ALL, { t: 'gridAdd', n: 'Inv', id: 'overflow', icon: 'sword', text: 'd' }), null);
   assert.equal(s.hasItem(2, 'Inv', 'overflow'), false);
 });
+
+test('#50: isClickable, vis toggle, and hasItem avoid resolve() / grid item cloning on hot paths', () => {
+  const s = new GuiState(sanitizeGui([
+    base({ id: 'r', name: 'Root' }),
+    base({ id: 'm', name: 'Mid', parent: 'r' }),
+    base({ id: 'btn', name: 'DeepBtn', kind: 'button', parent: 'm' }),
+    base({ id: 'g', name: 'Inv', kind: 'grid', parent: 'm', gridTemplate: 'Cell' }),
+    base({ id: 'cell', name: 'Cell', kind: 'frame', parent: 'g', template: true }),
+  ]));
+  for (let i = 0; i < GUI_LIMITS.maxGridItems; i++) {
+    assert.ok(s.apply(1, { t: 'gridAdd', n: 'Inv', id: `i${i}`, icon: 'sword', text: `item ${i}` }));
+  }
+
+  let resolveCalls = 0;
+  const proto = GuiState.prototype as unknown as { resolve: (...args: unknown[]) => unknown };
+  const origResolve = proto.resolve;
+  proto.resolve = function (...args: unknown[]) {
+    resolveCalls++;
+    return origResolve.apply(this, args);
+  };
+  try {
+    assert.equal(s.isClickable(1, 'DeepBtn'), true);
+    assert.equal(s.isClickable(1, 'Inv'), true);
+    assert.equal(s.hasItem(1, 'Inv', 'i50'), true);
+    assert.equal(s.hasItem(1, 'Inv', 'missing'), false);
+
+    // Hide Mid for GUI_ALL -> both slot 1 and slot 2 become unclickable
+    s.apply(GUI_ALL, { t: 'vis', n: 'Mid', v: 'hide' });
+    assert.equal(s.isClickable(1, 'DeepBtn'), false);
+    assert.equal(s.isClickable(2, 'DeepBtn'), false);
+
+    // Show Mid for slot 1 only -> slot 1 clickable, slot 2 still hidden
+    s.apply(1, { t: 'vis', n: 'Mid', v: 'show' });
+    assert.equal(s.isClickable(1, 'DeepBtn'), true);
+    assert.equal(s.isClickable(2, 'DeepBtn'), false);
+
+    // Toggle Root for slot 1 -> hides Root -> DeepBtn unclickable for slot 1
+    assert.deepEqual(s.apply(1, { t: 'vis', n: 'Root', v: 'toggle' }), { t: 'vis', n: 'Root', v: 'hide' });
+    assert.equal(s.isClickable(1, 'DeepBtn'), false);
+    assert.deepEqual(s.apply(1, { t: 'vis', n: 'Root', v: 'toggle' }), { t: 'vis', n: 'Root', v: 'show' });
+    assert.equal(s.isClickable(1, 'DeepBtn'), true);
+
+    assert.equal(resolveCalls, 0, 'hot-path visibility/click/hasItem checks must not call resolve()');
+  } finally {
+    proto.resolve = origResolve;
+  }
+});
+
+test('#51: 8-digit RGBA hex accepted in sanitizeGui and color op, invalid hex rejected', () => {
+  const [e] = sanitizeGui([
+    base({ bg: '#11223380', border: '#aabbccff', textColor: '#1234567', barColor: '#123456zz' }),
+  ]);
+  assert.equal(e.bg, '#11223380');
+  assert.equal(e.border, '#aabbccff');
+  assert.equal(e.textColor, undefined);
+  assert.equal(e.barColor, undefined);
+
+  const s = scene();
+  assert.deepEqual(
+    s.apply(1, { t: 'color', n: 'Panel', part: 'bg', v: '#11223380' }),
+    { t: 'color', n: 'Panel', part: 'bg', v: '#11223380' },
+  );
+  assert.equal(s.snapshot(1).Panel.bg, '#11223380');
+  for (const bad of ['#123', '#1234', '#12345', '#1234567', '#123456789', '#123456zz']) {
+    assert.equal(s.apply(1, { t: 'color', n: 'Panel', part: 'bg', v: bad }), null, bad);
+  }
+});
+
+test('#51: runtime move op clamps x/y/w/h to 0..100 for per-slot and GUI_ALL and rejects malformed ops', () => {
+  const s = scene();
+  const op1 = s.apply(1, { t: 'move', n: 'Panel', x: 150, y: -10, w: 45 });
+  assert.deepEqual(op1, { t: 'move', n: 'Panel', x: 100, y: 0, w: 45 });
+  assert.equal(s.snapshot(1).Panel.x, 100);
+  assert.equal(s.snapshot(1).Panel.y, 0);
+  assert.equal(s.snapshot(1).Panel.w, 45);
+  assert.equal(s.snapshot(1).Panel.h, 10); // default preserved
+
+  // GUI_ALL move overrides shared fields and clears only those fields from slot overrides
+  const opAll = s.apply(GUI_ALL, { t: 'move', n: 'Panel', x: 25, h: 120 });
+  assert.deepEqual(opAll, { t: 'move', n: 'Panel', x: 25, h: 100 });
+  assert.equal(s.snapshot(1).Panel.x, 25);
+  assert.equal(s.snapshot(1).Panel.y, 0);   // slot 1 y preserved
+  assert.equal(s.snapshot(1).Panel.w, 45);  // slot 1 w preserved
+  assert.equal(s.snapshot(1).Panel.h, 100); // shared h applied
+  assert.equal(s.snapshot(2).Panel.x, 25);
+  assert.equal(s.snapshot(2).Panel.h, 100);
+
+  // Malformed move ops rejected without modifying state
+  for (const bad of [
+    { t: 'move', n: 'Panel' },
+    { t: 'move', n: 'Panel', x: Number.NaN },
+    { t: 'move', n: 'Panel', x: 10, y: Number.POSITIVE_INFINITY },
+    { t: 'move', n: 'Panel', w: '50' },
+  ]) {
+    assert.equal(s.apply(3, bad as unknown as GuiOp), null, JSON.stringify(bad));
+  }
+  assert.equal(s.snapshot(3).Panel.x, 25);
+});
+
+test('#51: sanitizeGui drops orphaned subtrees when parent is dropped by dedupe, invalid kind, or cap', () => {
+  // Duplicate name drops second parent and its entire subtree
+  const dupOut = sanitizeGui([
+    base({ id: 'p1', name: 'Panel' }),
+    base({ id: 'p2', name: 'Panel' }),
+    base({ id: 'c1', name: 'Child', parent: 'p2' }),
+    base({ id: 'gc1', name: 'Grandchild', parent: 'c1' }),
+    base({ id: 'ok', name: 'Sibling', parent: 'p1' }),
+  ]);
+  assert.deepEqual(dupOut.map((e) => e.id), ['p1', 'ok']);
+
+  // Invalid kind drops parent and its entire subtree
+  const badKindOut = sanitizeGui([
+    base({ id: 'bad', name: 'Bad', kind: 'video' }),
+    base({ id: 'c', name: 'Child', parent: 'bad' }),
+    base({ id: 'gc', name: 'Grandchild', parent: 'c' }),
+    base({ id: 'ok', name: 'Ok' }),
+  ]);
+  assert.deepEqual(badKindOut.map((e) => e.id), ['ok']);
+
+  // Exceeding maxElements drops parent at index 300 and its child placed earlier in array
+  const capRaw = [
+    base({ id: 'orphan', name: 'Orphan', parent: 'lateParent' }),
+    ...Array.from({ length: GUI_LIMITS.maxElements - 1 }, (_, i) => base({ id: `e${i}`, name: `n${i}` })),
+    base({ id: 'lateParent', name: 'LateParent' }),
+  ];
+  const capOut = sanitizeGui(capRaw);
+  assert.equal(capOut.some((e) => e.id === 'orphan'), false);
+  assert.equal(capOut.some((e) => e.id === 'lateParent'), false);
+});

@@ -34,7 +34,7 @@ const RESERVED_NAMES: ReadonlySet<string> = new Set(['__proto__', 'constructor',
 const KINDS: ReadonlySet<string> = new Set(['frame', 'text', 'button', 'bar', 'grid', 'icon']);
 const ANCHORS: ReadonlySet<string> = new Set(['tl', 't', 'tr', 'l', 'c', 'r', 'bl', 'b', 'br']);
 const FONT_SIZES: ReadonlySet<string> = new Set(['sm', 'md', 'lg', 'xl']);
-const HEX = /^#[0-9a-f]{6}$/i;
+const HEX = /^#[0-9a-f]{6}([0-9a-f]{2})?$/i;
 const MAX_ID = 32;
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
@@ -91,15 +91,18 @@ function parseOne(r: Record<string, unknown>): GuiElement | null {
   }, opt);
 }
 
-// A chain is valid when it has no cycle and at most maxDepth ancestors-inclusive (root = 1).
-function chainValid(e: GuiElement, byId: Map<string, GuiElement>): boolean {
+// A chain is valid when it has no cycle, no ancestor dropped during parsing,
+// and at most maxDepth ancestors-inclusive (root = 1).
+function chainValid(e: GuiElement, byId: Map<string, GuiElement>, droppedIds: Set<string>): boolean {
   const seen = new Set<string>();
   let cur: GuiElement | undefined = e;
   while (cur) {
     if (seen.has(cur.id)) return false;
     seen.add(cur.id);
     if (seen.size > GUI_LIMITS.maxDepth) return false;
-    cur = cur.parent !== undefined ? byId.get(cur.parent) : undefined;
+    if (cur.parent === undefined) break;
+    if (droppedIds.has(cur.parent)) return false;
+    cur = byId.get(cur.parent);
   }
   return true;
 }
@@ -107,39 +110,59 @@ function chainValid(e: GuiElement, byId: Map<string, GuiElement>): boolean {
 export function sanitizeGui(raw: unknown): GuiElement[] {
   if (!Array.isArray(raw)) return [];
 
-  // First id wins; a missing parent turns the element into a root.
+  // First valid element per id wins; track invalid item ids so their subtrees are dropped
+  // instead of promoted to root, while truly missing/unknown parent ids still become roots.
   const list: GuiElement[] = [];
   const byId = new Map<string, GuiElement>();
+  const droppedIds = new Set<string>();
   for (const item of raw) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const e = parseOne(item as Record<string, unknown>);
-    if (!e || byId.has(e.id)) continue;
+    const rec = item as Record<string, unknown>;
+    const e = parseOne(rec);
+    if (!e) {
+      if (typeof rec.id === 'string' && rec.id.length > 0 && rec.id.length <= MAX_ID && !byId.has(rec.id)) {
+        droppedIds.add(rec.id);
+      }
+      continue;
+    }
+    if (byId.has(e.id)) continue;
+    droppedIds.delete(e.id);
     list.push(e);
     byId.set(e.id, e);
   }
-  for (const e of list) if (e.parent !== undefined && !byId.has(e.parent)) delete e.parent;
+  for (const e of list) {
+    if (e.parent !== undefined && !byId.has(e.parent) && !droppedIds.has(e.parent)) delete e.parent;
+  }
 
   // Keep valid, name-unique elements in array order, up to the element cap.
   const names = new Set<string>();
   const kept: GuiElement[] = [];
   for (const e of list) {
     if (kept.length >= GUI_LIMITS.maxElements) break;
-    if (names.has(e.name) || !chainValid(e, byId)) continue;
+    if (names.has(e.name) || !chainValid(e, byId, droppedIds)) continue;
     names.add(e.name);
     kept.push(e);
   }
 
-  // Parents dropped by dedupe/cap orphan their children, which become roots.
-  const keptIds = new Set(kept.map((e) => e.id));
-  for (const e of kept) if (e.parent !== undefined && !keptIds.has(e.parent)) delete e.parent;
+  // Drop orphaned subtrees whose parent (or any ancestor) was dropped by dedupe, depth, or cap.
+  const keptById = new Map(kept.map((e) => [e.id, e]));
+  const alive = kept.filter((e) => {
+    let p = e.parent;
+    while (p !== undefined) {
+      const parent = keptById.get(p);
+      if (!parent) return false;
+      p = parent.parent;
+    }
+    return true;
+  });
 
   // gridTemplate must name a template direct child of that grid.
-  for (const g of kept) {
+  for (const g of alive) {
     if (g.gridTemplate === undefined) continue;
-    const ok = kept.some((c) => c.parent === g.id && c.template === true && c.name === g.gridTemplate);
+    const ok = alive.some((c) => c.parent === g.id && c.template === true && c.name === g.gridTemplate);
     if (!ok) delete g.gridTemplate;
   }
-  return kept;
+  return alive;
 }
 
 export type GuiOp =
@@ -148,13 +171,15 @@ export type GuiOp =
   | { t: 'bar'; n: string; v: number }
   | { t: 'color'; n: string; part: 'bg' | 'text' | 'border' | 'bar'; v: string }
   | { t: 'icon'; n: string; v: string }
+  | { t: 'move'; n: string; x?: number; y?: number; w?: number; h?: number }
   | { t: 'gridAdd'; n: string; id: string; icon: string; text: string }
   | { t: 'gridRemove'; n: string; id: string }
   | { t: 'gridClear'; n: string };
 
 export interface GuiResolved {
   text?: string; visible?: boolean; bar?: number; bg?: string; textColor?: string; border?: string;
-  barColor?: string; icon?: string; items?: { id: string; icon: string; text: string }[];
+  barColor?: string; icon?: string; x?: number; y?: number; w?: number; h?: number;
+  items?: { id: string; icon: string; text: string }[];
 }
 
 type GuiItem = NonNullable<GuiResolved['items']>[number];
@@ -170,6 +195,7 @@ const COLOR_FIELD = new Map<string, 'bg' | 'textColor' | 'border' | 'barColor'>(
 // Per-player GUI state. Layers: element defaults < shared (GUI_ALL) < slot. Ops from scripts are
 // untrusted, so every malformed op is ignored (null) rather than thrown.
 export class GuiState {
+  private static readonly EMPTY_ITEMS: readonly GuiItem[] = [];
   private readonly byName = new Map<string, GuiElement>();
   private readonly byId = new Map<string, GuiElement>();
   private readonly shared = new Map<string, GuiResolved>();
@@ -216,17 +242,32 @@ export class GuiState {
         this.write(slot, name, ['icon']).icon = o.v;
         return { t: 'icon', n: name, v: o.v };
       }
+      case 'move': {
+        const fields: ('x' | 'y' | 'w' | 'h')[] = [];
+        const out: { t: 'move'; n: string; x?: number; y?: number; w?: number; h?: number } = { t: 'move', n: name };
+        for (const k of ['x', 'y', 'w', 'h'] as const) {
+          const raw = o[k];
+          if (raw === undefined) continue;
+          if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+          out[k] = clamp(raw, 0, 100);
+          fields.push(k);
+        }
+        if (fields.length === 0) return null;
+        const ov = this.write(slot, name, fields);
+        for (const k of fields) ov[k] = out[k];
+        return out;
+      }
       case 'gridAdd': {
         if (e.kind !== 'grid' || typeof o.id !== 'string' || o.id.length === 0 || o.id.length > MAX_OP_ID) return null;
         const id = o.id;
         const icon = typeof o.icon === 'string' && isGameIcon(o.icon) ? o.icon : '';
         const text = typeof o.text === 'string' ? o.text.slice(0, GUI_LIMITS.maxText) : '';
         const item = { id, icon, text };
-        const canAccept = (list: GuiItem[]) => list.some((i) => i.id === id) || list.length < GUI_LIMITS.maxGridItems;
-        const edit = (list: GuiItem[]) => {
+        const canAccept = (list: readonly GuiItem[]) => list.some((i) => i.id === id) || list.length < GUI_LIMITS.maxGridItems;
+        const edit = (list: readonly GuiItem[]): GuiItem[] => {
           const at = list.findIndex((i) => i.id === id);
           if (at >= 0) return list.map((i, k) => (k === at ? item : i));
-          return list.length < GUI_LIMITS.maxGridItems ? [...list, item] : list;
+          return list.length < GUI_LIMITS.maxGridItems ? [...list, item] : list.slice();
         };
         const items = this.effectiveItems(e, slot);
         if (slot !== GUI_ALL) {
@@ -256,7 +297,7 @@ export class GuiState {
         const items = this.effectiveItems(e, slot);
         // Removing an absent id from a slot is a no-op; don't copy the list into the slot layer.
         if (slot !== GUI_ALL && !items.some((i) => i.id === id)) return null;
-        const edit = (list: GuiItem[]) => list.filter((i) => i.id !== id);
+        const edit = (list: readonly GuiItem[]) => list.filter((i) => i.id !== id);
         this.write(slot, name, []).items = edit(items);
         if (slot === GUI_ALL) this.mapSlotItems(name, edit);
         return { t: 'gridRemove', n: name, id };
@@ -309,7 +350,9 @@ export class GuiState {
   private resolve(e: GuiElement, slot: number): GuiResolved {
     const r: GuiResolved = {
       text: e.text, visible: e.visible, bar: e.barValue, bg: e.bg, textColor: e.textColor,
-      border: e.border, barColor: e.barColor, icon: e.icon, items: [],
+      border: e.border, barColor: e.barColor, icon: e.icon,
+      x: e.x, y: e.y, w: e.w, h: e.h,
+      items: [],
     };
     for (const layer of this.layers(slot)) {
       const ov = layer.get(e.name);
@@ -320,11 +363,13 @@ export class GuiState {
   }
 
   private visibleFor(e: GuiElement, slot: number): boolean {
-    return this.resolve(e, slot).visible ?? true;
+    const own = slot === GUI_ALL ? undefined : this.perSlot.get(slot)?.get(e.name)?.visible;
+    return own ?? this.shared.get(e.name)?.visible ?? e.visible;
   }
 
-  private effectiveItems(e: GuiElement, slot: number): NonNullable<GuiResolved['items']> {
-    return this.resolve(e, slot).items ?? [];
+  private effectiveItems(e: GuiElement, slot: number): readonly GuiItem[] {
+    const own = slot === GUI_ALL ? undefined : this.perSlot.get(slot)?.get(e.name)?.items;
+    return own ?? this.shared.get(e.name)?.items ?? GuiState.EMPTY_ITEMS;
   }
 
   // A shared write clears the same fields from every slot override, so latest op wins on both sides.

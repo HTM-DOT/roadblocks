@@ -212,7 +212,7 @@ export class InPageGameClient implements HudBridge {
       localName: platformApi.getActiveUsername(),
       localAvatar: platformApi.getActiveAvatar(),
       localCustomTShirt: platformApi.getActiveCustomTShirtPixels(),
-      customPlace: req.customPlace ? { title: req.customPlace.title, bricks: req.customPlace.packedBricks ? unpackBricks(req.customPlace.packedBricks) : (req.customPlace.bricks || []), tools: req.customPlace.tools, scripts: req.customPlace.scripts, customSfx: req.customPlace.customSfx, customTools: req.customPlace.customTools, customGui: req.customPlace.customGui, joints: req.customPlace.joints, killPlaneY: req.customPlace.killPlaneY } : undefined,
+      customPlace: req.customPlace ? { title: req.customPlace.title, bricks: req.customPlace.packedBricks ? unpackBricks(req.customPlace.packedBricks) : (req.customPlace.bricks || []), tools: req.customPlace.tools, scripts: req.customPlace.scripts, customSfx: req.customPlace.customSfx, customTools: req.customPlace.customTools, customGui: req.customPlace.customGui, joints: req.customPlace.joints, killPlaneY: req.customPlace.killPlaneY, corridor: !!req.customPlace.corridor } : undefined,
       onScriptLog: (line) => this.appendScriptLog(line),
       playtestDataStore: !!req.isStudioTest,
       qualityScale: prof.settings.qualityScale,

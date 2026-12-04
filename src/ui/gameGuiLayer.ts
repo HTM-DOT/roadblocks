@@ -4,7 +4,7 @@
 import { gameIconSvg, isGameIcon } from './gameIcons';
 import { GUI_LIMITS, type GuiAnchor, type GuiElement, type GuiOp, type GuiResolved } from '../engine/gui';
 
-const HEX = /^#[0-9a-f]{6}$/i;
+const HEX = /^#[0-9a-f]{6}([0-9a-f]{2})?$/i;
 const FONT_PX: Record<string, string> = { sm: '11px', md: '13px', lg: '15px', xl: '18px' };
 const H_MODE: Record<GuiAnchor, 'L' | 'R' | 'C'> = { tl: 'L', l: 'L', bl: 'L', tr: 'R', r: 'R', br: 'R', t: 'C', c: 'C', b: 'C' };
 const V_MODE: Record<GuiAnchor, 'T' | 'B' | 'M'> = { tl: 'T', t: 'T', tr: 'T', l: 'M', c: 'M', r: 'M', bl: 'B', b: 'B', br: 'B' };
@@ -47,9 +47,11 @@ interface Grid { inner: HTMLElement; cells: Map<string, Cell>; tpl: GuiElement |
 interface Entry {
   def: GuiElement; el: HTMLElement; label: HTMLElement; icon: HTMLElement; text: HTMLElement;
   fill: HTMLElement | null; visible: boolean; grid: Grid | null;
+  x: number; y: number; w: number; h: number;
 }
 
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
+const clamp100 = (v: number) => Math.min(100, Math.max(0, v));
 // Grid item from an op or snapshot: every field type-checked before it reaches the DOM.
 const validItem = (o: unknown): o is { id: string; icon: string; text: string } => {
   if (typeof o !== 'object' || o === null) return false;
@@ -136,6 +138,15 @@ export class GameGuiLayer {
       case 'icon':
         if (typeof o.v === 'string') this.setIcon(entry, o.v);
         break;
+      case 'move':
+        this.setBounds(
+          entry,
+          typeof o.x === 'number' ? o.x : undefined,
+          typeof o.y === 'number' ? o.y : undefined,
+          typeof o.w === 'number' ? o.w : undefined,
+          typeof o.h === 'number' ? o.h : undefined,
+        );
+        break;
       case 'gridAdd':
         if (validItem(o)) this.gridAdd(entry, o.id, o.icon, o.text);
         break;
@@ -163,6 +174,15 @@ export class GameGuiLayer {
       if (typeof g.border === 'string') this.setColor(entry, 'border', g.border);
       if (typeof g.barColor === 'string') this.setColor(entry, 'bar', g.barColor);
       if (typeof g.icon === 'string') this.setIcon(entry, g.icon);
+      if (typeof g.x === 'number' || typeof g.y === 'number' || typeof g.w === 'number' || typeof g.h === 'number') {
+        this.setBounds(
+          entry,
+          typeof g.x === 'number' ? g.x : undefined,
+          typeof g.y === 'number' ? g.y : undefined,
+          typeof g.w === 'number' ? g.w : undefined,
+          typeof g.h === 'number' ? g.h : undefined,
+        );
+      }
       if (Array.isArray(g.items) && entry.grid) {
         this.gridClear(entry);
         for (const it of g.items as unknown[]) {
@@ -199,6 +219,7 @@ export class GameGuiLayer {
     const lbl = this.makeLabel();
     const entry: Entry = {
       def, el, label: lbl.wrap, icon: lbl.icon, text: lbl.text, fill: null, visible: def.visible, grid: null,
+      x: def.x, y: def.y, w: def.w, h: def.h,
     };
     if (def.kind === 'bar') {
       entry.fill = document.createElement('div');
@@ -339,6 +360,16 @@ export class GameGuiLayer {
   private setIcon(e: Entry, name: string): void {
     if (name !== '' && !isGameIcon(name)) return;
     setIconEl(e.icon, name);
+  }
+
+  private setBounds(e: Entry, x?: number, y?: number, w?: number, h?: number): void {
+    let changed = false;
+    if (typeof x === 'number' && Number.isFinite(x)) { e.x = clamp100(x); changed = true; }
+    if (typeof y === 'number' && Number.isFinite(y)) { e.y = clamp100(y); changed = true; }
+    if (typeof w === 'number' && Number.isFinite(w)) { e.w = clamp100(w); changed = true; }
+    if (typeof h === 'number' && Number.isFinite(h)) { e.h = clamp100(h); changed = true; }
+    if (!changed) return;
+    Object.assign(e.el.style, anchorStyle({ ...e.def, x: e.x, y: e.y, w: e.w, h: e.h }));
   }
 
   private gridAdd(e: Entry, id: string, icon: string, text: string): void {

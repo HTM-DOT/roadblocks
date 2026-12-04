@@ -59,6 +59,7 @@ import {
   PLAYER_HALF_W,
   PLAYER_HEIGHT,
   BF_SOLID,
+  BF_KILL,
   BF_CLICKABLE,
   BF_TRUSS,
   BF_VANISHING,
@@ -1757,4 +1758,180 @@ test('Wave 2 #15 regression: raycastBricks hits SHAPE_CYLINDER top cap cleanly',
   assert.ok(hit, 'Downward ray must hit cylinder top cap');
   assert.equal(hit.brickIdx, idx);
   assert.ok(Math.abs(hit.hy - 4) < 0.05, `Expected top cap hit at y=4, got ${hit.hy}`);
+});
+
+test('Wave 4 #45: Bot avoids BF_KILL lava strip, cliff edges, and crumbling tiles instead of walking to death', () => {
+  const bots = new BotController();
+
+  // 1. Bot avoids walking onto a BF_KILL lava strip sitting on top of a baseplate toward a target
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.mode = MODE_HUB;
+    w.standalonePlace = true;
+    w.customTools = [1]; // sword
+    w.pvpDisabled = false;
+    // Continuous baseplate from z=-30 to z=30
+    w.addBrick(0, -1, 0, 30, 2, 60, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    // Wide BF_KILL lava strip across z in [5, 13] spanning full width (x in [-15, 15])
+    w.addBrick(0, 0.25, 9, 30, 0.5, 8, 1.0, 0.2, 0.0, MAT_NEON, BF_SOLID | BF_KILL);
+    w.rebuildSpatialGrid();
+
+    // Enemy player across the lava at z=20; bot starts at z=0
+    w.pConnected[0] = 1; w.pAlive[0] = 1; w.pIsBot[0] = 0; w.pPosX[0] = 0; w.pPosY[0] = 0.05; w.pPosZ[0] = 20;
+    w.pConnected[1] = 1; w.pAlive[1] = 1; w.pIsBot[1] = 1; w.pPosX[1] = 0; w.pPosY[1] = 0.05; w.pPosZ[1] = 0;
+    w.pGrounded[1] = 1;
+
+    for (let t = 0; t < 75; t++) {
+      bots.update(w, 1 / 30);
+      stepWorld(w, 1 / 30);
+    }
+    assert.equal(w.pAlive[1], 1, 'Bot must survive and avoid walking onto BF_KILL lava strip');
+    assert.ok(w.pPosZ[1] < 5.5, `Bot must stop/steer before BF_KILL lava strip at z=5 (got z=${w.pPosZ[1].toFixed(2)})`);
+  }
+
+  // 2. Bot in MODE_DOOMSPIRE avoids walking off a cliff edge toward an opposing tower
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.mode = MODE_DOOMSPIRE;
+    w.standalonePlace = false;
+    w.teamSpawnAlive.fill(1);
+    // Isolated elevated platform at z in [-10, 10], x in [-10, 10], y=10 (void below)
+    w.addBrick(0, 9, 0, 20, 2, 20, 0.6, 0.6, 0.6, MAT_STUDDED, BF_SOLID);
+    w.rebuildSpatialGrid();
+
+    w.pConnected[1] = 1; w.pAlive[1] = 1; w.pIsBot[1] = 1; w.pTeam[1] = 0;
+    w.pPosX[1] = 0; w.pPosY[1] = 10.05; w.pPosZ[1] = 0;
+    w.pGrounded[1] = 1;
+
+    for (let t = 0; t < 90; t++) {
+      bots.update(w, 1 / 30);
+      stepWorld(w, 1 / 30);
+    }
+    assert.equal(w.pAlive[1], 1, 'Doomspire bot must not walk off cliff edge into void');
+    assert.ok(w.pPosY[1] >= 9.5, `Doomspire bot must stay on elevated platform (got y=${w.pPosY[1].toFixed(2)})`);
+  }
+
+  // 3. Bot avoids crumbling BF_VANISHING tile (bTimer > 0)
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.mode = MODE_HUB;
+    w.standalonePlace = true;
+    w.customTools = [1];
+    w.pvpDisabled = false;
+    // Safe start platform at z in [-6, 2]
+    w.addBrick(0, -1, -2, 16, 2, 8, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    // Crumbling vanishing bridge at z in [2, 14] with active countdown timer
+    const crumble = w.addBrick(0, -1, 8, 16, 2, 12, 0.3, 0.3, 0.9, MAT_STUDDED, BF_SOLID | BF_VANISHING);
+    w.bTimer[crumble] = 0.4;
+    w.rebuildSpatialGrid();
+
+    w.pConnected[0] = 1; w.pAlive[0] = 1; w.pIsBot[0] = 0; w.pPosX[0] = 0; w.pPosY[0] = 0.05; w.pPosZ[0] = 18;
+    w.pConnected[1] = 1; w.pAlive[1] = 1; w.pIsBot[1] = 1; w.pPosX[1] = 0; w.pPosY[1] = 0.05; w.pPosZ[1] = 0.5;
+    w.pGrounded[1] = 1;
+
+    for (let t = 0; t < 45; t++) {
+      w.bTimer[crumble] = 0.4; // keep crumbling state active
+      bots.update(w, 1 / 30);
+      stepWorld(w, 1 / 30);
+    }
+    assert.equal(w.pAlive[1], 1, 'Bot must survive and avoid crumbling vanishing tile');
+    assert.ok(w.pPosZ[1] < 2.2, `Bot must not step onto crumbling vanishing tile at z>=2 (got z=${w.pPosZ[1].toFixed(2)})`);
+  }
+});
+
+test('Wave 4 #45: Bot in MODE_SPLEEF targets intact spleefBricks rather than destroyed holes', () => {
+  const bots = new BotController();
+  const w = new WorldState();
+  w.resetPools();
+  w.mode = MODE_SPLEEF;
+  w.standalonePlace = false;
+  w.roundPhase = 'active';
+
+  // Create a ring of destroyed tiles on the -X side and intact tiles ONLY on the +X side (x = 12..16)
+  for (let gx = -3; gx <= 3; gx++) {
+    for (let gz = -2; gz <= 2; gz++) {
+      const b = w.addBrick(gx * 4, 0, gz * 4, 3.8, 1, 3.8, 0.9, 0.9, 1.0, MAT_STUDDED, BF_SOLID | BF_SPLEEF);
+      if (gx < 2) {
+        // Destroy all tiles at x < 8 except the bot's starting tile at (0, 0)
+        if (!(gx === 0 && gz === 0)) {
+          w.bActive[b] = 0;
+        }
+      }
+    }
+  }
+  w.rebuildSpatialGrid();
+
+  w.pConnected[1] = 1; w.pAlive[1] = 1; w.pIsBot[1] = 1;
+  w.pPosX[1] = 0; w.pPosY[1] = 0.55; w.pPosZ[1] = 0;
+  w.pGrounded[1] = 0; // airborne/ready to steer toward target tile
+
+  // Across multiple retargets, MODE_SPLEEF bot must consistently pick intact tiles on the +X side
+  let positiveXCount = 0;
+  for (let trial = 0; trial < 10; trial++) {
+    const freshBots = new BotController();
+    freshBots.update(w, 1 / 30);
+    if (w.inMoveX[1] > 0.3) positiveXCount++;
+  }
+  assert.equal(positiveXCount, 10, `MODE_SPLEEF bot must always target intact +X spleef tiles (got ${positiveXCount}/10)`);
+});
+
+test('Wave 4 #45 & #58: Humanoid NPC stops/steers away from cliff edge and BF_KILL lava strip, and wall-slides around obstacles', () => {
+  // 1. Enemy NPC stops at cliff edge instead of walking off into void
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.mode = MODE_HUB;
+    w.standalonePlace = true;
+    // Elevated platform for NPC: z in [-10, 4], y=10; void chasm from z=4 to z=16; player platform at z=20
+    w.addBrick(0, 9, -3, 16, 2, 14, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    w.addBrick(0, 9, 20, 16, 2, 8, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    w.rebuildSpatialGrid();
+
+    const npc = w.spawnNpc(0, 10.05, 0, encodeNpcParam(NPC_ENEMY, 100, 15, 14), 1);
+    w.pConnected[0] = 1; w.pAlive[0] = 1; w.pPosX[0] = 0; w.pPosY[0] = 10.05; w.pPosZ[0] = 20;
+
+    for (let t = 0; t < 90; t++) stepWorld(w, 1 / 30);
+    assert.ok(w.nHp[npc] > 0, 'NPC must remain alive and not walk off cliff edge');
+    assert.ok(w.nPosY[npc] >= 9.5, `NPC must stay on cliff platform (got y=${w.nPosY[npc].toFixed(2)})`);
+    assert.ok(w.nPosZ[npc] <= 4.6, `NPC must halt near cliff ledge z=4 (got z=${w.nPosZ[npc].toFixed(2)})`);
+  }
+
+  // 2. Enemy NPC stops/steers away from BF_KILL lava strip instead of walking across it
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.mode = MODE_HUB;
+    w.standalonePlace = true;
+    w.addBrick(0, -1, 0, 30, 2, 60, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    // Wide BF_KILL lava strip spanning z in [5, 13]
+    w.addBrick(0, 0.25, 9, 30, 0.5, 8, 1.0, 0.2, 0.0, MAT_NEON, BF_SOLID | BF_KILL);
+    w.rebuildSpatialGrid();
+
+    const npc = w.spawnNpc(0, 0.05, 0, encodeNpcParam(NPC_ENEMY, 100, 15, 14), 1);
+    w.pConnected[0] = 1; w.pAlive[0] = 1; w.pPosX[0] = 0; w.pPosY[0] = 0.05; w.pPosZ[0] = 20;
+
+    for (let t = 0; t < 90; t++) stepWorld(w, 1 / 30);
+    assert.ok(w.nPosZ[npc] < 5.0, `NPC must not walk onto BF_KILL lava strip at z=5 (got z=${w.nPosZ[npc].toFixed(2)})`);
+  }
+
+  // 3. Enemy NPC wall-slides laterally around a tall blocking pillar to reach player
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.mode = MODE_HUB;
+    w.standalonePlace = true;
+    w.addBrick(0, -1, 0, 40, 2, 40, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    // Tall 8-stud wall centered at (0, 4, 5), width 4 (x in [-2, 2])
+    w.addBrick(0, 4, 5, 4, 8, 2, 0.7, 0.7, 0.7, MAT_STUDDED, BF_SOLID);
+    w.rebuildSpatialGrid();
+
+    const npc = w.spawnNpc(0, 0.05, 1, encodeNpcParam(NPC_ENEMY, 100, 15, 12), 1);
+    w.pConnected[0] = 1; w.pAlive[0] = 1; w.pPosX[0] = 0; w.pPosY[0] = 0.05; w.pPosZ[0] = 12;
+
+    for (let t = 0; t < 120; t++) stepWorld(w, 1 / 30);
+    assert.ok(w.nPosZ[npc] > 6.5, `NPC should wall-slide around tall narrow wall at z=5 (got x=${w.nPosX[npc].toFixed(2)}, z=${w.nPosZ[npc].toFixed(2)})`);
+  }
 });

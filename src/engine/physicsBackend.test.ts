@@ -7,6 +7,9 @@ import {
   BF_MOVING,
   MAX_DEBRIS,
   BF_DYNAMIC,
+  BF_DESTRUCTIBLE,
+  BF_TEAM_SPAWN,
+  MODE_DOOMSPIRE,
   BF_WATER,
   BF_SEAT,
   BTN_JUMP,
@@ -14,6 +17,7 @@ import {
   MAT_TRUSS,
 } from './physics';
 import { initRapierPhysics, RapierPhysicsBackend } from './physicsBackend';
+import { loadMap } from './maps';
 
 test('Phase 2 & 3 (Rapier3D WASM): stacking 10 dynamic blocks settles stably without jitter or collapse', async () => {
   const ready = await initRapierPhysics();
@@ -367,6 +371,161 @@ test('Track B (#18): ragdoll-owned debris slots are never overwritten on debrisC
     assert.ok(Math.abs(w.dPosY[s] - t.y) < 1e-4, `Ragdoll limb ${k} Y diverged from Rapier (double-integrated!): ${w.dPosY[s]} vs ${t.y}`);
     assert.ok(Math.abs(w.dPosZ[s] - t.z) < 1e-4, `Ragdoll limb ${k} Z diverged from Rapier: ${w.dPosZ[s]} vs ${t.z}`);
   }
+
+  backend.dispose();
+});
+
+test('Real-Physics Explosions (Doomspire): blasted tower bricks unanchor into Rapier BF_DYNAMIC with impulse/rotation and do not vanish', async () => {
+  await initRapierPhysics();
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  w.pConnected[1] = 1;
+  const backend = new RapierPhysicsBackend();
+  w.physicsBackend = backend;
+  loadMap(w, MODE_DOOMSPIRE);
+
+  // Locate a Red tower wall brick on floor 0 (z ~ -28)
+  let wallIdx = -1;
+  for (let i = 0; i < w.brickCount; i++) {
+    if (w.bActive[i] && (w.bFlags[i] & BF_DESTRUCTIBLE) && w.bPosZ[i] < -20 && w.bPosY[i] > 1 && w.bPosY[i] < 6) {
+      wallIdx = i;
+      break;
+    }
+  }
+  assert.ok(wallIdx >= 0, 'Expected destructible wall brick on Red tower floor 0');
+  const origX = w.bPosX[wallIdx];
+  const origY = w.bPosY[wallIdx];
+  const origZ = w.bPosZ[wallIdx];
+
+  const detached = w.triggerExplosion(origX, origY, origZ, 8, 1);
+  assert.ok(detached > 0, 'Explosion must unanchor destructible tower bricks');
+  assert.equal(w.bActive[wallIdx], 1, 'Blasted brick must stay active (not deleted into fake debris)');
+  assert.ok((w.bFlags[wallIdx] & BF_DYNAMIC) !== 0, 'Blasted brick must become BF_DYNAMIC');
+  assert.equal(w.debrisActiveCount, 0, 'BF_DESTRUCTIBLE explosion must not spawn fake 8s debris particles');
+
+  // Step 30 ticks (1s) and verify Rapier moved and rotated the blasted brick physically
+  for (let t = 0; t < 30; t++) stepWorld(w, 1 / 30);
+  const moved = Math.hypot(w.bPosX[wallIdx] - origX, w.bPosY[wallIdx] - origY, w.bPosZ[wallIdx] - origZ);
+  assert.ok(moved > 1.0, `Blasted brick must move under real Rapier impulse/gravity (moved=${moved.toFixed(2)})`);
+  const qo = wallIdx * 4;
+  const rotMag = Math.hypot(w.bQuat[qo], w.bQuat[qo + 1], w.bQuat[qo + 2]);
+  assert.ok(rotMag > 0.01, `Blasted brick must tumble/rotate under torque impulse (rotMag=${rotMag.toFixed(4)})`);
+
+  backend.dispose();
+});
+
+test('Real-Physics Explosions (Structural Collapse): blasting floor-0 supports collapses unsupported upper tower and void eliminates team spawn', async () => {
+  await initRapierPhysics();
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  w.pConnected[1] = 1;
+  const backend = new RapierPhysicsBackend();
+  w.physicsBackend = backend;
+  loadMap(w, MODE_DOOMSPIRE);
+
+  // Locate Red tower roof (y ~ 21) and Red team spawn (y ~ 21.9)
+  let roofIdx = -1;
+  let spawnIdx = -1;
+  for (let i = 0; i < w.brickCount; i++) {
+    if (!w.bActive[i]) continue;
+    if ((w.bFlags[i] & BF_TEAM_SPAWN) && w.bParam[i] === 0) spawnIdx = i;
+    if ((w.bFlags[i] & BF_DESTRUCTIBLE) && Math.abs(w.bPosX[i]) < 1 && Math.abs(w.bPosZ[i] + 28) < 1 && Math.abs(w.bPosY[i] - 21) < 0.5) {
+      roofIdx = i;
+    }
+  }
+  assert.ok(roofIdx >= 0 && spawnIdx >= 0, 'Expected Red tower roof and spawn pad');
+  assert.equal(w.teamSpawnAlive[0], 1);
+
+  // Blast out all 4 corners/walls on floor 0 (far below roof at y=21!)
+  w.triggerExplosion(0, 3.5, -28, 12, 1);
+
+  // Structural BFS must detect upper floors + roof + spawn are disconnected from tower foundation
+  assert.ok((w.bFlags[roofIdx] & BF_DYNAMIC) !== 0, 'Unsupported upper roof must unanchor via structural collapse');
+  assert.ok((w.bFlags[spawnIdx] & BF_DYNAMIC) !== 0, 'Unsupported spawn pad on roof must unanchor via structural collapse');
+
+  // Bridge explosion alone must NOT collapse Blue tower (z = +28) because each tower has its own foundation
+  let blueRoofIdx = -1;
+  for (let i = 0; i < w.brickCount; i++) {
+    if (w.bActive[i] && (w.bFlags[i] & BF_DESTRUCTIBLE) && Math.abs(w.bPosX[i]) < 1 && Math.abs(w.bPosZ[i] - 28) < 1 && Math.abs(w.bPosY[i] - 21) < 0.5) {
+      blueRoofIdx = i;
+      break;
+    }
+  }
+  assert.ok(blueRoofIdx >= 0);
+  w.triggerExplosion(0, 0.5, 14.9, 6, 1); // middle of Blue bridge
+  assert.equal((w.bFlags[blueRoofIdx] & BF_DYNAMIC), 0, 'Blasting bridge must NOT collapse Blue tower on its own foundation');
+
+  // Step simulation: collapsed upper roof & spawn must fall under gravity; pushing spawn off into void eliminates team respawn
+  const startRoofY = w.bPosY[roofIdx];
+  for (let t = 0; t < 45; t++) stepWorld(w, 1 / 30);
+  assert.ok(w.bPosY[roofIdx] < startRoofY - 4.0, `Collapsed upper roof must fall under gravity (start=${startRoofY}, now=${w.bPosY[roofIdx].toFixed(2)})`);
+
+  // Knock the loose spawn pad off the foundation into the void
+  backend.applyImpulse(spawnIdx, 0, 80, -320);
+  let announced = '';
+  for (let t = 0; t < 180 && w.teamSpawnAlive[0] === 1; t++) {
+    stepWorld(w, 1 / 30, { onAnnouncement: (msg) => { announced = msg; } });
+  }
+  assert.equal(w.teamSpawnAlive[0], 0, 'Collapsed team spawn falling into void must eliminate team respawn');
+  assert.ok(announced.includes('Red'), `Expected Red spawn destruction announcement, got "${announced}"`);
+
+  backend.dispose();
+});
+
+test('Real-Physics Explosions (Scalability): generic Studio structure collapses when base is blown out and dynamic cap recycles sleeping rubble', async () => {
+  await initRapierPhysics();
+  const w = new WorldState();
+  w.resetPools();
+  const backend = new RapierPhysicsBackend();
+  w.physicsBackend = backend;
+
+  // Indestructible Studio baseplate
+  w.addBrick(0, -1, 0, 120, 2, 120, 0.4, 0.7, 0.4, MAT_STUDDED, BF_SOLID);
+  // Generic destructible 2-story arch: 2 tall pillars + lintel + top block
+  const p1 = w.addBrick(-4, 3, 0, 2, 6, 2, 0.8, 0.2, 0.2, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE);
+  const p2 = w.addBrick(4, 3, 0, 2, 6, 2, 0.8, 0.2, 0.2, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE);
+  const lintel = w.addBrick(0, 6.5, 0, 10, 1, 2, 0.8, 0.8, 0.2, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE);
+  const topBlock = w.addBrick(0, 8.5, 0, 3, 3, 2, 0.2, 0.6, 0.9, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE);
+  w.rebuildSpatialGrid();
+
+  // Blast only base of pillar 1 -> lintel & topBlock still supported by pillar 2!
+  w.triggerExplosion(-4, 1.5, 0, 2.5, 0);
+  assert.ok((w.bFlags[p1] & BF_DYNAMIC) !== 0, 'Blasted pillar 1 must unanchor');
+  assert.equal((w.bFlags[p2] & BF_DYNAMIC), 0, 'Pillar 2 must remain anchored');
+  assert.equal((w.bFlags[lintel] & BF_DYNAMIC), 0, 'Lintel supported by pillar 2 must remain anchored');
+  assert.equal((w.bFlags[topBlock] & BF_DYNAMIC), 0, 'Top block supported via pillar 2 must remain anchored');
+
+  // Blast base of pillar 2 -> now lintel & topBlock have zero path to baseplate -> both collapse!
+  w.triggerExplosion(4, 1.5, 0, 2.5, 0);
+  assert.ok((w.bFlags[p2] & BF_DYNAMIC) !== 0, 'Blasted pillar 2 must unanchor');
+  assert.ok((w.bFlags[lintel] & BF_DYNAMIC) !== 0, 'Unsupported lintel must collapse');
+  assert.ok((w.bFlags[topBlock] & BF_DYNAMIC) !== 0, 'Unsupported top block must collapse');
+
+  // Direct blast on an already-unanchored BF_TEAM_SPAWN must still eliminate teamSpawnAlive
+  const looseSpawn = w.addBrick(20, 2, 0, 4, 1, 4, 1, 0, 0, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE | BF_DYNAMIC | BF_TEAM_SPAWN, 1.0, 2);
+  w.teamSpawnAlive[2] = 1;
+  w.triggerExplosion(20, 2, 0, 6, 0);
+  assert.equal(w.teamSpawnAlive[2], 0, 'Direct blast on already-unanchored BF_TEAM_SPAWN must eliminate team spawn');
+  assert.equal(w.bActive[looseSpawn], 1);
+
+  // Soft cap (220): spawn 232 sleeping BF_DESTRUCTIBLE|BF_DYNAMIC bricks + 1 protected BF_SEAT + 1 protected BF_TEAM_SPAWN
+  const seatIdx = w.addBrick(-30, 1, 20, 2, 1, 2, 0.2, 0.2, 0.2, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE | BF_DYNAMIC | BF_SEAT);
+  const rubbleIds: number[] = [];
+  for (let k = 0; k < 232; k++) {
+    const gx = -50 + (k % 20) * 5;
+    const gz = -50 + Math.floor(k / 20) * 5;
+    const id = w.addBrick(gx, 0.5, gz, 1, 1, 1, 0.6, 0.6, 0.6, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE | BF_DYNAMIC);
+    rubbleIds.push(id);
+  }
+  w.rebuildSpatialGrid();
+  // Step until resting blocks sleep and soft-cap recycler compacts excess sleeping rubble
+  for (let t = 0; t < 90; t++) stepWorld(w, 1 / 30);
+
+  let activeRubble = 0;
+  for (const id of rubbleIds) if (w.bActive[id]) activeRubble++;
+  assert.ok(activeRubble <= 220, `Soft cap must recycle excess sleeping destructible rubble (activeRubble=${activeRubble})`);
+  assert.equal(w.bActive[seatIdx], 1, 'Protected BF_SEAT dynamic brick must never be recycled by rubble cap');
+  assert.equal(w.bActive[looseSpawn], 1, 'Protected BF_TEAM_SPAWN dynamic brick must never be recycled by rubble cap');
 
   backend.dispose();
 });

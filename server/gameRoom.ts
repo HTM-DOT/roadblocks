@@ -13,7 +13,10 @@ import {
   DISASTER_PHASE_INTERMISSION,
   DISASTER_PHASE_ACTIVE,
   MODE_TOOLS,
+  BF_DESTRUCTIBLE,
   BF_DYNAMIC,
+  BF_WATER,
+  BF_SEAT,
   BF_CLICKABLE,
   BTN_USE,
   BTN_LUNGE,
@@ -78,6 +81,7 @@ import {
 } from '../src/engine/avatar';
 import { ALL_BADGES, PLACE_BY_ID, type PlaceId } from '../src/platform/places';
 import { getOfficialPlaceRecord } from '../src/platform/officialPlaces';
+import { buildCorridorRound } from '../src/platform/obbyCorridor';
 import { unpackBricks } from './types';
 import type {
   DataStoreBackend,
@@ -625,11 +629,12 @@ export class ServerGameRoom {
     }
   }
 
-  private loadPlaceWorld(): void {
+  private loadPlaceWorld(roundId: number = this.world.roundId): void {
     const official = PLACE_BY_ID[this.placeId as PlaceId];
     const place = this.repo.state.places[this.placeId] || getOfficialPlaceRecord(this.placeId as PlaceId);
     if (place) {
-      const bricks = place.packedBricks ? unpackBricks(place.packedBricks) : (place.bricks || []);
+      const base = place.packedBricks ? unpackBricks(place.packedBricks) : (place.bricks || []);
+      const bricks = place.corridor ? buildCorridorRound(base, roundId) : base;
       loadCustomPlace(
         this.world,
         bricks,
@@ -668,7 +673,7 @@ export class ServerGameRoom {
     this.rapierBackend?.dispose();
     this.rapierBackend = null;
     this.world.physicsBackend = null;
-    this.loadPlaceWorld();
+    this.loadPlaceWorld(nextRoundId);
     this.world.roundId = nextRoundId;
     for (const p of this.players.values()) {
       this.world.pConnected[p.slot] = 1;
@@ -687,7 +692,7 @@ export class ServerGameRoom {
     let needsRapier = this.world.joints.length > 0;
     if (!needsRapier) {
       for (let i = 0; i < this.world.brickCount; i++) {
-        if (this.world.bActive[i] && (this.world.bFlags[i] & BF_DYNAMIC)) {
+        if (this.world.bActive[i] && (this.world.bFlags[i] & (BF_DYNAMIC | BF_DESTRUCTIBLE | BF_WATER | BF_SEAT))) {
           needsRapier = true;
           break;
         }

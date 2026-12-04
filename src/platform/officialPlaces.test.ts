@@ -10,6 +10,7 @@ import { RoadblocksRepository } from '../../server/db';
 import { ServerGameRoom } from '../../server/gameRoom';
 import { packBricks, unpackBricks, type OfficialPlaceJson, type PublishedPlaceRecord } from '../../server/types';
 import { defaultAvatar } from '../engine/avatar';
+import { buildCorridorRound } from './obbyCorridor';
 import {
   WorldState,
   stepWorld,
@@ -184,7 +185,8 @@ test('ServerGameRoom: loads Official Place JSON, handles w_reset_map, unicast p_
     try {
       // Loaded from official JSON => standalonePlace === true
       assert.equal(room.world.standalonePlace, true);
-      assert.ok(room.world.brickCount > 100);
+      // Corridor of Hell: base pads + 9 sessions of roughly 7-9 bricks each (round 0 builds ~75).
+      assert.ok(room.world.brickCount > 60, `corridor round should load its sessions, got ${room.world.brickCount}`);
 
       room.addPlayer('c1', 0, userId, 'BadgeHunter', defaultAvatar());
       room.addPlayer('c2', 1, null, 'GuestPlayer', defaultAvatar());
@@ -451,13 +453,13 @@ test('Regression (Disaster): actual JSON ev_game_start sets pvpDisabled + disast
 test('Regression (Obby): loadCustomPlace registers ONLY 4 start spawns (excluding checkpoints) and ServerGameRoom.resetMapForNewRound resets pCheckpoint to -1', async () => {
   const raw = OFFICIAL_PLACE_JSON_BY_ID['obby'];
   const world = new WorldState();
-  loadCustomPlace(world, unpackBricks(raw.packedBricks), raw.tools, raw.killPlaneY, raw.joints, raw.customTools);
+  loadCustomPlace(world, buildCorridorRound(unpackBricks(raw.packedBricks), 0), raw.tools, raw.killPlaneY, raw.joints, raw.customTools);
 
   assert.equal(world.spawnCount, 4, `Obby should register exactly 4 start spawns, got ${world.spawnCount}`);
-  assert.equal(world.cpCount, 5, `Obby should register 5 checkpoints, got ${world.cpCount}`);
+  assert.equal(world.cpCount, 9, `Obby should register 9 checkpoints, got ${world.cpCount}`);
 
-  // Verify none of the registered start spawns coincide with cp_0..cp_4
-  for (let cp = 0; cp < 5; cp++) {
+  // Verify none of the registered start spawns coincide with cp_0..cp_8
+  for (let cp = 0; cp < 9; cp++) {
     const cpBrick = findBrickByTag(world, `cp_${cp}`);
     assert.ok(cpBrick >= 0, `expected checkpoint brick cp_${cp}`);
     const cx = world.bPosX[cpBrick];

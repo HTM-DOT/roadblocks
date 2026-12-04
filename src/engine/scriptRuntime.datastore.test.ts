@@ -129,3 +129,40 @@ test('hydrateGlobalVars does not fire onGlobalVarChange but var_set does', () =>
   assert.deepEqual(changes, [['stage', 4]]);
   assert.equal(rt.getGlobalVar('stage'), 4);
 });
+
+test('#49: coerceNumericText preserves leading-zero and hex/binary/octal string IDs while coercing canonical decimals', () => {
+  const store = new Map<string, number | string | boolean>();
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: () => {},
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: () => {},
+    onDataStoreSave: (_slot, k, v) => { store.set(k, v); },
+    onDataStoreLoad: (_slot, k) => store.get(k),
+  });
+  const world = new WorldState();
+  rt.loadScripts([{
+    id: 's6', name: 'coerce-safe', enabled: true, runContext: 'server',
+    stacks: [[
+      makeBlock('ev_player_spawn'),
+      makeBlock('ds_save_pvar', { key: 'agent', val: '007' }),
+      makeBlock('ds_save_pvar', { key: 'hexCode', val: '0x1F' }),
+      makeBlock('ds_save_pvar', { key: 'binCode', val: '0b101' }),
+      makeBlock('ds_save_pvar', { key: 'octCode', val: '0o17' }),
+      makeBlock('ds_save_pvar', { key: 'intVal', val: '42' }),
+      makeBlock('ds_save_pvar', { key: 'negFloat', val: '-3.5' }),
+      makeBlock('var_set', { name: 'defId' }, { val: makeBlock('ds_load_pvar', { key: 'missingId', def: '007' }) }),
+      makeBlock('var_set', { name: 'defNum' }, { val: makeBlock('ds_load_pvar', { key: 'missingNum', def: '-3.5' }) }),
+    ]],
+  }], 'server');
+  rt.triggerPlayerSpawn(0);
+  rt.tick(world, 1 / 30);
+  assert.strictEqual(store.get('agent'), '007');
+  assert.strictEqual(store.get('hexCode'), '0x1F');
+  assert.strictEqual(store.get('binCode'), '0b101');
+  assert.strictEqual(store.get('octCode'), '0o17');
+  assert.strictEqual(store.get('intVal'), 42);
+  assert.strictEqual(store.get('negFloat'), -3.5);
+  assert.strictEqual(rt.getGlobalVar('defId'), '007');
+  assert.strictEqual(rt.getGlobalVar('defNum'), -3.5);
+});

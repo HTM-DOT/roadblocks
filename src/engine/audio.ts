@@ -23,6 +23,17 @@ export interface PlayPatchOpts {
   pitchMul?: number;
 }
 
+interface SpatialVoice {
+  panner: StereoPannerNode | null;
+  gain: GainNode;
+  x: number;
+  y: number;
+  z: number;
+  refDist: number;
+  maxDist: number;
+  baseGain: number;
+}
+
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
@@ -40,12 +51,27 @@ export class SoundEngine {
   private voiceSources: (AudioScheduledSourceNode[] | null)[] = new Array<AudioScheduledSourceNode[] | null>(MAX_VOICES).fill(null);
   private cooldowns = new Map<string, number>();
   private cleanupTimers = new Set<ReturnType<typeof setTimeout>>();
+  private activeSpatialVoices: SpatialVoice[] = [];
+  private musicNode: { src: AudioBufferSourceNode; gain: GainNode } | null = null;
 
   // 3D spatial listener state (updated each frame from active camera)
   private listenerX = 0;
   private listenerY = 0;
   private listenerZ = 0;
   private listenerYaw = 0;
+  private spatialAtten = 0;
+  private spatialPan = 0;
+
+  private readonly handleStateChange = (): void => {
+    const ctx = this.ctx;
+    if (!ctx || this.muted) return;
+    const state = ctx.state as string;
+    if (state === 'interrupted') {
+      ctx.resume().then(() => this.reconcileAmbient()).catch(() => {});
+    } else if (state === 'running') {
+      this.reconcileAmbient();
+    }
+  };
 
   private scheduleTimer(fn: () => void, ms: number): void {
     const handle = setTimeout(() => {
@@ -65,6 +91,12 @@ export class SoundEngine {
     if (!AC) return null;
     const ctx = new AC();
     this.ctx = ctx;
+
+    if (typeof ctx.addEventListener === 'function') {
+      ctx.addEventListener('statechange', this.handleStateChange);
+    } else {
+      ctx.onstatechange = this.handleStateChange;
+    }
 
     const limiter = ctx.createDynamicsCompressor();
     limiter.threshold.value = -6;
@@ -103,9 +135,10 @@ export class SoundEngine {
   public unlock(): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
-    if (ctx.state === 'suspended') {
+    const state = ctx.state as string;
+    if (state === 'suspended' || state === 'interrupted') {
       ctx.resume().then(() => this.reconcileAmbient()).catch(() => {});
-    } else if (ctx.state === 'running') {
+    } else if (state === 'running') {
       this.reconcileAmbient();
     }
   }
@@ -140,17 +173,28 @@ export class SoundEngine {
     const ctx = this.ready();
     if (!ctx || !this.buses || !this.res) return 0;
     const now = ctx.currentTime;
-    if (opts.key && opts.cooldownMs) {
-      const last = this.cooldowns.get(opts.key);
-      if (last !== undefined && (now - last) * 1000 < opts.cooldownMs) return 0;
+    const hasPos = opts.x !== undefined && opts.y !== undefined && opts.z !== undefined;
+    const cooldownKey = opts.key
+      ? (hasPos ? `${opts.key}@${Math.round(opts.x! / 24)},${Math.round(opts.z! / 24)}` : opts.key)
+      : undefined;
+    if (cooldownKey && opts.cooldownMs) {
+      const until = this.cooldowns.get(cooldownKey);
+      if (until !== undefined && now < until) return 0;
     }
     const bus = this.buses[opts.bus ?? 'sfx'];
     const estDuration = estimatePatchDuration(patch);
-    const out = opts.x === undefined || opts.y === undefined || opts.z === undefined
+    const out = !hasPos
       ? bus
-      : this.spatialOut(ctx, bus, opts.x, opts.y, opts.z, opts.maxDist ?? 115, estDuration + 0.6);
+      : this.spatialOut(ctx, bus, opts.x!, opts.y!, opts.z!, opts.maxDist ?? 115, estDuration + 0.6);
     if (!out) return 0;
-    if (opts.key && opts.cooldownMs) this.cooldowns.set(opts.key, now);
+    if (cooldownKey && opts.cooldownMs) {
+      this.cooldowns.set(cooldownKey, now + opts.cooldownMs / 1000);
+      if (this.cooldowns.size > 64) {
+        for (const [k, until] of this.cooldowns) {
+          if (until <= now) this.cooldowns.delete(k);
+        }
+      }
+    }
 
     const slot = this.claimVoice(now);
     const { end, voiceGain, sources } = schedulePatch(ctx, out, patch, now + 0.005, { gain: opts.gain, pitchMul: opts.pitchMul }, this.res);
@@ -161,7 +205,85 @@ export class SoundEngine {
     return end - now;
   }
 
-  /** Stops every voice and ambient layer but keeps the shared context alive. */
+  /** Plays a one-shot decoded AudioBuffer on the specified bus, with optional 3D positioning. */
+  public playSampledBuffer(buf: AudioBuffer, bus: BusName = 'sfx', volume = 1, pos?: [number, number, number]): void {
+    const ctx = this.ready();
+    if (!ctx || !this.buses) return;
+    const destBus = this.buses[bus];
+    const duration = Math.max(0.05, buf.duration || 0.5);
+    const out = pos
+      ? this.spatialOut(ctx, destBus, pos[0], pos[1], pos[2], 115, duration + 0.1)
+      : destBus;
+    if (!out) return;
+
+    const now = ctx.currentTime;
+    const slot = this.claimVoice(now);
+    const gain = ctx.createGain();
+    const vol = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 1;
+    gain.gain.setValueAtTime(vol, now);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(gain);
+    gain.connect(out);
+    src.start(now);
+
+    this.voiceStart[slot] = now;
+    this.voiceEnd[slot] = now + duration;
+    this.voiceGains[slot] = gain;
+    this.voiceSources[slot] = [src];
+  }
+
+  /** Plays a looping music buffer on the 'music' bus, crossfading cleanly from any active music track. */
+  public playMusicBuffer(buf: AudioBuffer, fadeSec = 0.5): void {
+    const ctx = this.ready();
+    if (!ctx || !this.buses) return;
+    const fade = Number.isFinite(fadeSec) ? Math.max(0, fadeSec) : 0;
+    if (this.musicNode) {
+      this.stopMusic(fade);
+    }
+
+    const now = ctx.currentTime;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = true;
+    const gain = ctx.createGain();
+    if (fade > 0.001) {
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(1, now + fade);
+    } else {
+      gain.gain.setValueAtTime(1, now);
+    }
+    src.connect(gain);
+    gain.connect(this.buses.music);
+    src.start(now);
+    this.musicNode = { src, gain };
+  }
+
+  /** Stops and disconnects the active looping music track, optionally fading out over fadeSec. */
+  public stopMusic(fadeSec = 0.3): void {
+    const current = this.musicNode;
+    if (!current) return;
+    this.musicNode = null;
+    const ctx = this.ctx;
+    const fade = Number.isFinite(fadeSec) ? Math.max(0, fadeSec) : 0;
+    if (!ctx || fade <= 0.001) {
+      try { current.src.stop(); } catch { /* ignore */ }
+      try { current.src.disconnect(); } catch { /* ignore */ }
+      try { current.gain.disconnect(); } catch { /* ignore */ }
+      return;
+    }
+    const now = ctx.currentTime;
+    current.gain.gain.cancelScheduledValues(now);
+    current.gain.gain.setValueAtTime(Math.max(0.0001, current.gain.gain.value), now);
+    current.gain.gain.linearRampToValueAtTime(0.0001, now + fade);
+    this.scheduleTimer(() => {
+      try { current.src.stop(); } catch { /* ignore */ }
+      try { current.src.disconnect(); } catch { /* ignore */ }
+      try { current.gain.disconnect(); } catch { /* ignore */ }
+    }, Math.ceil((fade + 0.05) * 1000));
+  }
+
+  /** Stops every voice, music track, and ambient layer but keeps the shared context alive. */
   public stopAll(): void {
     if (this.ctx) {
       const now = this.ctx.currentTime;
@@ -175,7 +297,9 @@ export class SoundEngine {
         }
       }
     }
+    this.activeSpatialVoices.length = 0;
     this.cooldowns.clear();
+    this.stopMusic(0.15);
     this.stopAllAmbient();
   }
 
@@ -262,11 +386,27 @@ export class SoundEngine {
     this.listenerY = y;
     this.listenerZ = z;
     this.listenerYaw = yaw;
+    if (!this.ctx || this.activeSpatialVoices.length === 0) return;
+    const now = this.ctx.currentTime;
+    for (let i = 0; i < this.activeSpatialVoices.length; i++) {
+      const v = this.activeSpatialVoices[i];
+      this.computeSpatial(v.x, v.y, v.z, v.refDist, v.maxDist);
+      v.gain.gain.setTargetAtTime(this.spatialAtten * v.baseGain, now, 0.015);
+      if (v.panner) {
+        v.panner.pan.setTargetAtTime(this.spatialPan, now, 0.015);
+      }
+    }
   }
 
   public dispose(): void {
     for (const handle of this.cleanupTimers) clearTimeout(handle);
     this.cleanupTimers.clear();
+    for (let i = 0; i < this.activeSpatialVoices.length; i++) {
+      const v = this.activeSpatialVoices[i];
+      try { v.panner?.disconnect(); } catch { /* ignore */ }
+      try { v.gain.disconnect(); } catch { /* ignore */ }
+    }
+    this.activeSpatialVoices.length = 0;
     this.voiceEnd.fill(0);
     this.voiceStart.fill(0);
     this.voiceGains.fill(null);
@@ -281,12 +421,18 @@ export class SoundEngine {
       }
     }
     this.cooldowns.clear();
+    this.stopMusic(0);
     for (const entry of this.ambientNodes.values()) {
       try { entry.src.stop(); entry.src.disconnect(); entry.filter.disconnect(); entry.gain.disconnect(); } catch { /* ignore */ }
     }
     this.ambientNodes.clear();
     this.desiredAmbient.clear();
     if (this.ctx) {
+      if (typeof this.ctx.removeEventListener === 'function') {
+        this.ctx.removeEventListener('statechange', this.handleStateChange);
+      } else {
+        this.ctx.onstatechange = null;
+      }
       this.ctx.close().catch(() => {});
       this.ctx = null;
       this.masterGain = null;
@@ -302,23 +448,20 @@ export class SoundEngine {
     return this.ctx;
   }
 
-  /**
-   * Routes a positional sound into dest with 3D distance attenuation and stereo panning relative to the camera listener.
-   * Returns null when the source is beyond maxDist so caller skips allocating nodes.
-   */
-  private spatialOut(ctx: AudioContext, dest: AudioNode, x: number, y: number, z: number, maxDist: number, durationSec: number): AudioNode | null {
+  private computeSpatial(x: number, y: number, z: number, refDist: number, maxDist: number): void {
     const dx = x - this.listenerX;
     const dy = y - this.listenerY;
     const dz = z - this.listenerZ;
     const dist = Math.hypot(dx, dy, dz);
-    if (dist >= maxDist) return null;
+    if (dist >= maxDist) {
+      this.spatialAtten = 0;
+      this.spatialPan = 0;
+      return;
+    }
 
-    const norm = dist <= 12 ? 1.0 : Math.max(0, 1 - (dist - 12) / (maxDist - 12));
-    const atten = norm * norm;
-    if (atten <= 0.01) return null;
-
-    const spatialGain = ctx.createGain();
-    spatialGain.gain.value = atten;
+    const span = Math.max(0.001, maxDist - refDist);
+    const norm = dist <= refDist ? 1.0 : Math.max(0, 1 - (dist - refDist) / span);
+    this.spatialAtten = norm * norm;
 
     const horiz = Math.hypot(dx, dz);
     let pan = 0;
@@ -327,17 +470,45 @@ export class SoundEngine {
       const rz = -Math.sin(this.listenerYaw);
       pan = Math.max(-0.92, Math.min(0.92, (dx * rx + dz * rz) / Math.max(horiz, 6)));
     }
+    this.spatialPan = pan;
+  }
+
+  /**
+   * Routes a positional sound into dest with 3D distance attenuation and stereo panning relative to the camera listener.
+   * Returns null when the source is beyond maxDist so caller skips allocating nodes.
+   */
+  private spatialOut(
+    ctx: AudioContext,
+    dest: AudioNode,
+    x: number,
+    y: number,
+    z: number,
+    maxDist: number,
+    durationSec: number,
+    baseGain = 1,
+    refDist = 12,
+  ): AudioNode | null {
+    this.computeSpatial(x, y, z, refDist, maxDist);
+    if (this.spatialAtten <= 0.01) return null;
+
+    const spatialGain = ctx.createGain();
+    spatialGain.gain.value = this.spatialAtten * baseGain;
 
     let panner: StereoPannerNode | null = null;
     if (typeof ctx.createStereoPanner === 'function') {
       panner = ctx.createStereoPanner();
-      panner.pan.value = pan;
+      panner.pan.value = this.spatialPan;
       panner.connect(spatialGain);
     }
     spatialGain.connect(dest);
 
+    const entry: SpatialVoice = { panner, gain: spatialGain, x, y, z, refDist, maxDist, baseGain };
+    this.activeSpatialVoices.push(entry);
+
     const cleanupMs = Math.max(120, Math.ceil((durationSec + 0.08) * 1000));
     this.scheduleTimer(() => {
+      const idx = this.activeSpatialVoices.indexOf(entry);
+      if (idx !== -1) this.activeSpatialVoices.splice(idx, 1);
       try { panner?.disconnect(); } catch { /* ignore */ }
       try { spatialGain.disconnect(); } catch { /* ignore */ }
     }, cleanupMs);
@@ -385,7 +556,7 @@ export class SoundEngine {
    * Continuous crossfaded procedural ambient soundscape loops ('wind' | 'rain' | 'water' | 'neon' | 'cave').
    */
   public setAmbientLayer(kind: 'wind' | 'rain' | 'water' | 'neon' | 'cave', targetGain: number, fadeSec = 0.6): void {
-    const clamped = Math.max(0, Math.min(0.45, targetGain));
+    const clamped = Math.max(0, Math.min(1, targetGain));
     if (clamped <= 0.002) this.desiredAmbient.delete(kind);
     else this.desiredAmbient.set(kind, clamped);
 

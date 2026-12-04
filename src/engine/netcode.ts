@@ -684,7 +684,7 @@ export type GuiWireMsg = GuiOp | GuiSnapshotMsg;
 
 const GUI_PKT_MAX = 16 * 1024;
 const GUI_ITEM_ID_MAX = 48;
-const GUI_WIRE_TYPES: ReadonlySet<string> = new Set(['text', 'vis', 'bar', 'color', 'icon', 'gridAdd', 'gridRemove', 'gridClear', 'snapshot']);
+const GUI_WIRE_TYPES: ReadonlySet<string> = new Set(['text', 'vis', 'bar', 'color', 'icon', 'move', 'gridAdd', 'gridRemove', 'gridClear', 'snapshot']);
 const TEXT_DEC_STRICT = new TextDecoder('utf-8', { fatal: true });
 
 export function encodeGuiOpPacket(msg: GuiWireMsg): Uint8Array<ArrayBuffer> {
@@ -2059,7 +2059,9 @@ export function applySnapshotPacket(
       const by = view.getInt16(o, true) / 32; o += 2;
       const bz = view.getInt16(o, true) / 32; o += 2;
       if (idx < world.brickCount) {
+        const prevFlags = world.bFlags[idx];
         const moved = Math.abs(world.bPosX[idx] - bx) > 0.04 || Math.abs(world.bPosY[idx] - by) > 0.04 || Math.abs(world.bPosZ[idx] - bz) > 0.04;
+        const dynChanged = (prevFlags & BF_DYNAMIC) !== (flagsFull & BF_DYNAMIC);
         world.bActive[idx] = active;
         world.bFlags[idx] = flagsFull;
         world.syncBrickBehaviorLists(idx);
@@ -2071,6 +2073,8 @@ export function applySnapshotPacket(
           world.bPosX[idx] = bx;
           world.bPosY[idx] = by;
           world.bPosZ[idx] = bz;
+        }
+        if (moved || dynChanged) {
           world.updateBrickInGrid(idx);
         }
         world.markRenderStaticDirty();

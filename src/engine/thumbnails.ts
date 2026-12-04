@@ -22,6 +22,7 @@ import {
 } from './avatar';
 import { PLACE_BY_ID, type PlaceId, type BadgeDef } from '../platform/places';
 import { OFFICIAL_PLACE_JSON_BY_ID, getOfficialPlaceRecord } from '../platform/officialPlaces';
+import { buildCorridorRound } from '../platform/obbyCorridor';
 import { BRICK_COLOR } from './colors';
 
 const THUMB_VERSION = 'v5';
@@ -221,7 +222,7 @@ function stagePlaceScene(placeId: PlaceId): void {
   if (rec) {
     loadCustomPlace(
       world,
-      unpackBricks(rec.packedBricks),
+      rec.corridor ? buildCorridorRound(unpackBricks(rec.packedBricks), 0) : unpackBricks(rec.packedBricks),
       rec.tools,
       rec.killPlaneY ?? -28,
       rec.joints,

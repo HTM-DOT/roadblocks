@@ -537,3 +537,135 @@ test('#35: sanitizeCustomSfxList strips unknown/arbitrary properties via allowli
   assert.equal('evilProp' in out[0], false);
   assert.equal('extraNested' in out[0], false);
 });
+
+// --- Wave 4 Track 4D TDD tests (#52, #53, #54) ---
+
+test('#52: VoiceResources.waves cache stays <= 128 entries after 160 distinct waveforms', () => {
+  const ctx = new FakeAudioContext();
+  const res = makeRes(ctx);
+  for (let i = 0; i < 160; i++) {
+    const wave = Array.from({ length: WAVE_SAMPLES }, (_, s) => Math.sin(((s + i * 0.37) / WAVE_SAMPLES) * Math.PI * 2) * (0.2 + (i % 7) * 0.1));
+    const p = sanitizePatch({ layers: [{ kind: 'tone', wave, baseFreq: 440, gain: 0.4 }] });
+    schedulePatch(asCtx(ctx), asNode(ctx.destination), p, 1, {}, res);
+  }
+  assert.ok(res.waves.size <= 128, `expected waves cache <= 128, got ${res.waves.size}`);
+  assert.equal(res.waves.size, 128, 'cache should fill up to cap of 128');
+  // Keys must be numeric hashes, not comma-joined strings
+  for (const key of res.waves.keys()) {
+    assert.equal(typeof key, 'number', `expected numeric wave hash key, got ${typeof key}`);
+  }
+});
+
+test('#53: setListener updates active 3D pan and gain, spatial cooldowns are bucketed, and setAmbientLayer respects volume 0.8', () => withEngine((engine, contexts) => {
+  engine.unlock();
+  const ctx = contexts[0];
+  engine.setListener(0, 0, 0, 0);
+
+  // Play a 3D sound to the right of the listener at (20, 0, 0)
+  assert.ok(engine.playPatch(simplePatch(), { x: 20, y: 0, z: 0, maxDist: 100 }) > 0);
+  const panners = ctx.nodes.filter((n) => n.kind === 'createStereoPanner');
+  assert.equal(panners.length, 1);
+  const panner = panners[0];
+  const spatialGain = panner.connections[0] as FakeNode;
+  const initialPan = (panner.pan as FakeParam).value;
+  const initialGain = (spatialGain.gain as FakeParam).value;
+  assert.ok(initialPan > 0.5, `expected positive right pan initially, got ${initialPan}`);
+
+  // Rotate listener 180 degrees (yaw = PI) and move further away -> pan flips negative and gain drops
+  engine.setListener(-30, 0, 0, Math.PI);
+  const updatedPan = (panner.pan as FakeParam).value;
+  const updatedGain = (spatialGain.gain as FakeParam).value;
+  assert.ok(updatedPan < -0.5, `expected negative pan after rotating 180 deg, got ${updatedPan}`);
+  assert.ok(updatedGain < initialGain, `expected gain to drop when moving away (${updatedGain} < ${initialGain})`);
+
+  // Spatial cooldowns: (0,0,0) must not block (100,0,0)
+  engine.setListener(50, 0, 0, 0);
+  assert.ok(engine.playPatch(simplePatch(), { x: 0, y: 0, z: 0, maxDist: 150, key: 'boom', cooldownMs: 500 }) > 0);
+  assert.equal(engine.playPatch(simplePatch(), { x: 0, y: 0, z: 0, maxDist: 150, key: 'boom', cooldownMs: 500 }), 0);
+  assert.ok(engine.playPatch(simplePatch(), { x: 100, y: 0, z: 0, maxDist: 150, key: 'boom', cooldownMs: 500 }) > 0);
+
+  // setAmbientLayer must respect 0.8 without silently clamping to 0.45
+  engine.setAmbientLayer('wind', 0.8, 0.2);
+  const ambientBus = engine.getBus('ambient');
+  const ambientGains = ctx.connectedTo(ambientBus);
+  assert.equal(ambientGains.length, 1);
+  const ramps = (ambientGains[0].gain as FakeParam).ramps;
+  assert.ok(ramps.includes('lin:0.8'), `expected ambient gain ramp to 0.8, got: ${ramps.join(', ')}`);
+
+  engine.dispose();
+}));
+
+test('#54: unlock resumes interrupted Safari/iOS context and playMusicBuffer/stopMusic manage music bus cleanly', () => withEngine((engine, contexts) => {
+  engine.unlock();
+  const ctx = contexts[0];
+
+  // Simulate Safari/iOS 'interrupted' state
+  let resumeCalls = 0;
+  const origResume = ctx.resume.bind(ctx);
+  ctx.resume = () => {
+    resumeCalls++;
+    return origResume();
+  };
+  (ctx as unknown as { state: string }).state = 'interrupted';
+  engine.unlock();
+  assert.equal(resumeCalls, 1, 'unlock() must call resume() when state is interrupted');
+  assert.equal(ctx.state, 'running');
+
+  // statechange auto-resume when interrupted while unmuted
+  (ctx as unknown as { state: string }).state = 'interrupted';
+  const onStateChange = (ctx as unknown as { onstatechange?: (() => void) | null }).onstatechange;
+  assert.equal(typeof onStateChange, 'function', 'statechange handler should be attached');
+  onStateChange!();
+  assert.equal(resumeCalls, 2, 'statechange must auto-resume when interrupted while unmuted');
+
+  // playSampledBuffer routes onto requested bus
+  const sfxBus = engine.getBus('sfx');
+  const sampleBuf = ctx.createBuffer(1, 4800, 48000) as unknown as AudioBuffer;
+  const beforeSfx = ctx.connectedTo(sfxBus).length;
+  engine.playSampledBuffer(sampleBuf, 'sfx', 0.7);
+  assert.equal(ctx.connectedTo(sfxBus).length, beforeSfx + 1);
+
+  // playMusicBuffer loops on the 'music' bus and stopMusic/dispose clean it up
+  const musicBus = engine.getBus('music');
+  const musicBuf = ctx.createBuffer(2, 48000, 48000) as unknown as AudioBuffer;
+  engine.playMusicBuffer(musicBuf, 0.2);
+  const musicGains = ctx.connectedTo(musicBus);
+  assert.equal(musicGains.length, 1, 'music gain should connect to music bus');
+  const musicSrcs = ctx.connectedTo(musicGains[0]);
+  assert.equal(musicSrcs.length, 1);
+  assert.equal(musicSrcs[0].loop, true, 'music source must loop continuously');
+  assert.equal(musicSrcs[0].started, true, 'music source must be started');
+
+  // stopMusic(0) stops and disconnects immediately
+  engine.stopMusic(0);
+  assert.equal(musicSrcs[0].stoppedFlag, true, 'stopMusic must stop the music source');
+  assert.equal(musicSrcs[0].disconnected, true, 'stopMusic must disconnect the music source');
+  assert.equal(musicGains[0].disconnected, true, 'stopMusic must disconnect the music gain');
+
+  // dispose() cleans up active music and detaches statechange handler
+  engine.playMusicBuffer(musicBuf, 0);
+  const musicGains2 = ctx.connectedTo(musicBus);
+  const activeGain = musicGains2[musicGains2.length - 1];
+  const activeSrc = ctx.connectedTo(activeGain)[0];
+  engine.dispose();
+  assert.equal(activeSrc.stoppedFlag, true, 'dispose must stop active music source');
+  assert.equal(activeSrc.disconnected, true, 'dispose must disconnect active music source');
+  assert.equal((ctx as unknown as { onstatechange?: (() => void) | null }).onstatechange, null, 'dispose must clear statechange listener');
+}));
+
+test('Wave 4 #54 regression: playSampledBuffer, playMusicBuffer, and stopMusic sanitize NaN/Infinity safely', () => {
+  const fake = new FakeAudioContext();
+  const prev = (globalThis as unknown as { AudioContext?: unknown }).AudioContext;
+  (globalThis as unknown as { AudioContext: unknown }).AudioContext = function () { return fake; };
+  const eng = new SoundEngine();
+  try {
+    eng.unlock();
+    const buf = fake.createBuffer(1, 2048, 44100) as unknown as AudioBuffer;
+    assert.doesNotThrow(() => eng.playSampledBuffer(buf, 'sfx', Number.NaN));
+    assert.doesNotThrow(() => eng.playMusicBuffer(buf, Number.NaN));
+    assert.doesNotThrow(() => eng.stopMusic(Number.POSITIVE_INFINITY));
+  } finally {
+    eng.dispose();
+    (globalThis as unknown as { AudioContext?: unknown }).AudioContext = prev;
+  }
+});

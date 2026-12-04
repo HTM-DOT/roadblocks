@@ -90,6 +90,8 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 'ctrl_if_else',       category: 'control', shape: 'c-else',  label: 'If / Else', fields: [{ name: 'cond', kind: 'bool', default: true, socket: true }] },
   { op: 'ctrl_for_players',   category: 'control', shape: 'c-block', label: 'For Each Player', fields: [] },
   { op: 'ctrl_broadcast',     category: 'control', shape: 'stack',   label: 'Broadcast', fields: [{ name: 'msg', kind: 'text', default: 'go' }] },
+  { op: 'ctrl_break',         category: 'control', shape: 'stack',   label: 'Break Loop', fields: [] },
+  { op: 'ctrl_continue',      category: 'control', shape: 'stack',   label: 'Continue Loop', fields: [] },
   { op: 'ctrl_stop',          category: 'control', shape: 'stack',   label: 'Stop This Script', fields: [] },
 
   // --- WORLD & BRICKS ---
@@ -160,6 +162,7 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 's_sim_time',         category: 'sensing', shape: 'reporter', label: 'Game Time (sec)', fields: [] },
   { op: 's_brick_active',     category: 'sensing', shape: 'boolean',  label: 'Brick Active?', fields: [{ name: 'tag', kind: 'text', default: 'door' }] },
   { op: 's_last_clicked_tag', category: 'sensing', shape: 'reporter', label: 'Last Clicked Tag', fields: [] },
+  { op: 's_this_brick_idx',   category: 'sensing', shape: 'reporter', label: 'This Brick Index', fields: [] },
   { op: 's_last_event_data',  category: 'sensing', shape: 'reporter', label: 'Last Event Data', fields: [] },
   { op: 'ds_lb_top_name',      category: 'sensing', shape: 'reporter', label: 'Leaderboard Top Name', fields: [{ name: 'board', kind: 'text', default: 'Wins' }, { name: 'pos', label: 'place', kind: 'number', default: 1, socket: true }] },
   { op: 'ds_lb_top_score',     category: 'sensing', shape: 'reporter', label: 'Leaderboard Top Score', fields: [{ name: 'board', kind: 'text', default: 'Wins' }, { name: 'pos', label: 'place', kind: 'number', default: 1, socket: true }] },

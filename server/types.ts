@@ -189,9 +189,11 @@ export interface OfficialPlaceJson {
   joints: JointDef[];
   thumbCamera: StudioCameraPose;
   cameraPoses: [StudioCameraPose, StudioCameraPose, StudioCameraPose];
+  corridor?: { sessionsPerRound: number };
 }
 
 export interface PublishedPlaceRecord {
+  corridor?: { sessionsPerRound: number };
   id: string;
   creatorId: string;
   creatorName: string;

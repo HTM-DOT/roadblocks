@@ -68,6 +68,7 @@ import {
   getWedgeSurfaceY,
 } from './physics';
 import { loadMap, loadCustomPlace, DISASTER_MAPS } from './maps';
+import { buildCorridorRound } from '../platform/obbyCorridor';
 import type { SerializedBrick, BlockScriptDoc, CustomSfxAsset, CustomToolDef } from '../../server/types';
 import { CustomSfxPlayer } from '../studio/sfxSynth';
 import { initRapierPhysics, RapierPhysicsBackend } from './physicsBackend';
@@ -104,7 +105,7 @@ export interface EngineOptions {
   localName?: string;
   localAvatar?: AvatarConfig;
   localCustomTShirt?: number[] | null;
-  customPlace?: { title: string; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; customSfx?: CustomSfxAsset[]; customTools?: CustomToolDef[]; customGui?: import('./gui').GuiElement[]; joints?: import('../../server/types').JointDef[]; killPlaneY?: number };
+  customPlace?: { title: string; corridor?: boolean; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; customSfx?: CustomSfxAsset[]; customTools?: CustomToolDef[]; customGui?: import('./gui').GuiElement[]; joints?: import('../../server/types').JointDef[]; killPlaneY?: number };
   onScriptLog?: (line: string) => void;
   onAwardTix?: (amount: number) => void;
   onHasGamepass?: (passRef: string) => boolean;
@@ -167,6 +168,12 @@ export interface HudBridge {
 
 const FIXED_DT = 1 / 30;
 const PERF_CAP = 4096;
+
+
+/** Bricks for one round: a Corridor of Hell place builds its sessions from the round id, others use their bricks as is. */
+function corridorBricks(cp: { bricks: SerializedBrick[]; corridor?: boolean }, roundId: number): SerializedBrick[] {
+  return cp.corridor ? buildCorridorRound(cp.bricks, roundId) : cp.bricks;
+}
 
 export class BloxGameEngine {
   public readonly world = new WorldState();
@@ -401,7 +408,7 @@ export class BloxGameEngine {
         this.world.roundId = (this.world.roundId + 1) & 0xff;
         loadCustomPlace(
           this.world,
-          this.opts.customPlace.bricks,
+          corridorBricks(this.opts.customPlace, this.world.roundId),
           this.opts.customPlace.tools,
           this.opts.customPlace.killPlaneY ?? -28,
           this.opts.customPlace.joints,
@@ -516,7 +523,7 @@ export class BloxGameEngine {
           if (roundId !== undefined && roundId !== this.world.roundId) {
             loadCustomPlace(
               this.world,
-              this.opts.customPlace.bricks,
+              corridorBricks(this.opts.customPlace, roundId),
               this.opts.customPlace.tools,
               this.opts.customPlace.killPlaneY ?? -28,
               this.opts.customPlace.joints,
@@ -579,7 +586,7 @@ export class BloxGameEngine {
     if (this.opts.customPlace) {
       loadCustomPlace(
         this.world,
-        this.opts.customPlace.bricks,
+        corridorBricks(this.opts.customPlace, this.world.roundId),
         this.opts.customPlace.tools,
         this.opts.customPlace.killPlaneY ?? -28,
         this.opts.customPlace.joints,

@@ -162,6 +162,8 @@ export interface PhysicsBackendLike {
   addBrickToBackend?(world: WorldState, idx: number): void;
   addJointToBackend?(world: WorldState, rec: JointRecord): void;
   applyImpulse(brickIdx: number, ix: number, iy: number, iz: number): void;
+  applyTorqueImpulse?(brickIdx: number, tx: number, ty: number, tz: number): void;
+  ensureSynced?(world: WorldState): void;
   breakJointsForBrick(world: WorldState, brickIdx: number): number;
   applyExplosion(world: WorldState, ex: number, ey: number, ez: number, radius: number, force: number, cb?: SimCallbacks): number;
   spawnPlayerRagdoll?(world: WorldState, slot: number): boolean;
@@ -702,6 +704,14 @@ export class WorldState {
 
   // Doomspire team spawn intact flags (4 teams)
   public teamSpawnAlive = new Uint8Array(4);
+  // Zero-allocation scratch buffers for generic structural-support collapse BFS
+  private supportStamp = new Uint32Array(MAX_BRICKS);
+  private supportToken = 0;
+  private supportSeedStamp = new Uint32Array(MAX_BRICKS);
+  private supportSeedToken = 0;
+  private supportQueue = new Int32Array(512);
+  private supportSeeds = new Int32Array(1024);
+  private explodedUnanchored = new Int32Array(1024);
 
   // Deterministic PRNG state for zero-allocation randomness
   private rng = 0x12345678;
@@ -2209,6 +2219,151 @@ export class WorldState {
     }
   }
 
+  public markTeamSpawnDestroyed(brickIdx: number, cb?: SimCallbacks): void {
+    if (brickIdx < 0 || brickIdx >= this.brickCount) return;
+    if (!(this.bFlags[brickIdx] & BF_TEAM_SPAWN)) return;
+    const tm = this.bParam[brickIdx];
+    if (tm >= 0 && tm < 4 && this.teamSpawnAlive[tm]) {
+      this.teamSpawnAlive[tm] = 0;
+      const teamNames = ['Red', 'Blue', 'Yellow', 'Green'];
+      cb?.onAnnouncement?.(`${teamNames[tm]} Tower Spawn Destroyed!`);
+    }
+  }
+
+  /**
+   * Generic, zero-allocation structural connectivity BFS.
+   * Given bricks that were just unanchored, finds any neighboring anchored BF_DESTRUCTIBLE
+   * components that no longer have a path to an indestructible BF_SOLID foundation and
+   * unanchors them so upper floors/structures collapse naturally under Rapier3D gravity.
+   */
+  public collapseUnsupportedBricks(unanchoredList: Int32Array, unanchoredCount: number): number {
+    if (unanchoredCount <= 0) return 0;
+    const SUPPORT_EPS = 0.45;
+    const MAX_COMP = this.supportQueue.length;
+
+    let seedTok = ++this.supportSeedToken;
+    if (seedTok >= 0x7ffffff0) {
+      this.supportSeedStamp.fill(0);
+      this.supportSeedToken = 1;
+      seedTok = 1;
+    }
+
+    // 1. Gather unique still-anchored BF_DESTRUCTIBLE neighbors of every newly unanchored brick
+    let seedCount = 0;
+    const seeds = this.supportSeeds;
+    for (let u = 0; u < unanchoredCount; u++) {
+      const bi = unanchoredList[u];
+      const bx = this.bPosX[bi];
+      const by = this.bPosY[bi];
+      const bz = this.bPosZ[bi];
+      const bhx = this.brickWorldHalfX(bi) + SUPPORT_EPS;
+      const bhy = this.bHalfY[bi] + SUPPORT_EPS;
+      const bhz = this.brickWorldHalfZ(bi) + SUPPORT_EPS;
+      const cnt = this.querySpatialAABB(bx - bhx, by - bhy, bz - bhz, bx + bhx, by + bhy, bz + bhz);
+      for (let q = 0; q < cnt; q++) {
+        const nb = this.queryOut[q];
+        if (!this.bActive[nb]) continue;
+        const nfl = this.bFlags[nb];
+        if (!(nfl & BF_SOLID) || !(nfl & BF_DESTRUCTIBLE) || (nfl & BF_DYNAMIC)) continue;
+        if (this.supportSeedStamp[nb] === seedTok) continue;
+        if (
+          Math.abs(this.bPosX[nb] - bx) > bhx + this.brickWorldHalfX(nb) ||
+          Math.abs(this.bPosY[nb] - by) > bhy + this.bHalfY[nb] ||
+          Math.abs(this.bPosZ[nb] - bz) > bhz + this.brickWorldHalfZ(nb)
+        ) continue;
+        this.supportSeedStamp[nb] = seedTok;
+        if (seedCount < seeds.length) {
+          seeds[seedCount++] = nb;
+        }
+      }
+    }
+
+    if (seedCount === 0) return 0;
+
+    // 2. For each unverified seed, BFS over anchored solid bricks to check foundation reachability
+    let collapsed = 0;
+    const queue = this.supportQueue;
+    let checkedTok = ++this.supportSeedToken;
+    if (checkedTok >= 0x7ffffff0) {
+      this.supportSeedStamp.fill(0);
+      this.supportSeedToken = 1;
+      checkedTok = 1;
+    }
+
+    for (let s = 0; s < seedCount; s++) {
+      const start = seeds[s];
+      if (!this.bActive[start]) continue;
+      const sfl = this.bFlags[start];
+      if (!(sfl & BF_DESTRUCTIBLE) || (sfl & BF_DYNAMIC)) continue;
+      if (this.supportSeedStamp[start] === checkedTok) continue;
+
+      let compTok = ++this.supportToken;
+      if (compTok >= 0x7ffffff0) {
+        this.supportStamp.fill(0);
+        this.supportToken = 1;
+        compTok = 1;
+      }
+
+      let qHead = 0;
+      let qTail = 0;
+      queue[qTail++] = start;
+      this.supportStamp[start] = compTok;
+      let supported = false;
+
+      while (qHead < qTail && !supported) {
+        const cur = queue[qHead++];
+        const cx = this.bPosX[cur];
+        const cy = this.bPosY[cur];
+        const cz = this.bPosZ[cur];
+        const chx = this.brickWorldHalfX(cur) + SUPPORT_EPS;
+        const chy = this.bHalfY[cur] + SUPPORT_EPS;
+        const chz = this.brickWorldHalfZ(cur) + SUPPORT_EPS;
+        const cnt = this.querySpatialAABB(cx - chx, cy - chy, cz - chz, cx + chx, cy + chy, cz + chz);
+        for (let q = 0; q < cnt; q++) {
+          const nb = this.queryOut[q];
+          if (nb === cur || !this.bActive[nb]) continue;
+          const nfl = this.bFlags[nb];
+          if (!(nfl & BF_SOLID) || (nfl & BF_DYNAMIC)) continue;
+          if (
+            Math.abs(this.bPosX[nb] - cx) > chx + this.brickWorldHalfX(nb) ||
+            Math.abs(this.bPosY[nb] - cy) > chy + this.bHalfY[nb] ||
+            Math.abs(this.bPosZ[nb] - cz) > chz + this.brickWorldHalfZ(nb)
+          ) continue;
+          // Any indestructible anchored solid brick grounds the entire component
+          if (!(nfl & BF_DESTRUCTIBLE)) {
+            supported = true;
+            break;
+          }
+          if (this.supportStamp[nb] !== compTok) {
+            this.supportStamp[nb] = compTok;
+            if (qTail >= MAX_COMP) {
+              // Huge mega-structure safety cap: treat as supported to bound CPU time
+              supported = true;
+              break;
+            }
+            queue[qTail++] = nb;
+          }
+        }
+      }
+
+      if (supported) {
+        for (let k = 0; k < qTail; k++) {
+          this.supportSeedStamp[queue[k]] = checkedTok;
+        }
+      } else {
+        for (let k = 0; k < qTail; k++) {
+          const b = queue[k];
+          this.supportSeedStamp[b] = checkedTok;
+          this.breakJointsForBrick(b);
+          this.setBrickAnchored(b, false);
+          collapsed++;
+        }
+      }
+    }
+
+    return collapsed;
+  }
+
   public triggerExplosion(
     ex: number, ey: number, ez: number,
     radius: number,
@@ -2219,9 +2374,6 @@ export class WorldState {
     const r2 = radius * radius;
     this.cameraTrauma = Math.min(1.0, this.cameraTrauma + 0.45);
     cb?.onSfx?.(SFX_EXPLOSION, ex, ey, ez);
-    if (this.physicsBackend?.isReady()) {
-      this.physicsBackend.applyExplosion(this, ex, ey, ez, radius, 650, cb);
-    }
 
     // Bright orange/yellow classic explosion burst particles
     for (let i = 0; i < 24; i++) {
@@ -2239,46 +2391,82 @@ export class WorldState {
       );
     }
 
-    // Blast destructible bricks loose into rigid-body debris (spatial-hash accelerated)
+    // Blast destructible bricks: unanchor BF_DESTRUCTIBLE into real Rapier3D dynamic bodies;
+    // keep BF_SPLEEF-only tiles using quick disappearing debris.
     const pad = radius + 6.0;
     const hitCount = this.querySpatialAABB(ex - pad, ey - pad, ez - pad, ex + pad, ey + pad, ez + pad);
+    const rapierReady = !!this.physicsBackend?.isReady();
+    let unanchoredCount = 0;
     for (let q = 0; q < hitCount; q++) {
       const i = this.queryOut[q];
       if (!this.bActive[i]) continue;
       const flags = this.bFlags[i];
       if (!(flags & (BF_DESTRUCTIBLE | BF_SPLEEF))) continue;
-      const dx = this.bPosX[i] - ex;
-      const dy = this.bPosY[i] - ey;
-      const dz = this.bPosZ[i] - ez;
-      const d2 = dx * dx + dy * dy + dz * dz;
+      const bx = this.bPosX[i];
+      const by = this.bPosY[i];
+      const bz = this.bPosZ[i];
       const whx = this.brickWorldHalfX(i);
+      const why = this.bHalfY[i];
       const whz = this.brickWorldHalfZ(i);
-      const reach = radius + Math.max(whx, this.bHalfY[i], whz);
-      if (d2 <= reach * reach) {
-        this.setBrickActive(i, 0);
-        cb?.onBrickDestroyed?.(i, owner);
-        detached++;
-        const dist = Math.sqrt(d2) || 0.5;
-        const imp = (1 - Math.min(1, dist / (reach + 1))) * 32 + 9;
-        this.spawnDebris(
-          this.bPosX[i], this.bPosY[i], this.bPosZ[i],
-          (dx / dist) * imp + (this.rand() - 0.5) * 6,
-          Math.max(5, (dy / dist) * imp + 12),
-          (dz / dist) * imp + (this.rand() - 0.5) * 6,
-          whx, this.bHalfY[i], whz,
-          this.bColR[i], this.bColG[i], this.bColB[i],
-          this.bMat[i], 8.0
-        );
-        // Check Doomspire team spawn destruction!
-        if (flags & BF_TEAM_SPAWN) {
-          const tm = this.bParam[i];
-          if (tm >= 0 && tm < 4 && this.teamSpawnAlive[tm]) {
-            this.teamSpawnAlive[tm] = 0;
-            const teamNames = ['Red', 'Blue', 'Yellow', 'Green'];
-            cb?.onAnnouncement?.(`${teamNames[tm]} Tower Spawn Destroyed!`);
+      const nearX = clamp(ex, bx - whx, bx + whx);
+      const nearY = clamp(ey, by - why, by + why);
+      const nearZ = clamp(ez, bz - whz, bz + whz);
+      const ndx = ex - nearX;
+      const ndy = ey - nearY;
+      const ndz = ez - nearZ;
+      if (ndx * ndx + ndy * ndy + ndz * ndz <= r2) {
+        const dx = bx - ex;
+        const dy = by - ey;
+        const dz = bz - ez;
+        const d2 = dx * dx + dy * dy + dz * dz;
+        const reach = radius + Math.max(whx, why, whz);
+        // Spleef-only tiles or environments without Rapier3D WASM fall back to lightweight debris
+        if (((flags & BF_SPLEEF) && !(flags & BF_DESTRUCTIBLE)) || !rapierReady) {
+          this.setBrickActive(i, 0);
+          cb?.onBrickDestroyed?.(i, owner);
+          detached++;
+          const dist = Math.sqrt(d2) || 0.5;
+          const imp = (1 - Math.min(1, dist / (reach + 1))) * 32 + 9;
+          this.spawnDebris(
+            this.bPosX[i], this.bPosY[i], this.bPosZ[i],
+            (dx / dist) * imp + (this.rand() - 0.5) * 6,
+            Math.max(5, (dy / dist) * imp + 12),
+            (dz / dist) * imp + (this.rand() - 0.5) * 6,
+            whx, this.bHalfY[i], whz,
+            this.bColR[i], this.bColG[i], this.bColB[i],
+            this.bMat[i], 8.0
+          );
+          if (flags & BF_TEAM_SPAWN) {
+            this.markTeamSpawnDestroyed(i, cb);
+          }
+          continue;
+        }
+        // Real-physics unanchoring for BF_DESTRUCTIBLE bricks (never vanish into fake 8s debris)
+        if (!(flags & BF_DYNAMIC)) {
+          this.breakJointsForBrick(i);
+          this.setBrickAnchored(i, false);
+          cb?.onBrickDestroyed?.(i, owner);
+          detached++;
+          if (unanchoredCount < this.explodedUnanchored.length) {
+            this.explodedUnanchored[unanchoredCount++] = i;
           }
         }
+        // Direct blast on a team spawn destroys it even if it was already unanchored by collapse
+        if (flags & BF_TEAM_SPAWN) {
+          this.markTeamSpawnDestroyed(i, cb);
+        }
       }
+    }
+
+    // Structural-support collapse: unanchor any disconnected upper floors/islands
+    if (unanchoredCount > 0) {
+      detached += this.collapseUnsupportedBricks(this.explodedUnanchored, unanchoredCount);
+    }
+
+    // Ensure Rapier3D world is synced with newly unanchored bodies, then apply radial blast impulse & torque
+    if (rapierReady && this.physicsBackend) {
+      this.physicsBackend.ensureSynced?.(this);
+      this.physicsBackend.applyExplosion(this, ex, ey, ez, radius, 650, cb);
     }
 
     // Blast nearby NPCs
@@ -3274,6 +3462,8 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
         world.pVelY[i] = 0;
         world.pGrounded[i] = 1;
         stoodBrick = b;
+        landedThisTick = true;
+        if (world.bFlags[b] & BF_BOUNCE) landedBounce = true;
       } else if (wny < -0.5 && world.pVelY[i] > 0) {
         world.pVelY[i] = 0;
       }
@@ -3717,6 +3907,44 @@ function moveNpc(world: WorldState, n: number, dt: number): boolean {
   return blocked;
 }
 
+const NPC_COS45 = 0.70710678;
+const NPC_SIN45 = 0.70710678;
+
+/** Zero-allocation safety check for NPC step probes: detects cliff drops (>8 studs), BF_KILL bricks, and crumbling tiles. */
+function isNpcStepSafe(world: WorldState, x: number, y: number, z: number): boolean {
+  const count = world.querySpatialAABB(x - 0.7, y - 8.0, z - 0.7, x + 0.7, y + 2.5, z + 0.7);
+  let hasSafeFloor = false;
+  let highestFloorTop = -1e9;
+  let highestKillTop = -1e9;
+  for (let c = 0; c < count; c++) {
+    const b = world.queryOut[c];
+    if (!world.bActive[b]) continue;
+    const fl = world.bFlags[b];
+    const hx = world.brickWorldHalfX(b);
+    const hz = world.brickWorldHalfZ(b);
+    const dxB = Math.abs(x - world.bPosX[b]);
+    const dzB = Math.abs(z - world.bPosZ[b]);
+    const top = world.bPosY[b] + world.bHalfY[b];
+    const bot = world.bPosY[b] - world.bHalfY[b];
+    if (fl & BF_KILL) {
+      if (dxB <= hx + 0.75 && dzB <= hz + 0.75 && top >= y - 8.0 && bot <= y + 2.5 && top > highestKillTop) {
+        highestKillTop = top;
+      }
+      continue;
+    }
+    if (dxB > hx + 0.15 || dzB > hz + 0.15) continue;
+    if (!(fl & BF_SOLID)) continue;
+    if ((fl & (BF_SPLEEF | BF_VANISHING)) && world.bTimer[b] > 0) continue;
+    if (top <= y + 2.0 && top >= y - 8.0) {
+      hasSafeFloor = true;
+      if (top > highestFloorTop) highestFloorTop = top;
+    }
+  }
+  if (!hasSafeFloor) return false;
+  if (highestKillTop >= highestFloorTop - 0.5) return false;
+  return true;
+}
+
 export function stepNpcs(world: WorldState, dt: number, cb?: SimCallbacks, isClient = false): void {
   const canHurtPlayers = world.mode !== MODE_HUB || world.standalonePlace;
   for (let n = 0; n < world.npcCount; n++) {
@@ -3738,7 +3966,7 @@ export function stepNpcs(world: WorldState, dt: number, cb?: SimCallbacks, isCli
     if (world.nCooldown[n] > 0) world.nCooldown[n] = Math.max(0, world.nCooldown[n] - dt);
     world.nRetarget[n] -= dt;
 
-    const px = world.nPosX[n], pz = world.nPosZ[n];
+    const px = world.nPosX[n], py = world.nPosY[n], pz = world.nPosZ[n];
     const mode = world.nMode[n];
     let target = -1;
     let bestD2 = (mode === NPC_ENEMY ? NPC_AGGRO_RANGE : 12) ** 2;
@@ -3747,7 +3975,7 @@ export function stepNpcs(world: WorldState, dt: number, cb?: SimCallbacks, isCli
         if (!world.pConnected[j] || !world.pAlive[j] || world.pEliminated[j]) continue;
         const ddx = world.pPosX[j] - px, ddz = world.pPosZ[j] - pz;
         const d2 = ddx * ddx + ddz * ddz;
-        if (d2 < bestD2 && Math.abs(world.pPosY[j] - world.nPosY[n]) < 24) { bestD2 = d2; target = j; }
+        if (d2 < bestD2 && Math.abs(world.pPosY[j] - py) < 24) { bestD2 = d2; target = j; }
       }
     }
 
@@ -3759,12 +3987,12 @@ export function stepNpcs(world: WorldState, dt: number, cb?: SimCallbacks, isCli
       if (mode === NPC_ENEMY) {
         if (d > NPC_ATTACK_RANGE * 0.8) { wantX = ddx / d; wantZ = ddz / d; }
         if (
-          d <= NPC_ATTACK_RANGE && world.nCooldown[n] <= 0 && Math.abs(world.pPosY[target] - world.nPosY[n]) < 4 &&
-          !world.raycastBricks(px, world.nPosY[n] + 2.4, pz, ddx / d, 0, ddz / d, d, false)
+          d <= NPC_ATTACK_RANGE && world.nCooldown[n] <= 0 && Math.abs(world.pPosY[target] - py) < 4 &&
+          world.raycastBrickHit(px, py + 2.4, pz, ddx / d, 0, ddz / d, d, false) < 0
         ) {
           world.nSwing[n] = 0.28;
           world.nCooldown[n] = 0.9;
-          cb?.onSfx?.(SFX_SLASH, px, world.nPosY[n] + 2.5, pz);
+          cb?.onSfx?.(SFX_SLASH, px, py + 2.5, pz);
           world.pHitFlash[target] = 0.18;
           world.pVelX[target] += (ddx / d) * 11;
           world.pVelY[target] += 6;
@@ -3791,6 +4019,54 @@ export function stepNpcs(world: WorldState, dt: number, cb?: SimCallbacks, isCli
       if (gd > 1.0) { wantX = gx / gd; wantZ = gz / gd; world.nYaw[n] = Math.atan2(gx, gz); }
     }
 
+    // Hazard, cliff-edge, and tall-wall lateral steering probe (~1.8 studs ahead, zero allocations)
+    if (wantX !== 0 || wantZ !== 0) {
+      const probeDist = 1.8;
+      const fwdSafe = isNpcStepSafe(world, px + wantX * probeDist, py, pz + wantZ * probeDist);
+      const fwdWall = world.raycastBrickHit(px, py + 1.4, pz, wantX, 0, wantZ, probeDist, false);
+      const tallWall = fwdWall >= 0 && (
+        (world.bFlags[fwdWall] & BF_KILL) !== 0 ||
+        world.raycastBrickHit(px, py + 4.2, pz, wantX, 0, wantZ, 2.2, false) >= 0
+      );
+      if (!fwdSafe || tallWall) {
+        const preferRight = (n & 1) !== 0;
+        let steered = false;
+        for (let pass = 0; pass < 4; pass++) {
+          const right = preferRight ? (pass & 1) === 0 : (pass & 1) !== 0;
+          const wide = pass >= 2;
+          let cx: number;
+          let cz: number;
+          if (wide) {
+            cx = right ? wantZ : -wantZ;
+            cz = right ? -wantX : wantX;
+          } else if (right) {
+            cx = wantX * NPC_COS45 + wantZ * NPC_SIN45;
+            cz = -wantX * NPC_SIN45 + wantZ * NPC_COS45;
+          } else {
+            cx = wantX * NPC_COS45 - wantZ * NPC_SIN45;
+            cz = wantX * NPC_SIN45 + wantZ * NPC_COS45;
+          }
+          if (
+            world.raycastBrickHit(px, py + 1.4, pz, cx, 0, cz, probeDist, false) < 0 &&
+            isNpcStepSafe(world, px + cx * probeDist, py, pz + cz * probeDist)
+          ) {
+            wantX = cx;
+            wantZ = cz;
+            world.nYaw[n] = Math.atan2(wantX, wantZ);
+            steered = true;
+            break;
+          }
+        }
+        if (!steered) {
+          wantX = 0;
+          wantZ = 0;
+          world.nVelX[n] *= 0.25;
+          world.nVelZ[n] *= 0.25;
+          if (target < 0) world.nRetarget[n] = 0;
+        }
+      }
+    }
+
     const speed = mode === NPC_PATROL ? world.nSpeed[n] * 0.55 : world.nSpeed[n];
     const blend = Math.min(1, dt * (world.nGrounded[n] ? 18 : 6));
     world.nVelX[n] += (wantX * speed - world.nVelX[n]) * blend;
@@ -3798,8 +4074,32 @@ export function stepNpcs(world: WorldState, dt: number, cb?: SimCallbacks, isCli
     world.nVelY[n] = Math.max(-80, world.nVelY[n] - world.gravity * dt);
     const blocked = moveNpc(world, n, dt);
     if (blocked && world.nGrounded[n] && (wantX !== 0 || wantZ !== 0)) {
-      world.nVelY[n] = JUMP_VEL;
-      world.nGrounded[n] = 0;
+      const nx = world.nPosX[n], ny = world.nPosY[n], nz = world.nPosZ[n];
+      const climbable =
+        world.raycastBrickHit(nx, ny + 4.2, nz, wantX, 0, wantZ, 2.2, false) < 0 &&
+        isNpcStepSafe(world, nx + wantX * 2.2, ny + 2.0, nz + wantZ * 2.2);
+      if (climbable) {
+        world.nVelY[n] = JUMP_VEL;
+        world.nGrounded[n] = 0;
+      } else {
+        // Wall-slide lateral nudge when blocked by a non-climbable wall
+        const sign = (n & 1) ? 1 : -1;
+        const sx1 = -wantZ * sign, sz1 = wantX * sign;
+        const sx2 = -sx1, sz2 = -sz1;
+        if (
+          world.raycastBrickHit(nx, ny + 1.4, nz, sx1, 0, sz1, 1.8, false) < 0 &&
+          isNpcStepSafe(world, nx + sx1 * 1.8, ny, nz + sz1 * 1.8)
+        ) {
+          world.nVelX[n] = sx1 * speed;
+          world.nVelZ[n] = sz1 * speed;
+        } else if (
+          world.raycastBrickHit(nx, ny + 1.4, nz, sx2, 0, sz2, 1.8, false) < 0 &&
+          isNpcStepSafe(world, nx + sx2 * 1.8, ny, nz + sz2 * 1.8)
+        ) {
+          world.nVelX[n] = sx2 * speed;
+          world.nVelZ[n] = sz2 * speed;
+        }
+      }
     }
     world.nAnimPhase[n] += Math.hypot(world.nVelX[n], world.nVelZ[n]) * dt * 0.55;
     if (world.nPosY[n] < world.killPlaneY) {

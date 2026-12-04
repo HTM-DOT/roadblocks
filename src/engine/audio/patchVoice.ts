@@ -12,7 +12,7 @@ import {
 export interface VoiceResources {
   noise: AudioBuffer;
   reverbIn: AudioNode | null;
-  waves: Map<string, PeriodicWave>;
+  waves: Map<number, PeriodicWave>;
   shapers: Map<number, Float32Array>;
 }
 
@@ -25,10 +25,27 @@ export interface ScheduleOpts {
 }
 
 export const MAX_OSCILLATORS_PER_VOICE = 48;
+export const MAX_WAVE_CACHE = 128;
 
 const SILENT = 0.0001;
 const roll: VariationRoll = { pitchMul: 1, gainMul: 1, timeOffset: 0 };
 let voiceOscCount = 0;
+
+/** Zero-allocation FNV-1a 32-bit hash for single-cycle waveform sample arrays. */
+function hashWaveSamples(samples: readonly number[]): number {
+  let h = 0x811c9dc5;
+  const len = samples.length;
+  h ^= len;
+  h = Math.imul(h, 0x01000193);
+  for (let i = 0; i < len; i++) {
+    const q = Math.round((samples[i] || 0) * 32767) | 0;
+    h ^= q & 0xff;
+    h = Math.imul(h, 0x01000193);
+    h ^= (q >>> 8) & 0xff;
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
 
 /** Converts a drawn single-cycle waveform into a bandlimited PeriodicWave via DFT. */
 export function createPeriodicWaveFromSamples(ctx: BaseAudioContext, samples: number[]): PeriodicWave {
@@ -148,9 +165,16 @@ function scheduleLayer(
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
     if (Array.isArray(layer.wave)) {
-      const key = layer.wave.join(',');
+      const key = hashWaveSamples(layer.wave);
       let w = res.waves.get(key);
-      if (!w) { w = createPeriodicWaveFromSamples(ctx, layer.wave); res.waves.set(key, w); }
+      if (!w) {
+        w = createPeriodicWaveFromSamples(ctx, layer.wave);
+        if (res.waves.size >= MAX_WAVE_CACHE) {
+          const oldest = res.waves.keys().next().value;
+          if (oldest !== undefined) res.waves.delete(oldest);
+        }
+        res.waves.set(key, w);
+      }
       osc.setPeriodicWave(w);
     } else {
       osc.type = layer.wave === 'saw' ? 'sawtooth' : layer.wave;

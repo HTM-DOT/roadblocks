@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BlockScriptRuntime } from './scriptRuntime';
-import { makeBlock } from '../studio/blockScript';
-import { WorldState } from './physics';
+import { BLOCK_SPECS, makeBlock } from '../studio/blockScript';
+import { BF_SOLID, BF_TEAM_SPAWN, MAT_STUDDED, WorldState } from './physics';
 import { GUI_ALL, type GuiOp } from './gui';
 
 function makeRuntime() {
@@ -460,4 +460,237 @@ test('ctrl_broadcast budget resets every tick so >16 broadcasts across multiple 
     rt.tick(w, 1 / 30);
   }
   assert.equal(hits, 20, 'broadcastsThisTick must clear every tick');
+});
+
+// --- Wave 4 Track 4B TDD tests ---
+
+test('#49: @this per-instance brick targeting hides only the touched/clicked brick and s_this_brick_idx reports th.brickIdx', () => {
+  const tagOps: Array<{ op: number; tag: string }> = [];
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: () => {},
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: () => {},
+    onTagOp: (op, tag) => { tagOps.push({ op, tag }); },
+  });
+  const world = new WorldState();
+  const c1 = world.addBrick(0, 2, 0, 2, 2, 2, 1, 1, 0);
+  const c2 = world.addBrick(6, 2, 0, 2, 2, 2, 1, 1, 0);
+  const c3 = world.addBrick(12, 2, 0, 2, 2, 2, 1, 1, 0);
+  world.setBrickTag(c1, 'coin');
+  world.setBrickTag(c2, 'coin');
+  world.setBrickTag(c3, 'coin');
+
+  assert.ok(BLOCK_SPECS.some((s) => s.op === 's_this_brick_idx'), 'BLOCK_SPECS missing s_this_brick_idx');
+
+  rt.loadScripts([{
+    id: 'this-target', name: 'thisTarget', enabled: true, runContext: 'server',
+    stacks: [
+      [
+        makeBlock('ev_brick_touched', { tag: 'coin' }),
+        makeBlock('var_set', { name: 'touchedIdx' }, { val: makeBlock('s_this_brick_idx') }),
+        makeBlock('w_set_active', { tag: '@this', val: 'False' }),
+      ],
+      [
+        makeBlock('ev_brick_clicked', { tag: 'coin' }),
+        makeBlock('var_set', { name: 'clickedIdx' }, { val: makeBlock('s_this_brick_idx') }),
+        makeBlock('w_set_active', { tag: '', val: 'False' }),
+      ],
+    ],
+  }], 'server');
+
+  // Touch c1: only c1 becomes inactive; c2 and c3 remain active
+  rt.triggerBrickTouched(world, 0, c1);
+  rt.tick(world, 1 / 30);
+  assert.equal(rt.getGlobalVar('touchedIdx'), c1);
+  assert.equal(world.bActive[c1], 0);
+  assert.equal(world.bActive[c2], 1);
+  assert.equal(world.bActive[c3], 1);
+  assert.equal(tagOps.length, 0, '@this must not emit tag-wide onTagOp');
+
+  // Click c2 with empty tag fallback: only c2 becomes inactive; c3 remains active
+  rt.triggerBrickClicked(world, 0, c2);
+  rt.tick(world, 1 / 30);
+  assert.equal(rt.getGlobalVar('clickedIdx'), c2);
+  assert.equal(world.bActive[c2], 0);
+  assert.equal(world.bActive[c3], 1);
+});
+
+test('#49: ScriptRuntime.tick executes threads in deterministic FIFO order', () => {
+  const { rt } = makeRuntime();
+  const world = new WorldState();
+  rt.loadScripts([{
+    id: 'fifo', name: 'fifo', enabled: true, runContext: 'server',
+    stacks: [
+      [
+        makeBlock('ev_game_start'),
+        makeBlock('var_set', { name: 'order' }, {
+          val: makeBlock('op_join', { b: '1,' }, { a: makeBlock('var_get', { name: 'order' }) }),
+        }),
+      ],
+      [
+        makeBlock('ev_game_start'),
+        makeBlock('var_set', { name: 'order' }, {
+          val: makeBlock('op_join', { b: '2,' }, { a: makeBlock('var_get', { name: 'order' }) }),
+        }),
+      ],
+      [
+        makeBlock('ev_game_start'),
+        makeBlock('var_set', { name: 'order' }, {
+          val: makeBlock('op_join', { b: '3,' }, { a: makeBlock('var_get', { name: 'order' }) }),
+        }),
+      ],
+    ],
+  }], 'server');
+  rt.hydrateGlobalVars({ order: '' });
+  rt.triggerGameStart();
+  rt.tick(world, 1 / 30);
+  assert.equal(rt.getGlobalVar('order'), '1,2,3,');
+});
+
+test('#49: ctrl_break and ctrl_continue work inside ctrl_repeat and ctrl_for_players loops', () => {
+  const { rt } = makeRuntime();
+  const world = new WorldState();
+  world.pConnected[0] = 1;
+  world.pConnected[1] = 1;
+  world.pConnected[2] = 1;
+
+  assert.ok(BLOCK_SPECS.some((s) => s.op === 'ctrl_break'), 'BLOCK_SPECS missing ctrl_break');
+  assert.ok(BLOCK_SPECS.some((s) => s.op === 'ctrl_continue'), 'BLOCK_SPECS missing ctrl_continue');
+
+  rt.loadScripts([{
+    id: 'loop-ctrl', name: 'loopCtrl', enabled: true, runContext: 'server',
+    stacks: [[
+      makeBlock('ev_game_start'),
+      makeBlock('var_set', { name: 'i', val: 0 }),
+      makeBlock('var_set', { name: 'sum', val: 0 }),
+      makeBlock('ctrl_repeat', { times: 6 }, {}, [
+        makeBlock('var_change', { name: 'i', by: 1 }),
+        makeBlock('ctrl_if', {}, { cond: makeBlock('op_cmp', { fn: '=', b: 2 }, { a: makeBlock('var_get', { name: 'i' }) }) }, [
+          makeBlock('ctrl_continue'),
+        ]),
+        makeBlock('var_change', { name: 'sum' }, { by: makeBlock('var_get', { name: 'i' }) }),
+        makeBlock('ctrl_if', {}, { cond: makeBlock('op_cmp', { fn: '=', b: 4 }, { a: makeBlock('var_get', { name: 'i' }) }) }, [
+          makeBlock('ctrl_break'),
+        ]),
+      ]),
+      makeBlock('var_set', { name: 'afterRepeat', val: 1 }),
+      makeBlock('var_set', { name: 'pVisited', val: 0 }),
+      makeBlock('ctrl_for_players', {}, {}, [
+        makeBlock('var_change', { name: 'pVisited', by: 1 }),
+        makeBlock('ctrl_if', {}, { cond: makeBlock('op_cmp', { fn: '=', b: 2 }, { a: makeBlock('var_get', { name: 'pVisited' }) }) }, [
+          makeBlock('ctrl_break'),
+        ]),
+      ]),
+      makeBlock('var_set', { name: 'afterPlayers', val: 1 }),
+    ]],
+  }], 'server');
+
+  rt.triggerGameStart();
+  rt.tick(world, 1 / 30);
+  // Iterations: 1 (sum=1), 2 (skipped via continue), 3 (sum=4), 4 (sum=8, then break)
+  assert.equal(rt.getGlobalVar('i'), 4);
+  assert.equal(rt.getGlobalVar('sum'), 8);
+  assert.equal(rt.getGlobalVar('afterRepeat'), 1);
+  assert.equal(rt.getGlobalVar('pVisited'), 2);
+  assert.equal(rt.getGlobalVar('afterPlayers'), 1);
+});
+
+test('#32: s_team_spawn_alive uses cached team-spawn list and invalidates on brickCount or roundId change', () => {
+  const { rt } = makeRuntime();
+  const world = new WorldState();
+  // Add non-spawn filler bricks
+  for (let i = 0; i < 10; i++) {
+    world.addBrick(i * 4, 0, 0, 2, 2, 2, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  }
+  const redSpawn = world.addBrick(0, 2, 0, 4, 1, 4, 1, 0, 0, MAT_STUDDED, BF_SOLID | BF_TEAM_SPAWN);
+  world.bParam[redSpawn] = 0; // Red
+
+  rt.loadScripts([{
+    id: 'spawn-check', name: 'spawnCheck', enabled: true, runContext: 'server',
+    stacks: [[
+      makeBlock('ev_game_start'),
+      makeBlock('var_set', { name: 'redAlive' }, { val: makeBlock('s_team_spawn_alive', { team: 'Red' }) }),
+      makeBlock('var_set', { name: 'blueAlive' }, { val: makeBlock('s_team_spawn_alive', { team: 'Blue' }) }),
+    ]],
+  }], 'server');
+
+  // Initial check: Red alive, Blue not alive
+  rt.triggerGameStart();
+  rt.tick(world, 1 / 30);
+  assert.equal(rt.getGlobalVar('redAlive'), 1);
+  assert.equal(rt.getGlobalVar('blueAlive'), 0);
+
+  // Deactivate Red spawn: Red becomes false
+  world.setBrickActive(redSpawn, 0);
+  rt.triggerGameStart();
+  rt.tick(world, 1 / 30);
+  assert.equal(rt.getGlobalVar('redAlive'), 0);
+
+  // Add Blue spawn (brickCount changes -> cache invalidated): Blue becomes true
+  const blueSpawn = world.addBrick(20, 2, 0, 4, 1, 4, 0, 0, 1, MAT_STUDDED, BF_SOLID | BF_TEAM_SPAWN);
+  world.bParam[blueSpawn] = 1; // Blue
+  rt.triggerGameStart();
+  rt.tick(world, 1 / 30);
+  assert.equal(rt.getGlobalVar('blueAlive'), 1);
+
+  // Convert brick 0 into a Red spawn and bump roundId (same brickCount -> cache invalidated via roundId)
+  world.bFlags[0] |= BF_TEAM_SPAWN;
+  world.bParam[0] = 0;
+  world.roundId++;
+  rt.triggerGameStart();
+  rt.tick(world, 1 / 30);
+  assert.equal(rt.getGlobalVar('redAlive'), 1);
+});
+
+test('#49: ev_every_sec clamps catch-up after large dt spike without runaway bursts while preserving phase', () => {
+  const { rt } = makeRuntime();
+  const world = new WorldState();
+  rt.loadScripts([{
+    id: 'timer-drift', name: 'timerDrift', enabled: true, runContext: 'server',
+    stacks: [[
+      makeBlock('ev_every_sec', { sec: 1 }),
+      makeBlock('var_change', { name: 'ticks', by: 1 }),
+    ]],
+  }], 'server');
+
+  // Huge 5.3s spike: fires once and keeps 0.3s phase remainder (no 5-tick runaway burst)
+  rt.tick(world, 5.3);
+  assert.equal(rt.getGlobalVar('ticks'), 1);
+
+  // Next 0.5s -> 0.8s accumulated, should NOT fire yet
+  rt.tick(world, 0.5);
+  assert.equal(rt.getGlobalVar('ticks'), 1);
+
+  // Next 0.25s -> 1.05s accumulated, fires 2nd time
+  rt.tick(world, 0.25);
+  assert.equal(rt.getGlobalVar('ticks'), 2);
+});
+
+test('Wave 4 #49 regression: w_move_bricks with @this does not pollute onBrickMove tag state', () => {
+  const world = new WorldState();
+  const b0 = world.addBrick(0, 2, 0, 2, 2, 2, 1, 0, 0, MAT_STUDDED, BF_SOLID);
+  world.setBrickTag(b0, 'platform');
+  const movedTags: string[] = [];
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: () => {},
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: () => {},
+    onBrickMove: (tag: string) => movedTags.push(tag),
+  });
+  rt.loadScripts([{
+    id: 's-move-this',
+    name: 'MoveThis',
+    enabled: true,
+    runContext: 'server',
+    stacks: [[
+      makeBlock('ev_brick_clicked', { tag: 'platform' }),
+      makeBlock('w_move_bricks', { tag: '@this', dx: 0, dy: 5, dz: 0 }),
+    ]],
+  }], 'server');
+  rt.triggerBrickClicked(world, 0, b0);
+  rt.tick(world, 1 / 30);
+  assert.equal(world.bPosY[b0], 7);
+  assert.deepEqual(movedTags, []);
 });

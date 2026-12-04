@@ -918,3 +918,53 @@ test('Wave 2 #47: P2P host stamps each peer own peer.lastSeq as ackSeq in snapsh
   assert.equal(ackA, 17, `Peer A must receive its own ackSeq=17 (got ${ackA})`);
   assert.equal(ackB, 42, `Peer B must receive its own ackSeq=42 (got ${ackB})`);
 });
+
+test('Wave 4 #51 regression: GUI move op round-trips through encodeGuiOpPacket/decodeGuiOpPacket', () => {
+  const op = { t: 'move' as const, n: 'HudBox', x: 15, y: 25, w: 40, h: 12 };
+  const decoded = decodeGuiOpPacket(encodeGuiOpPacket(op));
+  assert.deepEqual(decoded, op);
+});
+
+test('Real-Physics Explosions: unanchoring BF_DESTRUCTIBLE bricks replicates BF_DYNAMIC flags, position, and quaternion cleanly to clients', async () => {
+  const { initRapierPhysics, RapierPhysicsBackend } = await import('./physicsBackend');
+  await initRapierPhysics();
+  const host = new WorldState();
+  const client = new WorldState();
+  const backend = new RapierPhysicsBackend();
+  host.physicsBackend = backend;
+  loadMap(host, MODE_DOOMSPIRE);
+  loadMap(client, MODE_DOOMSPIRE);
+
+  // Find a destructible wall brick on Red tower floor 0
+  let wallIdx = -1;
+  for (let i = 0; i < host.brickCount; i++) {
+    if (host.bActive[i] && (host.bFlags[i] & BF_SOLID) && !(host.bFlags[i] & BF_DYNAMIC) && host.bPosZ[i] < -20 && host.bPosY[i] > 1 && host.bPosY[i] < 6) {
+      wallIdx = i;
+      break;
+    }
+  }
+  assert.ok(wallIdx >= 0);
+
+  host.triggerExplosion(host.bPosX[wallIdx], host.bPosY[wallIdx], host.bPosZ[wallIdx], 8, 0);
+  assert.equal(host.bActive[wallIdx], 1);
+  assert.ok((host.bFlags[wallIdx] & BF_DYNAMIC) !== 0);
+
+  // Step real Rapier3D physics so the brick moves & rotates naturally
+  for (let t = 0; t < 10; t++) stepWorld(host, 1 / 30);
+
+  const pkt = encodeSnapshotPacket(host, 1);
+  const dynSeen = new Set<number>();
+  applySnapshotPacket(
+    new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength),
+    client,
+    1,
+    undefined, false, false, null, undefined, undefined,
+    (idx) => dynSeen.add(idx)
+  );
+
+  assert.equal(client.bActive[wallIdx], 1, 'Client brick must remain active');
+  assert.ok((client.bFlags[wallIdx] & BF_DYNAMIC) !== 0, 'Client brick must receive BF_DYNAMIC flag');
+  assert.ok(dynSeen.has(wallIdx), 'Client DynamicBodyInterpolator callback must receive unanchored brick');
+  assert.ok(Math.abs(client.bPosY[wallIdx] - host.bPosY[wallIdx]) < 0.08, 'Client dynamic Y must match host');
+  backend.dispose();
+});
