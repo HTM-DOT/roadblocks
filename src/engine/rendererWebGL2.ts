@@ -152,6 +152,138 @@ vec4 evalClassicFace(vec3 lp, float style) {
     return vec4(rgb, a);
   }
 
+  if (st == 11) {
+    // Poker Face: smoothstep half-lidded horizontal eyes, straight steady brows, calm mouth with subtle right-corner smirk
+    float ex = abs(fx) - 0.145;
+    float ey = fy - 0.085;
+    float eyeDist = length(vec2(ex * 1.40, ey * 1.15));
+    float lidY = 0.106;
+    float lidMask = 1.0 - smoothstep(lidY - 0.008, lidY + 0.008, fy);
+    ink = max(ink, (1.0 - smoothstep(0.048, 0.064, eyeDist)) * lidMask);
+    if (abs(ex) < 0.074) ink = max(ink, 1.0 - smoothstep(0.011, 0.020, abs(fy - lidY)));
+
+    if (abs(fx) > 0.055 && abs(fx) < 0.23) {
+      ink = max(ink, 1.0 - smoothstep(0.015, 0.024, abs(fy - 0.168)));
+    }
+    float mouthY = -0.115 + max(0.0, fx - 0.04) * 0.28;
+    if (abs(fx) < 0.135) {
+      ink = max(ink, 1.0 - smoothstep(0.013, 0.023, abs(fy - mouthY)));
+    }
+    return vec4(inkCol, ink);
+  }
+
+  if (st == 12) {
+    // Gold Tooth Grin: cheerful eyes, arched brows, wide open grin with white teeth and gleaming solid-gold tooth (premultiplied Porter-Duff over)
+    float ex = abs(fx) - 0.145;
+    float ey = fy - 0.095;
+    float eyeDist = length(vec2(ex * 1.45, ey * 0.92));
+    ink = max(ink, 1.0 - smoothstep(0.052, 0.068, eyeDist));
+
+    float browArc = 0.185 + 0.018 - (ex * ex) * 2.8;
+    if (abs(fx) > 0.055 && abs(fx) < 0.235) {
+      ink = max(ink, 1.0 - smoothstep(0.013, 0.022, abs(fy - browArc)));
+    }
+
+    float my = fy + 0.095;
+    float mDist = length(vec2(fx * 0.68, my * 1.15));
+    float topCut = 1.0 - smoothstep(0.022, 0.034, my);
+    float mouthOuter = (1.0 - smoothstep(0.135, 0.150, mDist)) * topCut;
+    float mouthInner = (1.0 - smoothstep(0.114, 0.128, mDist)) * (1.0 - smoothstep(0.010, 0.022, my));
+
+    float outA = max(ink, mouthOuter);
+    vec3 outRGB = inkCol * outA;
+
+    float teethBand = smoothstep(-0.048, -0.036, my) * mouthInner;
+    vec3 teethCol = vec3(0.97, 0.96, 0.93);
+    outRGB = teethCol * teethBand + outRGB * (1.0 - teethBand);
+    outA = teethBand + outA * (1.0 - teethBand);
+
+    float goldX = smoothstep(0.026, 0.034, fx) * (1.0 - smoothstep(0.096, 0.104, fx));
+    float goldA = teethBand * goldX;
+    float goldHi = smoothstep(0.036, 0.046, fx) * (1.0 - smoothstep(0.068, 0.078, fx)) * smoothstep(-0.025, 0.005, my);
+    vec3 goldCol = mix(vec3(0.96, 0.78, 0.18), vec3(1.0, 0.92, 0.48), goldHi);
+    outRGB = goldCol * goldA + outRGB * (1.0 - goldA);
+    outA = goldA + outA * (1.0 - goldA);
+
+    vec3 finalRGB = inkCol;
+    if (outA > 0.001) {
+      finalRGB = outRGB / outA;
+    }
+    return vec4(finalRGB, outA);
+  }
+
+  if (st == 13) {
+    // Cyber HUD Eyes: dark defined eye backing, cyan targeting reticle rings + 4 reticle ticks + bright pupil, sleek tech brows, confident slight smirk
+    float ex = abs(fx) - 0.145;
+    float ey = fy - 0.092;
+    float eyeDist = length(vec2(ex * 1.12, ey * 1.12));
+    float eyeBg = 1.0 - smoothstep(0.080, 0.092, eyeDist);
+
+    if (abs(fx) > 0.055 && abs(fx) < 0.235) {
+      ink = max(ink, 1.0 - smoothstep(0.013, 0.022, abs(fy - 0.205)));
+    }
+    float smY = -0.105 + max(0.0, fx - 0.02) * 0.24 + (fx * fx) * 1.35;
+    if (fx > -0.145 && fx < 0.165) {
+      ink = max(ink, 1.0 - smoothstep(0.014, 0.024, abs(fy - smY)));
+    }
+
+    float outA = max(ink, eyeBg);
+    vec3 outRGB = inkCol * outA;
+
+    float ring = 1.0 - smoothstep(0.007, 0.015, abs(eyeDist - 0.062));
+    float tickH = (1.0 - smoothstep(0.006, 0.012, abs(ey))) * smoothstep(0.040, 0.048, abs(ex)) * (1.0 - smoothstep(0.074, 0.084, abs(ex)));
+    float tickV = (1.0 - smoothstep(0.006, 0.012, abs(ex))) * smoothstep(0.040, 0.048, abs(ey)) * (1.0 - smoothstep(0.074, 0.084, abs(ey)));
+    float pupil = 1.0 - smoothstep(0.018, 0.028, eyeDist);
+    float hudA = clamp(max(max(ring, max(tickH, tickV)), pupil), 0.0, 1.0);
+    vec3 hudCol = mix(vec3(0.10, 0.92, 1.0), vec3(0.75, 0.98, 1.0), pupil);
+    outRGB = hudCol * hudA + outRGB * (1.0 - hudA);
+    outA = hudA + outA * (1.0 - hudA);
+
+    vec3 finalRGB = inkCol;
+    if (outA > 0.001) {
+      finalRGB = outRGB / outA;
+    }
+    return vec4(finalRGB, outA);
+  }
+
+  if (st == 14) {
+    // Alien Starlight: large glossy dark almond eyes tilted outward, bright mint-green + white starlight glints in upper-inner quadrant, small curious smile
+    float ex = abs(fx) - 0.148;
+    float ey = fy - 0.082;
+    float ax = ex * 0.94 + ey * 0.34;
+    float ay = -ex * 0.34 + ey * 0.94;
+    float eyeDist = length(vec2(ax * 0.92, ay * 1.48));
+    float eyeA = 1.0 - smoothstep(0.082, 0.096, eyeDist);
+
+    float arcY = fy + 0.118 - (fx * fx) * 2.4;
+    if (abs(fx) < 0.095) {
+      ink = max(ink, 1.0 - smoothstep(0.012, 0.022, abs(arcY)));
+    }
+
+    float outA = max(ink, eyeA);
+    vec3 outRGB = inkCol * outA;
+
+    float gx = ex + 0.024;
+    float gy = ey - 0.024;
+    float mintA = (1.0 - smoothstep(0.022, 0.034, length(vec2(gx, gy)))) * eyeA;
+    float mint2A = (1.0 - smoothstep(0.010, 0.018, length(vec2(ex - 0.034, ey + 0.018)))) * eyeA;
+    float totMint = max(mintA, mint2A);
+    vec3 mintCol = vec3(0.45, 1.0, 0.72);
+    outRGB = mintCol * totMint + outRGB * (1.0 - totMint);
+    outA = totMint + outA * (1.0 - totMint);
+
+    float whiteA = (1.0 - smoothstep(0.010, 0.018, length(vec2(gx + 0.004, gy - 0.004)))) * eyeA;
+    vec3 whiteCol = vec3(0.95, 1.0, 0.98);
+    outRGB = whiteCol * whiteA + outRGB * (1.0 - whiteA);
+    outA = whiteA + outA * (1.0 - whiteA);
+
+    vec3 finalRGB = inkCol;
+    if (outA > 0.001) {
+      finalRGB = outRGB / outA;
+    }
+    return vec4(finalRGB, outA);
+  }
+
   // Left & right eyes
   float ex = abs(fx) - 0.145;
   float ey = fy - 0.095;
@@ -352,6 +484,307 @@ vec3 evalTShirt(vec3 lp, vec3 ln, vec3 baseCol, int tid) {
       if (rMon < 0.068) c = vec3(0.84, 0.14, 0.14);
       if (rMon < 0.026) c = vec3(0.98, 0.84, 0.32);
 
+      return c;
+    }
+  } else if (tid == 12) {
+    // Saloon Dealer Vest: full front coverage burgundy waistcoat, white V-shirt, dark lapels, black bow tie, 3 gold buttons, gold watch chain
+    vec3 c = vec3(0.46, 0.09, 0.15);
+    vec3 darkVest = vec3(0.24, 0.05, 0.08);
+    vec3 gold = vec3(0.96, 0.78, 0.20);
+    if (v < -0.42) c = darkVest;
+    float vEdge = (v + 0.12) * 0.56;
+    if (v > -0.10 && abs(u) < vEdge + 0.075) c = darkVest;
+    if (v > -0.06 && abs(u) < vEdge) c = vec3(0.96, 0.95, 0.92);
+    if (v <= -0.06 && abs(u) < 0.012) c = darkVest;
+    if (u > 0.18 && u < 0.38 && abs(v + 0.18) < 0.016) c = darkVest;
+    if (abs(u) < 0.12 && abs(v - 0.30) < (0.022 + abs(u) * 0.32)) c = vec3(0.08, 0.08, 0.10);
+    if (abs(u) < 0.028 && abs(v - 0.30) < 0.028) c = vec3(0.15, 0.15, 0.18);
+    if (length(vec2(u, v + 0.10)) < 0.026 || length(vec2(u, v + 0.22)) < 0.026 || length(vec2(u, v + 0.34)) < 0.026) c = gold;
+    float chainY = -0.29 + (u - 0.14) * (u - 0.14) * 3.8;
+    if (u > 0.0 && u < 0.29 && abs(v - chainY) < 0.013) c = vec3(0.98, 0.84, 0.30);
+    return c;
+  } else if (tid == 13) {
+    // Golden Horseshoe on stitched saddle leather badge
+    if (abs(u) < 0.38 && abs(v) < 0.38) {
+      vec3 c = vec3(0.36, 0.20, 0.10);
+      if (abs(u) > 0.345 || abs(v) > 0.345) c = vec3(0.22, 0.12, 0.06);
+      bool stitchH = abs(abs(v) - 0.325) < 0.010 && abs(u) < 0.335 && fract((u + 0.5) * 14.0) < 0.55;
+      bool stitchV = abs(abs(u) - 0.325) < 0.010 && abs(v) < 0.335 && fract((v + 0.5) * 14.0) < 0.55;
+      if (stitchH || stitchV) c = vec3(0.86, 0.68, 0.24);
+      float r = length(vec2(u, v - 0.02));
+      bool arc = (v <= 0.02 && r > 0.135 && r < 0.235);
+      bool arms = (v > 0.02 && v < 0.20 && abs(u) > 0.135 && abs(u) < 0.235);
+      bool heels = (v >= 0.18 && v < 0.225 && abs(u) > 0.125 && abs(u) < 0.245);
+      if (arc || arms || heels) {
+        c = vec3(0.92, 0.72, 0.16);
+        bool hi = (v <= 0.02 && r > 0.170 && r < 0.200) || (v > 0.02 && v < 0.20 && abs(u) > 0.170 && abs(u) < 0.200);
+        if (hi) c = vec3(1.0, 0.88, 0.38);
+      }
+      if (length(vec2(abs(u) - 0.185, v - 0.12)) < 0.020 || length(vec2(abs(u) - 0.185, v - 0.01)) < 0.020 || length(vec2(abs(u) - 0.135, v + 0.11)) < 0.020) {
+        c = vec3(0.14, 0.09, 0.05);
+      }
+      return c;
+    }
+  } else if (tid == 14) {
+    // Gold Rush Nugget in steel prospector's pan with 3 sparkles
+    float r = length(vec2(u, v));
+    if (r < 0.34) {
+      vec3 c = vec3(0.28, 0.31, 0.36);
+      if (r > 0.30) c = vec3(0.56, 0.60, 0.65);
+      else if (r > 0.22) {
+        c = vec3(0.38, 0.42, 0.47);
+        if (abs(r - 0.26) < 0.012) c = vec3(0.24, 0.27, 0.31);
+      } else if (abs(r - 0.20) < 0.010) {
+        c = vec3(0.46, 0.50, 0.56);
+      }
+      bool nug = length(vec2(u * 1.1, v * 1.25)) < 0.125
+        || length(vec2((u + 0.07) * 1.3, (v + 0.03) * 1.3)) < 0.085
+        || length(vec2((u - 0.08) * 1.3, (v - 0.02) * 1.3)) < 0.080
+        || length(vec2((u - 0.01) * 1.4, (v - 0.07) * 1.4)) < 0.075;
+      if (nug) {
+        c = vec3(0.90, 0.68, 0.12);
+        if (u - v < -0.02) c = vec3(1.0, 0.86, 0.28);
+        else if (u - v > 0.05) c = vec3(0.72, 0.50, 0.08);
+      }
+      bool s1 = (abs(u + 0.11) < 0.010 && abs(v - 0.13) < 0.055) || (abs(v - 0.13) < 0.010 && abs(u + 0.11) < 0.055);
+      bool s2 = (abs(u - 0.14) < 0.010 && abs(v - 0.09) < 0.045) || (abs(v - 0.09) < 0.010 && abs(u - 0.14) < 0.045);
+      bool s3 = (abs(u - 0.05) < 0.009 && abs(v + 0.14) < 0.040) || (abs(v + 0.14) < 0.009 && abs(u - 0.05) < 0.040);
+      if (s1 || s2 || s3) c = vec3(1.0, 0.98, 0.82);
+      return c;
+    }
+  } else if (tid == 15) {
+    // Saloon Swinging Doors: dark timber frame, top nameplate, twin louvered batwing doors, wrought-iron hinges
+    if (abs(u) < 0.38 && abs(v) < 0.39) {
+      vec3 c = vec3(0.24, 0.14, 0.08);
+      if (abs(u) < 0.33 && v > -0.35 && v < 0.25) c = vec3(0.10, 0.07, 0.05);
+      if (abs(u) < 0.33 && v >= 0.27 && v < 0.36) {
+        c = vec3(0.42, 0.24, 0.11);
+        if (abs(u) > 0.305 || v < 0.285 || v > 0.345) c = vec3(0.92, 0.74, 0.22);
+        if (abs(u) < 0.22 && abs(v - 0.315) < 0.014) c = vec3(0.96, 0.80, 0.28);
+      }
+      if (abs(u) > 0.025 && abs(u) < 0.32) {
+        float topEdge = 0.20 - max(0.0, 0.16 - abs(u)) * 0.45;
+        float botEdge = -0.28 + max(0.0, 0.14 - abs(u)) * 0.25;
+        if (v > botEdge && v < topEdge) {
+          c = vec3(0.64, 0.40, 0.20);
+          if (abs(u) > 0.065 && abs(u) < 0.28 && v > botEdge + 0.045 && v < topEdge - 0.045) {
+            c = fract((v + 0.5) * 20.0) < 0.32 ? vec3(0.36, 0.21, 0.10) : vec3(0.56, 0.34, 0.16);
+          }
+        }
+      }
+      if (abs(u) > 0.275 && abs(u) < 0.355 && (abs(v - 0.09) < 0.022 || abs(v + 0.15) < 0.022)) {
+        c = vec3(0.09, 0.09, 0.11);
+      }
+      return c;
+    }
+  } else if (tid == 16) {
+    // TNT Dynamite Bundle: 3 red sticks, 2 black straps, cream TNT label, curved fuse, yellow/orange starburst spark
+    if (abs(u) < 0.36 && abs(v) < 0.42) {
+      bool hit = false;
+      vec3 c = baseCol;
+      bool inStick = (v > -0.34 && v < 0.18) && ((u > -0.23 && u < -0.09) || (u > -0.07 && u < 0.07) || (u > 0.09 && u < 0.23));
+      if (inStick) {
+        hit = true;
+        float centerX = u < -0.08 ? -0.16 : (u > 0.08 ? 0.16 : 0.0);
+        float shade = abs(u - centerX) < 0.026 ? 1.0 : 0.0;
+        c = shade > 0.5 ? vec3(0.90, 0.22, 0.16) : vec3(0.74, 0.13, 0.10);
+        if (v > 0.15 || v < -0.31) c = vec3(0.52, 0.09, 0.07);
+      }
+      if (abs(u) < 0.245 && ((v > -0.25 && v < -0.18) || (v > 0.06 && v < 0.13))) {
+        hit = true;
+        c = vec3(0.09, 0.09, 0.11);
+      }
+      if (abs(u) < 0.235 && v > -0.15 && v < 0.03) {
+        hit = true;
+        c = vec3(0.95, 0.91, 0.80);
+        if (abs(u) > 0.22 || v < -0.135 || v > 0.015) c = vec3(0.20, 0.16, 0.12);
+        bool t1 = (u > -0.19 && u < -0.09 && v > -0.032 && v < -0.006) || (abs(u + 0.14) < 0.016 && v > -0.115 && v < -0.006);
+        bool nL = (u > -0.055 && u < -0.028 && v > -0.115 && v < -0.006);
+        bool nR = (u > 0.028 && u < 0.055 && v > -0.115 && v < -0.006);
+        bool nD = (u > -0.045 && u < 0.045 && v > -0.115 && v < -0.006 && abs(u * 1.15 + (v + 0.06) * 0.85) < 0.018);
+        bool t2 = (u > 0.09 && u < 0.19 && v > -0.032 && v < -0.006) || (abs(u - 0.14) < 0.016 && v > -0.115 && v < -0.006);
+        if (t1 || nL || nR || nD || t2) c = vec3(0.10, 0.08, 0.08);
+      }
+      float fuseX = (v - 0.18) * (v - 0.18) * 5.6;
+      if (v >= 0.18 && v <= 0.32 && abs(u - fuseX) < 0.018) {
+        hit = true;
+        c = vec3(0.72, 0.58, 0.36);
+      }
+      vec2 sp = vec2(u - 0.11, v - 0.32);
+      float sr = length(sp);
+      bool cross1 = (abs(sp.x) < 0.016 && abs(sp.y) < 0.085) || (abs(sp.y) < 0.016 && abs(sp.x) < 0.085);
+      bool cross2 = (abs(sp.x - sp.y) < 0.018 && sr < 0.065) || (abs(sp.x + sp.y) < 0.018 && sr < 0.065);
+      if (sr < 0.038) {
+        hit = true;
+        c = vec3(1.0, 0.96, 0.55);
+      } else if (cross1 || cross2) {
+        hit = true;
+        c = vec3(1.0, 0.52, 0.10);
+      }
+      if (hit) return c;
+    }
+  } else if (tid == 17) {
+    // EVA Spacesuit Chest: full front white orbital suit, metallic neck collar, titanium harness straps, central telemetry control unit & blue-gold mission patch
+    vec3 c = vec3(0.91, 0.93, 0.96);
+    if (v < -0.40) c = vec3(0.76, 0.80, 0.86);
+    if (abs(v + 0.40) < 0.012 || abs(v - 0.26) < 0.010) c = vec3(0.68, 0.72, 0.78);
+    // Titanium harness straps + chest buckles
+    if (abs(abs(u) - 0.26) < 0.048) {
+      c = vec3(0.46, 0.50, 0.56);
+      if (abs(abs(u) - 0.26) > 0.036) c = vec3(0.28, 0.32, 0.38);
+      if (abs(v - 0.14) < 0.035) c = vec3(0.72, 0.76, 0.82);
+    }
+    // Upper metallic collar ring
+    if (v > 0.37 && abs(u) < 0.24) {
+      c = vec3(0.54, 0.58, 0.64);
+      if (v > 0.43 && abs(u) < 0.19) c = vec3(0.22, 0.25, 0.30);
+    }
+    // Central EVA chest control unit
+    if (abs(u) < 0.19 && v > -0.24 && v < 0.14) {
+      c = vec3(0.78, 0.82, 0.88);
+      if (abs(u) > 0.165 || v < -0.215 || v > 0.115) c = vec3(0.26, 0.30, 0.36);
+      // Cyan telemetry screen with bars
+      if (u > -0.14 && u < 0.14 && v > 0.00 && v < 0.095) {
+        c = vec3(0.06, 0.22, 0.30);
+        if (fract((u + 0.5) * 26.0) < 0.45 && v > 0.02 && v < 0.075) c = vec3(0.16, 0.94, 1.0);
+        if (abs(v - 0.048) < 0.009) c = vec3(0.55, 0.98, 1.0);
+      }
+      // Red, blue, yellow telemetry buttons
+      if (v > -0.11 && v < -0.04) {
+        if (u > -0.13 && u < -0.06) c = vec3(0.92, 0.20, 0.18);
+        else if (u > -0.035 && u < 0.035) c = vec3(0.18, 0.52, 0.96);
+        else if (u > 0.06 && u < 0.13) c = vec3(0.98, 0.80, 0.16);
+      }
+      // Lower vent bar
+      if (abs(u) < 0.13 && v > -0.19 && v < -0.14) {
+        c = fract((u + 0.5) * 32.0) < 0.45 ? vec3(0.14, 0.17, 0.22) : vec3(0.38, 0.42, 0.48);
+      }
+    }
+    // Circular blue-and-gold orbital mission patch on upper-right chest
+    float pr = length(vec2(u - 0.31, v - 0.31));
+    if (pr < 0.088) {
+      c = vec3(0.96, 0.78, 0.20);
+      if (pr < 0.070) {
+        c = vec3(0.10, 0.24, 0.58);
+        if (abs(pr - 0.042) < 0.009 && v - 0.31 > -0.02) c = vec3(0.96, 0.78, 0.20);
+        if (length(vec2(u - 0.31, v - 0.31)) < 0.020) c = vec3(0.98, 0.90, 0.45);
+      }
+    }
+    return c;
+  } else if (tid == 18) {
+    // Arc Reactor Core: dark titanium circular chassis, segmented cyan outer ring, glowing cyan-white core with 6 radial slots
+    float r = length(vec2(u, v));
+    if (r < 0.34) {
+      vec3 c = vec3(0.10, 0.12, 0.16);
+      float ang = atan(v, u);
+      float sector = fract((ang / 6.2831853) * 6.0 + 0.5);
+      if (r > 0.28) {
+        c = vec3(0.32, 0.36, 0.42);
+        if (r > 0.315) c = vec3(0.18, 0.21, 0.26);
+      } else if (r > 0.25) {
+        c = vec3(0.10, 0.12, 0.16);
+      } else if (r > 0.175) {
+        c = (sector > 0.16 && sector < 0.84) ? vec3(0.14, 0.88, 1.0) : vec3(0.14, 0.17, 0.22);
+      } else if (r > 0.145) {
+        c = vec3(0.24, 0.28, 0.34);
+      } else {
+        c = r < 0.075 ? vec3(0.92, 0.99, 1.0) : vec3(0.16, 0.92, 1.0);
+        if (r > 0.055 && (sector < 0.10 || sector > 0.90)) c = vec3(0.08, 0.18, 0.26);
+      }
+      return c;
+    }
+  } else if (tid == 19) {
+    // Quantum Circuit: dark slate chassis, metallic frame, cyan/magenta circuit traces converging to central square processor with glowing nodes
+    if (abs(u) < 0.39 && abs(v) < 0.39) {
+      vec3 c = vec3(0.08, 0.10, 0.16);
+      if (abs(u) > 0.355 || abs(v) > 0.355) {
+        c = vec3(0.42, 0.48, 0.56);
+        if (abs(u) > 0.33 && abs(v) > 0.33) c = vec3(0.14, 0.92, 1.0);
+      } else {
+        // Cyan horizontal/vertical bus traces
+        bool cyanTrace = (abs(v) < 0.014 && abs(u) < 0.33)
+          || (abs(u) < 0.014 && abs(v) < 0.33)
+          || (abs(abs(v) - 0.18) < 0.012 && abs(u) < 0.25)
+          || (abs(abs(u) - 0.24) < 0.012 && abs(v) < 0.28);
+        if (cyanTrace) c = vec3(0.12, 0.92, 1.0);
+        // Magenta diagonal & secondary traces
+        bool magTrace = (abs(abs(u) - abs(v)) < 0.014 && abs(u) > 0.11 && abs(u) < 0.30)
+          || (abs(abs(v) - 0.28) < 0.011 && abs(u) > 0.08 && abs(u) < 0.25);
+        if (magTrace) c = vec3(0.96, 0.24, 0.80);
+        // Glowing circuit nodes
+        if (length(vec2(abs(u) - 0.24, abs(v) - 0.18)) < 0.026) c = vec3(0.75, 0.98, 1.0);
+        if (length(vec2(abs(u) - 0.29, abs(v) - 0.29)) < 0.026) c = vec3(1.0, 0.60, 0.92);
+        // Central quantum processor
+        if (abs(u) < 0.12 && abs(v) < 0.12) {
+          c = vec3(0.16, 0.20, 0.28);
+          if (abs(u) > 0.095 || abs(v) > 0.095) c = vec3(0.14, 0.92, 1.0);
+          if (abs(u) + abs(v) < 0.065) c = vec3(0.86, 0.98, 1.0);
+        }
+      }
+      return c;
+    }
+  } else if (tid == 20) {
+    // Galactic Star Map: deep-space panel with gold border, ringed cyan-blue planet, and 5-star constellation with gold lines
+    if (abs(u) < 0.38 && abs(v) < 0.38) {
+      vec3 c = mix(vec3(0.05, 0.09, 0.24), vec3(0.11, 0.20, 0.46), v + 0.5);
+      if (abs(u) > 0.348 || abs(v) > 0.348) {
+        c = vec3(0.92, 0.74, 0.24);
+      } else {
+        if ((abs(abs(u) - 0.325) < 0.006 && abs(v) < 0.328) || (abs(abs(v) - 0.325) < 0.006 && abs(u) < 0.328)) {
+          c = vec3(0.68, 0.54, 0.18);
+        }
+        // Constellation lines connecting 5 stars
+        vec2 p = vec2(u, v);
+        vec2 s1 = vec2(-0.25, 0.23);
+        vec2 s2 = vec2(-0.08, 0.27);
+        vec2 s3 = vec2(0.19, 0.22);
+        vec2 s4 = vec2(0.24, -0.18);
+        vec2 s5 = vec2(-0.21, -0.22);
+        vec2 e1 = s2 - s1; float t1 = clamp(dot(p - s1, e1) / dot(e1, e1), 0.0, 1.0);
+        vec2 e2 = s3 - s2; float t2 = clamp(dot(p - s2, e2) / dot(e2, e2), 0.0, 1.0);
+        vec2 e3 = s4 - s3; float t3 = clamp(dot(p - s3, e3) / dot(e3, e3), 0.0, 1.0);
+        vec2 e4 = s5 - s4; float t4 = clamp(dot(p - s4, e4) / dot(e4, e4), 0.0, 1.0);
+        float dLine = min(min(length(p - (s1 + e1 * t1)), length(p - (s2 + e2 * t2))), min(length(p - (s3 + e3 * t3)), length(p - (s4 + e4 * t4))));
+        if (dLine < 0.007) c = vec3(0.86, 0.70, 0.26);
+        // 5 star sparkles
+        vec2 d1 = abs(p - s1); vec2 d2 = abs(p - s2); vec2 d3 = abs(p - s3); vec2 d4 = abs(p - s4); vec2 d5 = abs(p - s5);
+        bool starHit = (d1.x < 0.008 && d1.y < 0.028) || (d1.y < 0.008 && d1.x < 0.028)
+          || (d2.x < 0.008 && d2.y < 0.024) || (d2.y < 0.008 && d2.x < 0.024)
+          || (d3.x < 0.008 && d3.y < 0.030) || (d3.y < 0.008 && d3.x < 0.030)
+          || (d4.x < 0.008 && d4.y < 0.026) || (d4.y < 0.008 && d4.x < 0.026)
+          || (d5.x < 0.008 && d5.y < 0.026) || (d5.y < 0.008 && d5.x < 0.026);
+        if (starHit) c = vec3(1.0, 0.96, 0.76);
+        // Central ringed planet
+        float py = v + 0.01;
+        float rx = u * 0.93 + py * 0.37;
+        float ry = -u * 0.37 + py * 0.93;
+        float ringR = length(vec2(rx * 0.95, ry * 3.4));
+        bool inRing = ringR > 0.145 && ringR < 0.225;
+        if (inRing && ry >= 0.0) c = vec3(0.86, 0.68, 0.20);
+        float pr = length(vec2(u, py));
+        if (pr < 0.125) {
+          c = mix(vec3(0.10, 0.42, 0.78), vec3(0.32, 0.86, 0.98), clamp((0.06 - u + py) * 4.0, 0.0, 1.0));
+        }
+        if (inRing && ry < 0.0) c = vec3(0.96, 0.78, 0.26);
+      }
+      return c;
+    }
+  } else if (tid == 21) {
+    // Bio-Core Hazard: yellow-and-black diagonal hazard frame around dark chamber with glowing neon-green core and 3 containment segments
+    if (abs(u) < 0.38 && abs(v) < 0.38) {
+      vec3 c = fract((u + v) * 6.0) < 0.5 ? vec3(0.96, 0.78, 0.10) : vec3(0.09, 0.09, 0.11);
+      if (abs(u) < 0.30 && abs(v) < 0.30) c = vec3(0.24, 0.27, 0.30);
+      if (abs(u) < 0.275 && abs(v) < 0.275) {
+        c = vec3(0.08, 0.10, 0.11);
+        float r = length(vec2(u, v));
+        float ang = atan(v, u);
+        float sec3 = fract((ang / 6.2831853) * 3.0 + 0.5);
+        if (r < 0.215) c = vec3(0.22, 0.58, 0.12);
+        if (r < 0.185) c = vec3(0.52, 0.98, 0.14);
+        if (r < 0.075) c = vec3(0.88, 1.0, 0.62);
+        if (r > 0.085 && r < 0.205 && (sec3 < 0.14 || sec3 > 0.86)) c = vec3(0.10, 0.12, 0.14);
+        if (abs(r - 0.195) < 0.015) c = vec3(0.28, 0.32, 0.35);
+      }
       return c;
     }
   }

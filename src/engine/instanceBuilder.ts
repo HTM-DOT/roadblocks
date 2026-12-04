@@ -136,10 +136,19 @@ const C_ICE_D: RGB = [0.34, 0.60, 0.92];
 const C_ICE_GLOW: RGB = [0.50, 0.88, 1.0];
 const C_SHOGUN_RED: RGB = [0.62, 0.08, 0.09];
 const C_SHOGUN_BRIGHT: RGB = [0.84, 0.14, 0.14];
+const C_BURGUNDY: RGB = [0.38, 0.08, 0.14];
+const C_BURGUNDY_D: RGB = [0.24, 0.05, 0.09];
+const C_CREAM_FELT: RGB = [0.90, 0.84, 0.71];
+const C_CREAM_D: RGB = [0.76, 0.69, 0.56];
+const C_AMBER_GLOW: RGB = [1.0, 0.80, 0.28];
+const C_CERAMIC: RGB = [0.93, 0.95, 0.98];
+const C_CERAMIC_D: RGB = [0.78, 0.82, 0.88];
+const C_VISOR_SAPPHIRE: RGB = [0.10, 0.14, 0.24];
+const C_PLASMA_CYAN: RGB = [0.18, 0.94, 1.0];
 const BEANIE_COLORS: readonly RGB[] = [C_RED, [0.12, 0.48, 0.86], C_ORANGE, [0.26, 0.72, 0.30]];
 
 /** Approximate top (head-local y, head top = 0.59) of each hat id, used to frame catalog portraits. */
-export const HAT_TOP: readonly number[] = [0, 0.91, 0.98, 1.48, 0.30, 1.36, 1.48, 1.62, 2.17, 1.66, 1.64, 1.19, 1.12, 0.71, 0.34, 1.75, 1.62];
+export const HAT_TOP: readonly number[] = [0, 0.91, 0.98, 1.48, 0.30, 1.36, 1.48, 1.62, 2.17, 1.66, 1.64, 1.19, 1.12, 0.71, 0.34, 1.75, 1.62, 1.52, 1.18, 1.16, 1.12, 1.04, 1.16];
 
 export class RenderBatches {
   public readonly brickOpaque = new Float32Array(MAX_BRICK_INST * INSTANCE_FLOATS);
@@ -929,6 +938,156 @@ export class RenderBatches {
         seg(F, s * 0.78, 1.08, 0.72, s * 0.84, 1.38, 0.68, 0.20, C_GOLD_L, MAT_SMOOTH, 0.11);
         Q(E, s * 0.84, 1.38, 0.68, 0.15, 0.15, 0.10, C_GOLD_L);
         seg(K, s * 0.84, 1.38, 0.68, s * 0.70, 1.57, 0.64, 0.15, C_GOLD_L, MAT_SMOOTH, 0.10);
+      }
+    } else if (hatId === 17) {
+      // Gambler's Stovepipe: thick curved brim, stepped burgundy cylinder crown (no frustum), crimson band with gold trim & buckle, tucked Ace card.
+      Q(C, 0, 0.34, 0, 1.76, 0.11, 1.88, C_OBSIDIAN);
+      for (let s = -1; s <= 1; s += 2) {
+        Q(C, s * 0.78, 0.40, 0, 0.38, 0.10, 1.52, C_OBSIDIAN_L, MAT_SMOOTH, 0, s * 0.26);
+      }
+      // Tall stepped cylindrical crown (top cap at y = 1.48 <= 1.52)
+      Q(C, 0, 0.72, 0, 1.24, 0.72, 1.26, C_BURGUNDY_D);
+      Q(C, 0, 1.18, 0, 1.30, 0.48, 1.32, C_BURGUNDY);
+      Q(C, 0, 1.44, 0, 1.32, 0.08, 1.34, C_OBSIDIAN);
+      // Crimson hatband + gold fillets + front gold buckle
+      Q(C, 0, 0.47, 0, 1.30, 0.16, 1.32, C_SHOGUN_RED);
+      Q(C, 0, 0.40, 0, 1.32, 0.035, 1.34, C_GOLD);
+      Q(C, 0, 0.54, 0, 1.32, 0.035, 1.34, C_GOLD);
+      Q(T, 0, 0.47, 0.66, 0.20, 0.6, 0.20, C_GOLD_L, MAT_SMOOTH, HP);
+      P(0, 0.47, 0.675, 0.14, 0.035, 0.035, C_GOLD_D);
+      // Tucked white Ace playing card on right side with crimson diamond pip & gold pin
+      P(0.63, 0.68, 0.14, 0.06, 0.40, 0.28, C_WHITE, MAT_SMOOTH, -0.10, -0.22, 0.15);
+      P(0.665, 0.70, 0.14, 0.025, 0.11, 0.11, C_SHOGUN_RED, MAT_SMOOTH, Math.PI * 0.25 - 0.10, -0.22, 0.15);
+      Q(E, 0.67, 0.52, 0.15, 0.08, 0.08, 0.08, C_GOLD_L);
+    } else if (hatId === 18) {
+      // Prospector's Lantern Hat: weathered leather brim, C+E crown (top <= 1.16), dark leather band, bronze buckle & glowing front brass lantern.
+      Q(C, 0, 0.34, 0.04, 1.84, 0.11, 1.94, C_LEATHER_D);
+      Q(C, 0, 0.32, 0.56, 1.28, 0.10, 0.96, C_LEATHER_D, MAT_SMOOTH, 0.12);
+      // Lower cylinder + rounded dome crown (top at y = 1.16 <= 1.18)
+      Q(C, 0, 0.62, -0.02, 1.28, 0.56, 1.34, C_LEATHER);
+      Q(E, 0, 0.94, -0.02, 1.24, 0.44, 1.30, C_LEATHER_D);
+      // Dark leather strap + bronze side buckle & rivet
+      Q(C, 0, 0.46, -0.02, 1.32, 0.14, 1.38, C_OBSIDIAN_L);
+      Q(T, 0.66, 0.46, -0.02, 0.16, 0.6, 0.16, C_BRONZE, MAT_SMOOTH, 0, HP);
+      Q(E, -0.66, 0.46, -0.02, 0.08, 0.08, 0.08, C_BRONZE);
+      // Solid bronze bracket anchoring glowing MAT_NEON amber lantern directly into crown wall (lz = 0.53..0.75)
+      P(0, 0.68, 0.64, 0.22, 0.14, 0.22, C_BRONZE);
+      const pulse = 1.0 + 0.04 * Math.sin(simTime * 5.0);
+      Q(C, 0, 0.68, 0.74, 0.24 * pulse, 0.26, 0.24 * pulse, C_AMBER_GLOW, MAT_NEON);
+      Q(C, 0, 0.83, 0.74, 0.28, 0.06, 0.28, C_GOLD);
+      Q(E, 0, 0.87, 0.74, 0.18, 0.06, 0.18, C_GOLD_L);
+      Q(C, 0, 0.53, 0.74, 0.28, 0.06, 0.28, C_GOLD);
+      Q(T, 0, 0.91, 0.74, 0.14, 0.65, 0.14, C_BRONZE, MAT_SMOOTH, HP);
+    } else if (hatId === 19) {
+      // Rancher's Cream Hat: wide cream felt brim with upturned side curves, enclosed base crown + cattleman crease, leather band & gold buckle.
+      Q(C, 0, 0.34, 0.02, 1.80, 0.11, 2.02, C_CREAM_FELT);
+      for (let s = -1; s <= 1; s += 2) {
+        Q(C, s * 0.80, 0.44, 0.02, 0.42, 0.10, 1.72, C_CREAM_D, MAT_SMOOTH, 0, s * 0.34);
+      }
+      // Sleek tapered cowboy crown enclosing R6 head dome + subtle center crease and front pinches (top <= 1.15)
+      Q(C, 0, 0.62, -0.02, 1.26, 0.48, 1.34, C_CREAM_FELT);
+      Q(C, 0, 0.88, -0.02, 1.12, 0.28, 1.24, C_CREAM_FELT);
+      Q(E, 0, 0.98, -0.02, 1.10, 0.34, 1.22, C_CREAM_FELT);
+      Q(E, 0, 1.11, -0.02, 0.24, 0.08, 0.96, C_CREAM_D);
+      Q(E, -0.28, 0.94, 0.44, 0.14, 0.22, 0.12, C_CREAM_D);
+      Q(E, 0.28, 0.94, 0.44, 0.14, 0.22, 0.12, C_CREAM_D);
+      // Dark leather band + front gold buckle + rear rivet
+      Q(C, 0, 0.46, -0.02, 1.32, 0.15, 1.38, C_LEATHER_D);
+      P(0, 0.46, 0.67, 0.24, 0.16, 0.06, C_GOLD);
+      Q(T, 0, 0.46, 0.69, 0.20, 0.65, 0.20, C_GOLD_L, MAT_SMOOTH, HP);
+      Q(E, 0, 0.46, -0.71, 0.10, 0.10, 0.08, C_GOLD_L);
+    } else if (hatId === 20) {
+      // Orbital Astro Helmet: sleek ceramic-white EVA helmet with recessed panoramic dark-sapphire visor,
+      // sculpted brow & chin breather guard, titanium neck collar + lock ring, rear life-support pack & cyan antenna.
+      Q(E, 0, 0.12, -0.04, 1.54, 1.36, 1.54, C_CERAMIC);
+      Q(E, 0, 0.26, -0.14, 0.30, 1.10, 1.28, C_CERAMIC_D);
+      P(0, 0.10, -0.76, 0.72, 0.74, 0.24, C_CERAMIC_D);
+      P(0, 0.22, -0.89, 0.52, 0.08, 0.04, C_STEEL);
+      P(0, 0.08, -0.89, 0.52, 0.08, 0.04, C_STEEL);
+      P(0, -0.06, -0.89, 0.52, 0.08, 0.04, C_STEEL);
+      Q(E, 0.22, 0.36, -0.89, 0.10, 0.10, 0.06, C_PLASMA_CYAN, MAT_NEON);
+      // Neck collar + external lock torus (no torso penetration)
+      Q(C, 0, -0.50, 0, 1.38, 0.16, 1.38, C_STEEL);
+      Q(T, 0, -0.46, 0, 1.46, 0.55, 1.46, C_GUNMETAL);
+      // Recessed wraparound panoramic dark-sapphire visor framed by sculpted brow & chin guard
+      Q(C, 0, 0.10, 0.06, 1.48, 0.54, 1.44, C_VISOR_SAPPHIRE);
+      Q(C, 0, 0.10, 0.08, 1.42, 0.46, 1.44, C_OBSIDIAN);
+      P(0, 0.10, 0.79, 0.96, 0.44, 0.06, C_VISOR_SAPPHIRE);
+      // Subtle gold-amber reflective visor glint stripe + slim cyan HUD line
+      P(-0.22, 0.22, 0.825, 0.36, 0.055, 0.025, C_PLASMA_CYAN, MAT_NEON);
+      // Sculpted ceramic brow overhang + chin/jaw guard with steel breather vent
+      P(0, 0.42, 0.54, 1.14, 0.18, 0.56, C_CERAMIC, MAT_SMOOTH, 0.16);
+      P(0, 0.34, 0.79, 1.06, 0.06, 0.08, C_GUNMETAL);
+      P(0, -0.24, 0.54, 1.10, 0.24, 0.54, C_CERAMIC, MAT_SMOOTH, -0.10);
+      P(0, -0.26, 0.80, 0.48, 0.14, 0.08, C_GUNMETAL);
+      P(0, -0.26, 0.845, 0.36, 0.04, 0.03, C_STEEL);
+      // Side temple cheeks + comms pods + left vertical steel antenna (top 1.095 <= 1.12)
+      for (let s = -1; s <= 1; s += 2) {
+        P(s * 0.62, 0.10, 0.56, 0.16, 0.56, 0.36, C_CERAMIC_D, MAT_SMOOTH, 0, 0, s * -0.24);
+        Q(C, s * 0.78, 0.08, -0.02, 0.30, 0.14, 0.30, C_GUNMETAL, MAT_SMOOTH, 0, HP);
+        Q(C, s * 0.84, 0.08, -0.02, 0.16, 0.06, 0.16, C_STEEL, MAT_SMOOTH, 0, HP);
+      }
+      Q(C, -0.82, 0.54, -0.10, 0.07, 0.94, 0.07, C_STEEL);
+      Q(E, -0.82, 1.03, -0.10, 0.13, 0.13, 0.13, C_PLASMA_CYAN, MAT_NEON);
+    } else if (hatId === 21) {
+      // Holo-Scouter Headset: 6-segment top arch, 4-segment rear band, right comms cup + antenna + articulated cyan holo lens,
+      // left compact ear cup + 2-segment outer boom mic.
+      let ox = -0.70, oy = 0.34;
+      for (let i = 1; i <= 6; i++) {
+        const th = -HP + (i / 6) * Math.PI;
+        const x = Math.sin(th) * 0.70, y = 0.34 + 0.32 * Math.cos(th);
+        seg(C, ox, oy, 0, x, y, 0, 0.09, C_GUNMETAL, MAT_SMOOTH, 0.20);
+        if (i < 6) Q(E, x, y, 0, 0.09, 0.09, 0.20, C_OBSIDIAN_L);
+        ox = x; oy = y;
+      }
+      seg(C, -0.70, 0.34, 0, -0.64, 0.18, 0.0, 0.07, C_STEEL);
+      seg(C, 0.70, 0.34, 0, 0.66, 0.22, 0.04, 0.07, C_STEEL);
+      // Curved 4-segment rear band connecting left & right ear cups (zero gap)
+      seg(C, -0.64, 0.10, 0.0, -0.46, 0.10, -0.46, 0.11, C_GUNMETAL);
+      Q(E, -0.46, 0.10, -0.46, 0.11, 0.11, 0.11, C_OBSIDIAN_L);
+      seg(C, -0.46, 0.10, -0.46, 0, 0.10, -0.63, 0.11, C_GUNMETAL);
+      Q(E, 0, 0.10, -0.63, 0.11, 0.11, 0.11, C_OBSIDIAN_L);
+      seg(C, 0, 0.10, -0.63, 0.46, 0.10, -0.46, 0.11, C_GUNMETAL);
+      Q(E, 0.46, 0.10, -0.46, 0.11, 0.11, 0.11, C_OBSIDIAN_L);
+      seg(C, 0.46, 0.10, -0.46, 0.66, 0.10, 0.04, 0.11, C_GUNMETAL);
+      // Right ear cup + neon cyan ring + angled steel antenna + neon tip (top 1.035 <= 1.04)
+      Q(C, 0.66, 0.10, 0.04, 0.42, 0.18, 0.42, C_OBSIDIAN, MAT_SMOOTH, 0, HP);
+      Q(T, 0.72, 0.10, 0.04, 0.28, 0.55, 0.28, C_PLASMA_CYAN, MAT_NEON, 0, HP);
+      seg(C, 0.72, 0.26, -0.04, 0.78, 0.96, -0.12, 0.07, C_STEEL);
+      Q(E, 0.78, 0.98, -0.12, 0.11, 0.11, 0.11, C_PLASMA_CYAN, MAT_NEON);
+      // Articulated 2-segment arm strictly outside r = 0.59 holding cyan holo lens + slim frames
+      seg(C, 0.66, 0.10, 0.18, 0.58, 0.10, 0.58, 0.06, C_GUNMETAL);
+      Q(E, 0.58, 0.10, 0.58, 0.08, 0.08, 0.08, C_STEEL);
+      seg(C, 0.58, 0.10, 0.58, 0.38, 0.10, 0.66, 0.06, C_GUNMETAL);
+      P(0.18, 0.10, 0.66, 0.42, 0.24, 0.06, C_PLASMA_CYAN, MAT_NEON);
+      P(0.18, 0.23, 0.66, 0.44, 0.035, 0.075, C_OBSIDIAN_L);
+      P(0.18, -0.03, 0.66, 0.44, 0.035, 0.075, C_OBSIDIAN_L);
+      // Left compact ear cup + outer boom mic + capsule
+      Q(C, -0.64, 0.10, 0.0, 0.34, 0.14, 0.34, C_GUNMETAL, MAT_SMOOTH, 0, HP);
+      seg(C, -0.64, 0.06, 0.12, -0.64, 0.02, 0.24, 0.05, C_OBSIDIAN_L);
+      seg(C, -0.64, 0.02, 0.24, -0.54, -0.12, 0.54, 0.05, C_OBSIDIAN_L);
+      Q(E, -0.54, -0.12, 0.54, 0.065, 0.065, 0.065, C_STEEL);
+      seg(C, -0.54, -0.12, 0.54, -0.24, -0.16, 0.64, 0.05, C_OBSIDIAN_L);
+      Q(E, -0.24, -0.16, 0.64, 0.12, 0.10, 0.12, C_OBSIDIAN);
+    } else if (hatId === 22) {
+      // Plasma Halo: titanium emitter band with 4 magnetic nodes, floating cyan + violet neon tori,
+      // and 2 orbiting steel/cyan emitter spheres (peak <= 1.09 <= 1.16).
+      Q(C, 0, 0.46, 0, 1.24, 0.11, 1.24, C_GUNMETAL);
+      for (let i = 0; i < 4; i++) {
+        const a = i * HP;
+        const sa = Math.sin(a), ca = Math.cos(a);
+        Q(E, sa * 0.62, 0.46, ca * 0.62, 0.14, 0.14, 0.14, C_STEEL);
+        Q(E, sa * 0.67, 0.46, ca * 0.67, 0.07, 0.07, 0.07, C_PLASMA_CYAN, MAT_NEON);
+      }
+      const bob = 0.04 * Math.sin(simTime * 3.0);
+      const hy = 0.96 + bob;
+      Q(T, 0, hy, 0, 1.38, 0.55, 1.38, C_PLASMA_CYAN, MAT_NEON);
+      Q(T, 0, hy, 0, 1.14, 0.35, 1.14, C_VIOLET, MAT_NEON);
+      for (let i = 0; i < 2; i++) {
+        const a = simTime * 2.2 + i * Math.PI;
+        const ox = Math.cos(a) * 0.69, oz = Math.sin(a) * 0.69;
+        Q(E, ox, hy, oz, 0.18, 0.18, 0.18, C_STEEL);
+        Q(E, ox, hy, oz, 0.11, 0.11, 0.20, C_PLASMA_CYAN, MAT_NEON, 0, 0, a);
       }
     }
   }

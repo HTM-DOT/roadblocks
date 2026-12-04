@@ -82,6 +82,10 @@ export const FACE_DEFS: readonly FaceDef[] = [
   { id: 8, name: 'Starry Eyes',    currency: 'bux',  price: 4,  creator: 'Jemni', desc: 'Bright starry expression.', featured: true },
   { id: 9, name: 'Cool Brows',     currency: 'tix',  price: 25, creator: 'Jemni', desc: 'Confident raised brow look.' },
   { id: 10, name: 'Scarred Focus', currency: 'bux',  price: 250, limitedUStock: 100, bundleOnly: 'bundle-samurai', creator: 'Jemni', desc: 'LIMITED-U (Bundle Only). Focused battle gaze marked by a diagonal crimson scar.', featured: true },
+  { id: 11, name: 'Poker Face',      currency: 'tix',  price: 30, creator: 'Jemni', desc: 'Unreadable saloon cardshark gaze with steady brows and a calm half-smirk.' },
+  { id: 12, name: 'Gold Tooth Grin', currency: 'bux',  price: 5,  creator: 'Jemni', desc: "Lucky prospector's wide grin flashing a gleaming solid-gold tooth.", featured: true },
+  { id: 13, name: 'Cyber HUD Eyes',  currency: 'bux',  price: 5,  creator: 'Jemni', desc: 'Confident spacefarer expression with glowing cyan targeting reticles over the eyes.', featured: true },
+  { id: 14, name: 'Alien Starlight', currency: 'tix',  price: 30, creator: 'Jemni', desc: 'Curious starfarer gaze with glossy dark almond eyes and mint-green starlight glints.' },
 ];
 
 export interface HatDef extends PricedItemDef {
@@ -118,6 +122,12 @@ export const HAT_DEFS: readonly HatDef[] = [
   { id: 14, name: 'Neon Visor',         currency: 'bux',  price: 8,    creator: 'Klautthe', desc: 'Wraparound cyan visor with magenta emitters and a sweeping scanline.',   previewHex: '#10d8f5', featured: true },
   { id: 15, name: 'Ice Crown',          currency: 'bux',  price: 1000, limitedUStock: 25, creator: 'Klautthe', desc: 'LIMITED-U. A jagged crown of living glacier ice that constantly sheds glittering frost particles.', previewHex: '#9fd8ff', featured: true },
   { id: 16, name: 'Crimson Kabuto',     currency: 'bux',  price: 250,  limitedUStock: 100, bundleOnly: 'bundle-samurai', creator: 'Klautthe', desc: 'LIMITED-U (Bundle Only). Black and crimson lacquered samurai kabuto with golden kuwagata horns and layered shikoro neck guard.', previewHex: '#971717', featured: true },
+  { id: 17, name: "Gambler's Stovepipe",      currency: 'bux',  price: 8,    creator: 'Klautthe', desc: 'Tall burgundy-and-ebony saloon stovepipe with gold band, tucked ace card, and brass pin.', previewHex: '#4a1420', featured: true },
+  { id: 18, name: "Prospector's Lantern Hat", currency: 'bux',  price: 6,    creator: 'Klautthe', desc: "Weathered leather miner's hat with pinched crown, leather strap, and glowing brass front lantern.", previewHex: '#694028', featured: true },
+  { id: 19, name: "Rancher's Cream Hat",      currency: 'tix',  price: 45,   creator: 'Klautthe', desc: 'Classic wide-brim cream felt cowboy hat with curved edges, dark leather band, and gold buckle.', previewHex: '#e6d6b5' },
+  { id: 20, name: 'Orbital Astro Helmet',     currency: 'bux',  price: 8,    creator: 'Klautthe', desc: 'Ceramic-white EVA space helmet with panoramic sapphire HUD visor, titanium neck ring, and side comms antenna.', previewHex: '#e8edf5', featured: true },
+  { id: 21, name: 'Holo-Scouter Headset',     currency: 'bux',  price: 6,    creator: 'Klautthe', desc: 'Graphite tactical comms band with boom mic, ear cup, and glowing cyan holographic eye lens.', previewHex: '#10d8f5', featured: true },
+  { id: 22, name: 'Plasma Halo',              currency: 'tix',  price: 55,   creator: 'Klautthe', desc: 'Floating cyan-and-violet plasma ring with two orbiting magnetic emitters.', previewHex: '#22d3ee', featured: true },
 ];
 
 /** Shop label for a hat: Free, Tix, or R$. */
@@ -147,6 +157,16 @@ export const TSHIRT_DEFS: readonly TShirtDef[] = [
   { id: 9,  name: 'Skull Cross',     currency: 'tix',  price: 25, creator: 'Klautthe', desc: 'Pirate skull emblem.',           previewHex: '#1f2937' },
   { id: 10, name: 'Rainbow Stripes', currency: 'tix',  price: 30, creator: 'Klautthe', desc: 'Vibrant 5-band color stripes.',  previewHex: '#ec4899' },
   { id: 11, name: 'Crimson O-Yoroi', currency: 'bux',  price: 250, bundleOnly: 'bundle-samurai', creator: 'Klautthe', desc: 'Bundle Exclusive. Crimson lamellar samurai armor plates with gold lacing and chest crest.', previewHex: '#971717', featured: true },
+  { id: 12, name: 'Saloon Dealer Vest',    currency: 'bux',  price: 4,  creator: 'Klautthe', desc: 'Sharp burgundy saloon waistcoat with gold buttons, bow tie, and pocket watch chain.', previewHex: '#6e1828', featured: true },
+  { id: 13, name: 'Golden Horseshoe',      currency: 'tix',  price: 20, creator: 'Klautthe', desc: 'Lucky polished gold horseshoe riveted onto stitched saddle leather.', previewHex: '#d4a024' },
+  { id: 14, name: 'Gold Rush Nugget',      currency: 'tix',  price: 25, creator: 'Klautthe', desc: "Gleaming faceted gold nugget resting in a prospector's steel pan.", previewHex: '#eab308' },
+  { id: 15, name: 'Saloon Swinging Doors', currency: 'tix',  price: 30, creator: 'Klautthe', desc: 'Classic wooden saloon batwing doors with wrought-iron hinges and nameplate.', previewHex: '#8b5a2b' },
+  { id: 16, name: 'TNT Dynamite Bundle',   currency: 'tix',  price: 35, creator: 'Klautthe', desc: 'Three red blasting sticks bound in black tape with a sparking lit fuse.', previewHex: '#c4281c', featured: true },
+  { id: 17, name: 'EVA Spacesuit Chest',   currency: 'bux',  price: 4,  creator: 'Klautthe', desc: 'Full-front white orbital spacesuit chest control unit with telemetry switches and mission patch.', previewHex: '#e2e8f0', featured: true },
+  { id: 18, name: 'Arc Reactor Core',      currency: 'tix',  price: 35, creator: 'Klautthe', desc: 'Glowing cyan fusion core mounted inside concentric titanium containment plates.', previewHex: '#06b6d4', featured: true },
+  { id: 19, name: 'Quantum Circuit',       currency: 'tix',  price: 25, creator: 'Klautthe', desc: 'Illuminated cyan and magenta circuit traces etched across a dark slate chassis.', previewHex: '#3b82f6' },
+  { id: 20, name: 'Galactic Star Map',     currency: 'tix',  price: 20, creator: 'Klautthe', desc: 'Deep-space ringed planet surrounded by golden constellation lines and starlight.', previewHex: '#1e3a8a' },
+  { id: 21, name: 'Bio-Core Hazard',       currency: 'tix',  price: 30, creator: 'Klautthe', desc: 'Industrial yellow-and-black hazard frame housing a glowing neon-green energy core.', previewHex: '#84cc16' },
 ];
 
 export interface BundleDef extends PricedItemDef {
