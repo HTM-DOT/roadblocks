@@ -147,10 +147,13 @@ const C_VISOR_SAPPHIRE: RGB = [0.10, 0.14, 0.24];
 const C_PLASMA_CYAN: RGB = [0.18, 0.94, 1.0];
 const C_EMERALD_D: RGB = [0.07, 0.46, 0.22];
 const C_VIOLET_L: RGB = [0.56, 0.28, 0.84];
+const C_PLATINUM: RGB = [0.89, 0.92, 0.96];
+const C_PLATINUM_L: RGB = [0.97, 0.98, 1.00];
+const C_PLATINUM_D: RGB = [0.68, 0.73, 0.80];
 const BEANIE_COLORS: readonly RGB[] = [C_RED, [0.12, 0.48, 0.86], C_ORANGE, [0.26, 0.72, 0.30]];
 
 /** Approximate top (head-local y, head top = 0.59) of each hat id, used to frame catalog portraits. */
-export const HAT_TOP: readonly number[] = [0, 0.91, 0.98, 1.48, 0.30, 1.36, 1.48, 1.62, 2.17, 1.66, 1.64, 1.19, 1.12, 0.71, 0.34, 1.75, 1.62, 1.52, 1.18, 1.16, 1.12, 1.04, 1.16, 1.38, 0.86, 1.28];
+export const HAT_TOP: readonly number[] = [0, 0.91, 0.98, 1.48, 0.30, 1.36, 1.48, 1.62, 2.17, 1.66, 1.64, 1.19, 1.12, 0.71, 0.34, 1.75, 1.62, 1.52, 1.18, 1.16, 1.12, 1.04, 1.16, 1.38, 0.86, 1.28, 0.15, 0.15, 0.26, 0.30];
 
 export class RenderBatches {
   public readonly brickOpaque = new Float32Array(MAX_BRICK_INST * INSTANCE_FLOATS);
@@ -606,7 +609,8 @@ export class RenderBatches {
     px: number, headY: number, pz: number,
     yaw: number, cy: number, siny: number,
     sxz: number, sy: number,
-    simTime: number
+    simTime: number,
+    headRGB: RGB = [0.96, 0.80, 0.19]
   ): void {
     if (hatId <= 0) return;
     const HP = Math.PI * 0.5;
@@ -1143,6 +1147,130 @@ export class RenderBatches {
         Q(E, s * 1.06, 0.84 + sway, 0.10, 0.22, 0.22, 0.22, C_GOLD_L);
         Q(T, s * 1.06, 0.84 + sway, 0.10, 0.22, 0.40, 0.22, C_OBSIDIAN_L);
       }
+    } else if (hatId === 26) {
+      // Platinum Roadblocks Chain: neck torus + rear chain beads (outside tapered chin r = 0.521),
+      // V-chain routed over z = 0.57 before descending below torso top y = -0.58,
+      // and non-coplanar "R" medallion oriented for the viewer (-x = viewer's left).
+      Q(T, 0, -0.52, 0, 1.24, 0.65, 1.18, C_PLATINUM);
+      Q(E, 0, -0.52, -0.56, 0.12, 0.11, 0.12, C_PLATINUM_L);
+      for (const s of [-1, 1]) {
+        Q(E, s * 0.24, -0.52, -0.56, 0.115, 0.105, 0.115, C_PLATINUM_L);
+        Q(E, s * 0.44, -0.52, -0.45, 0.115, 0.105, 0.115, C_PLATINUM_L);
+        // V-chain descending over z = 0.57 (clean clearance in front of torso z = 0.50)
+        seg(C, s * 0.44, -0.52, 0.46, s * 0.42, -0.55, 0.57, 0.11, C_PLATINUM);
+        Q(E, s * 0.42, -0.55, 0.57, 0.125, 0.125, 0.125, C_PLATINUM_L);
+        seg(C, s * 0.42, -0.55, 0.57, s * 0.34, -0.80, 0.57, 0.11, C_PLATINUM);
+        Q(E, s * 0.34, -0.80, 0.57, 0.125, 0.125, 0.125, C_PLATINUM_L);
+        seg(C, s * 0.34, -0.80, 0.57, s * 0.20, -1.08, 0.57, 0.11, C_PLATINUM);
+        Q(E, s * 0.20, -1.08, 0.57, 0.125, 0.125, 0.125, C_PLATINUM_L);
+        seg(C, s * 0.20, -1.08, 0.57, s * 0.08, -1.32, 0.57, 0.11, C_PLATINUM);
+        Q(E, s * 0.08, -1.32, 0.57, 0.12, 0.12, 0.12, C_PLATINUM_L);
+      }
+      // Bail & non-coplanar medallion stack
+      Q(T, 0, -1.33, 0.57, 0.16, 0.55, 0.16, C_PLATINUM_L, MAT_SMOOTH, HP);
+      P(0, -1.62, 0.55, 0.62, 0.62, 0.06, C_PLATINUM_D);
+      P(0, -1.62, 0.565, 0.56, 0.56, 0.07, C_PLATINUM_L);
+      P(0, -1.62, 0.595, 0.44, 0.44, 0.05, C_SHOGUN_RED);
+      // Raised platinum "R" oriented for viewer (-x = viewer's left, +x = viewer's right)
+      P(-0.10, -1.62, 0.63, 0.07, 0.34, 0.036, C_PLATINUM_L);
+      P(-0.01, -1.48, 0.63, 0.20, 0.065, 0.034, C_PLATINUM_L);
+      P(-0.01, -1.62, 0.63, 0.20, 0.065, 0.034, C_PLATINUM_L);
+      P(0.09, -1.55, 0.63, 0.065, 0.19, 0.035, C_PLATINUM_L);
+      seg(C, 0.00, -1.63, 0.63, 0.11, -1.78, 0.63, 0.068, C_PLATINUM_L, MAT_SMOOTH, 0.036);
+    } else if (hatId === 27) {
+      // Impaled Chest Sword: strictly collinear tilted axis piercing the torso front-to-back,
+      // flush impact rings parallel to torso, protruding gold hilt & leather grip in front, steel blade & tip out back.
+      const rx = -0.14;
+      const ry = 0.08;
+      const ux = Math.sin(ry) * Math.cos(rx);
+      const uy = -Math.sin(rx);
+      const uz = Math.cos(ry) * Math.cos(rx);
+      const pt = (s: number): [number, number, number] => [0.06 + s * ux, -1.42 + s * uy, s * uz];
+      const sideX = Math.cos(ry);
+      const sideZ = -Math.sin(ry);
+      const sHit = 0.50 / uz;
+      const fHit = pt(sHit);
+      const bHit = pt(-sHit);
+      // Flush impact wound rings parallel to torso planes (z = ±0.50)
+      Q(C, fHit[0], fHit[1], 0.515, 0.30, 0.03, 0.30, C_SHOGUN_RED, MAT_SMOOTH, HP);
+      Q(C, fHit[0], fHit[1], 0.522, 0.18, 0.025, 0.18, C_OBSIDIAN_L, MAT_SMOOTH, HP);
+      Q(C, bHit[0], bHit[1], -0.515, 0.28, 0.03, 0.28, C_SHOGUN_RED, MAT_SMOOTH, HP);
+      Q(C, bHit[0], bHit[1], -0.522, 0.17, 0.025, 0.17, C_OBSIDIAN_L, MAT_SMOOTH, HP);
+      // Front blade stub + gold crossguard + leather grip + 3 dark grip rings + gold pommel
+      const f0 = pt(0.50), f1 = pt(0.84);
+      seg(C, f0[0], f0[1], f0[2], f1[0], f1[1], f1[2], 0.18, C_STEEL_L, MAT_SMOOTH, 0.07);
+      const cg = pt(0.86);
+      P(cg[0], cg[1], cg[2], 0.92, 0.13, 0.11, C_GOLD, MAT_SMOOTH, rx, 0, ry);
+      for (const s of [-1, 1]) {
+        Q(E, cg[0] + s * 0.46 * sideX, cg[1], cg[2] + s * 0.46 * sideZ, 0.17, 0.17, 0.17, C_GOLD_L);
+      }
+      Q(E, cg[0], cg[1], cg[2], 0.14, 0.16, 0.15, C_SHOGUN_BRIGHT);
+      const g0 = pt(0.90), g1 = pt(1.38);
+      seg(C, g0[0], g0[1], g0[2], g1[0], g1[1], g1[2], 0.11, C_LEATHER_D);
+      for (const rs of [1.02, 1.14, 1.26]) {
+        const rp = pt(rs);
+        Q(T, rp[0], rp[1], rp[2], 0.13, 0.45, 0.13, C_OBSIDIAN_L, MAT_SMOOTH, HP + rx, 0, ry);
+      }
+      const pom = pt(1.44);
+      Q(E, pom[0], pom[1], pom[2], 0.22, 0.22, 0.22, C_GOLD_L);
+      Q(T, pom[0], pom[1], pom[2], 0.22, 0.40, 0.22, C_GOLD, MAT_SMOOTH, HP + rx, 0, ry);
+      // Back protruding steel blade + tapered platinum cone tip
+      const b0 = pt(-0.50), b1 = pt(-1.12), b2 = pt(-1.42);
+      seg(C, b0[0], b0[1], b0[2], b1[0], b1[1], b1[2], 0.18, C_STEEL_L, MAT_SMOOTH, 0.07);
+      seg(K, b1[0], b1[1], b1[2], b2[0], b2[1], b2[2], 0.18, C_PLATINUM_L, MAT_SMOOTH, 0.07);
+    } else if (hatId === 28) {
+      // G. Glasses: matte-black angular shades at z = 0.63, silver bridge & "G" temple accents,
+      // and continuous 360-deg wraparound temple arms strictly outside head r = 0.59 (top <= 0.24 <= 0.26).
+      P(0, 0.21, 0.63, 0.88, 0.06, 0.06, C_OBSIDIAN_L);
+      P(0, 0.12, 0.64, 0.12, 0.045, 0.05, C_SILVER);
+      for (const s of [-1, 1]) {
+        // Non-coplanar outer frame + dark angular lens + subtle upper-corner glare
+        P(s * 0.25, 0.10, 0.62, 0.42, 0.29, 0.05, C_OBSIDIAN_L);
+        P(s * 0.25, 0.10, 0.63, 0.36, 0.23, 0.06, C_OBSIDIAN);
+        P(s * 0.25 + 0.10, 0.16, 0.664, 0.09, 0.03, 0.012, C_STEEL_L);
+        // Continuous 360-deg temple arm strictly outside r = 0.59
+        seg(C, s * 0.44, 0.15, 0.63, s * 0.64, 0.14, 0.46, 0.08, C_OBSIDIAN_L);
+        Q(E, s * 0.64, 0.14, 0.46, 0.09, 0.09, 0.09, C_OBSIDIAN_L);
+        seg(C, s * 0.64, 0.14, 0.46, s * 0.64, 0.12, -0.34, 0.08, C_OBSIDIAN_L);
+        Q(E, s * 0.64, 0.12, -0.34, 0.08, 0.08, 0.08, C_OBSIDIAN_L);
+        seg(C, s * 0.64, 0.12, -0.34, s * 0.60, -0.06, -0.44, 0.075, C_OBSIDIAN);
+        Q(E, s * 0.60, -0.06, -0.44, 0.075, 0.075, 0.075, C_OBSIDIAN);
+        // Silver "G" accent emblem on outer temple near hinge
+        P(s * 0.675, 0.135, 0.28, 0.025, 0.075, 0.11, C_SILVER);
+        P(s * 0.682, 0.135, 0.28, 0.018, 0.032, 0.055, C_OBSIDIAN_L);
+        P(s * 0.686, 0.130, 0.255, 0.016, 0.020, 0.045, C_SILVER);
+      }
+    } else if (hatId === 29) {
+      // Realistic Sculpted Ears: anatomically layered 3D ears dynamically tinted from headRGB (with hit-flash).
+      const skinBase: RGB = headRGB;
+      const skinShade: RGB = [headRGB[0] * 0.72, headRGB[1] * 0.70, headRGB[2] * 0.70];
+      const skinDeep: RGB = [headRGB[0] * 0.52, headRGB[1] * 0.50, headRGB[2] * 0.50];
+      const skinHi: RGB = [
+        Math.min(1, headRGB[0] * 1.06),
+        Math.min(1, headRGB[1] * 1.06),
+        Math.min(1, headRGB[2] * 1.06),
+      ];
+      for (const s of [-1, 1]) {
+        // Base ear shell
+        Q(E, s * 0.61, 0.04, -0.02, 0.16, 0.40, 0.26, skinBase, MAT_SMOOTH, 0, s * -0.10, s * -0.22);
+        // 4 curved helix rim segments + joint spheres in skinHi
+        Q(E, s * 0.60, 0.14, 0.08, 0.065, 0.065, 0.065, skinHi);
+        seg(C, s * 0.60, 0.14, 0.08, s * 0.64, 0.23, 0.01, 0.065, skinHi);
+        Q(E, s * 0.64, 0.23, 0.01, 0.068, 0.068, 0.068, skinHi);
+        seg(C, s * 0.64, 0.23, 0.01, s * 0.67, 0.19, -0.09, 0.065, skinHi);
+        Q(E, s * 0.67, 0.19, -0.09, 0.068, 0.068, 0.068, skinHi);
+        seg(C, s * 0.67, 0.19, -0.09, s * 0.67, 0.05, -0.13, 0.065, skinHi);
+        Q(E, s * 0.67, 0.05, -0.13, 0.068, 0.068, 0.068, skinHi);
+        seg(C, s * 0.67, 0.05, -0.13, s * 0.63, -0.11, -0.07, 0.065, skinHi);
+        Q(E, s * 0.63, -0.11, -0.07, 0.065, 0.065, 0.065, skinHi);
+        // Shaded concha bowl + clearly visible auditory canal
+        Q(E, s * 0.64, 0.04, 0.01, 0.10, 0.24, 0.16, skinShade);
+        Q(E, s * 0.675, 0.00, 0.03, 0.045, 0.11, 0.09, skinDeep);
+        // Antihelix ridge, tragus bump, and smoothly blended earlobe
+        Q(E, s * 0.66, 0.07, -0.05, 0.08, 0.18, 0.09, skinBase);
+        Q(E, s * 0.61, 0.00, 0.08, 0.08, 0.09, 0.07, skinHi);
+        Q(E, s * 0.605, -0.13, -0.01, 0.11, 0.14, 0.14, skinBase);
+      }
     }
   }
 
@@ -1580,7 +1708,7 @@ export class RenderBatches {
 
       // Procedural Hat / Accessory
       if (hatId > 0) {
-        this.pushHat(hatId, px, headY, pz, yaw, cy, siny, sxz, sy, world.simTime);
+        this.pushHat(hatId, px, headY, pz, yaw, cy, siny, sxz, sy, world.simTime, [mix(headRGB, 0), mix(headRGB, 1), mix(headRGB, 2)]);
       }
 
       // Left Leg

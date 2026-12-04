@@ -227,7 +227,7 @@ export async function renderUserProfileView(
   const officialCatalogCards: Array<{ key: string; name: string; priceLabel: string; avatar: typeof user.avatar; mode: 'bust' | 'full' }> = [];
   const mannequin = defaultAvatar();
   if (lower === 'klautthe') {
-    for (const h of HAT_DEFS) if (h.id > 0) officialCatalogCards.push({ key: `hat:${h.id}`, name: h.name, priceLabel: h.bundleOnly ? 'Bundle Only' : formatItemPrice(h), avatar: { ...mannequin, hat: h.id }, mode: 'bust' });
+    for (const h of HAT_DEFS) if (h.id > 0) officialCatalogCards.push({ key: `hat:${h.id}`, name: h.name, priceLabel: h.bundleOnly ? 'Bundle Only' : formatItemPrice(h), avatar: { ...mannequin, hat: h.id }, mode: h.portraitMode ?? 'bust' });
     for (const t of TSHIRT_DEFS) if (t.id > 0) officialCatalogCards.push({ key: `tshirt:${t.id}`, name: t.name, priceLabel: t.bundleOnly ? 'Bundle Only' : formatItemPrice(t), avatar: { ...mannequin, tshirt: t.id }, mode: 'full' });
     for (const b of BUNDLE_DEFS) officialCatalogCards.push({ key: `bundle:${b.id}`, name: b.name, priceLabel: formatItemPrice(b), avatar: { ...b.colors, hat: b.hatId, face: b.faceId, tshirt: b.tshirtId }, mode: 'full' });
   } else if (lower === 'jemni') {

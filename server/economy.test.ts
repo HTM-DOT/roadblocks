@@ -870,3 +870,68 @@ test('Fantasy Arcane Kingdom & Knights: zero limitedMeta, normal bux & tix buys 
   // Zero LimitedInstanceRecords created
   assert.equal(Object.values(state.limitedInstances!).length, 0);
 });
+
+test('Special Accessories Pack: zero limitedMeta, normal bux & tix buys debit once, grant ownership, equip, and create zero instances', () => {
+  const t0 = 1_700_000_000_000;
+  const alice = makeUser('u1', 'Alice', { roadbux: 500, tix: 500 });
+  const state = makeState([alice]);
+  bootstrapLimitedCatalog(state, t0);
+
+  const packKeys = ['hat:26', 'hat:27', 'hat:28', 'hat:29'];
+  for (const key of packKeys) {
+    assert.equal(state.limitedMeta![key], undefined, `Expected no limitedMeta for ${key}`);
+  }
+
+  // Bux purchases: hat:26 (12 R$), hat:27 (8 R$)
+  const buyHat26 = buyOfficialCatalogItem(state, alice, 'hat', 26, t0 + 1);
+  assert.equal(buyHat26.ok, true);
+  if (buyHat26.ok) assert.equal(buyHat26.instance, undefined);
+  assert.equal(alice.roadbux, 488);
+  assert.equal(alice.tix, 500);
+  assert.equal(alice.ownedHats.includes(26), true);
+  assert.equal(alice.avatar.hat, 26);
+
+  const rebuyHat26 = buyOfficialCatalogItem(state, alice, 'hat', 26, t0 + 2);
+  assert.equal(rebuyHat26.ok, true);
+  assert.equal(alice.roadbux, 488);
+
+  const buyHat27 = buyOfficialCatalogItem(state, alice, 'hat', 27, t0 + 3);
+  assert.equal(buyHat27.ok, true);
+  if (buyHat27.ok) assert.equal(buyHat27.instance, undefined);
+  assert.equal(alice.roadbux, 480);
+  assert.equal(alice.tix, 500);
+  assert.equal(alice.ownedHats.includes(27), true);
+  assert.equal(alice.avatar.hat, 27);
+
+  const rebuyHat27 = buyOfficialCatalogItem(state, alice, 'hat', 27, t0 + 4);
+  assert.equal(rebuyHat27.ok, true);
+  assert.equal(alice.roadbux, 480);
+
+  // Tix purchases: hat:28 (45 Tix), hat:29 (40 Tix)
+  const buyHat28 = buyOfficialCatalogItem(state, alice, 'hat', 28, t0 + 5);
+  assert.equal(buyHat28.ok, true);
+  if (buyHat28.ok) assert.equal(buyHat28.instance, undefined);
+  assert.equal(alice.tix, 455);
+  assert.equal(alice.roadbux, 480);
+  assert.equal(alice.ownedHats.includes(28), true);
+  assert.equal(alice.avatar.hat, 28);
+
+  const rebuyHat28 = buyOfficialCatalogItem(state, alice, 'hat', 28, t0 + 6);
+  assert.equal(rebuyHat28.ok, true);
+  assert.equal(alice.tix, 455);
+
+  const buyHat29 = buyOfficialCatalogItem(state, alice, 'hat', 29, t0 + 7);
+  assert.equal(buyHat29.ok, true);
+  if (buyHat29.ok) assert.equal(buyHat29.instance, undefined);
+  assert.equal(alice.tix, 415);
+  assert.equal(alice.roadbux, 480);
+  assert.equal(alice.ownedHats.includes(29), true);
+  assert.equal(alice.avatar.hat, 29);
+
+  const rebuyHat29 = buyOfficialCatalogItem(state, alice, 'hat', 29, t0 + 8);
+  assert.equal(rebuyHat29.ok, true);
+  assert.equal(alice.tix, 415);
+
+  // Zero LimitedInstanceRecords created
+  assert.equal(Object.values(state.limitedInstances!).length, 0);
+});

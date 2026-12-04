@@ -499,7 +499,7 @@ test('Offline buyCatalogItem supports Sci-Fi bux and tix items without double-ch
 });
 
 test('Fantasy Arcane Kingdom & Knights catalog defs have contiguous IDs, exact metadata, and zero Limited flags', () => {
-  assert.equal(HAT_DEFS.length, 26);
+  assert.ok(HAT_DEFS.length >= 26);
   assert.equal(FACE_DEFS.length, 17);
   assert.equal(TSHIRT_DEFS.length, 27);
   for (let i = 0; i < HAT_DEFS.length; i++) assert.equal(HAT_DEFS[i].id, i);
@@ -666,4 +666,91 @@ test('Offline buyCatalogItem supports Fantasy bux and tix items without double-c
   assert.equal(store.isTShirtUnlocked(26), true);
   await platformApi.buyCatalogItem('tshirt', 26);
   assert.equal(store.get().tix, 90);
+});
+
+test('Special Accessories Pack catalog defs have contiguous IDs, exact metadata, portraitMode, and zero Limited flags', () => {
+  assert.equal(HAT_DEFS.length, 30);
+  for (let i = 0; i < HAT_DEFS.length; i++) assert.equal(HAT_DEFS[i].id, i);
+
+  const expectedHats = [
+    { id: 26, name: 'Platinum Roadblocks Chain', currency: 'bux', price: 12, previewHex: '#dbe4f0', featured: true,      portraitMode: 'full' as const },
+    { id: 27, name: 'Impaled Chest Sword',       currency: 'bux', price: 8,  previewHex: '#9aa4b2', featured: true,      portraitMode: 'full' as const },
+    { id: 28, name: 'G. Glasses',                currency: 'tix', price: 45, previewHex: '#111114', featured: true,      portraitMode: undefined },
+    { id: 29, name: 'Realistic Sculpted Ears',   currency: 'tix', price: 40, previewHex: '#eab892', featured: undefined, portraitMode: undefined },
+  ] as const;
+
+  for (const exp of expectedHats) {
+    const def = HAT_DEFS[exp.id];
+    assert.ok(def);
+    assert.equal(def.id, exp.id);
+    assert.equal(def.name, exp.name);
+    assert.equal(def.currency, exp.currency);
+    assert.equal(def.price, exp.price);
+    assert.equal('costTix' in def, false);
+    assert.equal('costBux' in def, false);
+    assert.equal(def.creator, 'Klautthe');
+    assert.equal(def.previewHex, exp.previewHex);
+    assert.equal(def.featured, exp.featured);
+    if (exp.featured === undefined) assert.equal('featured' in def, false);
+    assert.equal(def.portraitMode, exp.portraitMode);
+    if (exp.portraitMode === undefined) assert.equal('portraitMode' in def, false);
+    assert.equal(def.limitedUStock, undefined);
+    assert.equal(def.limitedScheduleHours, undefined);
+    assert.equal(def.bundleOnly, undefined);
+    assert.equal(def.badgeReq, undefined);
+
+    const ref = getOfficialItemDef(`hat:${exp.id}`);
+    assert.ok(ref);
+    assert.equal(ref.name, exp.name);
+    assert.equal(ref.currency, exp.currency);
+    assert.equal(ref.price, exp.price);
+    assert.equal(ref.portraitMode, exp.portraitMode);
+    assert.equal(ref.limitedUStock, undefined);
+    assert.equal(ref.limitedScheduleHours, undefined);
+    assert.equal(ref.bundleOnly, undefined);
+    assert.equal(ref.badgeReq, undefined);
+  }
+});
+
+test('Offline buyCatalogItem supports Special Accessories Pack bux and tix items without double-charge', async () => {
+  const mem = new Map<string, string>();
+  (globalThis as any).window = { location: { hostname: 'localhost', origin: 'http://localhost', protocol: 'http:' } };
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, String(v)); },
+    removeItem: (k: string) => { mem.delete(k); },
+  };
+  const { store } = await import('./store');
+  const { platformApi } = await import('./api');
+  platformApi.appMode = 'offline';
+  platformApi.mode = 'offline';
+  store.get().roadbux = 100;
+  store.get().tix = 200;
+  store.get().ownedHats = store.get().ownedHats.filter((id) => id < 26);
+
+  // Bux items: hat:26 (12 R$), hat:27 (8 R$)
+  await platformApi.buyCatalogItem('hat', 26);
+  assert.equal(store.get().roadbux, 88);
+  assert.equal(store.isHatUnlocked(26), true);
+  await platformApi.buyCatalogItem('hat', 26);
+  assert.equal(store.get().roadbux, 88);
+
+  await platformApi.buyCatalogItem('hat', 27);
+  assert.equal(store.get().roadbux, 80);
+  assert.equal(store.isHatUnlocked(27), true);
+  await platformApi.buyCatalogItem('hat', 27);
+  assert.equal(store.get().roadbux, 80);
+
+  // Tix items: hat:28 (45 Tix), hat:29 (40 Tix)
+  await platformApi.buyCatalogItem('hat', 28);
+  assert.equal(store.get().tix, 155);
+  assert.equal(store.isHatUnlocked(28), true);
+  await platformApi.buyCatalogItem('hat', 28);
+  assert.equal(store.get().tix, 155);
+
+  await platformApi.buyCatalogItem('hat', 29);
+  assert.equal(store.get().tix, 115);
+  assert.equal(store.isHatUnlocked(29), true);
+  await platformApi.buyCatalogItem('hat', 29);
+  assert.equal(store.get().tix, 115);
 });

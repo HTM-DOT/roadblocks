@@ -43,6 +43,7 @@ export interface UnifiedCatalogItem {
   sales: number;
   createdAt: number;
   previewAvatar: AvatarConfig;
+  portraitMode?: 'bust' | 'full';
   customPixels?: number[] | null;
   limitedMeta?: LimitedItemMeta;
   bundleOnly?: string;
@@ -117,6 +118,7 @@ export function getAllCatalogItems(): UnifiedCatalogItem[] {
       sales: salesMap[`hat-${h.id}`] || 0,
       createdAt: 1000 + h.id,
       previewAvatar: { ...baseMannequin, hat: h.id },
+      portraitMode: h.portraitMode,
       limitedMeta,
       bundleOnly: h.bundleOnly,
       bestResaleBux: bestByKey[key] ?? null,
@@ -393,7 +395,7 @@ export function renderCatalogBrowseView(
           ? `<div class="col-span-full rbx-panel p-8 text-center text-xs text-[#556375]">No Catalog items match your filter.</div>`
           : filtered.map((item) => {
               const owned = isItemOwned(item);
-              const img = renderAvatarPortrait(item.previewAvatar, item.kind === 'bundle' || item.kind === 'tshirt' || item.kind === 'custom-tshirt' ? 'full' : 'bust', item.customPixels);
+              const img = renderAvatarPortrait(item.previewAvatar, item.portraitMode ?? (item.kind === 'bundle' || item.kind === 'tshirt' || item.kind === 'custom-tshirt' ? 'full' : 'bust'), item.customPixels);
               const priceColor = item.currency === 'bux' ? 'text-[#15803d]' : 'text-[#b45309]';
               const footerLeft = item.offSale
                 ? (item.bestResaleBux !== null
@@ -655,7 +657,7 @@ export function mountCatalogItemDetailView(
           ${moreItems.map((m) => `
             <article class="rbx-card overflow-hidden cursor-pointer" data-open-item="${esc(m.key)}">
               <div class="aspect-square bg-gradient-to-b from-[#98c8f2] to-[#d9ebfa] border-b border-[#c4ccd6]">
-                <img src="${renderAvatarPortrait(m.previewAvatar, m.kind === 'bundle' || m.kind === 'tshirt' || m.kind === 'custom-tshirt' ? 'full' : 'bust', m.customPixels)}" alt="${esc(m.name)}" class="w-full h-full object-cover" />
+                <img src="${renderAvatarPortrait(m.previewAvatar, m.portraitMode ?? (m.kind === 'bundle' || m.kind === 'tshirt' || m.kind === 'custom-tshirt' ? 'full' : 'bust'), m.customPixels)}" alt="${esc(m.name)}" class="w-full h-full object-cover" />
               </div>
               <div class="p-2">
                 <div class="text-xs font-extrabold text-[#143d70] truncate">${esc(m.name)}</div>

@@ -104,6 +104,7 @@ export interface HatDef extends PricedItemDef {
   desc: string;
   previewHex: string;
   featured?: boolean;
+  portraitMode?: 'bust' | 'full';
 }
 
 export const HAT_DEFS: readonly HatDef[] = [
@@ -133,6 +134,10 @@ export const HAT_DEFS: readonly HatDef[] = [
   { id: 23, name: 'Paladin Plume Helm',       currency: 'bux',  price: 8,    creator: 'Klautthe', desc: "Polished steel knight's greathelm with dark T-visor, gold brow trim, and flowing crimson crest plume.", previewHex: '#9aa4b2', featured: true },
   { id: 24, name: 'Elven Leaf Circlet',       currency: 'bux',  price: 6,    creator: 'Klautthe', desc: 'Sculpted golden elven crown adorned with swept emerald leaves and a radiant sapphire forehead gem.', previewHex: '#d4af37', featured: true },
   { id: 25, name: "Jester's Twin Bells",      currency: 'tix',  price: 50,   creator: 'Klautthe', desc: 'Classic split violet-and-crimson court jester cap with curved twin tails and bobbing golden bells.', previewHex: '#6b327c', featured: true },
+  { id: 26, name: 'Platinum Roadblocks Chain', currency: 'bux', price: 12,   creator: 'Klautthe', desc: 'Heavy polished platinum curb chain with a bold red-and-platinum Roadblocks "R" medallion on the chest.', previewHex: '#dbe4f0', featured: true, portraitMode: 'full' },
+  { id: 27, name: 'Impaled Chest Sword',       currency: 'bux', price: 8,    creator: 'Klautthe', desc: 'Classic steel broadsword pierced clean through the torso, hilt protruding in front and blade tip out the back.', previewHex: '#9aa4b2', featured: true, portraitMode: 'full' },
+  { id: 28, name: 'G. Glasses',                currency: 'tix', price: 45,   creator: 'Klautthe', desc: 'Sleek matte-black designer shades with dark angular lenses, silver nose bridge, and wraparound temple arms.', previewHex: '#111114', featured: true },
+  { id: 29, name: 'Realistic Sculpted Ears',   currency: 'tix', price: 40,   creator: 'Klautthe', desc: "Anatomically sculpted 3D ears with helix rim, shaded concha, and earlobe that match your avatar's head color.", previewHex: '#eab892' },
 ];
 
 /** Shop label for a hat: Free, Tix, or R$. */
@@ -255,6 +260,7 @@ export interface OfficialItemRef extends PricedItemDef {
   limitedScheduleHours?: number;
   limitedUStock?: number;
   bundleOnly?: string;
+  portraitMode?: 'bust' | 'full';
 }
 
 export function getOfficialItemDef(itemKey: string): OfficialItemRef | null {
@@ -264,7 +270,7 @@ export function getOfficialItemDef(itemKey: string): OfficialItemRef | null {
   if (kind === 'hat') {
     const h = HAT_DEFS.find((x) => x.id === id);
     if (!h) return null;
-    return { kind: 'hat', id: h.id, itemKey, name: h.name, currency: h.currency, price: h.price, badgeReq: h.badgeReq, limitedScheduleHours: h.limitedScheduleHours, limitedUStock: h.limitedUStock, bundleOnly: h.bundleOnly };
+    return { kind: 'hat', id: h.id, itemKey, name: h.name, currency: h.currency, price: h.price, badgeReq: h.badgeReq, limitedScheduleHours: h.limitedScheduleHours, limitedUStock: h.limitedUStock, bundleOnly: h.bundleOnly, portraitMode: h.portraitMode };
   }
   if (kind === 'face') {
     const f = FACE_DEFS.find((x) => x.id === id);
