@@ -3,6 +3,7 @@
 // official accounts (Roadblocks, Klautthe, Jemni), and zero fake seeded data.
 
 import type { AvatarConfig } from '../src/engine/avatar';
+import type { GuiElement } from '../src/engine/gui';
 import type { SoundPatch } from '../src/engine/audio/patch';
 import type { DailyQuestState } from '../src/platform/quests';
 
@@ -181,6 +182,7 @@ export interface PublishedPlaceRecord {
   scripts?: BlockScriptDoc[];
   customSfx?: CustomSfxAsset[];
   customTools?: CustomToolDef[];
+  customGui?: GuiElement[];
   joints?: JointDef[];
   killPlaneY?: number;
   copyLocked?: boolean; // default true: prevents other users from opening/copying in Studio or viewing server scripts

@@ -52,6 +52,7 @@ export {
 };
 import { lerpAngle } from './math';
 import { AVATAR_BYTES, type AvatarConfig, defaultAvatar, packAvatarBytes, unpackAvatarBytes } from './avatar';
+import { GUI_LIMITS, type GuiOp, type GuiResolved } from './gui';
 
 export const PKT_INPUT = 1;
 export const PKT_SNAPSHOT = 2;
@@ -70,6 +71,8 @@ export const PKT_PING = 14;
 export const PKT_PONG = 15;
 export const PKT_TAG_OP = 16;
 export const PKT_CLICK_BRICK = 17;
+export const PKT_GUI_OP = 18;
+export const PKT_GUI_CLICK = 19;
 
 export const INTERP_DELAY_MS = 100;
 const SNAP_RING_SIZE = 16;
@@ -606,6 +609,96 @@ export function encodeRemoteEventPacket(targetSlot: number, name: string, payloa
   TX_EVENT_VIEW.setUint8(o++, bPay.length);
   TX_EVENT_U8.set(bPay, o); o += bPay.length;
   return TX_EVENT_U8.subarray(0, o);
+}
+
+/** Server -> Client GUI state: a single op, or a snapshot of resolved elements (kind byte + UTF-8 JSON). */
+export interface GuiSnapshotMsg { t: 'snapshot'; s: Record<string, GuiResolved> }
+export type GuiWireMsg = GuiOp | GuiSnapshotMsg;
+
+const GUI_PKT_MAX = 16 * 1024;
+const GUI_ITEM_ID_MAX = 48;
+const GUI_WIRE_TYPES: ReadonlySet<string> = new Set(['text', 'vis', 'bar', 'color', 'icon', 'gridAdd', 'gridRemove', 'gridClear', 'snapshot']);
+const TEXT_DEC_STRICT = new TextDecoder('utf-8', { fatal: true });
+
+export function encodeGuiOpPacket(msg: GuiWireMsg): Uint8Array<ArrayBuffer> {
+  const body = TEXT_ENC.encode(JSON.stringify(msg));
+  const out = new Uint8Array(body.length + 1);
+  out[0] = PKT_GUI_OP;
+  out.set(body, 1);
+  return out;
+}
+
+// Splits a snapshot by element name so each packet stays under 16 KB. The client merges packets by name.
+// A single element whose JSON alone exceeds 16 KB is sent as its own (oversized) packet.
+export function encodeGuiSnapshotPackets(s: Record<string, GuiResolved>): Uint8Array<ArrayBuffer>[] {
+  const out: Uint8Array<ArrayBuffer>[] = [];
+  let part: Record<string, GuiResolved> = {};
+  let partBytes = 0;
+  for (const [name, res] of Object.entries(s)) {
+    const bytes = TEXT_ENC.encode(JSON.stringify({ [name]: res })).length;
+    if (partBytes > 0 && partBytes + bytes > GUI_PKT_MAX - 64) {
+      out.push(encodeGuiOpPacket({ t: 'snapshot', s: part }));
+      part = {};
+      partBytes = 0;
+    }
+    part[name] = res;
+    partBytes += bytes;
+  }
+  out.push(encodeGuiOpPacket({ t: 'snapshot', s: part }));
+  return out;
+}
+
+// Returns null (never throws) for short buffers, bad UTF-8/JSON, non-objects and unknown `t`.
+export function decodeGuiOpPacket(buf: Uint8Array): GuiWireMsg | null {
+  try {
+    if (buf.length < 2 || buf[0] !== PKT_GUI_OP) return null;
+    const msg: unknown = JSON.parse(TEXT_DEC_STRICT.decode(buf.subarray(1)));
+    if (typeof msg !== 'object' || msg === null || Array.isArray(msg)) return null;
+    const { t, s } = msg as { t?: unknown; s?: unknown };
+    if (typeof t !== 'string' || !GUI_WIRE_TYPES.has(t)) return null;
+    if (t === 'snapshot' && (typeof s !== 'object' || s === null || Array.isArray(s))) return null;
+    return msg as GuiWireMsg;
+  } catch {
+    return null;
+  }
+}
+
+// Client -> Server: kind, u16 name length, name, then an optional u16 item length + item id (absent = no item bytes).
+export function encodeGuiClickPacket(name: string, itemId?: string): Uint8Array<ArrayBuffer> {
+  const bName = TEXT_ENC.encode(name);
+  const bItem = itemId === undefined ? null : TEXT_ENC.encode(itemId);
+  const out = new Uint8Array(3 + bName.length + (bItem ? 2 + bItem.length : 0));
+  const view = new DataView(out.buffer);
+  let o = 0;
+  out[o++] = PKT_GUI_CLICK;
+  view.setUint16(o, bName.length, true); o += 2;
+  out.set(bName, o); o += bName.length;
+  if (bItem) {
+    view.setUint16(o, bItem.length, true); o += 2;
+    out.set(bItem, o);
+  }
+  return out;
+}
+
+export function decodeGuiClickPacket(buf: Uint8Array): { name: string; itemId?: string } | null {
+  try {
+    if (buf.length < 3 || buf[0] !== PKT_GUI_CLICK) return null;
+    const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    let o = 1;
+    const nLen = view.getUint16(o, true); o += 2;
+    if (o + nLen > buf.length) return null;
+    const name = TEXT_DEC_STRICT.decode(buf.subarray(o, o + nLen)); o += nLen;
+    if (name.length === 0 || name.length > GUI_LIMITS.maxName) return null;
+    if (o === buf.length) return { name };
+    if (o + 2 > buf.length) return null;
+    const iLen = view.getUint16(o, true); o += 2;
+    if (o + iLen !== buf.length) return null;
+    const itemId = TEXT_DEC_STRICT.decode(buf.subarray(o, o + iLen));
+    if (itemId.length > GUI_ITEM_ID_MAX) return null;
+    return { name, itemId };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -2091,6 +2184,8 @@ export interface NetCallbacks {
   onScriptHud?: (kind: number, textA: string, textB: string) => void;
   onRemoteEvent?: (senderSlot: number, name: string, payload: string) => void;
   onScriptFx?: (fxKind: number, a: number, b: number, c: number, d: number, text: string) => void;
+  onGuiOp?: (msg: GuiWireMsg) => void;
+  onWelcome?: () => void;
 }
 
 export class NetworkManager {
@@ -2743,6 +2838,21 @@ export class NetworkManager {
     }
   }
 
+  public sendGuiClick(name: string, itemId?: string): void {
+    if (this.role !== 'client') return;
+    const pkt = encodeGuiClickPacket(name, itemId);
+    if (this.transport === 'ws' && this.wsRoom && this.wsRoom.readyState === WebSocket.OPEN) {
+      this.txBytesWindow += pkt.byteLength;
+      this.wsRoom.send(pkt);
+    } else if (this.transport === 'broadcast' && this.bc && this.peers[0]) {
+      this.txBytesWindow += pkt.byteLength;
+      this.bc.postMessage({ from: this.peers[0].id, to: 'host', data: pkt.slice() });
+    } else if (this.clientDC && this.clientDC.readyState === 'open') {
+      this.txBytesWindow += pkt.byteLength;
+      this.clientDC.send(pkt);
+    }
+  }
+
   public broadcastRemoteEvent(targetSlot: number, name: string, payload: string): void {
     if (this.role !== 'host') return;
     this.broadcastRaw(encodeRemoteEventPacket(targetSlot, name, payload));
@@ -2964,6 +3074,7 @@ export class NetworkManager {
       this.projInterp.clear();
       this.setStatus(`Connected (Slot #${this.localSlot + 1})`);
       this.cb.onRoundSync(mode, disaster, '', mapId, roundId);
+      this.cb.onWelcome?.();
     } else if (kind === PKT_SNAPSHOT) {
       const snapTick = view.byteLength >= 8 ? view.getUint32(4, true) : 0;
       if (this.lastSnapSimTime >= 0 && snapTick < this.lastSnapSimTime && this.lastSnapSimTime - snapTick < 300) {
@@ -3091,6 +3202,9 @@ export class NetworkManager {
       const tLen = o < u8.length ? view.getUint8(o++) : 0;
       const text = tLen > 0 ? TEXT_DEC.decode(u8.subarray(o, o + tLen)) : '';
       this.cb.onScriptFx?.(fxKind, a, b, c, d, text);
+    } else if (kind === PKT_GUI_OP) {
+      const msg = decodeGuiOpPacket(u8);
+      if (msg) this.cb.onGuiOp?.(msg);
     } else if (kind === PKT_PONG && u8.length >= 9) {
       const sentTs = view.getFloat64(1, true);
       const rtt = Math.max(1, Math.min(9999, performance.now() - sentTs));

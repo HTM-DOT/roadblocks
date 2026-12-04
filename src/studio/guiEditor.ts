@@ -1,0 +1,465 @@
+// Studio editor for the creator in-game GUI: element tree, 16:9 / phone canvas with a live
+// GameGuiLayer preview and an overlay for select / move / resize, and a property panel.
+// Creator text only reaches the DOM via .value or textContent (never innerHTML).
+import {
+  GUI_LIMITS, RESERVED_HOTKEYS, sanitizeGui,
+  type GuiAnchor, type GuiElement, type GuiFontSize, type GuiKind,
+} from '../engine/gui';
+import { GAME_ICON_CATEGORIES, GAME_ICON_NAMES, gameIconSvg, type GameIconName } from '../ui/gameIcons';
+import { GameGuiLayer, anchorStyle } from '../ui/gameGuiLayer';
+
+/** Empty means no hotkey. Otherwise one letter or digit that is not a reserved game key. */
+export function hotkeyError(key: string): string | null {
+  if (key === '') return null;
+  if (key.length !== 1 || !/^[a-z0-9]$/i.test(key)) return 'Hotkey must be one letter or digit.';
+  if (RESERVED_HOTKEYS.has(key.toUpperCase())) return `${key.toUpperCase()} is reserved for game controls.`;
+  return null;
+}
+
+const KINDS: GuiKind[] = ['frame', 'text', 'button', 'bar', 'grid', 'icon'];
+const ANCHORS: GuiAnchor[] = ['tl', 't', 'tr', 'l', 'c', 'r', 'bl', 'b', 'br'];
+const ANCHOR_TIP: Record<GuiAnchor, string> = {
+  tl: 'Top left', t: 'Top', tr: 'Top right', l: 'Left', c: 'Center', r: 'Right', bl: 'Bottom left', b: 'Bottom', br: 'Bottom right',
+};
+const COLORS = ['#ffffff', '#000000', '#1d2a3a', '#134a8a', '#196ec7', '#ffdf33', '#e53935', '#43a047', '#8e24aa'];
+const COLOR_FIELDS: [keyof GuiElement, string][] = [['bg', 'Background'], ['border', 'Border'], ['textColor', 'Text color'], ['barColor', 'Bar color']];
+const HEX = /^#[0-9a-f]{6}$/i;
+// x/y/w/h are % of the parent; offsets and sizes are px.
+const NUM_FIELDS: [keyof GuiElement, string][] = [
+  ['x', 'X %'], ['y', 'Y %'], ['w', 'Width %'], ['h', 'Height %'],
+  ['ox', 'X offset px'], ['oy', 'Y offset px'], ['ow', 'Width px'], ['oh', 'Height px'],
+  ['z', 'Z order'], ['radius', 'Radius px'],
+];
+
+const nextId = (els: GuiElement[]): string => {
+  const taken = new Set(els.map((e) => e.id));
+  let n = els.length + 1;
+  while (taken.has(`g${n}`)) n++;
+  return `g${n}`;
+};
+
+// Renames an element, and every grid whose gridTemplate named its old name (the template link is by name).
+export function renameElement(els: GuiElement[], id: string, name: string): GuiElement[] {
+  const old = els.find((e) => e.id === id)?.name;
+  return els.map((e) => {
+    if (e.id === id) return { ...e, name };
+    return old !== undefined && e.gridTemplate === old ? { ...e, gridTemplate: name } : e;
+  });
+}
+
+const nextName = (els: GuiElement[], kind: GuiKind): string => {
+  const base = kind.charAt(0).toUpperCase() + kind.slice(1);
+  let n = 1;
+  while (els.some((e) => e.name === `${base}${n}`)) n++;
+  return `${base}${n}`;
+};
+
+function newElement(els: GuiElement[], kind: GuiKind, parent?: string): GuiElement {
+  const el: GuiElement = {
+    id: nextId(els), name: nextName(els, kind), kind, parent, anchor: 'c',
+    x: 50, y: 50, w: 20, h: 12, ox: 0, oy: 0, ow: 0, oh: 0, visible: true, z: 0,
+  };
+  if (kind === 'frame') el.bg = '#1d2a3a';
+  if (kind === 'text') Object.assign(el, { text: 'Text', fontSize: 'md' });
+  if (kind === 'button') Object.assign(el, { text: 'Button', fontSize: 'md', bg: '#196ec7', textColor: '#ffffff' });
+  if (kind === 'bar') Object.assign(el, { w: 30, h: 4, barValue: 1, barColor: '#43a047' });
+  if (kind === 'grid') Object.assign(el, { gridCols: 4, cellW: 40, cellH: 40 });
+  if (kind === 'icon') Object.assign(el, { icon: 'star', w: 8, h: 12 });
+  return el;
+}
+
+// The element plus all descendants.
+function subtreeIds(els: GuiElement[], id: string): Set<string> {
+  const out = new Set([id]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const e of els) {
+      if (e.parent !== undefined && out.has(e.parent) && !out.has(e.id)) { out.add(e.id); grew = true; }
+    }
+  }
+  return out;
+}
+
+function addOption(sel: HTMLSelectElement, value: string, label: string): void {
+  const o = document.createElement('option');
+  o.value = value;
+  o.textContent = label;
+  sel.append(o);
+}
+
+export class GuiEditor {
+  private readonly host: HTMLElement;
+  private readonly onChange: (els: GuiElement[]) => void;
+  private els: GuiElement[];
+  private selId: string | null = null;
+  private phone = false;
+  private iconQuery = '';
+  private status = '';
+  private layer: GameGuiLayer | null = null;
+  private boxes = new Map<string, HTMLElement>();
+
+  constructor(host: HTMLElement, initial: GuiElement[], onChange: (els: GuiElement[]) => void) {
+    this.host = host;
+    this.els = sanitizeGui(initial);
+    this.onChange = onChange;
+    this.render();
+  }
+
+  public getElements(): GuiElement[] {
+    return this.els.map((e) => ({ ...e }));
+  }
+
+  public setElements(els: GuiElement[]): void {
+    this.els = sanitizeGui(els);
+    this.selId = null;
+    this.render();
+  }
+
+  public destroy(): void {
+    this.layer?.destroy();
+    this.layer = null;
+    this.host.innerHTML = '';
+  }
+
+  public render(): void {
+    this.layer?.destroy();
+    this.layer = null;
+    this.boxes.clear();
+    const sel = this.selected();
+    this.host.innerHTML = `
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-3 p-3 text-xs">
+        <div class="lg:col-span-3 rbx-subpanel p-3 space-y-2">
+          <div class="font-extrabold text-sm text-[#134a8a]">UI Elements (${this.els.length}/${GUI_LIMITS.maxElements})</div>
+          <div class="flex gap-1.5">
+            <select id="gu-kind" class="flex-1 bg-white border border-[#aeb7c4] rounded px-2 py-1">
+              ${KINDS.map((k) => `<option value="${k}">${k}</option>`).join('')}
+            </select>
+            <button id="gu-add" type="button" class="rbx-btn-blue px-2.5 py-1 rounded text-[11px] font-bold">+ Add</button>
+          </div>
+          <div class="text-[10px] text-[#556375]">New elements are placed inside the selected element.</div>
+          <div id="gu-tree" class="space-y-0.5 max-h-[460px] overflow-y-auto"></div>
+        </div>
+        <div class="lg:col-span-5 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <div class="inline-flex rounded border border-[#8fb0d6] overflow-hidden">
+              <button data-gphone="0" type="button" class="px-2.5 py-1 font-bold ${this.phone ? 'bg-white text-[#243040]' : 'bg-[#196ec7] text-white'}">16:9</button>
+              <button data-gphone="1" type="button" class="px-2.5 py-1 font-bold border-l border-[#aeb7c4] ${this.phone ? 'bg-[#196ec7] text-white' : 'bg-white text-[#243040]'}">Phone 19.5:9</button>
+            </div>
+            <span id="gu-status" class="text-[#b91c1c] text-[11px] text-right"></span>
+          </div>
+          <div id="gu-frame" class="relative w-full overflow-hidden bg-[#6eb2ee] ${this.phone ? 'rounded-[26px] border-[8px] border-[#1d2530]' : 'rounded border border-[#8fb0d6]'}" style="aspect-ratio: ${this.phone ? '19.5 / 9' : '16 / 9'}">
+            <div id="gu-preview" class="absolute inset-0 pointer-events-none"></div>
+            <div id="gu-overlay" class="absolute inset-0 pointer-events-none"></div>
+          </div>
+          <div class="text-[10px] text-[#556375]">Click an element to select it. Drag to move; drag the blue corner to resize.</div>
+        </div>
+        <div id="gu-props" class="lg:col-span-4 rbx-subpanel p-3 space-y-2.5">
+          ${sel ? this.propsHtml(sel) : '<div class="text-[#556375]">Select an element in the tree or on the canvas to edit it.</div>'}
+        </div>
+      </div>`;
+    (this.host.querySelector('#gu-status') as HTMLElement).textContent = this.status;
+    this.buildTree();
+    this.mountBoxes(this.host.querySelector('#gu-overlay') as HTMLElement, undefined);
+    if (sel) this.fillProps(sel);
+    this.bind(sel);
+    this.drawPreview();
+  }
+
+  private selected(): GuiElement | undefined {
+    const e = this.els.find((x) => x.id === this.selId);
+    if (!e) this.selId = null;
+    return e;
+  }
+
+  private select(id: string | null): void {
+    this.selId = id;
+    this.status = '';
+    this.render();
+  }
+
+  // Validates through sanitizeGui: a dropped element means the change broke a rule (name, limit, depth).
+  private commit(next: GuiElement[]): void {
+    const out = sanitizeGui(next);
+    if (out.length !== next.length) {
+      this.status = 'Change rejected: duplicate name, too many elements, or nested too deep.';
+      this.render();
+      return;
+    }
+    this.els = out;
+    this.status = '';
+    this.render();
+    this.onChange(this.getElements());
+  }
+
+  private patch(id: string, p: Partial<GuiElement>): void {
+    this.commit(this.els.map((e) => (e.id === id ? { ...e, ...p } : e)));
+  }
+
+  private drawPreview(): void {
+    this.layer?.destroy();
+    const host = this.host.querySelector('#gu-preview') as HTMLElement | null;
+    this.layer = host ? new GameGuiLayer(host, this.els, () => {}) : null;
+  }
+
+  private buildTree(): void {
+    const tree = this.host.querySelector('#gu-tree') as HTMLElement;
+    if (this.els.length === 0) { tree.textContent = 'No elements yet.'; return; }
+    const visit = (parent: string | undefined, depth: number): void => {
+      for (const e of this.els) {
+        if (e.parent !== parent) continue;
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.dataset.gsel = e.id;
+        row.className = `w-full flex items-center justify-between gap-2 py-1 pr-2 rounded text-left cursor-pointer ${e.id === this.selId ? 'bg-[#dbeafe]' : 'hover:bg-[#f4f7fb]'}`;
+        row.style.paddingLeft = `${6 + depth * 14}px`;
+        const name = document.createElement('span');
+        name.className = 'font-bold text-[#16202c] truncate';
+        name.textContent = e.name;
+        const meta = document.createElement('span');
+        meta.className = 'text-[10px] text-[#556375] shrink-0';
+        meta.textContent = `${e.kind}${e.template ? ' · template' : ''}${e.visible ? '' : ' · hidden'}`;
+        row.append(name, meta);
+        row.addEventListener('click', () => this.select(e.id));
+        tree.append(row);
+        visit(e.id, depth + 1);
+      }
+    };
+    visit(undefined, 0);
+  }
+
+  // Transparent boxes mirror the tree (nested, positioned with the preview's anchorStyle) so pointer
+  // hits resolve to the element. Template subtrees are not drawn by the layer, so they get no box.
+  private mountBoxes(root: HTMLElement, parent: string | undefined): void {
+    for (const e of this.els) {
+      if (e.parent !== parent || e.template) continue;
+      const sel = e.id === this.selId;
+      const box = document.createElement('div');
+      box.dataset.gbox = e.id;
+      Object.assign(box.style, anchorStyle(e), {
+        pointerEvents: 'auto', boxSizing: 'border-box', cursor: 'move',
+        opacity: e.visible ? '1' : '0.45',
+        border: sel ? '2px solid #196ec7' : '1px dashed rgba(19,74,138,0.7)',
+      });
+      box.addEventListener('pointerdown', (ev) => { ev.stopPropagation(); this.startDrag(ev, e.id, 'move'); });
+      if (sel) {
+        const handle = document.createElement('div');
+        Object.assign(handle.style, {
+          position: 'absolute', right: '-6px', bottom: '-6px', width: '11px', height: '11px',
+          background: '#196ec7', border: '1px solid #fff', cursor: 'nwse-resize', pointerEvents: 'auto',
+        });
+        handle.addEventListener('pointerdown', (ev) => { ev.stopPropagation(); this.startDrag(ev, e.id, 'resize'); });
+        box.append(handle);
+      }
+      root.append(box);
+      this.boxes.set(e.id, box);
+      this.mountBoxes(box, e.id);
+    }
+  }
+
+  // Pointer deltas become % of the parent box. Only the dragged box and the preview are updated live;
+  // the full editor re-renders once on pointer up.
+  private startDrag(ev: PointerEvent, id: string, mode: 'move' | 'resize'): void {
+    const start = this.els.find((e) => e.id === id);
+    const parentBox = this.boxes.get(id)?.parentElement;
+    if (ev.button !== 0 || !start || !parentBox) return;
+    const pr = parentBox.getBoundingClientRect();
+    if (pr.width === 0 || pr.height === 0) return;
+    if (this.selId !== id) this.select(id);
+    const sx = ev.clientX;
+    const sy = ev.clientY;
+    let moved = false;
+    const onMove = (m: PointerEvent) => {
+      if (!moved && Math.abs(m.clientX - sx) + Math.abs(m.clientY - sy) < 3) return;
+      moved = true;
+      const dx = ((m.clientX - sx) / pr.width) * 100;
+      const dy = ((m.clientY - sy) / pr.height) * 100;
+      const p: Partial<GuiElement> = mode === 'move' ? { x: start.x + dx, y: start.y + dy } : { w: start.w + dx, h: start.h + dy };
+      this.els = sanitizeGui(this.els.map((e) => (e.id === id ? { ...e, ...p } : e)));
+      const live = this.els.find((e) => e.id === id);
+      const box = this.boxes.get(id);
+      if (live && box) Object.assign(box.style, anchorStyle(live));
+      this.drawPreview();
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      if (moved) this.commit(this.els);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  }
+
+  private propsHtml(e: GuiElement): string {
+    const numFields: [keyof GuiElement, string][] = [...NUM_FIELDS];
+    if (e.kind === 'bar') numFields.push(['barValue', 'Bar value 0..1']);
+    if (e.kind === 'grid') numFields.push(['gridCols', 'Columns'], ['cellW', 'Cell width px'], ['cellH', 'Cell height px']);
+    const num = ([f, label]: [keyof GuiElement, string]) =>
+      `<label class="block text-[11px] font-bold text-[#354354]">${label}<input type="number" step="any" data-f="${f}" data-num="1" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5 font-mono" /></label>`;
+    const anchors = ANCHORS.map((a) => `<button type="button" data-ganchor="${a}" title="${ANCHOR_TIP[a]}" class="h-7 rounded border text-[10px] font-bold ${a === e.anchor ? 'bg-[#196ec7] text-white border-[#196ec7]' : 'bg-white border-[#aeb7c4] text-[#243040]'}">${a}</button>`).join('');
+    const colors = COLOR_FIELDS.map(([f, label]) => `
+      <div>
+        <div class="font-bold text-[#354354] mb-0.5">${label}</div>
+        <div class="flex flex-wrap items-center gap-1">
+          ${COLORS.map((c) => `<button type="button" data-gcolor="${f}" data-v="${c}" title="${c}" style="background:${c}" class="w-4 h-4 rounded-xs border border-black/30"></button>`).join('')}
+          <button type="button" data-gclear="${f}" class="text-[10px] px-1 rounded bg-[#eef2f7] text-[#243040]">none</button>
+          <input type="text" data-f="${f}" data-hex="1" maxlength="7" placeholder="#rrggbb" class="w-24 bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5 font-mono" />
+        </div>
+      </div>`).join('');
+    const textFields = e.kind === 'text' || e.kind === 'button' ? `
+      <label class="block font-bold text-[#354354]">Text<input type="text" data-f="text" maxlength="${GUI_LIMITS.maxText}" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1" /></label>
+      <label class="block font-bold text-[#354354]">Font size
+        <select data-f="fontSize" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-1">
+          <option value="">default</option><option value="sm">sm</option><option value="md">md</option><option value="lg">lg</option><option value="xl">xl</option>
+        </select></label>` : '';
+    const hotkey = e.kind === 'button' ? `
+      <label class="block font-bold text-[#354354]">Hotkey (one letter or digit)<input type="text" data-f="key" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1 font-mono" /></label>
+      <div id="gu-keyerr" class="text-[#b91c1c] text-[11px]"></div>` : '';
+    const grid = e.kind === 'grid' ? `
+      <label class="block font-bold text-[#354354]">Cell template (child with "template" checked)
+        <select id="gu-tpl" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-1"></select></label>` : '';
+    return `
+      <div class="font-extrabold text-sm text-[#134a8a]">Properties</div>
+      <label class="block font-bold text-[#354354]">Name<input type="text" data-f="name" maxlength="${GUI_LIMITS.maxName}" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1" /></label>
+      <div class="grid grid-cols-2 gap-2">
+        <label class="block font-bold text-[#354354]">Kind
+          <select data-f="kind" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-1">${KINDS.map((k) => `<option value="${k}">${k}</option>`).join('')}</select></label>
+        <label class="block font-bold text-[#354354]">Parent<select id="gu-parent" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-1"></select></label>
+      </div>
+      <div class="flex items-center gap-3 font-bold text-[#243040]">
+        <label class="flex items-center gap-1"><input type="checkbox" data-f="visible" /> Visible</label>
+        <label class="flex items-center gap-1" title="Drawn only as a grid cell, not directly"><input type="checkbox" data-f="template" /> Grid template</label>
+      </div>
+      <div class="grid grid-cols-[auto_1fr] gap-3 items-start">
+        <div><div class="font-bold text-[#354354] mb-1">Anchor</div><div class="grid grid-cols-3 gap-1 w-24">${anchors}</div></div>
+        <div class="grid grid-cols-2 gap-2">${numFields.map(num).join('')}</div>
+      </div>
+      ${colors}
+      ${textFields}
+      ${hotkey}
+      ${grid}
+      <div>
+        <div class="font-bold text-[#354354] mb-1">Icon</div>
+        <input id="gu-iq" type="search" placeholder="Search icons" class="mb-1.5 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1" />
+        <div id="gu-icons" class="max-h-44 overflow-y-auto space-y-1.5"></div>
+      </div>
+      <button id="gu-del" type="button" class="w-full px-2 py-1 rounded border border-[#e0a0a0] text-[#b91c1c] font-bold hover:bg-[#fee2e2]">Delete element and its children</button>`;
+  }
+
+  // Fills inputs by .value / .checked and rebuilds the parent and template selects from element names.
+  private fillProps(e: GuiElement): void {
+    const props = this.host.querySelector('#gu-props') as HTMLElement;
+    props.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-f]').forEach((inp) => {
+      const v = (e as unknown as Record<string, unknown>)[inp.dataset.f!];
+      if (inp instanceof HTMLInputElement && inp.type === 'checkbox') inp.checked = v === true;
+      else inp.value = typeof v === 'number' ? String(Math.round(v * 100) / 100) : typeof v === 'string' ? v : '';
+    });
+    const parent = props.querySelector('#gu-parent') as HTMLSelectElement;
+    const blocked = subtreeIds(this.els, e.id);
+    addOption(parent, '', '(none)');
+    for (const o of this.els) if (!blocked.has(o.id)) addOption(parent, o.id, o.name);
+    parent.value = e.parent ?? '';
+    const tpl = props.querySelector('#gu-tpl') as HTMLSelectElement | null;
+    if (tpl) {
+      addOption(tpl, '', '(none)');
+      for (const c of this.els) if (c.parent === e.id && c.template) addOption(tpl, c.name, c.name);
+      tpl.value = e.gridTemplate ?? '';
+    }
+    this.renderIcons(e);
+  }
+
+  private renderIcons(e: GuiElement): void {
+    const box = this.host.querySelector('#gu-icons') as HTMLElement | null;
+    if (!box) return;
+    const q = this.iconQuery.trim().toLowerCase();
+    const cell = (name: string) => `<button type="button" data-gicon="${name}" title="${name}" class="w-7 h-7 rounded border flex items-center justify-center ${name === e.icon ? 'border-[#196ec7] bg-[#dbeafe]' : 'border-[#c3cbd6] bg-white hover:bg-[#f4f7fb]'}">${gameIconSvg(name as GameIconName, 'w-4 h-4')}</button>`;
+    const listed = new Set<string>(Object.values(GAME_ICON_CATEGORIES).flat());
+    const groups: [string, string[]][] = [...Object.entries(GAME_ICON_CATEGORIES), ['other', GAME_ICON_NAMES.filter((n) => !listed.has(n))]];
+    const body = groups.map(([cat, names]) => {
+      const hits = names.filter((n) => !q || n.toLowerCase().includes(q) || cat.includes(q));
+      return hits.length ? `<div><div class="text-[10px] font-bold text-[#556375] mb-0.5">${cat}</div><div class="flex flex-wrap gap-1">${hits.map(cell).join('')}</div></div>` : '';
+    }).join('');
+    box.innerHTML = `<button type="button" data-gicon="" class="mb-1 px-2 py-0.5 rounded border border-[#c3cbd6] bg-white text-[10px] font-bold">No icon</button>${body || '<div class="text-[#556375]">No icons match.</div>'}`;
+  }
+
+  private bind(sel: GuiElement | undefined): void {
+    const $ = (s: string) => this.host.querySelector(s) as HTMLElement | null;
+    $('#gu-add')?.addEventListener('click', () => {
+      const kind = ($('#gu-kind') as HTMLSelectElement).value as GuiKind;
+      const el = newElement(this.els, kind, this.selId ?? undefined);
+      this.selId = el.id;
+      this.commit([...this.els, el]);
+    });
+    this.host.querySelectorAll<HTMLElement>('[data-gphone]').forEach((b) => {
+      b.addEventListener('click', () => { this.phone = b.dataset.gphone === '1'; this.render(); });
+    });
+    $('#gu-frame')?.addEventListener('pointerdown', (ev) => { if (ev.target === ev.currentTarget) this.select(null); });
+    if (!sel) return;
+    const id = sel.id;
+    this.host.querySelectorAll<HTMLElement>('[data-ganchor]').forEach((b) => {
+      b.addEventListener('click', () => this.patch(id, { anchor: b.dataset.ganchor as GuiAnchor }));
+    });
+    this.host.querySelectorAll<HTMLElement>('[data-gcolor]').forEach((b) => {
+      b.addEventListener('click', () => this.patch(id, { [b.dataset.gcolor!]: b.dataset.v } as Partial<GuiElement>));
+    });
+    this.host.querySelectorAll<HTMLElement>('[data-gclear]').forEach((b) => {
+      b.addEventListener('click', () => this.patch(id, { [b.dataset.gclear!]: undefined } as Partial<GuiElement>));
+    });
+    this.host.querySelectorAll<HTMLInputElement | HTMLSelectElement>('#gu-props [data-f]').forEach((inp) => {
+      inp.addEventListener('change', () => this.onField(id, inp));
+    });
+    $('#gu-parent')?.addEventListener('change', (e) => this.patch(id, { parent: (e.target as HTMLSelectElement).value || undefined }));
+    $('#gu-tpl')?.addEventListener('change', (e) => this.patch(id, { gridTemplate: (e.target as HTMLSelectElement).value || undefined }));
+    $('#gu-iq')?.addEventListener('input', (e) => {
+      this.iconQuery = (e.target as HTMLInputElement).value;
+      this.renderIcons(sel);
+    });
+    $('#gu-icons')?.addEventListener('click', (e) => {
+      const b = (e.target as HTMLElement).closest<HTMLElement>('[data-gicon]');
+      if (b) this.patch(id, { icon: (b.dataset.gicon || undefined) as GameIconName | undefined });
+    });
+    $('#gu-del')?.addEventListener('click', () => {
+      const drop = subtreeIds(this.els, id);
+      this.selId = null;
+      this.commit(this.els.filter((e) => !drop.has(e.id)));
+    });
+  }
+
+  // Invalid input is refused here (hotkey message, or the field re-renders from the stored value).
+  private onField(id: string, inp: HTMLInputElement | HTMLSelectElement): void {
+    const f = inp.dataset.f as keyof GuiElement;
+    const raw = inp.value;
+    if (f === 'name') {
+      const name = raw.trim();
+      if (name) this.commit(renameElement(this.els, id, name.slice(0, GUI_LIMITS.maxName)));
+      else this.render();
+      return;
+    }
+    if (inp instanceof HTMLInputElement && inp.type === 'checkbox') {
+      this.patch(id, { [f]: inp.checked } as Partial<GuiElement>);
+      return;
+    }
+    if (inp.dataset.hex !== undefined) {
+      const v = raw.trim();
+      if (v === '' || HEX.test(v)) this.patch(id, { [f]: v || undefined } as Partial<GuiElement>);
+      else { this.status = 'Colors use #rrggbb.'; this.render(); }
+      return;
+    }
+    if (inp.dataset.num !== undefined) {
+      const n = Number(raw);
+      if (raw.trim() !== '' && Number.isFinite(n)) this.patch(id, { [f]: n } as Partial<GuiElement>);
+      else this.render();
+      return;
+    }
+    if (f === 'key') {
+      const v = raw.trim();
+      const err = hotkeyError(v);
+      if (err) { (this.host.querySelector('#gu-keyerr') as HTMLElement).textContent = err; return; }
+      this.patch(id, { key: v ? v.toUpperCase() : undefined });
+      return;
+    }
+    if (f === 'kind') { this.patch(id, { kind: raw as GuiKind }); return; }
+    if (f === 'fontSize') { this.patch(id, { fontSize: (raw || undefined) as GuiFontSize | undefined }); return; }
+    this.patch(id, { [f]: raw } as Partial<GuiElement>);
+  }
+}

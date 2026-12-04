@@ -55,6 +55,10 @@ import {
   TAG_OP_MOVE,
   applyTagOpsPacket,
   type TagOpEntry,
+  PKT_GUI_CLICK,
+  decodeGuiClickPacket,
+  encodeGuiOpPacket,
+  encodeGuiSnapshotPackets,
 } from '../src/engine/netcode';
 import {
   AVATAR_BYTES,
@@ -78,6 +82,7 @@ import type {
   WorldStateDelta,
 } from './types';
 import { fitPlayerData, sanitizeDataStoreValue } from './datastore';
+import { GUI_ALL, GUI_LIMITS, GuiState, sanitizeGui, type GuiElement } from '../src/engine/gui';
 import type { RoadblocksRepository } from './db';
 
 const FIXED_DT = 1 / 30;
@@ -165,6 +170,8 @@ interface RoomPlayerState {
   remoteWindowStart: number;
   remoteCount: number;
   lastAvatarMs: number;
+  guiTokens: number; // click token bucket; capacity and refill are GUI_LIMITS.maxClicksPerSec
+  guiRefillMs: number;
 }
 
 export interface ServerGameRoomTransport {
@@ -189,6 +196,8 @@ export class ServerGameRoom {
   private simAccum = 0;
   private disposed = false;
   private allowedToolCount = 3;
+  public guiDefs: GuiElement[] = [];
+  public gui = new GuiState([]);
   private pendingTagOps: TagOpEntry[] = [];
   private readonly latestTagState = new Map<string, TagStateRecord>();
 
@@ -277,6 +286,19 @@ export class ServerGameRoom {
           this.transport.broadcastBinaryToRoom(pkt);
         } else {
           const cid = this.slotToClient.get(targetSlot);
+          if (cid) this.transport.sendBinaryToClient(cid, pkt);
+        }
+      },
+      onGuiOp: (slot, op) => {
+        // A per-slot op for a slot with no client would be inherited by the next player who takes it.
+        if (slot !== GUI_ALL && !this.slotToClient.has(slot)) return;
+        const applied = this.gui.apply(slot, op);
+        if (!applied) return;
+        const pkt = Buffer.from(encodeGuiOpPacket(applied));
+        if (slot === GUI_ALL) {
+          this.transport.broadcastBinaryToRoom(pkt);
+        } else {
+          const cid = this.slotToClient.get(slot);
           if (cid) this.transport.sendBinaryToClient(cid, pkt);
         }
       },
@@ -455,6 +477,8 @@ export class ServerGameRoom {
         community.customTools
       );
       this.allowedToolCount = Math.min(6, this.world.customTools ? this.world.customTools.length : 0);
+      this.guiDefs = sanitizeGui(community.customGui);
+      this.gui = new GuiState(this.guiDefs); // before loadScripts: start-hat GUI ops must land in it
       // Load ONLY 'server'-context scripts on the authoritative server
       this.scriptRuntime.loadScripts(community.scripts || [], 'server');
       this.scriptRuntime.triggerGameStart();
@@ -602,6 +626,8 @@ export class ServerGameRoom {
       remoteWindowStart: now,
       remoteCount: 0,
       lastAvatarMs: 0,
+      guiTokens: GUI_LIMITS.maxClicksPerSec,
+      guiRefillMs: now,
     });
     this.slotToClient.set(slot, clientId);
 
@@ -629,12 +655,21 @@ export class ServerGameRoom {
 
     this.world.bSyncAllDynTicks = 6;
     this.world.bSyncAllBricksTicks = Math.min(30, Math.ceil(this.world.bChangedCount / 160) + 2);
+    this.gui.dropPlayer(slot); // a new player must not inherit the previous occupant's GUI overrides
     this.sendWelcomeToClient(clientId, slot);
+    this.sendGuiSnapshot(clientId, slot); // after welcome: the client resets GUI state on welcome
     this.transport.broadcastBinaryToRoom(Buffer.from(encodeAvatarPacket(slot, safeAv, safeName)));
     if (customTShirtPixels && customTShirtPixels.length === 256) {
       this.transport.broadcastBinaryToRoom(Buffer.from(encodeCustomTShirtPacket(slot, customTShirtPixels)));
     }
     this.transport.broadcastBinaryToRoom(Buffer.from(encodeChatPacket(slot, `${safeName} joined the game!`)));
+  }
+
+  /** Resolved GUI state for one slot (shared layer plus its overrides), split into packets of at most 16 KB. */
+  private sendGuiSnapshot(clientId: string, slot: number): void {
+    for (const pkt of encodeGuiSnapshotPackets(this.gui.snapshot(slot))) {
+      this.transport.sendBinaryToClient(clientId, Buffer.from(pkt));
+    }
   }
 
   public sendWelcomeToClient(clientId: string, slot: number): void {
@@ -865,6 +900,7 @@ export class ServerGameRoom {
       this.world.pConnected[p.slot] = 1;
       this.world.spawnPlayerAtMapSpawn(p.slot, this.simCallbacks);
       this.sendWelcomeToClient(p.clientId, p.slot);
+      this.sendGuiSnapshot(p.clientId, p.slot); // loadPlaceWorld rebuilt GuiState, so re-sync every client
     }
     this.world.bSyncAllDynTicks = 6;
     this.world.bSyncAllBricksTicks = 30;
@@ -940,6 +976,7 @@ export class ServerGameRoom {
       this.world.pConnected[p.slot] = 0;
       this.world.pAlive[p.slot] = 0;
       this.resetPlayerSlot(p.slot);
+      this.gui.dropPlayer(p.slot);
       const rec = this.playerData.get(p.slot);
       this.playerData.delete(p.slot);
       if (rec) this.flushPlayer(rec);
@@ -1009,6 +1046,7 @@ export class ServerGameRoom {
       // Re-send welcome on join retry / reconnect (only if client hasn't simulated inputs yet)
       if (p.lastSeq === 0) {
         this.sendWelcomeToClient(clientId, s);
+        this.sendGuiSnapshot(clientId, s);
       }
       return;
     }
@@ -1083,6 +1121,26 @@ export class ServerGameRoom {
           );
         }
       }
+      return;
+    }
+
+    if (kind === PKT_GUI_CLICK) {
+      const click = decodeGuiClickPacket(buf);
+      if (!click) return;
+      const cap = GUI_LIMITS.maxClicksPerSec;
+      p.guiTokens = Math.min(cap, p.guiTokens + (Math.max(0, now - p.guiRefillMs) * cap) / 1000);
+      p.guiRefillMs = now;
+      if (p.guiTokens < 1) return;
+      p.guiTokens -= 1;
+      // Click targets come from the server's own GUI state; the slot is the room's, never the packet's.
+      if (!this.gui.isClickable(s, click.name)) return;
+      // Grid clicks must name an item this slot can see; button clicks carry no item.
+      const isGrid = this.guiDefs.find((g) => g.name === click.name)?.kind === 'grid';
+      const itemOk = isGrid
+        ? click.itemId !== undefined && this.gui.hasItem(s, click.name, click.itemId)
+        : click.itemId === undefined;
+      if (!itemOk) return;
+      this.scriptRuntime.triggerGuiClick(s, click.name, click.itemId);
       return;
     }
 

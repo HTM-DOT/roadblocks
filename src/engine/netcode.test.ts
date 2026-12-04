@@ -19,6 +19,13 @@ import {
   TAG_OP_POS,
   TAG_OP_ANCHORED,
   TAG_OP_KILL,
+  PKT_GUI_OP,
+  PKT_GUI_CLICK,
+  encodeGuiOpPacket,
+  decodeGuiOpPacket,
+  encodeGuiSnapshotPackets,
+  encodeGuiClickPacket,
+  decodeGuiClickPacket,
 } from './netcode';
 import {
   WorldState,
@@ -519,4 +526,56 @@ test('snapshot replicates NPC pool (position, yaw, hp, mode)', () => {
   assert.ok(Math.abs(client.nYaw[0] - 1.25) < 0.01);
   assert.ok(client.nHp[0] > 0, 'Alive NPC must replicate as alive');
   assert.equal(client.nColor[0], 3, 'Torso color must replicate');
+});
+
+test('gui op round-trips', () => {
+  const op = { t: 'text' as const, n: 'HUD', v: 'hi' };
+  const pkt = encodeGuiOpPacket(op);
+  assert.equal(pkt[0], PKT_GUI_OP);
+  assert.deepEqual(decodeGuiOpPacket(pkt), op);
+  const snap = { t: 'snapshot' as const, s: { HUD: { text: 'hi', visible: false, items: [{ id: 'a', icon: 'sword', text: 'x' }] } } };
+  assert.deepEqual(decodeGuiOpPacket(encodeGuiOpPacket(snap)), snap);
+});
+
+test('decode rejects garbage', () => {
+  const enc = (s: string) => [...new TextEncoder().encode(s)];
+  const bad: Uint8Array[] = [
+    new Uint8Array(0),
+    Uint8Array.of(PKT_GUI_OP),
+    Uint8Array.of(PKT_GUI_OP, 0xff, 0xfe),
+    Uint8Array.from([PKT_GUI_OP, ...enc('{nope')]),
+    Uint8Array.from([PKT_GUI_OP, ...enc('[1,2]')]),
+    Uint8Array.from([PKT_GUI_OP, ...enc('null')]),
+    Uint8Array.from([PKT_GUI_OP, ...enc('{"t":"bogus"}')]),
+    Uint8Array.from([PKT_GUI_OP, ...enc('{"t":"snapshot"}')]),
+    Uint8Array.from([PKT_GUI_OP + 1, ...enc('{"t":"vis","n":"A","v":"show"}')]),
+  ];
+  for (const b of bad) assert.equal(decodeGuiOpPacket(b), null);
+});
+
+test('large snapshots split into packets of at most 16 KB that merge back', () => {
+  const s: Record<string, { text: string }> = {};
+  for (let i = 0; i < 300; i++) s[`el${i}`] = { text: 'x'.repeat(200) };
+  const pkts = encodeGuiSnapshotPackets(s);
+  assert.ok(pkts.length > 1);
+  const merged: Record<string, unknown> = {};
+  for (const p of pkts) {
+    assert.ok(p.byteLength <= 16 * 1024);
+    const m = decodeGuiOpPacket(p);
+    assert.ok(m && m.t === 'snapshot');
+    Object.assign(merged, m.s);
+  }
+  assert.deepEqual(merged, s);
+});
+
+test('gui click round-trips and validates name and item id', () => {
+  assert.deepEqual(decodeGuiClickPacket(encodeGuiClickPacket('Buy')), { name: 'Buy' });
+  assert.deepEqual(decodeGuiClickPacket(encodeGuiClickPacket('Shop', 'sword')), { name: 'Shop', itemId: 'sword' });
+  assert.deepEqual(decodeGuiClickPacket(encodeGuiClickPacket('Shop', '')), { name: 'Shop', itemId: '' });
+  assert.equal(decodeGuiClickPacket(encodeGuiClickPacket('x'.repeat(33))), null);
+  assert.equal(decodeGuiClickPacket(encodeGuiClickPacket('Shop', 'i'.repeat(49))), null);
+  assert.equal(decodeGuiClickPacket(encodeGuiClickPacket('')), null);
+  assert.equal(decodeGuiClickPacket(Uint8Array.of(PKT_GUI_CLICK)), null);
+  assert.equal(decodeGuiClickPacket(Uint8Array.of(PKT_GUI_CLICK, 5, 0, 65)), null, 'declared length past end');
+  assert.equal(decodeGuiClickPacket(Uint8Array.of(PKT_GUI_OP, 1, 0, 65)), null, 'wrong kind byte');
 });

@@ -4,6 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { RoadblocksStudioEngine, STUDIO_PARTS, MAX_STUDIO_BRICKS } from './studio';
+import { hotkeyError } from './guiEditor';
+import { isGameIcon } from '../ui/gameIcons';
+import { sanitizeGui } from '../engine/gui';
 import {
   WorldState,
   stepWorld,
@@ -40,7 +43,8 @@ import {
 } from '../engine/netcode';
 import { CUSTOM_TOOL_PRESETS } from './toolEditor';
 import { BLOCK_SPECS, SCRIPT_TEMPLATES } from './blockScript';
-import { packBricks, unpackBricks, sanitizePlaceForPlay, type PublishedPlaceRecord } from '../../server/types';
+import { RPG_HUD_GUI } from './rpgHudTemplate';
+import { packBricks, unpackBricks, sanitizePlaceForPlay, type BlockNode, type PublishedPlaceRecord } from '../../server/types';
 import { PlaytestDataStore } from '../engine/playtestDataStore';
 import { RoadblocksRepository } from '../../server/db';
 import { ServerGameRoom } from '../../server/gameRoom';
@@ -665,4 +669,88 @@ test('Playtest DataStore: saves/loads player keys, ranks leaderboards, clear() w
   assert.equal(h.onDataStoreLoad!(0, 'coins'), undefined);
   assert.equal(h.onLeaderboardTopScore!('wins', 1), 0);
   assert.equal(h.onLeaderboardRank!(0, 'wins'), 0);
+});
+
+test('hotkeyError rejects W and multi-char keys, accepts z and empty', () => {
+  assert.equal(hotkeyError(''), null);
+  assert.equal(hotkeyError('z'), null);
+  assert.equal(hotkeyError('Z'), null);
+  assert.ok(hotkeyError('W'));
+  assert.ok(hotkeyError('w'));
+  assert.ok(hotkeyError('AB'));
+  assert.ok(hotkeyError('#'));
+});
+
+test('sanitizeGui round-trip keeps an editor-shaped ability bar with Z/X/C buttons', () => {
+  const base = { anchor: 'tl', x: 0, y: 0, w: 10, h: 10, ox: 0, oy: 0, ow: 0, oh: 0, visible: true, z: 0 };
+  const bar = [
+    { ...base, id: 'g1', name: 'AbilityBar', kind: 'frame', x: 30, y: 85, w: 40, h: 12 },
+    { ...base, id: 'g2', name: 'AbilityZ', kind: 'button', parent: 'g1', key: 'Z', icon: 'flame' },
+    { ...base, id: 'g3', name: 'AbilityX', kind: 'button', parent: 'g1', key: 'x', icon: 'ice' },
+    { ...base, id: 'g4', name: 'AbilityC', kind: 'button', parent: 'g1', key: 'C', icon: 'lightning' },
+  ];
+  const once = sanitizeGui(JSON.parse(JSON.stringify(bar)));
+  const twice = sanitizeGui(JSON.parse(JSON.stringify(once)));
+  assert.deepEqual(twice, once);
+  const buttons = twice.filter((e) => e.kind === 'button' && e.parent === 'g1');
+  assert.equal(buttons.length, 3);
+  assert.deepEqual(buttons.map((b) => b.key), ['Z', 'X', 'C']);
+});
+
+test('RPG HUD template references only element names present in its sample GUI', () => {
+  const tpl = SCRIPT_TEMPLATES.find((t) => t.id === 'tpl_rpg_hud');
+  assert.ok(tpl, 'Missing RPG HUD template');
+  const names = new Set(RPG_HUD_GUI.map((e) => e.name));
+  const refs: string[] = [];
+  const walk = (node: BlockNode | null | undefined): void => {
+    if (!node) return;
+    if (node.op.startsWith('gui_') || node.op.startsWith('ev_gui_')) {
+      for (const key of ['name', 'grid'] as const) {
+        const v = node.fields[key];
+        if (typeof v === 'string') refs.push(v);
+      }
+    }
+    for (const input of Object.values(node.inputs ?? {})) walk(input);
+    node.body?.forEach(walk);
+    node.elseBody?.forEach(walk);
+  };
+  for (const stack of tpl.build().stacks) stack.forEach(walk);
+  assert.ok(refs.length >= 6, 'Template should reference the GUI');
+  for (const ref of refs) assert.ok(names.has(ref), `Template references unknown GUI element "${ref}"`);
+});
+
+test('RPG_HUD_GUI survives sanitizeGui unchanged', () => {
+  const clean = sanitizeGui(RPG_HUD_GUI);
+  assert.equal(clean.length, RPG_HUD_GUI.length);
+  assert.deepEqual(clean.map((e) => e.name), RPG_HUD_GUI.map((e) => e.name));
+  assert.deepEqual(clean, RPG_HUD_GUI);
+  for (const e of RPG_HUD_GUI) {
+    if (e.icon !== undefined) assert.ok(isGameIcon(e.icon), `${e.name} has unknown icon ${e.icon}`);
+    if (e.key !== undefined) assert.equal(hotkeyError(e.key), null, `${e.name} has bad key ${e.key}`);
+  }
+});
+
+test('RPG_HUD_GUI root boxes keep clear of the platform top bar and tool hotbar', () => {
+  const H: Record<string, 'L' | 'C' | 'R'> = { tl: 'L', l: 'L', bl: 'L', tr: 'R', r: 'R', br: 'R', t: 'C', c: 'C', b: 'C' };
+  const V: Record<string, 'T' | 'M' | 'B'> = { tl: 'T', t: 'T', tr: 'T', l: 'M', c: 'M', r: 'M', bl: 'B', b: 'B', br: 'B' };
+  for (const e of RPG_HUD_GUI.filter((g) => g.parent === undefined)) {
+    const left = H[e.anchor] === 'R' ? e.x - e.w : H[e.anchor] === 'C' ? e.x - e.w / 2 : e.x;
+    const top = V[e.anchor] === 'B' ? e.y - e.h : V[e.anchor] === 'M' ? e.y - e.h / 2 : e.y;
+    const bottom = top + e.h;
+    // Keeps the template clear of the platform top bar (first ~8%).
+    assert.ok(top >= 8, `${e.name} top ${top}% is under the platform top bar`);
+    // Keeps the template clear of the tool hotbar (bottom-center, above 88%).
+    if (left < 60 && left + e.w > 40) assert.ok(bottom <= 88, `${e.name} bottom ${bottom}% is under the tool hotbar`);
+  }
+});
+
+test('RPG_HUD_GUI boxes stay inside their parent (anchor-point coords, 0..100%)', () => {
+  const H: Record<string, 'L' | 'C' | 'R'> = { tl: 'L', l: 'L', bl: 'L', tr: 'R', r: 'R', br: 'R', t: 'C', c: 'C', b: 'C' };
+  const V: Record<string, 'T' | 'M' | 'B'> = { tl: 'T', t: 'T', tr: 'T', l: 'M', c: 'M', r: 'M', bl: 'B', b: 'B', br: 'B' };
+  for (const e of RPG_HUD_GUI) {
+    const left = H[e.anchor] === 'R' ? e.x - e.w : H[e.anchor] === 'C' ? e.x - e.w / 2 : e.x;
+    const top = V[e.anchor] === 'B' ? e.y - e.h : V[e.anchor] === 'M' ? e.y - e.h / 2 : e.y;
+    assert.ok(left >= 0 && left + e.w <= 100, `${e.name} x-span ${left}..${left + e.w} outside parent`);
+    assert.ok(top >= 0 && top + e.h <= 100, `${e.name} y-span ${top}..${top + e.h} outside parent`);
+  }
 });
