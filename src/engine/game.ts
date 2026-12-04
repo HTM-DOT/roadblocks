@@ -1636,17 +1636,37 @@ export class BloxGameEngine {
     mat4Invert(this.invViewProjMat, this.viewProjMat);
     this.updateHoverClick();
 
-    // Directional Sun Shadow Matrix texel-snapped around the active player (crisp shadows across 800+ stud worlds)
-    const snapStep = 2.0;
-    const focusX = Math.round(tx / snapStep) * snapStep;
-    const focusY = Math.round(clamp(ty, -20, 120) / snapStep) * snapStep;
-    const focusZ = Math.round(tz / snapStep) * snapStep;
-    const sunX = focusX + 55;
-    const sunY = focusY + 95;
-    const sunZ = focusZ + 50;
-    mat4LookAt(this.lightViewMat, sunX, sunY, sunZ, focusX, focusY, focusZ, 0, 1, 0);
+    // Directional Sun Shadow Matrix snapped in light-space texel increments around the active player
+    const sd = this.atmosphere.sunDir;
+    const sdx = sd ? sd[0] : 0.45;
+    const sdy = sd ? sd[1] : 0.78;
+    const sdz = sd ? sd[2] : 0.42;
+    const sunLen = Math.hypot(sdx, sdy, sdz) || 1;
+    const lx = sdx / sunLen;
+    const ly = sdy / sunLen;
+    const lz = sdz / sunLen;
+    const sunDist = 120;
     const orthoSpan = 80;
-    mat4Ortho(this.lightProjMat, -orthoSpan, orthoSpan, -orthoSpan, orthoSpan, 5, 240, z01);
+    const texelWorldSize = (2 * orthoSpan) / 2048;
+    const focusY = clamp(ty, -500, 1000);
+    const upX = Math.abs(ly) > 0.98 ? 1 : 0;
+    const upY = Math.abs(ly) > 0.98 ? 0 : 1;
+    mat4LookAt(
+      this.lightViewMat,
+      tx + lx * sunDist,
+      focusY + ly * sunDist,
+      tz + lz * sunDist,
+      tx,
+      focusY,
+      tz,
+      upX,
+      upY,
+      0
+    );
+    const lv = this.lightViewMat;
+    lv[12] = Math.round(lv[12] / texelWorldSize) * texelWorldSize;
+    lv[13] = Math.round(lv[13] / texelWorldSize) * texelWorldSize;
+    mat4Ortho(this.lightProjMat, -orthoSpan, orthoSpan, -orthoSpan, orthoSpan, 5, 260, z01);
     mat4Multiply(this.lightViewProjMat, this.lightProjMat, this.lightViewMat);
   }
 
@@ -1796,7 +1816,6 @@ export class BloxGameEngine {
     this.updateCamera(dt);
 
     const firstPerson = this.phase === 'playing' && !this.fixedCamActive && this.camDist < 1.2;
-    const hasShadowPass = this.renderer?.backend === 'WebGPU';
     const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
     this.batches.buildFromWorld(
       this.world,
@@ -1805,7 +1824,7 @@ export class BloxGameEngine {
       this.camPosX,
       this.camPosY,
       this.camPosZ,
-      hasShadowPass ? this.lightViewProjMat : undefined,
+      this.renderer ? this.lightViewProjMat : undefined,
       z01
     );
 

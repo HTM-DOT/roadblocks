@@ -31,8 +31,14 @@ export interface AtmosphereState {
   fogColor: [number, number, number];
   fogDensity: number; // 0 = clear (far fog), 1 = dense storm/blizzard fog
   sunColor: [number, number, number];
+  sunDir: [number, number, number]; // normalized unit vector pointing toward sun/moon
   ambientTint: number; // 0.35 (night) .. 1.0 (day)
   flashBoost: number; // 0..1 lightning flash illumination boost
+}
+
+function norm3(x: number, y: number, z: number): [number, number, number] {
+  const inv = 1 / Math.hypot(x, y, z);
+  return [x * inv, y * inv, z * inv];
 }
 
 export const ATMOSPHERE_PRESETS: Record<AtmospherePresetName, Readonly<AtmosphereState>> = {
@@ -42,6 +48,7 @@ export const ATMOSPHERE_PRESETS: Record<AtmospherePresetName, Readonly<Atmospher
     fogColor: [0.74, 0.88, 0.99],
     fogDensity: 0.0,
     sunColor: [1.06, 0.99, 0.90],
+    sunDir: norm3(0.45, 0.78, 0.42),
     ambientTint: 1.0,
     flashBoost: 0.0,
   },
@@ -51,6 +58,7 @@ export const ATMOSPHERE_PRESETS: Record<AtmospherePresetName, Readonly<Atmospher
     fogColor: [0.92, 0.58, 0.38],
     fogDensity: 0.25,
     sunColor: [1.10, 0.72, 0.45],
+    sunDir: norm3(-0.82, 0.34, 0.46),
     ambientTint: 0.82,
     flashBoost: 0.0,
   },
@@ -60,6 +68,7 @@ export const ATMOSPHERE_PRESETS: Record<AtmospherePresetName, Readonly<Atmospher
     fogColor: [0.08, 0.11, 0.22],
     fogDensity: 0.35,
     sunColor: [0.36, 0.46, 0.72],
+    sunDir: norm3(-0.32, 0.74, -0.59),
     ambientTint: 0.42,
     flashBoost: 0.0,
   },
@@ -69,6 +78,7 @@ export const ATMOSPHERE_PRESETS: Record<AtmospherePresetName, Readonly<Atmospher
     fogColor: [0.32, 0.38, 0.46],
     fogDensity: 0.55,
     sunColor: [0.58, 0.64, 0.74],
+    sunDir: norm3(0.28, 0.88, -0.38),
     ambientTint: 0.62,
     flashBoost: 0.0,
   },
@@ -78,6 +88,7 @@ export const ATMOSPHERE_PRESETS: Record<AtmospherePresetName, Readonly<Atmospher
     fogColor: [0.84, 0.90, 0.96],
     fogDensity: 0.85,
     sunColor: [0.76, 0.84, 0.94],
+    sunDir: norm3(-0.35, 0.62, 0.70),
     ambientTint: 0.88,
     flashBoost: 0.0,
   },
@@ -87,6 +98,7 @@ export const ATMOSPHERE_PRESETS: Record<AtmospherePresetName, Readonly<Atmospher
     fogColor: [0.64, 0.28, 0.16],
     fogDensity: 0.62,
     sunColor: [1.08, 0.55, 0.28],
+    sunDir: norm3(-0.68, 0.42, -0.60),
     ambientTint: 0.74,
     flashBoost: 0.0,
   },
@@ -96,6 +108,7 @@ export const ATMOSPHERE_PRESETS: Record<AtmospherePresetName, Readonly<Atmospher
     fogColor: [0.82, 0.68, 0.44],
     fogDensity: 0.82,
     sunColor: [1.02, 0.84, 0.54],
+    sunDir: norm3(0.76, 0.48, 0.44),
     ambientTint: 0.86,
     flashBoost: 0.0,
   },
@@ -105,6 +118,7 @@ export const ATMOSPHERE_PRESETS: Record<AtmospherePresetName, Readonly<Atmospher
     fogColor: [0.46, 0.66, 0.32],
     fogDensity: 0.55,
     sunColor: [0.84, 0.98, 0.62],
+    sunDir: norm3(0.18, 0.94, 0.29),
     ambientTint: 0.78,
     flashBoost: 0.0,
   },
@@ -119,6 +133,7 @@ export function cloneAtmosphere(src: Readonly<AtmosphereState> = DEFAULT_ATMOSPH
     fogColor: [src.fogColor[0], src.fogColor[1], src.fogColor[2]],
     fogDensity: src.fogDensity,
     sunColor: [src.sunColor[0], src.sunColor[1], src.sunColor[2]],
+    sunDir: [src.sunDir[0], src.sunDir[1], src.sunDir[2]],
     ambientTint: src.ambientTint,
     flashBoost: src.flashBoost,
   };
@@ -157,6 +172,18 @@ export function lerpAtmosphereInPlace(
     curr.skyHorizon[i] += (target.skyHorizon[i] - curr.skyHorizon[i]) * a;
     curr.fogColor[i] += (target.fogColor[i] - curr.fogColor[i]) * a;
     curr.sunColor[i] += (target.sunColor[i] - curr.sunColor[i]) * a;
+    curr.sunDir[i] += (target.sunDir[i] - curr.sunDir[i]) * a;
+  }
+  const sl = Math.hypot(curr.sunDir[0], curr.sunDir[1], curr.sunDir[2]);
+  if (sl > 1e-6) {
+    const inv = 1 / sl;
+    curr.sunDir[0] *= inv;
+    curr.sunDir[1] *= inv;
+    curr.sunDir[2] *= inv;
+  } else {
+    curr.sunDir[0] = target.sunDir[0];
+    curr.sunDir[1] = target.sunDir[1];
+    curr.sunDir[2] = target.sunDir[2];
   }
   curr.fogDensity += (target.fogDensity - curr.fogDensity) * a;
   curr.ambientTint += (target.ambientTint - curr.ambientTint) * a;

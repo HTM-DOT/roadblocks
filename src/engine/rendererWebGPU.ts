@@ -11,7 +11,6 @@ import {
   buildBeveledBrickMesh,
   buildR6HeadMesh,
   buildSphereMesh,
-  buildLinkedSwordMesh,
   buildPropMeshes,
   buildWedgeMesh,
   type MeshData,
@@ -24,10 +23,14 @@ import {
   MAX_TRANSP_INST,
   MAX_HEAD_INST,
   MAX_SPHERE_INST,
-  MAX_SWORD_INST,
+  MAX_SPHERE_TRANSP_INST,
+  MAX_CYL_TRANSP_INST,
+  MAX_CW_TRANSP_INST,
   MAX_PROP_INST,
   MAX_WEDGE_INST,
   MAX_WEDGE_TRANSP_INST,
+  PROP_CYL,
+  PROP_CORNER_WEDGE,
 } from './instanceBuilder';
 
 export type GraphicsTier = 'webgpu-hw' | 'webgpu-fallback' | 'webgl2-compat';
@@ -135,6 +138,8 @@ struct VSOut {
   @location(4) color: vec4<f32>,
   @location(5) params: vec4<f32>,
   @location(6) lightPos: vec4<f32>,
+  @location(7) tanX: vec3<f32>,
+  @location(8) tanZ: vec3<f32>,
 };
 
 @vertex
@@ -162,6 +167,8 @@ fn vs_main(in: VSIn) -> VSOut {
   out.params = inst.params;
   // Normal offset bias avoids shadow acne on plastic studs/faces
   out.lightPos = frame.lightViewProj * vec4<f32>(wp.xyz + wn * 0.18, 1.0);
+  out.tanX = rx;
+  out.tanZ = rz;
   return out;
 }
 
@@ -1087,16 +1094,20 @@ fn sampleShadowPCF(lp: vec4<f32>, texel: f32) -> f32 {
   let uv = vec2<f32>(proj.x * 0.5 + 0.5, 0.5 - proj.y * 0.5);
   let depth = proj.z - 0.0012;
   let inBounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && depth >= 0.0 && depth <= 1.0;
-  let safeUv = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
-  let safeDepth = clamp(depth, 0.0, 1.0);
+  if (!inBounds) {
+    return 1.0;
+  }
   var sum = 0.0;
   for (var dy: i32 = -1; dy <= 1; dy++) {
     for (var dx: i32 = -1; dx <= 1; dx++) {
       let off = vec2<f32>(f32(dx), f32(dy)) * texel;
-      sum += textureSampleCompareLevel(shadowTex, shadowSamp, safeUv + off, safeDepth);
+      sum += textureSampleCompareLevel(shadowTex, shadowSamp, clamp(uv + off, vec2<f32>(0.0), vec2<f32>(1.0)), depth);
     }
   }
-  return select(1.0, sum / 9.0, inBounds);
+  let pcfVis = sum / 9.0;
+  let edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5));
+  let fade = smoothstep(0.42, 0.50, edge);
+  return mix(pcfVis, 1.0, fade);
 }
 
 @fragment
@@ -1128,9 +1139,10 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
       let ao = 1.0 - 0.24 * smoothstep(0.31, 0.36, d) * (1.0 - smoothstep(0.38, 0.46, d)) * studAA;
       baseCol *= ao;
       baseCol += vec3<f32>(0.045) * cap;
-      // Perturb world normal radially on stud rim for crisp glossy plastic specular!
+      // Perturb world normal radially on stud rim in rotated instance tangent basis!
       let dir2 = cell / max(d, 0.001);
-      N = normalize(N + vec3<f32>(dir2.x, 0.0, dir2.y) * rim * 0.52);
+      let rimPerturb = in.tanX * dir2.x + in.tanZ * dir2.y;
+      N = normalize(N + rimPerturb * rim * 0.52);
     } else if (in.localNorm.y < -0.9) {
       // Bottom circular stud inlets
       let cell = fract(vec2<f32>(lx, lz)) - vec2<f32>(0.5, 0.5);
@@ -1190,7 +1202,8 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
         let rim = smoothstep(0.24, 0.32, d) * (1.0 - smoothstep(0.32, 0.39, d));
         shade = 0.30 * (1.0 - smoothstep(0.12, 0.17, d));
         let dir2 = cell / max(d, 0.001);
-        N = normalize(N + vec3<f32>(dir2.x, 0.0, dir2.y) * rim * 0.52 * studAA);
+        let rimPerturb = in.tanX * dir2.x + in.tanZ * dir2.y;
+        N = normalize(N + rimPerturb * rim * 0.52 * studAA);
       }
       baseCol *= 1.0 - shade * studAA;
     }
@@ -1215,7 +1228,10 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   let V = normalize(frame.camPos.xyz - in.worldPos);
   let H = normalize(L + V);
   let ndotl = max(dot(N, L), 0.0);
-  let shadow = sampleShadowPCF(in.lightPos, frame.sunDir.w);
+  var shadow = 1.0;
+  if (matType != 2) {
+    shadow = sampleShadowPCF(in.lightPos, frame.sunDir.w);
+  }
 
   // Dynamic hemisphere ambient + directional sun key + lightning flash boost
   let hemi = N.y * 0.5 + 0.5;
@@ -1392,7 +1408,9 @@ export class WebGPURenderer implements IRenderer {
   private instWedgeTranspBuf: GPUBuffer;
   private instHeadBuf: GPUBuffer;
   private instSphereBuf: GPUBuffer;
-  private instSwordBuf: GPUBuffer;
+  private instSphereTranspBuf: GPUBuffer;
+  private instCylTranspBuf: GPUBuffer;
+  private instCwTranspBuf: GPUBuffer;
   private instPropBufs: GPUBuffer[];
   private meshProps: GPUMeshBuf[];
   private shadowBG_Props: GPUBindGroup[];
@@ -1402,7 +1420,6 @@ export class WebGPURenderer implements IRenderer {
   private meshWedge: GPUMeshBuf;
   private meshHead: GPUMeshBuf;
   private meshSphere: GPUMeshBuf;
-  private meshSword: GPUMeshBuf;
 
   private shadowPipe: GPURenderPipeline;
   private opaquePipe: GPURenderPipeline;
@@ -1413,14 +1430,15 @@ export class WebGPURenderer implements IRenderer {
   private shadowBG_Wedge: GPUBindGroup;
   private shadowBG_Head: GPUBindGroup;
   private shadowBG_Sphere: GPUBindGroup;
-  private shadowBG_Sword: GPUBindGroup;
   private mainBG_Brick: GPUBindGroup;
   private mainBG_Transp: GPUBindGroup;
   private mainBG_Wedge: GPUBindGroup;
   private mainBG_WedgeTransp: GPUBindGroup;
   private mainBG_Head: GPUBindGroup;
   private mainBG_Sphere: GPUBindGroup;
-  private mainBG_Sword: GPUBindGroup;
+  private mainBG_SphereTransp: GPUBindGroup;
+  private mainBG_CylTransp: GPUBindGroup;
+  private mainBG_CwTransp: GPUBindGroup;
   private skyBG: GPUBindGroup;
 
   // Preallocated render pass descriptors (zero per-frame JS allocations!)
@@ -1435,6 +1453,8 @@ export class WebGPURenderer implements IRenderer {
   private resolveBuf: GPUBuffer | null = null;
   private readBufs: GPUBuffer[] = [];
   private readPending: boolean[] = [false, false];
+  private readonly onTsMapped: (() => void)[] = [];
+  private readonly onTsError: (() => void)[] = [];
   private readIdx = 0;
   private lastGpuTimeMs = 0;
   private lastDrawCalls = 0;
@@ -1442,6 +1462,8 @@ export class WebGPURenderer implements IRenderer {
   private lastBatches: RenderBatches | null = null;
   private lastStaticBrickVer = -1;
   private lastStaticWedgeVer = -1;
+  private uploadedSpheresStaticVersion = -1;
+  private uploadedPropsStaticVersion: Int32Array;
   private readonly clearColorObj: GPUColorDict = { r: 0.45, g: 0.72, b: 0.96, a: 1.0 };
   private readonly statsObj: RendererStats;
 
@@ -1507,15 +1529,17 @@ export class WebGPURenderer implements IRenderer {
     this.instWedgeTranspBuf = mkInst(MAX_WEDGE_TRANSP_INST);
     this.instHeadBuf = mkInst(MAX_HEAD_INST);
     this.instSphereBuf = mkInst(MAX_SPHERE_INST);
-    this.instSwordBuf = mkInst(MAX_SWORD_INST);
+    this.instSphereTranspBuf = mkInst(MAX_SPHERE_TRANSP_INST);
+    this.instCylTranspBuf = mkInst(MAX_CYL_TRANSP_INST);
+    this.instCwTranspBuf = mkInst(MAX_CW_TRANSP_INST);
 
     this.meshBrick = this.uploadMesh(buildBeveledBrickMesh());
     this.meshWedge = this.uploadMesh(buildWedgeMesh());
     this.meshHead = this.uploadMesh(buildR6HeadMesh());
     this.meshSphere = this.uploadMesh(buildSphereMesh());
-    this.meshSword = this.uploadMesh(buildLinkedSwordMesh());
     this.meshProps = buildPropMeshes().map((m) => this.uploadMesh(m));
     this.instPropBufs = this.meshProps.map(() => mkInst(MAX_PROP_INST));
+    this.uploadedPropsStaticVersion = new Int32Array(this.meshProps.length).fill(-1);
 
     this.shadowTex = device.createTexture({
       size: [this.shadowRes, this.shadowRes],
@@ -1553,14 +1577,15 @@ export class WebGPURenderer implements IRenderer {
     this.shadowBG_Wedge = mkShadowBG(this.instWedgeOpaqueBuf);
     this.shadowBG_Head = mkShadowBG(this.instHeadBuf);
     this.shadowBG_Sphere = mkShadowBG(this.instSphereBuf);
-    this.shadowBG_Sword = mkShadowBG(this.instSwordBuf);
     this.mainBG_Brick = mkMainBG(this.opaquePipe, this.instBrickOpaqueBuf);
     this.mainBG_Transp = mkMainBG(this.transpPipe, this.instBrickTranspBuf);
     this.mainBG_Wedge = mkMainBG(this.opaquePipe, this.instWedgeOpaqueBuf);
     this.mainBG_WedgeTransp = mkMainBG(this.transpPipe, this.instWedgeTranspBuf);
     this.mainBG_Head = mkMainBG(this.opaquePipe, this.instHeadBuf);
     this.mainBG_Sphere = mkMainBG(this.opaquePipe, this.instSphereBuf);
-    this.mainBG_Sword = mkMainBG(this.opaquePipe, this.instSwordBuf);
+    this.mainBG_SphereTransp = mkMainBG(this.transpPipe, this.instSphereTranspBuf);
+    this.mainBG_CylTransp = mkMainBG(this.transpPipe, this.instCylTranspBuf);
+    this.mainBG_CwTransp = mkMainBG(this.transpPipe, this.instCwTranspBuf);
     this.shadowBG_Props = this.instPropBufs.map((b) => mkShadowBG(b));
     this.mainBG_Props = this.instPropBufs.map((b) => mkMainBG(this.opaquePipe, b));
     this.skyBG = device.createBindGroup({
@@ -1575,12 +1600,28 @@ export class WebGPURenderer implements IRenderer {
         usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
       });
       for (let i = 0; i < 2; i++) {
-        this.readBufs.push(
-          device.createBuffer({
-            size: 16,
-            usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
-          })
-        );
+        const slot = i;
+        const buf = device.createBuffer({
+          size: 16,
+          usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+        });
+        this.readBufs.push(buf);
+        this.onTsMapped.push(() => {
+          if (this.disposed) {
+            this.readPending[slot] = false;
+            return;
+          }
+          const times = new BigInt64Array(buf.getMappedRange());
+          const diffNs = Number(times[1] - times[0]);
+          if (diffNs > 0 && diffNs < 5e8) {
+            this.lastGpuTimeMs = diffNs / 1e6;
+          }
+          buf.unmap();
+          this.readPending[slot] = false;
+        });
+        this.onTsError.push(() => {
+          this.readPending[slot] = false;
+        });
       }
     }
 
@@ -1892,7 +1933,11 @@ export class WebGPURenderer implements IRenderer {
     u.set(invViewProj, 16);
     u.set(lightViewProj, 32);
     u[48] = camX; u[49] = camY; u[50] = camZ; u[51] = simTime;
-    u[52] = 0.45; u[53] = 0.78; u[54] = 0.42; u[55] = 1.0 / this.shadowRes;
+    const sunDir = atmosphere.sunDir;
+    u[52] = sunDir ? sunDir[0] : 0.45;
+    u[53] = sunDir ? sunDir[1] : 0.78;
+    u[54] = sunDir ? sunDir[2] : 0.42;
+    u[55] = 1.0 / this.shadowRes;
     u[56] = atmosphere.skyZenith[0]; u[57] = atmosphere.skyZenith[1]; u[58] = atmosphere.skyZenith[2]; u[59] = atmosphere.ambientTint;
     u[60] = atmosphere.skyHorizon[0]; u[61] = atmosphere.skyHorizon[1]; u[62] = atmosphere.skyHorizon[2]; u[63] = atmosphere.fogDensity;
     u[64] = atmosphere.fogColor[0]; u[65] = atmosphere.fogColor[1]; u[66] = atmosphere.fogColor[2]; u[67] = atmosphere.flashBoost;
@@ -1953,7 +1998,6 @@ export class WebGPURenderer implements IRenderer {
       }
       this.lastStaticWedgeVer = batches.staticWedgeOpaqueVersion;
     }
-    this.lastBatches = batches;
     if (batches.wedgeTranspCount > 0) {
       this.device.queue.writeBuffer(
         this.instWedgeTranspBuf, 0,
@@ -1968,30 +2012,78 @@ export class WebGPURenderer implements IRenderer {
         batches.headCount * INSTANCE_BYTES
       );
     }
-    if (batches.sphereCount > 0) {
+    if (sameBatches && batches.spheresStaticVersion === this.uploadedSpheresStaticVersion) {
+      const staticCount = batches.spheresStaticCount;
+      const tailCount = batches.sphereCount - staticCount;
+      if (tailCount > 0) {
+        const byteOff = staticCount * INSTANCE_BYTES;
+        this.device.queue.writeBuffer(
+          this.instSphereBuf, byteOff,
+          batches.spheres.buffer, batches.spheres.byteOffset + byteOff,
+          tailCount * INSTANCE_BYTES
+        );
+      }
+    } else {
+      if (batches.sphereCount > 0) {
+        this.device.queue.writeBuffer(
+          this.instSphereBuf, 0,
+          batches.spheres.buffer, batches.spheres.byteOffset,
+          batches.sphereCount * INSTANCE_BYTES
+        );
+      }
+      this.uploadedSpheresStaticVersion = batches.spheresStaticVersion;
+    }
+    if (batches.sphereTranspCount > 0) {
       this.device.queue.writeBuffer(
-        this.instSphereBuf, 0,
-        batches.spheres.buffer, batches.spheres.byteOffset,
-        batches.sphereCount * INSTANCE_BYTES
+        this.instSphereTranspBuf, 0,
+        batches.sphereTransp.buffer, batches.sphereTransp.byteOffset,
+        batches.sphereTranspCount * INSTANCE_BYTES
       );
     }
-    if (batches.swordCount > 0) {
+    if (batches.cylTranspCount > 0) {
       this.device.queue.writeBuffer(
-        this.instSwordBuf, 0,
-        batches.swords.buffer, batches.swords.byteOffset,
-        batches.swordCount * INSTANCE_BYTES
+        this.instCylTranspBuf, 0,
+        batches.cylTransp.buffer, batches.cylTransp.byteOffset,
+        batches.cylTranspCount * INSTANCE_BYTES
       );
     }
-
+    if (batches.cwTranspCount > 0) {
+      this.device.queue.writeBuffer(
+        this.instCwTranspBuf, 0,
+        batches.cwTransp.buffer, batches.cwTransp.byteOffset,
+        batches.cwTranspCount * INSTANCE_BYTES
+      );
+    }
     for (let k = 0; k < this.meshProps.length; k++) {
       const n = batches.propCount[k];
-      if (n > 0) this.device.queue.writeBuffer(this.instPropBufs[k], 0, batches.props[k].buffer, batches.props[k].byteOffset, n * INSTANCE_BYTES);
+      if (sameBatches && batches.propsStaticVersion[k] === this.uploadedPropsStaticVersion[k]) {
+        const staticCount = batches.propsStaticCount[k];
+        const tailCount = n - staticCount;
+        if (tailCount > 0) {
+          const byteOff = staticCount * INSTANCE_BYTES;
+          this.device.queue.writeBuffer(
+            this.instPropBufs[k], byteOff,
+            batches.props[k].buffer, batches.props[k].byteOffset + byteOff,
+            tailCount * INSTANCE_BYTES
+          );
+        }
+      } else {
+        if (n > 0) {
+          this.device.queue.writeBuffer(
+            this.instPropBufs[k], 0,
+            batches.props[k].buffer, batches.props[k].byteOffset,
+            n * INSTANCE_BYTES
+          );
+        }
+        this.uploadedPropsStaticVersion[k] = batches.propsStaticVersion[k];
+      }
     }
+    this.lastBatches = batches;
 
     const enc = this.device.createCommandEncoder();
     let draws = 0;
 
-    // 1. Directional Sun Shadow Pass (bricks, R6 heads, spheres, swords)
+    // 1. Directional Sun Shadow Pass (bricks, wedges, R6 heads, spheres, props)
     const sp = enc.beginRenderPass(this.shadowPassDesc);
     sp.setPipeline(this.shadowPipe);
     if (batches.brickOpaqueCount > 0) {
@@ -2020,13 +2112,6 @@ export class WebGPURenderer implements IRenderer {
       sp.setVertexBuffer(0, this.meshSphere.vb);
       sp.setIndexBuffer(this.meshSphere.ib, 'uint16');
       sp.drawIndexed(this.meshSphere.indexCount, batches.sphereCount);
-      draws++;
-    }
-    if (batches.swordCount > 0) {
-      sp.setBindGroup(0, this.shadowBG_Sword);
-      sp.setVertexBuffer(0, this.meshSword.vb);
-      sp.setIndexBuffer(this.meshSword.ib, 'uint16');
-      sp.drawIndexed(this.meshSword.indexCount, batches.swordCount);
       draws++;
     }
     for (let k = 0; k < this.meshProps.length; k++) {
@@ -2086,13 +2171,6 @@ export class WebGPURenderer implements IRenderer {
       rp.drawIndexed(this.meshSphere.indexCount, batches.sphereCount);
       draws++;
     }
-    if (batches.swordCount > 0) {
-      rp.setBindGroup(0, this.mainBG_Sword);
-      rp.setVertexBuffer(0, this.meshSword.vb);
-      rp.setIndexBuffer(this.meshSword.ib, 'uint16');
-      rp.drawIndexed(this.meshSword.indexCount, batches.swordCount);
-      draws++;
-    }
     for (let k = 0; k < this.meshProps.length; k++) {
       const n = batches.propCount[k];
       if (n <= 0) continue;
@@ -2109,8 +2187,14 @@ export class WebGPURenderer implements IRenderer {
     rp.draw(3);
     draws++;
 
-    // Translucent neon portals, acid flood, wedges, & explosion particles
-    if (batches.brickTranspCount > 0 || batches.wedgeTranspCount > 0) {
+    // Translucent neon portals, acid flood, wedges, spheres, cylinders, corner wedges, & particles
+    if (
+      batches.brickTranspCount > 0 ||
+      batches.wedgeTranspCount > 0 ||
+      batches.sphereTranspCount > 0 ||
+      batches.cylTranspCount > 0 ||
+      batches.cwTranspCount > 0
+    ) {
       rp.setPipeline(this.transpPipe);
       if (batches.brickTranspCount > 0) {
         rp.setBindGroup(0, this.mainBG_Transp);
@@ -2124,6 +2208,29 @@ export class WebGPURenderer implements IRenderer {
         rp.setVertexBuffer(0, this.meshWedge.vb);
         rp.setIndexBuffer(this.meshWedge.ib, 'uint16');
         rp.drawIndexed(this.meshWedge.indexCount, batches.wedgeTranspCount);
+        draws++;
+      }
+      if (batches.sphereTranspCount > 0) {
+        rp.setBindGroup(0, this.mainBG_SphereTransp);
+        rp.setVertexBuffer(0, this.meshSphere.vb);
+        rp.setIndexBuffer(this.meshSphere.ib, 'uint16');
+        rp.drawIndexed(this.meshSphere.indexCount, batches.sphereTranspCount);
+        draws++;
+      }
+      if (batches.cylTranspCount > 0) {
+        const cylMesh = this.meshProps[PROP_CYL];
+        rp.setBindGroup(0, this.mainBG_CylTransp);
+        rp.setVertexBuffer(0, cylMesh.vb);
+        rp.setIndexBuffer(cylMesh.ib, 'uint16');
+        rp.drawIndexed(cylMesh.indexCount, batches.cylTranspCount);
+        draws++;
+      }
+      if (batches.cwTranspCount > 0) {
+        const cwMesh = this.meshProps[PROP_CORNER_WEDGE];
+        rp.setBindGroup(0, this.mainBG_CwTransp);
+        rp.setVertexBuffer(0, cwMesh.vb);
+        rp.setIndexBuffer(cwMesh.ib, 'uint16');
+        rp.drawIndexed(cwMesh.indexCount, batches.cwTranspCount);
         draws++;
       }
     }
@@ -2143,18 +2250,10 @@ export class WebGPURenderer implements IRenderer {
     this.device.queue.submit([enc.finish()]);
 
     if (triggerRead) {
-      const buf = this.readBufs[curSlot];
-      buf.mapAsync(GPUMapMode.READ).then(() => {
-        const times = new BigInt64Array(buf.getMappedRange());
-        const diffNs = Number(times[1] - times[0]);
-        if (diffNs > 0 && diffNs < 5e8) {
-          this.lastGpuTimeMs = diffNs / 1e6;
-        }
-        buf.unmap();
-        this.readPending[curSlot] = false;
-      }).catch(() => {
-        this.readPending[curSlot] = false;
-      });
+      this.readBufs[curSlot].mapAsync(GPUMapMode.READ).then(
+        this.onTsMapped[curSlot],
+        this.onTsError[curSlot]
+      );
     }
 
     this.lastDrawCalls = draws;
@@ -2167,7 +2266,9 @@ export class WebGPURenderer implements IRenderer {
       batches.wedgeTranspCount +
       batches.headCount +
       batches.sphereCount +
-      batches.swordCount +
+      batches.sphereTranspCount +
+      batches.cylTranspCount +
+      batches.cwTranspCount +
       propTotal;
   }
 
@@ -2193,7 +2294,9 @@ export class WebGPURenderer implements IRenderer {
     this.instWedgeTranspBuf.destroy();
     this.instHeadBuf.destroy();
     this.instSphereBuf.destroy();
-    this.instSwordBuf.destroy();
+    this.instSphereTranspBuf.destroy();
+    this.instCylTranspBuf.destroy();
+    this.instCwTranspBuf.destroy();
     this.meshBrick.vb.destroy();
     this.meshBrick.ib.destroy();
     this.meshWedge.vb.destroy();
@@ -2202,8 +2305,6 @@ export class WebGPURenderer implements IRenderer {
     this.meshHead.ib.destroy();
     this.meshSphere.vb.destroy();
     this.meshSphere.ib.destroy();
-    this.meshSword.vb.destroy();
-    this.meshSword.ib.destroy();
     for (const b of this.instPropBufs) b.destroy();
     for (const m of this.meshProps) { m.vb.destroy(); m.ib.destroy(); }
     this.querySet?.destroy();

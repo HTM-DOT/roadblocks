@@ -32,6 +32,11 @@ import {
   MAX_WEDGE_INST,
   MAX_WEDGE_TRANSP_INST,
   MAX_SPHERE_INST,
+  MAX_SPHERE_TRANSP_INST,
+  MAX_CYL_TRANSP_INST,
+  MAX_CW_TRANSP_INST,
+  MAX_STATIC_SPHERE_INST,
+  MAX_STATIC_PROP_INST,
   MAX_PROP_INST,
   MAX_POINT_LIGHTS,
   PROP_MESH_COUNT,
@@ -48,6 +53,7 @@ import {
   mat4FromPosQuatScale,
 } from './math';
 import { AVATAR_BYTES } from './avatar';
+import { ATMOSPHERE_PRESETS, cloneAtmosphere, lerpAtmosphereInPlace } from './atmosphere';
 import { WebGL2FallbackRenderer } from './rendererWebGL2';
 import { WebGPURenderer } from './rendererWebGPU';
 import { GraphicsLayer } from './rendererLayer';
@@ -89,6 +95,9 @@ interface RefBrickOutput {
   wedgeOpaque: number[][];
   wedgeTransp: number[][];
   spheres: number[][];
+  sphereTransp: number[][];
+  cylTransp: number[][];
+  cwTransp: number[][];
   props: number[][][];
   pointLights: { pos: number[]; col: number[]; d2: number }[];
   culledCount: number;
@@ -132,6 +141,9 @@ function buildReferenceBricks(
     wedgeOpaque: [],
     wedgeTransp: [],
     spheres: [],
+    sphereTransp: [],
+    cylTransp: [],
+    cwTransp: [],
     props: Array.from({ length: PROP_MESH_COUNT }, () => []),
     pointLights: [],
     culledCount: 0,
@@ -238,25 +250,24 @@ function buildReferenceBricks(
     if (shape === SHAPE_SPHERE) {
       if (hasQuat) {
         mat4FromPosQuatScale(tmp, 0, cx, cy, cz, qx, qy, qz, qw, sx, sy, sz);
-        pushMat(out.spheres, MAX_SPHERE_INST, 1.0);
       } else {
         mat4FromPosEulerScale(tmp, 0, cx, cy, cz, 0, 0, 0, sx, sy, sz);
-        pushMat(out.spheres, MAX_SPHERE_INST, a);
       }
+      pushMat(opaque ? out.spheres : out.sphereTransp, opaque ? MAX_STATIC_SPHERE_INST : MAX_SPHERE_TRANSP_INST, a);
     } else if (shape === SHAPE_CYLINDER) {
       if (hasQuat) {
         mat4FromPosQuatScale(tmp, 0, cx, cy, cz, qx, qy, qz, qw, sx, sy, sz);
       } else {
         mat4FromPosEulerScale(tmp, 0, cx, cy, cz, 0, rot * (Math.PI * 0.5), 0, sx, sy, sz);
       }
-      pushMat(out.props[PROP_CYL], MAX_PROP_INST, 1.0);
+      pushMat(opaque ? out.props[PROP_CYL] : out.cylTransp, opaque ? MAX_STATIC_PROP_INST : MAX_CYL_TRANSP_INST, a);
     } else if (shape === SHAPE_CORNER_WEDGE) {
       if (hasQuat) {
         mat4FromPosQuatScale(tmp, 0, cx, cy, cz, qx, qy, qz, qw, sx, sy, sz);
       } else {
         mat4FromPosEulerScale(tmp, 0, cx, cy, cz, 0, rot * (Math.PI * 0.5), 0, sx, sy, sz);
       }
-      pushMat(out.props[PROP_CORNER_WEDGE], MAX_PROP_INST, 1.0);
+      pushMat(opaque ? out.props[PROP_CORNER_WEDGE] : out.cwTransp, opaque ? MAX_STATIC_PROP_INST : MAX_CW_TRANSP_INST, a);
     } else if (shape === SHAPE_WEDGE) {
       if (hasQuat) {
         mat4FromPosQuatScale(tmp, 0, cx, cy, cz, qx, qy, qz, qw, sx, sy, sz);
@@ -452,6 +463,9 @@ test('1. Equivalence: mixed brick scene with frustum + shadow culling, unculled,
   assertBatchesEquivalent(extractRecords(batches.wedgeOpaque, batches.wedgeOpaqueCount), refCulled.wedgeOpaque, 'wedgeOpaque (culled)');
   assertBatchesEquivalent(extractRecords(batches.wedgeTransp, batches.wedgeTranspCount), refCulled.wedgeTransp, 'wedgeTransp (culled)');
   assertBatchesEquivalent(extractRecords(batches.spheres, batches.sphereCount), refCulled.spheres, 'spheres (culled)');
+  assertBatchesEquivalent(extractRecords(batches.sphereTransp, batches.sphereTranspCount), refCulled.sphereTransp, 'sphereTransp (culled)');
+  assertBatchesEquivalent(extractRecords(batches.cylTransp, batches.cylTranspCount), refCulled.cylTransp, 'cylTransp (culled)');
+  assertBatchesEquivalent(extractRecords(batches.cwTransp, batches.cwTranspCount), refCulled.cwTransp, 'cwTransp (culled)');
   for (let p = 0; p < PROP_MESH_COUNT; p++) {
     assertBatchesEquivalent(extractRecords(batches.props[p], batches.propCount[p]), refCulled.props[p], `props[${p}] (culled)`);
   }
@@ -485,6 +499,9 @@ test('1. Equivalence: mixed brick scene with frustum + shadow culling, unculled,
   assertBatchesEquivalent(extractRecords(batches.wedgeOpaque, batches.wedgeOpaqueCount), refUnculled.wedgeOpaque, 'wedgeOpaque (unculled)');
   assertBatchesEquivalent(extractRecords(batches.wedgeTransp, batches.wedgeTranspCount), refUnculled.wedgeTransp, 'wedgeTransp (unculled)');
   assertBatchesEquivalent(extractRecords(batches.spheres, batches.sphereCount), refUnculled.spheres, 'spheres (unculled)');
+  assertBatchesEquivalent(extractRecords(batches.sphereTransp, batches.sphereTranspCount), refUnculled.sphereTransp, 'sphereTransp (unculled)');
+  assertBatchesEquivalent(extractRecords(batches.cylTransp, batches.cylTranspCount), refUnculled.cylTransp, 'cylTransp (unculled)');
+  assertBatchesEquivalent(extractRecords(batches.cwTransp, batches.cwTranspCount), refUnculled.cwTransp, 'cwTransp (unculled)');
 
   // Case C: quakeIntensity > 0
   world.quakeIntensity = 0.65;
@@ -676,7 +693,7 @@ test('3. Capacity limits never throw RangeError', () => {
       w.bShape[idx] = SHAPE_SPHERE;
     }
     assert.doesNotThrow(() => batches.buildFromWorld(w, -1));
-    assert.equal(batches.sphereCount, MAX_SPHERE_INST);
+    assert.equal(batches.sphereCount, MAX_STATIC_SPHERE_INST);
   }
 
   // 3b. >8,200 wedges
@@ -1444,4 +1461,239 @@ test('10. WebGL2 compile() checks COMPILE_STATUS and LINK_STATUS and throws with
     /varying mismatch at link time/,
     'WebGL2FallbackRenderer.create should throw with program info log on link failure'
   );
+});
+
+test('11. (#37) ATMOSPHERE_PRESETS have distinct normalized sunDir and lerpAtmosphereInPlace interpolates & normalizes in-place', () => {
+  const keys = Object.keys(ATMOSPHERE_PRESETS) as (keyof typeof ATMOSPHERE_PRESETS)[];
+  const seen = new Set<string>();
+  for (const k of keys) {
+    const preset = ATMOSPHERE_PRESETS[k];
+    assert.ok(Array.isArray(preset.sunDir) && preset.sunDir.length === 3, `${k} must have 3-component sunDir`);
+    const len = Math.hypot(preset.sunDir[0], preset.sunDir[1], preset.sunDir[2]);
+    assert.ok(Math.abs(len - 1.0) < 1e-4, `${k} sunDir must be unit length, got ${len}`);
+    const sig = preset.sunDir.map((v) => v.toFixed(3)).join(',');
+    assert.ok(!seen.has(sig), `${k} sunDir must be distinct (${sig})`);
+    seen.add(sig);
+  }
+
+  // Verify day, sunset, night directions match spec
+  const dayLen = Math.hypot(0.45, 0.78, 0.42);
+  assert.ok(Math.abs(ATMOSPHERE_PRESETS.day.sunDir[0] - 0.45 / dayLen) < 1e-4);
+  assert.ok(Math.abs(ATMOSPHERE_PRESETS.day.sunDir[1] - 0.78 / dayLen) < 1e-4);
+  assert.ok(Math.abs(ATMOSPHERE_PRESETS.day.sunDir[2] - 0.42 / dayLen) < 1e-4);
+
+  const sunLen = Math.hypot(-0.82, 0.34, 0.46);
+  assert.ok(Math.abs(ATMOSPHERE_PRESETS.sunset.sunDir[0] - (-0.82 / sunLen)) < 1e-4);
+  assert.ok(Math.abs(ATMOSPHERE_PRESETS.sunset.sunDir[1] - (0.34 / sunLen)) < 1e-4);
+  assert.ok(Math.abs(ATMOSPHERE_PRESETS.sunset.sunDir[2] - (0.46 / sunLen)) < 1e-4);
+
+  const nightLen = Math.hypot(-0.32, 0.74, -0.59);
+  assert.ok(Math.abs(ATMOSPHERE_PRESETS.night.sunDir[0] - (-0.32 / nightLen)) < 1e-4);
+  assert.ok(Math.abs(ATMOSPHERE_PRESETS.night.sunDir[1] - (0.74 / nightLen)) < 1e-4);
+  assert.ok(Math.abs(ATMOSPHERE_PRESETS.night.sunDir[2] - (-0.59 / nightLen)) < 1e-4);
+
+  // In-place interpolation preserves array reference and normalizes unit length
+  const cur = cloneAtmosphere(ATMOSPHERE_PRESETS.day);
+  const origSunDirRef = cur.sunDir;
+  lerpAtmosphereInPlace(cur, ATMOSPHERE_PRESETS.sunset, 0.5, 0);
+  assert.strictEqual(cur.sunDir, origSunDirRef, 'lerpAtmosphereInPlace must not allocate a new sunDir array');
+  const midLen = Math.hypot(cur.sunDir[0], cur.sunDir[1], cur.sunDir[2]);
+  assert.ok(Math.abs(midLen - 1.0) < 1e-4, `interpolated sunDir must be unit length, got ${midLen}`);
+  assert.ok(cur.sunDir[0] < ATMOSPHERE_PRESETS.day.sunDir[0] && cur.sunDir[0] > ATMOSPHERE_PRESETS.sunset.sunDir[0]);
+});
+
+test('12. (#12) Translucent spheres, cylinders & corner wedges route to translucent batches with real alpha and back-to-front sort', () => {
+  const w = new WorldState();
+
+  // Static translucent sphere (axis-aligned) + static translucent sphere (quaternion-rotated)
+  const s1 = w.addBrick(0, 2, 10, 2, 2, 2, 0.2, 0.6, 1.0, MAT_SMOOTH, BF_SOLID, 0.4, 0);
+  w.bShape[s1] = SHAPE_SPHERE;
+  const s2 = w.addBrick(0, 2, -10, 2, 2, 2, 0.2, 0.6, 1.0, MAT_SMOOTH, BF_SOLID, 0.4, 0);
+  w.bShape[s2] = SHAPE_SPHERE;
+  w.setBrickQuat(s2, 0.3, 0.4, 0.5, Math.sqrt(1 - 0.09 - 0.16 - 0.25));
+
+  // Static translucent cylinder + dynamic translucent cylinder
+  const c1 = w.addBrick(4, 2, 8, 2, 4, 2, 0.9, 0.3, 0.2, MAT_SMOOTH, BF_SOLID, 0.4, 0);
+  w.bShape[c1] = SHAPE_CYLINDER;
+  const c2 = w.addBrick(4, 2, -8, 2, 4, 2, 0.9, 0.3, 0.2, MAT_SMOOTH, BF_SOLID, 0.4, 0);
+  w.bShape[c2] = SHAPE_CYLINDER;
+  w.setBrickMotion(c2, 0, 1, 1, 0);
+
+  // Static translucent corner wedge + quaternion-rotated translucent corner wedge
+  const cw1 = w.addBrick(-4, 2, 6, 2, 2, 2, 0.3, 0.9, 0.4, MAT_SMOOTH, BF_SOLID, 0.4, 0);
+  w.bShape[cw1] = SHAPE_CORNER_WEDGE;
+  const cw2 = w.addBrick(-4, 2, -6, 2, 2, 2, 0.3, 0.9, 0.4, MAT_SMOOTH, BF_SOLID, 0.4, 0);
+  w.bShape[cw2] = SHAPE_CORNER_WEDGE;
+  w.setBrickQuat(cw2, 0.2, 0.5, 0.1, Math.sqrt(1 - 0.04 - 0.25 - 0.01));
+
+  const batches = new RenderBatches();
+  const cam = makeCamera(0, 8, 30, 0, 2, 0);
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ);
+
+  // Must NOT land in opaque buffers
+  assert.equal(batches.sphereCount, 0, 'translucent spheres must not route to opaque spheres');
+  assert.equal(batches.propCount[PROP_CYL], 0, 'translucent cylinders must not route to opaque props[PROP_CYL]');
+  assert.equal(batches.propCount[PROP_CORNER_WEDGE], 0, 'translucent corner wedges must not route to opaque props[PROP_CORNER_WEDGE]');
+
+  // Must land in translucent buffers with alpha = 0.4 and sorted back-to-front (farther z=-10/-8/-6 first)
+  assert.equal(batches.sphereTranspCount, 2);
+  assert.ok(Math.abs(batches.sphereTransp[19] - 0.4) < 1e-4, 'sphereTransp[0] alpha must be 0.4');
+  assert.ok(Math.abs(batches.sphereTransp[INSTANCE_FLOATS + 19] - 0.4) < 1e-4, 'sphereTransp[1] alpha must be 0.4');
+  assert.ok(batches.sphereTransp[14] < batches.sphereTransp[INSTANCE_FLOATS + 14], 'sphereTransp must sort back-to-front');
+
+  assert.equal(batches.cylTranspCount, 2);
+  assert.ok(Math.abs(batches.cylTransp[19] - 0.4) < 1e-4, 'cylTransp[0] alpha must be 0.4');
+  assert.ok(Math.abs(batches.cylTransp[INSTANCE_FLOATS + 19] - 0.4) < 1e-4, 'cylTransp[1] alpha must be 0.4');
+  assert.ok(batches.cylTransp[14] < batches.cylTransp[INSTANCE_FLOATS + 14], 'cylTransp must sort back-to-front');
+
+  assert.equal(batches.cwTranspCount, 2);
+  assert.ok(Math.abs(batches.cwTransp[19] - 0.4) < 1e-4, 'cwTransp[0] alpha must be 0.4');
+  assert.ok(Math.abs(batches.cwTransp[INSTANCE_FLOATS + 19] - 0.4) < 1e-4, 'cwTransp[1] alpha must be 0.4');
+  assert.ok(batches.cwTransp[14] < batches.cwTransp[INSTANCE_FLOATS + 14], 'cwTransp must sort back-to-front');
+});
+
+test('13. (#36) Static world sphere & prop caps reserve dynamic headroom for projectiles and hats', () => {
+  const batches = new RenderBatches();
+
+  // Fill world with 2,100 static opaque spheres + 1 active projectile
+  const w = new WorldState();
+  for (let i = 0; i < 2100; i++) {
+    const idx = w.addBrick((i % 50) * 3, 2, Math.floor(i / 50) * 3, 2, 2, 2, 0.7, 0.3, 0.3, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+    w.bShape[idx] = SHAPE_SPHERE;
+  }
+  w.prActive[0] = 1;
+  w.prType[0] = PROJ_ROCKET;
+  w.prPosX[0] = 0; w.prPosY[0] = 10; w.prPosZ[0] = 0;
+
+  batches.buildFromWorld(w, -1);
+  assert.equal(batches.spheresStaticCount, MAX_SPHERE_INST - 256, 'static spheres must cap at MAX_SPHERE_INST - 256');
+  assert.equal(batches.sphereCount, MAX_SPHERE_INST - 256 + 1, 'projectile must emit into reserved sphere headroom');
+
+  // Fill world with 4,100 static opaque cylinders + 1 player with cylinder hat
+  const w2 = new WorldState();
+  for (let i = 0; i < 4100; i++) {
+    const idx = w2.addBrick((i % 64) * 3, 2, Math.floor(i / 64) * 3, 2, 2, 2, 0.4, 0.7, 0.4, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+    w2.bShape[idx] = SHAPE_CYLINDER;
+  }
+  w2.pConnected[0] = 1;
+  w2.pAlive[0] = 1;
+  w2.pPosX[0] = 0; w2.pPosY[0] = 2; w2.pPosZ[0] = 0;
+  w2.pAvatar[0 * AVATAR_BYTES + 7] = 6; // Golden Crown uses cylinder/prop parts
+
+  batches.buildFromWorld(w2, -1);
+  assert.equal(batches.propsStaticCount[PROP_CYL], MAX_PROP_INST - 512, 'static props must cap at MAX_PROP_INST - 512');
+  assert.ok(batches.propCount[PROP_CYL] > batches.propsStaticCount[PROP_CYL], 'avatar hat props must emit into reserved prop headroom');
+});
+
+test('14. (#38) Static upload version tracking for spheres & props[]', () => {
+  const w = new WorldState();
+  for (let i = 0; i < 65; i++) {
+    w.addBrick((i % 10) * 3 - 15, 2, Math.floor(i / 10) * 3 - 10, 2, 2, 2, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  const sp = w.addBrick(0, 5, 0, 2, 2, 2, 0.9, 0.2, 0.2, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w.bShape[sp] = SHAPE_SPHERE;
+  const cy = w.addBrick(3, 5, 0, 2, 2, 2, 0.2, 0.9, 0.2, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w.bShape[cy] = SHAPE_CYLINDER;
+
+  const cam1 = makeCamera(0, 25, 45, 0, 2, 0);
+  const cam2 = makeCamera(5, 25, 45, 0, 2, 0);
+  const batches = new RenderBatches();
+
+  batches.buildFromWorld(w, -1, cam1.vp, cam1.camX, cam1.camY, cam1.camZ, cam1.lvp);
+  assert.equal(batches.spheresStaticCount, 1);
+  assert.equal(batches.propsStaticCount[PROP_CYL], 1);
+  const sVer1 = batches.spheresStaticVersion;
+  const pVer1 = batches.propsStaticVersion[PROP_CYL];
+
+  // Frame 2: same camera -> versions stay unchanged
+  batches.buildFromWorld(w, -1, cam1.vp, cam1.camX, cam1.camY, cam1.camZ, cam1.lvp);
+  assert.equal(batches.spheresStaticVersion, sVer1);
+  assert.equal(batches.propsStaticVersion[PROP_CYL], pVer1);
+
+  // Frame 3: camera moves -> versions increment
+  batches.buildFromWorld(w, -1, cam2.vp, cam2.camX, cam2.camY, cam2.camZ, cam2.lvp);
+  assert.notEqual(batches.spheresStaticVersion, sVer1);
+  assert.notEqual(batches.propsStaticVersion[PROP_CYL], pVer1);
+});
+
+test('15. (#41) Frustum culling for off-screen dynamic entities (players, NPCs, debris, projectiles, particles)', () => {
+  const w = new WorldState();
+  // Camera at (0, 10, 40) looking toward (0, 2, 0) along -Z
+  const cam = makeCamera(0, 10, 40, 0, 2, 0);
+
+  // On-screen player (z = 0) and off-screen player behind camera (z = 80)
+  w.pConnected[0] = 1; w.pAlive[0] = 1; w.pPosX[0] = 0; w.pPosY[0] = 2; w.pPosZ[0] = 0;
+  w.pAvatar[0 * AVATAR_BYTES + 7] = 0; w.pToolSlot[0] = 0;
+  w.pConnected[1] = 1; w.pAlive[1] = 1; w.pPosX[1] = 0; w.pPosY[1] = 2; w.pPosZ[1] = 80;
+  w.pAvatar[1 * AVATAR_BYTES + 7] = 0; w.pToolSlot[1] = 0;
+
+  // On-screen NPC (z = -5) and off-screen NPC behind camera (z = 90)
+  w.npcCount = 2;
+  w.nActive[0] = 1; w.nHp[0] = 100; w.nPosX[0] = 4; w.nPosY[0] = 2; w.nPosZ[0] = -5;
+  w.nActive[1] = 1; w.nHp[1] = 100; w.nPosX[1] = 4; w.nPosY[1] = 2; w.nPosZ[1] = 90;
+
+  // On-screen debris (z = 2) and off-screen debris behind camera (z = 85)
+  w.dActive[0] = 1; w.dPosX[0] = -4; w.dPosY[0] = 3; w.dPosZ[0] = 2;
+  w.dHalfX[0] = 0.5; w.dHalfY[0] = 0.5; w.dHalfZ[0] = 0.5; w.dQuat[3] = 1;
+  w.dActive[1] = 1; w.dPosX[1] = -4; w.dPosY[1] = 3; w.dPosZ[1] = 85;
+  w.dHalfX[1] = 0.5; w.dHalfY[1] = 0.5; w.dHalfZ[1] = 0.5; w.dQuat[7] = 1;
+
+  // On-screen projectile (z = 5) and off-screen projectile behind camera (z = 85)
+  w.prActive[0] = 1; w.prType[0] = PROJ_ROCKET; w.prPosX[0] = 0; w.prPosY[0] = 5; w.prPosZ[0] = 5;
+  w.prActive[1] = 1; w.prType[1] = PROJ_ROCKET; w.prPosX[1] = 0; w.prPosY[1] = 5; w.prPosZ[1] = 85;
+
+  // On-screen particle (z = 3) and off-screen particle behind camera (z = 85)
+  w.ptActive[0] = 1; w.ptLife[0] = 0.5; w.ptMaxLife[0] = 1.0; w.ptSize[0] = 0.6;
+  w.ptPosX[0] = 2; w.ptPosY[0] = 4; w.ptPosZ[0] = 3;
+  w.ptActive[1] = 1; w.ptLife[1] = 0.5; w.ptMaxLife[1] = 1.0; w.ptSize[1] = 0.6;
+  w.ptPosX[1] = 2; w.ptPosY[1] = 4; w.ptPosZ[1] = 85;
+
+  const batches = new RenderBatches();
+  // Unculled baseline (no viewProj)
+  batches.buildFromWorld(w, -1);
+  assert.equal(batches.headCount, 4, 'unculled: 2 players + 2 NPCs');
+  assert.equal(batches.sphereCount, 2, 'unculled: 2 projectiles');
+  assert.equal(batches.brickTranspCount, 2, 'unculled: 2 particles');
+  const unculledOpaque = batches.brickOpaqueCount;
+
+  // Culled with viewProj (even with 0 bricks!)
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ);
+  assert.equal(batches.headCount, 2, 'culled: only 1 on-screen player + 1 on-screen NPC');
+  assert.equal(batches.sphereCount, 1, 'culled: only 1 on-screen projectile');
+  assert.equal(batches.brickTranspCount, 1, 'culled: only 1 on-screen particle');
+  assert.ok(batches.brickOpaqueCount < unculledOpaque, 'culled: off-screen player/NPC limbs & debris must be skipped');
+});
+
+test('Wave 3 #41 regression: off-screen dynamic shadow caster inside lightViewProj is retained for shadow pass', () => {
+  const w = new WorldState();
+  // Projectile behind camera (z = 25) when camera is at (0, 10, 10) looking toward -Z (0, 5, -20)
+  w.prActive[0] = 1;
+  w.prType[0] = 1;
+  w.prPosX[0] = 0;
+  w.prPosY[0] = 6;
+  w.prPosZ[0] = 25;
+
+  const view = new Float32Array(16);
+  const proj = new Float32Array(16);
+  const vp = new Float32Array(16);
+  mat4LookAt(view, 0, 10, 10, 0, 5, -20, 0, 1, 0);
+  mat4Perspective(proj, Math.PI / 3, 16 / 9, 0.4, 200, false);
+  mat4Multiply(vp, proj, view);
+
+  // Without shadow frustum, behind-camera projectile is culled
+  const bNoShadow = new RenderBatches();
+  bNoShadow.buildFromWorld(w, -1, vp, 0, 10, 10, undefined, false);
+  assert.equal(bNoShadow.sphereCount, 0, 'Off-screen projectile without shadow frustum should be culled');
+
+  // With shadow frustum covering (0, 6, 25), projectile is retained so it casts a shadow
+  const lView = new Float32Array(16);
+  const lProj = new Float32Array(16);
+  const lvp = new Float32Array(16);
+  mat4LookAt(lView, 0, 60, 25, 0, 0, 25, 0, 0, -1);
+  mat4Ortho(lProj, -40, 40, -40, 40, 5, 160, false);
+  mat4Multiply(lvp, lProj, lView);
+
+  const bWithShadow = new RenderBatches();
+  bWithShadow.buildFromWorld(w, -1, vp, 0, 10, 10, lvp, false);
+  assert.equal(bWithShadow.sphereCount, 1, 'Off-screen projectile inside shadow frustum must be retained');
 });

@@ -4,6 +4,7 @@
 
 import { WebGL2FallbackRenderer } from './rendererWebGL2';
 import { RenderBatches, HAT_TOP } from './instanceBuilder';
+import { ATMOSPHERE_PRESETS, resolveAtmospherePresetName } from './atmosphere';
 import {
   WorldState,
   MODE_HUB,
@@ -12,7 +13,7 @@ import {
   BF_SOLID,
 } from './physics';
 import { loadCustomPlace } from './maps';
-import { unpackBricks, type PackedPlaceBricks, type SerializedBrick } from '../../server/types';
+import { unpackBricks, type BlockScriptDoc, type PackedPlaceBricks, type SerializedBrick } from '../../server/types';
 import { mat4Perspective, mat4LookAt, mat4Ortho, mat4Multiply, mat4Invert } from './math';
 import {
   type AvatarConfig,
@@ -27,12 +28,44 @@ const THUMB_VERSION = 'v5';
 const THUMB_W = 640;
 const THUMB_H = 360;
 const PORTRAIT_SIZE = 224;
+const IDLE_DISPOSE_MS = 30_000;
 
-// Singleton offscreen rendering resources (never leaks contexts!)
+// Lazily allocated offscreen rendering resources (auto-disposed after idle!)
 let offCanvas: HTMLCanvasElement | null = null;
 let offRenderer: WebGL2FallbackRenderer | null = null;
-const scratchWorld = new WorldState();
-const scratchBatches = new RenderBatches();
+let scratchWorld: WorldState | null = null;
+let scratchBatches: RenderBatches | null = null;
+let idleDisposeTimer: ReturnType<typeof setTimeout> | null = null;
+
+function getScratchWorld(): WorldState {
+  if (!scratchWorld) scratchWorld = new WorldState();
+  return scratchWorld;
+}
+
+function getScratchBatches(): RenderBatches {
+  if (!scratchBatches) scratchBatches = new RenderBatches();
+  return scratchBatches;
+}
+
+function clearIdleDisposeTimer(): void {
+  if (idleDisposeTimer !== null) {
+    clearTimeout(idleDisposeTimer);
+    idleDisposeTimer = null;
+  }
+}
+
+function scheduleIdleDispose(): void {
+  clearIdleDisposeTimer();
+  const timer = setTimeout(() => {
+    idleDisposeTimer = null;
+    disposeThumbnailRenderer();
+  }, IDLE_DISPOSE_MS);
+  const maybeNodeTimer = timer as unknown as { unref?: () => void } | null;
+  if (maybeNodeTimer && typeof maybeNodeTimer.unref === 'function') {
+    maybeNodeTimer.unref();
+  }
+  idleDisposeTimer = timer;
+}
 
 const projMat = new Float32Array(16);
 const viewMat = new Float32Array(16);
@@ -75,6 +108,7 @@ function renderSceneToDataUrl(
   fovDeg = 55,
   simTime = 1.5
 ): string {
+  clearIdleDisposeTimer();
   const renderer = ensureOffscreenRenderer(w, h);
   if (!renderer || !offCanvas) return '';
 
@@ -83,25 +117,73 @@ function renderSceneToDataUrl(
   mat4Multiply(viewProjMat, projMat, viewMat);
   mat4Invert(invViewProjMat, viewProjMat);
 
-  mat4LookAt(lightViewMat, target[0] + 45, 85, target[2] + 40, target[0], 4, target[2], 0, 1, 0);
-  mat4Ortho(lightProjMat, -64, 64, -64, 64, 4, 180, renderer.zeroToOneDepth);
+  const world = getScratchWorld();
+  const batches = getScratchBatches();
+  const atmosphere = ATMOSPHERE_PRESETS[resolveAtmospherePresetName(world)];
+  const sd = atmosphere.sunDir;
+  const upX = Math.abs(sd[1]) > 0.96 ? 1 : 0;
+  const upY = Math.abs(sd[1]) > 0.96 ? 0 : 1;
+  mat4LookAt(
+    lightViewMat,
+    target[0] + sd[0] * 100,
+    4 + sd[1] * 100,
+    target[2] + sd[2] * 100,
+    target[0],
+    4,
+    target[2],
+    upX,
+    upY,
+    0
+  );
+  mat4Ortho(lightProjMat, -64, 64, -64, 64, 4, 200, renderer.zeroToOneDepth);
   mat4Multiply(lightViewProjMat, lightProjMat, lightViewMat);
 
-  scratchBatches.buildFromWorld(scratchWorld, -1);
+  batches.buildFromWorld(
+    world,
+    -1,
+    viewProjMat,
+    eye[0],
+    eye[1],
+    eye[2],
+    lightViewProjMat,
+    renderer.zeroToOneDepth
+  );
   renderer.render(
     viewProjMat,
     invViewProjMat,
     lightViewProjMat,
     eye[0], eye[1], eye[2],
     simTime,
-    scratchBatches
+    batches,
+    atmosphere
   );
 
   try {
     return offCanvas.toDataURL('image/jpeg', 0.88);
   } catch {
     return '';
+  } finally {
+    scheduleIdleDispose();
   }
+}
+
+function extractInitialAtmosphere(scripts?: readonly BlockScriptDoc[]): string {
+  if (!scripts) return '';
+  for (let i = 0; i < scripts.length; i++) {
+    const doc = scripts[i];
+    if (!doc || doc.enabled === false || !doc.stacks) continue;
+    for (let s = 0; s < doc.stacks.length; s++) {
+      const stack = doc.stacks[s];
+      if (!stack || stack.length === 0 || stack[0]?.op !== 'ev_game_start') continue;
+      for (let b = 1; b < stack.length; b++) {
+        if (stack[b]?.op === 'w_atmosphere') {
+          const preset = String(stack[b].fields?.preset ?? '');
+          if (preset && preset !== 'auto' && preset in ATMOSPHERE_PRESETS) return preset;
+        }
+      }
+    }
+  }
+  return '';
 }
 
 function placeShowcaseAvatar(
@@ -112,53 +194,57 @@ function placeShowcaseAvatar(
   toolSlot = 1,
   jumping = false
 ): void {
-  scratchWorld.pConnected[slot] = 1;
-  scratchWorld.pAlive[slot] = 1;
-  scratchWorld.pPosX[slot] = x;
-  scratchWorld.pPosY[slot] = y;
-  scratchWorld.pPosZ[slot] = z;
-  scratchWorld.pYaw[slot] = yaw;
-  scratchWorld.pGrounded[slot] = jumping ? 0 : 1;
-  scratchWorld.pClimbing[slot] = 0;
-  scratchWorld.pSquashY[slot] = 1;
-  scratchWorld.pHitFlash[slot] = 0;
-  scratchWorld.pToolSlot[slot] = toolSlot;
-  scratchWorld.pAnimPhase[slot] = slot * 1.4;
-  scratchWorld.pVelX[slot] = jumping ? 5 : 4;
-  scratchWorld.pVelZ[slot] = 3;
-  scratchWorld.pSwingTimer[slot] = slot % 2 === 0 ? 0.14 : 0;
-  scratchWorld.setPlayerAvatar(slot, CLASSIC_AVATAR_PRESETS[presetIdx % CLASSIC_AVATAR_PRESETS.length].config);
+  const world = getScratchWorld();
+  world.pConnected[slot] = 1;
+  world.pAlive[slot] = 1;
+  world.pPosX[slot] = x;
+  world.pPosY[slot] = y;
+  world.pPosZ[slot] = z;
+  world.pYaw[slot] = yaw;
+  world.pGrounded[slot] = jumping ? 0 : 1;
+  world.pClimbing[slot] = 0;
+  world.pSquashY[slot] = 1;
+  world.pHitFlash[slot] = 0;
+  world.pToolSlot[slot] = toolSlot;
+  world.pAnimPhase[slot] = slot * 1.4;
+  world.pVelX[slot] = jumping ? 5 : 4;
+  world.pVelZ[slot] = 3;
+  world.pSwingTimer[slot] = slot % 2 === 0 ? 0.14 : 0;
+  world.setPlayerAvatar(slot, CLASSIC_AVATAR_PRESETS[presetIdx % CLASSIC_AVATAR_PRESETS.length].config);
 }
 
 function stagePlaceScene(placeId: PlaceId): void {
-  scratchWorld.pConnected.fill(0);
-  scratchWorld.pAlive.fill(0);
+  const world = getScratchWorld();
+  world.pConnected.fill(0);
+  world.pAlive.fill(0);
   const rec = getOfficialPlaceRecord(placeId);
   if (rec) {
     loadCustomPlace(
-      scratchWorld,
+      world,
       unpackBricks(rec.packedBricks),
       rec.tools,
       rec.killPlaneY ?? -28,
       rec.joints,
       rec.customTools
     );
+    const initAtmos = extractInitialAtmosphere(rec.scripts);
+    if (initAtmos) world.atmospherePreset = initAtmos;
   }
-  scratchWorld.pConnected.fill(0);
-  scratchWorld.pAlive.fill(0);
-  scratchWorld.simTime = 2.4;
+  world.pConnected.fill(0);
+  world.pAlive.fill(0);
+  world.simTime = 2.4;
 
   // Place up to 3 showcase avatars at the official place's real spawn pads
-  const spawnCount = Math.min(3, scratchWorld.spawnCount);
+  const spawnCount = Math.min(3, world.spawnCount);
   for (let i = 0; i < spawnCount; i++) {
     placeShowcaseAvatar(
       i,
-      scratchWorld.spawnX[i],
-      scratchWorld.spawnY[i] - 0.8,
-      scratchWorld.spawnZ[i],
+      world.spawnX[i],
+      world.spawnY[i] - 0.8,
+      world.spawnZ[i],
       i * 1.1 + 0.4,
       i,
-      scratchWorld.customTools && scratchWorld.customTools.length > 0 ? 1 : 0,
+      world.customTools && world.customTools.length > 0 ? 1 : 0,
       false
     );
   }
@@ -226,32 +312,33 @@ export function renderAvatarPortrait(cfg: AvatarConfig, mode: 'bust' | 'full' = 
   const cached = memPortraitCache.get(key);
   if (cached) return cached;
 
-  scratchWorld.resetPools();
-  scratchWorld.pConnected.fill(0);
-  scratchWorld.pAlive.fill(0);
-  scratchWorld.mode = MODE_HUB;
-  scratchWorld.simTime = 1.0;
+  const world = getScratchWorld();
+  world.resetPools();
+  world.pConnected.fill(0);
+  world.pAlive.fill(0);
+  world.mode = MODE_HUB;
+  world.simTime = 1.0;
 
   // Studio pedestal beneath avatar
-  scratchWorld.addBrick(0, -0.5, 0, 10, 1.0, 10, BRICK_COLOR.LIGHT_STONE_GREY[0], BRICK_COLOR.LIGHT_STONE_GREY[1], BRICK_COLOR.LIGHT_STONE_GREY[2], MAT_STUDDED, BF_SOLID);
-  scratchWorld.addBrick(0, -0.1, 0, 4.6, 0.35, 4.6, BRICK_COLOR.MED_STONE_GREY[0], BRICK_COLOR.MED_STONE_GREY[1], BRICK_COLOR.MED_STONE_GREY[2], MAT_SMOOTH, BF_SOLID);
+  world.addBrick(0, -0.5, 0, 10, 1.0, 10, BRICK_COLOR.LIGHT_STONE_GREY[0], BRICK_COLOR.LIGHT_STONE_GREY[1], BRICK_COLOR.LIGHT_STONE_GREY[2], MAT_STUDDED, BF_SOLID);
+  world.addBrick(0, -0.1, 0, 4.6, 0.35, 4.6, BRICK_COLOR.MED_STONE_GREY[0], BRICK_COLOR.MED_STONE_GREY[1], BRICK_COLOR.MED_STONE_GREY[2], MAT_SMOOTH, BF_SOLID);
 
-  scratchWorld.pConnected[0] = 1;
-  scratchWorld.pAlive[0] = 1;
-  scratchWorld.pPosX[0] = 0;
-  scratchWorld.pPosY[0] = 0.08;
-  scratchWorld.pPosZ[0] = 0;
-  scratchWorld.pYaw[0] = 0.28;
-  scratchWorld.pGrounded[0] = 1;
-  scratchWorld.pClimbing[0] = 0;
-  scratchWorld.pSquashY[0] = 1;
-  scratchWorld.pHitFlash[0] = 0;
-  scratchWorld.pToolSlot[0] = 0;
-  scratchWorld.pVelX[0] = 0;
-  scratchWorld.pVelZ[0] = 0;
-  scratchWorld.pAnimPhase[0] = 0;
-  scratchWorld.setPlayerAvatar(0, cfg);
-  scratchWorld.setPlayerCustomTShirt(0, customPixels || null);
+  world.pConnected[0] = 1;
+  world.pAlive[0] = 1;
+  world.pPosX[0] = 0;
+  world.pPosY[0] = 0.08;
+  world.pPosZ[0] = 0;
+  world.pYaw[0] = 0.28;
+  world.pGrounded[0] = 1;
+  world.pClimbing[0] = 0;
+  world.pSquashY[0] = 1;
+  world.pHitFlash[0] = 0;
+  world.pToolSlot[0] = 0;
+  world.pVelX[0] = 0;
+  world.pVelZ[0] = 0;
+  world.pAnimPhase[0] = 0;
+  world.setPlayerAvatar(0, cfg);
+  world.setPlayerCustomTShirt(0, customPixels || null);
 
   // Base framing fits accessories up to ~roomTop (head-local y); taller ones (wizard spire, wings) pull the
   // camera back and up just enough that nothing is cropped.
@@ -419,11 +506,14 @@ export function generateBadgeIcon(badge: BadgeDef, unlocked: boolean): string {
 }
 
 export function disposeThumbnailRenderer(): void {
+  clearIdleDisposeTimer();
   if (offRenderer) {
     offRenderer.dispose();
     offRenderer = null;
   }
   offCanvas = null;
+  scratchWorld = null;
+  scratchBatches = null;
 }
 
 /**
@@ -432,12 +522,17 @@ export function disposeThumbnailRenderer(): void {
 export function renderCustomPlaceThumb(
   bricks: readonly SerializedBrick[] | PackedPlaceBricks,
   eye: readonly [number, number, number],
-  target: readonly [number, number, number]
+  target: readonly [number, number, number],
+  atmospherePreset?: string
 ): string {
-  scratchWorld.pConnected.fill(0);
-  scratchWorld.pAlive.fill(0);
+  const world = getScratchWorld();
+  world.pConnected.fill(0);
+  world.pAlive.fill(0);
   const list = Array.isArray(bricks) ? bricks : unpackBricks(bricks as PackedPlaceBricks);
-  loadCustomPlace(scratchWorld, list, [1]);
-  scratchWorld.simTime = 1.5;
+  loadCustomPlace(world, list, [1]);
+  if (atmospherePreset && atmospherePreset in ATMOSPHERE_PRESETS) {
+    world.atmospherePreset = atmospherePreset;
+  }
+  world.simTime = 1.5;
   return renderSceneToDataUrl(THUMB_W, THUMB_H, eye, target, 56, 1.5);
 }
