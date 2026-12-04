@@ -24,8 +24,11 @@ export interface ScheduleOpts {
   rng?: () => number;
 }
 
+export const MAX_OSCILLATORS_PER_VOICE = 48;
+
 const SILENT = 0.0001;
 const roll: VariationRoll = { pitchMul: 1, gainMul: 1, timeOffset: 0 };
+let voiceOscCount = 0;
 
 /** Converts a drawn single-cycle waveform into a bandlimited PeriodicWave via DFT. */
 export function createPeriodicWaveFromSamples(ctx: BaseAudioContext, samples: number[]): PeriodicWave {
@@ -111,6 +114,7 @@ function scheduleLayer(
   hold: number,
   rng: () => number,
   res: VoiceResources,
+  sources: AudioScheduledSourceNode[],
 ): number {
   const start = t + layer.offset;
   const gain = layer.gain * gainMul;
@@ -119,6 +123,8 @@ function scheduleLayer(
     const ratios = Array.isArray(layer.material) ? layer.material : MATERIAL_RATIOS[layer.material];
     let end = start;
     for (let i = 0; i < ratios.length; i++) {
+      if (voiceOscCount >= MAX_OSCILLATORS_PER_VOICE) break;
+      voiceOscCount++;
       const osc = ctx.createOscillator();
       const g = ctx.createGain();
       osc.frequency.setValueAtTime(Math.min(20000, layer.baseFreq * ratios[i] * pitchMul * (1 + (rng() * 2 - 1) * 0.015)), start);
@@ -130,12 +136,15 @@ function scheduleLayer(
       g.connect(dest);
       osc.start(start);
       osc.stop(start + 0.002 + dec + 0.05);
+      sources.push(osc);
       end = Math.max(end, start + 0.002 + dec);
     }
     return end;
   }
 
   if (layer.kind === 'tone') {
+    if (voiceOscCount >= MAX_OSCILLATORS_PER_VOICE) return start;
+    voiceOscCount++;
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
     if (Array.isArray(layer.wave)) {
@@ -155,7 +164,8 @@ function scheduleLayer(
       osc.frequency.setValueAtTime(Math.max(20, Math.min(12000, base)), start);
     }
     const end = applyEnv(g.gain, layer.env, start, gain, duration, hold);
-    if (layer.vibrato && layer.vibrato.depth > 0) {
+    if (layer.vibrato && layer.vibrato.depth > 0 && voiceOscCount < MAX_OSCILLATORS_PER_VOICE) {
+      voiceOscCount++;
       const lfo = ctx.createOscillator();
       const lg = ctx.createGain();
       lfo.frequency.setValueAtTime(layer.vibrato.rate, start);
@@ -165,11 +175,13 @@ function scheduleLayer(
       lg.connect(osc.frequency);
       lfo.start(start);
       lfo.stop(end + 0.05);
+      sources.push(lfo);
     }
     osc.connect(g);
     g.connect(dest);
     osc.start(start);
     osc.stop(end + 0.05);
+    sources.push(osc);
     return end;
   }
 
@@ -192,6 +204,7 @@ function scheduleLayer(
   g.connect(dest);
   src.start(start, rng() * 0.5);
   src.stop(end + 0.05);
+  sources.push(src);
   return end;
 }
 
@@ -207,7 +220,9 @@ export function schedulePatch(
   t: number,
   opts: ScheduleOpts,
   res: VoiceResources,
-): { end: number; voiceGain: GainNode } {
+): { end: number; voiceGain: GainNode; sources: AudioScheduledSourceNode[] } {
+  voiceOscCount = 0;
+  const sources: AudioScheduledSourceNode[] = [];
   const rng = opts.rng ?? Math.random;
   rollVariation(patch, rng, roll);
   let pitchMul = roll.pitchMul * (opts.pitchMul ?? 1);
@@ -232,12 +247,17 @@ export function schedulePatch(
     dry.gain.setValueAtTime(1 - ch.mix * 0.5, t0);
     const delay = ctx.createDelay(0.05);
     delay.delayTime.setValueAtTime(0.012, t0);
-    lfo = ctx.createOscillator();
-    const depth = ctx.createGain();
-    lfo.frequency.setValueAtTime(ch.rate, t0);
-    depth.gain.setValueAtTime(ch.depth, t0);
-    lfo.connect(depth);
-    depth.connect(delay.delayTime);
+    if (voiceOscCount < MAX_OSCILLATORS_PER_VOICE) {
+      voiceOscCount++;
+      lfo = ctx.createOscillator();
+      const depth = ctx.createGain();
+      lfo.frequency.setValueAtTime(ch.rate, t0);
+      depth.gain.setValueAtTime(ch.depth, t0);
+      lfo.connect(depth);
+      depth.connect(delay.delayTime);
+      lfo.start(t0);
+      sources.push(lfo);
+    }
     const wet = ctx.createGain();
     wet.gain.setValueAtTime(ch.mix, t0);
     input.connect(dry);
@@ -245,7 +265,6 @@ export function schedulePatch(
     input.connect(delay);
     delay.connect(wet);
     wet.connect(head);
-    lfo.start(t0);
     head = input;
   }
   if (patch.fx.saturation > 0) {
@@ -270,7 +289,7 @@ export function schedulePatch(
   const sc = patch.scatter;
   for (let i = 0; i < patch.layers.length; i++) {
     if (sc && sc.layers.includes(i)) continue;
-    end = Math.max(end, scheduleLayer(ctx, lp, patch.layers[i], t0, pitchMul, 1, patch.duration, hold, rng, res));
+    end = Math.max(end, scheduleLayer(ctx, lp, patch.layers[i], t0, pitchMul, 1, patch.duration, hold, rng, res, sources));
   }
   if (sc) {
     const n = sc.count[0] + Math.floor(rng() * (sc.count[1] - sc.count[0] + 1));
@@ -279,11 +298,11 @@ export function schedulePatch(
       const pm = pitchMul * (sc.pitch[0] + rng() * (sc.pitch[1] - sc.pitch[0]));
       const gm = 1 / (1 + sc.gainFalloff * k);
       for (const idx of sc.layers) {
-        end = Math.max(end, scheduleLayer(ctx, lp, patch.layers[idx], tk, pm, gm, patch.duration, hold, rng, res));
+        end = Math.max(end, scheduleLayer(ctx, lp, patch.layers[idx], tk, pm, gm, patch.duration, hold, rng, res, sources));
       }
       tk += sc.interval[0] + rng() * (sc.interval[1] - sc.interval[0]);
     }
   }
   lfo?.stop(end + 0.05);
-  return { end, voiceGain };
+  return { end, voiceGain, sources };
 }

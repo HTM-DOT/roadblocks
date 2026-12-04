@@ -4,8 +4,8 @@
 
 import {
   WorldState,
-  stepWorld,
   stepSinglePlayer,
+  stepWorld,
   stepRoundLogic,
   MAX_PLAYERS,
   MODE_HUB,
@@ -175,6 +175,83 @@ interface RoomPlayerState {
   lastAvatarMs: number;
   guiTokens: number; // click token bucket; capacity and refill are GUI_LIMITS.maxClicksPerSec
   guiRefillMs: number;
+  stepCredit: number; // token bucket (max 2): +1/tick, allows 1 catch-up step ONLY after a grounded jitter skip
+  consecutiveEmptyTicks: number;
+  jitterSkipWindowStart: number;
+  jitterSkipCount: number;
+}
+
+const REJOIN_GRACE_MS = 60_000;
+
+interface DisconnectedSlotState {
+  userId: string | null;
+  username: string;
+  disconnectedAt: number;
+  posX: number;
+  posY: number;
+  posZ: number;
+  hp: number;
+  kos: number;
+  roundKos: number;
+  wins: number;
+  checkpoint: number;
+  eliminated: number;
+}
+
+export function enforceOwnedAvatar(
+  repo: RoadblocksRepository,
+  userId: string | null,
+  raw: AvatarConfig
+): AvatarConfig {
+  const av = sanitizeAvatar(raw);
+  const hatDef = HAT_DEFS.find((h) => h.id === av.hat);
+  const faceDef = FACE_DEFS.find((f) => f.id === av.face);
+  const tshirtDef = TSHIRT_DEFS.find((t) => t.id === av.tshirt);
+  if (!userId) {
+    if (hatDef && !isItemFree(hatDef)) av.hat = 0;
+    if (faceDef && !isItemFree(faceDef)) av.face = 0;
+    if (tshirtDef && !isItemFree(tshirtDef)) av.tshirt = 0;
+    return av;
+  }
+  const user = repo.findUserById(userId);
+  if (!user) {
+    if (hatDef && !isItemFree(hatDef)) av.hat = 0;
+    if (faceDef && !isItemFree(faceDef)) av.face = 0;
+    if (tshirtDef && !isItemFree(tshirtDef)) av.tshirt = 0;
+    return av;
+  }
+  if (!user.ownedHats.includes(av.hat) && hatDef && !isItemFree(hatDef)) av.hat = user.avatar.hat;
+  if (!user.ownedFaces.includes(av.face) && faceDef && !isItemFree(faceDef)) av.face = user.avatar.face;
+  if (!user.ownedTShirts.includes(av.tshirt) && tshirtDef && !isItemFree(tshirtDef)) av.tshirt = user.avatar.tshirt;
+  return av;
+}
+
+export function resolveOwnedCustomTShirt(
+  repo: RoadblocksRepository,
+  userId: string | null,
+  requestedPixels?: number[] | null
+): number[] | null {
+  if (!userId || !Array.isArray(requestedPixels) || requestedPixels.length !== 256) return null;
+  const user = repo.findUserById(userId);
+  if (!user) return null;
+  const candidateIds = new Set<string>();
+  if (user.customTShirtId) candidateIds.add(user.customTShirtId);
+  if (Array.isArray(user.ownedCustomTShirts)) {
+    for (const id of user.ownedCustomTShirts) candidateIds.add(id);
+  }
+  for (const id of candidateIds) {
+    const item = repo.state.customCatalog[id];
+    if (!item || !Array.isArray(item.pixels16) || item.pixels16.length !== 256) continue;
+    let match = true;
+    for (let i = 0; i < 256; i++) {
+      if (item.pixels16[i] !== Math.max(0, Math.min(24, Math.floor(Number(requestedPixels[i]) || 0)))) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return item.pixels16;
+  }
+  return null;
 }
 
 export interface ServerGameRoomTransport {
@@ -192,12 +269,14 @@ export class ServerGameRoom {
   private readonly transport: ServerGameRoomTransport;
   private readonly players = new Map<string, RoomPlayerState>(); // clientId -> state
   private readonly slotToClient = new Map<number, string>();
+  private readonly disconnectedSlots = new Map<number, DisconnectedSlotState>();
   private rapierBackend: RapierPhysicsBackend | null = null;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private tickCounter = 0;
   private lastWallMs = 0;
   private simAccum = 0;
   private disposed = false;
+  private disposeFlushPromise: Promise<void> | null = null;
   private allowedToolCount = 3;
   public guiDefs: GuiElement[] = [];
   public gui = new GuiState([]);
@@ -601,22 +680,7 @@ export class ServerGameRoom {
   }
 
   private enforceOwnedAvatar(userId: string | null, raw: AvatarConfig): AvatarConfig {
-    const av = sanitizeAvatar(raw);
-    const hatDef = HAT_DEFS.find((h) => h.id === av.hat);
-    const faceDef = FACE_DEFS.find((f) => f.id === av.face);
-    const tshirtDef = TSHIRT_DEFS.find((t) => t.id === av.tshirt);
-    if (!userId) {
-      if (hatDef && !isItemFree(hatDef)) av.hat = 0;
-      if (faceDef && !isItemFree(faceDef)) av.face = 0;
-      if (tshirtDef && !isItemFree(tshirtDef)) av.tshirt = 0;
-      return av;
-    }
-    const user = this.repo.findUserById(userId);
-    if (!user) return av;
-    if (!user.ownedHats.includes(av.hat) && hatDef && !isItemFree(hatDef)) av.hat = user.avatar.hat;
-    if (!user.ownedFaces.includes(av.face) && faceDef && !isItemFree(faceDef)) av.face = user.avatar.face;
-    if (!user.ownedTShirts.includes(av.tshirt) && tshirtDef && !isItemFree(tshirtDef)) av.tshirt = user.avatar.tshirt;
-    return av;
+    return enforceOwnedAvatar(this.repo, userId, raw);
   }
 
   /** Loads the player's saved data first so the spawn hat's ds_load_pvar reads real values. */
@@ -626,13 +690,14 @@ export class ServerGameRoom {
     userId: string | null,
     username: string,
     avatar: AvatarConfig,
-    customTShirtPixels?: number[] | null
+    customTShirtPixels?: number[] | null,
+    isRejoin = false
   ): Promise<void> {
     this.pendingJoins.add(clientId);
     const load = await this.fetchPlayerData(userId);
     // removePlayer cancels loading joins; adding now would leave a ghost player occupying the slot.
     if (!this.pendingJoins.delete(clientId) || this.disposed) return;
-    this.addPlayer(clientId, slot, userId, username, avatar, customTShirtPixels, load);
+    this.addPlayer(clientId, slot, userId, username, avatar, customTShirtPixels, load, isRejoin);
     if (load.failed) {
       this.transport.sendBinaryToClient(clientId, Buffer.from(encodeScriptHudPacket(2, DATA_LOAD_FAILED_TEXT)));
     }
@@ -666,12 +731,55 @@ export class ServerGameRoom {
     username: string,
     avatar: AvatarConfig,
     customTShirtPixels?: number[] | null,
-    load?: { data: PlayerDataMap; failed: boolean }
+    load?: { data: PlayerDataMap; failed: boolean },
+    isRejoin = false
   ): void {
     if (this.disposed || slot < 0 || slot >= MAX_PLAYERS) return;
     const safeName = (username || `Player ${slot + 1}`).slice(0, 20);
     const safeAv = this.enforceOwnedAvatar(userId, avatar);
+    const verifiedTShirt = resolveOwnedCustomTShirt(this.repo, userId, customTShirtPixels);
     const now = Date.now();
+
+    // Preserve in-round slot state when a player rejoins their existing slot within the grace window
+    let restoredState: DisconnectedSlotState | null = null;
+    const saved = this.disconnectedSlots.get(slot);
+    if (
+      saved &&
+      now - saved.disconnectedAt <= REJOIN_GRACE_MS &&
+      (isRejoin || (saved.userId !== null && saved.userId === userId))
+    ) {
+      if ((saved.userId ?? '') === (userId ?? '') && (saved.userId !== null || saved.username === safeName)) {
+        restoredState = saved;
+      }
+    }
+    this.disconnectedSlots.delete(slot);
+
+    const existingCid = this.slotToClient.get(slot);
+    const existingPlayer = existingCid ? this.players.get(existingCid) : undefined;
+    if (
+      !restoredState &&
+      isRejoin &&
+      existingPlayer &&
+      (existingPlayer.userId ?? '') === (userId ?? '') &&
+      (existingPlayer.userId !== null || existingPlayer.username === safeName)
+    ) {
+      restoredState = {
+        userId: existingPlayer.userId,
+        username: existingPlayer.username,
+        disconnectedAt: now,
+        posX: this.world.pPosX[slot],
+        posY: this.world.pPosY[slot],
+        posZ: this.world.pPosZ[slot],
+        hp: this.world.pHp[slot],
+        kos: this.world.pKos[slot],
+        roundKos: this.world.pRoundKos[slot],
+        wins: this.world.pWins[slot],
+        checkpoint: this.world.pCheckpoint[slot],
+        eliminated: this.world.pEliminated[slot],
+      };
+      this.players.delete(existingCid!);
+    }
+
     this.resetPlayerSlot(slot);
     this.playerData.set(slot, {
       userId,
@@ -696,6 +804,10 @@ export class ServerGameRoom {
       lastAvatarMs: 0,
       guiTokens: GUI_LIMITS.maxClicksPerSec,
       guiRefillMs: now,
+      stepCredit: 0,
+      consecutiveEmptyTicks: 0,
+      jitterSkipWindowStart: now,
+      jitterSkipCount: 0,
     });
     this.slotToClient.set(slot, clientId);
 
@@ -704,15 +816,27 @@ export class ServerGameRoom {
     this.world.pNames[slot] = safeName;
     this.world.pPreset[slot] = 0;
     this.world.setPlayerAvatar(slot, safeAv);
-    if (customTShirtPixels && customTShirtPixels.length === 256) {
-      this.world.setPlayerCustomTShirt(slot, customTShirtPixels);
+    if (verifiedTShirt) {
+      this.world.setPlayerCustomTShirt(slot, verifiedTShirt);
     }
-    // Natural Disaster mode: spawn in elevated Lobby during intermission/recap or mid-disaster join
-    if (
+
+    if (restoredState) {
+      this.world.pKos[slot] = restoredState.kos;
+      this.world.pRoundKos[slot] = restoredState.roundKos;
+      this.world.pWins[slot] = restoredState.wins;
+      this.world.pCheckpoint[slot] = restoredState.checkpoint;
+      this.world.pEliminated[slot] = restoredState.eliminated;
+      this.world.pHp[slot] = restoredState.hp;
+      this.world.pPosX[slot] = restoredState.posX;
+      this.world.pPosY[slot] = restoredState.posY;
+      this.world.pPosZ[slot] = restoredState.posZ;
+      this.world.pAlive[slot] = restoredState.eliminated ? 0 : (restoredState.hp > 0 ? 1 : 0);
+    } else if (
       this.world.mode === MODE_DISASTER &&
       this.world.lobbySpawnCount > 0 &&
       (this.world.roundPhase !== 'active' || this.world.disasterPhase === DISASTER_PHASE_ACTIVE)
     ) {
+      // Natural Disaster mode: spawn in elevated Lobby during intermission/recap or mid-disaster join
       this.world.spawnPlayerAtLobby(slot, this.simCallbacks);
       if (this.world.roundPhase === 'active' && this.world.disasterPhase === DISASTER_PHASE_ACTIVE) {
         this.world.pEliminated[slot] = 1;
@@ -723,12 +847,14 @@ export class ServerGameRoom {
 
     this.world.bSyncAllDynTicks = 6;
     this.world.bSyncAllBricksTicks = Math.min(30, Math.ceil(this.world.bChangedCount / 160) + 2);
-    this.gui.dropPlayer(slot); // a new player must not inherit the previous occupant's GUI overrides
+    if (!restoredState) {
+      this.gui.dropPlayer(slot); // a new player must not inherit the previous occupant's GUI overrides
+    }
     this.sendWelcomeToClient(clientId, slot);
     this.sendGuiSnapshot(clientId, slot); // after welcome: the client resets GUI state on welcome
     this.transport.broadcastBinaryToRoom(Buffer.from(encodeAvatarPacket(slot, safeAv, safeName)));
-    if (customTShirtPixels && customTShirtPixels.length === 256) {
-      this.transport.broadcastBinaryToRoom(Buffer.from(encodeCustomTShirtPacket(slot, customTShirtPixels)));
+    if (verifiedTShirt) {
+      this.transport.broadcastBinaryToRoom(Buffer.from(encodeCustomTShirtPacket(slot, verifiedTShirt)));
     }
     this.transport.broadcastBinaryToRoom(Buffer.from(encodeChatPacket(slot, `${safeName} joined the game!`)));
   }
@@ -1025,9 +1151,16 @@ export class ServerGameRoom {
     return ops;
   }
 
-  /** Awaitable: flushes dirty players and the pending world delta, then waits for every write in flight. */
+  /** Awaitable: flushes dirty players, pending leaderboard writes, and the pending world delta, then waits for every write in flight. */
   public async flushAllPersistence(): Promise<void> {
     if (this.datastore) {
+      for (const w of this.leaderboardWrites.values()) {
+        if (w.timer) {
+          clearTimeout(w.timer);
+          w.timer = undefined;
+        }
+        this.flushLeaderboardWrite(w);
+      }
       for (const rec of this.playerData.values()) this.flushPlayer(rec);
       void this.track(this.flushWorld());
     }
@@ -1041,6 +1174,20 @@ export class ServerGameRoom {
     this.players.delete(clientId);
     if (this.slotToClient.get(p.slot) === clientId) {
       this.slotToClient.delete(p.slot);
+      this.disconnectedSlots.set(p.slot, {
+        userId: p.userId,
+        username: p.username,
+        disconnectedAt: Date.now(),
+        posX: this.world.pPosX[p.slot],
+        posY: this.world.pPosY[p.slot],
+        posZ: this.world.pPosZ[p.slot],
+        hp: this.world.pHp[p.slot],
+        kos: this.world.pKos[p.slot],
+        roundKos: this.world.pRoundKos[p.slot],
+        wins: this.world.pWins[p.slot],
+        checkpoint: this.world.pCheckpoint[p.slot],
+        eliminated: this.world.pEliminated[p.slot],
+      });
       this.world.pConnected[p.slot] = 0;
       this.world.pAlive[p.slot] = 0;
       this.resetPlayerSlot(p.slot);
@@ -1048,6 +1195,17 @@ export class ServerGameRoom {
       const rec = this.playerData.get(p.slot);
       this.playerData.delete(p.slot);
       if (rec) this.flushPlayer(rec);
+      if (p.userId) {
+        for (const [k, w] of this.leaderboardWrites.entries()) {
+          if (w.userId !== p.userId) continue;
+          if (w.timer) {
+            clearTimeout(w.timer);
+            w.timer = undefined;
+          }
+          this.flushLeaderboardWrite(w);
+          this.leaderboardWrites.delete(k);
+        }
+      }
       this.transport.broadcastBinaryToRoom(Buffer.from(encodeChatPacket(p.slot, `${p.username} left the server.`)));
     }
   }
@@ -1081,12 +1239,12 @@ export class ServerGameRoom {
       const btns = inp.buttons & 0xff;
       const isRelease = mx === 0 && mz === 0 && btns === 0;
 
-      // Anti-exploit rate limit: max 65 input packets/sec, NEVER drop key-release packets
+      // Anti-exploit rate limit: max 35 input packets/sec, NEVER drop key-release packets
       if (now - p.inputWindowStart >= 1000) {
         p.inputWindowStart = now;
         p.inputCount = 0;
       }
-      if (++p.inputCount > 65 && !isRelease) return;
+      if (++p.inputCount > 35 && !isRelease) return;
 
       const yaw = Number.isFinite(inp.yaw) ? inp.yaw : this.world.inYaw[s];
       const pitch = Number.isFinite(inp.pitch) ? Math.max(-1.55, Math.min(1.55, inp.pitch)) : this.world.inPitch[s];
@@ -1261,12 +1419,22 @@ export class ServerGameRoom {
   public stepServerTick(): void {
     if (this.disposed || this.players.size === 0) return;
 
-    // Pop EXACTLY ONE queued input per player so server(ackSeq) === client(hist[ackSeq]) 1:1!
+    // Pop one queued input per player using a strict 1-step/tick token bucket (burst 2 only after a grounded jitter skip)
     const now = Date.now();
     for (const p of this.players.values()) {
       const s = p.slot;
+      p.stepCredit = Math.min(2, p.stepCredit + 1);
       if (p.inputQueue.length > 0) {
-        const cmd = p.inputQueue.shift()!;
+        p.consecutiveEmptyTicks = 0;
+        let cmd = p.inputQueue.shift()!;
+        if (p.inputQueue.length > 3) {
+          let latchedBtns = cmd.btns;
+          while (p.inputQueue.length > 3) {
+            cmd = p.inputQueue.shift()!;
+            latchedBtns |= cmd.btns;
+          }
+          cmd.btns = latchedBtns;
+        }
         this.world.inMoveX[s] = cmd.mx;
         this.world.inMoveZ[s] = cmd.mz;
         this.world.inYaw[s] = cmd.yaw;
@@ -1275,25 +1443,36 @@ export class ServerGameRoom {
         this.world.pToolSlot[s] = cmd.tool;
         p.lastSeq = cmd.seq;
         this.world.pSkipStep[s] = 0;
-      } else if (p.lastSeq > 0 && now - p.lastInputMs < 250) {
-        // Brief TCP jitter gap: wait 1 tick for delayed packet instead of applying phantom gravity/movement!
-        this.world.pSkipStep[s] = 1;
+        p.stepCredit = Math.max(0, p.stepCredit - 1);
       } else {
-        // Player idle/tabbed-out/disconnected: decay inputs to 0 and step normally (gravity & hazards still apply)
-        this.world.inMoveX[s] = 0;
-        this.world.inMoveZ[s] = 0;
-        this.world.inButtons[s] = 0;
-        this.world.pSkipStep[s] = 0;
+        if (now - p.jitterSkipWindowStart >= 1000) {
+          p.jitterSkipWindowStart = now;
+          p.jitterSkipCount = 0;
+        }
+        if (p.lastSeq > 0 && now - p.lastInputMs < 250 && this.world.pGrounded[s] === 1 && p.consecutiveEmptyTicks === 0 && p.jitterSkipCount < 4) {
+          // Absorb at most 1 consecutive jitter tick (capped at 4/sec) so normal 28-30Hz clients stay 1:1 with ackSeq
+          // while consecutive empty ticks or low-rate packet-throttling ALWAYS step gravity normally.
+          p.consecutiveEmptyTicks = 1;
+          p.jitterSkipCount++;
+          this.world.pSkipStep[s] = 1;
+        } else {
+          // Airborne/consecutive empty ticks or idle: decay inputs to 0 and step normally (gravity & hazards always apply)
+          p.consecutiveEmptyTicks++;
+          this.world.inMoveX[s] = 0;
+          this.world.inMoveZ[s] = 0;
+          this.world.inButtons[s] = 0;
+          this.world.pSkipStep[s] = 0;
+          p.stepCredit = Math.max(0, p.stepCredit - 1);
+        }
       }
     }
 
     stepWorld(this.world, FIXED_DT, this.simCallbacks);
 
-    // If TCP delivered a burst of packets (queue > 2), step 1 extra catch-up tick for that player
-    // so queue latency stays near zero while preserving exact 1:1 input-to-tick simulation!
+    // Spend banked stepCredit (only available after a grounded jitter skip) to catch up 1 delayed packet without exceeding 30 steps/s
     for (const p of this.players.values()) {
-      if (p.inputQueue.length > 2 && this.world.pConnected[p.slot] && this.world.pAlive[p.slot]) {
-        const s = p.slot;
+      const s = p.slot;
+      if (p.inputQueue.length > 0 && p.stepCredit >= 1 && this.world.pConnected[s] && this.world.pAlive[s]) {
         const cmd = p.inputQueue.shift()!;
         this.world.inMoveX[s] = cmd.mx;
         this.world.inMoveZ[s] = cmd.mz;
@@ -1302,11 +1481,13 @@ export class ServerGameRoom {
         this.world.inButtons[s] = cmd.btns;
         this.world.pToolSlot[s] = cmd.tool;
         p.lastSeq = cmd.seq;
-        if (this.world.pHitFlash[s] > 0) this.world.pHitFlash[s] = Math.max(0, this.world.pHitFlash[s] - FIXED_DT);
+        this.world.pSkipStep[s] = 0;
+        p.stepCredit -= 1;
         if (this.world.pCooldown[s] > 0) this.world.pCooldown[s] = Math.max(0, this.world.pCooldown[s] - FIXED_DT);
         if (this.world.pSwingTimer[s] > 0) this.world.pSwingTimer[s] = Math.max(0, this.world.pSwingTimer[s] - FIXED_DT);
         if (this.world.pLungeTimer[s] > 0) this.world.pLungeTimer[s] = Math.max(0, this.world.pLungeTimer[s] - FIXED_DT);
-        stepSinglePlayer(this.world, s, FIXED_DT, this.simCallbacks, false);
+        if (this.world.pHitFlash[s] > 0) this.world.pHitFlash[s] = Math.max(0, this.world.pHitFlash[s] - FIXED_DT);
+        stepSinglePlayer(this.world, s, FIXED_DT, this.simCallbacks);
       }
     }
 
@@ -1352,8 +1533,8 @@ export class ServerGameRoom {
     }
   }
 
-  public dispose(): void {
-    if (this.disposed) return;
+  public dispose(): Promise<void> {
+    if (this.disposed) return this.disposeFlushPromise ?? Promise.resolve();
     this.disposed = true;
     if (this.tickTimer) {
       clearInterval(this.tickTimer);
@@ -1363,20 +1544,24 @@ export class ServerGameRoom {
     this.persistTimers.length = 0;
     // Send trailing leaderboard scores still waiting out their throttle window instead of dropping them.
     for (const w of this.leaderboardWrites.values()) {
-      if (!w.timer) continue;
-      clearTimeout(w.timer);
-      w.timer = undefined;
+      if (w.timer) {
+        clearTimeout(w.timer);
+        w.timer = undefined;
+      }
       this.flushLeaderboardWrite(w);
     }
     this.leaderboardWrites.clear();
     // Runs its synchronous part (snapshots of the caches) before the maps are cleared below.
-    void this.flushAllPersistence();
+    const flushPromise = this.flushAllPersistence();
+    this.disposeFlushPromise = flushPromise;
     this.rapierBackend?.dispose();
     this.rapierBackend = null;
     this.players.clear();
     this.slotToClient.clear();
+    this.disconnectedSlots.clear();
     this.playerData.clear();
     this.pendingTagOps.length = 0;
     this.latestTagState.clear();
+    return flushPromise;
   }
 }

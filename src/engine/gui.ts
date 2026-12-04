@@ -221,16 +221,33 @@ export class GuiState {
         const id = o.id;
         const icon = typeof o.icon === 'string' && isGameIcon(o.icon) ? o.icon : '';
         const text = typeof o.text === 'string' ? o.text.slice(0, GUI_LIMITS.maxText) : '';
-        const items = this.effectiveItems(e, slot);
-        if (!items.some((i) => i.id === id) && items.length >= GUI_LIMITS.maxGridItems) return null;
         const item = { id, icon, text };
+        const canAccept = (list: GuiItem[]) => list.some((i) => i.id === id) || list.length < GUI_LIMITS.maxGridItems;
         const edit = (list: GuiItem[]) => {
           const at = list.findIndex((i) => i.id === id);
           if (at >= 0) return list.map((i, k) => (k === at ? item : i));
           return list.length < GUI_LIMITS.maxGridItems ? [...list, item] : list;
         };
-        this.write(slot, name, []).items = edit(items);
-        if (slot === GUI_ALL) this.mapSlotItems(name, edit);
+        const items = this.effectiveItems(e, slot);
+        if (slot !== GUI_ALL) {
+          if (!canAccept(items)) return null;
+          this.write(slot, name, []).items = edit(items);
+          return { t: 'gridAdd', n: name, id, icon, text };
+        }
+        const sharedAccepts = canAccept(items);
+        let anySlotOverrideAccepts = false;
+        for (const m of this.perSlot.values()) {
+          const ov = m.get(name);
+          if (ov?.items && canAccept(ov.items)) {
+            anySlotOverrideAccepts = true;
+          }
+        }
+        // Any slot without a per-slot items override (including future late-joiners) inherits shared.
+        if (!(sharedAccepts || anySlotOverrideAccepts)) return null;
+        if (sharedAccepts) {
+          this.write(GUI_ALL, name, []).items = edit(items);
+        }
+        this.mapSlotItems(name, edit);
         return { t: 'gridAdd', n: name, id, icon, text };
       }
       case 'gridRemove': {

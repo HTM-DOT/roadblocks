@@ -9,9 +9,10 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { Pool, Client as PgClient } from 'pg';
 import { pgSslOption, type RoadblocksRepository } from './db';
 import type { DataStoreBackend, LiveWsServerInfo, WorldStateDelta } from './types';
-import { defaultAvatar, sanitizeAvatar, type AvatarConfig } from '../src/engine/avatar';
+import { defaultAvatar, type AvatarConfig } from '../src/engine/avatar';
+import { MAX_PLAYERS } from '../src/engine/physics';
 import { PLACE_BY_ID, type PlaceId } from '../src/platform/places';
-import { ServerGameRoom } from './gameRoom';
+import { ServerGameRoom, enforceOwnedAvatar, resolveOwnedCustomTShirt } from './gameRoom';
 
 interface WsClient {
   id: string;
@@ -69,11 +70,15 @@ type BusMessage =
   | { kind: 'world_reset'; from: string; seq?: number; placeId: string; newVersion: number }
   | { kind: 'bin'; from: string; seq?: number; toClientId?: string; roomId?: string; excludeClientId?: string; b64: string; z?: 1 }
   | { kind: 'bin_to_room'; from: string; seq?: number; roomId: string; senderClientId: string; b64: string; z?: 1 }
-  | { kind: 'room_join'; from: string; seq?: number; roomId: string; member: SharedMember }
+  | { kind: 'room_join'; from: string; seq?: number; roomId: string; member: SharedMember; isRejoin?: boolean }
   | { kind: 'room_leave'; from: string; seq?: number; roomId: string; clientId: string }
   | { kind: 'room_dispose'; from: string; seq?: number; roomId: string }
   | { kind: 'json'; from: string; seq?: number; toClientId?: string; toUserId?: string; data: unknown }
-  | { kind: 'gamepass_grant'; from: string; seq?: number; userId: string; passId: string };
+  | { kind: 'gamepass_grant'; from: string; seq?: number; userId: string; passId: string }
+  | { kind: 'chunk'; from: string; seq?: number; id: string; idx: number; total: number; data: string };
+
+let ephemeralHmacSecret: string | null = null;
+let warnedEphemeralSecret = false;
 
 export const RELAY_FROM_CLIENT = 0xfe;
 export const RELAY_UNICAST_TO_CLIENT = 0xfd;
@@ -125,6 +130,8 @@ export class WsRoomHub {
   private busQueue: Array<{ coalesceKey: string | null; msg: BusMessage }> = [];
   private busInFlight = false;
   private lastTooBigWarnMs = 0;
+  private rxChunks = new Map<string, { parts: (string | undefined)[]; received: number; total: number; createdAt: number }>();
+  private roomLocks = new Map<string, Promise<void>>();
   private disposed = false;
 
   constructor(httpServer: HttpServer | null, repo: RoadblocksRepository, opts?: WsRoomHubOptions) {
@@ -154,9 +161,12 @@ export class WsRoomHub {
           try { c.ws.terminate(); } catch { /* ignore */ }
         }
       }
-      // Expire old reconnect session tokens
+      // Expire old reconnect session tokens and stale incomplete bus chunks
       for (const [tok, rec] of this.sessionTokens.entries()) {
         if (now > rec.expiresAt) this.sessionTokens.delete(tok);
+      }
+      for (const [ck, c] of this.rxChunks.entries()) {
+        if (now - c.createdAt > 15_000) this.rxChunks.delete(ck);
       }
       if (!this.pgPool || !this.pgReady) return;
       const hostedIds = new Set<string>();
@@ -207,8 +217,9 @@ export class WsRoomHub {
       this.listenerClosingTimer = null;
     }
     this.busQueue.length = 0;
+    this.rxChunks.clear();
     for (const gr of this.gameRooms.values()) {
-      gr.dispose();
+      void gr.dispose();
     }
     this.gameRooms.clear();
     if (this.listenerClient) {
@@ -286,12 +297,31 @@ export class WsRoomHub {
           const m = batch[i].msg;
           m.seq = ++this.busSeq;
           const payload = JSON.stringify(m);
-          // Dropped world_delta only matters when isolates sync over pg_notify (multi-isolate mode).
+          // Chunk oversized payloads (>7900 bytes) into numbered bus fragments instead of silently dropping!
           if (payload.length > 7900) {
-            const now = Date.now();
-            if (now - this.lastTooBigWarnMs > 5000) {
-              this.lastTooBigWarnMs = now;
-              console.warn(`[WsRoomHub] Dropped oversized pg_notify payload (${payload.length} bytes)`);
+            const b64 = Buffer.from(payload, 'utf8').toString('base64');
+            const chunkSize = 7000;
+            const total = Math.ceil(b64.length / chunkSize);
+            if (total > 64) {
+              const now = Date.now();
+              if (now - this.lastTooBigWarnMs > 5000) {
+                this.lastTooBigWarnMs = now;
+                console.warn(`[WsRoomHub] Dropped excessively large pg_notify payload (${payload.length} bytes, ${total} chunks)`);
+              }
+              continue;
+            }
+            const chunkId = `${m.seq}`;
+            for (let ci = 0; ci < total; ci++) {
+              const chunkMsg: BusMessage = {
+                kind: 'chunk',
+                from: this.isolateId,
+                seq: ++this.busSeq,
+                id: chunkId,
+                idx: ci,
+                total,
+                data: b64.slice(ci * chunkSize, (ci + 1) * chunkSize),
+              };
+              payloads.push(JSON.stringify(chunkMsg));
             }
             continue;
           }
@@ -439,8 +469,8 @@ export class WsRoomHub {
   }
 
   // Async so the player's saved data loads before spawn (hat scripts read it on spawn).
-  private addLocalPlayer(gameRoom: ServerGameRoom, client: WsClient, slot: number): void {
-    gameRoom.addPlayerAsync(client.id, slot, client.userId, client.username, client.avatar, client.customTShirtPixels)
+  private addLocalPlayer(gameRoom: ServerGameRoom, client: WsClient, slot: number, isRejoin = false): void {
+    gameRoom.addPlayerAsync(client.id, slot, client.userId, client.username, client.avatar, client.customTShirtPixels, isRejoin)
       .catch((err) => console.error('[WsRoomHub] addPlayer failed:', err));
   }
 
@@ -470,6 +500,47 @@ export class WsRoomHub {
       return;
     }
     if (msg.from === this.isolateId) return;
+
+    if (msg.kind === 'chunk') {
+      const { id, idx, total, data } = msg;
+      if (typeof id !== 'string' || typeof data !== 'string' || !Number.isInteger(total) || total < 1 || total > 64 || !Number.isInteger(idx) || idx < 0 || idx >= total) {
+        return;
+      }
+      const key = `${msg.from}:${id}`;
+      let entry = this.rxChunks.get(key);
+      if (!entry) {
+        if (this.rxChunks.size >= 128) {
+          const now = Date.now();
+          for (const [k, v] of this.rxChunks.entries()) {
+            if (now - v.createdAt > 15_000) this.rxChunks.delete(k);
+          }
+          while (this.rxChunks.size >= 128) {
+            const oldestKey = this.rxChunks.keys().next().value;
+            if (oldestKey === undefined) break;
+            this.rxChunks.delete(oldestKey);
+          }
+        }
+        entry = { parts: new Array<string | undefined>(total), received: 0, total, createdAt: Date.now() };
+        this.rxChunks.set(key, entry);
+      }
+      if (entry.total !== total) return;
+      if (entry.parts[idx] === undefined) {
+        entry.parts[idx] = data;
+        entry.received++;
+      }
+      if (entry.received === entry.total) {
+        this.rxChunks.delete(key);
+        try {
+          const reassembled = Buffer.from(entry.parts.join(''), 'base64').toString('utf8');
+          const parsedInner = JSON.parse(reassembled) as { kind?: string };
+          if (parsedInner && parsedInner.kind === 'chunk') return;
+          this.handleBusPayload(reassembled);
+        } catch {
+          // ignore malformed chunk payload
+        }
+      }
+      return;
+    }
 
     if (msg.kind === 'rooms_sync') {
       void this.refreshRoomsFromDb().then(() => {
@@ -553,7 +624,9 @@ export class WsRoomHub {
       const gr = this.gameRooms.get(msg.roomId);
       if (gr) {
         const m = msg.member;
-        gr.addPlayer(m.id, m.slot, m.userId, m.username, m.avatar, m.customTShirtPixels);
+        void gr
+          .addPlayerAsync(m.id, m.slot, m.userId, m.username, m.avatar, m.customTShirtPixels, Boolean(msg.isRejoin))
+          .catch((err) => console.error('[WsRoomHub] remote addPlayerAsync failed:', err));
       }
       return;
     }
@@ -571,7 +644,7 @@ export class WsRoomHub {
     if (msg.kind === 'room_dispose') {
       const gr = this.gameRooms.get(msg.roomId);
       if (gr) {
-        gr.dispose();
+        void gr.dispose();
         this.gameRooms.delete(msg.roomId);
       }
       this.rooms.delete(msg.roomId);
@@ -676,6 +749,113 @@ export class WsRoomHub {
     }
   }
 
+  private async withRoomLock<T>(serverId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.roomLocks.get(serverId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => { release = resolve; });
+    const chain = prev.then(() => next);
+    this.roomLocks.set(serverId, chain);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.roomLocks.get(serverId) === chain) {
+        this.roomLocks.delete(serverId);
+      }
+    }
+  }
+
+  private async mutateRoomAtomically<T>(
+    serverId: string,
+    mutator: (room: SharedRoom | null) =>
+      | { action: 'save'; room: SharedRoom; result: T }
+      | { action: 'delete'; result: T }
+      | { action: 'noop'; result: T }
+  ): Promise<T> {
+    return this.withRoomLock(serverId, async () => {
+      if (this.sharedRoomsMap) {
+        const found = this.sharedRoomsMap.get(serverId);
+        const current = found ? structuredClone(found) : null;
+        const decision = mutator(current);
+        if (decision.action === 'save') {
+          this.sharedRoomsMap.set(serverId, structuredClone(decision.room));
+          this.rooms.set(serverId, decision.room);
+        } else if (decision.action === 'delete') {
+          this.sharedRoomsMap.delete(serverId);
+          this.rooms.delete(serverId);
+        } else if (!current) {
+          this.rooms.delete(serverId);
+        }
+        return decision.result;
+      }
+
+      if (this.pgPool && (await this.ensurePgSchema())) {
+        const poolWithConnect = this.pgPool as unknown as {
+          connect?: () => Promise<{ query: (sql: string, params?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }>; release: () => void }>;
+        };
+        if (typeof poolWithConnect.connect !== 'function') {
+          const current = this.rooms.get(serverId) || null;
+          const decision = mutator(current);
+          if (decision.action === 'save') {
+            this.rooms.set(serverId, decision.room);
+            await this.saveRoomToDb(decision.room);
+          } else if (decision.action === 'delete') {
+            this.rooms.delete(serverId);
+            await this.deleteRoomFromDb(serverId);
+          }
+          return decision.result;
+        }
+        const pgClient = await poolWithConnect.connect();
+        try {
+          await pgClient.query('BEGIN');
+          const res = await pgClient.query(
+            `SELECT payload FROM roadblocks_live_rooms WHERE server_id = $1 FOR UPDATE`,
+            [serverId]
+          );
+          const current = res.rows.length ? (res.rows[0].payload as SharedRoom) : null;
+          const decision = mutator(current);
+          if (decision.action === 'save') {
+            await pgClient.query(
+              `INSERT INTO roadblocks_live_rooms (server_id, payload, updated_at)
+               VALUES ($1, $2::jsonb, NOW())
+               ON CONFLICT (server_id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
+              [serverId, JSON.stringify(decision.room)]
+            );
+            this.rooms.set(serverId, decision.room);
+          } else if (decision.action === 'delete') {
+            await pgClient.query(`DELETE FROM roadblocks_live_rooms WHERE server_id = $1`, [serverId]);
+            this.rooms.delete(serverId);
+          } else if (!current) {
+            this.rooms.delete(serverId);
+          }
+          await pgClient.query('COMMIT');
+          return decision.result;
+        } catch (err) {
+          try { await pgClient.query('ROLLBACK'); } catch { /* ignore */ }
+          console.warn('[WsRoomHub] mutateRoomAtomically failed:', (err as Error).message);
+          // Fall back to local cache state on transient DB error
+          const fallback = this.rooms.get(serverId) || null;
+          const decision = mutator(fallback);
+          if (decision.action === 'save') this.rooms.set(serverId, decision.room);
+          else if (decision.action === 'delete') this.rooms.delete(serverId);
+          return decision.result;
+        } finally {
+          pgClient.release();
+        }
+      }
+
+      const current = this.rooms.get(serverId) || null;
+      const decision = mutator(current);
+      if (decision.action === 'save') {
+        this.rooms.set(serverId, decision.room);
+      } else if (decision.action === 'delete') {
+        this.rooms.delete(serverId);
+      }
+      return decision.result;
+    });
+  }
+
   public handleConnection(ws: WebSocket): void {
     // Disable Nagle's algorithm immediately for minimal input/snapshot latency
     (ws as unknown as { _socket?: { setNoDelay?: (v: boolean) => void } })._socket?.setNoDelay?.(true);
@@ -767,7 +947,16 @@ export class WsRoomHub {
   }
 
   private getTokenSecret(): string {
-    return process.env.SESSION_SECRET || process.env.OFFICIAL_ADMIN_PASSWORD || 'roadblocks-room-hmac-v1';
+    const configured = process.env.SESSION_SECRET || process.env.OFFICIAL_ADMIN_PASSWORD;
+    if (configured) return configured;
+    if (!ephemeralHmacSecret) {
+      ephemeralHmacSecret = crypto.randomBytes(32).toString('hex');
+      if (!warnedEphemeralSecret) {
+        warnedEphemeralSecret = true;
+        console.warn('[WsRoomHub] SESSION_SECRET/OFFICIAL_ADMIN_PASSWORD not set; using ephemeral per-process HMAC secret.');
+      }
+    }
+    return ephemeralHmacSecret;
   }
 
   private signRoomToken(serverId: string, slot: number, userId: string | null): string {
@@ -834,8 +1023,9 @@ export class WsRoomHub {
           client.username = msg.username.trim().slice(0, 18);
         }
         if (msg.avatar && typeof msg.avatar === 'object') {
-          client.avatar = sanitizeAvatar(msg.avatar as AvatarConfig);
+          client.avatar = enforceOwnedAvatar(this.repo, null, msg.avatar as AvatarConfig);
         }
+        client.customTShirtPixels = null;
       }
       await this.refreshRoomsFromDb();
       this.broadcastPresence();
@@ -846,20 +1036,20 @@ export class WsRoomHub {
 
     if (type === 'avatar_update') {
       if (msg.avatar && typeof msg.avatar === 'object') {
-        client.avatar = sanitizeAvatar(msg.avatar as AvatarConfig);
+        client.avatar = enforceOwnedAvatar(this.repo, client.userId, msg.avatar as AvatarConfig);
       }
       if (Array.isArray(msg.customTShirtPixels) && msg.customTShirtPixels.length === 256) {
-        client.customTShirtPixels = msg.customTShirtPixels.map((v) => Math.max(0, Math.min(24, Math.floor(Number(v) || 0))));
+        client.customTShirtPixels = resolveOwnedCustomTShirt(this.repo, client.userId, msg.customTShirtPixels as number[]);
       } else if (msg.customTShirtPixels === null) {
         client.customTShirtPixels = null;
       }
       if (client.roomId) {
-        const room = await this.loadSingleRoomFromDb(client.roomId);
-        if (room && room.members[client.id]) {
+        const updated = await this.mutateRoomAtomically(client.roomId, (room) => {
+          if (!room || !room.members[client.id]) return { action: 'noop', result: false };
           room.members[client.id] = this.toSharedMember(client);
-          await this.saveRoomToDb(room);
-          this.broadcastRooms();
-        }
+          return { action: 'save', room, result: true };
+        });
+        if (updated) this.broadcastRooms();
       }
       return;
     }
@@ -877,7 +1067,7 @@ export class WsRoomHub {
       }
       const placeTitle = String(msg.placeTitle || placeId).slice(0, 48);
       const serverName = String(msg.serverName || `${client.username}'s ${placeTitle}`).slice(0, 48);
-      const maxPlayers = Math.min(8, Math.max(2, Number(msg.maxPlayers) || 8));
+      const maxPlayers = Math.min(MAX_PLAYERS, Math.max(2, Number(msg.maxPlayers) || MAX_PLAYERS));
       const isPrivate = Boolean(msg.isPrivate);
       const serverId = 'wsrv-' + crypto.randomBytes(4).toString('hex');
       const sessionToken = this.signRoomToken(serverId, 0, client.userId);
@@ -932,32 +1122,35 @@ export class WsRoomHub {
     if (type === 'join_room') {
       await this.leaveRoom(client);
       const serverId = String(msg.serverId || '');
-      const room = await this.loadSingleRoomFromDb(serverId);
-      if (!room) {
-        this.sendJson(client.ws, { type: 'room_error', error: 'Server is no longer active.' });
+      const joinRes = await this.mutateRoomAtomically<
+        | { ok: true; room: SharedRoom; freeSlot: number; member: SharedMember; sessionToken: string }
+        | { ok: false; error: string }
+      >(serverId, (room) => {
+        if (!room) return { action: 'noop', result: { ok: false, error: 'Server is no longer active.' } };
+        const memberList = Object.values(room.members);
+        if (memberList.length >= room.maxPlayers) {
+          return { action: 'noop', result: { ok: false, error: 'Server is full.' } };
+        }
+        const usedSlots = new Set(memberList.map((m) => m.slot));
+        let freeSlot = -1;
+        for (let s = 0; s < MAX_PLAYERS; s++) {
+          if (!usedSlots.has(s)) { freeSlot = s; break; }
+        }
+        if (freeSlot < 0) {
+          return { action: 'noop', result: { ok: false, error: 'No free player slots.' } };
+        }
+        const sessionToken = this.signRoomToken(room.serverId, freeSlot, client.userId);
+        client.roomId = room.serverId;
+        client.slot = freeSlot;
+        const member = this.toSharedMember(client);
+        room.members[client.id] = member;
+        return { action: 'save', room, result: { ok: true, room, freeSlot, member, sessionToken } };
+      });
+      if (!joinRes.ok) {
+        this.sendJson(client.ws, { type: 'room_error', error: joinRes.error });
         return;
       }
-      const memberList = Object.values(room.members);
-      if (memberList.length >= room.maxPlayers) {
-        this.sendJson(client.ws, { type: 'room_error', error: 'Server is full.' });
-        return;
-      }
-      const usedSlots = new Set(memberList.map((m) => m.slot));
-      let freeSlot = -1;
-      for (let s = 0; s < 8; s++) {
-        if (!usedSlots.has(s)) { freeSlot = s; break; }
-      }
-      if (freeSlot < 0) {
-        this.sendJson(client.ws, { type: 'room_error', error: 'No free player slots.' });
-        return;
-      }
-      const sessionToken = this.signRoomToken(room.serverId, freeSlot, client.userId);
-      client.roomId = room.serverId;
-      client.slot = freeSlot;
-      const member = this.toSharedMember(client);
-      room.members[client.id] = member;
-      this.rooms.set(room.serverId, room);
-      await this.saveRoomToDb(room);
+      const { room, freeSlot, member, sessionToken } = joinRes;
 
       this.sessionTokens.set(sessionToken, {
         serverId: room.serverId,
@@ -1002,33 +1195,61 @@ export class WsRoomHub {
         this.sendJson(client.ws, { type: 'room_error', error: 'Invalid or expired reconnect token.' });
         return;
       }
-      const room = await this.loadSingleRoomFromDb(serverId);
-      if (!room) {
-        this.sendJson(client.ws, { type: 'room_error', error: 'Room ended while disconnected.' });
+      const clientUserId = client.userId ?? '';
+      if (verified.userId !== clientUserId) {
+        this.sendJson(client.ws, { type: 'room_error', error: 'Reconnect token does not match current account.' });
         return;
       }
-      const memberList = Object.values(room.members);
-      if (memberList.length >= room.maxPlayers) {
-        this.sendJson(client.ws, { type: 'room_error', error: 'Server is full.' });
+      const tokenRec = this.sessionTokens.get(tok);
+      if (
+        tokenRec &&
+        (tokenRec.serverId !== serverId || Date.now() > tokenRec.expiresAt || (tokenRec.userId ?? '') !== clientUserId)
+      ) {
+        this.sendJson(client.ws, { type: 'room_error', error: 'Invalid or expired reconnect token.' });
         return;
       }
-      const usedSlots = new Set(memberList.map((m) => m.slot));
-      let slot = verified.slot >= 0 && verified.slot < 8 && !usedSlots.has(verified.slot) ? verified.slot : -1;
-      if (slot < 0) {
-        for (let s = 0; s < 8; s++) {
-          if (!usedSlots.has(s)) { slot = s; break; }
+      const rejoinRes = await this.mutateRoomAtomically<
+        | { ok: true; room: SharedRoom; slot: number; member: SharedMember }
+        | { ok: false; error: string }
+      >(serverId, (room) => {
+        if (!room) return { action: 'noop', result: { ok: false, error: 'Room ended while disconnected.' } };
+        const memberList = Object.values(room.members);
+        if (room.isPrivate) {
+          const hasValidSessionToken = Boolean(
+            tokenRec && tokenRec.serverId === room.serverId && (tokenRec.userId ?? '') === clientUserId
+          );
+          const isExistingMember = memberList.some(
+            (m) => (m.userId !== null && m.userId === client.userId) || m.id === client.id
+          );
+          const isVerifiedUser = Boolean(verified.userId && verified.userId === clientUserId);
+          if (!hasValidSessionToken && !isExistingMember && !isVerifiedUser) {
+            return { action: 'noop', result: { ok: false, error: 'Cannot rejoin private server without valid membership.' } };
+          }
         }
-      }
-      if (slot < 0) {
-        this.sendJson(client.ws, { type: 'room_error', error: 'Server is full.' });
+        if (memberList.length >= room.maxPlayers) {
+          return { action: 'noop', result: { ok: false, error: 'Server is full.' } };
+        }
+        const usedSlots = new Set(memberList.map((m) => m.slot));
+        let slot = verified.slot >= 0 && verified.slot < MAX_PLAYERS && !usedSlots.has(verified.slot) ? verified.slot : -1;
+        if (slot < 0) {
+          for (let s = 0; s < MAX_PLAYERS; s++) {
+            if (!usedSlots.has(s)) { slot = s; break; }
+          }
+        }
+        if (slot < 0) {
+          return { action: 'noop', result: { ok: false, error: 'Server is full.' } };
+        }
+        client.roomId = room.serverId;
+        client.slot = slot;
+        const member = this.toSharedMember(client);
+        room.members[client.id] = member;
+        return { action: 'save', room, result: { ok: true, room, slot, member } };
+      });
+      if (!rejoinRes.ok) {
+        this.sendJson(client.ws, { type: 'room_error', error: rejoinRes.error });
         return;
       }
-      client.roomId = room.serverId;
-      client.slot = slot;
-      const member = this.toSharedMember(client);
-      room.members[client.id] = member;
-      this.rooms.set(room.serverId, room);
-      await this.saveRoomToDb(room);
+      const { room, slot, member } = rejoinRes;
 
       this.sendJson(client.ws, {
         type: 'room_rejoined',
@@ -1043,10 +1264,10 @@ export class WsRoomHub {
 
       const localGameRoom = this.gameRooms.get(room.serverId);
       if (localGameRoom) {
-        this.addLocalPlayer(localGameRoom, client, slot);
+        this.addLocalPlayer(localGameRoom, client, slot, true);
       } else if (room.hostClientId === 'server') {
         await this.ensureListener();
-        this.enqueueBus({ kind: 'room_join', from: this.isolateId, roomId: room.serverId, member });
+        this.enqueueBus({ kind: 'room_join', from: this.isolateId, roomId: room.serverId, member, isRejoin: true });
       }
       this.broadcastRooms();
       this.broadcastPresence();
@@ -1189,49 +1410,75 @@ export class WsRoomHub {
     client.roomId = null;
     client.slot = 0;
 
-    const room = await this.loadSingleRoomFromDb(oldRoomId);
-    if (!room) return;
+    const leaveRes = await this.mutateRoomAtomically<{
+      found: boolean;
+      serverId: string;
+      wasServerHost: boolean;
+      wasP2pHost: boolean;
+      empty: boolean;
+      remaining: SharedMember[];
+      nextHost?: SharedMember;
+      hostClientId: string;
+    }>(oldRoomId, (room) => {
+      if (!room) {
+        return {
+          action: 'noop',
+          result: { found: false, serverId: oldRoomId, wasServerHost: false, wasP2pHost: false, empty: false, remaining: [], hostClientId: '' },
+        };
+      }
+      delete room.members[client.id];
+      const remaining = Object.values(room.members);
+      const wasServerHost = room.hostClientId === 'server';
+      const wasP2pHost = room.hostClientId === client.id;
+      if (remaining.length === 0) {
+        return {
+          action: 'delete',
+          result: { found: true, serverId: room.serverId, wasServerHost, wasP2pHost, empty: true, remaining, hostClientId: room.hostClientId },
+        };
+      }
+      if (wasP2pHost) {
+        const nextHost = remaining[0];
+        room.hostClientId = nextHost.id;
+        return {
+          action: 'save',
+          room,
+          result: { found: true, serverId: room.serverId, wasServerHost, wasP2pHost, empty: false, remaining, nextHost, hostClientId: room.hostClientId },
+        };
+      }
+      return {
+        action: 'save',
+        room,
+        result: { found: true, serverId: room.serverId, wasServerHost, wasP2pHost, empty: false, remaining, hostClientId: room.hostClientId },
+      };
+    });
+    if (!leaveRes.found) return;
 
-    delete room.members[client.id];
-    const remaining = Object.values(room.members);
-
-    const localGameRoom = this.gameRooms.get(room.serverId);
+    const localGameRoom = this.gameRooms.get(leaveRes.serverId);
     if (localGameRoom) {
       localGameRoom.removePlayer(client.id);
-    } else if (room.hostClientId === 'server') {
-      this.publishBus({ kind: 'room_leave', from: this.isolateId, roomId: room.serverId, clientId: client.id });
+    } else if (leaveRes.wasServerHost) {
+      this.publishBus({ kind: 'room_leave', from: this.isolateId, roomId: leaveRes.serverId, clientId: client.id });
     }
 
-    if (remaining.length === 0) {
+    if (leaveRes.empty) {
       if (localGameRoom) {
-        localGameRoom.dispose();
-        this.gameRooms.delete(room.serverId);
-      } else if (room.hostClientId === 'server') {
-        this.publishBus({ kind: 'room_dispose', from: this.isolateId, roomId: room.serverId });
+        this.gameRooms.delete(leaveRes.serverId);
+        await localGameRoom.dispose();
+      } else if (leaveRes.wasServerHost) {
+        this.publishBus({ kind: 'room_dispose', from: this.isolateId, roomId: leaveRes.serverId });
       }
-      this.rooms.delete(room.serverId);
-      await this.deleteRoomFromDb(room.serverId);
-    } else if (room.hostClientId === 'server') {
-      this.rooms.set(room.serverId, room);
-      await this.saveRoomToDb(room);
-    } else if (room.hostClientId === client.id) {
-      const nextHost = remaining[0];
-      room.hostClientId = nextHost.id;
-      this.rooms.set(room.serverId, room);
-      await this.saveRoomToDb(room);
-      for (const m of remaining) {
+    } else if (leaveRes.wasP2pHost && leaveRes.nextHost) {
+      for (const m of leaveRes.remaining) {
         this.deliverJsonToClient(m.id, {
           type: 'host_migrated',
-          serverId: room.serverId,
-          newHostSlot: nextHost.slot,
-          isHost: m.id === nextHost.id,
+          serverId: leaveRes.serverId,
+          newHostSlot: leaveRes.nextHost.slot,
+          isHost: m.id === leaveRes.nextHost.id,
         });
       }
-    } else {
-      this.rooms.set(room.serverId, room);
-      await this.saveRoomToDb(room);
+    } else if (!leaveRes.wasServerHost) {
       const pkt = Buffer.from([RELAY_FROM_CLIENT, oldSlot, 8]);
-      this.deliverBinaryToClient(room.hostClientId, pkt);
+      this.deliverBinaryToClient(leaveRes.hostClientId, pkt);
     }
     this.broadcastRooms();
     this.broadcastPresence();

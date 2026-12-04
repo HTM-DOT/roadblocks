@@ -4,6 +4,8 @@ import {
   WorldState,
   stepWorld,
   BF_SOLID,
+  BF_MOVING,
+  MAX_DEBRIS,
   BF_DYNAMIC,
   BF_WATER,
   BF_SEAT,
@@ -240,5 +242,131 @@ test('RapierPhysicsBackend prevSpeedByBrick scales to MAX_BRICKS (65,535)', asyn
   const backend = new RapierPhysicsBackend();
   const arr = (backend as unknown as { prevSpeedByBrick: Float32Array }).prevSpeedByBrick;
   assert.equal(arr.length, MAX_BRICKS, 'prevSpeedByBrick must match MAX_BRICKS so bricks >= 12288 do not compute NaN deltaV');
+  backend.dispose();
+});
+
+test('Track B (#2): incremental setBrickRotation, setBrickQuat, and addJoint preserve WASM world and active ragdolls', async () => {
+  await initRapierPhysics();
+  const w = new WorldState();
+  w.resetPools();
+  const backend = new RapierPhysicsBackend();
+  w.physicsBackend = backend;
+
+  // Floor + static brick + dynamic brick + kinematic moving brick
+  w.addBrick(0, -1, 0, 80, 2, 80, 0.4, 0.7, 0.4, MAT_STUDDED, BF_SOLID);
+  const staticBrick = w.addBrick(0, 6, 0, 4, 2, 2, 0.6, 0.6, 0.6, MAT_STUDDED, BF_SOLID);
+  const dynBrick = w.addBrick(4, 6, 0, 2, 2, 2, 0.9, 0.2, 0.2, MAT_STUDDED, BF_SOLID | BF_DYNAMIC);
+  const mover = w.addBrick(10, 4, 0, 4, 1, 4, 0.2, 0.8, 0.2, MAT_STUDDED, BF_SOLID | BF_MOVING);
+  w.setBrickMotion(mover, 1, 4, 2, 0);
+  w.rebuildSpatialGrid();
+
+  // Initial step builds the WASM world
+  stepWorld(w, 1 / 30);
+
+  const bInternal = backend as unknown as {
+    rWorld: unknown;
+    ragdolls: Array<{ bodies: Array<{ translation(): { x: number; y: number; z: number } }>; debrisSlots: number[]; life: number }>;
+    bodyByBrick: Map<number, { rotation(): { x: number; y: number; z: number; w: number } }>;
+    jointEntries: unknown[];
+    kinematicBrickList?: number[];
+  };
+  const initialRWorld = bInternal.rWorld;
+  assert.ok(initialRWorld !== null, 'Initial Rapier world must exist');
+  assert.ok(Array.isArray(bInternal.kinematicBrickList) && bInternal.kinematicBrickList.includes(mover), 'Kinematic moving brick must be tracked in kinematicBrickList');
+
+  // Spawn an active player ragdoll
+  w.pConnected[0] = 1;
+  w.pAlive[0] = 1;
+  w.pPosX[0] = -10;
+  w.pPosY[0] = 5;
+  w.pPosZ[0] = 0;
+  w.killPlayer(0, -1);
+  assert.equal(bInternal.ragdolls.length, 1, 'Ragdoll must be active before incremental updates');
+
+  // 1. Incremental setBrickRotation must NOT recreate WASM world or destroy ragdoll
+  w.setBrickRotation(staticBrick, 1);
+  stepWorld(w, 1 / 30);
+  assert.strictEqual(bInternal.rWorld, initialRWorld, 'setBrickRotation must not tear down WASM rWorld');
+  assert.equal(bInternal.ragdolls.length, 1, 'setBrickRotation must preserve active ragdolls');
+  const rbStatic = bInternal.bodyByBrick.get(staticBrick);
+  assert.ok(rbStatic, 'Static brick rigid body must exist');
+  const rot1 = rbStatic.rotation();
+  assert.ok(Math.abs(Math.abs(rot1.y) - Math.SQRT1_2) < 1e-3, `Static brick rotation should be 90 deg in Rapier (qy=${rot1.y})`);
+
+  // 2. Incremental setBrickQuat must NOT recreate WASM world or destroy ragdoll
+  const halfAngle = 0.35;
+  w.setBrickQuat(staticBrick, 0, 0, Math.sin(halfAngle), Math.cos(halfAngle));
+  stepWorld(w, 1 / 30);
+  assert.strictEqual(bInternal.rWorld, initialRWorld, 'setBrickQuat must not tear down WASM rWorld');
+  assert.equal(bInternal.ragdolls.length, 1, 'setBrickQuat must preserve active ragdolls');
+  const rot2 = rbStatic.rotation();
+  assert.ok(Math.abs(rot2.z - Math.sin(halfAngle)) < 1e-3, `Static brick quaternion should update in Rapier (qz=${rot2.z})`);
+
+  // 3. Incremental addJoint must NOT recreate WASM world or destroy ragdoll
+  w.addJoint({ type: 'weld', brickA: staticBrick, brickB: dynBrick, breakForce: 200 });
+  stepWorld(w, 1 / 30);
+  assert.strictEqual(bInternal.rWorld, initialRWorld, 'addJoint must not tear down WASM rWorld');
+  assert.equal(bInternal.ragdolls.length, 1, 'addJoint must preserve active ragdolls');
+  assert.equal(bInternal.jointEntries.length, 1, 'New joint must be incrementally created in Rapier');
+
+  backend.dispose();
+});
+
+test('Track B (#18): ragdoll-owned debris slots are never overwritten on debrisCursor wrap and are not double-integrated by stepDebris', async () => {
+  await initRapierPhysics();
+  const w = new WorldState();
+  w.resetPools();
+  const backend = new RapierPhysicsBackend();
+  w.physicsBackend = backend;
+
+  // Floor + dummy dynamic brick to ensure Rapier world is active
+  w.addBrick(0, -1, 0, 80, 2, 80, 0.4, 0.7, 0.4, MAT_STUDDED, BF_SOLID);
+  w.addBrick(20, 2, 0, 2, 2, 2, 0.9, 0.3, 0.2, MAT_STUDDED, BF_SOLID | BF_DYNAMIC);
+  w.rebuildSpatialGrid();
+  stepWorld(w, 1 / 30);
+
+  // Spawn 6-limb R6 ragdoll
+  w.pConnected[0] = 1;
+  w.pAlive[0] = 1;
+  w.pPosX[0] = 0;
+  w.pPosY[0] = 8;
+  w.pPosZ[0] = 0;
+  w.killPlayer(0, -1);
+
+  const bInternal = backend as unknown as {
+    ragdolls: Array<{ bodies: Array<{ translation(): { x: number; y: number; z: number } }>; debrisSlots: number[]; life: number }>;
+  };
+  assert.equal(bInternal.ragdolls.length, 1, 'Ragdoll must be spawned');
+  const ragdollSlots = new Set(bInternal.ragdolls[0].debrisSlots);
+  assert.equal(ragdollSlots.size, 6, 'Ragdoll must own 6 distinct debris slots');
+
+  // Verify dRagdollMask marks all 6 slots
+  const mask = (w as unknown as { dRagdollMask?: Uint8Array }).dRagdollMask;
+  assert.ok(mask instanceof Uint8Array, 'WorldState must expose dRagdollMask');
+  for (const s of ragdollSlots) {
+    assert.equal(mask[s], 1, `Ragdoll slot ${s} must be marked in dRagdollMask`);
+  }
+
+  // Wrap debrisCursor completely around MAX_DEBRIS -> must NEVER overwrite ragdoll slots
+  for (let k = 0; k < MAX_DEBRIS; k++) {
+    const idx = w.spawnDebris(50, 10, 50, 0, 0, 0, 0.2, 0.2, 0.2, 0.1, 0.1, 0.9, MAT_STUDDED, 5.0);
+    assert.equal(ragdollSlots.has(idx), false, `spawnDebris must skip ragdoll-owned slot ${idx}`);
+  }
+  for (const s of ragdollSlots) {
+    assert.equal(mask[s], 1, `Ragdoll slot ${s} must remain ragdoll-owned after wrap`);
+    assert.ok(w.dHalfX[s] >= 0.45, `Ragdoll slot ${s} geometry must not be overwritten by debris`);
+  }
+
+  // Step 1 tick: ragdoll debris positions must match Rapier rigid bodies (NOT double-integrated by stepDebris)
+  stepWorld(w, 1 / 30);
+  const rd = bInternal.ragdolls[0];
+  for (let k = 0; k < rd.bodies.length; k++) {
+    const s = rd.debrisSlots[k];
+    const t = rd.bodies[k].translation();
+    assert.ok(Math.abs(w.dPosX[s] - t.x) < 1e-4, `Ragdoll limb ${k} X diverged from Rapier: ${w.dPosX[s]} vs ${t.x}`);
+    assert.ok(Math.abs(w.dPosY[s] - t.y) < 1e-4, `Ragdoll limb ${k} Y diverged from Rapier (double-integrated!): ${w.dPosY[s]} vs ${t.y}`);
+    assert.ok(Math.abs(w.dPosZ[s] - t.z) < 1e-4, `Ragdoll limb ${k} Z diverged from Rapier: ${w.dPosZ[s]} vs ${t.z}`);
+  }
+
   backend.dispose();
 });

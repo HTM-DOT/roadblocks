@@ -53,6 +53,7 @@ import {
   PLAYER_HALF_W,
   PLAYER_HEIGHT,
   BF_SOLID,
+  BF_CLICKABLE,
   BF_TRUSS,
   BF_VANISHING,
   BF_SPLEEF,
@@ -1273,4 +1274,162 @@ test('NPC spawner before jointed bricks keeps joint indices pointing at the righ
   assert.equal(w.joints.length, 1);
   assert.equal(w.joints[0].brickA, 0, "Saved index 1 must map to world brick 0");
   assert.equal(w.joints[0].brickB, 1, "Saved index 2 must map to world brick 1");
+});
+
+test('Track B (#3): raycastBricks spatial grid DDA matches linear scan across small, large, rotated, clickable, and runtime-spawned bricks', () => {
+  const w = new WorldState();
+  w.resetPools();
+
+  // Reference linear scan matching original raycastBricks semantics
+  const linearRaycast = (
+    ox: number, oy: number, oz: number,
+    dx: number, dy: number, dz: number,
+    maxDist = 400,
+    solidOrClickable = false
+  ) => {
+    const invX = dx !== 0 ? 1 / dx : 1e9;
+    const invY = dy !== 0 ? 1 / dy : 1e9;
+    const invZ = dz !== 0 ? 1 / dz : 1e9;
+    const mask = solidOrClickable ? (BF_SOLID | BF_CLICKABLE) : BF_SOLID;
+    let bestT = maxDist;
+    let bestIdx = -1;
+    let bnx = 0, bny = 1, bnz = 0;
+    for (let i = 0; i < w.brickCount; i++) {
+      if (!w.bActive[i] || !(w.bFlags[i] & mask)) continue;
+      const whx = w.brickWorldHalfX(i);
+      const hy = w.bHalfY[i];
+      const whz = w.brickWorldHalfZ(i);
+      const bx = w.bPosX[i], by = w.bPosY[i], bz = w.bPosZ[i];
+      const t1 = (bx - whx - ox) * invX, t2 = (bx + whx - ox) * invX;
+      const t3 = (by - hy - oy) * invY, t4 = (by + hy - oy) * invY;
+      const t5 = (bz - whz - oz) * invZ, t6 = (bz + whz - oz) * invZ;
+      const tmin = Math.max(Math.min(t1, t2), Math.min(t3, t4), Math.min(t5, t6));
+      const tmax = Math.min(Math.max(t1, t2), Math.max(t3, t4), Math.max(t5, t6));
+      if (tmax < 0 || tmin > tmax || tmin <= 0 || tmin >= bestT) continue;
+      bestT = tmin;
+      bestIdx = i;
+      const hx = ox + dx * tmin, hyP = oy + dy * tmin, hz = oz + dz * tmin;
+      const rx = Math.abs((hx - bx) / Math.max(0.01, whx));
+      const ry = Math.abs((hyP - by) / Math.max(0.01, hy));
+      const rz = Math.abs((hz - bz) / Math.max(0.01, whz));
+      if (ry >= rx && ry >= rz) { bnx = 0; bny = hyP > by ? 1 : -1; bnz = 0; }
+      else if (rx >= rz) { bnx = hx > bx ? 1 : -1; bny = 0; bnz = 0; }
+      else { bnx = 0; bny = 0; bnz = hz > bz ? 1 : -1; }
+    }
+    if (bestIdx < 0) return null;
+    return {
+      brickIdx: bestIdx,
+      dist: bestT,
+      hx: ox + dx * bestT,
+      hy: oy + dy * bestT,
+      hz: oz + dz * bestT,
+      nx: bnx, ny: bny, nz: bnz,
+    };
+  };
+
+  // Small bricks (Level 0: 8-stud grid)
+  w.addBrick(10, 2, 0, 4, 4, 4, 1, 0, 0, MAT_STUDDED, BF_SOLID);
+  w.addBrick(-12, 3, 6, 3, 6, 3, 0, 1, 0, MAT_STUDDED, BF_SOLID);
+  // Rotated brick (swaps X/Z extents: 12x2x2 rotated 90deg -> 2x2x12)
+  const rotIdx = w.addBrick(25, 2, 0, 12, 2, 2, 0, 0, 1, MAT_STUDDED, BF_SOLID);
+  w.setBrickRotation(rotIdx, 1);
+  // Large brick (Level 1: 32-stud grid)
+  w.addBrick(0, -1, 0, 40, 2, 40, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  // Ultra-large brick (largeBricks fallback)
+  w.addBrick(0, -10, 0, 300, 2, 300, 0.3, 0.3, 0.3, MAT_STUDDED, BF_SOLID);
+  // Moving brick (largeBricks)
+  w.addBrick(0, 6, -20, 6, 4, 6, 1, 1, 0, MAT_STUDDED, BF_SOLID | BF_MOVING);
+  // Clickable-only non-solid brick
+  w.addBrick(0, 2, 15, 4, 4, 4, 1, 0, 1, MAT_STUDDED, BF_CLICKABLE);
+  // Inactive brick
+  const dead = w.addBrick(5, 2, 0, 2, 2, 2, 1, 1, 1, MAT_STUDDED, BF_SOLID);
+  w.setBrickActive(dead, 0);
+
+  // 1. Before rebuildSpatialGrid(): fallback still matches linear scan
+  const preHit = w.raycastBricks(0, 2, 0, 1, 0, 0, 50, false);
+  const preRef = linearRaycast(0, 2, 0, 1, 0, 0, 50, false);
+  assert.deepEqual(preHit, preRef, 'raycastBricks before grid build must match linear scan');
+
+  // 2. Build spatial grid, then add a runtime-spawned brick AFTER rebuildSpatialGrid()
+  w.rebuildSpatialGrid();
+  const runtimeBrick = w.addBrick(40, 5, 40, 4, 4, 4, 0, 1, 1, MAT_STUDDED, BF_SOLID);
+
+  const rays: Array<[number, number, number, number, number, number, number, boolean]> = [
+    [0, 2, 0, 1, 0, 0, 50, false],            // hits small brick at x=10 (skips inactive at x=5)
+    [0, 2, 0, 1, 0, 0, 5, false],             // maxDist cutoff -> null
+    [25, 2, -10, 0, 0, 1, 50, false],         // hits rotated brick along +Z
+    [20, 2, 5, 1, 0, 0, 20, false],           // hits rotated brick extended Z-wing at z=5
+    [0, 10, 0, 0, -1, 0, 50, false],          // hits Level-1 floor at y=-1
+    [60, 10, 60, 0, -1, 0, 50, false],        // hits ultra-large floor at y=-10
+    [0, 6, 0, 0, 0, -1, 50, false],           // hits moving brick at z=-20
+    [0, 2, 0, 0, 0, 1, 50, false],            // solid-only misses clickable brick
+    [0, 2, 0, 0, 0, 1, 50, true],             // solidOrClickable hits clickable brick
+    [40, 20, 40, 0, -1, 0, 40, false],        // hits runtime-spawned brick at (40,5,40)
+    [8, 8, 8, -0.577, -0.577, -0.577, 80, false], // boundary-aligned negative diagonal
+    [0, 2, 0, 2, 0, 0, 10, false],            // non-unit direction vector
+    [0, 50, 0, 0, 1, 0, 100, false],          // miss upward
+  ];
+
+  for (const [ox, oy, oz, dx, dy, dz, maxDist, clickable] of rays) {
+    const got = w.raycastBricks(ox, oy, oz, dx, dy, dz, maxDist, clickable);
+    const ref = linearRaycast(ox, oy, oz, dx, dy, dz, maxDist, clickable);
+    if (ref === null) {
+      assert.equal(got, null, `Expected miss for ray (${ox},${oy},${oz})->(${dx},${dy},${dz})`);
+    } else {
+      assert.ok(got !== null, `Expected hit brick ${ref.brickIdx} for ray (${ox},${oy},${oz})->(${dx},${dy},${dz})`);
+      assert.equal(got.brickIdx, ref.brickIdx, `brickIdx mismatch for ray (${ox},${oy},${oz})->(${dx},${dy},${dz})`);
+      assert.ok(Math.abs(got.dist - ref.dist) < 1e-6, `dist mismatch: ${got.dist} vs ${ref.dist}`);
+      assert.equal(got.nx, ref.nx);
+      assert.equal(got.ny, ref.ny);
+      assert.equal(got.nz, ref.nz);
+    }
+  }
+
+  // Confirm runtime-spawned brick was specifically hit
+  const rtHit = w.raycastBricks(40, 20, 40, 0, -1, 0, 40, false);
+  assert.equal(rtHit?.brickIdx, runtimeBrick, 'runtime-spawned brick must be hit by accelerated raycastBricks');
+});
+
+test('Track B (#17): spatial grid handles >2,048 overlapping bricks without truncation, avoids largeBricks duplicates, and inserts runtime addBrick', () => {
+  const w = new WorldState();
+  w.resetPools();
+
+  // 1. Add 2,500 overlapping solid bricks at the same region
+  const total = 2500;
+  for (let i = 0; i < total; i++) {
+    w.addBrick(0, 1, 0, 2, 2, 2, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  }
+  w.rebuildSpatialGrid();
+
+  const hitCount = w.querySpatialAABB(-4, -4, -4, 4, 4, 4);
+  assert.equal(hitCount, total, `querySpatialAABB must not truncate at 2048 (got ${hitCount})`);
+  const seen = new Set<number>();
+  for (let i = 0; i < hitCount; i++) seen.add(w.queryOut[i]);
+  assert.equal(seen.size, total, 'All 2,500 distinct brick indices must be present in queryOut');
+
+  // 2. Repeated updateBrickInGrid + insertBrickIntoGrid must never duplicate in largeBricks
+  const b0 = 0;
+  for (let k = 0; k < 10; k++) {
+    w.updateBrickInGrid(b0);
+    w.insertBrickIntoGrid(b0);
+    w.updateBrickInGrid(b0);
+  }
+  const largeBricks = (w as unknown as { largeBricks: number[] }).largeBricks;
+  const occurrences = largeBricks.filter((id) => id === b0).length;
+  assert.equal(occurrences, 1, `Brick ${b0} must appear at most once in largeBricks (got ${occurrences})`);
+
+  // Deactivating a brick removes/skips it cleanly from largeBricks
+  w.setBrickActive(b0, 0);
+  w.updateBrickInGrid(b0);
+  const occurrencesAfterDeactivate = largeBricks.filter((id) => id === b0).length;
+  assert.equal(occurrencesAfterDeactivate, 0, 'Inactive brick must be removed from largeBricks');
+
+  // 3. Runtime addBrick after rebuildSpatialGrid() is immediately queryable
+  const rtIdx = w.addBrick(120, 5, 120, 4, 4, 4, 1, 0, 0, MAT_STUDDED, BF_SOLID);
+  const rtCount = w.querySpatialAABB(115, 0, 115, 125, 10, 125);
+  let foundRt = false;
+  for (let i = 0; i < rtCount; i++) {
+    if (w.queryOut[i] === rtIdx) foundRt = true;
+  }
+  assert.equal(foundRt, true, 'Runtime addBrick while gridBuilt must be immediately visible to querySpatialAABB');
 });

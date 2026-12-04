@@ -309,3 +309,22 @@ test('renaming a template child re-points the grids that used its name', () => {
   assert.equal(out.find((e) => e.id === 'g')?.gridTemplate, 'Slot');
   assert.equal(sanitizeGui(out).find((e) => e.id === 'g')?.gridTemplate, 'Slot', 'link stays valid');
 });
+
+test('#33: GUI_ALL gridAdd returns null when shared and all overrides are at capacity, but updates shared when only one slot override is full', () => {
+  const s = scene();
+  for (let i = 0; i < GUI_LIMITS.maxGridItems; i++) {
+    assert.ok(s.apply(1, { t: 'gridAdd', n: 'Inv', id: `s${i}`, icon: 'sword', text: 'a' }));
+  }
+  // Slot 1 override is full, but shared still has room for other slots & late joiners
+  const sharedOp = s.apply(GUI_ALL, { t: 'gridAdd', n: 'Inv', id: 'shared_item', icon: 'sword', text: 'b' });
+  assert.ok(sharedOp, 'GUI_ALL gridAdd must still update shared for inheriting slots');
+  assert.equal(s.snapshot(1).Inv.items?.length, GUI_LIMITS.maxGridItems);
+  assert.equal(s.hasItem(2, 'Inv', 'shared_item'), true);
+
+  // Fill shared to capacity as well: now neither shared nor slot 1 can accept a new id
+  for (let i = 1; i < GUI_LIMITS.maxGridItems; i++) {
+    assert.ok(s.apply(GUI_ALL, { t: 'gridAdd', n: 'Inv', id: `sh${i}`, icon: 'sword', text: 'c' }));
+  }
+  assert.equal(s.apply(GUI_ALL, { t: 'gridAdd', n: 'Inv', id: 'overflow', icon: 'sword', text: 'd' }), null);
+  assert.equal(s.hasItem(2, 'Inv', 'overflow'), false);
+});

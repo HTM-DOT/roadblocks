@@ -315,6 +315,7 @@ export class RenderBatches {
   private staticCachePopulated = false;
   private lastStaticDoCull = false;
   private lastStaticHasShadow = false;
+  private lastStaticZeroToOneDepth = false;
   private readonly lastViewProj = new Float32Array(16);
   private readonly lastLightViewProj = new Float32Array(16);
   private staticBrickTranspCount = 0;
@@ -346,7 +347,11 @@ export class RenderBatches {
   private hatSxz = 1;
   private hatSy = 1;
 
-  private extractFrustumPlanes(vp: Float32Array, p: Float32Array = this.frustumPlanes): void {
+  private extractFrustumPlanes(
+    vp: Float32Array,
+    p: Float32Array = this.frustumPlanes,
+    zeroToOneDepth = false
+  ): void {
     let a = vp[3] + vp[0], b = vp[7] + vp[4], c = vp[11] + vp[8];
     p[0] = a; p[1] = b; p[2] = c; p[3] = vp[15] + vp[12];
     p[4] = a < 0 ? -a : a; p[5] = b < 0 ? -b : b; p[6] = c < 0 ? -c : c;
@@ -363,8 +368,13 @@ export class RenderBatches {
     p[21] = a; p[22] = b; p[23] = c; p[24] = vp[15] - vp[13];
     p[25] = a < 0 ? -a : a; p[26] = b < 0 ? -b : b; p[27] = c < 0 ? -c : c;
 
-    a = vp[3] + vp[2]; b = vp[7] + vp[6]; c = vp[11] + vp[10];
-    p[28] = a; p[29] = b; p[30] = c; p[31] = vp[15] + vp[14];
+    if (zeroToOneDepth) {
+      a = vp[2]; b = vp[6]; c = vp[10];
+      p[28] = a; p[29] = b; p[30] = c; p[31] = vp[14];
+    } else {
+      a = vp[3] + vp[2]; b = vp[7] + vp[6]; c = vp[11] + vp[10];
+      p[28] = a; p[29] = b; p[30] = c; p[31] = vp[15] + vp[14];
+    }
     p[32] = a < 0 ? -a : a; p[33] = b < 0 ? -b : b; p[34] = c < 0 ? -c : c;
 
     a = vp[3] - vp[2]; b = vp[7] - vp[6]; c = vp[11] - vp[10];
@@ -2261,7 +2271,8 @@ export class RenderBatches {
     camX?: number,
     camY?: number,
     camZ?: number,
-    lightViewProj?: Float32Array
+    lightViewProj?: Float32Array,
+    zeroToOneDepth = false
   ): void {
     this.brickOpaqueCount = 0;
     this.brickTranspCount = 0;
@@ -2281,9 +2292,9 @@ export class RenderBatches {
     const doCull = !!viewProj && world.brickCount > 64;
     const hasShadowFrustum = doCull && !!lightViewProj;
     if (doCull && viewProj) {
-      this.extractFrustumPlanes(viewProj, this.frustumPlanes);
+      this.extractFrustumPlanes(viewProj, this.frustumPlanes, zeroToOneDepth);
       if (lightViewProj) {
-        this.extractFrustumPlanes(lightViewProj, this.shadowFrustumPlanes);
+        this.extractFrustumPlanes(lightViewProj, this.shadowFrustumPlanes, zeroToOneDepth);
       }
     }
 
@@ -2325,7 +2336,8 @@ export class RenderBatches {
         !cacheRebuilt &&
         this.staticCachePopulated &&
         doCull === this.lastStaticDoCull &&
-        hasShadowFrustum === this.lastStaticHasShadow
+        hasShadowFrustum === this.lastStaticHasShadow &&
+        zeroToOneDepth === this.lastStaticZeroToOneDepth
       ) {
         if (!doCull) {
           staticHit = true;
@@ -2512,6 +2524,7 @@ export class RenderBatches {
 
         this.lastStaticDoCull = doCull;
         this.lastStaticHasShadow = hasShadowFrustum;
+        this.lastStaticZeroToOneDepth = zeroToOneDepth;
         if (doCull && viewProj) {
           this.lastViewProj.set(viewProj);
           if (hasShadowFrustum && lightViewProj) this.lastLightViewProj.set(lightViewProj);

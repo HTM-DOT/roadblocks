@@ -436,3 +436,104 @@ test('sanitizeCustomSfxList clamps hostile input', () => {
   assert.equal(sanitizeCustomSfxList(Array(40).fill(out[0])).length, MAX_SFX_ASSETS);
   assert.deepEqual(sanitizeCustomSfxList('nope'), []);
 });
+
+// --- Wave 1 Track D TDD tests ---
+
+test('#7: spatialOut uses full worst-case patch duration (scatter + offset + release) and dispose() allows clean reuse', async () => {
+  const fake = installFakeAudio();
+  const origSetTimeout = globalThis.setTimeout;
+  const delays: number[] = [];
+  const cleared: unknown[] = [];
+  const origClearTimeout = globalThis.clearTimeout;
+  globalThis.setTimeout = ((fn: () => void, ms?: number) => {
+    delays.push(ms ?? 0);
+    return origSetTimeout(fn, ms);
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((id: ReturnType<typeof setTimeout>) => {
+    cleared.push(id);
+    return origClearTimeout(id);
+  }) as typeof clearTimeout;
+
+  try {
+    const engine = new SoundEngine();
+    engine.unlock();
+    engine.setListener(0, 0, 0, 0);
+    const longPatch = sanitizePatch({
+      duration: 0.2,
+      layers: [{
+        kind: 'tone', wave: 'sine', baseFreq: 440, gain: 0.5, offset: 0.5,
+        env: { attack: 0.1, decay: 0.2, sustain: 0.5, release: 1.5 },
+      }],
+      scatter: { layers: [0], count: [4, 4], delay: 0.5, interval: [0.5, 0.5], pitch: [1, 1], gainFalloff: 0 },
+    });
+    // Worst-case end: delay(0.5) + 3*interval(1.5) + offset(0.5) + release(1.5) + duration(0.2) >= 4.2s
+    assert.ok(engine.playPatch(longPatch, { x: 2, y: 0, z: 0, maxDist: 100, key: 'k1', cooldownMs: 5000 }) > 0);
+    const spatialCleanupMs = delays[delays.length - 1];
+    assert.ok(spatialCleanupMs >= 4000, `expected spatial cleanup >= 4000ms, got ${spatialCleanupMs}ms`);
+
+    // dispose() must clear timers, voice state, and cooldowns so engine is cleanly reusable
+    engine.dispose();
+    assert.ok(cleared.length >= 1, 'dispose must clear pending cleanup timers');
+    assert.equal(engine.activeVoiceCount(), 0);
+    engine.unlock();
+    // Same cooldown key must play immediately after dispose + unlock
+    assert.ok(engine.playPatch(simplePatch(), { key: 'k1', cooldownMs: 5000 }) > 0, 'cooldown must be cleared on dispose');
+    engine.dispose();
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
+    fake.restore();
+  }
+});
+
+test('#34: voice steal and stopAll stop & disconnect active sources, and per-voice oscillator fanout is capped', async () => {
+  const fake = installFakeAudio();
+  try {
+    const engine = new SoundEngine();
+    engine.unlock();
+    const ctx = fake.contexts[0];
+
+    // Heavy scatter patch that would otherwise spawn 4 * 8 * 12 = 384 oscillators
+    const heavyPatch = sanitizePatch({
+      duration: 0.2,
+      layers: [
+        { kind: 'body', material: [1, 2, 3, 4, 5, 6, 7, 8], baseFreq: 200, decay: 0.2, gain: 0.2 },
+        { kind: 'body', material: [1, 2, 3, 4, 5, 6, 7, 8], baseFreq: 300, decay: 0.2, gain: 0.2 },
+      ],
+      scatter: { layers: [0, 1], count: [12, 12], delay: 0, interval: [0.01, 0.01], pitch: [1, 1], gainFalloff: 0 },
+    });
+    const oscBefore = ctx.counts.createOscillator || 0;
+    engine.playPatch(heavyPatch);
+    const oscSpawned = (ctx.counts.createOscillator || 0) - oscBefore;
+    assert.ok(oscSpawned <= 48, `expected <= 48 oscillators per voice, got ${oscSpawned}`);
+
+    // Play MAX_VOICES + 2 sounds so the oldest voice gets stolen
+    const stoppedBefore = ctx.stopped;
+    for (let i = 0; i < MAX_VOICES + 2; i++) engine.playPatch(simplePatch());
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(ctx.stopped > stoppedBefore, 'stolen voice oscillators must be stopped');
+
+    // stopAll must also stop active oscillators
+    const stoppedBeforeStopAll = ctx.stopped;
+    engine.playPatch(simplePatch());
+    engine.stopAll();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(ctx.stopped > stoppedBeforeStopAll, 'stopAll must stop active oscillators');
+    engine.dispose();
+  } finally {
+    fake.restore();
+  }
+});
+
+test('#35: sanitizeCustomSfxList strips unknown/arbitrary properties via allowlist', () => {
+  const out = sanitizeCustomSfxList([{
+    id: 'ok', name: 'Clean', kind: 'wave',
+    wave: [], pitchCurve: [], ampCurve: [],
+    baseFreq: 440, duration: 0.5, noiseMix: 0, filterHz: 8000, volume: 0.7,
+    evilProp: '<script>alert(1)</script>',
+    extraNested: { a: 1 },
+  }]);
+  assert.equal(out.length, 1);
+  assert.equal('evilProp' in out[0], false);
+  assert.equal('extraNested' in out[0], false);
+});

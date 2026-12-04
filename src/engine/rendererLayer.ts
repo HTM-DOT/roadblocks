@@ -97,8 +97,13 @@ export class GraphicsLayer implements IRenderer {
         return;
       }
       if (rebuilt) {
-        this.active.dispose();
+        const prev = this.active;
         this.active = rebuilt;
+        if (prev instanceof WebGPURenderer) {
+          prev.dispose(false);
+        } else {
+          prev.dispose();
+        }
         this.active.resize(this.width, this.height);
         return;
       }

@@ -50,6 +50,7 @@ import {
 import { AVATAR_BYTES } from './avatar';
 import { WebGL2FallbackRenderer } from './rendererWebGL2';
 import { WebGPURenderer } from './rendererWebGPU';
+import { GraphicsLayer } from './rendererLayer';
 
 function createRng(seed: number): () => number {
   let s = seed >>> 0;
@@ -801,12 +802,18 @@ test('5. WebGL2 partial GPU upload: full -> partial tail -> zero-upload -> camer
     UNSIGNED_SHORT: 0x1403,
     LEQUAL: 0x0203,
     LESS: 0x0201,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
     createShader: () => ({}),
     shaderSource: () => {},
     compileShader: () => {},
+    getShaderParameter: () => true,
+    getShaderInfoLog: () => '',
     createProgram: () => ({}),
     attachShader: () => {},
     linkProgram: () => {},
+    getProgramParameter: () => true,
+    getProgramInfoLog: () => '',
     deleteShader: () => {},
     createVertexArray: () => nextVao++,
     getUniformLocation: () => ({}),
@@ -1215,4 +1222,226 @@ test('6. WebGPU partial GPU upload: full -> partial tail -> zero-upload -> shado
     if (prevMapMode === undefined) delete (globalThis as Record<string, unknown>).GPUMapMode;
     else (globalThis as Record<string, unknown>).GPUMapMode = prevMapMode;
   }
+});
+
+test('7. WebGPU zeroToOneDepth near-plane culling (orthographic & perspective frustums)', () => {
+  // Orthographic frustum looking down -Z from origin: visible z in [-100, -10]
+  const orthoProj = new Float32Array(16);
+  const orthoView = new Float32Array(16);
+  const orthoVP = new Float32Array(16);
+  mat4Ortho(orthoProj, -50, 50, -50, 50, 10, 100, true);
+  mat4LookAt(orthoView, 0, 0, 0, 0, 0, -1, 0, 1, 0);
+  mat4Multiply(orthoVP, orthoProj, orthoView);
+
+  const wOrtho = new WorldState();
+  // 65 bricks inside frustum (z = -50) so culling threshold (>64) activates
+  for (let i = 0; i < 65; i++) {
+    wOrtho.addBrick((i % 10) * 4 - 18, Math.floor(i / 10) * 4 - 12, -50, 1, 1, 1, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  // 1 brick in front of near plane (z = -2): outside [0, 1] NDC (zc < 0), but would pass OpenGL w+z >= 0!
+  wOrtho.addBrick(0, 0, -2, 1, 1, 1, 1, 0, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+
+  const batches = new RenderBatches();
+  // With OpenGL [-1, 1] planes, the z=-2 brick is NOT culled; with zeroToOneDepth=true, it MUST be culled
+  batches.buildFromWorld(wOrtho, -1, orthoVP, 0, 0, 0, undefined, false);
+  assert.equal(batches.brickOpaqueCount, 66, 'OpenGL [-1,1] near plane would fail to cull z=-2 in [0,1] ortho');
+
+  // Same matrix, toggling zeroToOneDepth=true must invalidate static cache and cull the near-clipped brick
+  batches.buildFromWorld(wOrtho, -1, orthoVP, 0, 0, 0, undefined, true);
+  assert.equal(batches.brickOpaqueCount, 65, 'WebGPU [0,1] ortho near plane must cull brick at z=-2');
+  assert.equal(batches.lastCulledCount, 1);
+
+  // Perspective frustum looking down -Z from origin: near=10, far=200
+  const perspProj = new Float32Array(16);
+  const perspView = new Float32Array(16);
+  const perspVP = new Float32Array(16);
+  mat4Perspective(perspProj, (60 * Math.PI) / 180, 16 / 9, 10, 200, true);
+  mat4LookAt(perspView, 0, 0, 0, 0, 0, -1, 0, 1, 0);
+  mat4Multiply(perspVP, perspProj, perspView);
+
+  const wPersp = new WorldState();
+  for (let i = 0; i < 65; i++) {
+    wPersp.addBrick((i % 10) * 3 - 13.5, Math.floor(i / 10) * 3 - 9, -60, 1, 1, 1, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  // Brick at z = -4 (between camera at z=0 and near plane at z=-10): zc < 0 in [0, 1], but w+z > 0 in [-1, 1]!
+  wPersp.addBrick(0, 0, -4, 1, 1, 1, 1, 0, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+
+  const batchesPersp = new RenderBatches();
+  batchesPersp.buildFromWorld(wPersp, -1, perspVP, 0, 0, 0, undefined, true);
+  assert.equal(batchesPersp.brickOpaqueCount, 65, 'WebGPU [0,1] perspective near plane must cull brick at z=-4');
+  assert.equal(batchesPersp.lastCulledCount, 1);
+});
+
+test('8. buildFromWorld without lightViewProj skips off-screen shadow casters (WebGL2 zero-waste)', () => {
+  const w = new WorldState();
+  // 66 bricks visible in front of camera
+  for (let i = 0; i < 66; i++) {
+    w.addBrick((i % 11) * 3 - 15, 2, Math.floor(i / 11) * 3 - 8, 1, 1, 1, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  // 1 opaque brick behind the camera (z = +55, camera at z = +45 looking toward z = 0)
+  // Outside camera frustum, but inside the 160x160 shadow frustum centered on (0, 2, 0)
+  w.addBrick(0, 2, 55, 2, 2, 2, 0.8, 0.2, 0.2, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+
+  const cam = makeCamera(0, 25, 45, 0, 2, 0);
+  const batches = new RenderBatches();
+
+  // With lightViewProj (WebGPU): off-screen shadow caster is retained
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp, false);
+  assert.equal(batches.brickOpaqueCount, 67, 'with lightViewProj, off-screen shadow caster is retained');
+  assert.equal(batches.lastCulledCount, 0);
+
+  // Without lightViewProj (WebGL2): off-screen shadow caster is culled
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, undefined, false);
+  assert.equal(batches.brickOpaqueCount, 66, 'without lightViewProj, off-screen shadow caster must be culled');
+  assert.equal(batches.lastCulledCount, 1);
+});
+
+test('9. WebGPU device lost recovery preserves newly configured swapchain; normal dispose unconfigures', async () => {
+  const ctxOps: string[] = [];
+  let deviceIdx = 0;
+  const lostResolvers: Array<(info: { message: string; reason: string }) => void> = [];
+
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const prevBufUsage = (globalThis as Record<string, unknown>).GPUBufferUsage;
+  const prevTexUsage = (globalThis as Record<string, unknown>).GPUTextureUsage;
+  const prevMapMode = (globalThis as Record<string, unknown>).GPUMapMode;
+
+  (globalThis as Record<string, unknown>).GPUBufferUsage = {
+    VERTEX: 0x20, INDEX: 0x10, UNIFORM: 0x40, STORAGE: 0x80,
+    COPY_DST: 0x08, COPY_SRC: 0x04, MAP_READ: 0x01, QUERY_RESOLVE: 0x200,
+  };
+  (globalThis as Record<string, unknown>).GPUTextureUsage = {
+    RENDER_ATTACHMENT: 0x10, TEXTURE_BINDING: 0x04,
+  };
+  (globalThis as Record<string, unknown>).GPUMapMode = { READ: 0x01 };
+
+  const makeMockDevice = () => {
+    const id = ++deviceIdx;
+    let resolveLost!: (info: { message: string; reason: string }) => void;
+    const lost = new Promise<{ message: string; reason: string }>((r) => { resolveLost = r; });
+    lostResolvers.push(resolveLost);
+    return {
+      __id: id,
+      lost,
+      features: new Set<string>(),
+      queue: { writeBuffer: () => {}, submit: () => {} },
+      pushErrorScope: () => {},
+      popErrorScope: async () => null,
+      createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }),
+      createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+      createBuffer: () => ({ destroy: () => {} }),
+      createTexture: () => ({ createView: () => ({}), destroy: () => {} }),
+      createSampler: () => ({}),
+      createBindGroup: () => ({}),
+      createCommandEncoder: () => ({
+        beginRenderPass: () => ({
+          setPipeline: () => {}, setBindGroup: () => {}, setVertexBuffer: () => {},
+          setIndexBuffer: () => {}, draw: () => {}, drawIndexed: () => {}, end: () => {},
+        }),
+        finish: () => ({}),
+      }),
+      destroy: () => {},
+    };
+  };
+
+  const mockGpuCtx = {
+    configure: (cfg: { device: { __id: number } }) => { ctxOps.push(`configure:${cfg.device.__id}`); },
+    unconfigure: () => { ctxOps.push('unconfigure'); },
+    getCurrentTexture: () => ({ createView: () => ({}) }),
+  };
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      gpu: {
+        requestAdapter: async () => ({
+          features: new Set<string>(),
+          limits: { maxTextureDimension2D: 8192 },
+          requestDevice: async () => makeMockDevice(),
+        }),
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+      },
+    },
+  });
+
+  try {
+    const mockCanvas = {
+      width: 640,
+      height: 360,
+      getContext: (id: string) => (id === 'webgpu' ? mockGpuCtx : null),
+    } as unknown as HTMLCanvasElement;
+
+    const layer = await GraphicsLayer.create(mockCanvas, 'webgpu');
+    assert.ok(layer, 'GraphicsLayer.create should succeed with mock WebGPU');
+    assert.deepEqual(ctxOps, ['configure:1']);
+
+    // Simulate WebGPU device lost on device 1
+    lostResolvers[0]({ message: 'simulated device lost', reason: 'unknown' });
+    // Wait for async recovery microtasks to finish
+    await new Promise((r) => setTimeout(r, 20));
+
+    // The last operation on the shared GPUCanvasContext MUST be configure:2, NOT unconfigure!
+    assert.equal(ctxOps[ctxOps.length - 1], 'configure:2', `expected canvas to remain configured by device 2, got: ${ctxOps.join(', ')}`);
+
+    // Normal shutdown MUST still unconfigure the canvas
+    layer.dispose();
+    assert.equal(ctxOps[ctxOps.length - 1], 'unconfigure', `expected normal dispose() to unconfigure canvas, got: ${ctxOps.join(', ')}`);
+  } finally {
+    if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav);
+    else delete (globalThis as Record<string, unknown>).navigator;
+    if (prevBufUsage === undefined) delete (globalThis as Record<string, unknown>).GPUBufferUsage;
+    else (globalThis as Record<string, unknown>).GPUBufferUsage = prevBufUsage;
+    if (prevTexUsage === undefined) delete (globalThis as Record<string, unknown>).GPUTextureUsage;
+    else (globalThis as Record<string, unknown>).GPUTextureUsage = prevTexUsage;
+    if (prevMapMode === undefined) delete (globalThis as Record<string, unknown>).GPUMapMode;
+    else (globalThis as Record<string, unknown>).GPUMapMode = prevMapMode;
+  }
+});
+
+test('10. WebGL2 compile() checks COMPILE_STATUS and LINK_STATUS and throws with info log', () => {
+  const makeBaseGl = (overrides: Record<string, unknown>) => ({
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    createShader: () => ({}),
+    shaderSource: () => {},
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    getShaderInfoLog: () => '',
+    createProgram: () => ({}),
+    attachShader: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    getProgramInfoLog: () => '',
+    deleteShader: () => {},
+    deleteProgram: () => {},
+    ...overrides,
+  });
+
+  const failCompileGl = makeBaseGl({
+    getShaderParameter: () => false,
+    getShaderInfoLog: () => 'ERROR: 0:1: syntax error in vertex shader',
+  });
+  const failCompileCanvas = {
+    getContext: (id: string) => (id === 'webgl2' ? failCompileGl : null),
+  } as unknown as HTMLCanvasElement;
+  assert.throws(
+    () => WebGL2FallbackRenderer.create(failCompileCanvas),
+    /syntax error in vertex shader/,
+    'WebGL2FallbackRenderer.create should throw with shader info log on compile failure'
+  );
+
+  const failLinkGl = makeBaseGl({
+    getProgramParameter: () => false,
+    getProgramInfoLog: () => 'ERROR: varying mismatch at link time',
+  });
+  const failLinkCanvas = {
+    getContext: (id: string) => (id === 'webgl2' ? failLinkGl : null),
+  } as unknown as HTMLCanvasElement;
+  assert.throws(
+    () => WebGL2FallbackRenderer.create(failLinkCanvas),
+    /varying mismatch at link time/,
+    'WebGL2FallbackRenderer.create should throw with program info log on link failure'
+  );
 });

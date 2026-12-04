@@ -12,7 +12,8 @@ import {
 } from './types';
 import { RoadblocksRepository } from './db';
 import { ServerGameRoom } from './gameRoom';
-import { encodeBusBinary, decodeBusBinary } from './rooms';
+import { encodeBusBinary, decodeBusBinary, WsRoomHub, type BusAdapter, type SharedRoom } from './rooms';
+import crypto from 'node:crypto';
 import {
   NetworkManager,
   encodeInputPacket,
@@ -26,6 +27,7 @@ import {
   PKT_PONG,
   PKT_REMOTE_EVENT,
   PKT_WELCOME,
+  PKT_CUSTOM_TSHIRT,
 } from '../src/engine/netcode';
 import { WorldState, stepWorld, stepSinglePlayer, BF_SOLID, BF_DYNAMIC, BF_SEAT, BTN_JUMP } from '../src/engine/physics';
 import { loadCustomPlace, loadMap } from '../src/engine/maps';
@@ -345,9 +347,9 @@ test('Critic Online Movement Regressions: out-of-order input drop, key-release p
       hist.set(seq, [cWorld.pPosX[0], cWorld.pPosY[0], cWorld.pPosZ[0]]);
       packets.push(new Uint8Array(encodeInputPacket(seq, mx, 0, 0, 0, btns, 0)));
     }
-    // Deliver packets in jittery bursts of 3 followed by 2 empty ticks
+    // Deliver packets in jittery bursts of 3 followed by 2 empty ticks (24 ticks drains all 24 packets)
     let sent = 0;
-    for (let tick = 0; tick < 35; tick++) {
+    for (let tick = 0; tick < 24; tick++) {
       if (tick % 3 === 0) {
         for (let b = 0; b < 3 && sent < packets.length; b++) {
           roomJit.handleClientBinary('pJ', packets[sent++]);
@@ -892,6 +894,304 @@ test('ServerGameRoom: gp_owns_pass grants score only to buyer or place creator, 
     assert.equal(room.world.pCustomScore[3], 0, 'Guest without userId must be denied');
 
     room.dispose();
+  } finally {
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});
+
+test('Track C #20: 2x speed/cooldown exploit blocked and gravity-freeze exploit blocked', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-trackc-20-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  const repo = await RoadblocksRepository.init();
+  try {
+    const room = new ServerGameRoom(
+      'wsrv-exploit20',
+      'crossroads',
+      repo,
+      { sendBinaryToClient: () => {}, broadcastBinaryToRoom: () => {} },
+      false
+    );
+    room.addPlayer('p1', 0, null, 'Exploiter', defaultAvatar());
+    // Settle on ground
+    for (let i = 0; i < 15; i++) room.stepServerTick();
+
+    // 1. 2x speed/cooldown exploit: flood 10 queued inputs in one tick
+    room.world.pCooldown[0] = 1.0;
+    const startX = room.world.pPosX[0];
+    for (let seq = 1; seq <= 10; seq++) {
+      room.handleClientBinary('p1', encodeInputPacket(seq, 1, 0, 0, 0, 0, 0));
+    }
+    room.stepServerTick();
+    const cooldownDrop = 1.0 - room.world.pCooldown[0];
+    assert.ok(
+      cooldownDrop <= 1 / 30 + 0.002,
+      `Cooldown must NOT double-decrement in a single tick (dropped ${cooldownDrop.toFixed(4)}s)`
+    );
+    const movedDist = Math.abs(room.world.pPosX[0] - startX);
+    assert.ok(movedDist < 0.75, `Single 30Hz tick must NOT move 2x speed (moved ${movedDist.toFixed(4)} studs)`);
+
+    // 2. Gravity-freeze exploit: place player mid-air, send 1 packet, then stop sending (<250ms) and step 5 ticks
+    room.world.pPosY[0] = 25;
+    room.world.pVelY[0] = 0;
+    room.world.pGrounded[0] = 0;
+    room.handleClientBinary('p1', encodeInputPacket(11, 0, 0, 0, 0, 0, 0));
+    room.stepServerTick();
+    const yAfterFirst = room.world.pPosY[0];
+    // Next 5 ticks have empty inputQueue while now - lastInputMs < 250
+    for (let t = 0; t < 5; t++) {
+      room.stepServerTick();
+      assert.equal(room.world.pSkipStep[0], 0, 'pSkipStep must NOT be set to 1 on empty queue');
+    }
+    assert.ok(
+      room.world.pPosY[0] < yAfterFirst - 0.5,
+      `Mid-air player must fall under gravity even when inputQueue is empty (y=${room.world.pPosY[0]}, was ${yAfterFirst})`
+    );
+
+    await room.dispose();
+  } finally {
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});
+
+test('Track C #9: rejoin_room rejects userId mismatch, blocks hardcoded HMAC fallback, and preserves slot state', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-trackc-9-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  const prevSecret = process.env.SESSION_SECRET;
+  const prevAdmin = process.env.OFFICIAL_ADMIN_PASSWORD;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  delete process.env.SESSION_SECRET;
+  delete process.env.OFFICIAL_ADMIN_PASSWORD;
+
+  const repo = await RoadblocksRepository.init();
+  try {
+    const userA = repo.createUser('RejoinAlpha', 'password123', 0);
+    const userB = repo.createUser('RejoinBeta', 'password123', 0);
+    const tokA = repo.createSession(userA.id);
+    const tokB = repo.createSession(userB.id);
+
+    const hub = new WsRoomHub(null, repo);
+    const makeFakeWs = () => {
+      const sent: unknown[] = [];
+      const ws = {
+        readyState: 1,
+        send: (d: unknown) => {
+          if (typeof d === 'string') {
+            try { sent.push(JSON.parse(d)); } catch { sent.push(d); }
+          } else {
+            sent.push(d);
+          }
+        },
+        on: () => {},
+        terminate: () => {},
+      };
+      return { ws, sent };
+    };
+
+    const cA = makeFakeWs();
+    const cB = makeFakeWs();
+    hub.handleConnection(cA.ws as never);
+    hub.handleConnection(cB.ws as never);
+    const clients = Array.from((hub as unknown as { clients: Map<string, unknown> }).clients.values());
+    const handleCtrl = (hub as unknown as { handleControlMessage: (c: unknown, raw: string) => Promise<void> }).handleControlMessage.bind(hub);
+
+    // Authenticate A and B
+    await handleCtrl(clients[0], JSON.stringify({ type: 'auth', token: tokA }));
+    await handleCtrl(clients[1], JSON.stringify({ type: 'auth', token: tokB }));
+
+    // A creates a private room
+    await handleCtrl(clients[0], JSON.stringify({ type: 'create_room', placeId: 'crossroads', isPrivate: true }));
+    const joinedMsg = cA.sent.find((m) => (m as { type?: string }).type === 'room_joined') as { serverId: string; sessionToken: string } | undefined;
+    assert.ok(joinedMsg, 'User A must receive room_joined');
+
+    // 1. Forged token signed with legacy hardcoded 'roadblocks-room-hmac-v1' must be rejected!
+    const forgedPayload = Buffer.from(JSON.stringify({ s: joinedMsg.serverId, l: 0, u: userB.id, e: Date.now() + 60_000 })).toString('base64url');
+    const forgedSig = crypto.createHmac('sha256', 'roadblocks-room-hmac-v1').update(forgedPayload).digest('base64url');
+    cB.sent.length = 0;
+    await handleCtrl(clients[1], JSON.stringify({ type: 'rejoin_room', serverId: joinedMsg.serverId, sessionToken: `${forgedPayload}.${forgedSig}` }));
+    assert.ok(
+      cB.sent.some((m) => (m as { type?: string }).type === 'room_error'),
+      'Token forged with hardcoded roadblocks-room-hmac-v1 must be rejected'
+    );
+
+    // 2. User B trying to rejoin using User A's legitimate sessionToken must be rejected (userId mismatch)!
+    cB.sent.length = 0;
+    await handleCtrl(clients[1], JSON.stringify({ type: 'rejoin_room', serverId: joinedMsg.serverId, sessionToken: joinedMsg.sessionToken }));
+    assert.ok(
+      cB.sent.some((m) => (m as { type?: string }).type === 'room_error'),
+      'rejoin_room with mismatched userId must be rejected'
+    );
+    assert.ok(
+      !cB.sent.some((m) => (m as { type?: string }).type === 'room_rejoined'),
+      'Mismatched user must NOT receive room_rejoined'
+    );
+
+    // 3. ServerGameRoom preserves in-round slot state (KOs, wins, checkpoint, pos, HP) on rejoin within grace window
+    const gr = new ServerGameRoom(
+      'wsrv-rejoin-state',
+      'crossroads',
+      repo,
+      { sendBinaryToClient: () => {}, broadcastBinaryToRoom: () => {} },
+      false
+    );
+    gr.addPlayer('c-a1', 0, userA.id, userA.username, defaultAvatar());
+    gr.world.pKos[0] = 7;
+    gr.world.pWins[0] = 2;
+    gr.world.pCheckpoint[0] = 4;
+    gr.world.pPosX[0] = 18;
+    gr.world.pPosY[0] = 12;
+    gr.world.pPosZ[0] = -9;
+    gr.world.pHp[0] = 65;
+
+    gr.removePlayer('c-a1');
+    gr.addPlayer('c-a2', 0, userA.id, userA.username, defaultAvatar(), null, undefined, true);
+    assert.equal(gr.world.pKos[0], 7, 'Rejoin within grace window must preserve pKos');
+    assert.equal(gr.world.pWins[0], 2, 'Rejoin within grace window must preserve pWins');
+    assert.equal(gr.world.pCheckpoint[0], 4, 'Rejoin within grace window must preserve pCheckpoint');
+    assert.equal(gr.world.pHp[0], 65, 'Rejoin within grace window must preserve pHp');
+    assert.ok(Math.abs(gr.world.pPosX[0] - 18) < 0.01 && Math.abs(gr.world.pPosY[0] - 12) < 0.01, 'Rejoin must preserve position');
+
+    await gr.dispose();
+    hub.dispose();
+  } finally {
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    if (prevSecret !== undefined) process.env.SESSION_SECRET = prevSecret;
+    if (prevAdmin !== undefined) process.env.OFFICIAL_ADMIN_PASSWORD = prevAdmin;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});
+
+test('Track C #10: avatar_update and addPlayer block unowned custom T-shirts', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-trackc-10-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  const repo = await RoadblocksRepository.init();
+  try {
+    const owner = repo.createUser('ShirtOwner', 'password123', 0);
+    const stranger = repo.createUser('ShirtThief', 'password123', 0);
+    const shirtPixels = Array.from({ length: 256 }, (_, i) => (i % 5) + 1);
+    repo.state.customCatalog['ct-1'] = {
+      id: 'ct-1',
+      kind: 'tshirt',
+      creatorId: owner.id,
+      creatorName: owner.username,
+      name: 'Rare Tee',
+      description: 'Owned only by owner',
+      priceTix: 50,
+      pixels16: shirtPixels,
+      sales: 1,
+      createdAt: Date.now(),
+    };
+    owner.ownedCustomTShirts.push('ct-1');
+    owner.customTShirtId = 'ct-1';
+
+    const broadcastLog: Uint8Array[] = [];
+    const gr = new ServerGameRoom(
+      'wsrv-tshirt',
+      'crossroads',
+      repo,
+      { sendBinaryToClient: () => {}, broadcastBinaryToRoom: (d) => broadcastLog.push(new Uint8Array(d)) },
+      false
+    );
+
+    // Guest and stranger MUST NOT be able to equip unowned custom T-shirt via addPlayer
+    gr.addPlayer('c-guest', 0, null, 'Guest', defaultAvatar(), shirtPixels);
+    gr.addPlayer('c-stranger', 1, stranger.id, stranger.username, defaultAvatar(), shirtPixels);
+    assert.equal(gr.world.pHasCustomTShirt[0], 0, 'Guest must not equip custom T-shirt');
+    assert.equal(gr.world.pHasCustomTShirt[1], 0, 'Non-owner must not equip unowned custom T-shirt');
+    assert.equal(broadcastLog.some((p) => p[0] === PKT_CUSTOM_TSHIRT), false, 'Unowned custom T-shirt must not be broadcast');
+
+    // Legitimate owner CAN equip their owned custom T-shirt
+    gr.addPlayer('c-owner', 2, owner.id, owner.username, defaultAvatar(), shirtPixels);
+    assert.equal(gr.world.pHasCustomTShirt[2], 1, 'Owner must be allowed to equip owned custom T-shirt');
+
+    // WebSocket avatar_update must strip unowned customTShirtPixels for guests & non-owners
+    const hub = new WsRoomHub(null, repo);
+    const fakeWs = { readyState: 1, send: () => {}, on: () => {}, terminate: () => {} };
+    hub.handleConnection(fakeWs as never);
+    const client = Array.from((hub as unknown as { clients: Map<string, { customTShirtPixels: number[] | null }> }).clients.values())[0];
+    const handleCtrl = (hub as unknown as { handleControlMessage: (c: unknown, raw: string) => Promise<void> }).handleControlMessage.bind(hub);
+
+    await handleCtrl(client, JSON.stringify({ type: 'avatar_update', avatar: defaultAvatar(), customTShirtPixels: shirtPixels }));
+    assert.equal(client.customTShirtPixels, null, 'Guest avatar_update must strip customTShirtPixels');
+
+    const strangerTok = repo.createSession(stranger.id);
+    await handleCtrl(client, JSON.stringify({ type: 'auth', token: strangerTok }));
+    await handleCtrl(client, JSON.stringify({ type: 'avatar_update', avatar: defaultAvatar(), customTShirtPixels: shirtPixels }));
+    assert.equal(client.customTShirtPixels, null, 'Non-owner avatar_update must strip unowned customTShirtPixels');
+
+    await gr.dispose();
+    hub.dispose();
+  } finally {
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});
+
+test('Track C #5: pg_notify bus chunks payloads >7900 bytes and reassembles losslessly on receiving isolate', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-trackc-chunk-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  const repo = await RoadblocksRepository.init();
+  try {
+    const subscribers: Array<(raw: string) => void> = [];
+    const publishedPayloads: string[] = [];
+    const makeAdapter = (): BusAdapter => ({
+      publish: async (payloads: string[]) => {
+        for (const p of payloads) {
+          assert.ok(p.length <= 7900, `Every pg_notify payload must be <= 7900 bytes (got ${p.length})`);
+          publishedPayloads.push(p);
+          for (const sub of subscribers) sub(p);
+        }
+      },
+      subscribe: async (onPayload) => {
+        subscribers.push(onPayload);
+      },
+    });
+    const sharedRooms = new Map<string, SharedRoom>();
+    const hubA = new WsRoomHub(null, repo, { busAdapter: makeAdapter(), sharedRoomsMap: sharedRooms });
+    const hubB = new WsRoomHub(null, repo, { busAdapter: makeAdapter(), sharedRoomsMap: sharedRooms });
+
+    const rxFrames: Buffer[] = [];
+    const wsB = {
+      readyState: 1,
+      send: (d: unknown, opts?: { binary?: boolean }) => {
+        if (opts?.binary && Buffer.isBuffer(d)) rxFrames.push(Buffer.from(d));
+      },
+      on: () => {},
+      terminate: () => {},
+    };
+    hubB.handleConnection(wsB as never);
+    // Allow ensureListener to subscribe
+    await new Promise((r) => setTimeout(r, 20));
+    const clientBId = Array.from((hubB as unknown as { clients: Map<string, unknown> }).clients.keys())[0];
+
+    // Send 10,000 random (incompressible) bytes (>7900 bytes after base64+JSON!)
+    const bigPayload = crypto.randomBytes(10_000);
+    bigPayload[0] = 99; // non-snapshot packet type so no coalescing
+    (hubA as unknown as { deliverBinaryToClient: (id: string, buf: Buffer) => void }).deliverBinaryToClient(clientBId, bigPayload);
+
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(publishedPayloads.length >= 2, `Oversized payload must be split into >=2 bus chunks (got ${publishedPayloads.length})`);
+    assert.equal(rxFrames.length, 1, 'Receiving isolate must reassemble and deliver the binary frame');
+    assert.deepEqual(rxFrames[0], bigPayload, 'Reassembled binary frame must match original byte-for-byte');
+
+    hubA.dispose();
+    hubB.dispose();
   } finally {
     if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
     if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;

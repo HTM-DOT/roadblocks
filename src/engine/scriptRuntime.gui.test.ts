@@ -162,3 +162,302 @@ test('grid click does not clobber a creator variable named gui_item', () => {
   assert.equal(rt.getGlobalVar('picked'), 'sword');
   assert.equal(rt.getGlobalVar('gui_item'), 'mine');
 });
+
+// --- Wave 1 Track D TDD tests ---
+
+test('#6: cyclic and deeply nested reporter AST terminates safely without RangeError', () => {
+  const { rt } = makeRuntime();
+  const world = new WorldState();
+  const cyclic = makeBlock('op_math', { fn: '+' });
+  cyclic.inputs = { a: cyclic, b: cyclic };
+  const cyclicStr = makeBlock('op_join', {});
+  cyclicStr.inputs = { a: cyclicStr, b: cyclicStr };
+  rt.loadScripts([{
+    id: 'cyc', name: 'cyclic', enabled: true, runContext: 'server',
+    stacks: [[
+      makeBlock('ev_game_start'),
+      makeBlock('var_set', { name: 'numRes' }, { val: cyclic }),
+      makeBlock('var_set', { name: 'strRes' }, { val: cyclicStr }),
+    ]],
+  }], 'server');
+  rt.triggerGameStart();
+  assert.doesNotThrow(() => { rt.tick(world, 1 / 30); rt.tick(world, 1 / 30); });
+  assert.equal(rt.getGlobalVar('numRes'), 0);
+  assert.equal(rt.getGlobalVar('strRes'), '');
+});
+
+test('#27: global op budget caps total ops across threads and per-script thread cap prevents starvation', () => {
+  const { rt, ops } = makeRuntime();
+  const world = new WorldState();
+  // Runaway script that broadcasts itself in a repeat loop
+  rt.loadScripts([
+    {
+      id: 'spam', name: 'spammer', enabled: true, runContext: 'server',
+      stacks: [
+        [
+          makeBlock('ev_game_start'),
+          {
+            ...makeBlock('ctrl_repeat', { times: 150 }),
+            body: [makeBlock('ctrl_broadcast', { msg: 'flood' })],
+          },
+        ],
+        [
+          makeBlock('ev_broadcast', { msg: 'flood' }),
+          makeBlock('ctrl_wait', { sec: 5 }),
+        ],
+      ],
+    },
+    {
+      id: 'victim', name: 'victim', enabled: true, runContext: 'server',
+      stacks: [[
+        makeBlock('ev_gui_click', { name: 'Buy' }),
+        makeBlock('gui_set_text', { name: 'HUD', text: 'alive' }),
+      ]],
+    },
+  ], 'server');
+  rt.triggerGameStart();
+  rt.tick(world, 1 / 30);
+  // Even after 50 broadcasts from spammer, victim's GUI click still gets a thread and runs
+  rt.triggerGuiClick(0, 'Buy');
+  rt.tick(world, 1 / 30);
+  assert.deepEqual(ops, [{ slot: 0, op: { t: 'text', n: 'HUD', v: 'alive' } }]);
+
+  // Global op budget: 16 scripts each doing 150 iterations (300 ops/thread < 500, 4800 total > 4000 global cap)
+  const heavyScripts = Array.from({ length: 16 }, (_, idx) => ({
+    id: `h${idx}`, name: `heavy${idx}`, enabled: true, runContext: 'server' as const,
+    stacks: [[
+      makeBlock('ev_game_start'),
+      {
+        ...makeBlock('ctrl_repeat', { times: 150 }),
+        body: [makeBlock('var_change', { name: 'total', by: 1 })],
+      },
+    ]],
+  }));
+  rt.loadScripts(heavyScripts, 'server');
+  rt.triggerGameStart();
+  rt.tick(world, 1 / 30);
+  // Without MAX_GLOBAL_OPS_PER_TICK=4000 all 16*150=2400 var_changes would finish in tick 1
+  const afterTick1 = Number(rt.getGlobalVar('total') || 0);
+  assert.ok(afterTick1 > 0 && afterTick1 < 2400, `expected throttled total in tick 1, got ${afterTick1}`);
+});
+
+test('#28: per-thread lastClickedTag and lastEventData are isolated across ctrl_wait', () => {
+  const { rt } = makeRuntime();
+  const world = new WorldState();
+  const b1 = world.addBrick(0, 2, 0, 2, 2, 2, 1, 0, 0);
+  const b2 = world.addBrick(5, 2, 0, 2, 2, 2, 0, 1, 0);
+  world.setBrickTag(b1, 'doorA');
+  world.setBrickTag(b2, 'doorB');
+  rt.loadScripts([{
+    id: 'iso2', name: 'isolated2', enabled: true, runContext: 'server',
+    stacks: [
+      [
+        makeBlock('ev_brick_clicked', { tag: '*' }),
+        makeBlock('ctrl_wait', { sec: 0.05 }),
+        makeBlock('var_set', { name: 'res' }, {
+          val: makeBlock('op_join', {}, {
+            a: makeBlock('var_get', { name: 'res' }),
+            b: makeBlock('op_join', { b: ',' }, { a: makeBlock('s_last_clicked_tag') }),
+          }),
+        }),
+      ],
+      [
+        makeBlock('ev_server_event', { name: 'ping' }),
+        makeBlock('ctrl_wait', { sec: 0.05 }),
+        makeBlock('var_set', { name: 'evres' }, {
+          val: makeBlock('op_join', {}, {
+            a: makeBlock('var_get', { name: 'evres' }),
+            b: makeBlock('op_join', { b: ',' }, { a: makeBlock('s_last_event_data') }),
+          }),
+        }),
+      ],
+    ],
+  }], 'server');
+  rt.hydrateGlobalVars({ res: '', evres: '' });
+  rt.triggerBrickClicked(world, 0, b1);
+  rt.triggerServerEvent(0, 'ping', 'alpha');
+  rt.tick(world, 0.01);
+  rt.triggerBrickClicked(world, 1, b2);
+  rt.triggerServerEvent(1, 'ping', 'beta');
+  rt.tick(world, 0.1);
+  rt.tick(world, 0.1);
+  rt.tick(world, 0.1);
+  const res = String(rt.getGlobalVar('res'));
+  const evres = String(rt.getGlobalVar('evres'));
+  assert.ok(res.includes('doorA,') && res.includes('doorB,'), `expected both doorA and doorB, got ${res}`);
+  assert.ok(evres.includes('alpha,') && evres.includes('beta,'), `expected both alpha and beta, got ${evres}`);
+});
+
+test('#29: w_scale_bricks/w_rotate_bricks sync physics, w_set_kill marks changed, w_spawn_brick reuses expired slots', () => {
+  const { rt } = makeRuntime();
+  const world = new WorldState();
+  const b = world.addBrick(0, 2, 0, 4, 2, 4, 1, 0, 0);
+  world.setBrickTag(b, 'box');
+  world.physicsDirty = false;
+  world.bChangedFlag[b] = 0;
+
+  rt.loadScripts([{
+    id: 'w29', name: 'worldOps', enabled: true, runContext: 'server',
+    stacks: [
+      [
+        makeBlock('ev_game_start'),
+        makeBlock('w_scale_bricks', { tag: 'box', sx: 8, sy: 4, sz: 8 }),
+        makeBlock('w_set_kill', { tag: 'box', val: 'True' }),
+      ],
+      [
+        makeBlock('ev_broadcast', { msg: 'spawn' }),
+        makeBlock('w_spawn_brick', { x: 10, y: 5, z: 10, colorIdx: 1, life: 0.5 }),
+      ],
+    ],
+  }], 'server');
+
+  rt.triggerGameStart();
+  rt.tick(world, 1 / 30);
+  assert.equal(world.physicsDirty, true, 'w_scale_bricks must mark physicsDirty');
+  assert.equal(world.bChangedFlag[b], 1, 'w_set_kill must mark brick changed when !useTagOp');
+
+  // Spawn a temp brick, let it expire, then spawn again and verify slot reuse (brickCount does not grow)
+  const initialCount = world.brickCount;
+  rt.loadScripts([{
+    id: 'sp', name: 'spawner', enabled: true, runContext: 'server',
+    stacks: [[
+      makeBlock('ev_game_start'),
+      makeBlock('w_spawn_brick', { x: 10, y: 5, z: 10, colorIdx: 1, life: 0.5 }),
+    ]],
+  }], 'server');
+  rt.triggerGameStart();
+  rt.tick(world, 1 / 30);
+  assert.equal(world.brickCount, initialCount + 1);
+  // Expire temp brick
+  rt.tick(world, 1.0);
+  assert.equal(world.bActive[initialCount], 0);
+  // Spawn again — should reuse slot `initialCount`
+  rt.triggerGameStart();
+  rt.tick(world, 1 / 30);
+  assert.equal(world.brickCount, initialCount + 1, 'expired temp brick slot should be reused');
+  assert.equal(world.bActive[initialCount], 1);
+});
+
+test('#30: ev_world_loaded has noPlayer=true (skips p_* and pvar_*), and p_damage triggers ev_player_died', () => {
+  const { rt } = makeRuntime();
+  const world = new WorldState();
+  world.pConnected[0] = 1;
+  world.pAlive[0] = 1;
+  world.pHp[0] = 100;
+  world.pCustomScore[0] = 10;
+  world.pConnected[1] = 1;
+  world.pAlive[1] = 1;
+  world.pHp[1] = 50;
+
+  rt.loadScripts([{
+    id: 'np', name: 'noPlayerTest', enabled: true, runContext: 'server',
+    stacks: [
+      [
+        makeBlock('ev_world_loaded'),
+        makeBlock('p_damage', { amt: 999 }),
+        makeBlock('p_add_score', { amt: 50 }),
+        makeBlock('pvar_set', { name: 'bad', val: 1 }),
+      ],
+      [
+        makeBlock('ev_player_spawn'),
+        makeBlock('p_damage', { amt: 100 }),
+      ],
+      [
+        makeBlock('ev_player_died'),
+        makeBlock('var_change', { name: 'deaths', by: 1 }),
+      ],
+    ],
+  }], 'server');
+
+  rt.fireWorldLoaded();
+  rt.tick(world, 1 / 30);
+  // Player 0 must NOT have been mutated by ev_world_loaded
+  assert.equal(world.pHp[0], 100);
+  assert.equal(world.pAlive[0], 1);
+  assert.equal(world.pCustomScore[0], 10);
+
+  // Trigger player 1 spawn -> p_damage kills player 1 -> fires ev_player_died
+  rt.triggerPlayerSpawn(1);
+  rt.tick(world, 1 / 30);
+  rt.tick(world, 1 / 30);
+  assert.equal(world.pAlive[1], 0);
+  assert.equal(rt.getGlobalVar('deaths'), 1);
+});
+
+test('#31: net_fire_server and net_fire_client are rate-limited per tick', () => {
+  let serverFires = 0;
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: () => {},
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: () => {},
+    onFireServer: () => { serverFires++; },
+  });
+  const world = new WorldState();
+  rt.loadScripts([{
+    id: 'net', name: 'netSpam', enabled: true, runContext: 'client',
+    stacks: [[
+      makeBlock('ev_gui_click', { name: 'Go' }),
+      {
+        ...makeBlock('ctrl_repeat', { times: 40 }),
+        body: [makeBlock('net_fire_server', { name: 'ping', data: 'x' })],
+      },
+    ]],
+  }], 'client');
+  rt.triggerGuiClick(0, 'Go');
+  rt.tick(world, 1 / 30);
+  assert.ok(serverFires > 0 && serverFires <= 16, `expected <= 16 fires/tick, got ${serverFires}`);
+});
+
+test('#33: client mode blocks click-state-desyncing gui_visible and gui_grid_* ops', () => {
+  const { rt, ops } = makeRuntime();
+  const world = new WorldState();
+  rt.loadScripts([{
+    id: 'cgui', name: 'clientGui', enabled: true, runContext: 'client',
+    stacks: [[
+      makeBlock('ev_gui_click', { name: 'HUD' }),
+      makeBlock('gui_visible', { name: 'SecretBtn', mode: 'show' }),
+      makeBlock('gui_grid_add', { grid: 'Inv', id: 'fake', icon: 'sword', text: 'x' }),
+      makeBlock('gui_grid_remove', { grid: 'Inv', id: 'real' }),
+      makeBlock('gui_grid_clear', { grid: 'Inv' }),
+      makeBlock('gui_set_text', { name: 'Label', text: 'ok' }),
+    ]],
+  }], 'client');
+  rt.triggerGuiClick(1, 'HUD');
+  rt.tick(world, 1 / 30);
+  assert.deepEqual(ops, [{ slot: 1, op: { t: 'text', n: 'Label', v: 'ok' } }]);
+});
+
+test('ctrl_broadcast budget resets every tick so >16 broadcasts across multiple ticks succeed', () => {
+  let hits = 0;
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: () => { hits++; },
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: () => {},
+    onGuiOp: () => {},
+  });
+  const w = new WorldState();
+  rt.loadScripts([{
+    id: 'bcast-reset',
+    name: 'bcast-reset',
+    enabled: true,
+    runContext: 'server',
+    stacks: [
+      [
+        makeBlock('ev_broadcast', { msg: 'ping' }),
+        makeBlock('ui_banner', { text: 'pong' }),
+      ],
+      [
+        makeBlock('ev_player_chat', { text: 'go' }),
+        makeBlock('ctrl_broadcast', { msg: 'ping' }),
+      ],
+    ],
+  }]);
+  for (let tick = 0; tick < 20; tick++) {
+    rt.triggerChat(0, 'go');
+    rt.tick(w, 1 / 30);
+    rt.tick(w, 1 / 30);
+  }
+  assert.equal(hits, 20, 'broadcastsThisTick must clear every tick');
+});

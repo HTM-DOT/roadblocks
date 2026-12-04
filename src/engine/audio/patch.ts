@@ -242,3 +242,42 @@ export function rollVariation(p: SoundPatch, rng: () => number, out: VariationRo
   out.timeOffset = p.variation.time * rng();
   return out;
 }
+
+function estimateLayerDuration(layer: PatchLayer, duration: number, holdSec: number): number {
+  const start = layer.offset;
+  if (layer.kind === 'body') {
+    return start + 0.002 + layer.decay + 0.05;
+  }
+  const env = layer.env;
+  if (Array.isArray(env)) {
+    return start + duration + 0.05;
+  }
+  const attackEnd = start + Math.max(0.001, env.attack);
+  const decayEnd = attackEnd + env.decay;
+  if (env.sustain <= 0) {
+    return decayEnd + 0.05;
+  }
+  const releaseStart = Math.max(decayEnd, start + Math.max(duration, holdSec));
+  return releaseStart + Math.max(0.005, env.release) + 0.05;
+}
+
+/** Computes the worst-case end duration (in seconds) of a patch, including offsets, ADSR tails, variation, and scatter. */
+export function estimatePatchDuration(patch: SoundPatch, holdSec = 0): number {
+  const t0 = patch.variation.time;
+  let maxEnd = t0 + patch.duration;
+  const sc = patch.scatter;
+  for (let i = 0; i < patch.layers.length; i++) {
+    if (sc && sc.layers.includes(i)) continue;
+    maxEnd = Math.max(maxEnd, t0 + estimateLayerDuration(patch.layers[i], patch.duration, holdSec));
+  }
+  if (sc && sc.layers.length > 0 && sc.count[1] > 0) {
+    const lastGrainStart = t0 + sc.delay + Math.max(0, sc.count[1] - 1) * sc.interval[1];
+    for (let k = 0; k < sc.layers.length; k++) {
+      const idx = sc.layers[k];
+      if (idx >= 0 && idx < patch.layers.length) {
+        maxEnd = Math.max(maxEnd, lastGrainStart + estimateLayerDuration(patch.layers[idx], patch.duration, holdSec));
+      }
+    }
+  }
+  return maxEnd;
+}

@@ -62,11 +62,14 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
   private rWorld: RAPIER.World | null = null;
   private bodyByBrick = new Map<number, RAPIER.RigidBody>();
   private dynamicBrickList: number[] = [];
+  private kinematicBrickList: number[] = [];
   private waterBrickList: number[] = [];
   private jointEntries: JointHandleEntry[] = [];
   private ragdolls: Array<{ bodies: RAPIER.RigidBody[]; debrisSlots: number[]; life: number }> = [];
   private prevSpeedByBrick = new Float32Array(MAX_BRICKS);
   private syncedBrickCount = -1;
+  private lastWorld: WorldState | null = null;
+  private syncedJointCount = 0;
 
   public isReady(): boolean {
     return rapierReady;
@@ -83,10 +86,12 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
     }
     this.bodyByBrick.clear();
     this.dynamicBrickList.length = 0;
+    this.kinematicBrickList.length = 0;
     this.waterBrickList.length = 0;
     this.jointEntries.length = 0;
     this.ragdolls.length = 0;
     this.syncedBrickCount = -1;
+    this.syncedJointCount = 0;
   }
 
   /** Spawns a 6-limb R6 Ragdoll connected with Rapier SphericalJoints, rendered via the debris pool. */
@@ -131,8 +136,8 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
         h.setContactsEnabled(false);
       }
 
-      const dIdx = world.debrisCursor;
-      world.spawnDebris(px + sp.ox, py + sp.oy, pz, vx, vy, vz, sp.hx, sp.hy, sp.hz, 0.85, 0.72, 0.25, 0, 3.0);
+      const dIdx = world.spawnDebris(px + sp.ox, py + sp.oy, pz, vx, vy, vz, sp.hx, sp.hy, sp.hz, 0.85, 0.72, 0.25, 0, 3.0);
+      world.dRagdollMask[dIdx] = 1;
       debrisSlots.push(dIdx);
     }
     this.ragdolls.push({ bodies, debrisSlots, life: 3.0 });
@@ -193,6 +198,7 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
   public syncWorld(world: WorldState): void {
     if (!rapierReady) return;
     this.dispose();
+    this.lastWorld = world;
     world.physicsDirty = false;
     this.syncedBrickCount = world.brickCount;
 
@@ -241,6 +247,8 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
         rb.setLinvel({ x: world.bVelX[i], y: world.bVelY[i], z: world.bVelZ[i] }, true);
         this.dynamicBrickList.push(i);
         world.updateBrickInGrid(i);
+      } else if (isMoving) {
+        this.kinematicBrickList.push(i);
       }
 
       const colDesc = this.buildColliderDesc(world, i);
@@ -251,64 +259,68 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
 
     // Create Joints / Constraints (Weld, Hinge, Spring, Rope)
     for (let j = 0; j < world.joints.length; j++) {
-      const rec = world.joints[j];
-      if (rec.broken) continue;
-      const rbA = this.bodyByBrick.get(rec.brickA);
-      const rbB = this.bodyByBrick.get(rec.brickB);
-      if (!rbA || !rbB) continue;
-
-      const tA = rbA.translation();
-      const tB = rbB.translation();
-      const rA = rbA.rotation();
-      const rB = rbB.rotation();
-      const rotByInvQuat = (vx: number, vy: number, vz: number, q: { x: number; y: number; z: number; w: number }) => {
-        // Conjugate of unit quaternion: (-x, -y, -z, w)
-        const qx = -q.x, qy = -q.y, qz = -q.z, qw = q.w;
-        const tx = 2 * (qy * vz - qz * vy);
-        const ty = 2 * (qz * vx - qx * vz);
-        const tz = 2 * (qx * vy - qy * vx);
-        return {
-          x: vx + qw * tx + (qy * tz - qz * ty),
-          y: vy + qw * ty + (qz * tx - qx * tz),
-          z: vz + qw * tz + (qx * ty - qy * tx),
-        };
-      };
-      // Default anchors sit at the midpoint between A and B rotated into each body's local frame
-      const midX = (tA.x + tB.x) * 0.5;
-      const midY = (tA.y + tB.y) * 0.5;
-      const midZ = (tA.z + tB.z) * 0.5;
-      const aA = rec.anchorA
-        ? { x: rec.anchorA[0], y: rec.anchorA[1], z: rec.anchorA[2] }
-        : rotByInvQuat(midX - tA.x, midY - tA.y, midZ - tA.z, rA);
-      const aB = rec.anchorB
-        ? { x: rec.anchorB[0], y: rec.anchorB[1], z: rec.anchorB[2] }
-        : rotByInvQuat(midX - tB.x, midY - tB.y, midZ - tB.z, rB);
-
-      let jData: RAPIER.JointData;
-      if (rec.type === 'hinge') {
-        const ax = rec.axis || [0, 1, 0];
-        jData = RAPIER.JointData.revolute(aA, aB, { x: ax[0], y: ax[1], z: ax[2] });
-      } else if (rec.type === 'spring') {
-        const rest = rec.restLength ?? Math.max(0.5, Math.hypot(tB.x - tA.x, tB.y - tA.y, tB.z - tA.z));
-        jData = RAPIER.JointData.spring(rest, rec.stiffness ?? 60, rec.damping ?? 6, aA, aB);
-      } else if (rec.type === 'rope') {
-        const maxLen = rec.restLength ?? Math.max(1.0, Math.hypot(tB.x - tA.x, tB.y - tA.y, tB.z - tA.z));
-        jData = RAPIER.JointData.rope(maxLen, aA, aB);
-      } else {
-        // Default: WeldConstraint (FixedJoint)
-        jData = RAPIER.JointData.fixed(
-          aA, { x: 0, y: 0, z: 0, w: 1 },
-          aB, { x: 0, y: 0, z: 0, w: 1 }
-        );
-      }
-
-      const handle = rWorld.createImpulseJoint(jData, rbA, rbB, true);
-      handle.setContactsEnabled(false);
-      if (rec.type === 'hinge' && typeof rec.motorSpeed === 'number' && Math.abs(rec.motorSpeed) > 0.001) {
-        (handle as RAPIER.RevoluteImpulseJoint).configureMotorVelocity(rec.motorSpeed, 20.0);
-      }
-      this.jointEntries.push({ record: rec, handle });
+      this.createJointInWorld(rWorld, world.joints[j]);
     }
+    this.syncedJointCount = world.joints.length;
+  }
+
+  private createJointInWorld(rWorld: RAPIER.World, rec: JointRecord): void {
+    if (rec.broken) return;
+    const rbA = this.bodyByBrick.get(rec.brickA);
+    const rbB = this.bodyByBrick.get(rec.brickB);
+    if (!rbA || !rbB) return;
+
+    const tA = rbA.translation();
+    const tB = rbB.translation();
+    const rA = rbA.rotation();
+    const rB = rbB.rotation();
+    const rotByInvQuat = (vx: number, vy: number, vz: number, q: { x: number; y: number; z: number; w: number }) => {
+      // Conjugate of unit quaternion: (-x, -y, -z, w)
+      const qx = -q.x, qy = -q.y, qz = -q.z, qw = q.w;
+      const tx = 2 * (qy * vz - qz * vy);
+      const ty = 2 * (qz * vx - qx * vz);
+      const tz = 2 * (qx * vy - qy * vx);
+      return {
+        x: vx + qw * tx + (qy * tz - qz * ty),
+        y: vy + qw * ty + (qz * tx - qx * tz),
+        z: vz + qw * tz + (qx * ty - qy * tx),
+      };
+    };
+    // Default anchors sit at the midpoint between A and B rotated into each body's local frame
+    const midX = (tA.x + tB.x) * 0.5;
+    const midY = (tA.y + tB.y) * 0.5;
+    const midZ = (tA.z + tB.z) * 0.5;
+    const aA = rec.anchorA
+      ? { x: rec.anchorA[0], y: rec.anchorA[1], z: rec.anchorA[2] }
+      : rotByInvQuat(midX - tA.x, midY - tA.y, midZ - tA.z, rA);
+    const aB = rec.anchorB
+      ? { x: rec.anchorB[0], y: rec.anchorB[1], z: rec.anchorB[2] }
+      : rotByInvQuat(midX - tB.x, midY - tB.y, midZ - tB.z, rB);
+
+    let jData: RAPIER.JointData;
+    if (rec.type === 'hinge') {
+      const ax = rec.axis || [0, 1, 0];
+      jData = RAPIER.JointData.revolute(aA, aB, { x: ax[0], y: ax[1], z: ax[2] });
+    } else if (rec.type === 'spring') {
+      const rest = rec.restLength ?? Math.max(0.5, Math.hypot(tB.x - tA.x, tB.y - tA.y, tB.z - tA.z));
+      jData = RAPIER.JointData.spring(rest, rec.stiffness ?? 60, rec.damping ?? 6, aA, aB);
+    } else if (rec.type === 'rope') {
+      const maxLen = rec.restLength ?? Math.max(1.0, Math.hypot(tB.x - tA.x, tB.y - tA.y, tB.z - tA.z));
+      jData = RAPIER.JointData.rope(maxLen, aA, aB);
+    } else {
+      // Default: WeldConstraint (FixedJoint)
+      jData = RAPIER.JointData.fixed(
+        aA, { x: 0, y: 0, z: 0, w: 1 },
+        aB, { x: 0, y: 0, z: 0, w: 1 }
+      );
+    }
+
+    const handle = rWorld.createImpulseJoint(jData, rbA, rbB, true);
+    handle.setContactsEnabled(false);
+    if (rec.type === 'hinge' && typeof rec.motorSpeed === 'number' && Math.abs(rec.motorSpeed) > 0.001) {
+      (handle as RAPIER.RevoluteImpulseJoint).configureMotorVelocity(rec.motorSpeed, 20.0);
+    }
+    this.jointEntries.push({ record: rec, handle });
   }
 
   public setBrickAnchored(world: WorldState, idx: number, anchored: boolean): void {
@@ -333,6 +345,8 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       rb.setAngularDamping(0.18);
       rb.enableCcd(true);
       rb.wakeUp();
+      const kPos = this.kinematicBrickList.indexOf(idx);
+      if (kPos >= 0) this.kinematicBrickList.splice(kPos, 1);
       if (!this.dynamicBrickList.includes(idx)) this.dynamicBrickList.push(idx);
     }
   }
@@ -341,6 +355,50 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
     const rb = this.bodyByBrick.get(idx);
     if (!rb) return;
     rb.setTranslation({ x, y, z }, true);
+  }
+
+  public updateBrickTransform(world: WorldState, idx: number): void {
+    if (!this.rWorld) return;
+    const rb = this.bodyByBrick.get(idx);
+    if (!rb) return;
+    const qo = idx * 4;
+    const qx = world.bQuat[qo];
+    const qy = world.bQuat[qo + 1];
+    const qz = world.bQuat[qo + 2];
+    const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
+    rb.setTranslation({ x: world.bPosX[idx], y: world.bPosY[idx], z: world.bPosZ[idx] }, true);
+    rb.setRotation({ x: qx, y: qy, z: qz, w: qw }, true);
+  }
+
+  public setBrickActive(idx: number, active: boolean): void {
+    const rb = this.bodyByBrick.get(idx);
+    if (!rb) {
+      if (active && this.rWorld && this.lastWorld && idx >= 0 && idx < this.lastWorld.brickCount) {
+        this.addBrickToBackend(this.lastWorld, idx);
+      }
+      return;
+    }
+    if (rb.isEnabled() !== active) rb.setEnabled(active);
+  }
+
+  public setBrickKinematic(idx: number, isKinematic: boolean): void {
+    if (!this.rWorld) return;
+    const rb = this.bodyByBrick.get(idx);
+    if (!rb || rb.isDynamic()) return;
+    if (isKinematic) {
+      if (!rb.isKinematic()) {
+        rb.setBodyType(RAPIER.RigidBodyType.KinematicPositionBased, true);
+      }
+      if (!this.kinematicBrickList.includes(idx)) {
+        this.kinematicBrickList.push(idx);
+      }
+    } else {
+      if (rb.isKinematic()) {
+        rb.setBodyType(RAPIER.RigidBodyType.Fixed, true);
+      }
+      const pos = this.kinematicBrickList.indexOf(idx);
+      if (pos >= 0) this.kinematicBrickList.splice(pos, 1);
+    }
   }
 
   public setBrickSolid(idx: number, solid: boolean): void {
@@ -352,17 +410,37 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
     }
   }
 
+  public addJointToBackend(world: WorldState, rec: JointRecord): void {
+    if (!this.rWorld) {
+      world.physicsDirty = true;
+      return;
+    }
+    this.createJointInWorld(this.rWorld, rec);
+    this.syncedJointCount = world.joints.length;
+  }
+
   public addBrickToBackend(world: WorldState, i: number): void {
-    if (!this.rWorld || this.bodyByBrick.has(i)) return;
-    if (!world.bActive[i]) return;
+    if (!this.rWorld) {
+      if (world.bActive[i] && (world.bFlags[i] & (BF_DYNAMIC | BF_WATER | BF_SEAT))) {
+        world.physicsDirty = true;
+      } else {
+        this.syncedBrickCount = Math.max(this.syncedBrickCount, i + 1);
+      }
+      return;
+    }
+    if (this.bodyByBrick.has(i)) return;
+    if (!world.bActive[i]) {
+      this.syncedBrickCount = Math.max(this.syncedBrickCount, i + 1);
+      return;
+    }
     const flags = world.bFlags[i];
     if (flags & BF_WATER) {
       this.waterBrickList.push(i);
-      this.syncedBrickCount = world.brickCount;
+      this.syncedBrickCount = Math.max(this.syncedBrickCount, i + 1);
       return;
     }
     if (!(flags & (BF_SOLID | BF_DYNAMIC | BF_SEAT))) {
-      this.syncedBrickCount = world.brickCount;
+      this.syncedBrickCount = Math.max(this.syncedBrickCount, i + 1);
       return;
     }
     const isDynamic = (flags & BF_DYNAMIC) !== 0;
@@ -388,10 +466,13 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       rb.setLinvel({ x: world.bVelX[i], y: world.bVelY[i], z: world.bVelZ[i] }, true);
       this.dynamicBrickList.push(i);
       world.updateBrickInGrid(i);
+    } else if (isMoving) {
+      this.kinematicBrickList.push(i);
     }
     this.rWorld.createCollider(this.buildColliderDesc(world, i), rb);
     this.bodyByBrick.set(i, rb);
-    this.syncedBrickCount = world.brickCount;
+    this.prevSpeedByBrick[i] = Math.hypot(world.bVelX[i], world.bVelY[i], world.bVelZ[i]);
+    this.syncedBrickCount = Math.max(this.syncedBrickCount, i + 1);
   }
 
   public applyImpulse(brickIdx: number, ix: number, iy: number, iz: number): void {
@@ -489,22 +570,60 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
 
   public step(world: WorldState, dt: number, cb?: SimCallbacks, _isClient = false): void {
     if (!rapierReady) return;
-    if (world.physicsDirty || this.syncedBrickCount !== world.brickCount) {
+    this.lastWorld = world;
+    if (
+      world.physicsDirty ||
+      this.syncedBrickCount < 0 ||
+      world.brickCount < this.syncedBrickCount ||
+      world.joints.length < this.syncedJointCount
+    ) {
       this.syncWorld(world);
+    } else {
+      if (this.syncedBrickCount < world.brickCount) {
+        const startIdx = this.syncedBrickCount;
+        for (let i = startIdx; i < world.brickCount; i++) {
+          this.addBrickToBackend(world, i);
+          if (world.physicsDirty) break;
+        }
+        if (world.physicsDirty) {
+          this.syncWorld(world);
+        }
+      }
+      if (!world.physicsDirty && this.syncedJointCount < world.joints.length) {
+        if (!this.rWorld) {
+          this.syncWorld(world);
+        } else {
+          for (let j = this.syncedJointCount; j < world.joints.length; j++) {
+            this.createJointInWorld(this.rWorld, world.joints[j]);
+          }
+          this.syncedJointCount = world.joints.length;
+        }
+      }
     }
     if (!this.rWorld) return;
 
     this.rWorld.gravity = { x: 0, y: -world.gravity, z: 0 };
 
-    // 1. Sync kinematic moving bricks -> Rapier
-    for (const [b, rb] of this.bodyByBrick.entries()) {
+    // 1. Sync kinematic moving bricks & dynamic active flags -> Rapier (skips fixed bodies)
+    for (let i = 0; i < this.kinematicBrickList.length; i++) {
+      const b = this.kinematicBrickList[i];
+      const rb = this.bodyByBrick.get(b);
+      if (!rb) continue;
       if (!world.bActive[b]) {
         if (rb.isEnabled()) rb.setEnabled(false);
         continue;
       }
       if (!rb.isEnabled()) rb.setEnabled(true);
-      if (rb.isKinematic()) {
-        rb.setNextKinematicTranslation({ x: world.bPosX[b], y: world.bPosY[b], z: world.bPosZ[b] });
+      rb.setNextKinematicTranslation({ x: world.bPosX[b], y: world.bPosY[b], z: world.bPosZ[b] });
+    }
+    for (let i = 0; i < this.dynamicBrickList.length; i++) {
+      const b = this.dynamicBrickList[i];
+      const rb = this.bodyByBrick.get(b);
+      if (!rb) continue;
+      if (!world.bActive[b]) {
+        if (rb.isEnabled()) rb.setEnabled(false);
+      } else if (!rb.isEnabled()) {
+        rb.setEnabled(true);
       }
     }
 
@@ -668,12 +787,18 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       rd.life -= dt;
       if (rd.life <= 0) {
         for (const rb of rd.bodies) this.rWorld.removeRigidBody(rb);
+        for (let k = 0; k < rd.debrisSlots.length; k++) {
+          const dIdx = rd.debrisSlots[k];
+          world.dRagdollMask[dIdx] = 0;
+          world.dActive[dIdx] = 0;
+        }
         this.ragdolls.splice(r, 1);
         continue;
       }
       for (let k = 0; k < rd.bodies.length; k++) {
         const dIdx = rd.debrisSlots[k];
         if (!world.dActive[dIdx]) continue;
+        world.dLife[dIdx] = rd.life;
         const t = rd.bodies[k].translation();
         const q = rd.bodies[k].rotation();
         world.dPosX[dIdx] = t.x;

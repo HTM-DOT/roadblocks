@@ -4,7 +4,7 @@
 // round chime, bounce pad boing, tile crumble, proximity interact chime, and impact thud.
 
 import { schedulePatch, makeNoiseBuffer, type VoiceResources } from './audio/patchVoice';
-import type { SoundPatch } from './audio/patch';
+import { estimatePatchDuration, type SoundPatch } from './audio/patch';
 import { TOY_KIT, impactPresetForMaterial, type ToyKitId } from './audio/toyKit';
 
 export type BusName = 'sfx' | 'ui' | 'music' | 'ambient';
@@ -37,13 +37,23 @@ export class SoundEngine {
   private voiceEnd = new Float64Array(MAX_VOICES);
   private voiceStart = new Float64Array(MAX_VOICES);
   private voiceGains: (GainNode | null)[] = new Array<GainNode | null>(MAX_VOICES).fill(null);
+  private voiceSources: (AudioScheduledSourceNode[] | null)[] = new Array<AudioScheduledSourceNode[] | null>(MAX_VOICES).fill(null);
   private cooldowns = new Map<string, number>();
+  private cleanupTimers = new Set<ReturnType<typeof setTimeout>>();
 
   // 3D spatial listener state (updated each frame from active camera)
   private listenerX = 0;
   private listenerY = 0;
   private listenerZ = 0;
   private listenerYaw = 0;
+
+  private scheduleTimer(fn: () => void, ms: number): void {
+    const handle = setTimeout(() => {
+      this.cleanupTimers.delete(handle);
+      fn();
+    }, ms);
+    this.cleanupTimers.add(handle);
+  }
 
   /** Creates the shared context and bus graph on demand (does not resume it). */
   public ensureContext(): AudioContext | null {
@@ -135,17 +145,19 @@ export class SoundEngine {
       if (last !== undefined && (now - last) * 1000 < opts.cooldownMs) return 0;
     }
     const bus = this.buses[opts.bus ?? 'sfx'];
+    const estDuration = estimatePatchDuration(patch);
     const out = opts.x === undefined || opts.y === undefined || opts.z === undefined
       ? bus
-      : this.spatialOut(ctx, bus, opts.x, opts.y, opts.z, opts.maxDist ?? 115, patch.duration + 0.6);
+      : this.spatialOut(ctx, bus, opts.x, opts.y, opts.z, opts.maxDist ?? 115, estDuration + 0.6);
     if (!out) return 0;
     if (opts.key && opts.cooldownMs) this.cooldowns.set(opts.key, now);
 
     const slot = this.claimVoice(now);
-    const { end, voiceGain } = schedulePatch(ctx, out, patch, now + 0.005, { gain: opts.gain, pitchMul: opts.pitchMul }, this.res);
+    const { end, voiceGain, sources } = schedulePatch(ctx, out, patch, now + 0.005, { gain: opts.gain, pitchMul: opts.pitchMul }, this.res);
     this.voiceStart[slot] = now;
     this.voiceEnd[slot] = end;
     this.voiceGains[slot] = voiceGain;
+    this.voiceSources[slot] = sources;
     return end - now;
   }
 
@@ -154,10 +166,13 @@ export class SoundEngine {
     if (this.ctx) {
       const now = this.ctx.currentTime;
       for (let i = 0; i < MAX_VOICES; i++) {
-        const g = this.voiceGains[i];
-        if (g && this.voiceEnd[i] > now) this.fadeOut(g, now);
-        this.voiceGains[i] = null;
-        this.voiceEnd[i] = 0;
+        if ((this.voiceGains[i] || this.voiceSources[i]) && this.voiceEnd[i] > now) {
+          this.releaseVoice(i, now);
+        } else {
+          this.voiceGains[i] = null;
+          this.voiceSources[i] = null;
+          this.voiceEnd[i] = 0;
+        }
       }
     }
     this.cooldowns.clear();
@@ -167,12 +182,35 @@ export class SoundEngine {
   private claimVoice(now: number): number {
     let oldest = 0;
     for (let i = 0; i < MAX_VOICES; i++) {
-      if (this.voiceEnd[i] <= now) return i;
+      if (this.voiceEnd[i] <= now) {
+        this.voiceGains[i] = null;
+        this.voiceSources[i] = null;
+        return i;
+      }
       if (this.voiceStart[i] < this.voiceStart[oldest]) oldest = i;
     }
-    const g = this.voiceGains[oldest];
-    if (g) this.fadeOut(g, now);
+    this.releaseVoice(oldest, now);
     return oldest;
+  }
+
+  private releaseVoice(slot: number, now: number): void {
+    const g = this.voiceGains[slot];
+    const srcs = this.voiceSources[slot];
+    this.voiceGains[slot] = null;
+    this.voiceSources[slot] = null;
+    this.voiceEnd[slot] = 0;
+    if (g) this.fadeOut(g, now);
+    if (g || (srcs && srcs.length > 0)) {
+      this.scheduleTimer(() => {
+        if (srcs) {
+          for (let i = 0; i < srcs.length; i++) {
+            try { srcs[i].stop(); } catch { /* ignore */ }
+            try { srcs[i].disconnect(); } catch { /* ignore */ }
+          }
+        }
+        try { g?.disconnect(); } catch { /* ignore */ }
+      }, 20);
+    }
   }
 
   private fadeOut(g: GainNode, now: number): void {
@@ -227,6 +265,25 @@ export class SoundEngine {
   }
 
   public dispose(): void {
+    for (const handle of this.cleanupTimers) clearTimeout(handle);
+    this.cleanupTimers.clear();
+    this.voiceEnd.fill(0);
+    this.voiceStart.fill(0);
+    this.voiceGains.fill(null);
+    for (let i = 0; i < MAX_VOICES; i++) {
+      const srcs = this.voiceSources[i];
+      if (srcs) {
+        for (let j = 0; j < srcs.length; j++) {
+          try { srcs[j].stop(); } catch { /* ignore */ }
+          try { srcs[j].disconnect(); } catch { /* ignore */ }
+        }
+        this.voiceSources[i] = null;
+      }
+    }
+    this.cooldowns.clear();
+    for (const entry of this.ambientNodes.values()) {
+      try { entry.src.stop(); entry.src.disconnect(); entry.filter.disconnect(); entry.gain.disconnect(); } catch { /* ignore */ }
+    }
     this.ambientNodes.clear();
     this.desiredAmbient.clear();
     if (this.ctx) {
@@ -280,7 +337,7 @@ export class SoundEngine {
     spatialGain.connect(dest);
 
     const cleanupMs = Math.max(120, Math.ceil((durationSec + 0.08) * 1000));
-    setTimeout(() => {
+    this.scheduleTimer(() => {
       try { panner?.disconnect(); } catch { /* ignore */ }
       try { spatialGain.disconnect(); } catch { /* ignore */ }
     }, cleanupMs);
@@ -345,7 +402,7 @@ export class SoundEngine {
         entry.gain.gain.linearRampToValueAtTime(0.0001, now + fadeSec);
         const old = entry;
         this.ambientNodes.delete(kind);
-        setTimeout(() => {
+        this.scheduleTimer(() => {
           try { old.src.stop(); old.src.disconnect(); old.filter.disconnect(); old.gain.disconnect(); } catch { /* ignore */ }
         }, Math.ceil((fadeSec + 0.1) * 1000));
       }

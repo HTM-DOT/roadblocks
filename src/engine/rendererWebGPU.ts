@@ -1373,6 +1373,7 @@ export class WebGPURenderer implements IRenderer {
   private width = 1280;
   private height = 720;
   private lost = false;
+  private disposed = false;
 
   private depthTex: GPUTexture | null = null;
   private depthView: GPUTextureView | null = null;
@@ -2178,7 +2179,9 @@ export class WebGPURenderer implements IRenderer {
     return s;
   }
 
-  public dispose(): void {
+  public dispose(unconfigureCanvas = true): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.lost = true;
     this.depthTex?.destroy();
     this.msaaTex?.destroy();
@@ -2206,7 +2209,9 @@ export class WebGPURenderer implements IRenderer {
     this.querySet?.destroy();
     this.resolveBuf?.destroy();
     for (const b of this.readBufs) b.destroy();
-    this.ctx.unconfigure?.();
+    if (unconfigureCanvas) {
+      this.ctx.unconfigure?.();
+    }
     this.device.destroy?.();
   }
 }

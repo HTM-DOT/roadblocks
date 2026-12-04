@@ -94,6 +94,22 @@ const TX_EVENT_BUF = new ArrayBuffer(1024);
 const TX_EVENT_VIEW = new DataView(TX_EVENT_BUF);
 const TX_EVENT_U8 = new Uint8Array(TX_EVENT_BUF);
 
+const WELCOME_BUF_CAP = Math.max(1024, 16 + MAX_PLAYERS * (25 + AVATAR_BYTES));
+let txWelcomeBuf = new ArrayBuffer(WELCOME_BUF_CAP);
+let txWelcomeView = new DataView(txWelcomeBuf);
+let txWelcomeU8 = new Uint8Array(txWelcomeBuf);
+
+// Per-WorldState round-robin cursors for fair projectile & debris snapshot replication
+const SNAP_CURSORS = new WeakMap<WorldState, { proj: number; debris: number }>();
+function getSnapCursors(world: WorldState): { proj: number; debris: number } {
+  let c = SNAP_CURSORS.get(world);
+  if (!c) {
+    c = { proj: 0, debris: 0 };
+    SNAP_CURSORS.set(world, c);
+  }
+  return c;
+}
+
 const TX_TAG_OP_BUF = new ArrayBuffer(4096);
 const TX_TAG_OP_VIEW = new DataView(TX_TAG_OP_BUF);
 const TX_TAG_OP_U8 = new Uint8Array(TX_TAG_OP_BUF);
@@ -217,9 +233,14 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
   }
 
   // Active projectiles (up to MAX_SNAP_PROJ, 21 bytes each: id + type + owner + pos + vel)
+  const cursors = getSnapCursors(world);
   const projCountOffset = o++;
   let prCount = 0;
-  for (let i = 0; i < MAX_PROJECTILES && prCount < MAX_SNAP_PROJ && o + 21 <= TX_SNAP_BUF.byteLength; i++) {
+  const projStart = cursors.proj % MAX_PROJECTILES;
+  let projNext = projStart;
+  for (let step = 0; step < MAX_PROJECTILES && prCount < MAX_SNAP_PROJ && o + 21 <= TX_SNAP_BUF.byteLength; step++) {
+    const i = (projStart + step) % MAX_PROJECTILES;
+    projNext = (i + 1) % MAX_PROJECTILES;
     if (!world.prActive[i]) continue;
     v.setUint8(o++, i);
     v.setUint8(o++, world.prType[i]);
@@ -232,12 +253,17 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
     v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.prVelZ[i] * 32))), true); o += 2;
     prCount++;
   }
+  cursors.proj = projNext;
   v.setUint8(projCountOffset, prCount);
 
   // Active debris (up to MAX_SNAP_DEBRIS, 22 bytes each: id + pos + half + rgb + smallest-three quat)
   const debCountOffset = o++;
   let dCount = 0;
-  for (let i = 0; i < MAX_DEBRIS && dCount < MAX_SNAP_DEBRIS && o + 22 <= TX_SNAP_BUF.byteLength; i++) {
+  const debStart = cursors.debris % MAX_DEBRIS;
+  let debNext = debStart;
+  for (let step = 0; step < MAX_DEBRIS && dCount < MAX_SNAP_DEBRIS && o + 22 <= TX_SNAP_BUF.byteLength; step++) {
+    const i = (debStart + step) % MAX_DEBRIS;
+    debNext = (i + 1) % MAX_DEBRIS;
     if (!world.dActive[i]) continue;
     v.setUint8(o++, i & 255);
     v.setUint8(o++, (i >>> 8) & 3);
@@ -256,6 +282,7 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
     o = packSmallestThreeQuat(v, o, qx, qy, qz, qw);
     dCount++;
   }
+  cursors.debris = debNext;
   v.setUint8(debCountOffset, dCount);
 
   // Scalable changed/destroyed brick delta sync (uint32 flags + RGBA visual + int16*32 position, 17 bytes each)
@@ -533,26 +560,39 @@ export function encodeWelcomePacket(
   disasterMapId = 0,
   roundId = 0
 ): Uint8Array<ArrayBuffer> {
-  let o = 0;
-  TX_EVENT_VIEW.setUint8(o++, PKT_WELCOME);
-  TX_EVENT_VIEW.setUint8(o++, assignedSlot);
-  TX_EVENT_VIEW.setUint8(o++, mode);
-  TX_EVENT_VIEW.setUint8(o++, disaster);
-  TX_EVENT_VIEW.setUint8(o++, disasterMapId);
-  TX_EVENT_VIEW.setUint8(o++, roundId & 0xff);
+  const hasAvatars = Boolean(avatars && avatars.length >= MAX_PLAYERS * AVATAR_BYTES);
+  const encodedNames: Uint8Array[] = new Array(MAX_PLAYERS);
+  let needed = 6 + (hasAvatars ? 1 + MAX_PLAYERS * AVATAR_BYTES : 0);
   for (let i = 0; i < MAX_PLAYERS; i++) {
     const rawNb = TEXT_ENC.encode(names[i] || `P${i + 1}`);
     const nb = rawNb.length > 24 ? rawNb.subarray(0, 24) : rawNb;
-    TX_EVENT_VIEW.setUint8(o++, nb.length);
-    TX_EVENT_U8.set(nb, o);
+    encodedNames[i] = nb;
+    needed += 1 + nb.length;
+  }
+  if (needed > txWelcomeBuf.byteLength) {
+    txWelcomeBuf = new ArrayBuffer(needed);
+    txWelcomeView = new DataView(txWelcomeBuf);
+    txWelcomeU8 = new Uint8Array(txWelcomeBuf);
+  }
+  let o = 0;
+  txWelcomeView.setUint8(o++, PKT_WELCOME);
+  txWelcomeView.setUint8(o++, assignedSlot);
+  txWelcomeView.setUint8(o++, mode);
+  txWelcomeView.setUint8(o++, disaster);
+  txWelcomeView.setUint8(o++, disasterMapId);
+  txWelcomeView.setUint8(o++, roundId & 0xff);
+  for (let i = 0; i < MAX_PLAYERS; i++) {
+    const nb = encodedNames[i];
+    txWelcomeView.setUint8(o++, nb.length);
+    txWelcomeU8.set(nb, o);
     o += nb.length;
   }
-  if (avatars && avatars.length >= MAX_PLAYERS * AVATAR_BYTES) {
-    TX_EVENT_VIEW.setUint8(o++, 1);
-    TX_EVENT_U8.set(avatars.subarray(0, MAX_PLAYERS * AVATAR_BYTES), o);
+  if (hasAvatars && avatars) {
+    txWelcomeView.setUint8(o++, 1);
+    txWelcomeU8.set(avatars.subarray(0, MAX_PLAYERS * AVATAR_BYTES), o);
     o += MAX_PLAYERS * AVATAR_BYTES;
   }
-  return TX_EVENT_U8.subarray(0, o);
+  return txWelcomeU8.subarray(0, o);
 }
 
 export function encodeRoundPacket(
@@ -996,6 +1036,44 @@ export class DynamicBodyInterpolator {
   private savedSeatX = 0;
   private savedSeatY = 0;
   private savedSeatZ = 0;
+  private lastRenderMs = 0;
+
+  private evictSlot(slot: number): void {
+    const evictedIdx = this.brickIdx[slot];
+    this.lookup[evictedIdx] = -1;
+    const last = --this.count;
+    if (slot === last) return;
+    const movedIdx = this.brickIdx[last];
+    this.brickIdx[slot] = movedIdx;
+    this.lookup[movedIdx] = slot;
+    this.tPrev[slot] = this.tPrev[last];
+    this.tCurr[slot] = this.tCurr[last];
+    this.spanMs[slot] = this.spanMs[last];
+    this.savedValid[slot] = this.savedValid[last];
+    const sp3 = slot * 3, lp3 = last * 3;
+    this.prevPos[sp3] = this.prevPos[lp3];
+    this.prevPos[sp3 + 1] = this.prevPos[lp3 + 1];
+    this.prevPos[sp3 + 2] = this.prevPos[lp3 + 2];
+    this.currPos[sp3] = this.currPos[lp3];
+    this.currPos[sp3 + 1] = this.currPos[lp3 + 1];
+    this.currPos[sp3 + 2] = this.currPos[lp3 + 2];
+    this.savedPos[sp3] = this.savedPos[lp3];
+    this.savedPos[sp3 + 1] = this.savedPos[lp3 + 1];
+    this.savedPos[sp3 + 2] = this.savedPos[lp3 + 2];
+    const sq4 = slot * 4, lq4 = last * 4;
+    this.prevQuat[sq4] = this.prevQuat[lq4];
+    this.prevQuat[sq4 + 1] = this.prevQuat[lq4 + 1];
+    this.prevQuat[sq4 + 2] = this.prevQuat[lq4 + 2];
+    this.prevQuat[sq4 + 3] = this.prevQuat[lq4 + 3];
+    this.currQuat[sq4] = this.currQuat[lq4];
+    this.currQuat[sq4 + 1] = this.currQuat[lq4 + 1];
+    this.currQuat[sq4 + 2] = this.currQuat[lq4 + 2];
+    this.currQuat[sq4 + 3] = this.currQuat[lq4 + 3];
+    this.savedQuat[sq4] = this.savedQuat[lq4];
+    this.savedQuat[sq4 + 1] = this.savedQuat[lq4 + 1];
+    this.savedQuat[sq4 + 2] = this.savedQuat[lq4 + 2];
+    this.savedQuat[sq4 + 3] = this.savedQuat[lq4 + 3];
+  }
 
   public clear(): void {
     for (let k = 0; k < this.count; k++) {
@@ -1015,8 +1093,21 @@ export class DynamicBodyInterpolator {
     if (idx < 0 || idx >= MAX_BRICKS) return;
     let slot = this.lookup[idx];
     if (slot < 0) {
-      if (this.count >= MAX_INTERP_DYN) return;
-      slot = this.count++;
+      if (this.count >= MAX_INTERP_DYN) {
+        // Evict stalest entry (oldest tCurr) so the 256-slot table never saturates permanently
+        let victim = 0;
+        let oldest = this.tCurr[0];
+        for (let k = 1; k < this.count; k++) {
+          if (this.tCurr[k] < oldest) {
+            oldest = this.tCurr[k];
+            victim = k;
+          }
+        }
+        this.lookup[this.brickIdx[victim]] = -1;
+        slot = victim;
+      } else {
+        slot = this.count++;
+      }
       this.lookup[idx] = slot;
       this.brickIdx[slot] = idx;
       const p3 = slot * 3;
@@ -1083,6 +1174,7 @@ export class DynamicBodyInterpolator {
   }
 
   public applyForRender(nowMs: number, world: WorldState, localSlot = -1): boolean {
+    this.lastRenderMs = nowMs;
     if (this.count === 0) return false;
     this.applied = true;
     this.seatedSlot = -1;
@@ -1193,6 +1285,13 @@ export class DynamicBodyInterpolator {
       world.pPosY[this.seatedSlot] = this.savedSeatY;
       world.pPosZ[this.seatedSlot] = this.savedSeatZ;
       this.seatedSlot = -1;
+    }
+    // Evict inactive/destroyed or stale (>2s without snapshot update) bodies
+    for (let k = this.count - 1; k >= 0; k--) {
+      const idx = this.brickIdx[k];
+      if (idx >= world.brickCount || !world.bActive[idx] || (this.lastRenderMs > 0 && this.lastRenderMs - this.tCurr[k] > 2000)) {
+        this.evictSlot(k);
+      }
     }
   }
 }
@@ -2047,6 +2146,8 @@ export interface ReplayBuffer {
   predPitch: Float32Array;
   predButtons: Uint8Array;
   predPrevButtons: Uint8Array;
+  predCoyote?: Float32Array;
+  predJumpBuf?: Float32Array;
 }
 
 /**
@@ -2091,6 +2192,30 @@ export function reconcileLocalPlayerWithReplay(
       renderErrOut[2] = 0;
       return true;
     }
+    if (ackSeq > 0 && err > 0.5) {
+      const oldX = world.pPosX[s];
+      const oldY = world.pPosY[s];
+      const oldZ = world.pPosZ[s];
+      const blend = err > 4.0 ? 1.0 : 0.35;
+      world.pPosX[s] = oldX + (srvPx - oldX) * blend;
+      world.pPosY[s] = oldY + (srvPy - oldY) * blend;
+      world.pPosZ[s] = oldZ + (srvPz - oldZ) * blend;
+      world.pVelX[s] += (srvVx - world.pVelX[s]) * blend;
+      world.pVelY[s] += (srvVy - world.pVelY[s]) * blend;
+      world.pVelZ[s] += (srvVz - world.pVelZ[s]) * blend;
+      if (blend >= 0.5) world.pGrounded[s] = srvGrounded;
+      renderErrOut[0] += oldX - world.pPosX[s];
+      renderErrOut[1] += oldY - world.pPosY[s];
+      renderErrOut[2] += oldZ - world.pPosZ[s];
+      const mag = Math.hypot(renderErrOut[0], renderErrOut[1], renderErrOut[2]);
+      if (mag > 6.0) {
+        const scale = 6.0 / mag;
+        renderErrOut[0] *= scale;
+        renderErrOut[1] *= scale;
+        renderErrOut[2] *= scale;
+      }
+      return false;
+    }
     return false;
   }
 
@@ -2117,9 +2242,11 @@ export function reconcileLocalPlayerWithReplay(
   world.pVelX[s] = srvVx;
   world.pVelY[s] = srvVy;
   world.pVelZ[s] = srvVz;
+  const prevCoyote = world.pCoyote[s];
+  const prevJumpBuf = world.pJumpBuf[s];
   world.pGrounded[s] = srvGrounded;
-  world.pCoyote[s] = srvGrounded ? 0.11 : 0;
-  world.pJumpBuf[s] = 0;
+  world.pCoyote[s] = srvGrounded ? 0.11 : (buf.predCoyote ? Math.max(0, Math.min(0.11, buf.predCoyote[hi])) : Math.max(0, Math.min(0.11, prevCoyote)));
+  world.pJumpBuf[s] = buf.predJumpBuf ? Math.max(0, Math.min(0.15, buf.predJumpBuf[hi])) : Math.max(0, Math.min(0.15, prevJumpBuf));
   buf.predX[hi] = srvPx;
   buf.predY[hi] = srvPy;
   buf.predZ[hi] = srvPz;
@@ -2234,6 +2361,8 @@ export class NetworkManager {
   private readonly predPitch = new Float32Array(64);
   private readonly predButtons = new Uint8Array(64);
   private readonly predPrevButtons = new Uint8Array(64);
+  private readonly predCoyote = new Float32Array(64);
+  private readonly predJumpBuf = new Float32Array(64);
   private readonly replayBuf: ReplayBuffer = {
     predSeq: this.predSeq,
     predX: this.predX,
@@ -2245,6 +2374,8 @@ export class NetworkManager {
     predPitch: this.predPitch,
     predButtons: this.predButtons,
     predPrevButtons: this.predPrevButtons,
+    predCoyote: this.predCoyote,
+    predJumpBuf: this.predJumpBuf,
   };
   private readonly srvLocalStateScratch = new Float32Array(7);
   private readonly appliedCorrScratch: [number, number, number] = [0, 0, 0];
@@ -3005,19 +3136,26 @@ export class NetworkManager {
       }
     } else if (kind === PKT_LEAVE) {
       this.removePeer(peerId);
-    } else if (kind === PKT_INPUT) {
+    } else if (kind === PKT_INPUT && u8.length >= 24) {
       const peer = this.peers.find((p) => p.id === peerId);
       if (!peer) return;
       peer.lastSeenMs = performance.now();
       const inp = decodeInputPacket(view);
       peer.lastSeq = inp.seq;
       const s = peer.slot;
-      this.world.inMoveX[s] = inp.moveX;
-      this.world.inMoveZ[s] = inp.moveZ;
-      this.world.inYaw[s] = inp.yaw;
-      this.world.inPitch[s] = inp.pitch;
-      this.world.inButtons[s] = inp.buttons;
-      this.world.pToolSlot[s] = inp.toolSlot;
+      let mx = Number.isFinite(inp.moveX) ? Math.max(-1, Math.min(1, inp.moveX)) : 0;
+      let mz = Number.isFinite(inp.moveZ) ? Math.max(-1, Math.min(1, inp.moveZ)) : 0;
+      const mag = Math.hypot(mx, mz);
+      if (mag > 1.001) {
+        mx /= mag;
+        mz /= mag;
+      }
+      this.world.inMoveX[s] = mx;
+      this.world.inMoveZ[s] = mz;
+      this.world.inYaw[s] = Number.isFinite(inp.yaw) ? inp.yaw : this.world.inYaw[s];
+      this.world.inPitch[s] = Number.isFinite(inp.pitch) ? Math.max(-1.55, Math.min(1.55, inp.pitch)) : this.world.inPitch[s];
+      this.world.inButtons[s] = inp.buttons & 0xff;
+      this.world.pToolSlot[s] = Math.max(0, Math.min(15, inp.toolSlot | 0));
     } else if (kind === PKT_CHAT) {
       const peer = this.peers.find((p) => p.id === peerId);
       const slot = peer ? peer.slot : view.getUint8(1);
@@ -3346,6 +3484,8 @@ export class NetworkManager {
         this.predPitch[hi] = this.world.inPitch[s];
         this.predButtons[hi] = btns;
         this.predPrevButtons[hi] = this.lastSentButtons;
+        this.predCoyote[hi] = this.world.pCoyote[s];
+        this.predJumpBuf[hi] = this.world.pJumpBuf[s];
         this.lastSentButtons = btns;
         const pkt = encodeInputPacket(
           seq,

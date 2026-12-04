@@ -26,6 +26,10 @@ import {
   encodeGuiSnapshotPackets,
   encodeGuiClickPacket,
   decodeGuiClickPacket,
+  DynamicBodyInterpolator,
+  NetworkManager,
+  reconcileLocalPlayerWithReplay,
+  type ReplayBuffer,
 } from './netcode';
 import {
   WorldState,
@@ -578,4 +582,162 @@ test('gui click round-trips and validates name and item id', () => {
   assert.equal(decodeGuiClickPacket(Uint8Array.of(PKT_GUI_CLICK)), null);
   assert.equal(decodeGuiClickPacket(Uint8Array.of(PKT_GUI_CLICK, 5, 0, 65)), null, 'declared length past end');
   assert.equal(decodeGuiClickPacket(Uint8Array.of(PKT_GUI_OP, 1, 0, 65)), null, 'wrong kind byte');
+});
+
+test('Track C #5: round-robin projectile and debris snapshot cursors replicate >24 projectiles and >48 debris across ticks', () => {
+  const host = new WorldState();
+  host.resetPools();
+  host.pConnected[0] = 1;
+  host.pAlive[0] = 1;
+
+  for (let i = 0; i < 36; i++) {
+    host.prActive[i] = 1;
+    host.prType[i] = PROJ_ROCKET;
+    host.prOwner[i] = 0;
+    host.prPosX[i] = i + 1;
+    host.prPosY[i] = 5;
+    host.prPosZ[i] = 0;
+  }
+  for (let i = 0; i < 72; i++) {
+    host.dActive[i] = 1;
+    host.dPosX[i] = i + 1;
+    host.dPosY[i] = 4;
+    host.dPosZ[i] = 0;
+    host.dHalfX[i] = 0.5;
+    host.dHalfY[i] = 0.5;
+    host.dHalfZ[i] = 0.5;
+    host.dQuat[i * 4 + 3] = 1;
+  }
+
+  const seenProj = new Set<number>();
+  const seenDeb = new Set<number>();
+  for (let tick = 1; tick <= 2; tick++) {
+    const snap = new Uint8Array(encodeSnapshotPacket(host, tick));
+    const client = new WorldState();
+    client.resetPools();
+    applySnapshotPacket(new DataView(snap.buffer, snap.byteOffset, snap.byteLength), client, 1);
+    for (let i = 0; i < 36; i++) if (client.prActive[i]) seenProj.add(i);
+    for (let i = 0; i < 72; i++) if (client.dActive[i]) seenDeb.add(i);
+  }
+  assert.equal(seenProj.size, 36, `Expected all 36 active projectiles across 2 ticks, got ${seenProj.size}`);
+  assert.equal(seenDeb.size, 72, `Expected all 72 active debris across 2 ticks, got ${seenDeb.size}`);
+});
+
+test('Track C #23: DynamicBodyInterpolator evicts stale/inactive bodies after 256+ distinct dynamic bricks', () => {
+  const world = new WorldState();
+  world.resetPools();
+  for (let i = 0; i < 300; i++) {
+    world.addBrick(i * 2, 2, 0, 1, 1, 1, 1, 0.5, 0.2, 0, BF_SOLID | BF_DYNAMIC);
+  }
+  const interp = new DynamicBodyInterpolator();
+  for (let i = 0; i < 300; i++) {
+    interp.pushDynamicBody(i, 1000 + i * 10, i * 2, 2, 0, 0, 0, 0, 1);
+  }
+  assert.ok(interp.count <= 256, `count must stay <= 256 (got ${interp.count})`);
+  // Brick 299 must NOT be dropped due to saturation; pushing a second sample should interpolate it
+  const t2 = 1000 + 299 * 10 + 40;
+  interp.pushDynamicBody(299, t2, 299 * 2 + 10, 2, 0, 0, 0, 0, 1);
+  world.bPosX[299] = 299 * 2 + 10;
+  interp.applyForRender(t2 + 20, world);
+  assert.ok(
+    world.bPosX[299] > 299 * 2 + 1 && world.bPosX[299] < 299 * 2 + 9,
+    `Brick 299 must be actively interpolated after eviction (got x=${world.bPosX[299]})`
+  );
+  interp.restoreAfterRender(world);
+
+  // Deactivating a brick must allow restoreAfterRender to evict it
+  const beforeCount = interp.count;
+  world.bActive[299] = 0;
+  interp.applyForRender(t2 + 50, world);
+  interp.restoreAfterRender(world);
+  assert.ok(interp.count < beforeCount, 'Inactive dynamic brick must be evicted on restoreAfterRender');
+});
+
+test('Track C #20: P2P handleHostPacket sanitizes NaN/Infinity and clamps movement vector to unit disk', () => {
+  const world = new WorldState();
+  world.resetPools();
+  const net = new NetworkManager(world, {
+    onChat: () => {},
+    onRoundSync: () => {},
+    onStatusChange: () => {},
+    onPeerCountChange: () => {},
+  });
+  (net as unknown as { peers: Array<{ id: string; slot: number; lastSeq: number; lastSeenMs: number }> }).peers.push({
+    id: 'peer-evil',
+    slot: 1,
+    lastSeq: 0,
+    lastSeenMs: 0,
+  });
+  world.inYaw[1] = 0.5;
+  world.inPitch[1] = 0.1;
+
+  const evil = new Uint8Array(encodeInputPacket(1, Number.NaN, 999, Number.POSITIVE_INFINITY, 99, 0, 99));
+  (net as unknown as { handleHostPacket: (id: string, u8: Uint8Array, reply: (d: Uint8Array) => void) => void }).handleHostPacket(
+    'peer-evil',
+    evil,
+    () => {}
+  );
+  assert.ok(Number.isFinite(world.inMoveX[1]), 'inMoveX must be finite');
+  assert.ok(Number.isFinite(world.inMoveZ[1]), 'inMoveZ must be finite');
+  assert.ok(Math.hypot(world.inMoveX[1], world.inMoveZ[1]) <= 1.001, 'Movement must be clamped to unit disk');
+  assert.ok(Number.isFinite(world.inYaw[1]), 'inYaw must reject Infinity/NaN');
+  assert.ok(Math.abs(world.inPitch[1]) <= 1.56, 'inPitch must be clamped');
+  assert.ok(world.pToolSlot[1] <= 15, 'pToolSlot must be clamped');
+});
+
+test('Track C #22: replay reconciliation corrects missed ackSeq >0.5 studs and preserves coyote/jumpBuf', () => {
+  const world = new WorldState();
+  world.resetPools();
+  world.addBrick(0, -1, 0, 120, 2, 120, 0.5, 0.5, 0.5, 0, BF_SOLID);
+  world.rebuildSpatialGrid();
+  world.pConnected[0] = 1;
+  world.pAlive[0] = 1;
+  world.pPosX[0] = 0; world.pPosY[0] = 2; world.pPosZ[0] = 0;
+
+  const buf: ReplayBuffer = {
+    predSeq: new Uint32Array(64),
+    predX: new Float32Array(64),
+    predY: new Float32Array(64),
+    predZ: new Float32Array(64),
+    predMoveX: new Float32Array(64),
+    predMoveZ: new Float32Array(64),
+    predYaw: new Float32Array(64),
+    predPitch: new Float32Array(64),
+    predButtons: new Uint8Array(64),
+    predPrevButtons: new Uint8Array(64),
+  };
+
+  // Missed ackSeq (predSeq[hi] !== ackSeq) with 3.0 stud error must NOT be silently ignored
+  const renderErr: [number, number, number] = [0, 0, 0];
+  reconcileLocalPlayerWithReplay(
+    world,
+    0,
+    99,
+    100,
+    new Float32Array([3.0, 2.0, 0, 0, 0, 0, 1]),
+    buf,
+    renderErr
+  );
+  assert.ok(world.pPosX[0] > 0.5, `Expected position to move toward server (got ${world.pPosX[0]})`);
+  assert.ok(Math.abs(renderErr[0]) > 0.1, 'Smooth correction must record visual renderErr offset');
+
+  // Matching ackSeq replay must preserve pCoyote and pJumpBuf when airborne
+  const ack = 10;
+  const hi = ack & 63;
+  buf.predSeq[hi] = ack;
+  buf.predX[hi] = 0; buf.predY[hi] = 5; buf.predZ[hi] = 0;
+  world.pPosX[0] = 0; world.pPosY[0] = 5; world.pPosZ[0] = 0;
+  world.pCoyote[0] = 0.09;
+  world.pJumpBuf[0] = 0.08;
+  reconcileLocalPlayerWithReplay(
+    world,
+    0,
+    ack,
+    ack,
+    new Float32Array([1.0, 5.0, 0, 0, 0, 0, 0]),
+    buf,
+    [0, 0, 0]
+  );
+  assert.ok(world.pCoyote[0] > 0.05, `pCoyote must be preserved across replay (got ${world.pCoyote[0]})`);
+  assert.ok(world.pJumpBuf[0] > 0.05, `pJumpBuf must be preserved across replay (got ${world.pJumpBuf[0]})`);
 });

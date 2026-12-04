@@ -672,17 +672,27 @@ export class BloxGameEngine {
     const params = new URLSearchParams(window.location.search);
     const req = params.get('renderer');
     const pref: RendererPreference = req === 'webgpu' || req === 'webgl2' ? req : 'auto';
-    this.renderer = await GraphicsLayer.create(this.canvas, pref, (nextCanvas) => {
+    const createdRenderer = await GraphicsLayer.create(this.canvas, pref, (nextCanvas) => {
+      if (this.disposed) return;
       this.canvas.removeEventListener('mousedown', this.onMouseDown);
       this.canvas.removeEventListener('wheel', this.onWheel);
       this.canvas.removeEventListener('contextmenu', this.onContextMenu);
+      this.resizeObserver?.disconnect();
       this.canvas = nextCanvas;
+      this.resizeObserver?.observe(nextCanvas);
+      this.canvasRectDirty = true;
+      this.refreshCanvasRect();
       this.canvas.addEventListener('mousedown', this.onMouseDown);
       this.canvas.addEventListener('wheel', this.onWheel, { passive: false });
       this.canvas.addEventListener('contextmenu', this.onContextMenu);
       this.opts.onCanvasReplaced?.(nextCanvas);
       this.resizeCanvas();
     });
+    if (this.disposed) {
+      createdRenderer?.dispose();
+      return;
+    }
+    this.renderer = createdRenderer;
     this.resizeCanvas();
 
     const perfMem = (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory;
@@ -1779,6 +1789,8 @@ export class BloxGameEngine {
     this.updateCamera(dt);
 
     const firstPerson = this.phase === 'playing' && !this.fixedCamActive && this.camDist < 1.2;
+    const hasShadowPass = this.renderer?.backend === 'WebGPU';
+    const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
     this.batches.buildFromWorld(
       this.world,
       firstPerson ? this.net.localSlot : -1,
@@ -1786,7 +1798,8 @@ export class BloxGameEngine {
       this.camPosX,
       this.camPosY,
       this.camPosZ,
-      this.lightViewProjMat
+      hasShadowPass ? this.lightViewProjMat : undefined,
+      z01
     );
 
     // Smoothly interpolate dynamic sky/fog/lighting atmosphere toward active preset

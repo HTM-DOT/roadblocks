@@ -1359,15 +1359,31 @@ export class WebGL2FallbackRenderer implements IRenderer {
     const vs = gl.createShader(gl.VERTEX_SHADER)!;
     gl.shaderSource(vs, vsSrc);
     gl.compileShader(vs);
+    if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(vs) || 'unknown error';
+      gl.deleteShader(vs);
+      throw new Error(`[Roadblocks WebGL2] Vertex shader compile failed: ${log}`);
+    }
     const fs = gl.createShader(gl.FRAGMENT_SHADER)!;
     gl.shaderSource(fs, fsSrc);
     gl.compileShader(fs);
+    if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(fs) || 'unknown error';
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
+      throw new Error(`[Roadblocks WebGL2] Fragment shader compile failed: ${log}`);
+    }
     const p = gl.createProgram()!;
     gl.attachShader(p, vs);
     gl.attachShader(p, fs);
     gl.linkProgram(p);
     gl.deleteShader(vs);
     gl.deleteShader(fs);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+      const log = gl.getProgramInfoLog(p) || 'unknown error';
+      gl.deleteProgram(p);
+      throw new Error(`[Roadblocks WebGL2] Shader program link failed: ${log}`);
+    }
     return p;
   }
 
