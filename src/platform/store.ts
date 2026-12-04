@@ -71,6 +71,8 @@ export interface OfflineProfile {
     qualityScale: number;
     volume: number;
     shiftLock: boolean;
+    /** Camera look multiplier (1 = default). Optional so saved profiles without it still load. */
+    mouseSensitivity?: number;
     showPerfHud: boolean;
     lanSignalUrl: string;
     touchControls?: boolean;

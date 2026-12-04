@@ -215,6 +215,7 @@ export class InPageGameClient implements HudBridge {
       qualityScale: prof.settings.qualityScale,
       volume: prof.settings.volume,
       shiftLock: prof.settings.shiftLock,
+      mouseSensitivity: prof.settings.mouseSensitivity ?? 1,
       onPortalPrompt: (targetMode) => {
         const target = PLACE_BY_MODE[targetMode];
         if (!target || target.id === this.currentPlaceId) return;
@@ -850,6 +851,13 @@ export class InPageGameClient implements HudBridge {
             <label class="font-bold text-rb-text">Audio Volume</label>
             <input id="set-vol" type="range" min="0" max="1" step="0.05" value="${s.volume}" class="w-36 accent-[#5bb6ff]" />
           </div>
+          <div class="flex items-center justify-between">
+            <label class="font-bold text-rb-text">Mouse Sensitivity</label>
+            <div class="flex items-center gap-2">
+              <input id="set-sens" type="range" min="0.25" max="3" step="0.05" value="${s.mouseSensitivity ?? 1}" class="w-36 accent-[#5bb6ff]" />
+              <span id="set-sens-val" class="font-bold tabular-nums w-10 text-right">${(s.mouseSensitivity ?? 1).toFixed(2)}x</span>
+            </div>
+          </div>
           <label class="flex items-center justify-between cursor-pointer">
             <span class="font-bold text-rb-text">Shift-Lock Mode</span>
             <input id="set-shift" type="checkbox" ${this.engine.shiftLock ? 'checked' : ''} class="w-4 h-4 accent-[#5bb6ff]" />
@@ -874,6 +882,13 @@ export class InPageGameClient implements HudBridge {
         store.updateSettings({ volume: val });
         this.engine.sound.setVolume(val);
         this.audioBtn.textContent = this.engine.sound.isMuted() ? 'SFX Off' : 'SFX On';
+      });
+      this.menuBodyEl.querySelector('#set-sens')?.addEventListener('input', (e) => {
+        const val = Number((e.target as HTMLInputElement).value);
+        store.updateSettings({ mouseSensitivity: val });
+        this.engine.mouseSensitivity = val;
+        const label = this.menuBodyEl.querySelector('#set-sens-val');
+        if (label) label.textContent = `${val.toFixed(2)}x`;
       });
       this.menuBodyEl.querySelector('#set-shift')?.addEventListener('change', (e) => {
         const checked = (e.target as HTMLInputElement).checked;

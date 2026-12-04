@@ -106,6 +106,7 @@ export interface EngineOptions {
   qualityScale?: number;
   volume?: number;
   shiftLock?: boolean;
+  mouseSensitivity?: number;
   /** Studio playtest only: local in-memory DataStore + ev_world_loaded. Online clients never set this. */
   playtestDataStore?: boolean;
   onPortalPrompt?: (targetMode: number) => void;
@@ -193,6 +194,8 @@ export class BloxGameEngine {
 
   public phase: AppPhase = 'title';
   public shiftLock = false;
+  /** Camera look multiplier from Settings (1 = default). */
+  public mouseSensitivity = 1;
   public aiming = false;
   private aimToggled = false;
   public aimOverEnemy = false;
@@ -297,6 +300,7 @@ export class BloxGameEngine {
     if (opts.localAvatar) this.localAvatar = sanitizeAvatar(opts.localAvatar);
     if (typeof opts.qualityScale === 'number') this.qualityScale = clamp(opts.qualityScale, 0.5, 2.0);
     if (typeof opts.shiftLock === 'boolean') this.shiftLock = opts.shiftLock;
+    if (typeof opts.mouseSensitivity === 'number') this.mouseSensitivity = clamp(opts.mouseSensitivity, 0.1, 5);
     if (typeof opts.volume === 'number') {
       this.sound.setVolume(opts.volume);
     }
@@ -719,8 +723,8 @@ export class BloxGameEngine {
   public applyCameraDelta(dx: number, dy: number): void {
     if (this.phase !== 'playing') return;
     this.sound.unlock();
-    this.camYaw -= dx * 0.0065;
-    this.camPitch = clamp(this.camPitch + dy * 0.0052, -1.15, 1.25);
+    this.camYaw -= dx * 0.0065 * this.mouseSensitivity;
+    this.camPitch = clamp(this.camPitch + dy * 0.0052 * this.mouseSensitivity, -1.15, 1.25);
   }
 
   public triggerResetCharacter(): void {
@@ -890,7 +894,7 @@ export class BloxGameEngine {
       const dy = locked ? e.movementY : e.clientY - this.lastPointerY;
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
-      const sens = this.aiming ? 0.62 : 1.0;
+      const sens = (this.aiming ? 0.62 : 1.0) * this.mouseSensitivity;
       this.camYaw -= dx * 0.0055 * sens;
       this.camPitch = clamp(this.camPitch + dy * 0.0045 * sens, -1.15, 1.25);
     }
