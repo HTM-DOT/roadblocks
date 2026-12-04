@@ -145,10 +145,12 @@ const C_CERAMIC: RGB = [0.93, 0.95, 0.98];
 const C_CERAMIC_D: RGB = [0.78, 0.82, 0.88];
 const C_VISOR_SAPPHIRE: RGB = [0.10, 0.14, 0.24];
 const C_PLASMA_CYAN: RGB = [0.18, 0.94, 1.0];
+const C_EMERALD_D: RGB = [0.07, 0.46, 0.22];
+const C_VIOLET_L: RGB = [0.56, 0.28, 0.84];
 const BEANIE_COLORS: readonly RGB[] = [C_RED, [0.12, 0.48, 0.86], C_ORANGE, [0.26, 0.72, 0.30]];
 
 /** Approximate top (head-local y, head top = 0.59) of each hat id, used to frame catalog portraits. */
-export const HAT_TOP: readonly number[] = [0, 0.91, 0.98, 1.48, 0.30, 1.36, 1.48, 1.62, 2.17, 1.66, 1.64, 1.19, 1.12, 0.71, 0.34, 1.75, 1.62, 1.52, 1.18, 1.16, 1.12, 1.04, 1.16];
+export const HAT_TOP: readonly number[] = [0, 0.91, 0.98, 1.48, 0.30, 1.36, 1.48, 1.62, 2.17, 1.66, 1.64, 1.19, 1.12, 0.71, 0.34, 1.75, 1.62, 1.52, 1.18, 1.16, 1.12, 1.04, 1.16, 1.38, 0.86, 1.28];
 
 export class RenderBatches {
   public readonly brickOpaque = new Float32Array(MAX_BRICK_INST * INSTANCE_FLOATS);
@@ -1088,6 +1090,58 @@ export class RenderBatches {
         const ox = Math.cos(a) * 0.69, oz = Math.sin(a) * 0.69;
         Q(E, ox, hy, oz, 0.18, 0.18, 0.18, C_STEEL);
         Q(E, ox, hy, oz, 0.11, 0.11, 0.20, C_PLASMA_CYAN, MAT_NEON, 0, 0, a);
+      }
+    } else if (hatId === 23) {
+      // Paladin Plume Helm: polished steel greathelm (y >= -0.58), deeply anchored T-visor (zero lateral air gap & zero z-fighting),
+      // gold brow/collar/crest mount, and 4 descending crimson plume ellipsoids (top <= 1.36 <= 1.38).
+      Q(C, 0, 0.04, 0, 1.36, 1.24, 1.38, C_STEEL);
+      Q(E, 0, 0.62, 0, 1.34, 0.52, 1.36, C_STEEL_L);
+      Q(C, 0, -0.51, 0, 1.42, 0.14, 1.44, C_GOLD);
+      P(0, 0.06, 0.59, 0.86, 0.78, 0.28, C_STEEL_L);
+      P(0, 0.44, 0.61, 0.94, 0.10, 0.30, C_GOLD);
+      P(0, 0.16, 0.74, 0.72, 0.14, 0.06, C_OBSIDIAN);
+      P(0, -0.115, 0.74, 0.14, 0.41, 0.06, C_OBSIDIAN);
+      for (const s of [-1, 1]) {
+        P(s * 0.24, -0.06, 0.735, 0.14, 0.045, 0.03, C_OBSIDIAN);
+        P(s * 0.24, -0.20, 0.735, 0.14, 0.045, 0.03, C_OBSIDIAN);
+      }
+      P(0, 0.92, -0.02, 0.18, 0.18, 0.72, C_GOLD);
+      Q(E, 0, 1.14, 0.14, 0.24, 0.28, 0.46, C_SHOGUN_BRIGHT);
+      Q(E, 0, 1.20, -0.14, 0.24, 0.30, 0.50, C_SHOGUN_RED);
+      Q(E, 0, 1.04, -0.44, 0.22, 0.34, 0.44, C_SHOGUN_BRIGHT);
+      Q(E, 0, 0.78, -0.66, 0.20, 0.38, 0.32, C_SHOGUN_RED);
+    } else if (hatId === 24) {
+      // Elven Leaf Circlet: 360-deg gold band + rear filigree, front V-tiara + apex joint sphere + neon sapphire gem,
+      // and 2 pairs of swept emerald leaves strictly outside r = 0.59 (top <= 0.84 <= 0.86).
+      Q(T, 0, 0.38, 0, 1.34, 0.75, 1.34, C_GOLD);
+      Q(E, 0, 0.38, -0.66, 0.24, 0.14, 0.10, C_GOLD_L);
+      for (const s of [-1, 1]) {
+        seg(C, s * 0.34, 0.42, 0.56, 0, 0.74, 0.64, 0.10, C_GOLD_L);
+      }
+      Q(E, 0, 0.74, 0.64, 0.10, 0.10, 0.10, C_GOLD_L);
+      Q(E, 0, 0.56, 0.66, 0.24, 0.30, 0.12, C_GOLD);
+      Q(E, 0, 0.56, 0.71, 0.14, 0.20, 0.08, C_SAPPHIRE, MAT_NEON);
+      for (const s of [-1, 1]) {
+        Q(E, s * 0.68, 0.60, 0.08, 0.12, 0.46, 0.22, C_EMERALD, MAT_SMOOTH, -0.30, -s * 0.35);
+        Q(E, s * 0.68, 0.52, -0.22, 0.11, 0.40, 0.20, C_EMERALD_D, MAT_SMOOTH, -0.55, -s * 0.42);
+      }
+    } else if (hatId === 25) {
+      // Jester's Twin Bells: gold band + recessed inner cylinder enclosed by split violet/crimson domes,
+      // 2 gently swaying curved tails (peak <= 1.26 <= 1.28) tipped with golden bells & dark grooves.
+      Q(C, 0, 0.34, 0, 1.34, 0.16, 1.36, C_GOLD);
+      Q(C, 0, 0.48, 0, 1.18, 0.26, 1.20, C_OBSIDIAN_L);
+      Q(E, -0.18, 0.52, 0, 1.04, 0.68, 1.32, C_VIOLET);
+      Q(E, 0.18, 0.52, 0, 1.04, 0.68, 1.32, C_SHOGUN_RED);
+      for (const s of [-1, 1]) {
+        const col = s < 0 ? C_VIOLET_L : C_SHOGUN_BRIGHT;
+        const sway = 0.04 * Math.sin(simTime * 4.0 + s);
+        seg(F, s * 0.26, 0.76, 0, s * 0.60, 1.18, 0.04, 0.24, col);
+        Q(E, s * 0.60, 1.18, 0.04, 0.16, 0.16, 0.16, col);
+        seg(F, s * 0.60, 1.18, 0.04, s * 0.94, 1.06 + sway * 0.5, 0.08, 0.16, col);
+        Q(E, s * 0.94, 1.06 + sway * 0.5, 0.08, 0.12, 0.12, 0.12, col);
+        seg(F, s * 0.94, 1.06 + sway * 0.5, 0.08, s * 1.04, 0.88 + sway, 0.10, 0.12, col);
+        Q(E, s * 1.06, 0.84 + sway, 0.10, 0.22, 0.22, 0.22, C_GOLD_L);
+        Q(T, s * 1.06, 0.84 + sway, 0.10, 0.22, 0.40, 0.22, C_OBSIDIAN_L);
       }
     }
   }

@@ -284,6 +284,103 @@ vec4 evalClassicFace(vec3 lp, float style) {
     return vec4(finalRGB, outA);
   }
 
+  if (st == 15) {
+    // Arcane Runic Eyes: serene almond eyes in inkCol, glowing amethyst irises, golden inner runic ring, crisp white sparkle, graceful brows, calm smile
+    float ex = abs(fx) - 0.148;
+    float ey = fy - 0.082;
+    float ax = ex * 0.98 + ey * 0.18;
+    float ay = -ex * 0.18 + ey * 0.98;
+    float eyeDist = length(vec2(ax * 0.95, ay * 1.45));
+    float eyeA = 1.0 - smoothstep(0.072, 0.086, eyeDist);
+
+    float browY = fy - (0.186 - (ex * ex) * 3.8 + ex * 0.06);
+    if (abs(ex) < 0.088) {
+      ink = max(ink, 1.0 - smoothstep(0.011, 0.020, abs(browY)));
+    }
+    float smileY = fy + 0.122 - (fx * fx) * 1.9;
+    if (abs(fx) < 0.145) {
+      ink = max(ink, 1.0 - smoothstep(0.013, 0.023, abs(smileY)));
+    }
+
+    float outA = max(ink, eyeA);
+    vec3 outRGB = inkCol * outA;
+
+    float irisR = length(vec2(ex, ey));
+    float irisA = (1.0 - smoothstep(0.044, 0.056, irisR)) * eyeA;
+    vec3 irisCol = vec3(0.68, 0.28, 1.0);
+    outRGB = irisCol * irisA + outRGB * (1.0 - irisA);
+    outA = irisA + outA * (1.0 - irisA);
+
+    float ringA = (1.0 - smoothstep(0.006, 0.012, abs(irisR - 0.030))) * eyeA;
+    float runeCross = (1.0 - smoothstep(0.005, 0.010, min(abs(ex), abs(ey)))) * (1.0 - smoothstep(0.036, 0.044, irisR)) * smoothstep(0.014, 0.020, irisR) * eyeA;
+    float goldA = max(ringA, runeCross);
+    vec3 goldCol = vec3(1.0, 0.86, 0.30);
+    outRGB = goldCol * goldA + outRGB * (1.0 - goldA);
+    outA = goldA + outA * (1.0 - goldA);
+
+    float pupilA = (1.0 - smoothstep(0.012, 0.018, irisR)) * eyeA;
+    outRGB = inkCol * pupilA + outRGB * (1.0 - pupilA);
+    outA = pupilA + outA * (1.0 - pupilA);
+
+    float sparkA = (1.0 - smoothstep(0.010, 0.017, length(vec2(ex + 0.020, ey - 0.018)))) * eyeA;
+    vec3 whiteCol = vec3(0.98, 0.99, 1.0);
+    outRGB = whiteCol * sparkA + outRGB * (1.0 - sparkA);
+    outA = sparkA + outA * (1.0 - sparkA);
+
+    vec3 finalRGB = inkCol;
+    if (outA > 0.001) {
+      finalRGB = outRGB / outA;
+    }
+    return vec4(finalRGB, outA);
+  }
+
+  if (st == 16) {
+    // Goblin Mischief: lively narrowed eyes, mischievous arched brows, wide trickster grin with 2 crisp little white triangular fangs
+    float ex = abs(fx) - 0.145;
+    float ey = fy - 0.075;
+    float ax = ex * 0.96 - ey * 0.28;
+    float ay = ex * 0.28 + ey * 0.96;
+    float eyeDist = length(vec2(ax * 0.88, ay * 1.85));
+    float eyeA = 1.0 - smoothstep(0.064, 0.078, eyeDist);
+
+    float browY = fy - (0.168 + ex * 0.36 - (ex * ex) * 3.2);
+    if (abs(ex) < 0.095) {
+      ink = max(ink, 1.0 - smoothstep(0.014, 0.024, abs(browY)));
+    }
+
+    float grinTop = -0.078 + (fx * fx) * 1.45;
+    float grinBot = -0.155 + (fx * fx) * 2.85;
+    float grinA = smoothstep(grinBot - 0.010, grinBot + 0.006, fy)
+      * (1.0 - smoothstep(grinTop - 0.006, grinTop + 0.010, fy))
+      * (1.0 - smoothstep(0.220, 0.240, abs(fx)));
+    float lipA = (1.0 - smoothstep(0.010, 0.018, abs(fy - grinTop))) * (1.0 - smoothstep(0.225, 0.245, abs(fx)));
+    ink = max(ink, max(grinA, lipA));
+
+    float outA = max(ink, eyeA);
+    vec3 outRGB = inkCol * outA;
+
+    float glintA = (1.0 - smoothstep(0.010, 0.017, length(vec2(ex + 0.022, ey - 0.008)))) * eyeA;
+    vec3 glintCol = vec3(0.98, 0.99, 1.0);
+    outRGB = glintCol * glintA + outRGB * (1.0 - glintA);
+    outA = glintA + outA * (1.0 - glintA);
+
+    float fangX = abs(fx) - 0.085;
+    float ft = (grinTop + 0.002 - fy) / 0.058;
+    float fw = max(0.0, 0.028 * (1.0 - ft));
+    float fangInY = smoothstep(-0.08, 0.08, ft) * (1.0 - smoothstep(0.92, 1.08, ft));
+    float fangInX = 1.0 - smoothstep(max(0.0, fw - 0.005), fw + 0.005, abs(fangX));
+    float fangA = fangInY * fangInX * grinA;
+    vec3 fangCol = vec3(0.97, 0.96, 0.93);
+    outRGB = fangCol * fangA + outRGB * (1.0 - fangA);
+    outA = fangA + outA * (1.0 - fangA);
+
+    vec3 finalRGB = inkCol;
+    if (outA > 0.001) {
+      finalRGB = outRGB / outA;
+    }
+    return vec4(finalRGB, outA);
+  }
+
   // Left & right eyes
   float ex = abs(fx) - 0.145;
   float ey = fy - 0.095;
@@ -785,6 +882,141 @@ vec3 evalTShirt(vec3 lp, vec3 ln, vec3 baseCol, int tid) {
         if (r > 0.085 && r < 0.205 && (sec3 < 0.14 || sec3 > 0.86)) c = vec3(0.10, 0.12, 0.14);
         if (abs(r - 0.195) < 0.015) c = vec3(0.28, 0.32, 0.35);
       }
+      return c;
+    }
+  } else if (tid == 22) {
+    // Royal Paladin Tabard: full-front royal blue surcoat with golden borders, central heraldic cross, and leather sword belt
+    vec3 c = vec3(0.11, 0.28, 0.78);
+    if (abs(u) > 0.36) c = vec3(0.08, 0.21, 0.62);
+    if ((abs(u) > 0.42 && abs(u) < 0.47) || v > 0.44) c = vec3(0.95, 0.76, 0.20);
+    if (abs(u) > 0.47) c = vec3(0.76, 0.56, 0.12);
+    bool crossOutV = abs(u) < 0.068 && v > -0.14 && v < 0.37;
+    bool crossOutH = abs(u) < 0.21 && abs(v - 0.18) < 0.068;
+    if (crossOutV || crossOutH) c = vec3(0.06, 0.14, 0.42);
+    bool crossV = abs(u) < 0.052 && v > -0.125 && v < 0.355;
+    bool crossH = abs(u) < 0.195 && abs(v - 0.18) < 0.052;
+    if (crossV || crossH) c = vec3(0.96, 0.78, 0.20);
+    bool crossHiV = abs(u) < 0.022 && v > -0.105 && v < 0.335;
+    bool crossHiH = abs(u) < 0.175 && abs(v - 0.18) < 0.022;
+    if (crossHiV || crossHiH) c = vec3(1.0, 0.90, 0.42);
+    if (v > -0.30 && v < -0.16) {
+      c = vec3(0.34, 0.20, 0.11);
+      if (v > -0.18 || v < -0.28) c = vec3(0.22, 0.12, 0.06);
+    }
+    if (abs(u) < 0.10 && abs(v + 0.23) < 0.085) c = vec3(0.96, 0.78, 0.20);
+    if (abs(u) < 0.062 && abs(v + 0.23) < 0.050) c = vec3(0.24, 0.14, 0.08);
+    if (abs(u) < 0.015 && abs(v + 0.23) < 0.055) c = vec3(1.0, 0.88, 0.36);
+    return c;
+  } else if (tid == 23) {
+    // Dragon Scale Mail: staggered emerald dragon scales in relief, gold collar, and circular gold brooch with central ruby at (0, 0.24)
+    if (abs(u) < 0.42 && abs(v) < 0.44) {
+      float row = floor((v + 0.5) * 9.0);
+      float rowOdd = fract(row * 0.5) > 0.25 ? 0.5 : 0.0;
+      float sx = fract((u + 0.5) * 6.5 + rowOdd) - 0.5;
+      float sy = fract((v + 0.5) * 9.0) - 0.5;
+      float sd = length(vec2(sx * 1.15, (sy - 0.15) * 1.05));
+      vec3 c = vec3(0.05, 0.34, 0.16);
+      if (sd < 0.56) c = vec3(0.09, 0.56, 0.26);
+      if (sd < 0.42) c = vec3(0.14, 0.72, 0.34);
+      if (sd < 0.22 && sy > -0.10) c = vec3(0.32, 0.88, 0.48);
+      if (abs(u) > 0.375 || abs(v) > 0.395) c = vec3(0.92, 0.72, 0.18);
+      if (v > 0.33 && abs(u) < 0.375) {
+        float collarV = v - (0.35 - abs(u) * 0.22);
+        if (collarV > 0.0) c = vec3(0.96, 0.78, 0.22);
+        if (collarV > 0.03) c = vec3(0.76, 0.56, 0.12);
+      }
+      float br = length(vec2(u, v - 0.24));
+      if (br < 0.115) c = vec3(0.76, 0.56, 0.12);
+      if (br < 0.100) c = vec3(0.98, 0.82, 0.26);
+      if (br < 0.068) c = vec3(0.86, 0.10, 0.20);
+      if (br < 0.042) c = vec3(1.0, 0.26, 0.34);
+      if (length(vec2(u + 0.02, v - 0.26)) < 0.018) c = vec3(1.0, 0.86, 0.88);
+      return c;
+    }
+  } else if (tid == 24) {
+    // Arcane Spellbook: open violet grimoire with cream parchment pages, spine crease, gold frame, and luminous golden runes/stars
+    if (abs(u) < 0.38 && abs(v) < 0.32) {
+      vec3 c = vec3(0.38, 0.12, 0.62);
+      if (abs(u) > 0.345 || abs(v) > 0.285) c = vec3(0.94, 0.76, 0.20);
+      if (abs(u) < 0.32 && abs(v) < 0.255) {
+        c = vec3(0.96, 0.91, 0.78);
+        if (abs(u) > 0.295) c = vec3(0.84, 0.77, 0.62);
+        if (abs(u) < 0.025) c = vec3(0.72, 0.62, 0.46);
+        if (abs(u) < 0.008) c = vec3(0.46, 0.34, 0.24);
+        if ((abs(u) > 0.275 && abs(u) < 0.290) || (abs(v) > 0.225 && abs(v) < 0.240 && abs(u) > 0.025)) {
+          c = vec3(0.88, 0.70, 0.22);
+        }
+        float lx = u + 0.155;
+        float ly = v - 0.01;
+        float lr = length(vec2(lx, ly));
+        bool lRing = abs(lr - 0.085) < 0.013;
+        bool lStar = (abs(lx) < 0.014 && abs(ly) < 0.075)
+          || (abs(ly) < 0.014 && abs(lx) < 0.075)
+          || (abs(lx - ly) < 0.012 && lr < 0.055)
+          || (abs(lx + ly) < 0.012 && lr < 0.055);
+        if (lRing || lStar) c = vec3(0.98, 0.80, 0.18);
+        if (lr < 0.022) c = vec3(1.0, 0.96, 0.68);
+        float rx = u - 0.155;
+        if (abs(rx) < 0.095 && (abs(v - 0.14) < 0.014 || abs(v - 0.07) < 0.014 || abs(v + 0.07) < 0.014 || abs(v + 0.14) < 0.014)) {
+          c = vec3(0.92, 0.68, 0.16);
+        }
+        float rd = abs(rx) + abs(v);
+        if (rd < 0.048 && rd > 0.028) c = vec3(0.98, 0.82, 0.22);
+        if (rd < 0.018) c = vec3(1.0, 0.95, 0.62);
+      }
+      return c;
+    }
+  } else if (tid == 25) {
+    // Health Potion Flask: round crystal glass flask with narrow neck, cork stopper, ruby liquid, curved white highlight, and 3 bubbles
+    float br = length(vec2(u, v + 0.09));
+    bool inBulb = br < 0.245;
+    bool inNeck = abs(u) < 0.078 && v >= 0.11 && v < 0.26;
+    bool inLip = abs(u) < 0.105 && v >= 0.235 && v < 0.275;
+    bool inCork = abs(u) < 0.062 && v >= 0.275 && v < 0.365;
+    if (inBulb || inNeck || inLip || inCork) {
+      vec3 c = vec3(0.76, 0.89, 0.97);
+      if (inCork) {
+        c = vec3(0.58, 0.36, 0.18);
+        if (abs(u) > 0.046 || v > 0.345) c = vec3(0.42, 0.24, 0.11);
+      } else {
+        if ((inBulb && br > 0.215) || (inNeck && abs(u) > 0.056) || inLip) c = vec3(0.54, 0.72, 0.86);
+        if (inLip && abs(u) < 0.082 && v > 0.245 && v < 0.265) c = vec3(0.88, 0.96, 1.0);
+        if (br < 0.212 && v < 0.025) {
+          c = vec3(0.88, 0.10, 0.18);
+          if (v < -0.14) c = vec3(0.68, 0.06, 0.12);
+          if (v > -0.005) c = vec3(1.0, 0.34, 0.42);
+        }
+        bool b1 = length(vec2(u - 0.06, v + 0.06)) < 0.026;
+        bool b2 = length(vec2(u + 0.04, v + 0.14)) < 0.020;
+        bool b3 = length(vec2(u - 0.02, v + 0.20)) < 0.015;
+        if (b1 || b2 || b3) c = vec3(1.0, 0.76, 0.80);
+        if (br > 0.135 && br < 0.185 && u < -0.05 && v > -0.08 && v < 0.08) c = vec3(0.97, 0.99, 1.0);
+      }
+      return c;
+    }
+  } else if (tid == 26) {
+    // Enchanted Shield Crest: heraldic steel kite shield with gold border, cobalt-blue field, and luminous golden broadsword with cyan gem
+    float t = clamp((v + 0.34) / 0.40, 0.0, 1.0);
+    float sw = v >= 0.06 ? 0.28 : 0.28 * (t * (1.35 - 0.35 * t));
+    float vTop = 0.33 - (u * u) * 0.45;
+    bool inShield = v > -0.34 && v < vTop && abs(u) < sw;
+    if (inShield) {
+      vec3 c = vec3(0.68, 0.73, 0.80);
+      if (v > -0.305 && v < vTop - 0.025 && abs(u) < max(0.0, sw - 0.026)) {
+        c = vec3(0.95, 0.76, 0.18);
+      }
+      if (v > -0.27 && v < vTop - 0.055 && abs(u) < max(0.0, sw - 0.056)) {
+        c = u < 0.0 ? vec3(0.14, 0.36, 0.84) : vec3(0.10, 0.28, 0.72);
+      }
+      float bladeW = v < -0.14 ? 0.036 * ((v + 0.24) / 0.10) : 0.036;
+      if (v > -0.24 && v < 0.15 && abs(u) < bladeW) {
+        c = u < 0.0 ? vec3(1.0, 0.92, 0.46) : vec3(0.92, 0.72, 0.18);
+      }
+      if (abs(u) < 0.155 && abs(v - 0.16) < 0.026) c = vec3(0.98, 0.80, 0.22);
+      if (abs(u) < 0.022 && v >= 0.18 && v < 0.29) c = vec3(0.46, 0.22, 0.10);
+      if (length(vec2(u, v - 0.305)) < 0.036) c = vec3(0.98, 0.82, 0.26);
+      if (length(vec2(u, v - 0.16)) < 0.030) c = vec3(0.16, 0.94, 1.0);
+      if (length(vec2(u + 0.008, v - 0.168)) < 0.012) c = vec3(0.88, 1.0, 1.0);
       return c;
     }
   }

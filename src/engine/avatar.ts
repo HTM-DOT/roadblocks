@@ -86,6 +86,8 @@ export const FACE_DEFS: readonly FaceDef[] = [
   { id: 12, name: 'Gold Tooth Grin', currency: 'bux',  price: 5,  creator: 'Jemni', desc: "Lucky prospector's wide grin flashing a gleaming solid-gold tooth.", featured: true },
   { id: 13, name: 'Cyber HUD Eyes',  currency: 'bux',  price: 5,  creator: 'Jemni', desc: 'Confident spacefarer expression with glowing cyan targeting reticles over the eyes.', featured: true },
   { id: 14, name: 'Alien Starlight', currency: 'tix',  price: 30, creator: 'Jemni', desc: 'Curious starfarer gaze with glossy dark almond eyes and mint-green starlight glints.' },
+  { id: 15, name: 'Arcane Runic Eyes', currency: 'bux', price: 5,  creator: 'Jemni', desc: 'Serene archmage expression with glowing amethyst-and-gold mystic irises.', featured: true },
+  { id: 16, name: 'Goblin Mischief',   currency: 'tix', price: 30, creator: 'Jemni', desc: 'Playful trickster grin flashing sharp little white fangs beneath arched brows.' },
 ];
 
 export interface HatDef extends PricedItemDef {
@@ -128,6 +130,9 @@ export const HAT_DEFS: readonly HatDef[] = [
   { id: 20, name: 'Orbital Astro Helmet',     currency: 'bux',  price: 8,    creator: 'Klautthe', desc: 'Ceramic-white EVA space helmet with panoramic sapphire HUD visor, titanium neck ring, and side comms antenna.', previewHex: '#e8edf5', featured: true },
   { id: 21, name: 'Holo-Scouter Headset',     currency: 'bux',  price: 6,    creator: 'Klautthe', desc: 'Graphite tactical comms band with boom mic, ear cup, and glowing cyan holographic eye lens.', previewHex: '#10d8f5', featured: true },
   { id: 22, name: 'Plasma Halo',              currency: 'tix',  price: 55,   creator: 'Klautthe', desc: 'Floating cyan-and-violet plasma ring with two orbiting magnetic emitters.', previewHex: '#22d3ee', featured: true },
+  { id: 23, name: 'Paladin Plume Helm',       currency: 'bux',  price: 8,    creator: 'Klautthe', desc: "Polished steel knight's greathelm with dark T-visor, gold brow trim, and flowing crimson crest plume.", previewHex: '#9aa4b2', featured: true },
+  { id: 24, name: 'Elven Leaf Circlet',       currency: 'bux',  price: 6,    creator: 'Klautthe', desc: 'Sculpted golden elven crown adorned with swept emerald leaves and a radiant sapphire forehead gem.', previewHex: '#d4af37', featured: true },
+  { id: 25, name: "Jester's Twin Bells",      currency: 'tix',  price: 50,   creator: 'Klautthe', desc: 'Classic split violet-and-crimson court jester cap with curved twin tails and bobbing golden bells.', previewHex: '#6b327c', featured: true },
 ];
 
 /** Shop label for a hat: Free, Tix, or R$. */
@@ -167,6 +172,11 @@ export const TSHIRT_DEFS: readonly TShirtDef[] = [
   { id: 19, name: 'Quantum Circuit',       currency: 'tix',  price: 25, creator: 'Klautthe', desc: 'Illuminated cyan and magenta circuit traces etched across a dark slate chassis.', previewHex: '#3b82f6' },
   { id: 20, name: 'Galactic Star Map',     currency: 'tix',  price: 20, creator: 'Klautthe', desc: 'Deep-space ringed planet surrounded by golden constellation lines and starlight.', previewHex: '#1e3a8a' },
   { id: 21, name: 'Bio-Core Hazard',       currency: 'tix',  price: 30, creator: 'Klautthe', desc: 'Industrial yellow-and-black hazard frame housing a glowing neon-green energy core.', previewHex: '#84cc16' },
+  { id: 22, name: 'Royal Paladin Tabard',   currency: 'bux',  price: 4,  creator: 'Klautthe', desc: "Full-front royal blue knight's surcoat with a golden cross emblem and leather sword belt.", previewHex: '#1d4ed8', featured: true },
+  { id: 23, name: 'Dragon Scale Mail',      currency: 'tix',  price: 35, creator: 'Klautthe', desc: 'Layered emerald dragon-scale breastplate clasped with a gold-rimmed ruby brooch.', previewHex: '#15803d', featured: true },
+  { id: 24, name: 'Arcane Spellbook',       currency: 'tix',  price: 25, creator: 'Klautthe', desc: 'Open violet grimoire inscribed with luminous golden arcane runes.', previewHex: '#6b21a8' },
+  { id: 25, name: 'Health Potion Flask',    currency: 'tix',  price: 20, creator: 'Klautthe', desc: 'Corked glass alchemist flask brimming with sparkling ruby healing elixir.', previewHex: '#dc2626' },
+  { id: 26, name: 'Enchanted Shield Crest', currency: 'tix',  price: 30, creator: 'Klautthe', desc: 'Heraldic steel kite shield crossed by a glowing golden broadsword.', previewHex: '#2563eb' },
 ];
 
 export interface BundleDef extends PricedItemDef {

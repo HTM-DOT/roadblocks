@@ -779,3 +779,94 @@ test('Sci-Fi Orbital Explorer: zero limitedMeta, normal bux & tix buys debit onc
   // Zero LimitedInstanceRecords created
   assert.equal(Object.values(state.limitedInstances!).length, 0);
 });
+
+test('Fantasy Arcane Kingdom & Knights: zero limitedMeta, normal bux & tix buys debit once, grant ownership, equip, and create zero instances', () => {
+  const t0 = 1_700_000_000_000;
+  const alice = makeUser('u1', 'Alice', { roadbux: 500, tix: 500 });
+  const state = makeState([alice]);
+  bootstrapLimitedCatalog(state, t0);
+
+  const fantasyKeys = [
+    'hat:23', 'hat:24', 'hat:25',
+    'face:15', 'face:16',
+    'tshirt:22', 'tshirt:23', 'tshirt:24', 'tshirt:25', 'tshirt:26',
+  ];
+  for (const key of fantasyKeys) {
+    assert.equal(state.limitedMeta![key], undefined, `Expected no limitedMeta for ${key}`);
+  }
+
+  // Bux purchases: hat:23 (8 R$), face:15 (5 R$), tshirt:22 (4 R$)
+  const buyHat23 = buyOfficialCatalogItem(state, alice, 'hat', 23, t0 + 1);
+  assert.equal(buyHat23.ok, true);
+  if (buyHat23.ok) assert.equal(buyHat23.instance, undefined);
+  assert.equal(alice.roadbux, 492);
+  assert.equal(alice.tix, 500);
+  assert.equal(alice.ownedHats.includes(23), true);
+  assert.equal(alice.avatar.hat, 23);
+
+  const rebuyHat23 = buyOfficialCatalogItem(state, alice, 'hat', 23, t0 + 2);
+  assert.equal(rebuyHat23.ok, true);
+  assert.equal(alice.roadbux, 492);
+
+  const buyFace15 = buyOfficialCatalogItem(state, alice, 'face', 15, t0 + 3);
+  assert.equal(buyFace15.ok, true);
+  if (buyFace15.ok) assert.equal(buyFace15.instance, undefined);
+  assert.equal(alice.roadbux, 487);
+  assert.equal(alice.ownedFaces.includes(15), true);
+  assert.equal(alice.avatar.face, 15);
+
+  const rebuyFace15 = buyOfficialCatalogItem(state, alice, 'face', 15, t0 + 4);
+  assert.equal(rebuyFace15.ok, true);
+  assert.equal(alice.roadbux, 487);
+
+  const buyShirt22 = buyOfficialCatalogItem(state, alice, 'tshirt', 22, t0 + 5);
+  assert.equal(buyShirt22.ok, true);
+  if (buyShirt22.ok) assert.equal(buyShirt22.instance, undefined);
+  assert.equal(alice.roadbux, 483);
+  assert.equal(alice.ownedTShirts.includes(22), true);
+  assert.equal(alice.avatar.tshirt, 22);
+  assert.equal(alice.customTShirtId, null);
+
+  const rebuyShirt22 = buyOfficialCatalogItem(state, alice, 'tshirt', 22, t0 + 6);
+  assert.equal(rebuyShirt22.ok, true);
+  assert.equal(alice.roadbux, 483);
+
+  // Tix purchases: hat:25 (50 Tix), face:16 (30 Tix), tshirt:26 (30 Tix)
+  const buyHat25 = buyOfficialCatalogItem(state, alice, 'hat', 25, t0 + 7);
+  assert.equal(buyHat25.ok, true);
+  if (buyHat25.ok) assert.equal(buyHat25.instance, undefined);
+  assert.equal(alice.tix, 450);
+  assert.equal(alice.roadbux, 483);
+  assert.equal(alice.ownedHats.includes(25), true);
+  assert.equal(alice.avatar.hat, 25);
+
+  const rebuyHat25 = buyOfficialCatalogItem(state, alice, 'hat', 25, t0 + 8);
+  assert.equal(rebuyHat25.ok, true);
+  assert.equal(alice.tix, 450);
+
+  const buyFace16 = buyOfficialCatalogItem(state, alice, 'face', 16, t0 + 9);
+  assert.equal(buyFace16.ok, true);
+  if (buyFace16.ok) assert.equal(buyFace16.instance, undefined);
+  assert.equal(alice.tix, 420);
+  assert.equal(alice.ownedFaces.includes(16), true);
+  assert.equal(alice.avatar.face, 16);
+
+  const rebuyFace16 = buyOfficialCatalogItem(state, alice, 'face', 16, t0 + 10);
+  assert.equal(rebuyFace16.ok, true);
+  assert.equal(alice.tix, 420);
+
+  const buyShirt26 = buyOfficialCatalogItem(state, alice, 'tshirt', 26, t0 + 11);
+  assert.equal(buyShirt26.ok, true);
+  if (buyShirt26.ok) assert.equal(buyShirt26.instance, undefined);
+  assert.equal(alice.tix, 390);
+  assert.equal(alice.ownedTShirts.includes(26), true);
+  assert.equal(alice.avatar.tshirt, 26);
+  assert.equal(alice.customTShirtId, null);
+
+  const rebuyShirt26 = buyOfficialCatalogItem(state, alice, 'tshirt', 26, t0 + 12);
+  assert.equal(rebuyShirt26.ok, true);
+  assert.equal(alice.tix, 390);
+
+  // Zero LimitedInstanceRecords created
+  assert.equal(Object.values(state.limitedInstances!).length, 0);
+});
