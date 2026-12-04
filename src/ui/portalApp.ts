@@ -45,7 +45,6 @@ import {
   renderCreateHubView,
   mountBloxStudioView,
   mountTShirtMakerView,
-  drawPixels16,
   type StudioMountHandle,
 } from './studioViews';
 import { renderPeopleDirectoryView, renderUserProfileView } from './socialViews';
@@ -121,6 +120,8 @@ export class BloxPortalApp {
 
   // Avatar Customizer state
   private avatarTab: AvatarTab = 'colors';
+  /** Per-visit random picks (3 per item category) so re-renders on Wear don't reshuffle them. */
+  private avatarRecommend = new Map<string, number[]>();
   private selectedPart: BodyPartKey = 'torso';
   private avatarPose: AvatarPose = 'idle';
 
@@ -1563,6 +1564,7 @@ export class BloxPortalApp {
   private renderAvatarPage(): void {
     const av = platformApi.getActiveAvatar();
     const customPx = platformApi.getActiveCustomTShirtPixels();
+    this.avatarRecommend.clear();
 
     this.mainEl.innerHTML = `
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -1675,6 +1677,49 @@ export class BloxPortalApp {
     this.renderAvatarTabBody(applyAvatar);
   }
 
+  /** One item tile, same pattern as community T-shirts: preview thumbnail with the name beside it. Wear tile when owned, shop tile when not. */
+  private avatarItemTile(o: { name: string; preview: string; active?: boolean; wearAttr?: string; shopAttr?: string; price?: string }): string {
+    const label = o.wearAttr ? (o.active ? 'Wearing' : 'Wear') : (o.price ?? '');
+    const labelCls = o.active ? 'text-[#196ec7]' : o.wearAttr ? 'text-[#556375]' : 'text-[#15803d]';
+    return `<button ${o.wearAttr ?? o.shopAttr} type="button" class="rbx-subpanel p-2 flex items-center gap-2.5 text-left cursor-pointer ${o.active ? 'border-2 border-[#196ec7] bg-[#eef5ff]' : ''}">
+      <img src="${o.preview}" alt="" class="w-12 h-12 rounded border border-[#aeb7c4] bg-[#9ec5eb] shrink-0" />
+      <span class="min-w-0 flex-1">
+        <span class="block text-xs font-extrabold truncate">${esc(o.name)}</span>
+        <span class="block text-rb-sm font-bold ${labelCls}">${esc(label)}</span>
+      </span>
+    </button>`;
+  }
+
+  /** Owned items in a scrollable grid, then the 3 recommended (unowned) items at the bottom. */
+  private avatarItemsHtml(owned: string[], recommended: string[], emptyMsg: string): string {
+    return `<div class="space-y-3">
+      ${owned.length > 0
+        ? `<div class="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-[320px] overflow-y-auto">${owned.join('')}</div>`
+        : `<div class="rbx-subpanel p-4 text-center text-xs text-[#556375]">${esc(emptyMsg)}</div>`}
+      ${recommended.length > 0
+        ? `<div class="pt-3 border-t border-[#c3cbd6]">
+            <div class="text-xs font-extrabold text-[#243040] mb-1.5">Recommended for you</div>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">${recommended.join('')}</div>
+          </div>`
+        : ''}
+    </div>`;
+  }
+
+  /** Up to 3 random items from `pool`, fixed for this visit to the avatar page. */
+  private pickAvatarRecommended<T extends { id: number }>(category: string, pool: readonly T[]): T[] {
+    let ids = this.avatarRecommend.get(category);
+    if (!ids) {
+      const shuffled = [...pool];
+      for (let i = shuffled.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+      }
+      ids = shuffled.slice(0, 3).map((x) => x.id);
+      this.avatarRecommend.set(category, ids);
+    }
+    return ids.map((id) => pool.find((x) => x.id === id)).filter((x): x is T => !!x);
+  }
+
   private renderAvatarTabBody(applyAvatar: (next: AvatarConfig, customId?: string | null) => Promise<void>): void {
     const body = this.mainEl.querySelector('#avatar-tab-body') as HTMLElement;
     const av = platformApi.getActiveAvatar();
@@ -1704,66 +1749,37 @@ export class BloxPortalApp {
         this.renderAvatarTabBody(applyAvatar);
       }));
     } else if (this.avatarTab === 'faces') {
-      body.innerHTML = `<div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">${FACE_DEFS.map((f) => {
-        const owned = isItemFree(f) || (platformApi.isOfflineMode() ? store.isFaceUnlocked(f.id) : (u ? u.ownedFaces.includes(f.id) : false));
-        const active = av.face === f.id;
-        return `<div class="rbx-subpanel p-2.5 flex flex-col justify-between gap-1.5 ${active ? 'border-2 border-[#196ec7] bg-[#eef5ff]' : ''}">
-          <div><div class="text-xs font-extrabold">${esc(f.name)}</div><div class="text-[11px] text-[#556375]">${esc(f.desc)}</div></div>
-          ${owned ? `<button data-wear-face="${f.id}" class="${active ? 'rbx-btn-grey' : 'rbx-btn-blue'} py-1 rounded text-xs">${active ? 'Wearing' : 'Wear'}</button>`
-                  : `<button data-shop-item="face:${f.id}" class="rbx-btn-play py-1 rounded text-xs">${f.bundleOnly ? 'Bundle Only' : `Shop (${formatItemPrice(f)})`}</button>`}
-        </div>`;
-      }).join('')}</div>`;
+      const owned = FACE_DEFS.filter((f) => isItemFree(f) || (platformApi.isOfflineMode() ? store.isFaceUnlocked(f.id) : (u ? u.ownedFaces.includes(f.id) : false)));
+      const pool = FACE_DEFS.filter((f) => !owned.includes(f) && !f.bundleOnly);
+      body.innerHTML = this.avatarItemsHtml(
+        owned.map((f) => this.avatarItemTile({ name: f.name, preview: renderAvatarPortrait({ ...av, face: f.id }), active: av.face === f.id, wearAttr: `data-wear-face="${f.id}"` })),
+        this.pickAvatarRecommended('faces', pool).map((f) => this.avatarItemTile({ name: f.name, preview: renderAvatarPortrait({ ...av, face: f.id }), shopAttr: `data-shop-item="face:${f.id}"`, price: formatItemPrice(f) })),
+        "You don't own any faces yet.",
+      );
       body.querySelectorAll<HTMLButtonElement>('[data-wear-face]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), face: Number(b.dataset.wearFace) }); this.renderAvatarTabBody(applyAvatar); }));
       body.querySelectorAll<HTMLButtonElement>('[data-shop-item]').forEach((b) => b.addEventListener('click', () => this.navigate('catalog-item', { itemKey: b.dataset.shopItem! })));
     } else if (this.avatarTab === 'hats') {
-      body.innerHTML = `<div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[380px] overflow-y-auto">${HAT_DEFS.map((h) => {
-        const owned = isItemFree(h) || (platformApi.isOfflineMode() ? store.isHatUnlocked(h.id) : (u ? u.ownedHats.includes(h.id) : false));
-        const active = av.hat === h.id;
-        return `<div class="rbx-subpanel p-2.5 flex items-center justify-between gap-2 ${active ? 'border-2 border-[#196ec7] bg-[#eef5ff]' : ''}">
-          <div class="flex items-center gap-2 min-w-0">
-            <span class="w-8 h-8 rounded border border-black/25 shrink-0" style="background:${h.previewHex}"></span>
-            <div class="min-w-0"><div class="text-xs font-extrabold truncate">${esc(h.name)}</div><div class="text-rb-sm text-[#556375] line-clamp-2 leading-snug" title="${esc(h.desc)}">${esc(h.desc)}</div></div>
-          </div>
-          ${owned ? `<button data-wear-hat="${h.id}" class="${active ? 'rbx-btn-grey' : 'rbx-btn-blue'} px-2.5 py-1 rounded text-xs shrink-0">${active ? 'Wearing' : 'Wear'}</button>`
-                  : `<button data-shop-item="hat:${h.id}" class="rbx-btn-play px-2.5 py-1 rounded text-xs shrink-0">${h.bundleOnly ? 'Bundle Only' : hatPriceLabel(h)}</button>`}
-        </div>`;
-      }).join('')}</div>`;
+      const owned = HAT_DEFS.filter((h) => isItemFree(h) || (platformApi.isOfflineMode() ? store.isHatUnlocked(h.id) : (u ? u.ownedHats.includes(h.id) : false)));
+      const pool = HAT_DEFS.filter((h) => !owned.includes(h) && !h.bundleOnly);
+      body.innerHTML = this.avatarItemsHtml(
+        owned.map((h) => this.avatarItemTile({ name: h.name, preview: renderAvatarPortrait({ ...av, hat: h.id }), active: av.hat === h.id, wearAttr: `data-wear-hat="${h.id}"` })),
+        this.pickAvatarRecommended('hats', pool).map((h) => this.avatarItemTile({ name: h.name, preview: renderAvatarPortrait({ ...av, hat: h.id }), shopAttr: `data-shop-item="hat:${h.id}"`, price: hatPriceLabel(h) })),
+        "You don't own any hats yet.",
+      );
       body.querySelectorAll<HTMLButtonElement>('[data-wear-hat]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), hat: Number(b.dataset.wearHat) }); this.renderAvatarTabBody(applyAvatar); }));
       body.querySelectorAll<HTMLButtonElement>('[data-shop-item]').forEach((b) => b.addEventListener('click', () => this.navigate('catalog-item', { itemKey: b.dataset.shopItem! })));
     } else {
       const myCustom = platformApi.getVisibleCustomCatalog().filter((c) => platformApi.isOfflineMode() ? true : (!u || u.ownedCustomTShirts.includes(c.id) || c.creatorId === u.id));
-      body.innerHTML = `
-        <div class="space-y-3">
-          ${myCustom.length > 0 ? `
-            <div>
-              <div class="text-xs font-extrabold text-[#6b327c] mb-1.5">My Owned 16×16 Community T-Shirts</div>
-              <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                ${myCustom.map((c) => `
-                  <button data-wear-custom="${esc(c.id)}" class="rbx-subpanel p-2 flex items-center gap-2 cursor-pointer ${u?.customTShirtId === c.id ? 'border-2 border-[#196ec7] bg-[#eef5ff]' : ''}">
-                    <canvas data-av-cpx="${esc(c.id)}" width="32" height="32" class="w-8 h-8 border border-[#aeb7c4] bg-white" style="image-rendering:pixelated"></canvas>
-                    <span class="text-xs font-bold truncate">${esc(c.name)}</span>
-                  </button>
-                `).join('')}
-              </div>
-            </div>
-          ` : ''}
-          <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
-            ${TSHIRT_DEFS.map((t) => {
-              const owned = isItemFree(t) || (platformApi.isOfflineMode() ? store.isTShirtUnlocked(t.id) : (u ? u.ownedTShirts.includes(t.id) : false));
-              const active = !u?.customTShirtId && av.tshirt === t.id;
-              return `<div class="rbx-subpanel p-2.5 flex flex-col justify-between gap-1.5 ${active ? 'border-2 border-[#196ec7] bg-[#eef5ff]' : ''}">
-                <div class="text-xs font-extrabold">${esc(t.name)}</div>
-                ${owned ? `<button data-wear-tsh="${t.id}" class="${active ? 'rbx-btn-grey' : 'rbx-btn-blue'} py-1 rounded text-xs">${active ? 'Wearing' : 'Wear'}</button>`
-                        : `<button data-shop-item="tshirt:${t.id}" class="rbx-btn-play py-1 rounded text-xs">${t.bundleOnly ? 'Bundle Only' : formatItemPrice(t)}</button>`}
-              </div>`;
-            }).join('')}
-          </div>
-        </div>
-      `;
-      body.querySelectorAll<HTMLCanvasElement>('canvas[data-av-cpx]').forEach((c) => {
-        const it = myCustom.find((x) => x.id === c.dataset.avCpx);
-        if (it) drawPixels16(c, it.pixels16);
-      });
+      const ownedTs = TSHIRT_DEFS.filter((t) => isItemFree(t) || (platformApi.isOfflineMode() ? store.isTShirtUnlocked(t.id) : (u ? u.ownedTShirts.includes(t.id) : false)));
+      const poolTs = TSHIRT_DEFS.filter((t) => !ownedTs.includes(t) && !t.bundleOnly);
+      body.innerHTML = this.avatarItemsHtml(
+        [
+          ...myCustom.map((c) => this.avatarItemTile({ name: c.name, preview: renderAvatarPortrait({ ...av, tshirt: 0 }, 'bust', c.pixels16), active: u?.customTShirtId === c.id, wearAttr: `data-wear-custom="${esc(c.id)}"` })),
+          ...ownedTs.map((t) => this.avatarItemTile({ name: t.name, preview: renderAvatarPortrait({ ...av, tshirt: t.id }), active: !u?.customTShirtId && av.tshirt === t.id, wearAttr: `data-wear-tsh="${t.id}"` })),
+        ],
+        this.pickAvatarRecommended('tshirts', poolTs).map((t) => this.avatarItemTile({ name: t.name, preview: renderAvatarPortrait({ ...av, tshirt: t.id }), shopAttr: `data-shop-item="tshirt:${t.id}"`, price: formatItemPrice(t) })),
+        "You don't own any T-shirts yet.",
+      );
       body.querySelectorAll<HTMLButtonElement>('[data-wear-custom]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), tshirt: 0 }, b.dataset.wearCustom!); this.renderAvatarTabBody(applyAvatar); }));
       body.querySelectorAll<HTMLButtonElement>('[data-wear-tsh]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), tshirt: Number(b.dataset.wearTsh) }, null); this.renderAvatarTabBody(applyAvatar); }));
       body.querySelectorAll<HTMLButtonElement>('[data-shop-item]').forEach((b) => b.addEventListener('click', () => this.navigate('catalog-item', { itemKey: b.dataset.shopItem! })));
