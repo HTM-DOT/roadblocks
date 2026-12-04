@@ -10,7 +10,7 @@ import {
   sanitizeAvatar,
   isItemFree,
 } from '../engine/avatar';
-import { ALL_BADGES, type PlaceId } from './places';
+import { ALL_BADGES, type BadgeDef, type PlaceId } from './places';
 import {
   DAILY_QUEST_DEFS,
   MAX_SAVED_OUTFITS,
@@ -353,6 +353,17 @@ class OfflineSandboxStore {
     this.profile.roadbux += def.rewardBux;
     this.save();
     return true;
+  }
+
+  public awardBadge(placeId: PlaceId, badgeId: string): BadgeDef | null {
+    const def = ALL_BADGES.find((b) => b.id === badgeId);
+    if (!def || def.placeId !== placeId) return null;
+    if (this.profile.badges[def.id]) return null;
+    this.profile.badges[def.id] = true;
+    this.profile.tix += def.rewardTix;
+    this.profile.roadbux += def.rewardBux;
+    this.save();
+    return def;
   }
 
   public recordSessionResult(

@@ -43,7 +43,7 @@ import { RPG_HUD_GUI } from '../studio/rpgHudTemplate';
 import type { GuiElement } from '../engine/gui';
 import { AvatarViewport } from './avatarViewport';
 import { platformApi } from '../platform/api';
-import type { PublishedPlaceRecord, CustomSfxAsset, CustomToolDef } from '../../server/types';
+import { unpackBricks, type PublishedPlaceRecord, type CustomSfxAsset, type CustomToolDef } from '../../server/types';
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -1166,10 +1166,16 @@ export function mountBloxStudioView(
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      if (!parsed || !Array.isArray(parsed.bricks) || parsed.bricks.length === 0) {
-        throw new Error('Invalid Place JSON: missing non-empty bricks array.');
+      const rawBricks =
+        parsed && Array.isArray(parsed.bricks) && parsed.bricks.length > 0
+          ? parsed.bricks
+          : (parsed?.packedBricks && Array.isArray(parsed.packedBricks.rows) && parsed.packedBricks.rows.length > 0
+              ? unpackBricks(parsed.packedBricks)
+              : null);
+      if (!rawBricks || rawBricks.length === 0) {
+        throw new Error('Invalid Place JSON: missing non-empty bricks or packedBricks.');
       }
-      const cleanBricks = parsed.bricks
+      const cleanBricks = rawBricks
         .slice(0, MAX_STUDIO_BRICKS)
         .filter((b: any) =>
           b && Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.z) &&
@@ -1180,12 +1186,12 @@ export function mountBloxStudioView(
           x: Math.max(-512, Math.min(512, Number(b.x))),
           y: Math.max(-64, Math.min(512, Number(b.y))),
           z: Math.max(-512, Math.min(512, Number(b.z))),
-          sx: Math.max(0.5, Math.min(256, Number(b.sx))),
-          sy: Math.max(0.2, Math.min(256, Number(b.sy))),
-          sz: Math.max(0.5, Math.min(256, Number(b.sz))),
+          sx: Math.max(0.25, Math.min(256, Number(b.sx))),
+          sy: Math.max(0.1, Math.min(256, Number(b.sy))),
+          sz: Math.max(0.25, Math.min(256, Number(b.sz))),
           colorIdx: Math.max(0, Math.min(23, Math.floor(Number(b.colorIdx) || 0))),
           mat: Math.max(0, Math.min(10, Math.floor(Number(b.mat) || 0))),
-          flags: Math.max(0, Math.floor(Number(b.flags) || 1)),
+          flags: Number.isFinite(Number(b.flags)) ? Math.max(0, Math.floor(Number(b.flags))) : 1,
           alpha: typeof b.alpha === 'number' && Number.isFinite(b.alpha) ? Math.max(0.1, Math.min(1, b.alpha)) : undefined,
           param: typeof b.param === 'number' && Number.isFinite(b.param) ? Math.floor(b.param) : undefined,
           shape: typeof b.shape === 'number' ? Math.max(0, Math.min(4, Math.floor(b.shape))) : 0,
@@ -1232,7 +1238,7 @@ export function mountBloxStudioView(
         if (maxpIn) maxpIn.value = String(Math.min(8, Math.max(2, Math.floor(parsed.maxPlayers))));
       }
       if (Array.isArray(parsed.tools)) {
-        const toolSet = new Set(parsed.tools.slice(0, 3).map(Number));
+        const toolSet = new Set(parsed.tools.slice(0, 6).map(Number));
         container.querySelectorAll<HTMLInputElement>('input[data-sttool]').forEach((el) => {
           el.checked = toolSet.has(Number(el.dataset.sttool));
         });

@@ -15,6 +15,7 @@ import {
   MAT_MAX,
   MAX_PROJECTILES,
   MAX_DEBRIS,
+  MODE_HUB,
   MODE_DISASTER,
   BF_DYNAMIC,
   BF_SOLID,
@@ -172,7 +173,7 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
   v.setUint8(o++, world.disasterPhase);
   v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.disasterGraceTimer * 10))));
   v.setUint8(o++, world.roundId & 0xff);
-  v.setUint8(o++, (world.tsunamiActive ? 1 : 0) | (world.tsunamiDir < 0 ? 2 : 0));
+  v.setUint8(o++, (world.tsunamiActive ? 1 : 0) | (world.tsunamiDir < 0 ? 2 : 0) | (world.disasterModeEnabled ? 4 : 0));
   v.setFloat32(o, world.tsunamiX, true); o += 4;
   v.setFloat32(o, world.windAngle, true); o += 4;
   v.setFloat32(o, world.lightningX, true); o += 4;
@@ -889,6 +890,7 @@ export function applyTagOpsPacket(view: DataView, u8: Uint8Array, world: WorldSt
         world.updateBrickInGrid(idx);
       }
     }
+    if (list.length > 0) world.markRenderStaticDirty();
     applied++;
   }
   return applied;
@@ -1629,7 +1631,7 @@ export function applySnapshotPacket(
   const lFlash = view.getFloat32(o, true); o += 4;
   const atmosIdx = view.getUint8(o++);
 
-  const needsReload = mode !== world.mode || (mode === MODE_DISASTER && (mapId !== world.disasterMapId || roundId !== world.roundId));
+  const needsReload = mode !== world.mode || (mode === MODE_DISASTER && (mapId !== world.disasterMapId || roundId !== world.roundId)) || (mode === MODE_HUB && world.standalonePlace && roundId !== world.roundId);
   if (needsReload && onModeChange) {
     onModeChange(mode, disaster, mapId, roundId);
   }
@@ -1654,6 +1656,7 @@ export function applySnapshotPacket(
   world.roundId = roundId;
   world.tsunamiActive = tsFlags & 1;
   world.tsunamiDir = (tsFlags & 2) ? -1 : 1;
+  world.disasterModeEnabled = (tsFlags & 4) !== 0;
   world.tsunamiX = tsunamiX;
   world.windAngle = windAngle;
   world.lightningX = lx;
@@ -1662,7 +1665,7 @@ export function applySnapshotPacket(
   world.lightningWarnTimer = lWarn;
   world.lightningStrikeFlash = lFlash;
   world.atmospherePreset = ATMOS_NET_LIST[atmosIdx] ?? '';
-  if (mode === MODE_DISASTER) {
+  if (mode === MODE_DISASTER || world.disasterModeEnabled) {
     world.applyDisasterEventModifiers();
   }
 
@@ -1887,6 +1890,7 @@ export function applySnapshotPacket(
           world.bPosZ[idx] = bz;
           world.updateBrickInGrid(idx);
         }
+        world.markRenderStaticDirty();
       }
     }
   }
@@ -1903,6 +1907,7 @@ export function applySnapshotPacket(
         world.bPosX[idx] = dx;
         world.bPosY[idx] = dy;
         world.bPosZ[idx] = dz;
+        if ((world.bFlags[idx] & BF_DYNAMIC) === 0) world.markRenderStaticDirty();
         world.bFlags[idx] |= BF_DYNAMIC;
         world.updateBrickInGrid(idx);
         const qo = idx * 4;
@@ -1932,7 +1937,7 @@ export function applySnapshotPacket(
   // Optional physics modifiers sync (gravity + per-player walkSpeed/jumpPower)
   if (o + 4 + MAX_PLAYERS * 2 <= view.byteLength) {
     const g = view.getFloat32(o, true); o += 4;
-    if (mode !== MODE_DISASTER && Number.isFinite(g) && g > 0 && g < 300) world.gravity = g;
+    if (mode !== MODE_DISASTER && !world.disasterModeEnabled && Number.isFinite(g) && g > 0 && g < 300) world.gravity = g;
     for (let i = 0; i < MAX_PLAYERS; i++) {
       const ws = view.getUint8(o++) * 0.5;
       const jp = view.getUint8(o++) * 0.5;
@@ -2182,6 +2187,7 @@ export interface NetCallbacks {
   onStatusChange: (status: string) => void;
   onPeerCountChange: (count: number) => void;
   onScriptHud?: (kind: number, textA: string, textB: string) => void;
+  onPortalPlace?: (placeId: string) => void;
   onRemoteEvent?: (senderSlot: number, name: string, payload: string) => void;
   onScriptFx?: (fxKind: number, a: number, b: number, c: number, d: number, text: string) => void;
   onGuiOp?: (msg: GuiWireMsg) => void;
@@ -3182,6 +3188,7 @@ export class NetworkManager {
       const textA = TEXT_DEC.decode(u8.subarray(o, o + lenA)); o += lenA;
       const lenB = o < u8.length ? view.getUint8(o++) : 0;
       const textB = lenB > 0 ? TEXT_DEC.decode(u8.subarray(o, o + lenB)) : '';
+      if (hudKind === 5 && textA) this.cb.onPortalPlace?.(textA);
       this.cb.onScriptHud?.(hudKind, textA, textB);
     } else if (kind === PKT_REMOTE_EVENT) {
       let o = 1;
@@ -3231,6 +3238,21 @@ export class NetworkManager {
         this.txBytesWindow += pkt.byteLength;
         dc.send(pkt);
       }
+    }
+  }
+
+  public sendRawToSlot(slot: number, pkt: Uint8Array<ArrayBuffer>): void {
+    if (this.role !== 'host') return;
+    const peer = this.peers.find((p) => p.slot === slot);
+    if (!peer) return;
+    if (this.bc) {
+      this.txBytesWindow += pkt.byteLength;
+      this.bc.postMessage({ from: 'host', to: peer.id, data: pkt.slice() });
+    }
+    const dc = peer.dc;
+    if (dc && dc.readyState === 'open') {
+      this.txBytesWindow += pkt.byteLength;
+      dc.send(pkt);
     }
   }
 

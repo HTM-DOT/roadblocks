@@ -1996,6 +1996,7 @@ export class RoadblocksStudioEngine {
     w.bMoveAmp[idx] = b.moveAxis ? (b.moveAmp ?? 6) : 0;
     w.bMoveFreq[idx] = b.moveAxis ? (b.moveFreq ?? 1.6) : 0;
     w.bMovePhase[idx] = b.moveAxis ? (b.movePhase ?? 0) : 0;
+    w.markRenderStaticDirty();
   }
 
   private patchWorldBricks(indices: Iterable<number>): void {
@@ -2030,6 +2031,7 @@ export class RoadblocksStudioEngine {
         }
       }
     }
+    this.world.markRenderStaticDirty();
     this.worldDirty = false;
   }
 

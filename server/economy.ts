@@ -6,8 +6,14 @@ import type {
   DbStateSnapshot,
   LimitedInstanceRecord,
   LimitedItemMeta,
+  PlaceGamepassRecord,
   TradeRecord,
   UserRecord,
+} from './types';
+import {
+  MAX_GAMEPASSES_PER_PLACE,
+  MIN_GAMEPASS_PRICE_BUX,
+  MAX_GAMEPASS_PRICE_BUX,
 } from './types';
 import {
   HAT_DEFS,
@@ -668,4 +674,269 @@ export function promoteItemToLimited(
   limitedMeta[itemKey] = meta;
   const mintedOwners = mintInstancesForExistingOwners(state, meta, false, nowMs);
   return { ok: true, meta, mintedOwners };
+}
+
+export function ensureGamepasses(state: DbStateSnapshot): Record<string, PlaceGamepassRecord> {
+  if (!state.gamepasses || typeof state.gamepasses !== 'object' || Array.isArray(state.gamepasses)) {
+    state.gamepasses = {};
+  }
+  return state.gamepasses;
+}
+
+export function ensureOwnedGamepasses(user: UserRecord): string[] {
+  if (!Array.isArray(user.ownedGamepasses)) {
+    user.ownedGamepasses = [];
+  }
+  return user.ownedGamepasses;
+}
+
+function parseGamepassPrice(raw: unknown): { ok: true; price: number } | { ok: false; error: string } {
+  if (typeof raw === 'boolean' || raw === null || raw === undefined || raw === '') {
+    return { ok: false, error: `Price must be a whole number between ${MIN_GAMEPASS_PRICE_BUX} and ${MAX_GAMEPASS_PRICE_BUX} R$.` };
+  }
+  const price = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isInteger(price) || price < MIN_GAMEPASS_PRICE_BUX || price > MAX_GAMEPASS_PRICE_BUX) {
+    return { ok: false, error: `Price must be a whole number between ${MIN_GAMEPASS_PRICE_BUX} and ${MAX_GAMEPASS_PRICE_BUX} R$.` };
+  }
+  return { ok: true, price };
+}
+
+function clampGamepassIconColorIdx(raw: unknown): number {
+  if (raw === undefined || raw === null || raw === '') return 0;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(23, Math.trunc(n)));
+}
+
+function sanitizeGamepassDescription(raw: unknown): string {
+  if (raw === undefined || raw === null) return '';
+  const s = typeof raw === 'string' ? raw : String(raw);
+  return s.trim().slice(0, 240);
+}
+
+export function listPlaceGamepasses(
+  state: DbStateSnapshot,
+  placeId: string,
+  viewerUserId?: string | null
+): Array<PlaceGamepassRecord & { owned: boolean }> {
+  const gamepasses = ensureGamepasses(state);
+  const place = state.places[placeId];
+  const viewer = viewerUserId ? state.users[viewerUserId] : undefined;
+  const ownedSet = new Set(Array.isArray(viewer?.ownedGamepasses) ? viewer.ownedGamepasses : []);
+  return Object.values(gamepasses)
+    .filter((gp): gp is PlaceGamepassRecord => Boolean(gp && gp.placeId === placeId))
+    .sort((a, b) => a.createdAt - b.createdAt)
+    .map((gp) => ({
+      ...gp,
+      owned: Boolean(
+        viewerUserId &&
+          ((place && place.creatorId === viewerUserId) || gp.creatorId === viewerUserId || ownedSet.has(gp.id))
+      ),
+    }));
+}
+
+export function createPlaceGamepass(
+  state: DbStateSnapshot,
+  user: UserRecord,
+  placeId: string,
+  input: { name?: unknown; description?: unknown; priceBux?: unknown; iconColorIdx?: unknown },
+  nowMs = Date.now()
+): { ok: true; gamepass: PlaceGamepassRecord } | { ok: false; status: number; error: string } {
+  if (user.isOfficial) {
+    return { ok: false, status: 403, error: 'Official accounts cannot manage or purchase gamepasses.' };
+  }
+  const place = state.places[placeId];
+  if (!place) return { ok: false, status: 404, error: 'Place not found.' };
+  if (place.creatorId !== user.id) {
+    return { ok: false, status: 403, error: 'Only the place creator can create gamepasses.' };
+  }
+
+  const gamepasses = ensureGamepasses(state);
+  const existingForPlace = Object.values(gamepasses).filter((gp) => gp && gp.placeId === placeId);
+  if (existingForPlace.length >= MAX_GAMEPASSES_PER_PLACE) {
+    return { ok: false, status: 400, error: `Maximum ${MAX_GAMEPASSES_PER_PLACE} gamepasses per place.` };
+  }
+
+  const name = typeof input.name === 'string' ? input.name.trim() : '';
+  if (name.length < 2 || name.length > 40) {
+    return { ok: false, status: 400, error: 'Gamepass name must be 2–40 characters.' };
+  }
+  const nameLower = name.toLowerCase();
+  if (existingForPlace.some((gp) => gp.name.toLowerCase() === nameLower)) {
+    return { ok: false, status: 409, error: 'A gamepass with that name already exists in this place.' };
+  }
+
+  const priceCheck = parseGamepassPrice(input.priceBux);
+  if (!priceCheck.ok) {
+    return { ok: false, status: 400, error: priceCheck.error };
+  }
+
+  const description = sanitizeGamepassDescription(input.description);
+  const iconColorIdx = clampGamepassIconColorIdx(input.iconColorIdx);
+  const id = 'gp-' + crypto.randomBytes(5).toString('hex');
+  const gamepass: PlaceGamepassRecord = {
+    id,
+    placeId,
+    creatorId: user.id,
+    creatorName: user.username,
+    name,
+    description,
+    priceBux: priceCheck.price,
+    iconColorIdx,
+    active: true,
+    sales: 0,
+    createdAt: nowMs,
+    updatedAt: nowMs,
+  };
+  gamepasses[id] = gamepass;
+  return { ok: true, gamepass };
+}
+
+export function updatePlaceGamepass(
+  state: DbStateSnapshot,
+  user: UserRecord,
+  passId: string,
+  patch: { name?: unknown; description?: unknown; priceBux?: unknown; iconColorIdx?: unknown; active?: unknown },
+  nowMs = Date.now()
+): { ok: true; gamepass: PlaceGamepassRecord } | { ok: false; status: number; error: string } {
+  if (user.isOfficial) {
+    return { ok: false, status: 403, error: 'Official accounts cannot manage or purchase gamepasses.' };
+  }
+  const gamepasses = ensureGamepasses(state);
+  const pass = gamepasses[passId];
+  if (!pass) return { ok: false, status: 404, error: 'Gamepass not found.' };
+  const place = state.places[pass.placeId];
+  if (!place) return { ok: false, status: 404, error: 'Place not found.' };
+  if (place.creatorId !== user.id) {
+    return { ok: false, status: 403, error: 'Only the place creator can update gamepasses.' };
+  }
+
+  let nextName = pass.name;
+  if (patch.name !== undefined) {
+    nextName = typeof patch.name === 'string' ? patch.name.trim() : '';
+    if (nextName.length < 2 || nextName.length > 40) {
+      return { ok: false, status: 400, error: 'Gamepass name must be 2–40 characters.' };
+    }
+    const nextLower = nextName.toLowerCase();
+    const duplicate = Object.values(gamepasses).some(
+      (gp) => gp && gp.id !== pass.id && gp.placeId === pass.placeId && gp.name.toLowerCase() === nextLower
+    );
+    if (duplicate) {
+      return { ok: false, status: 409, error: 'A gamepass with that name already exists in this place.' };
+    }
+  }
+
+  let nextPrice = pass.priceBux;
+  if (patch.priceBux !== undefined) {
+    const priceCheck = parseGamepassPrice(patch.priceBux);
+    if (!priceCheck.ok) {
+      return { ok: false, status: 400, error: priceCheck.error };
+    }
+    nextPrice = priceCheck.price;
+  }
+
+  let nextActive = pass.active;
+  if (patch.active !== undefined) {
+    if (typeof patch.active !== 'boolean') {
+      return { ok: false, status: 400, error: 'Active flag must be a boolean.' };
+    }
+    nextActive = patch.active;
+  }
+
+  const nextDescription = patch.description !== undefined ? sanitizeGamepassDescription(patch.description) : pass.description;
+  const nextIconColorIdx = patch.iconColorIdx !== undefined ? clampGamepassIconColorIdx(patch.iconColorIdx) : pass.iconColorIdx;
+
+  pass.name = nextName;
+  pass.description = nextDescription;
+  pass.priceBux = nextPrice;
+  pass.iconColorIdx = nextIconColorIdx;
+  pass.active = nextActive;
+  pass.updatedAt = nowMs;
+  return { ok: true, gamepass: pass };
+}
+
+export function buyPlaceGamepass(
+  state: DbStateSnapshot,
+  buyer: UserRecord,
+  passId: string,
+  _nowMs = Date.now()
+): {
+  ok: true;
+  gamepass: PlaceGamepassRecord;
+  payout: { gross: number; net: number; fee: number };
+  creatorPayout: { creatorId: string; payoutBux: number; passName: string; placeTitle: string };
+} | { ok: false; status: number; error: string } {
+  if (buyer.isOfficial) {
+    return { ok: false, status: 403, error: 'Official accounts cannot manage or purchase gamepasses.' };
+  }
+  const gamepasses = ensureGamepasses(state);
+  const pass = gamepasses[passId];
+  if (!pass) return { ok: false, status: 404, error: 'Gamepass not found.' };
+  const place = state.places[pass.placeId];
+  if (!place) return { ok: false, status: 404, error: 'Place not found.' };
+  if (!pass.active) return { ok: false, status: 409, error: 'This gamepass is currently off-sale.' };
+  if (pass.creatorId === buyer.id || place.creatorId === buyer.id) {
+    return { ok: false, status: 400, error: 'You cannot buy your own gamepass.' };
+  }
+  const creator = state.users[pass.creatorId];
+  if (!creator || creator.isOfficial) {
+    return { ok: false, status: 400, error: 'Creator account unavailable.' };
+  }
+  const owned = ensureOwnedGamepasses(buyer);
+  if (owned.includes(pass.id)) {
+    return { ok: false, status: 409, error: 'You already own this gamepass.' };
+  }
+  if (buyer.roadbux < pass.priceBux) {
+    return { ok: false, status: 400, error: 'Not enough Roadbux.' };
+  }
+
+  const { net, fee } = computeSellerPayout(pass.priceBux);
+  buyer.roadbux -= pass.priceBux;
+  creator.roadbux += net;
+  pass.sales += 1;
+  owned.push(pass.id);
+
+  return {
+    ok: true,
+    gamepass: pass,
+    payout: { gross: pass.priceBux, net, fee },
+    creatorPayout: {
+      creatorId: creator.id,
+      payoutBux: net,
+      passName: pass.name,
+      placeTitle: place.title,
+    },
+  };
+}
+
+export function userOwnsGamepass(
+  state: DbStateSnapshot,
+  userId: string | null | undefined,
+  placeId: string,
+  passRef: string
+): boolean {
+  if (!userId || !placeId) return false;
+  const ref = typeof passRef === 'string' ? passRef.trim() : '';
+  if (!ref) return false;
+  const gamepasses =
+    state.gamepasses && typeof state.gamepasses === 'object' && !Array.isArray(state.gamepasses)
+      ? state.gamepasses
+      : null;
+  if (!gamepasses) return false;
+
+  let gp: PlaceGamepassRecord | undefined = gamepasses[ref];
+  if (gp && gp.placeId !== placeId) gp = undefined;
+  if (!gp) {
+    const refLower = ref.toLowerCase();
+    gp = Object.values(gamepasses).find(
+      (item) => item && item.placeId === placeId && item.name.toLowerCase() === refLower
+    );
+  }
+  if (!gp) return false;
+
+  const place = state.places[placeId];
+  if ((place && place.creatorId === userId) || gp.creatorId === userId) return true;
+
+  const user = state.users[userId];
+  return Boolean(user && Array.isArray(user.ownedGamepasses) && user.ownedGamepasses.includes(gp.id));
 }

@@ -1,4 +1,4 @@
-// Zero-allocation AI Bot controller for Hub + all 5 playable minigames.
+// Zero-allocation AI Bot controller for Hub + all 5 playable minigames + standalone roadblocks-place-v1 maps.
 // Gives solo players lively 8-avatar arenas and realistic stress-test activity.
 
 import {
@@ -20,6 +20,9 @@ import {
   DISASTER_BLIZZARD,
   DISASTER_LIGHTNING,
   DISASTER_PHASE_ACTIVE,
+  BF_SOLID,
+  BF_KILL,
+  BF_SPLEEF,
   BF_FINISH,
 } from './physics';
 import { DISASTER_MAPS } from './maps';
@@ -42,6 +45,28 @@ export class BotController {
     dt: number,
     onBotChat?: (slot: number, text: string) => void
   ): void {
+    // Quick check if any bot is active
+    let hasActiveBot = false;
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      if (world.pConnected[i] && world.pIsBot[i] && world.pAlive[i]) {
+        hasActiveBot = true;
+        break;
+      }
+    }
+    if (!hasActiveBot) return;
+
+    // Pre-scan standalonePlace features once per tick (zero allocation)
+    let standaloneHasSpleef = false;
+    let standaloneFinishIdx = -1;
+    if (world.mode === MODE_HUB && world.standalonePlace) {
+      for (let b = 0; b < world.brickCount; b++) {
+        if (!world.bActive[b]) continue;
+        const fl = world.bFlags[b];
+        if (fl & BF_SPLEEF) standaloneHasSpleef = true;
+        if ((fl & BF_FINISH) && standaloneFinishIdx < 0) standaloneFinishIdx = b;
+      }
+    }
+
     for (let i = 0; i < MAX_PLAYERS; i++) {
       if (!world.pConnected[i] || !world.pIsBot[i] || !world.pAlive[i]) continue;
 
@@ -62,7 +87,141 @@ export class BotController {
       let mz = 0;
       let btns = 0;
 
-      if (world.mode === MODE_HUB) {
+      if (world.mode === MODE_HUB && world.standalonePlace) {
+        if (standaloneHasSpleef) {
+          // Spleef standalonePlace: stay on active BF_SPLEEF tiles & shoot rivals
+          if (world.customTools && world.customTools.length > 0 && world.pToolSlot[i] <= 0) {
+            world.pToolSlot[i] = 1;
+          }
+          const tileIdx = this.findNearestSpleefTile(world, px, py, pz);
+          if (tileIdx >= 0) {
+            const dx = world.bPosX[tileIdx] - px;
+            const dz = world.bPosZ[tileIdx] - pz;
+            const d = Math.hypot(dx, dz) || 1;
+            if (d > 1.2) {
+              mx = dx / d;
+              mz = dz / d;
+            }
+          }
+          if (world.pGrounded[i] && world.rand() < dt * 2.2) btns |= BTN_JUMP;
+          const rival = this.findNearestEnemy(world, i, false);
+          if (rival >= 0 && world.customTools && world.customTools.length > 0) {
+            const rx = world.pPosX[rival] - px;
+            const rz = world.pPosZ[rival] - pz;
+            world.inYaw[i] = Math.atan2(rx, rz);
+            world.inPitch[i] = -0.22;
+            btns |= BTN_SHIFTLOCK;
+            if (world.pCooldown[i] <= 0 && world.rand() < dt * 3.0) {
+              btns |= BTN_USE;
+            }
+          }
+        } else if (world.cpCount > 0 || standaloneFinishIdx >= 0) {
+          // Obby standalonePlace: walk toward next checkpoint or finish pad
+          let tx = 0;
+          let tz = 0;
+          let hasTarget = false;
+          const nextCp = world.pCheckpoint[i] + 1;
+          if (nextCp >= 0 && nextCp < world.cpCount) {
+            tx = world.cpX[nextCp];
+            tz = world.cpZ[nextCp];
+            hasTarget = true;
+          } else if (standaloneFinishIdx >= 0) {
+            tx = world.bPosX[standaloneFinishIdx];
+            tz = world.bPosZ[standaloneFinishIdx];
+            hasTarget = true;
+          }
+          if (hasTarget) {
+            const dx = tx - px;
+            const dz = tz - pz;
+            const d = Math.hypot(dx, dz) || 1;
+            mx = (dx / d) * 0.9;
+            mz = (dz / d) * 0.9;
+            if (world.pGrounded[i] && (!this.hasSolidGroundAt(world, px + mx * 2.4, py, pz + mz * 2.4) || world.rand() < dt * 1.8)) {
+              btns |= BTN_JUMP;
+            }
+          }
+        } else if (world.disasterModeEnabled) {
+          // Disaster standalonePlace: stay safe in Lobby Tower when inactive/eliminated, else dodge hazards on solid ground
+          if (world.pEliminated[i] === 1 || world.disasterPhase !== DISASTER_PHASE_ACTIVE || world.isInDisasterLobby(px, py, pz)) {
+            if (this.retargetTimer[i] <= 0) {
+              this.retargetTimer[i] = 2.0 + world.rand() * 2.5;
+              this.goalX[i] = (world.rand() - 0.5) * 14;
+              this.goalZ[i] = 57 + world.rand() * 10;
+            }
+            const dx = this.goalX[i] - px;
+            const dz = this.goalZ[i] - pz;
+            const d = Math.hypot(dx, dz) || 1;
+            if (d > 1.8) { mx = (dx / d) * 0.6; mz = (dz / d) * 0.6; }
+            if (px < -9.5) mx = 0.8;
+            if (px > 9.5) mx = -0.8;
+            if (pz < 55.5) mz = 0.8;
+            if (pz > 68.5) mz = -0.8;
+          } else if (world.isActiveDisaster(DISASTER_LIGHTNING) && world.lightningWarnTimer > 0) {
+            const dx = px - world.lightningX;
+            const dz = pz - world.lightningZ;
+            const d = Math.hypot(dx, dz) || 1;
+            if (d < 14) { mx = dx / d; mz = dz / d; }
+          } else if (world.isActiveDisaster(DISASTER_TORNADO)) {
+            const dx = px - world.tornadoX;
+            const dz = pz - world.tornadoZ;
+            const d = Math.hypot(dx, dz) || 1;
+            mx = dx / d;
+            mz = dz / d;
+          } else {
+            const res = this.patrolSolidBrick(world, i, px, py, pz);
+            mx = res[0];
+            mz = res[1];
+          }
+        } else if (!world.pvpDisabled && world.customTools && world.customTools.length > 0) {
+          // Combat standalonePlace (SFOTH, Doomspire, Crossroads armed)
+          if (world.pToolSlot[i] <= 0) world.pToolSlot[i] = 1;
+          const target = this.findNearestEnemy(world, i, world.teamDamageDisabled);
+          if (target >= 0) {
+            const dx = world.pPosX[target] - px;
+            const dz = world.pPosZ[target] - pz;
+            const d = Math.hypot(dx, dz) || 1;
+            const toolId = world.getEquippedToolId(i);
+            const ranged = world.isRangedTool(toolId);
+            world.inYaw[i] = Math.atan2(dx, dz);
+            world.inPitch[i] = ranged && d > 24 ? 0.12 : -0.02;
+            btns |= BTN_SHIFTLOCK;
+            if (ranged) {
+              if (d > 16) {
+                mx = (dx / d) * 0.7;
+                mz = (dz / d) * 0.7;
+              } else {
+                mx = -(dz / d) * 0.55;
+                mz = (dx / d) * 0.55;
+              }
+              if (world.pCooldown[i] <= 0 && world.rand() < dt * 2.4) btns |= BTN_USE;
+            } else {
+              const strafe = (i & 1 ? 1 : -1) * 0.3;
+              mx = (dx / d) - (dz / d) * strafe;
+              mz = (dz / d) + (dx / d) * strafe;
+              if (d < 6.2) {
+                btns |= world.rand() < 0.35 ? BTN_LUNGE : BTN_USE;
+              }
+              if (d > 7 && world.pGrounded[i] && world.rand() < dt * 1.3) {
+                btns |= BTN_JUMP;
+              }
+            }
+            if ((mx !== 0 || mz !== 0) && !this.hasSolidGroundAt(world, px + mx * 2.8, py, pz + mz * 2.8)) {
+              mx = 0;
+              mz = 0;
+            }
+          } else {
+            const res = this.patrolSolidBrick(world, i, px, py, pz);
+            mx = res[0];
+            mz = res[1];
+          }
+        } else {
+          // Safe patrol over solid bricks
+          const res = this.patrolSolidBrick(world, i, px, py, pz);
+          mx = res[0];
+          mz = res[1];
+          if (world.rand() < dt * 0.5) btns |= BTN_JUMP;
+        }
+      } else if (world.mode === MODE_HUB) {
         if (this.retargetTimer[i] <= 0) {
           this.retargetTimer[i] = 2.0 + world.rand() * 3.0;
           const ang = world.rand() * Math.PI * 2;
@@ -269,6 +428,82 @@ export class BotController {
       world.inMoveZ[i] = mz;
       world.inButtons[i] = btns;
     }
+  }
+
+  private hasSolidGroundAt(world: WorldState, x: number, y: number, z: number): boolean {
+    const count = world.querySpatialAABB(x - 0.8, y - 6.0, z - 0.8, x + 0.8, y + 2.0, z + 0.8);
+    for (let c = 0; c < count; c++) {
+      const b = world.queryOut[c];
+      if (!world.bActive[b]) continue;
+      const fl = world.bFlags[b];
+      if (!(fl & BF_SOLID) || (fl & BF_KILL)) continue;
+      const hx = world.brickWorldHalfX(b);
+      const hz = world.brickWorldHalfZ(b);
+      if (Math.abs(x - world.bPosX[b]) <= hx + 0.5 && Math.abs(z - world.bPosZ[b]) <= hz + 0.5) {
+        const top = world.bPosY[b] + world.bHalfY[b];
+        if (top <= y + 2.0 && top >= y - 6.0) return true;
+      }
+    }
+    return false;
+  }
+
+  private findNearestSpleefTile(world: WorldState, px: number, py: number, pz: number): number {
+    let best = -1;
+    let bestScore = 1e9;
+    for (let b = 0; b < world.brickCount; b++) {
+      if (!world.bActive[b] || !(world.bFlags[b] & BF_SPLEEF)) continue;
+      if (world.bTimer[b] > 0) continue; // avoid crumbling tile
+      const dx = world.bPosX[b] - px;
+      const dy = (world.bPosY[b] - py) * 2.5;
+      const dz = world.bPosZ[b] - pz;
+      const score = dx * dx + dy * dy + dz * dz;
+      if (score < bestScore) {
+        bestScore = score;
+        best = b;
+      }
+    }
+    return best;
+  }
+
+  private readonly patrolOut: [number, number] = [0, 0];
+
+  private patrolSolidBrick(world: WorldState, slot: number, px: number, py: number, pz: number): [number, number] {
+    if (this.retargetTimer[slot] <= 0 && world.brickCount > 0) {
+      this.retargetTimer[slot] = 2.0 + world.rand() * 2.5;
+      let picked = false;
+      for (let tries = 0; tries < 12; tries++) {
+        const idx = Math.floor(world.rand() * world.brickCount);
+        if (!world.bActive[idx]) continue;
+        const fl = world.bFlags[idx];
+        if (!(fl & BF_SOLID) || (fl & BF_KILL)) continue;
+        if (Math.abs(world.bPosY[idx] + world.bHalfY[idx] - py) > 6) continue;
+        this.goalX[slot] = world.bPosX[idx];
+        this.goalZ[slot] = world.bPosZ[idx];
+        picked = true;
+        break;
+      }
+      if (!picked && world.spawnCount > 0) {
+        const sp = slot % world.spawnCount;
+        this.goalX[slot] = world.spawnX[sp];
+        this.goalZ[slot] = world.spawnZ[sp];
+      }
+    }
+    const dx = this.goalX[slot] - px;
+    const dz = this.goalZ[slot] - pz;
+    const d = Math.hypot(dx, dz);
+    if (d > 2.0) {
+      const mx = (dx / d) * 0.7;
+      const mz = (dz / d) * 0.7;
+      if (this.hasSolidGroundAt(world, px + mx * 2.5, py, pz + mz * 2.5)) {
+        this.patrolOut[0] = mx;
+        this.patrolOut[1] = mz;
+        return this.patrolOut;
+      }
+      this.retargetTimer[slot] = 0;
+    }
+    this.patrolOut[0] = 0;
+    this.patrolOut[1] = 0;
+    return this.patrolOut;
   }
 
   private findNearestEnemy(world: WorldState, self: number, checkTeam: boolean): number {

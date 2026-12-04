@@ -192,3 +192,108 @@ test('Offline publishPlace surfaces localStorage QuotaExceededError and rolls ba
   );
   assert.equal(platformApi.offlinePlaces.length, beforeCount, 'Failed offline save must roll back in-memory offlinePlaces');
 });
+
+test('PlatformClient Offline Sandbox: place gamepasses CRUD, purchase, ownsGamepass, validation and deletePlace cleanup', async () => {
+  const mem = new Map<string, string>();
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, String(v)); },
+    removeItem: (k: string) => { mem.delete(k); },
+  };
+  (globalThis as any).window = {
+    location: { origin: 'http://localhost:3000', protocol: 'http:', host: 'localhost:3000', hostname: 'localhost', search: '' },
+  };
+  const { PlatformClient } = await import('./api');
+  const { store } = await import('./store');
+
+  const client = new PlatformClient();
+  client.appMode = 'offline';
+  client.mode = 'offline';
+  assert.equal(client.isOfflineMode(), true);
+
+  const place = await client.publishPlace({
+    title: 'Offline Gamepass Park',
+    description: 'Testing gamepasses offline',
+    genre: 'Social',
+    maxPlayers: 8,
+    tools: [],
+    bricks: [{ x: 0, y: 1, z: 0, sx: 4, sy: 2, sz: 4, colorIdx: 0, mat: 0, flags: 1 }],
+    thumbCamera: { eye: [10, 10, 10], target: [0, 0, 0] },
+    thumbDataUrl: '',
+  });
+
+  // Starts empty
+  assert.deepEqual(await client.listPlaceGamepasses(place.id), []);
+
+  // Create valid gamepass
+  const vip = await client.createPlaceGamepass(place.id, {
+    name: 'VIP Door',
+    description: 'Unlocks golden lounge',
+    priceBux: 5,
+    iconColorIdx: 4,
+  });
+  assert.ok(vip.id.startsWith('gp-'));
+  assert.equal(vip.placeId, place.id);
+  assert.equal(vip.name, 'VIP Door');
+  assert.equal(vip.priceBux, 5);
+  assert.equal(vip.iconColorIdx, 4);
+  assert.equal(vip.active, true);
+  assert.equal(vip.sales, 0);
+
+  // Validation: duplicate name (case-insensitive), short name, invalid price
+  await assert.rejects(() => client.createPlaceGamepass(place.id, { name: 'vip door', priceBux: 5 }), /already exists/i);
+  await assert.rejects(() => client.createPlaceGamepass(place.id, { name: 'X', priceBux: 5 }), /2/);
+  await assert.rejects(() => client.createPlaceGamepass(place.id, { name: 'Bad Price', priceBux: 1 }), /2/);
+  await assert.rejects(() => client.createPlaceGamepass(place.id, { name: 'Float Price', priceBux: 5.5 }), /whole/i);
+
+  // Offline list does NOT auto-own by authorship so local purchase flow is testable
+  const listedBefore = await client.listPlaceGamepasses(place.id);
+  assert.equal(listedBefore.length, 1);
+  assert.equal(listedBefore[0].owned, false);
+  assert.equal(client.ownsGamepass(vip.id), false);
+  assert.equal(client.ownsGamepass('vip door', place.id), false);
+
+  // Update gamepass
+  const updated = await client.updatePlaceGamepass(vip.id, {
+    name: 'Super VIP',
+    description: 'Updated perks',
+    priceBux: 6,
+    iconColorIdx: 7,
+  });
+  assert.equal(updated.name, 'Super VIP');
+  assert.equal(updated.description, 'Updated perks');
+  assert.equal(updated.priceBux, 6);
+  assert.equal(updated.iconColorIdx, 7);
+
+  // Expensive pass fails with insufficient Roadbux
+  const expensive = await client.createPlaceGamepass(place.id, { name: 'Mega Yacht', priceBux: 999_999 });
+  await assert.rejects(() => client.buyPlaceGamepass(expensive.id), /enough|roadbux/i);
+  assert.equal(client.ownsGamepass(expensive.id), false);
+
+  // Purchase affordable pass debits store.get().roadbux and grants ownership
+  const buxBefore = store.get().roadbux;
+  assert.ok(buxBefore >= 6, 'Test precondition: offline store should have at least 6 R$');
+  const res = await client.buyPlaceGamepass(vip.id);
+  assert.equal(store.get().roadbux, buxBefore - 6);
+  assert.equal(res.gamepass.sales, 1);
+  assert.deepEqual(res.payout, { gross: 6, net: 4, fee: 2 });
+  assert.equal(client.ownsGamepass(vip.id), true);
+  assert.equal(client.ownsGamepass(vip.id, place.id), true);
+  assert.equal(client.ownsGamepass(vip.id, 'other-place'), false);
+  assert.equal(client.ownsGamepass('super vip', place.id), true);
+  assert.equal(client.ownsGamepass('super vip', 'other-place'), false);
+
+  const listedAfter = await client.listPlaceGamepasses(place.id);
+  const vipView = listedAfter.find((g) => g.id === vip.id);
+  assert.equal(vipView?.owned, true);
+  assert.equal(vipView?.sales, 1);
+
+  // Duplicate purchase rejected
+  await assert.rejects(() => client.buyPlaceGamepass(vip.id), /already own/i);
+
+  // deletePlace removes gamepasses for that place and cleans ownedGamepasses from localStorage
+  await client.deletePlace(place.id);
+  assert.deepEqual(await client.listPlaceGamepasses(place.id), []);
+  assert.equal(client.ownsGamepass(vip.id), false);
+  assert.equal(client.ownsGamepass('super vip', place.id), false);
+});

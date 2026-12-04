@@ -46,8 +46,13 @@ import {
   createTradeOffer,
   respondToTrade,
   promoteItemToLimited,
+  listPlaceGamepasses,
+  createPlaceGamepass,
+  updatePlaceGamepass,
+  buyPlaceGamepass,
 } from './economy';
-import { ALL_BADGES, PLACE_BY_ID, PLACES } from '../src/platform/places';
+import { ALL_BADGES, PLACE_BY_ID, PLACES, type PlaceId } from '../src/platform/places';
+import { getOfficialPlaceRecord } from '../src/platform/officialPlaces';
 import { sanitizeCustomSfxList } from '../src/engine/audio/sfxAsset';
 import { sanitizeGui } from '../src/engine/gui';
 
@@ -95,6 +100,7 @@ function sanitizeUserForSelf(user: UserRecord, repo: RoadblocksRepository) {
     ownedFaces: user.ownedFaces,
     ownedTShirts: user.ownedTShirts,
     ownedCustomTShirts: user.ownedCustomTShirts,
+    ownedGamepasses: Array.isArray(user.ownedGamepasses) ? user.ownedGamepasses : [],
     limitedInstances: Object.values(repo.state.limitedInstances || {}).filter((i) => i.ownerId === user.id),
     badges: user.badges,
     favorites: user.favorites,
@@ -531,7 +537,15 @@ export async function startServer(
   });
 
   app.get('/api/places/:id', (req, res) => {
-    const p = repo.state.places[req.params.id];
+    const id = req.params.id;
+    let p = repo.state.places[id];
+    if (!p) {
+      const official = getOfficialPlaceRecord(id as PlaceId);
+      if (official) {
+        const c = repo.state.officialCounters[id] || { visits: 0, likes: 0, dislikes: 0, favorites: 0 };
+        p = { ...official, visits: c.visits, likes: c.likes, dislikes: c.dislikes, favorites: c.favorites };
+      }
+    }
     if (!p) { res.status(404).json({ error: 'Place not found.' }); return; }
     const user = authUser(req);
     res.json({ place: sanitizePlaceForPlay(p, user?.id, !!user?.isOfficial) });
@@ -573,6 +587,7 @@ export async function startServer(
           if (typeof v.d === 'number' && Number.isFinite(v.d)) entry.d = Math.max(0.05, Math.min(50, v.d));
           if (typeof v.f === 'number' && Number.isFinite(v.f)) entry.f = Math.max(0, Math.min(2, v.f));
           if (typeof v.r === 'number' && Number.isFinite(v.r)) entry.r = Math.max(0, Math.min(1.5, v.r));
+          if (typeof v.cd === 'number' && Number.isFinite(v.cd)) entry.cd = Math.max(2, Math.min(256, v.cd));
           if (Object.keys(entry).length > 0) cleanPhys[idx] = entry;
         }
       }
@@ -854,6 +869,74 @@ export async function startServer(
     if (!text) { res.status(400).json({ error: 'Comment cannot be empty.' }); return; }
     const entry = repo.addGuestbookEntry(req.params.id, user.username, user.avatar, text);
     res.status(201).json({ comment: entry });
+  });
+
+  // --- Place Gamepasses ---
+  app.get('/api/places/:id/gamepasses', (req, res) => {
+    if (!repo.state.places[req.params.id]) {
+      res.status(404).json({ error: 'Place not found.' });
+      return;
+    }
+    const viewer = authUser(req);
+    res.json({ gamepasses: listPlaceGamepasses(repo.state, req.params.id, viewer?.id) });
+  });
+
+  app.post('/api/places/:id/gamepasses', rateLimit('gamepass', 15, 60_000), async (req, res) => {
+    const auth = authUser(req);
+    if (!auth) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const out = await repo.withEconomyLock(() => {
+      const user = repo.findUserById(auth.id);
+      if (!user) return { ok: false as const, status: 401, error: 'Sign in required.' };
+      return createPlaceGamepass(repo.state, user, req.params.id, req.body || {});
+    });
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    res.status(201).json({ gamepass: out.gamepass });
+  });
+
+  app.patch('/api/gamepasses/:passId', rateLimit('gamepass', 20, 60_000), async (req, res) => {
+    const auth = authUser(req);
+    if (!auth) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const out = await repo.withEconomyLock(() => {
+      const user = repo.findUserById(auth.id);
+      if (!user) return { ok: false as const, status: 401, error: 'Sign in required.' };
+      return updatePlaceGamepass(repo.state, user, req.params.passId, req.body || {});
+    });
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    res.json({ gamepass: out.gamepass });
+  });
+
+  app.post('/api/gamepasses/:passId/buy', rateLimit('economy', 30, 60_000), async (req, res) => {
+    const auth = authUser(req);
+    if (!auth) { res.status(401).json({ error: 'Sign in to purchase gamepasses.' }); return; }
+    const out = await repo.withEconomyLock(() => {
+      const user = repo.findUserById(auth.id);
+      if (!user) return { ok: false as const, status: 401, error: 'Sign in to purchase gamepasses.' };
+      const r = buyPlaceGamepass(repo.state, user, req.params.passId);
+      if (!r.ok) return r;
+      let saleNotification: { creatorId: string; notification: ReturnType<RoadblocksRepository['addNotification']> } | undefined;
+      if (r.creatorPayout) {
+        const n = repo.addNotification(
+          r.creatorPayout.creatorId,
+          'sale',
+          `${user.username} bought your Gamepass "${r.creatorPayout.passName}" for "${r.creatorPayout.placeTitle}"! You earned +${r.creatorPayout.payoutBux} R$ (70% creator share).`
+        );
+        saleNotification = { creatorId: r.creatorPayout.creatorId, notification: n };
+      }
+      return {
+        ok: true as const,
+        gamepass: r.gamepass,
+        payout: r.payout,
+        user: sanitizeUserForSelf(user, repo),
+        buyerId: user.id,
+        saleNotification,
+      };
+    });
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    if (out.saleNotification) {
+      hub.notifyUser(out.saleNotification.creatorId, out.saleNotification.notification);
+    }
+    hub.notifyGamepassGrant(out.buyerId, out.gamepass.id);
+    res.json({ ok: true, gamepass: out.gamepass, payout: out.payout, user: out.user });
   });
 
   // --- Catalog & Custom 16x16 T-Shirts ---
@@ -1222,16 +1305,21 @@ export async function startServer(
   });
 
   // --- Delete Published Place (creator only) ---
-  app.delete('/api/places/:id', (req, res) => {
-    const user = authUser(req);
-    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
-    const existing = repo.state.places[req.params.id];
-    if (!existing) { res.status(404).json({ error: 'Place not found.' }); return; }
-    if (existing.creatorId !== user.id) {
-      res.status(403).json({ error: 'You can only delete your own Place.' });
-      return;
-    }
-    repo.deletePlace(req.params.id, user.id);
+  app.delete('/api/places/:id', async (req, res) => {
+    const auth = authUser(req);
+    if (!auth) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const out = await repo.withEconomyLock(() => {
+      const user = repo.findUserById(auth.id);
+      if (!user) return { ok: false as const, status: 401, error: 'Sign in required.' };
+      const existing = repo.state.places[req.params.id];
+      if (!existing) return { ok: false as const, status: 404, error: 'Place not found.' };
+      if (existing.creatorId !== user.id) {
+        return { ok: false as const, status: 403, error: 'You can only delete your own Place.' };
+      }
+      repo.deletePlace(req.params.id, user.id);
+      return { ok: true as const };
+    });
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
     res.json({ ok: true });
   });
 

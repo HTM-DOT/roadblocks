@@ -1,0 +1,1218 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  WorldState,
+  MAX_BRICKS,
+  MAT_STUDDED,
+  MAT_SMOOTH,
+  MAT_NEON,
+  SHAPE_BOX,
+  SHAPE_WEDGE,
+  SHAPE_CYLINDER,
+  SHAPE_SPHERE,
+  SHAPE_CORNER_WEDGE,
+  BF_SOLID,
+  BF_DYNAMIC,
+  BF_MOVING,
+  BF_BURNING,
+  BF_VANISHING,
+  BF_SPLEEF,
+  NPC_ENEMY,
+  PROJ_ROCKET,
+  PROJ_BOMB,
+  TOOL_SWORD,
+  TOOL_ROCKET,
+} from './physics';
+import {
+  RenderBatches,
+  INSTANCE_FLOATS,
+  INSTANCE_BYTES,
+  MAX_BRICK_INST,
+  MAX_TRANSP_INST,
+  MAX_WEDGE_INST,
+  MAX_WEDGE_TRANSP_INST,
+  MAX_SPHERE_INST,
+  MAX_PROP_INST,
+  MAX_POINT_LIGHTS,
+  PROP_MESH_COUNT,
+  PROP_CYL,
+  PROP_CORNER_WEDGE,
+  PROP_SPHERE,
+} from './instanceBuilder';
+import {
+  mat4Perspective,
+  mat4LookAt,
+  mat4Multiply,
+  mat4Ortho,
+  mat4FromPosEulerScale,
+  mat4FromPosQuatScale,
+} from './math';
+import { AVATAR_BYTES } from './avatar';
+import { WebGL2FallbackRenderer } from './rendererWebGL2';
+import { WebGPURenderer } from './rendererWebGPU';
+
+function createRng(seed: number): () => number {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+function makeCamera(
+  camX: number, camY: number, camZ: number,
+  targetX: number, targetY: number, targetZ: number
+) {
+  const proj = new Float32Array(16);
+  const view = new Float32Array(16);
+  const vp = new Float32Array(16);
+  mat4Perspective(proj, (65 * Math.PI) / 180, 16 / 9, 0.25, 1800, false);
+  mat4LookAt(view, camX, camY, camZ, targetX, targetY, targetZ, 0, 1, 0);
+  mat4Multiply(vp, proj, view);
+
+  const lProj = new Float32Array(16);
+  const lView = new Float32Array(16);
+  const lvp = new Float32Array(16);
+  mat4Ortho(lProj, -80, 80, -80, 80, -200, 250, false);
+  mat4LookAt(lView, targetX + 60, targetY + 110, targetZ + 55, targetX, targetY, targetZ, 0, 1, 0);
+  mat4Multiply(lvp, lProj, lView);
+
+  return { vp, lvp, camX, camY, camZ };
+}
+
+// Reference HEAD implementation for brick culling, matrix emission, and point lights.
+// Used to verify 100% behavioral equivalence of the spatial-chunked builder.
+interface RefBrickOutput {
+  brickOpaque: number[][];
+  brickTransp: number[][];
+  wedgeOpaque: number[][];
+  wedgeTransp: number[][];
+  spheres: number[][];
+  props: number[][][];
+  pointLights: { pos: number[]; col: number[]; d2: number }[];
+  culledCount: number;
+}
+
+function extractRefPlanes(vp: Float32Array): Float32Array {
+  const p = new Float32Array(24);
+  p[0] = vp[3] + vp[0];  p[1] = vp[7] + vp[4];  p[2] = vp[11] + vp[8];  p[3] = vp[15] + vp[12];
+  p[4] = vp[3] - vp[0];  p[5] = vp[7] - vp[4];  p[6] = vp[11] - vp[8];  p[7] = vp[15] - vp[12];
+  p[8] = vp[3] + vp[1];  p[9] = vp[7] + vp[5];  p[10] = vp[11] + vp[9]; p[11] = vp[15] + vp[13];
+  p[12] = vp[3] - vp[1]; p[13] = vp[7] - vp[5]; p[14] = vp[11] - vp[9]; p[15] = vp[15] - vp[13];
+  p[16] = vp[3] + vp[2]; p[17] = vp[7] + vp[6]; p[18] = vp[11] + vp[10]; p[19] = vp[15] + vp[14];
+  p[20] = vp[3] - vp[2]; p[21] = vp[7] - vp[6]; p[22] = vp[11] - vp[10]; p[23] = vp[15] - vp[14];
+  return p;
+}
+
+function refAabbInFrustum(
+  cx: number, cy: number, cz: number,
+  hx: number, hy: number, hz: number,
+  p: Float32Array
+): boolean {
+  for (let i = 0; i < 24; i += 4) {
+    const a = p[i], b = p[i + 1], c = p[i + 2], d = p[i + 3];
+    const r = hx * Math.abs(a) + hy * Math.abs(b) + hz * Math.abs(c);
+    if (a * cx + b * cy + c * cz + d < -r) return false;
+  }
+  return true;
+}
+
+function buildReferenceBricks(
+  world: WorldState,
+  viewProj?: Float32Array,
+  camX?: number,
+  camY?: number,
+  camZ?: number,
+  lightViewProj?: Float32Array
+): RefBrickOutput {
+  const out: RefBrickOutput = {
+    brickOpaque: [],
+    brickTransp: [],
+    wedgeOpaque: [],
+    wedgeTransp: [],
+    spheres: [],
+    props: Array.from({ length: PROP_MESH_COUNT }, () => []),
+    pointLights: [],
+    culledCount: 0,
+  };
+  const lightRefX = camX ?? 0;
+  const lightRefY = camY ?? 12;
+  const lightRefZ = camZ ?? 0;
+
+  const doCull = !!viewProj && world.brickCount > 64;
+  const hasShadowFrustum = doCull && !!lightViewProj;
+  const frustumPlanes = doCull && viewProj ? extractRefPlanes(viewProj) : null;
+  const shadowPlanes = hasShadowFrustum && lightViewProj ? extractRefPlanes(lightViewProj) : null;
+
+  const quakeX = world.quakeIntensity > 0 ? Math.sin(world.simTime * 42) * world.quakeIntensity : 0;
+  const quakeZ = world.quakeIntensity > 0 ? Math.cos(world.simTime * 37) * world.quakeIntensity : 0;
+  const tmp = new Float32Array(24);
+
+  for (let i = 0; i < world.brickCount; i++) {
+    if (!world.bActive[i]) continue;
+    const cx = world.bPosX[i] + quakeX;
+    const cy = world.bPosY[i];
+    const cz = world.bPosZ[i] + quakeZ;
+    const hx = world.bHalfX[i];
+    const hy = world.bHalfY[i];
+    const hz = world.bHalfZ[i];
+    const whx = world.brickWorldHalfX(i);
+    const whz = world.brickWorldHalfZ(i);
+    const isDyn = (world.bFlags[i] & BF_DYNAMIC) !== 0;
+    const qo = i * 4;
+    const qx = world.bQuat[qo];
+    const qy = world.bQuat[qo + 1];
+    const qz = world.bQuat[qo + 2];
+    const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
+    const is90Y = Math.abs(qy) <= 1e-4 || Math.abs(Math.abs(qy) - Math.SQRT1_2) <= 1e-3 || Math.abs(Math.abs(qy) - 1) <= 1e-3;
+    const hasQuat = isDyn || Math.abs(qx) > 1e-4 || Math.abs(qz) > 1e-4 || (!is90Y && Math.abs(qy) > 1e-4);
+    const a = world.bAlpha[i];
+
+    if (doCull && frustumPlanes) {
+      const ex = (hasQuat ? Math.hypot(hx, hy, hz) : whx) + 0.25;
+      const ey = (hasQuat ? Math.hypot(hx, hy, hz) : hy) + 0.25;
+      const ez = (hasQuat ? Math.hypot(hx, hy, hz) : whz) + 0.25;
+      if (!refAabbInFrustum(cx, cy, cz, ex, ey, ez, frustumPlanes)) {
+        const castsVisibleShadow = a >= 0.99 && !!shadowPlanes && refAabbInFrustum(cx, cy, cz, ex, ey, ez, shadowPlanes);
+        if (!castsVisibleShadow) {
+          out.culledCount++;
+          continue;
+        }
+      }
+    }
+
+    let r = world.bColR[i];
+    let g = world.bColG[i];
+    let b = world.bColB[i];
+    let mat = world.bMat[i];
+    if ((world.bFlags[i] & (BF_VANISHING | BF_SPLEEF)) && world.bTimer[i] > 0) {
+      const blink = Math.sin(world.simTime * 38) > 0 ? 1 : 0;
+      r = blink ? 1.0 : 0.98;
+      g = blink ? 0.96 : 0.22;
+      b = blink ? 0.96 : 0.18;
+      mat = MAT_NEON;
+    } else if (world.bFlags[i] & BF_BURNING) {
+      const flicker = 0.5 + 0.5 * Math.sin(world.simTime * 18 + i * 1.7);
+      r = 1.0;
+      g = 0.22 + flicker * 0.35;
+      b = 0.04;
+      mat = MAT_NEON;
+    }
+
+    if (mat === MAT_NEON) {
+      const maxH = Math.max(hx, hy, hz);
+      const radius = Math.min(36, Math.max(10, maxH * 3.5 + 10));
+      const dx = cx - lightRefX;
+      const dy = cy - lightRefY;
+      const dz = cz - lightRefZ;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      const maxDist = radius + 140;
+      if (d2 <= maxDist * maxDist) {
+        const intensity = Math.min(1.4, 0.72 + maxH * 0.08);
+        const entry = { pos: [cx, cy, cz, radius], col: [r, g, b, intensity], d2 };
+        if (out.pointLights.length < MAX_POINT_LIGHTS) {
+          out.pointLights.push(entry);
+        } else {
+          let farIdx = 0;
+          for (let k = 1; k < MAX_POINT_LIGHTS; k++) {
+            if (out.pointLights[k].d2 > out.pointLights[farIdx].d2) farIdx = k;
+          }
+          if (d2 < out.pointLights[farIdx].d2) out.pointLights[farIdx] = entry;
+        }
+      }
+    }
+
+    const rot = world.bRotY[i] & 3;
+    const shape = world.bShape[i];
+    const sx = hx * 2, sy = hy * 2, sz = hz * 2;
+    const opaque = a >= 0.99;
+
+    const pushMat = (target: number[][], max: number, alphaVal: number) => {
+      if (target.length >= max) return;
+      tmp[16] = r; tmp[17] = g; tmp[18] = b; tmp[19] = alphaVal;
+      tmp[20] = mat; tmp[21] = sx; tmp[22] = sy; tmp[23] = sz;
+      target.push(Array.from(tmp));
+    };
+
+    if (shape === SHAPE_SPHERE) {
+      if (hasQuat) {
+        mat4FromPosQuatScale(tmp, 0, cx, cy, cz, qx, qy, qz, qw, sx, sy, sz);
+        pushMat(out.spheres, MAX_SPHERE_INST, 1.0);
+      } else {
+        mat4FromPosEulerScale(tmp, 0, cx, cy, cz, 0, 0, 0, sx, sy, sz);
+        pushMat(out.spheres, MAX_SPHERE_INST, a);
+      }
+    } else if (shape === SHAPE_CYLINDER) {
+      if (hasQuat) {
+        mat4FromPosQuatScale(tmp, 0, cx, cy, cz, qx, qy, qz, qw, sx, sy, sz);
+      } else {
+        mat4FromPosEulerScale(tmp, 0, cx, cy, cz, 0, rot * (Math.PI * 0.5), 0, sx, sy, sz);
+      }
+      pushMat(out.props[PROP_CYL], MAX_PROP_INST, 1.0);
+    } else if (shape === SHAPE_CORNER_WEDGE) {
+      if (hasQuat) {
+        mat4FromPosQuatScale(tmp, 0, cx, cy, cz, qx, qy, qz, qw, sx, sy, sz);
+      } else {
+        mat4FromPosEulerScale(tmp, 0, cx, cy, cz, 0, rot * (Math.PI * 0.5), 0, sx, sy, sz);
+      }
+      pushMat(out.props[PROP_CORNER_WEDGE], MAX_PROP_INST, 1.0);
+    } else if (shape === SHAPE_WEDGE) {
+      if (hasQuat) {
+        mat4FromPosQuatScale(tmp, 0, cx, cy, cz, qx, qy, qz, qw, sx, sy, sz);
+      } else {
+        mat4FromPosEulerScale(tmp, 0, cx, cy, cz, 0, rot * (Math.PI * 0.5), 0, sx, sy, sz);
+      }
+      pushMat(opaque ? out.wedgeOpaque : out.wedgeTransp, opaque ? MAX_WEDGE_INST : MAX_WEDGE_TRANSP_INST, a);
+    } else {
+      if (hasQuat) {
+        mat4FromPosQuatScale(tmp, 0, cx, cy, cz, qx, qy, qz, qw, sx, sy, sz);
+      } else if (rot !== 0) {
+        mat4FromPosEulerScale(tmp, 0, cx, cy, cz, 0, rot * (Math.PI * 0.5), 0, sx, sy, sz);
+      } else {
+        tmp[0] = sx; tmp[1] = 0; tmp[2] = 0; tmp[3] = 0;
+        tmp[4] = 0; tmp[5] = sy; tmp[6] = 0; tmp[7] = 0;
+        tmp[8] = 0; tmp[9] = 0; tmp[10] = sz; tmp[11] = 0;
+        tmp[12] = cx; tmp[13] = cy; tmp[14] = cz; tmp[15] = 1;
+      }
+      pushMat(opaque ? out.brickOpaque : out.brickTransp, opaque ? MAX_BRICK_INST : MAX_TRANSP_INST, a);
+    }
+  }
+  return out;
+}
+
+function extractRecords(buf: Float32Array, count: number): number[][] {
+  const res: number[][] = [];
+  for (let i = 0; i < count; i++) {
+    const o = i * INSTANCE_FLOATS;
+    const row = new Array<number>(INSTANCE_FLOATS);
+    for (let k = 0; k < INSTANCE_FLOATS; k++) row[k] = buf[o + k];
+    res.push(row);
+  }
+  return res;
+}
+
+function compareRecordsCanonical(a: number[], b: number[]): number {
+  const keys = [12, 13, 14, 20, 21, 22, 23, 16, 17, 18, 19, 0, 2, 8, 10, 1, 5, 6];
+  for (const k of keys) {
+    const d = a[k] - b[k];
+    if (Math.abs(d) > 1e-4) return d;
+  }
+  return 0;
+}
+
+function assertBatchesEquivalent(actual: number[][], expected: number[][], label: string, eps = 1e-4): void {
+  assert.equal(actual.length, expected.length, `${label} count mismatch (${actual.length} vs ${expected.length})`);
+  const sA = [...actual].sort(compareRecordsCanonical);
+  const sE = [...expected].sort(compareRecordsCanonical);
+  for (let i = 0; i < sA.length; i++) {
+    for (let k = 0; k < INSTANCE_FLOATS; k++) {
+      const diff = Math.abs(sA[i][k] - sE[i][k]);
+      assert.ok(
+        diff <= eps,
+        `${label}[${i}][${k}] mismatch: actual=${sA[i][k]} expected=${sE[i][k]} (diff=${diff})`
+      );
+    }
+  }
+}
+
+function buildMixedWorld(includeEntities = false): WorldState {
+  const w = new WorldState();
+  const rng = createRng(4242);
+
+  // 180 bricks spread across multiple 32x32 chunks (both inside and outside frustum)
+  for (let i = 0; i < 180; i++) {
+    const gx = (i % 15) - 7;
+    const gz = Math.floor(i / 15) - 6;
+    const x = gx * 22 + (rng() - 0.5) * 4;
+    const z = gz * 22 + (rng() - 0.5) * 4;
+    const y = 2 + (i % 5) * 3;
+    const sx = 2 + (i % 4) * 1.5;
+    const sy = 1.2 + (i % 3);
+    const sz = 2 + ((i + 1) % 4) * 1.5;
+    const isTransp = i % 9 === 0;
+    const alpha = isTransp ? 0.5 : 1.0;
+    const isNeon = i % 7 === 0;
+    const mat = isNeon ? MAT_NEON : (i % 2 === 0 ? MAT_STUDDED : MAT_SMOOTH);
+    const r = 0.2 + ((i * 37) % 80) / 100;
+    const g = 0.2 + ((i * 53) % 80) / 100;
+    const b = 0.2 + ((i * 71) % 80) / 100;
+
+    const idx = w.addBrick(x, y, z, sx, sy, sz, r, g, b, mat, BF_SOLID, alpha, 0);
+    // Assign varied shapes
+    const m = i % 10;
+    if (m === 1) w.bShape[idx] = SHAPE_WEDGE;
+    else if (m === 2) w.bShape[idx] = SHAPE_SPHERE;
+    else if (m === 3) w.bShape[idx] = SHAPE_CYLINDER;
+    else if (m === 4) w.bShape[idx] = SHAPE_CORNER_WEDGE;
+
+    // Assign rotY = 0..3
+    if (i % 5 !== 0) {
+      w.setBrickRotation(idx, i % 4);
+    }
+
+    // Arbitrary quaternion static bricks
+    if (i % 17 === 0) {
+      const ang = 0.7;
+      const len = Math.hypot(0.3 * Math.sin(ang), 0.9 * Math.sin(ang), 0.2 * Math.sin(ang), Math.cos(ang));
+      w.setBrickQuat(
+        idx,
+        (0.3 * Math.sin(ang)) / len,
+        (0.9 * Math.sin(ang)) / len,
+        (0.2 * Math.sin(ang)) / len,
+        Math.cos(ang) / len
+      );
+    }
+
+    // Dynamic / moving / burning / vanishing bricks
+    if (i % 23 === 0) {
+      w.setBrickAnchored(idx, false, true);
+    } else if (i % 29 === 0) {
+      w.setBrickMotion(idx, 0, 4, 1.5, 0.3);
+    } else if (i % 31 === 0) {
+      w.bFlags[idx] |= BF_BURNING;
+    } else if (i % 37 === 0) {
+      w.bFlags[idx] |= BF_VANISHING;
+      w.bTimer[idx] = 1.2;
+    }
+  }
+
+  // Oversized baseplate spanning multiple 32x32 chunks
+  w.addBrick(0, -1, 0, 120, 2, 120, 0.3, 0.6, 0.3, MAT_STUDDED, BF_SOLID, 1.0, 0);
+
+  if (includeEntities) {
+    // Player 0 with hat + custom T-shirt + sword
+    w.pConnected[0] = 1;
+    w.pAlive[0] = 1;
+    w.pPosX[0] = 4; w.pPosY[0] = 2; w.pPosZ[0] = 8;
+    w.pYaw[0] = 0.6;
+    w.pGrounded[0] = 1;
+    w.pAvatar[0 * AVATAR_BYTES + 7] = 6; // Golden Crown
+    w.pHasCustomTShirt[0] = 1;
+    for (let px = 0; px < 256; px++) w.pCustomTShirt[px] = (px % 5 === 0) ? 3 : 0;
+    w.pToolSlot[0] = 1;
+
+    // Player 1 with hat 29 (Sculpted Ears) + rocket launcher
+    w.pConnected[1] = 1;
+    w.pAlive[1] = 1;
+    w.pPosX[1] = -6; w.pPosY[1] = 2; w.pPosZ[1] = 12;
+    w.pYaw[1] = -0.4;
+    w.pGrounded[1] = 1;
+    w.pAvatar[1 * AVATAR_BYTES + 7] = 29;
+    w.pToolSlot[1] = 2;
+
+    // Enemy NPC
+    w.npcCount = 1;
+    w.nActive[0] = 1;
+    w.nHp[0] = 100;
+    w.nMode[0] = NPC_ENEMY;
+    w.nPosX[0] = 10; w.nPosY[0] = 2; w.nPosZ[0] = -4;
+    w.nGrounded[0] = 1;
+
+    // Debris
+    w.dActive[0] = 1;
+    w.dPosX[0] = 2; w.dPosY[0] = 5; w.dPosZ[0] = 2;
+    w.dHalfX[0] = 0.5; w.dHalfY[0] = 0.5; w.dHalfZ[0] = 0.5;
+    w.dQuat[3] = 1;
+
+    // Projectiles
+    w.prActive[0] = 1; w.prType[0] = PROJ_ROCKET;
+    w.prPosX[0] = 0; w.prPosY[0] = 8; w.prPosZ[0] = 5;
+    w.prActive[1] = 1; w.prType[1] = PROJ_BOMB;
+    w.prPosX[1] = 3; w.prPosY[1] = 6; w.prPosZ[1] = 4;
+
+    // Particles
+    for (let pt = 0; pt < 10; pt++) {
+      w.ptActive[pt] = 1;
+      w.ptLife[pt] = 0.4;
+      w.ptMaxLife[pt] = 1.0;
+      w.ptSize[pt] = 0.5;
+      w.ptPosX[pt] = pt * 1.5;
+      w.ptPosY[pt] = 4;
+      w.ptPosZ[pt] = 3;
+    }
+  }
+
+  w.simTime = 5.25;
+  return w;
+}
+
+test('1. Equivalence: mixed brick scene with frustum + shadow culling, unculled, and quakeIntensity > 0', () => {
+  const world = buildMixedWorld(false);
+  const cam = makeCamera(0, 28, 95, 0, 5, -20);
+  const batches = new RenderBatches();
+
+  // Case A: Culled with viewProj + lightViewProj
+  batches.buildFromWorld(world, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  const refCulled = buildReferenceBricks(world, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+
+  assert.equal(batches.lastCulledCount, refCulled.culledCount, 'culledCount mismatch');
+  assertBatchesEquivalent(extractRecords(batches.brickOpaque, batches.brickOpaqueCount), refCulled.brickOpaque, 'brickOpaque (culled)');
+  assertBatchesEquivalent(extractRecords(batches.brickTransp, batches.brickTranspCount), refCulled.brickTransp, 'brickTransp (culled)');
+  assertBatchesEquivalent(extractRecords(batches.wedgeOpaque, batches.wedgeOpaqueCount), refCulled.wedgeOpaque, 'wedgeOpaque (culled)');
+  assertBatchesEquivalent(extractRecords(batches.wedgeTransp, batches.wedgeTranspCount), refCulled.wedgeTransp, 'wedgeTransp (culled)');
+  assertBatchesEquivalent(extractRecords(batches.spheres, batches.sphereCount), refCulled.spheres, 'spheres (culled)');
+  for (let p = 0; p < PROP_MESH_COUNT; p++) {
+    assertBatchesEquivalent(extractRecords(batches.props[p], batches.propCount[p]), refCulled.props[p], `props[${p}] (culled)`);
+  }
+
+  // Verify point lights equivalence (nearest 16 MAT_NEON bricks that passed culling)
+  assert.equal(batches.pointLightCount, refCulled.pointLights.length, 'pointLightCount mismatch');
+  const actualLights: number[][] = [];
+  for (let i = 0; i < batches.pointLightCount; i++) {
+    const o = i * 4;
+    actualLights.push([
+      batches.pointLightPos[o], batches.pointLightPos[o + 1], batches.pointLightPos[o + 2], batches.pointLightPos[o + 3],
+      batches.pointLightCol[o], batches.pointLightCol[o + 1], batches.pointLightCol[o + 2], batches.pointLightCol[o + 3],
+    ]);
+  }
+  const expectedLights = refCulled.pointLights.map((l) => [...l.pos, ...l.col]);
+  const sortLights = (a: number[], b: number[]) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]);
+  actualLights.sort(sortLights);
+  expectedLights.sort(sortLights);
+  for (let i = 0; i < actualLights.length; i++) {
+    for (let k = 0; k < 8; k++) {
+      assert.ok(Math.abs(actualLights[i][k] - expectedLights[i][k]) <= 1e-4, `pointLight[${i}][${k}] mismatch`);
+    }
+  }
+
+  // Case B: Unculled (viewProj = undefined)
+  batches.buildFromWorld(world, -1, undefined, cam.camX, cam.camY, cam.camZ, undefined);
+  const refUnculled = buildReferenceBricks(world, undefined, cam.camX, cam.camY, cam.camZ, undefined);
+  assert.equal(batches.lastCulledCount, 0);
+  assertBatchesEquivalent(extractRecords(batches.brickOpaque, batches.brickOpaqueCount), refUnculled.brickOpaque, 'brickOpaque (unculled)');
+  assertBatchesEquivalent(extractRecords(batches.brickTransp, batches.brickTranspCount), refUnculled.brickTransp, 'brickTransp (unculled)');
+  assertBatchesEquivalent(extractRecords(batches.wedgeOpaque, batches.wedgeOpaqueCount), refUnculled.wedgeOpaque, 'wedgeOpaque (unculled)');
+  assertBatchesEquivalent(extractRecords(batches.wedgeTransp, batches.wedgeTranspCount), refUnculled.wedgeTransp, 'wedgeTransp (unculled)');
+  assertBatchesEquivalent(extractRecords(batches.spheres, batches.sphereCount), refUnculled.spheres, 'spheres (unculled)');
+
+  // Case C: quakeIntensity > 0
+  world.quakeIntensity = 0.65;
+  batches.buildFromWorld(world, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  const refQuake = buildReferenceBricks(world, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(batches.lastCulledCount, refQuake.culledCount, 'culledCount mismatch (quake)');
+  assertBatchesEquivalent(extractRecords(batches.brickOpaque, batches.brickOpaqueCount), refQuake.brickOpaque, 'brickOpaque (quake)');
+  assertBatchesEquivalent(extractRecords(batches.wedgeOpaque, batches.wedgeOpaqueCount), refQuake.wedgeOpaque, 'wedgeOpaque (quake)');
+
+  // Case D: Full scene with players (hats + custom T-shirt + tools), NPCs, debris, projectiles, particles
+  const entityWorld = buildMixedWorld(true);
+  const entityBatches = new RenderBatches();
+  entityBatches.buildFromWorld(entityWorld, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.ok(entityBatches.headCount >= 3, 'expected 2 players + 1 NPC heads');
+  assert.ok(entityBatches.sphereCount > 0, 'expected spheres from hats/tools/projectiles');
+  assert.ok(entityBatches.brickTranspCount >= 10, 'expected particles + transparent bricks');
+});
+
+test('2. Cache invalidation across every WorldState mutation path', () => {
+  const w = new WorldState();
+  // Create enough bricks (>64) so culling is active
+  for (let i = 0; i < 80; i++) {
+    w.addBrick((i % 10) * 4 - 20, 2, Math.floor(i / 10) * 4 - 16, 2, 2, 2, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  const cam = makeCamera(0, 30, 50, 0, 2, 0);
+  const batches = new RenderBatches();
+
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  const baseCount = batches.brickOpaqueCount;
+  assert.equal(baseCount, 80);
+
+  // 2a. addBrick
+  let prevVer = w.renderStaticVersion;
+  const addedIdx = w.addBrick(0, 6, 0, 2, 2, 2, 1, 0, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  assert.notEqual(w.renderStaticVersion, prevVer, 'addBrick must bump renderStaticVersion');
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(batches.brickOpaqueCount, 81);
+
+  // 2b. addWedge
+  prevVer = w.renderStaticVersion;
+  const wedgeIdx = w.addWedge(4, 6, 0, 2, 2, 2, 0, 1, 0, 1, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  assert.notEqual(w.renderStaticVersion, prevVer, 'addWedge must bump renderStaticVersion');
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(batches.wedgeOpaqueCount, 1);
+
+  // 2c. setBrickRotation
+  prevVer = w.renderStaticVersion;
+  w.setBrickRotation(wedgeIdx, 2);
+  assert.notEqual(w.renderStaticVersion, prevVer, 'setBrickRotation must bump renderStaticVersion');
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  // For rot=2, m00 = -sx = -2
+  assert.ok(Math.abs(batches.wedgeOpaque[0] - (-2)) < 1e-4, 'wedge rotation should update in cache');
+
+  // 2d. setBrickQuat
+  prevVer = w.renderStaticVersion;
+  w.setBrickQuat(addedIdx, 0, 0, Math.SQRT1_2, Math.SQRT1_2);
+  assert.notEqual(w.renderStaticVersion, prevVer, 'setBrickQuat must bump renderStaticVersion');
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+
+  // 2e. setBrickMotion
+  prevVer = w.renderStaticVersion;
+  w.setBrickMotion(addedIdx, 0, 3, 2, 0);
+  assert.notEqual(w.renderStaticVersion, prevVer, 'setBrickMotion must bump renderStaticVersion');
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  // Moving brick leaves static prefix, enters dynamic tail
+  assert.equal(batches.staticBrickOpaqueCount, 80);
+  assert.equal(batches.brickOpaqueCount, 81);
+
+  // 2f. setBrickActive(idx, 0, true) with skipNetMark = true AND setBrickActive(idx, 1, false)
+  prevVer = w.renderStaticVersion;
+  w.setBrickActive(0, 0, true);
+  assert.notEqual(w.renderStaticVersion, prevVer, 'setBrickActive(skipNetMark=true) must bump renderStaticVersion');
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(batches.staticBrickOpaqueCount, 79);
+
+  prevVer = w.renderStaticVersion;
+  w.setBrickActive(0, 1, false);
+  assert.notEqual(w.renderStaticVersion, prevVer, 'setBrickActive(1, false) must bump renderStaticVersion');
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(batches.staticBrickOpaqueCount, 80);
+
+  // 2g. setBrickAnchored(idx, false, true) with skipNetMark = true AND setBrickAnchored(idx, true, true)
+  prevVer = w.renderStaticVersion;
+  w.setBrickAnchored(1, false, true);
+  assert.notEqual(w.renderStaticVersion, prevVer, 'setBrickAnchored(false, skipNetMark=true) must bump renderStaticVersion');
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(batches.staticBrickOpaqueCount, 79);
+
+  prevVer = w.renderStaticVersion;
+  w.setBrickAnchored(1, true, true);
+  assert.notEqual(w.renderStaticVersion, prevVer, 'setBrickAnchored(true, skipNetMark=true) must bump renderStaticVersion');
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(batches.staticBrickOpaqueCount, 80);
+
+  // 2h. Direct write + markRenderStaticDirty()
+  prevVer = w.renderStaticVersion;
+  w.bColR[2] = 0.99;
+  w.markRenderStaticDirty();
+  assert.notEqual(w.renderStaticVersion, prevVer, 'markRenderStaticDirty must bump renderStaticVersion');
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  let foundUpdatedColor = false;
+  for (let i = 0; i < batches.brickOpaqueCount; i++) {
+    if (Math.abs(batches.brickOpaque[i * INSTANCE_FLOATS + 16] - 0.99) < 1e-4) {
+      foundUpdatedColor = true;
+      break;
+    }
+  }
+  assert.ok(foundUpdatedColor, 'direct color edit + markRenderStaticDirty should be visible');
+
+  // 2i. quakeIntensity transition 0 -> 0.5 -> 0
+  w.simTime = 1.0;
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  const preQuakeX = batches.brickOpaque[12];
+  w.quakeIntensity = 0.5;
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  const duringQuakeX = batches.brickOpaque[12];
+  assert.notEqual(duringQuakeX, preQuakeX, 'quakeIntensity > 0 must offset brick positions');
+  w.quakeIntensity = 0;
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(batches.brickOpaque[12], preQuakeX, 'returning quakeIntensity to 0 must restore static positions');
+
+  // 2j. resetPools
+  prevVer = w.renderStaticVersion;
+  w.resetPools();
+  assert.notEqual(w.renderStaticVersion, prevVer, 'resetPools must bump renderStaticVersion');
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(batches.brickOpaqueCount, 0);
+  assert.equal(batches.wedgeOpaqueCount, 0);
+});
+
+test('2k. Static-camera fast-path preserves transparent prefix across frames with dynamic particles', () => {
+  const w = new WorldState();
+  // 70 opaque bricks + 4 static transparent bricks
+  for (let i = 0; i < 70; i++) {
+    w.addBrick((i % 10) * 3 - 15, 1, Math.floor(i / 10) * 3 - 10, 2, 2, 2, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  const transpPositions = [
+    [0, 3, 10],
+    [0, 3, 0],
+    [0, 3, -10],
+    [0, 3, -20],
+  ];
+  for (const [x, y, z] of transpPositions) {
+    w.addBrick(x, y, z, 2, 2, 2, 0.2, 0.7, 0.9, MAT_SMOOTH, BF_SOLID, 0.5, 0);
+  }
+
+  // Add 3 dynamic particles that sit BETWEEN the transparent bricks in depth
+  for (let p = 0; p < 3; p++) {
+    w.ptActive[p] = 1;
+    w.ptLife[p] = 0.5;
+    w.ptMaxLife[p] = 1.0;
+    w.ptSize[p] = 0.8;
+    w.ptPosX[p] = 0;
+    w.ptPosY[p] = 3;
+    w.ptPosZ[p] = 5 - p * 10; // z = 5, -5, -15 (interleaved with static transp bricks!)
+    w.ptColR[p] = 1; w.ptColG[p] = 0.2; w.ptColB[p] = 0.1;
+  }
+
+  const cam = makeCamera(0, 8, 30, 0, 3, 0);
+  const batches = new RenderBatches();
+
+  // Frame 1: builds cache + sorts interleaved static transparent bricks + dynamic particles
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(batches.brickTranspCount, 7);
+
+  // Frame 2: disable particles, same static camera -> must still emit the EXACT 4 static transparent bricks, uncorrupted!
+  w.ptActive[0] = 0;
+  w.ptActive[1] = 0;
+  w.ptActive[2] = 0;
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(batches.brickTranspCount, 4, 'static transparent prefix must not be corrupted by prior sortBatchBackToFront');
+
+  const zs: number[] = [];
+  for (let i = 0; i < batches.brickTranspCount; i++) {
+    zs.push(batches.brickTransp[i * INSTANCE_FLOATS + 14]);
+  }
+  // Sorted back-to-front from camZ = 30 -> z = -20, -10, 0, 10
+  assert.deepEqual(zs, [-20, -10, 0, 10]);
+});
+
+test('3. Capacity limits never throw RangeError', () => {
+  const batches = new RenderBatches();
+
+  // 3a. >2,100 spheres
+  {
+    const w = new WorldState();
+    for (let i = 0; i < 2150; i++) {
+      const idx = w.addBrick((i % 50) * 3, 2, Math.floor(i / 50) * 3, 2, 2, 2, 0.8, 0.2, 0.2, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+      w.bShape[idx] = SHAPE_SPHERE;
+    }
+    assert.doesNotThrow(() => batches.buildFromWorld(w, -1));
+    assert.equal(batches.sphereCount, MAX_SPHERE_INST);
+  }
+
+  // 3b. >8,200 wedges
+  {
+    const w = new WorldState();
+    for (let i = 0; i < 8250; i++) {
+      w.addWedge((i % 100) * 3, 2, Math.floor(i / 100) * 3, 2, 2, 2, 0.2, 0.8, 0.2, i % 4, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+    }
+    assert.doesNotThrow(() => batches.buildFromWorld(w, -1));
+    assert.equal(batches.wedgeOpaqueCount, MAX_WEDGE_INST);
+  }
+
+  // 3c. >16,500 transparent bricks
+  {
+    const w = new WorldState();
+    for (let i = 0; i < 16500; i++) {
+      w.addBrick((i % 128) * 3, 2, Math.floor(i / 128) * 3, 2, 2, 2, 0.2, 0.2, 0.8, MAT_SMOOTH, BF_SOLID, 0.5, 0);
+    }
+    assert.doesNotThrow(() => batches.buildFromWorld(w, -1, undefined, 0, 20, 0));
+    assert.equal(batches.brickTranspCount, MAX_TRANSP_INST);
+  }
+
+  // 3d. 60,000 opaque bricks
+  {
+    const w = new WorldState();
+    const n = Math.min(60000, MAX_BRICKS);
+    for (let i = 0; i < n; i++) {
+      w.addBrick((i % 250) * 3, 2, Math.floor(i / 250) * 3, 2, 2, 2, 0.6, 0.6, 0.6, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+    }
+    assert.doesNotThrow(() => batches.buildFromWorld(w, -1));
+    assert.equal(batches.brickOpaqueCount, n);
+  }
+});
+
+test('4. Static version tracking (staticBrickOpaqueVersion / staticWedgeOpaqueVersion)', () => {
+  const w = new WorldState();
+  for (let i = 0; i < 70; i++) {
+    w.addBrick((i % 10) * 3 - 15, 2, Math.floor(i / 10) * 3 - 10, 2, 2, 2, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  for (let i = 0; i < 5; i++) {
+    w.addWedge(i * 3 - 6, 4, 0, 2, 2, 2, 0.2, 0.8, 0.4, i % 4, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+
+  const cam1 = makeCamera(0, 25, 45, 0, 2, 0);
+  const cam2 = makeCamera(5, 25, 45, 0, 2, 0);
+  const batches = new RenderBatches();
+
+  // Frame 1
+  batches.buildFromWorld(w, -1, cam1.vp, cam1.camX, cam1.camY, cam1.camZ, cam1.lvp);
+  const bCount1 = batches.staticBrickOpaqueCount;
+  const bVer1 = batches.staticBrickOpaqueVersion;
+  const wCount1 = batches.staticWedgeOpaqueCount;
+  const wVer1 = batches.staticWedgeOpaqueVersion;
+  assert.equal(bCount1, 70);
+  assert.equal(wCount1, 5);
+
+  // Frame 2: identical camera + static scene -> counts and versions must NOT change
+  batches.buildFromWorld(w, -1, cam1.vp, cam1.camX, cam1.camY, cam1.camZ, cam1.lvp);
+  assert.equal(batches.staticBrickOpaqueCount, bCount1);
+  assert.equal(batches.staticBrickOpaqueVersion, bVer1);
+  assert.equal(batches.staticWedgeOpaqueCount, wCount1);
+  assert.equal(batches.staticWedgeOpaqueVersion, wVer1);
+
+  // Frame 3: camera moves -> versions MUST change
+  batches.buildFromWorld(w, -1, cam2.vp, cam2.camX, cam2.camY, cam2.camZ, cam2.lvp);
+  assert.notEqual(batches.staticBrickOpaqueVersion, bVer1);
+  assert.notEqual(batches.staticWedgeOpaqueVersion, wVer1);
+  const bVer3 = batches.staticBrickOpaqueVersion;
+  const wVer3 = batches.staticWedgeOpaqueVersion;
+
+  // Frame 4: static brick mutates -> versions MUST change
+  w.setBrickActive(0, 0, true);
+  batches.buildFromWorld(w, -1, cam2.vp, cam2.camX, cam2.camY, cam2.camZ, cam2.lvp);
+  assert.equal(batches.staticBrickOpaqueCount, 69);
+  assert.notEqual(batches.staticBrickOpaqueVersion, bVer3);
+  const bVer4 = batches.staticBrickOpaqueVersion;
+
+  // Frame 5: staticBrickOpaqueCount drops to 0 -> version MUST still change
+  w.resetPools();
+  batches.buildFromWorld(w, -1, cam2.vp, cam2.camX, cam2.camY, cam2.camZ, cam2.lvp);
+  assert.equal(batches.staticBrickOpaqueCount, 0);
+  assert.notEqual(batches.staticBrickOpaqueVersion, bVer4);
+  assert.equal(batches.staticWedgeOpaqueCount, 0);
+  assert.notEqual(batches.staticWedgeOpaqueVersion, wVer3);
+});
+
+test('5. WebGL2 partial GPU upload: full -> partial tail -> zero-upload -> camera/static/batches invalidation', () => {
+  interface SubDataCall {
+    buf: number;
+    dstByteOffset: number;
+    srcOffset: number;
+    length: number;
+  }
+  interface DrawCall {
+    vao: number;
+    instanceCount: number;
+  }
+
+  let nextVao = 1;
+  let nextBuf = 1;
+  let boundVao = 0;
+  let boundArrayBuf = 0;
+  const subDataCalls: SubDataCall[] = [];
+  const drawCalls: DrawCall[] = [];
+
+  const mockGl = {
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    ARRAY_BUFFER: 0x8892,
+    ELEMENT_ARRAY_BUFFER: 0x8893,
+    STATIC_DRAW: 0x88e4,
+    DYNAMIC_DRAW: 0x88e8,
+    FLOAT: 0x1406,
+    DEPTH_TEST: 0x0b71,
+    CULL_FACE: 0x0b44,
+    BACK: 0x0405,
+    COLOR_BUFFER_BIT: 0x4000,
+    DEPTH_BUFFER_BIT: 0x0100,
+    BLEND: 0x0be2,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    TRIANGLES: 0x0004,
+    UNSIGNED_SHORT: 0x1403,
+    LEQUAL: 0x0203,
+    LESS: 0x0201,
+    createShader: () => ({}),
+    shaderSource: () => {},
+    compileShader: () => {},
+    createProgram: () => ({}),
+    attachShader: () => {},
+    linkProgram: () => {},
+    deleteShader: () => {},
+    createVertexArray: () => nextVao++,
+    getUniformLocation: () => ({}),
+    bindVertexArray: (vao: number | null) => { boundVao = vao ?? 0; },
+    createBuffer: () => nextBuf++,
+    bindBuffer: (target: number, buf: number) => {
+      if (target === 0x8892) boundArrayBuf = buf;
+    },
+    bufferData: () => {},
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    vertexAttribDivisor: () => {},
+    enable: () => {},
+    disable: () => {},
+    cullFace: () => {},
+    viewport: () => {},
+    clearColor: () => {},
+    clear: () => {},
+    useProgram: () => {},
+    uniformMatrix4fv: () => {},
+    uniform4f: () => {},
+    uniform1i: () => {},
+    uniform4fv: () => {},
+    depthMask: () => {},
+    depthFunc: () => {},
+    blendFunc: () => {},
+    drawArrays: () => {},
+    bufferSubData: (_target: number, dstByteOffset: number, _data: Float32Array, srcOffset: number, length: number) => {
+      subDataCalls.push({ buf: boundArrayBuf, dstByteOffset, srcOffset, length });
+    },
+    drawElementsInstanced: (_mode: number, _count: number, _type: number, _offset: number, instanceCount: number) => {
+      drawCalls.push({ vao: boundVao, instanceCount });
+    },
+    deleteProgram: () => {},
+    deleteVertexArray: () => {},
+    deleteBuffer: () => {},
+    getExtension: () => null,
+  };
+
+  const mockCanvas = {
+    getContext: (id: string) => (id === 'webgl2' ? mockGl : null),
+  } as unknown as HTMLCanvasElement;
+
+  const renderer = WebGL2FallbackRenderer.create(mockCanvas);
+  assert.ok(renderer, 'WebGL2FallbackRenderer.create should succeed with mock GL');
+
+  // Capture the instBuf IDs created in constructor:
+  // skyVao = 1, meshBrickOpaque: vao=2, vb=1, ib=2, instBuf=3
+  // meshBrickTransp: vao=3, vb=4, ib=5, instBuf=6
+  // meshWedgeOpaque: vao=4, vb=7, ib=8, instBuf=9
+  const brickOpaqueBuf = 3;
+  const brickOpaqueVao = 2;
+  const wedgeOpaqueBuf = 9;
+  const wedgeOpaqueVao = 4;
+
+  const w = new WorldState();
+  for (let i = 0; i < 70; i++) {
+    w.addBrick((i % 10) * 3 - 15, 2, Math.floor(i / 10) * 3 - 10, 2, 2, 2, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  // 2 dynamic opaque bricks (moving) + 4 static wedges + 1 dynamic wedge
+  const dynBrick1 = w.addBrick(0, 6, 0, 2, 2, 2, 1, 0, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w.setBrickMotion(dynBrick1, 0, 2, 1, 0);
+  const dynBrick2 = w.addBrick(3, 6, 0, 2, 2, 2, 1, 0, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w.setBrickMotion(dynBrick2, 0, 2, 1, 0);
+  for (let i = 0; i < 4; i++) {
+    w.addWedge(i * 3 - 4, 4, 0, 2, 2, 2, 0.2, 0.8, 0.4, i % 4, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  const dynWedge = w.addWedge(8, 4, 0, 2, 2, 2, 0.2, 0.8, 0.4, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w.setBrickMotion(dynWedge, 0, 2, 1, 0);
+
+  const cam1 = makeCamera(0, 25, 45, 0, 2, 0);
+  const cam2 = makeCamera(6, 25, 45, 0, 2, 0);
+  const invVP = new Float32Array(16);
+  const batches = new RenderBatches();
+
+  // Frame 1: Full upload [0 .. totalCount)
+  batches.buildFromWorld(w, -1, cam1.vp, cam1.camX, cam1.camY, cam1.camZ, cam1.lvp);
+  assert.equal(batches.staticBrickOpaqueCount, 70);
+  assert.equal(batches.brickOpaqueCount, 72);
+  assert.equal(batches.staticWedgeOpaqueCount, 4);
+  assert.equal(batches.wedgeOpaqueCount, 5);
+
+  subDataCalls.length = 0;
+  drawCalls.length = 0;
+  renderer.render(cam1.vp, invVP, cam1.lvp, cam1.camX, cam1.camY, cam1.camZ, 0, batches);
+
+  const f1Brick = subDataCalls.filter((c) => c.buf === brickOpaqueBuf);
+  const f1Wedge = subDataCalls.filter((c) => c.buf === wedgeOpaqueBuf);
+  assert.equal(f1Brick.length, 1);
+  assert.deepEqual(f1Brick[0], { buf: brickOpaqueBuf, dstByteOffset: 0, srcOffset: 0, length: 72 * INSTANCE_FLOATS });
+  assert.equal(f1Wedge.length, 1);
+  assert.deepEqual(f1Wedge[0], { buf: wedgeOpaqueBuf, dstByteOffset: 0, srcOffset: 0, length: 5 * INSTANCE_FLOATS });
+
+  // Frame 2a: Static camera, same version, dynamic tail present -> ONLY tail uploaded!
+  batches.buildFromWorld(w, -1, cam1.vp, cam1.camX, cam1.camY, cam1.camZ, cam1.lvp);
+  subDataCalls.length = 0;
+  drawCalls.length = 0;
+  renderer.render(cam1.vp, invVP, cam1.lvp, cam1.camX, cam1.camY, cam1.camZ, 0.1, batches);
+
+  const f2aBrick = subDataCalls.filter((c) => c.buf === brickOpaqueBuf);
+  const f2aWedge = subDataCalls.filter((c) => c.buf === wedgeOpaqueBuf);
+  assert.equal(f2aBrick.length, 1);
+  assert.deepEqual(f2aBrick[0], {
+    buf: brickOpaqueBuf,
+    dstByteOffset: 70 * INSTANCE_BYTES,
+    srcOffset: 70 * INSTANCE_FLOATS,
+    length: 2 * INSTANCE_FLOATS,
+  });
+  assert.equal(f2aWedge.length, 1);
+  assert.deepEqual(f2aWedge[0], {
+    buf: wedgeOpaqueBuf,
+    dstByteOffset: 4 * INSTANCE_BYTES,
+    srcOffset: 4 * INSTANCE_FLOATS,
+    length: 1 * INSTANCE_FLOATS,
+  });
+  assert.equal(drawCalls.find((d) => d.vao === brickOpaqueVao)?.instanceCount, 72);
+  assert.equal(drawCalls.find((d) => d.vao === wedgeOpaqueVao)?.instanceCount, 5);
+
+  // Frame 2b: Static camera, same version, zero dynamic tail (totalCount === staticCount) -> 0 uploads, still draws!
+  batches.brickOpaqueCount = batches.staticBrickOpaqueCount;
+  batches.wedgeOpaqueCount = batches.staticWedgeOpaqueCount;
+  subDataCalls.length = 0;
+  drawCalls.length = 0;
+  renderer.render(cam1.vp, invVP, cam1.lvp, cam1.camX, cam1.camY, cam1.camZ, 0.2, batches);
+
+  assert.equal(subDataCalls.filter((c) => c.buf === brickOpaqueBuf).length, 0, 'zero tail must skip brickOpaque upload');
+  assert.equal(subDataCalls.filter((c) => c.buf === wedgeOpaqueBuf).length, 0, 'zero tail must skip wedgeOpaque upload');
+  assert.equal(drawCalls.find((d) => d.vao === brickOpaqueVao)?.instanceCount, 70, 'must still draw static bricks');
+  assert.equal(drawCalls.find((d) => d.vao === wedgeOpaqueVao)?.instanceCount, 4, 'must still draw static wedges');
+
+  // Frame 3: Camera moves -> full upload again!
+  batches.buildFromWorld(w, -1, cam2.vp, cam2.camX, cam2.camY, cam2.camZ, cam2.lvp);
+  subDataCalls.length = 0;
+  renderer.render(cam2.vp, invVP, cam2.lvp, cam2.camX, cam2.camY, cam2.camZ, 0.3, batches);
+
+  const f3Brick = subDataCalls.filter((c) => c.buf === brickOpaqueBuf);
+  const f3Wedge = subDataCalls.filter((c) => c.buf === wedgeOpaqueBuf);
+  assert.equal(f3Brick.length, 1);
+  assert.deepEqual(f3Brick[0], { buf: brickOpaqueBuf, dstByteOffset: 0, srcOffset: 0, length: 72 * INSTANCE_FLOATS });
+  assert.equal(f3Wedge.length, 1);
+  assert.deepEqual(f3Wedge[0], { buf: wedgeOpaqueBuf, dstByteOffset: 0, srcOffset: 0, length: 5 * INSTANCE_FLOATS });
+
+  // Frame 4: Different RenderBatches instance -> forces full upload!
+  const batches2 = new RenderBatches();
+  batches2.buildFromWorld(w, -1, cam2.vp, cam2.camX, cam2.camY, cam2.camZ, cam2.lvp);
+  // Even if version numbers happen to match, different object reference must force full upload
+  batches2.staticBrickOpaqueVersion = batches.staticBrickOpaqueVersion;
+  batches2.staticWedgeOpaqueVersion = batches.staticWedgeOpaqueVersion;
+  subDataCalls.length = 0;
+  renderer.render(cam2.vp, invVP, cam2.lvp, cam2.camX, cam2.camY, cam2.camZ, 0.4, batches2);
+
+  const f4Brick = subDataCalls.filter((c) => c.buf === brickOpaqueBuf);
+  const f4Wedge = subDataCalls.filter((c) => c.buf === wedgeOpaqueBuf);
+  assert.equal(f4Brick.length, 1);
+  assert.equal(f4Brick[0].dstByteOffset, 0);
+  assert.equal(f4Brick[0].length, 72 * INSTANCE_FLOATS);
+  assert.equal(f4Wedge.length, 1);
+  assert.equal(f4Wedge[0].dstByteOffset, 0);
+  assert.equal(f4Wedge[0].length, 5 * INSTANCE_FLOATS);
+
+  // Zero-alloc getStats() reuses same object
+  assert.strictEqual(renderer.getStats(), renderer.getStats());
+});
+
+test('6. WebGPU partial GPU upload: full -> partial tail -> zero-upload -> shadow/main parity & invalidation', async () => {
+  interface WriteCall {
+    bufId: number;
+    bufferOffset: number;
+    dataOffset: number;
+    size: number;
+  }
+  interface GpuDrawCall {
+    pass: 'shadow' | 'main';
+    bgInstBufId: number;
+    instanceCount: number;
+  }
+
+  let nextBufId = 1;
+  const writeCalls: WriteCall[] = [];
+  const gpuDraws: GpuDrawCall[] = [];
+
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  const prevBufUsage = (globalThis as Record<string, unknown>).GPUBufferUsage;
+  const prevTexUsage = (globalThis as Record<string, unknown>).GPUTextureUsage;
+  const prevMapMode = (globalThis as Record<string, unknown>).GPUMapMode;
+
+  (globalThis as Record<string, unknown>).GPUBufferUsage = {
+    UNIFORM: 0x40,
+    STORAGE: 0x80,
+    COPY_DST: 0x08,
+    VERTEX: 0x20,
+    INDEX: 0x10,
+    QUERY_RESOLVE: 0x200,
+    COPY_SRC: 0x04,
+    MAP_READ: 0x01,
+  };
+  (globalThis as Record<string, unknown>).GPUTextureUsage = {
+    RENDER_ATTACHMENT: 0x10,
+    TEXTURE_BINDING: 0x04,
+  };
+  (globalThis as Record<string, unknown>).GPUMapMode = { READ: 0x01 };
+
+  const mockDevice = {
+    createShaderModule: () => ({}),
+    createRenderPipeline: () => ({ getBindGroupLayout: () => ({}) }),
+    createBuffer: (desc: { size: number; usage: number }) => ({ id: nextBufId++, size: desc.size, destroy: () => {} }),
+    createTexture: () => ({ createView: () => ({}), destroy: () => {} }),
+    createSampler: () => ({}),
+    createBindGroup: (desc: { entries: Array<{ binding: number; resource: { buffer?: { id: number } } }> }) => {
+      const instEntry = desc.entries.find((e) => e.binding === 1);
+      return { instBufId: instEntry?.resource?.buffer?.id ?? 0 };
+    },
+    createCommandEncoder: () => {
+      let passIdx = 0;
+      return {
+        beginRenderPass: () => {
+          const passKind: 'shadow' | 'main' = passIdx++ === 0 ? 'shadow' : 'main';
+          let curBgBufId = 0;
+          return {
+            setPipeline: () => {},
+            setBindGroup: (_slot: number, bg: { instBufId: number }) => { curBgBufId = bg.instBufId; },
+            setVertexBuffer: () => {},
+            setIndexBuffer: () => {},
+            drawIndexed: (_idxCount: number, instCount: number) => {
+              gpuDraws.push({ pass: passKind, bgInstBufId: curBgBufId, instanceCount: instCount });
+            },
+            draw: () => {},
+            end: () => {},
+          };
+        },
+        finish: () => ({}),
+      };
+    },
+    queue: {
+      writeBuffer: (buf: { id: number }, bufferOffset: number, _data: ArrayBufferLike | ArrayBufferView, dataOffset = 0, size = 0) => {
+        writeCalls.push({ bufId: buf.id, bufferOffset, dataOffset, size });
+      },
+      submit: () => {},
+    },
+    destroy: () => {},
+  };
+
+  const mockAdapter = {
+    isFallbackAdapter: false,
+    features: { has: () => false },
+    limits: { maxTextureDimension2D: 4096 },
+    requestDevice: async () => mockDevice,
+  };
+
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: {
+      gpu: {
+        requestAdapter: async () => mockAdapter,
+        getPreferredCanvasFormat: () => 'bgra8unorm',
+      },
+    },
+  });
+
+  try {
+    const mockCanvas = {
+      width: 640,
+      height: 360,
+      getContext: (id: string) =>
+        id === 'webgpu'
+          ? {
+              configure: () => {},
+              unconfigure: () => {},
+              getCurrentTexture: () => ({ width: 640, height: 360, createView: () => ({}) }),
+            }
+          : null,
+    } as unknown as HTMLCanvasElement;
+
+    const renderer = await WebGPURenderer.create(mockCanvas);
+    assert.ok(renderer, 'WebGPURenderer.create should succeed with mock GPU');
+
+    // Constructor buffer allocation order:
+    // 1: frameUniformBuf, 2: instBrickOpaqueBuf, 3: instBrickTranspBuf, 4: instWedgeOpaqueBuf
+    const instBrickOpaqueId = 2;
+    const instWedgeOpaqueId = 4;
+
+    const w = new WorldState();
+    for (let i = 0; i < 70; i++) {
+      w.addBrick((i % 10) * 3 - 15, 2, Math.floor(i / 10) * 3 - 10, 2, 2, 2, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+    }
+    const dynBrick = w.addBrick(0, 6, 0, 2, 2, 2, 1, 0, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+    w.setBrickMotion(dynBrick, 0, 2, 1, 0);
+    for (let i = 0; i < 4; i++) {
+      w.addWedge(i * 3 - 4, 4, 0, 2, 2, 2, 0.2, 0.8, 0.4, i % 4, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+    }
+    const dynWedge = w.addWedge(8, 4, 0, 2, 2, 2, 0.2, 0.8, 0.4, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+    w.setBrickMotion(dynWedge, 0, 2, 1, 0);
+
+    const cam1 = makeCamera(0, 25, 45, 0, 2, 0);
+    const cam2 = makeCamera(6, 25, 45, 0, 2, 0);
+    const invVP = new Float32Array(16);
+    const batches = new RenderBatches();
+
+    // Frame 1: Full upload
+    batches.buildFromWorld(w, -1, cam1.vp, cam1.camX, cam1.camY, cam1.camZ, cam1.lvp);
+    writeCalls.length = 0;
+    gpuDraws.length = 0;
+    renderer.render(cam1.vp, invVP, cam1.lvp, cam1.camX, cam1.camY, cam1.camZ, 0, batches);
+
+    const f1Brick = writeCalls.filter((c) => c.bufId === instBrickOpaqueId);
+    const f1Wedge = writeCalls.filter((c) => c.bufId === instWedgeOpaqueId);
+    assert.equal(f1Brick.length, 1);
+    assert.deepEqual(f1Brick[0], {
+      bufId: instBrickOpaqueId,
+      bufferOffset: 0,
+      dataOffset: batches.brickOpaque.byteOffset,
+      size: 71 * INSTANCE_BYTES,
+    });
+    assert.equal(f1Wedge.length, 1);
+    assert.deepEqual(f1Wedge[0], {
+      bufId: instWedgeOpaqueId,
+      bufferOffset: 0,
+      dataOffset: batches.wedgeOpaque.byteOffset,
+      size: 5 * INSTANCE_BYTES,
+    });
+
+    // Frame 2a: Static camera, same version, dynamic tail present -> ONLY tail uploaded (in bytes!)
+    batches.buildFromWorld(w, -1, cam1.vp, cam1.camX, cam1.camY, cam1.camZ, cam1.lvp);
+    writeCalls.length = 0;
+    gpuDraws.length = 0;
+    renderer.render(cam1.vp, invVP, cam1.lvp, cam1.camX, cam1.camY, cam1.camZ, 0.1, batches);
+
+    const f2aBrick = writeCalls.filter((c) => c.bufId === instBrickOpaqueId);
+    const f2aWedge = writeCalls.filter((c) => c.bufId === instWedgeOpaqueId);
+    assert.equal(f2aBrick.length, 1);
+    assert.deepEqual(f2aBrick[0], {
+      bufId: instBrickOpaqueId,
+      bufferOffset: 70 * INSTANCE_BYTES,
+      dataOffset: batches.brickOpaque.byteOffset + 70 * INSTANCE_BYTES,
+      size: 1 * INSTANCE_BYTES,
+    });
+    assert.equal(f2aWedge.length, 1);
+    assert.deepEqual(f2aWedge[0], {
+      bufId: instWedgeOpaqueId,
+      bufferOffset: 4 * INSTANCE_BYTES,
+      dataOffset: batches.wedgeOpaque.byteOffset + 4 * INSTANCE_BYTES,
+      size: 1 * INSTANCE_BYTES,
+    });
+    // Both Shadow Pass and Main Pass draw all 71 bricks and 5 wedges
+    assert.equal(gpuDraws.find((d) => d.pass === 'shadow' && d.bgInstBufId === instBrickOpaqueId)?.instanceCount, 71);
+    assert.equal(gpuDraws.find((d) => d.pass === 'main' && d.bgInstBufId === instBrickOpaqueId)?.instanceCount, 71);
+    assert.equal(gpuDraws.find((d) => d.pass === 'shadow' && d.bgInstBufId === instWedgeOpaqueId)?.instanceCount, 5);
+    assert.equal(gpuDraws.find((d) => d.pass === 'main' && d.bgInstBufId === instWedgeOpaqueId)?.instanceCount, 5);
+
+    // Frame 2b: Static camera, zero dynamic tail -> 0 writeBuffer calls, Shadow + Main still draw!
+    batches.brickOpaqueCount = batches.staticBrickOpaqueCount;
+    batches.wedgeOpaqueCount = batches.staticWedgeOpaqueCount;
+    writeCalls.length = 0;
+    gpuDraws.length = 0;
+    renderer.render(cam1.vp, invVP, cam1.lvp, cam1.camX, cam1.camY, cam1.camZ, 0.2, batches);
+
+    assert.equal(writeCalls.filter((c) => c.bufId === instBrickOpaqueId).length, 0);
+    assert.equal(writeCalls.filter((c) => c.bufId === instWedgeOpaqueId).length, 0);
+    assert.equal(gpuDraws.find((d) => d.pass === 'shadow' && d.bgInstBufId === instBrickOpaqueId)?.instanceCount, 70);
+    assert.equal(gpuDraws.find((d) => d.pass === 'main' && d.bgInstBufId === instBrickOpaqueId)?.instanceCount, 70);
+    assert.equal(gpuDraws.find((d) => d.pass === 'shadow' && d.bgInstBufId === instWedgeOpaqueId)?.instanceCount, 4);
+    assert.equal(gpuDraws.find((d) => d.pass === 'main' && d.bgInstBufId === instWedgeOpaqueId)?.instanceCount, 4);
+
+    // Frame 3: Camera moves -> full upload again!
+    batches.buildFromWorld(w, -1, cam2.vp, cam2.camX, cam2.camY, cam2.camZ, cam2.lvp);
+    writeCalls.length = 0;
+    renderer.render(cam2.vp, invVP, cam2.lvp, cam2.camX, cam2.camY, cam2.camZ, 0.3, batches);
+
+    const f3Brick = writeCalls.filter((c) => c.bufId === instBrickOpaqueId);
+    const f3Wedge = writeCalls.filter((c) => c.bufId === instWedgeOpaqueId);
+    assert.equal(f3Brick.length, 1);
+    assert.equal(f3Brick[0].bufferOffset, 0);
+    assert.equal(f3Brick[0].size, 71 * INSTANCE_BYTES);
+    assert.equal(f3Wedge.length, 1);
+    assert.equal(f3Wedge[0].bufferOffset, 0);
+    assert.equal(f3Wedge[0].size, 5 * INSTANCE_BYTES);
+
+    // Frame 4: Different RenderBatches instance -> forces full upload!
+    const batches2 = new RenderBatches();
+    batches2.buildFromWorld(w, -1, cam2.vp, cam2.camX, cam2.camY, cam2.camZ, cam2.lvp);
+    batches2.staticBrickOpaqueVersion = batches.staticBrickOpaqueVersion;
+    batches2.staticWedgeOpaqueVersion = batches.staticWedgeOpaqueVersion;
+    writeCalls.length = 0;
+    renderer.render(cam2.vp, invVP, cam2.lvp, cam2.camX, cam2.camY, cam2.camZ, 0.4, batches2);
+
+    const f4Brick = writeCalls.filter((c) => c.bufId === instBrickOpaqueId);
+    const f4Wedge = writeCalls.filter((c) => c.bufId === instWedgeOpaqueId);
+    assert.equal(f4Brick.length, 1);
+    assert.equal(f4Brick[0].bufferOffset, 0);
+    assert.equal(f4Brick[0].size, 71 * INSTANCE_BYTES);
+    assert.equal(f4Wedge.length, 1);
+    assert.equal(f4Wedge[0].bufferOffset, 0);
+    assert.equal(f4Wedge[0].size, 5 * INSTANCE_BYTES);
+
+    // Zero-alloc getStats() reuses same object
+    assert.strictEqual(renderer.getStats(), renderer.getStats());
+
+    renderer.dispose();
+  } finally {
+    if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav);
+    else delete (globalThis as Record<string, unknown>).navigator;
+    if (prevBufUsage === undefined) delete (globalThis as Record<string, unknown>).GPUBufferUsage;
+    else (globalThis as Record<string, unknown>).GPUBufferUsage = prevBufUsage;
+    if (prevTexUsage === undefined) delete (globalThis as Record<string, unknown>).GPUTextureUsage;
+    else (globalThis as Record<string, unknown>).GPUTextureUsage = prevTexUsage;
+    if (prevMapMode === undefined) delete (globalThis as Record<string, unknown>).GPUMapMode;
+    else (globalThis as Record<string, unknown>).GPUMapMode = prevMapMode;
+  }
+});

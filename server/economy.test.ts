@@ -2,7 +2,8 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import type { DbStateSnapshot, UserRecord } from './types';
+import type { DbStateSnapshot, PublishedPlaceRecord, UserRecord } from './types';
+import { MAX_GAMEPASSES_PER_PLACE, MIN_GAMEPASS_PRICE_BUX, MAX_GAMEPASS_PRICE_BUX } from './types';
 import { defaultAvatar } from '../src/engine/avatar';
 import {
   bootstrapLimitedCatalog,
@@ -15,6 +16,13 @@ import {
   createTradeOffer,
   respondToTrade,
   promoteItemToLimited,
+  ensureGamepasses,
+  ensureOwnedGamepasses,
+  listPlaceGamepasses,
+  createPlaceGamepass,
+  updatePlaceGamepass,
+  buyPlaceGamepass,
+  userOwnsGamepass,
 } from './economy';
 import { computeRap, TRADE_EXPIRY_MS } from '../src/platform/economy';
 
@@ -934,4 +942,323 @@ test('Special Accessories Pack: zero limitedMeta, normal bux & tix buys debit on
 
   // Zero LimitedInstanceRecords created
   assert.equal(Object.values(state.limitedInstances!).length, 0);
+});
+
+function makePlace(id: string, creatorId: string, creatorName = 'Creator', title = 'Test Place'): PublishedPlaceRecord {
+  return {
+    id,
+    creatorId,
+    creatorName,
+    title,
+    description: 'A test place',
+    genre: 'Obby',
+    maxPlayers: 12,
+    tools: [],
+    brickCount: 1,
+    thumbCamera: { eye: [10, 10, 10], target: [0, 0, 0] },
+    thumbDataUrl: '',
+    visits: 0,
+    likes: 0,
+    dislikes: 0,
+    favorites: 0,
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+}
+
+test('Place gamepasses: ensureGamepasses & ensureOwnedGamepasses normalize invalid legacy values', () => {
+  const alice = makeUser('u1', 'Alice');
+  const state = makeState([alice]);
+
+  delete state.gamepasses;
+  assert.deepEqual(ensureGamepasses(state), {});
+
+  (state as unknown as { gamepasses: unknown }).gamepasses = null;
+  assert.deepEqual(ensureGamepasses(state), {});
+
+  (state as unknown as { gamepasses: unknown }).gamepasses = 'bad';
+  assert.deepEqual(ensureGamepasses(state), {});
+
+  (state as unknown as { gamepasses: unknown }).gamepasses = [];
+  assert.deepEqual(ensureGamepasses(state), {});
+  assert.equal(Array.isArray(state.gamepasses), false);
+
+  delete alice.ownedGamepasses;
+  assert.deepEqual(ensureOwnedGamepasses(alice), []);
+
+  (alice as unknown as { ownedGamepasses: unknown }).ownedGamepasses = 'bad';
+  assert.deepEqual(ensureOwnedGamepasses(alice), []);
+});
+
+test('Place gamepasses: creation validation, sanitization, limits, duplicate names, and listing', () => {
+  const t0 = 1_700_000_000_000;
+  const official = makeUser('usr-official-klautthe', 'Klautthe', { isOfficial: true });
+  const creator = makeUser('u1', 'BuilderBob');
+  const other = makeUser('u2', 'OtherGuy');
+  const state = makeState([official, creator, other]);
+  state.places['p1'] = makePlace('p1', creator.id, creator.username, 'Mega Obby');
+  state.places['p2'] = makePlace('p2', creator.id, creator.username, 'Second Place');
+
+  // Official account rejected (403)
+  const rOff = createPlaceGamepass(state, official, 'p1', { name: 'VIP', priceBux: 50 }, t0);
+  assert.equal(rOff.ok, false);
+  if (!rOff.ok) assert.equal(rOff.status, 403);
+
+  // Non-existent place rejected (404)
+  const r404 = createPlaceGamepass(state, creator, 'missing', { name: 'VIP', priceBux: 50 }, t0);
+  assert.equal(r404.ok, false);
+  if (!r404.ok) assert.equal(r404.status, 404);
+
+  // Non-owner rejected (403)
+  const rNonOwner = createPlaceGamepass(state, other, 'p1', { name: 'VIP', priceBux: 50 }, t0);
+  assert.equal(rNonOwner.ok, false);
+  if (!rNonOwner.ok) assert.equal(rNonOwner.status, 403);
+
+  // Invalid prices -> 400
+  for (const badPrice of [0, 1, -5, 1.5, Number.NaN, MAX_GAMEPASS_PRICE_BUX + 1]) {
+    const rBad = createPlaceGamepass(state, creator, 'p1', { name: 'ValidName', priceBux: badPrice }, t0);
+    assert.equal(rBad.ok, false, `Expected price ${badPrice} to fail`);
+    if (!rBad.ok) assert.equal(rBad.status, 400);
+  }
+
+  // Invalid names -> 400
+  for (const badName of ['', '   ', 'A', 'X'.repeat(41)]) {
+    const rBad = createPlaceGamepass(state, creator, 'p1', { name: badName, priceBux: 10 }, t0);
+    assert.equal(rBad.ok, false, `Expected name "${badName}" to fail`);
+    if (!rBad.ok) assert.equal(rBad.status, 400);
+  }
+
+  // Valid creation with sanitization & iconColorIdx clamping
+  const created = createPlaceGamepass(
+    state,
+    creator,
+    'p1',
+    {
+      name: '  VIP Access  ',
+      description: '  ' + 'D'.repeat(260) + '  ',
+      priceBux: MIN_GAMEPASS_PRICE_BUX,
+      iconColorIdx: 99,
+    },
+    t0 + 100
+  );
+  assert.equal(created.ok, true);
+  if (!created.ok) return;
+  assert.match(created.gamepass.id, /^gp-[0-9a-f]{10}$/);
+  assert.equal(created.gamepass.placeId, 'p1');
+  assert.equal(created.gamepass.creatorId, creator.id);
+  assert.equal(created.gamepass.creatorName, creator.username);
+  assert.equal(created.gamepass.name, 'VIP Access');
+  assert.equal(created.gamepass.description.length, 240);
+  assert.equal(created.gamepass.priceBux, 2);
+  assert.equal(created.gamepass.iconColorIdx, 23);
+  assert.equal(created.gamepass.active, true);
+  assert.equal(created.gamepass.sales, 0);
+  assert.equal(created.gamepass.createdAt, t0 + 100);
+  assert.equal(created.gamepass.updatedAt, t0 + 100);
+
+  // Case-insensitive duplicate name in same place -> 409
+  const dup = createPlaceGamepass(state, creator, 'p1', { name: 'vip access', priceBux: 25 }, t0 + 200);
+  assert.equal(dup.ok, false);
+  if (!dup.ok) assert.equal(dup.status, 409);
+
+  // Same name in a different place is allowed
+  const otherPlacePass = createPlaceGamepass(state, creator, 'p2', { name: 'VIP Access', priceBux: 25, iconColorIdx: -3 }, t0 + 200);
+  assert.equal(otherPlacePass.ok, true);
+  if (otherPlacePass.ok) assert.equal(otherPlacePass.gamepass.iconColorIdx, 0);
+
+  // Fill up to MAX_GAMEPASSES_PER_PLACE (10) in p1
+  for (let i = 2; i <= MAX_GAMEPASSES_PER_PLACE; i++) {
+    const r = createPlaceGamepass(state, creator, 'p1', { name: `Pass #${i}`, priceBux: 10 * i }, t0 + 100 * i);
+    assert.equal(r.ok, true);
+  }
+  // 11th rejected with 400
+  const overflow = createPlaceGamepass(state, creator, 'p1', { name: 'Pass #11', priceBux: 110 }, t0 + 2000);
+  assert.equal(overflow.ok, false);
+  if (!overflow.ok) assert.equal(overflow.status, 400);
+
+  // listPlaceGamepasses returns sorted ascending by createdAt with proper owned flags
+  const anonList = listPlaceGamepasses(state, 'p1', null);
+  assert.equal(anonList.length, MAX_GAMEPASSES_PER_PLACE);
+  assert.equal(anonList[0].name, 'VIP Access');
+  assert.equal(anonList[0].owned, false);
+  for (let i = 1; i < anonList.length; i++) {
+    assert.ok(anonList[i].createdAt >= anonList[i - 1].createdAt);
+  }
+  const creatorList = listPlaceGamepasses(state, 'p1', creator.id);
+  assert.equal(creatorList.every((gp) => gp.owned === true), true);
+  const otherList = listPlaceGamepasses(state, 'p1', other.id);
+  assert.equal(otherList.every((gp) => gp.owned === false), true);
+});
+
+test('Place gamepasses: updatePlaceGamepass validates ownership, fields, duplicates, and active flag', () => {
+  const t0 = 1_700_000_000_000;
+  const official = makeUser('usr-official-klautthe', 'Klautthe', { isOfficial: true });
+  const creator = makeUser('u1', 'BuilderBob');
+  const other = makeUser('u2', 'OtherGuy');
+  const state = makeState([official, creator, other]);
+  state.places['p1'] = makePlace('p1', creator.id, creator.username);
+
+  const g1 = createPlaceGamepass(state, creator, 'p1', { name: 'Speed Coil', priceBux: 50 }, t0);
+  const g2 = createPlaceGamepass(state, creator, 'p1', { name: 'Gravity Coil', priceBux: 75 }, t0 + 1);
+  assert.equal(g1.ok && g2.ok, true);
+  if (!g1.ok || !g2.ok) return;
+
+  // Non-owner -> 403
+  const uOther = updatePlaceGamepass(state, other, g1.gamepass.id, { priceBux: 60 }, t0 + 10);
+  assert.equal(uOther.ok, false);
+  if (!uOther.ok) assert.equal(uOther.status, 403);
+
+  // Official -> 403
+  const uOff = updatePlaceGamepass(state, official, g1.gamepass.id, { priceBux: 60 }, t0 + 10);
+  assert.equal(uOff.ok, false);
+  if (!uOff.ok) assert.equal(uOff.status, 403);
+
+  // Missing pass -> 404
+  const uMissing = updatePlaceGamepass(state, creator, 'gp-missing', { priceBux: 60 }, t0 + 10);
+  assert.equal(uMissing.ok, false);
+  if (!uMissing.ok) assert.equal(uMissing.status, 404);
+
+  // Duplicate name against sibling pass -> 409
+  const uDup = updatePlaceGamepass(state, creator, g1.gamepass.id, { name: 'gravity coil' }, t0 + 10);
+  assert.equal(uDup.ok, false);
+  if (!uDup.ok) assert.equal(uDup.status, 409);
+
+  // Invalid price -> 400 and atomic (no partial update)
+  const uBadPrice = updatePlaceGamepass(state, creator, g1.gamepass.id, { name: 'Turbo Coil', priceBux: 1 }, t0 + 10);
+  assert.equal(uBadPrice.ok, false);
+  if (!uBadPrice.ok) assert.equal(uBadPrice.status, 400);
+  assert.equal(g1.gamepass.name, 'Speed Coil');
+
+  // Valid update: name, description, priceBux, iconColorIdx, active=false
+  const uOk = updatePlaceGamepass(
+    state,
+    creator,
+    g1.gamepass.id,
+    { name: '  Super Speed Coil  ', description: '  Zoom fast!  ', priceBux: 120, iconColorIdx: 12, active: false },
+    t0 + 50
+  );
+  assert.equal(uOk.ok, true);
+  if (!uOk.ok) return;
+  assert.equal(uOk.gamepass.name, 'Super Speed Coil');
+  assert.equal(uOk.gamepass.description, 'Zoom fast!');
+  assert.equal(uOk.gamepass.priceBux, 120);
+  assert.equal(uOk.gamepass.iconColorIdx, 12);
+  assert.equal(uOk.gamepass.active, false);
+  assert.equal(uOk.gamepass.updatedAt, t0 + 50);
+});
+
+test('Place gamepasses: buyPlaceGamepass applies 70% payout, updates balances/sales/ownership, and enforces guards', () => {
+  const t0 = 1_700_000_000_000;
+  const official = makeUser('usr-official-klautthe', 'Klautthe', { isOfficial: true, roadbux: 9999 });
+  const creator = makeUser('u1', 'BuilderBob', { roadbux: 100 });
+  const buyer = makeUser('u2', 'RichPlayer', { roadbux: 250 });
+  const poor = makeUser('u3', 'PoorPlayer', { roadbux: 10 });
+  const state = makeState([official, creator, buyer, poor]);
+  state.places['p1'] = makePlace('p1', creator.id, creator.username, 'Sky Tower');
+
+  const g = createPlaceGamepass(state, creator, 'p1', { name: 'VIP Lounge', priceBux: 100 }, t0);
+  assert.equal(g.ok, true);
+  if (!g.ok) return;
+  const passId = g.gamepass.id;
+
+  // Official buyer -> 403
+  const bOff = buyPlaceGamepass(state, official, passId, t0 + 1);
+  assert.equal(bOff.ok, false);
+  if (!bOff.ok) assert.equal(bOff.status, 403);
+
+  // Self-buy -> 400
+  const bSelf = buyPlaceGamepass(state, creator, passId, t0 + 2);
+  assert.equal(bSelf.ok, false);
+  if (!bSelf.ok) assert.equal(bSelf.status, 400);
+
+  // Insufficient balance -> 400 without mutation
+  const bPoor = buyPlaceGamepass(state, poor, passId, t0 + 3);
+  assert.equal(bPoor.ok, false);
+  if (!bPoor.ok) assert.equal(bPoor.status, 400);
+  assert.equal(poor.roadbux, 10);
+  assert.equal(creator.roadbux, 100);
+  assert.equal(g.gamepass.sales, 0);
+
+  // Successful buy -> 100 R$ debited, 70 R$ credited (30% fee), sales=1, ownedGamepasses updated
+  const bOk = buyPlaceGamepass(state, buyer, passId, t0 + 4);
+  assert.equal(bOk.ok, true);
+  if (!bOk.ok) return;
+  assert.equal(buyer.roadbux, 150);
+  assert.equal(creator.roadbux, 170);
+  assert.equal(g.gamepass.sales, 1);
+  assert.deepEqual(buyer.ownedGamepasses, [passId]);
+  assert.deepEqual(bOk.payout, { gross: 100, net: 70, fee: 30 });
+  assert.deepEqual(bOk.creatorPayout, {
+    creatorId: creator.id,
+    payoutBux: 70,
+    passName: 'VIP Lounge',
+    placeTitle: 'Sky Tower',
+  });
+
+  // Duplicate purchase -> 409
+  const bDup = buyPlaceGamepass(state, buyer, passId, t0 + 5);
+  assert.equal(bDup.ok, false);
+  if (!bDup.ok) assert.equal(bDup.status, 409);
+  assert.equal(buyer.roadbux, 150);
+
+  // Inactive pass -> 409
+  updatePlaceGamepass(state, creator, passId, { active: false }, t0 + 6);
+  poor.roadbux = 500;
+  const bInactive = buyPlaceGamepass(state, poor, passId, t0 + 7);
+  assert.equal(bInactive.ok, false);
+  if (!bInactive.ok) assert.equal(bInactive.status, 409);
+
+  // Re-activate, test missing/official creator -> 400
+  updatePlaceGamepass(state, creator, passId, { active: true }, t0 + 8);
+  creator.isOfficial = true;
+  const bOffCreator = buyPlaceGamepass(state, poor, passId, t0 + 9);
+  assert.equal(bOffCreator.ok, false);
+  if (!bOffCreator.ok) assert.equal(bOffCreator.status, 400);
+
+  delete state.users[creator.id];
+  const bMissingCreator = buyPlaceGamepass(state, poor, passId, t0 + 10);
+  assert.equal(bMissingCreator.ok, false);
+  if (!bMissingCreator.ok) assert.equal(bMissingCreator.status, 400);
+});
+
+test('Place gamepasses: userOwnsGamepass supports ID, case-insensitive name, creator auto-ownership, cross-place isolation, and off-sale retention', () => {
+  const t0 = 1_700_000_000_000;
+  const creator = makeUser('u1', 'BuilderBob', { roadbux: 100 });
+  const buyer = makeUser('u2', 'Buyer', { roadbux: 500 });
+  const stranger = makeUser('u3', 'Stranger', { roadbux: 500 });
+  const state = makeState([creator, buyer, stranger]);
+  state.places['p1'] = makePlace('p1', creator.id, creator.username, 'Place One');
+  state.places['p2'] = makePlace('p2', creator.id, creator.username, 'Place Two');
+
+  const g1 = createPlaceGamepass(state, creator, 'p1', { name: 'VIP Sword', priceBux: 50 }, t0);
+  const g2 = createPlaceGamepass(state, creator, 'p2', { name: 'VIP Sword', priceBux: 50 }, t0 + 1);
+  assert.equal(g1.ok && g2.ok, true);
+  if (!g1.ok || !g2.ok) return;
+
+  assert.equal(buyPlaceGamepass(state, buyer, g1.gamepass.id, t0 + 2).ok, true);
+
+  // Buyer owns g1 in p1 by ID and by case-insensitive name
+  assert.equal(userOwnsGamepass(state, buyer.id, 'p1', g1.gamepass.id), true);
+  assert.equal(userOwnsGamepass(state, buyer.id, 'p1', 'vip sword'), true);
+  assert.equal(userOwnsGamepass(state, buyer.id, 'p1', '  VIP SWORD  '), true);
+
+  // Cross-place isolation: buyer does NOT own g1 or 'VIP Sword' in p2
+  assert.equal(userOwnsGamepass(state, buyer.id, 'p2', g1.gamepass.id), false);
+  assert.equal(userOwnsGamepass(state, buyer.id, 'p2', 'VIP Sword'), false);
+
+  // Creator has automatic ownership without buying
+  assert.equal(userOwnsGamepass(state, creator.id, 'p1', g1.gamepass.id), true);
+  assert.equal(userOwnsGamepass(state, creator.id, 'p1', 'vip sword'), true);
+
+  // Buyer retains ownership after pass is set inactive
+  updatePlaceGamepass(state, creator, g1.gamepass.id, { active: false }, t0 + 3);
+  assert.equal(userOwnsGamepass(state, buyer.id, 'p1', g1.gamepass.id), true);
+  assert.equal(userOwnsGamepass(state, buyer.id, 'p1', 'vip sword'), true);
+
+  // Stranger, guest (null/undefined), empty passRef -> false
+  assert.equal(userOwnsGamepass(state, stranger.id, 'p1', g1.gamepass.id), false);
+  assert.equal(userOwnsGamepass(state, null, 'p1', g1.gamepass.id), false);
+  assert.equal(userOwnsGamepass(state, undefined, 'p1', 'VIP Sword'), false);
+  assert.equal(userOwnsGamepass(state, buyer.id, 'p1', '   '), false);
+  assert.equal(userOwnsGamepass(state, buyer.id, '', g1.gamepass.id), false);
 });

@@ -4,6 +4,9 @@
 
 import {
   MAX_STUDIO_BRICKS,
+  MAX_GAMEPASSES_PER_PLACE,
+  MIN_GAMEPASS_PRICE_BUX,
+  MAX_GAMEPASS_PRICE_BUX,
   packBricks,
   unpackBricks,
   type PublishedPlaceRecord,
@@ -28,9 +31,12 @@ import {
   type LimitedItemMeta,
   type LimitedInstanceRecord,
   type TradeRecord,
+  type PlaceGamepassRecord,
 } from '../../server/types';
+import { computeSellerPayout } from './economy';
 import { createDailyQuestState, type DailyQuestState } from './quests';
-import { PLACES } from './places';
+import { PLACE_BY_ID, PLACES, type PlaceId } from './places';
+import { getOfficialPlaceRecord } from './officialPlaces';
 import {
   type AvatarConfig,
   HAT_DEFS,
@@ -42,6 +48,8 @@ import {
 } from '../engine/avatar';
 import { store, getOrCreateDefaultPlayerName } from './store';
 import { sanitizeGui, type GuiElement } from '../engine/gui';
+
+export type PlaceGamepassView = PlaceGamepassRecord & { owned: boolean };
 
 export interface ResaleListingView {
   instanceId: string;
@@ -82,6 +90,7 @@ export interface OnlineUserSelf {
   ownedFaces: number[];
   ownedTShirts: number[];
   ownedCustomTShirts: string[];
+  ownedGamepasses?: string[];
   limitedInstances?: LimitedInstanceRecord[];
   badges: Record<string, boolean>;
   favorites: string[];
@@ -131,6 +140,8 @@ const ONLINE_TOKEN_KEY = 'roadblocks_online_token_v1';
 const ONLINE_SERVER_URL_KEY = 'roadblocks_online_server_url_v1';
 const OFFLINE_PLACES_KEY = 'roadblocks_offline_places_v1';
 const OFFLINE_TSHIRTS_KEY = 'roadblocks_offline_tshirts_v1';
+const OFFLINE_GAMEPASSES_KEY = 'roadblocks_offline_gamepasses_v1';
+const OFFLINE_OWNED_GAMEPASSES_KEY = 'roadblocks_offline_owned_gamepasses_v1';
 
 type Listener = () => void;
 type BinaryHandler = (ab: ArrayBuffer) => void;
@@ -166,6 +177,8 @@ export class PlatformClient {
 
   // Cache of full unpacked online places
   private fullPlaceCache = new Map<string, PublishedPlaceRecord>();
+  // Cache of known online gamepass IDs per placeId (used for cleanup on deletePlace)
+  private placeGamepassIdsCache = new Map<string, string[]>();
 
   private ws: WebSocket | null = null;
   private reconnectTimer = 0;
@@ -847,6 +860,20 @@ export class PlatformClient {
 
   // --- Places & Studio Publishing (up to 12,000 bricks + Scratch scripts) ---
   public async fetchPlaceFull(placeId: string): Promise<PublishedPlaceRecord | null> {
+    if (PLACE_BY_ID[placeId as PlaceId]) {
+      const official = getOfficialPlaceRecord(placeId as PlaceId);
+      if (official) {
+        const c = this.officialCounters[placeId];
+        return {
+          ...official,
+          bricks: unpackBricks(official.packedBricks),
+          visits: c?.visits ?? official.visits,
+          likes: c?.likes ?? official.likes,
+          dislikes: c?.dislikes ?? official.dislikes,
+          favorites: c?.favorites ?? official.favorites,
+        };
+      }
+    }
     if (this.isOfflineMode()) {
       return this.offlinePlaces.find((p) => p.id === placeId) || null;
     }
@@ -1052,6 +1079,12 @@ export class PlatformClient {
       if (!res.favorited) this.currentUser.favorites = this.currentUser.favorites.filter((x) => x !== placeId);
       const comm = this.communityPlaces.find((p) => p.id === placeId);
       if (comm) comm.favorites = res.favorites;
+      else if (PLACE_BY_ID[placeId as PlaceId]) {
+        this.officialCounters[placeId] = {
+          ...(this.officialCounters[placeId] || { visits: 0, likes: 0, dislikes: 0, favorites: 0 }),
+          favorites: res.favorites,
+        };
+      }
       this.emit();
       return res.favorited;
     }
@@ -1073,6 +1106,234 @@ export class PlatformClient {
       body: JSON.stringify({ text }),
     });
     return res.comment;
+  }
+
+  // --- Place Gamepasses (Online & Offline Sandbox) ---
+  private readOfflineGamepasses(): PlaceGamepassRecord[] {
+    try {
+      const raw = localStorage.getItem(OFFLINE_GAMEPASSES_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as PlaceGamepassRecord[]) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private writeOfflineGamepasses(list: PlaceGamepassRecord[]): void {
+    try {
+      localStorage.setItem(OFFLINE_GAMEPASSES_KEY, JSON.stringify(list));
+    } catch { /* ignore */ }
+  }
+
+  private readOfflineOwnedGamepasses(): string[] {
+    try {
+      const raw = localStorage.getItem(OFFLINE_OWNED_GAMEPASSES_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private writeOfflineOwnedGamepasses(ids: string[]): void {
+    try {
+      localStorage.setItem(OFFLINE_OWNED_GAMEPASSES_KEY, JSON.stringify(ids));
+    } catch { /* ignore */ }
+  }
+
+  private cacheOnlinePlaceGamepassId(placeId: string, passId: string): void {
+    const cur = this.placeGamepassIdsCache.get(placeId) ?? [];
+    if (!cur.includes(passId)) {
+      this.placeGamepassIdsCache.set(placeId, [...cur, passId]);
+    }
+  }
+
+  public async listPlaceGamepasses(placeId: string): Promise<PlaceGamepassView[]> {
+    if (this.isOfflineMode()) {
+      const ownedSet = new Set(this.readOfflineOwnedGamepasses());
+      return this.readOfflineGamepasses()
+        .filter((gp) => gp && gp.placeId === placeId)
+        .sort((a, b) => a.createdAt - b.createdAt)
+        .map((gp) => ({ ...gp, owned: ownedSet.has(gp.id) }));
+    }
+    if (!this.isOnline() || !this.serverUrl) return [];
+    const headers: Record<string, string> = {};
+    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
+    const res = await fetch(`${this.serverUrl}/api/places/${encodeURIComponent(placeId)}/gamepasses`, {
+      headers,
+      credentials: 'include',
+    });
+    if (res.status === 404) return [];
+    const text = await res.text();
+    let json: Record<string, unknown> = {};
+    try { json = text ? JSON.parse(text) : {}; } catch { /* ignore */ }
+    if (!res.ok) {
+      throw new Error(String(json.error || `Request failed (${res.status})`));
+    }
+    const list = Array.isArray(json.gamepasses) ? (json.gamepasses as PlaceGamepassView[]) : [];
+    this.placeGamepassIdsCache.set(placeId, list.map((gp) => gp.id));
+    return list;
+  }
+
+  public async createPlaceGamepass(
+    placeId: string,
+    input: { name: string; description?: string; priceBux: number; iconColorIdx?: number }
+  ): Promise<PlaceGamepassRecord> {
+    if (this.isOfflineMode()) {
+      const all = this.readOfflineGamepasses();
+      const existingForPlace = all.filter((gp) => gp && gp.placeId === placeId);
+      if (existingForPlace.length >= MAX_GAMEPASSES_PER_PLACE) {
+        throw new Error(`Maximum ${MAX_GAMEPASSES_PER_PLACE} gamepasses per place.`);
+      }
+      const name = typeof input.name === 'string' ? input.name.trim() : '';
+      if (name.length < 2 || name.length > 40) {
+        throw new Error('Gamepass name must be 2–40 characters.');
+      }
+      const nameLower = name.toLowerCase();
+      if (existingForPlace.some((gp) => gp.name.toLowerCase() === nameLower)) {
+        throw new Error('A gamepass with that name already exists in this place.');
+      }
+      const price = Number(input.priceBux);
+      if (!Number.isInteger(price) || price < MIN_GAMEPASS_PRICE_BUX || price > MAX_GAMEPASS_PRICE_BUX) {
+        throw new Error(`Price must be a whole number between ${MIN_GAMEPASS_PRICE_BUX} and ${MAX_GAMEPASS_PRICE_BUX} R$.`);
+      }
+      const description = typeof input.description === 'string' ? input.description.trim().slice(0, 240) : '';
+      const rawColor = input.iconColorIdx === undefined ? 0 : Number(input.iconColorIdx);
+      const iconColorIdx = Number.isFinite(rawColor) ? Math.max(0, Math.min(23, Math.trunc(rawColor))) : 0;
+      const now = Date.now();
+      const hex = Array.from({ length: 10 }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+      const gamepass: PlaceGamepassRecord = {
+        id: 'gp-' + hex,
+        placeId,
+        creatorId: 'offline-local',
+        creatorName: this.getActiveUsername(),
+        name,
+        description,
+        priceBux: price,
+        iconColorIdx,
+        active: true,
+        sales: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      all.push(gamepass);
+      this.writeOfflineGamepasses(all);
+      this.emit();
+      return gamepass;
+    }
+
+    const res = await this.apiFetch<{ gamepass: PlaceGamepassRecord }>(
+      `/api/places/${encodeURIComponent(placeId)}/gamepasses`,
+      { method: 'POST', body: JSON.stringify(input) }
+    );
+    this.cacheOnlinePlaceGamepassId(placeId, res.gamepass.id);
+    this.emit();
+    return res.gamepass;
+  }
+
+  public async updatePlaceGamepass(
+    passId: string,
+    patch: { name?: string; description?: string; priceBux?: number; iconColorIdx?: number; active?: boolean }
+  ): Promise<PlaceGamepassRecord> {
+    if (this.isOfflineMode()) {
+      const all = this.readOfflineGamepasses();
+      const pass = all.find((gp) => gp && gp.id === passId);
+      if (!pass) throw new Error('Gamepass not found.');
+      if (patch.name !== undefined) {
+        const nextName = typeof patch.name === 'string' ? patch.name.trim() : '';
+        if (nextName.length < 2 || nextName.length > 40) {
+          throw new Error('Gamepass name must be 2–40 characters.');
+        }
+        const nextLower = nextName.toLowerCase();
+        if (all.some((gp) => gp && gp.id !== pass.id && gp.placeId === pass.placeId && gp.name.toLowerCase() === nextLower)) {
+          throw new Error('A gamepass with that name already exists in this place.');
+        }
+        pass.name = nextName;
+      }
+      if (patch.priceBux !== undefined) {
+        const price = Number(patch.priceBux);
+        if (!Number.isInteger(price) || price < MIN_GAMEPASS_PRICE_BUX || price > MAX_GAMEPASS_PRICE_BUX) {
+          throw new Error(`Price must be a whole number between ${MIN_GAMEPASS_PRICE_BUX} and ${MAX_GAMEPASS_PRICE_BUX} R$.`);
+        }
+        pass.priceBux = price;
+      }
+      if (patch.description !== undefined) {
+        pass.description = typeof patch.description === 'string' ? patch.description.trim().slice(0, 240) : '';
+      }
+      if (patch.iconColorIdx !== undefined) {
+        const rawColor = Number(patch.iconColorIdx);
+        pass.iconColorIdx = Number.isFinite(rawColor) ? Math.max(0, Math.min(23, Math.trunc(rawColor))) : 0;
+      }
+      if (patch.active !== undefined) {
+        if (typeof patch.active !== 'boolean') throw new Error('Active flag must be a boolean.');
+        pass.active = patch.active;
+      }
+      pass.updatedAt = Date.now();
+      this.writeOfflineGamepasses(all);
+      this.emit();
+      return pass;
+    }
+
+    const res = await this.apiFetch<{ gamepass: PlaceGamepassRecord }>(
+      `/api/gamepasses/${encodeURIComponent(passId)}`,
+      { method: 'PATCH', body: JSON.stringify(patch) }
+    );
+    this.cacheOnlinePlaceGamepassId(res.gamepass.placeId, res.gamepass.id);
+    this.emit();
+    return res.gamepass;
+  }
+
+  public async buyPlaceGamepass(
+    passId: string
+  ): Promise<{ gamepass: PlaceGamepassRecord; payout: { gross: number; net: number; fee: number } }> {
+    if (this.isOfflineMode()) {
+      const all = this.readOfflineGamepasses();
+      const pass = all.find((gp) => gp && gp.id === passId);
+      if (!pass) throw new Error('Gamepass not found.');
+      if (!pass.active) throw new Error('This gamepass is currently off-sale.');
+      const owned = this.readOfflineOwnedGamepasses();
+      if (owned.includes(pass.id)) throw new Error('You already own this gamepass.');
+      if (store.get().roadbux < pass.priceBux || !store.spendCurrency(0, pass.priceBux)) {
+        throw new Error('Not enough R$ (Roadbux).');
+      }
+      const { net, fee } = computeSellerPayout(pass.priceBux);
+      pass.sales += 1;
+      this.writeOfflineGamepasses(all);
+      owned.push(pass.id);
+      this.writeOfflineOwnedGamepasses(owned);
+      this.emit();
+      return { gamepass: pass, payout: { gross: pass.priceBux, net, fee } };
+    }
+
+    const res = await this.apiFetch<{
+      ok: true;
+      gamepass: PlaceGamepassRecord;
+      payout: { gross: number; net: number; fee: number };
+      user: OnlineUserSelf;
+    }>(`/api/gamepasses/${encodeURIComponent(passId)}/buy`, { method: 'POST', body: JSON.stringify({}) });
+    this.currentUser = res.user;
+    this.cacheOnlinePlaceGamepassId(res.gamepass.placeId, res.gamepass.id);
+    this.emit();
+    return { gamepass: res.gamepass, payout: res.payout };
+  }
+
+  public ownsGamepass(passIdOrName: string, placeId?: string): boolean {
+    const ref = typeof passIdOrName === 'string' ? passIdOrName.trim() : '';
+    if (!ref) return false;
+    if (this.isOfflineMode()) {
+      const owned = this.readOfflineOwnedGamepasses();
+      if (placeId) {
+        const refLower = ref.toLowerCase();
+        const match = this.readOfflineGamepasses().find(
+          (gp) => gp && gp.placeId === placeId && (gp.id === ref || gp.name.toLowerCase() === refLower)
+        );
+        return Boolean(match && owned.includes(match.id));
+      }
+      return owned.includes(ref);
+    }
+    return Boolean(this.currentUser?.ownedGamepasses?.includes(ref));
   }
 
   // --- Marketplace / Catalog ---
@@ -1361,6 +1622,13 @@ export class PlatformClient {
     if (this.isOfflineMode()) {
       this.offlinePlaces = this.offlinePlaces.filter((p) => p.id !== placeId);
       try { this.saveOfflinePlaces(); } catch { /* ignore on delete */ }
+      const allPasses = this.readOfflineGamepasses();
+      const removedIds = new Set(allPasses.filter((gp) => gp && gp.placeId === placeId).map((gp) => gp.id));
+      if (removedIds.size > 0) {
+        this.writeOfflineGamepasses(allPasses.filter((gp) => gp && gp.placeId !== placeId));
+        const owned = this.readOfflineOwnedGamepasses();
+        this.writeOfflineOwnedGamepasses(owned.filter((id) => !removedIds.has(id)));
+      }
       store.cleanupDeletedPlace(placeId);
       this.emit();
       return;
@@ -1368,11 +1636,17 @@ export class PlatformClient {
     await this.apiFetch('/api/places/' + encodeURIComponent(placeId), { method: 'DELETE' });
     this.communityPlaces = this.communityPlaces.filter((p) => p.id !== placeId);
     this.fullPlaceCache.delete(placeId);
+    const cachedPassIds = this.placeGamepassIdsCache.get(placeId);
+    this.placeGamepassIdsCache.delete(placeId);
     if (this.currentUser) {
       this.currentUser.favorites = this.currentUser.favorites.filter((x) => x !== placeId);
       delete this.currentUser.votes[placeId];
       this.currentUser.stats.recentlyPlayed = this.currentUser.stats.recentlyPlayed.filter((x) => x !== placeId);
       delete this.currentUser.stats.visitsByPlace[placeId];
+      if (cachedPassIds && cachedPassIds.length > 0 && Array.isArray(this.currentUser.ownedGamepasses)) {
+        const drop = new Set(cachedPassIds);
+        this.currentUser.ownedGamepasses = this.currentUser.ownedGamepasses.filter((id) => !drop.has(id));
+      }
     }
     this.emit();
   }

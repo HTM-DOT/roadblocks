@@ -12,6 +12,7 @@ import {
   type PlaceId,
 } from '../platform/places';
 import { store } from '../platform/store';
+import { getOfficialPlaceRecord } from '../platform/officialPlaces';
 import { platformApi } from '../platform/api';
 import { ServerDiscovery, type DiscoveredServer } from '../platform/discovery';
 import {
@@ -57,7 +58,7 @@ import {
   renderMessagesView,
   renderLeaderboardsView,
 } from './platformViews';
-import type { PublishedPlaceRecord, PublishedPlaceSummary, LiveWsServerInfo } from '../../server/types';
+import { unpackBricks, type PublishedPlaceRecord, type PublishedPlaceSummary, type LiveWsServerInfo } from '../../server/types';
 import { uiIcon } from './uiIcons';
 
 type PortalPage =
@@ -1297,6 +1298,7 @@ export class BloxPortalApp {
               <div class="space-y-2">
                 <button id="gd-play" type="button" class="rbx-btn-play w-full py-3.5 rounded text-lg flex items-center justify-center gap-2">${uiIcon('play', 'w-5 h-5')}<span>${isOffline ? "Play Offline (Bots)" : "Play Online"}</span></button>
                 <button id="gd-host" type="button" class="rbx-btn-blue w-full py-2 rounded text-xs">Host Server (${!isOffline && platformApi.isOnline() ? 'Online WebSocket' : 'Local Tabs / LAN'})</button>
+                ${official ? `<button id="gd-fork-studio" type="button" class="rbx-btn-grey w-full py-2 rounded text-xs font-bold">Fork in Studio</button>` : ''}
               </div>
 
               <div class="rbx-subpanel p-3 space-y-2">
@@ -1338,6 +1340,20 @@ export class BloxPortalApp {
     this.mainEl.querySelector('#gd-creator')?.addEventListener('click', () => this.navigate('user-profile', { username: creator }));
     this.mainEl.querySelector('#gd-play')?.addEventListener('click', () => this.playBestServer(this.activePlaceId));
     this.mainEl.querySelector('#gd-host')?.addEventListener('click', () => this.openHostModal(this.activePlaceId));
+    if (official) {
+      this.mainEl.querySelector('#gd-fork-studio')?.addEventListener('click', () => {
+        const rec = getOfficialPlaceRecord(official.id);
+        if (!rec) return;
+        const remixDraft: PublishedPlaceRecord = {
+          ...rec,
+          id: '',
+          title: `${official.title} (Remix)`,
+          bricks: unpackBricks(rec.packedBricks),
+          packedBricks: undefined,
+        };
+        this.navigate('studio', { studioPlace: remixDraft });
+      });
+    }
     this.mainEl.querySelector('#gd-like')?.addEventListener('click', async () => {
       if (platformApi.isOnline() && platformApi.currentUser) await platformApi.votePlace(this.activePlaceId, 'up');
       else if (official) store.setVote(official.id, 'up');
@@ -2163,9 +2179,9 @@ export class BloxPortalApp {
     this.joiningCancelled = false;
 
     const official = PLACE_BY_ID[req.placeId as PlaceId];
-    const community = req.customPlace || (official ? undefined : (await platformApi.fetchPlaceFull(req.placeId)) || undefined);
-    const title = community?.title || official?.title || req.placeId;
-    const thumb = community?.thumbDataUrl || (official ? getCachedPlaceThumb(official.id, 0) || '' : '');
+    const customPlace = req.customPlace || (official ? getOfficialPlaceRecord(official.id) || undefined : (await platformApi.fetchPlaceFull(req.placeId)) || undefined);
+    const title = customPlace?.title || official?.title || req.placeId;
+    const thumb = customPlace?.thumbDataUrl || (official ? getCachedPlaceThumb(official.id, 0) || '' : '');
     const serverLabel = req.serverName || req.targetServer?.serverName || (req.mode.startsWith('ws') ? 'Roadblocks Online Server' : 'Solo + AI Bots');
 
     const setStatus = keepModal ? () => {} : this.showJoiningModal(title, thumb, serverLabel, () => {
@@ -2180,7 +2196,7 @@ export class BloxPortalApp {
     const wasStudioTest = !!req.isStudioTest;
     const client = new InPageGameClient(
       document.body,
-      { ...req, customPlace: community },
+      { ...req, customPlace },
       this.discovery,
       (summary: SessionSummary) => {
         this.activeClient = null;
@@ -2189,13 +2205,18 @@ export class BloxPortalApp {
         } else {
           this.navigate('game-detail', { placeId: summary.placeId, detailTab: 'about' });
         }
-        if (summary.earnedTix > 0 || summary.newBadges.length > 0) {
+        if (summary.earnedTix > 0 || summary.earnedBux > 0 || summary.newBadges.length > 0) {
           this.showToast(`Session Complete: +${summary.earnedTix} Tix, +${summary.earnedBux} R$`);
         }
       },
-      (targetPlaceId: PlaceId) => {
+      (targetPlaceId: string) => {
         this.activeClient = null;
         this.playBestServer(targetPlaceId);
+      },
+      (summary: SessionSummary) => {
+        if (summary.earnedTix > 0 || summary.earnedBux > 0 || summary.newBadges.length > 0) {
+          this.showToast(`Session Complete: +${summary.earnedTix} Tix, +${summary.earnedBux} R$`);
+        }
       }
     );
 

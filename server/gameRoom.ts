@@ -70,7 +70,8 @@ import {
   unpackAvatarBytes,
   type AvatarConfig,
 } from '../src/engine/avatar';
-import { PLACE_BY_ID, type PlaceId } from '../src/platform/places';
+import { ALL_BADGES, PLACE_BY_ID, type PlaceId } from '../src/platform/places';
+import { getOfficialPlaceRecord } from '../src/platform/officialPlaces';
 import { unpackBricks } from './types';
 import type {
   DataStoreBackend,
@@ -82,6 +83,7 @@ import type {
   WorldStateDelta,
 } from './types';
 import { fitPlayerData, sanitizeDataStoreValue } from './datastore';
+import { userOwnsGamepass } from './economy';
 import { GUI_ALL, GUI_LIMITS, GuiState, sanitizeGui, type GuiElement } from '../src/engine/gui';
 import type { RoadblocksRepository } from './db';
 
@@ -134,6 +136,7 @@ interface PlayerDataSlot {
 export interface ServerGameRoomOptions {
   datastore?: DataStoreBackend;
   onWorldDelta?: (placeId: string, roomId: string, delta: WorldStateDelta) => void;
+  onNotifyUser?: (userId: string, payload: unknown) => void;
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -203,6 +206,7 @@ export class ServerGameRoom {
 
   private readonly datastore: DataStoreBackend | undefined;
   private readonly onWorldDelta: ServerGameRoomOptions['onWorldDelta'];
+  private readonly onNotifyUser: ServerGameRoomOptions['onNotifyUser'];
   private readonly persistentWorld: boolean;
   private readonly playerData = new Map<number, PlayerDataSlot>(); // slot -> cache
   private readonly leaderboardTop = new Map<string, LeaderboardEntry[]>(); // board -> top 10
@@ -233,6 +237,7 @@ export class ServerGameRoom {
     this.transport = transport;
     this.datastore = options.datastore;
     this.onWorldDelta = options.onWorldDelta;
+    this.onNotifyUser = options.onNotifyUser;
     this.persistentWorld = Boolean(this.repo.state.places[placeId]?.persistentWorld);
     this.world = new WorldState();
     this.world.botCount = 0;
@@ -387,6 +392,44 @@ export class ServerGameRoom {
         if (kind === 'atmosphere') env.atmosphere = String(val);
         else env[kind] = Number(val);
       }),
+      onHasGamepass: (slot, passRef) => {
+        const userId = this.playerData.get(slot)?.userId;
+        return userOwnsGamepass(this.repo.state, userId, this.placeId, passRef);
+      },
+      onResetMap: () => this.resetMapForNewRound(),
+      onPortalPlace: (playerSlot, placeId) => {
+        const cid = this.slotToClient.get(playerSlot);
+        if (!cid || !placeId) return;
+        this.transport.sendBinaryToClient(cid, Buffer.from(encodeScriptHudPacket(5, String(placeId).slice(0, 64))));
+      },
+      onAwardBadge: (playerSlot, badgeId) => {
+        const def = ALL_BADGES.find((b) => b.id === badgeId);
+        if (!def || def.placeId !== this.placeId) return;
+        const cid = this.slotToClient.get(playerSlot);
+        if (!cid) return;
+        const p = this.players.get(cid);
+        if (!p || !p.userId) return;
+        const user = this.repo.state.users[p.userId];
+        if (!user || user.isOfficial) return;
+        if (user.badges[def.id]) return;
+        user.badges[def.id] = true;
+        user.tix += def.rewardTix;
+        user.roadbux += def.rewardBux;
+        const n = this.repo.addNotification(
+          user.id,
+          'badge',
+          `Badge Unlocked: ${def.name} (+${def.rewardTix} Tix, +${def.rewardBux} R$)`
+        );
+        this.repo.scheduleSave();
+        if (this.onNotifyUser) {
+          this.onNotifyUser(user.id, n);
+        } else {
+          this.transport.sendBinaryToClient(
+            cid,
+            Buffer.from(encodeScriptHudPacket(2, `Badge Unlocked: ${def.name} (+${def.rewardTix} Tix, +${def.rewardBux} R$)`))
+          );
+        }
+      },
     });
 
     this.simCallbacks = {
@@ -400,10 +443,11 @@ export class ServerGameRoom {
       onBrickInteract: (slot: number, bIdx: number) => this.scriptRuntime.triggerBrickInteract(this.world, slot, bIdx),
       onBrickClick: (slot: number, bIdx: number) => this.scriptRuntime.triggerBrickClicked(this.world, slot, bIdx),
       onCustomToolUse: (slot: number, name: string, ev?: string) => this.scriptRuntime.triggerCustomToolUsed(slot, name, ev),
-      onBrickDestroyed: (bIdx: number) => this.scriptRuntime.triggerBrickDestroyed(this.world, bIdx),
+      onBrickDestroyed: (bIdx: number, attackerSlot?: number) => this.scriptRuntime.triggerBrickDestroyed(this.world, bIdx, attackerSlot ?? -1),
       onBrickImpact: (bIdx: number, speed: number) => this.scriptRuntime.triggerBrickImpact(this.world, bIdx, speed),
       onPlayerSpawn: (slot: number) => this.scriptRuntime.triggerPlayerSpawn(slot),
       onPlayerDied: (slot: number) => this.scriptRuntime.triggerPlayerDied(slot),
+      onPlayerKo: (killerSlot: number) => this.scriptRuntime.triggerPlayerKo(this.world, killerSlot),
       onKillFeed: (victim, killer) => {
         const vn = this.world.pNames[victim] || `Player ${victim + 1}`;
         const kn = this.world.pNames[killer] || `Player ${killer + 1}`;
@@ -465,22 +509,22 @@ export class ServerGameRoom {
 
   private loadPlaceWorld(): void {
     const official = PLACE_BY_ID[this.placeId as PlaceId];
-    const community = this.repo.state.places[this.placeId];
-    if (community) {
-      const bricks = community.packedBricks ? unpackBricks(community.packedBricks) : (community.bricks || []);
+    const place = this.repo.state.places[this.placeId] || getOfficialPlaceRecord(this.placeId as PlaceId);
+    if (place) {
+      const bricks = place.packedBricks ? unpackBricks(place.packedBricks) : (place.bricks || []);
       loadCustomPlace(
         this.world,
         bricks,
-        community.tools,
-        community.killPlaneY ?? -28,
-        community.joints,
-        community.customTools
+        place.tools,
+        place.killPlaneY ?? -28,
+        place.joints,
+        place.customTools
       );
       this.allowedToolCount = Math.min(6, this.world.customTools ? this.world.customTools.length : 0);
-      this.guiDefs = sanitizeGui(community.customGui);
+      this.guiDefs = sanitizeGui(place.customGui);
       this.gui = new GuiState(this.guiDefs); // before loadScripts: start-hat GUI ops must land in it
       // Load ONLY 'server'-context scripts on the authoritative server
-      this.scriptRuntime.loadScripts(community.scripts || [], 'server');
+      this.scriptRuntime.loadScripts(place.scripts || [], 'server');
       this.scriptRuntime.triggerGameStart();
       this.maybeInitRapier();
     } else {
@@ -494,6 +538,30 @@ export class ServerGameRoom {
     // Clear default slot 0 until real clients join
     this.world.pConnected.fill(0);
     this.world.pAlive.fill(0);
+  }
+
+  private resetMapForNewRound(): void {
+    if (this.disposed) return;
+    const nextRoundId = (this.world.roundId + 1) & 0xff;
+    this.pendingWorld = null;
+    this.latestTagState.clear();
+    this.pendingTagOps.length = 0;
+    this.rapierBackend?.dispose();
+    this.rapierBackend = null;
+    this.world.physicsBackend = null;
+    this.loadPlaceWorld();
+    this.world.roundId = nextRoundId;
+    for (const p of this.players.values()) {
+      this.world.pConnected[p.slot] = 1;
+      this.world.pEliminated[p.slot] = 0;
+      this.world.pRoundKos[p.slot] = 0;
+      this.world.pCheckpoint[p.slot] = -1;
+      this.world.spawnPlayerAtMapSpawn(p.slot, this.simCallbacks);
+      this.sendWelcomeToClient(p.clientId, p.slot);
+      this.sendGuiSnapshot(p.clientId, p.slot);
+    }
+    this.world.bSyncAllDynTicks = 6;
+    this.world.bSyncAllBricksTicks = 30;
   }
 
   private maybeInitRapier(): void {
@@ -1252,7 +1320,7 @@ export class ServerGameRoom {
     }
 
     // Run official round logic (Obby/SFOTH/Doomspire/Disaster/Spleef)
-    if (!this.repo.state.places[this.placeId]) {
+    if (!this.world.standalonePlace) {
       const next = stepRoundLogic(this.world, FIXED_DT, this.simCallbacks);
       if (next >= 0) {
         loadMap(this.world, next);

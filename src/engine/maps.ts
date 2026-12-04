@@ -18,6 +18,7 @@ import {
   MAT_TRUSS,
   MAT_SPAWN,
   BF_NPC_SPAWN,
+  BF_START_HIDDEN,
   NPC_DEFAULT_PARAM,
   BF_SOLID,
   BF_KILL,
@@ -1003,7 +1004,7 @@ export function loadCustomPlace(
     const baseFlags = (b.flags ?? BF_SOLID) | (b.anchored === false ? (BF_DYNAMIC | BF_SOLID) : 0);
     const idx = world.addBrick(
       b.x, b.y, b.z,
-      Math.max(0.5, b.sx), Math.max(0.2, b.sy), Math.max(0.5, b.sz),
+      Math.max(0.25, b.sx), Math.max(0.1, b.sy), Math.max(0.25, b.sz),
       rgb[0], rgb[1], rgb[2],
       b.mat ?? MAT_STUDDED,
       baseFlags,
@@ -1012,8 +1013,12 @@ export function loadCustomPlace(
     );
     if (worldIdx) worldIdx[i] = idx;
     if (idx >= 0) {
+      if (baseFlags & BF_START_HIDDEN) {
+        world.bActive[idx] = 0;
+      }
       if (b.shape === SHAPE_WEDGE || b.shape === SHAPE_CYLINDER || b.shape === SHAPE_SPHERE || b.shape === SHAPE_CORNER_WEDGE) {
         world.bShape[idx] = b.shape;
+        world.markRenderStaticDirty();
       }
       if (b.rotY) world.setBrickRotation(idx, b.rotY);
       if (Array.isArray(b.quat) && b.quat.length === 4) {
@@ -1032,12 +1037,15 @@ export function loadCustomPlace(
         world.setBrickMotion(idx, b.moveAxis, b.moveAmp || 6, b.moveFreq || 1.5, phase);
       }
     }
-    if (b.mat === MAT_SPAWN || (b.flags & BF_TEAM_SPAWN)) {
-      world.addSpawn(b.x, b.y + b.sy * 0.5 + 1.0, b.z, 0);
+    if ((b.mat === MAT_SPAWN || (b.flags & BF_TEAM_SPAWN)) && !(b.flags & BF_CHECKPOINT)) {
+      world.addSpawn(b.x, b.y + b.sy * 0.5 + 1.0, b.z, (b.flags & BF_TEAM_SPAWN) ? (b.param ?? 0) : 0);
       hasSpawn = true;
     }
     if (b.flags & BF_CHECKPOINT) {
-      world.addCheckpoint(b.x, b.y + b.sy * 0.5 + 1.0, b.z);
+      world.setCheckpointAt(
+        typeof b.param === 'number' && b.param >= 0 ? b.param : world.cpCount,
+        b.x, b.y + b.sy * 0.5 + 1.0, b.z
+      );
     }
   }
 

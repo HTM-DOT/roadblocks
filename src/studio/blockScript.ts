@@ -60,6 +60,8 @@ const ROUND_OPT = ['round', 'floor', 'ceil', 'abs'];
 const TRIG_OPT = ['sin', 'cos', 'sqrt', 'sign', 'pow2'];
 const MINMAX_OPT = ['min', 'max'];
 const STRCMP_OPT = ['equals', 'contains', 'starts with'];
+const DISASTER_EVENTS_OPT = ['None', 'Double', 'LowGravity', 'TurboSpeed', 'Super', 'Blitz'];
+const DISASTER_PHASES_OPT = ['Intermission', 'Grace', 'Active', 'Recap'];
 
 export const BLOCK_SPECS: readonly BlockSpec[] = [
   // --- EVENTS (Hat blocks) ---
@@ -72,6 +74,7 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 'ev_brick_impact',    category: 'events', shape: 'hat', label: 'When Brick Impacts', fields: [{ name: 'tag', label: 'tag', kind: 'text', default: 'crate' }, { name: 'minSpeed', label: 'spd >=', kind: 'number', default: 10 }] },
   { op: 'ev_player_spawn',    category: 'events', shape: 'hat', label: 'When Player Spawns', fields: [] },
   { op: 'ev_player_died',     category: 'events', shape: 'hat', label: 'When Player Dies', fields: [] },
+  { op: 'ev_player_ko',       category: 'events', shape: 'hat', label: 'When Player Scores KO', fields: [] },
   { op: 'ev_tool_used',       category: 'events', shape: 'hat', label: 'When Tool Used', fields: [{ name: 'tool', kind: 'select', default: 'Any', options: TOOLS_OPT }] },
   { op: 'ev_custom_tool',     category: 'events', shape: 'hat', label: 'When Custom Tool Used', fields: [{ name: 'name', label: 'tool/ev', kind: 'text', default: 'Laser Blaster' }] },
   { op: 'ev_player_chat',     category: 'events', shape: 'hat', label: 'When Chat Contains', fields: [{ name: 'text', kind: 'text', default: '!open' }] },
@@ -108,6 +111,9 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 'w_gravity',          category: 'world', shape: 'stack', label: 'Set World Gravity', fields: [{ name: 'g', kind: 'number', default: 32, socket: true }] },
   { op: 'w_fluid_level',      category: 'world', shape: 'stack', label: 'Set Hazard Fluid Y', fields: [{ name: 'y', kind: 'number', default: 2, socket: true }] },
   { op: 'w_disaster',         category: 'world', shape: 'stack', label: 'Trigger Disaster', fields: [{ name: 'kind', kind: 'select', default: 'Meteor Shower', options: DISASTERS_OPT }] },
+  { op: 'w_disaster_config',  category: 'world', shape: 'stack', label: 'Configure Disaster', fields: [{ name: 'disaster2', label: '2nd', kind: 'select', default: 'None', options: DISASTERS_OPT }, { name: 'event', label: 'event', kind: 'select', default: 'None', options: DISASTER_EVENTS_OPT }, { name: 'phase', label: 'phase', kind: 'select', default: 'Active', options: DISASTER_PHASES_OPT }, { name: 'fallDamage', label: 'fall', kind: 'select', default: 'True', options: BOOL_OPT }, { name: 'debrisDamage', label: 'debris', kind: 'select', default: 'True', options: BOOL_OPT }] },
+  { op: 'w_combat_rules',     category: 'world', shape: 'stack', label: 'Set Combat Rules', fields: [{ name: 'pvp', label: 'PvP', kind: 'select', default: 'True', options: BOOL_OPT }, { name: 'friendlyFire', label: 'FriendlyFire', kind: 'select', default: 'True', options: BOOL_OPT }] },
+  { op: 'w_reset_map',        category: 'world', shape: 'stack', label: 'Reset Map', fields: [] },
   { op: 'w_atmosphere',       category: 'world', shape: 'stack', label: 'Set Sky Atmosphere', fields: [{ name: 'preset', kind: 'select', default: 'sunset', options: ATMOSPHERE_OPT }] },
   { op: 'w_set_prompt',       category: 'world', shape: 'stack', label: 'Set Brick [E] Prompt', fields: [{ name: 'tag', kind: 'text', default: 'terminal' }, { name: 'label', label: 'text', kind: 'text', default: 'Activate', socket: true }] },
 
@@ -128,6 +134,8 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 'p_award_tix',        category: 'player', shape: 'stack', label: 'Award Player Tix', fields: [{ name: 'amt', kind: 'number', default: 5 }] },
   { op: 'p_respawn',          category: 'player', shape: 'stack', label: 'Respawn Player', fields: [] },
   { op: 'p_eliminate',        category: 'player', shape: 'stack', label: 'Eliminate Player', fields: [] },
+  { op: 'p_portal_place',     category: 'player', shape: 'stack', label: 'Portal Player To Place', fields: [{ name: 'place', label: 'placeId', kind: 'text', default: 'crossroads', socket: true }] },
+  { op: 'p_award_badge',      category: 'player', shape: 'stack', label: 'Award Badge', fields: [{ name: 'badge', label: 'badgeId', kind: 'text', default: 'obby_nodeath', socket: true }] },
 
   // --- SENSING (Reporters & Booleans) ---
   { op: 's_player_name',      category: 'sensing', shape: 'reporter', label: 'Player Name', fields: [] },
@@ -145,6 +153,8 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 's_brick_coord',      category: 'sensing', shape: 'reporter', label: 'Brick Coord', fields: [{ name: 'tag', kind: 'text', default: 'target' }, { name: 'axis', kind: 'select', default: 'Y', options: AXIS_OPT }] },
   { op: 's_tag_count',        category: 'sensing', shape: 'reporter', label: 'Active Bricks Count', fields: [{ name: 'tag', kind: 'text', default: 'coin' }] },
   { op: 's_alive_count',      category: 'sensing', shape: 'reporter', label: 'Alive Players Count', fields: [] },
+  { op: 's_player_kos',       category: 'sensing', shape: 'reporter', label: 'Player Round KOs', fields: [] },
+  { op: 's_team_spawn_alive', category: 'sensing', shape: 'boolean',  label: 'Team Spawn Alive?', fields: [{ name: 'team', kind: 'select', default: 'Red', options: TEAMS_OPT }] },
   { op: 's_player_count',     category: 'sensing', shape: 'reporter', label: 'Total Players', fields: [] },
   { op: 's_round_time',       category: 'sensing', shape: 'reporter', label: 'Round Time Left', fields: [] },
   { op: 's_sim_time',         category: 'sensing', shape: 'reporter', label: 'Game Time (sec)', fields: [] },
@@ -154,6 +164,7 @@ export const BLOCK_SPECS: readonly BlockSpec[] = [
   { op: 'ds_lb_top_name',      category: 'sensing', shape: 'reporter', label: 'Leaderboard Top Name', fields: [{ name: 'board', kind: 'text', default: 'Wins' }, { name: 'pos', label: 'place', kind: 'number', default: 1, socket: true }] },
   { op: 'ds_lb_top_score',     category: 'sensing', shape: 'reporter', label: 'Leaderboard Top Score', fields: [{ name: 'board', kind: 'text', default: 'Wins' }, { name: 'pos', label: 'place', kind: 'number', default: 1, socket: true }] },
   { op: 'ds_lb_rank',          category: 'sensing', shape: 'reporter', label: 'My Leaderboard Rank', fields: [{ name: 'board', kind: 'text', default: 'Wins' }] },
+  { op: 'gp_owns_pass',        category: 'sensing', shape: 'boolean',  label: 'Player Owns Gamepass?', fields: [{ name: 'pass', label: 'id/name', kind: 'text', default: 'VIP', socket: true }] },
 
   // --- OPERATORS ---
   { op: 'op_math',            category: 'operators', shape: 'reporter', label: 'Math', fields: [{ name: 'a', kind: 'number', default: 1, socket: true }, { name: 'fn', kind: 'select', default: '+', options: ['+', '-', '*', '/', 'mod'] }, { name: 'b', kind: 'number', default: 1, socket: true }] },

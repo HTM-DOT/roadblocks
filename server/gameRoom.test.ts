@@ -5,6 +5,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import {
   packBricks,
+  unpackBricks,
   sanitizePlaceForPublicSummary,
   sanitizePlaceForPlay,
   type PublishedPlaceRecord,
@@ -27,9 +28,12 @@ import {
   PKT_WELCOME,
 } from '../src/engine/netcode';
 import { WorldState, stepWorld, stepSinglePlayer, BF_SOLID, BF_DYNAMIC, BF_SEAT, BTN_JUMP } from '../src/engine/physics';
-import { loadMap } from '../src/engine/maps';
+import { loadCustomPlace, loadMap } from '../src/engine/maps';
+import { getOfficialPlaceRecord } from '../src/platform/officialPlaces';
 import { BlockScriptRuntime } from '../src/engine/scriptRuntime';
 import { defaultAvatar } from '../src/engine/avatar';
+import { BLOCK_SPEC_MAP } from '../src/studio/blockScript';
+import { createPlaceGamepass, buyPlaceGamepass } from './economy';
 
 function makeSamplePlace(): PublishedPlaceRecord {
   return {
@@ -317,7 +321,8 @@ test('Critic Online Movement Regressions: out-of-order input drop, key-release p
     roomJit.addPlayer('pJ', 0, null, 'JitterTest', defaultAvatar());
     // Mirror exact client world & spawn
     const cWorld = new WorldState();
-    loadMap(cWorld, roomJit.world.mode);
+    const offCrossroads = getOfficialPlaceRecord('crossroads')!;
+    loadCustomPlace(cWorld, unpackBricks(offCrossroads.packedBricks), offCrossroads.tools, offCrossroads.killPlaneY ?? -28, offCrossroads.joints, offCrossroads.customTools);
     cWorld.pConnected.fill(0); cWorld.pAlive.fill(0);
     cWorld.pConnected[0] = 1; cWorld.pAlive[0] = 1;
     cWorld.pPosX[0] = roomJit.world.pPosX[0];
@@ -655,6 +660,236 @@ test('Late-joining player broadcasts real username to already-connected clients 
     // Second player joins later into slot 1; existing clientA must see 'LateJoiner', not 'Bot_2'
     room.addPlayer('c2', 1, null, 'LateJoiner', defaultAvatar());
     assert.equal(clientAWorld.pNames[1], 'LateJoiner', 'Already-connected client must update late-joiner username');
+
+    room.dispose();
+  } finally {
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});
+
+test('BlockScriptRuntime: gp_owns_pass in server, solo, client modes and ev_every_sec + ctrl_for_players restoring noPlayer', () => {
+  // Block must be registered in sensing category as boolean with pass socket
+  const spec = BLOCK_SPEC_MAP['gp_owns_pass'];
+  assert.ok(spec, 'gp_owns_pass must be registered in BLOCK_SPEC_MAP');
+  assert.equal(spec.category, 'sensing');
+  assert.equal(spec.shape, 'boolean');
+  assert.equal(spec.fields[0]?.name, 'pass');
+  assert.equal(spec.fields[0]?.default, 'VIP');
+  assert.equal(spec.fields[0]?.socket, true);
+
+  const makeWorld = () => {
+    const w = new WorldState();
+    w.resetPools();
+    w.pConnected[0] = 1;
+    w.pAlive[0] = 1;
+    w.pConnected[1] = 1;
+    w.pAlive[1] = 1;
+    return w;
+  };
+
+  // 1. Server mode & Solo mode evaluate hook; Client mode (FilteringEnabled) always returns false
+  for (const mode of ['server', 'solo', 'client'] as const) {
+    const w = makeWorld();
+    const calls: Array<{ slot: number; ref: string }> = [];
+    let banner = '';
+    const rt = new BlockScriptRuntime({
+      onAnnouncement: (t) => { banner = t; },
+      onSystemChat: () => {},
+      onHudStat: () => {},
+      onAwardTix: () => {},
+      onHasGamepass: (slot, ref) => {
+        calls.push({ slot, ref });
+        return slot === 0 && ref === 'VIP';
+      },
+    });
+    rt.loadScripts(
+      [
+        {
+          id: `gp-${mode}`,
+          name: `Gamepass_${mode}`,
+          enabled: true,
+          runContext: mode === 'client' ? 'client' : 'server',
+          stacks: [
+            [
+              { id: 'h1', op: 'ev_player_spawn', fields: {} },
+              {
+                id: 'c1',
+                op: 'ctrl_if',
+                fields: { cond: false },
+                inputs: { cond: { id: 'g1', op: 'gp_owns_pass', fields: { pass: 'VIP' } } },
+                body: [{ id: 'u1', op: 'ui_banner', fields: { text: 'HAS_VIP' } }],
+              },
+            ],
+          ],
+        },
+      ],
+      mode
+    );
+
+    rt.triggerPlayerSpawn(0);
+    rt.tick(w, 1 / 30);
+
+    if (mode === 'client') {
+      assert.equal(banner, '', 'Client mode must evaluate gp_owns_pass to false (FilteringEnabled)');
+      assert.equal(calls.length, 0, 'Client mode must not invoke onHasGamepass hook');
+    } else {
+      assert.equal(banner, 'HAS_VIP', `${mode} mode must evaluate gp_owns_pass to true for owner`);
+      assert.deepEqual(calls, [{ slot: 0, ref: 'VIP' }]);
+    }
+
+    // Non-owner slot 1
+    banner = '';
+    rt.triggerPlayerSpawn(1);
+    rt.tick(w, 1 / 30);
+    assert.equal(banner, '', `${mode} mode must evaluate gp_owns_pass to false for non-owner`);
+  }
+
+  // 2. ev_every_sec (starts with noPlayer=true) -> ctrl_for_players -> gp_owns_pass -> restores noPlayer=true after loop
+  const wLoop = makeWorld();
+  const loopCalls: Array<{ slot: number; ref: string }> = [];
+  let postLoopTriggered = false;
+  const rtLoop = new BlockScriptRuntime({
+    onAnnouncement: (t) => {
+      if (t === 'POST_LOOP_LEAK') postLoopTriggered = true;
+    },
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: () => {},
+    onHasGamepass: (slot, ref) => {
+      loopCalls.push({ slot, ref });
+      return slot === 1 && ref === 'VIP';
+    },
+  });
+  rtLoop.loadScripts(
+    [
+      {
+        id: 'gp-loop',
+        name: 'LoopVIP',
+        enabled: true,
+        runContext: 'server',
+        stacks: [
+          [
+            { id: 'e1', op: 'ev_every_sec', fields: { sec: 0.5 } },
+            {
+              id: 'l1',
+              op: 'ctrl_for_players',
+              fields: {},
+              body: [
+                {
+                  id: 'i1',
+                  op: 'ctrl_if',
+                  fields: { cond: false },
+                  inputs: { cond: { id: 'g1', op: 'gp_owns_pass', fields: { pass: 'VIP' } } },
+                  body: [{ id: 's1', op: 'p_add_score', fields: { amt: 5 } }],
+                },
+              ],
+            },
+            {
+              id: 'i2',
+              op: 'ctrl_if',
+              fields: { cond: false },
+              inputs: { cond: { id: 'g2', op: 'gp_owns_pass', fields: { pass: 'VIP' } } },
+              body: [{ id: 'b2', op: 'ui_banner', fields: { text: 'POST_LOOP_LEAK' } }],
+            },
+          ],
+        ],
+      },
+    ],
+    'server'
+  );
+
+  rtLoop.tick(wLoop, 0.5);
+  assert.equal(wLoop.pCustomScore[0], 0, 'Slot 0 without pass must not get score');
+  assert.equal(wLoop.pCustomScore[1], 5, 'Slot 1 with pass must get score inside ctrl_for_players from ev_every_sec');
+  assert.equal(postLoopTriggered, false, 'noPlayer must be restored to true after ctrl_for_players finishes');
+  assert.deepEqual(
+    loopCalls,
+    [
+      { slot: 0, ref: 'VIP' },
+      { slot: 1, ref: 'VIP' },
+    ],
+    'Post-loop gp_owns_pass must short-circuit because noPlayer was restored'
+  );
+});
+
+test('ServerGameRoom: gp_owns_pass grants score only to buyer or place creator, denies non-owner and guest', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-gp-room-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  const repo = await RoadblocksRepository.init();
+  try {
+    const creator = repo.createUser('GpCreator', 'secret1234', 0);
+    const buyer = repo.createUser('GpBuyer', 'secret1234', 0);
+    const stranger = repo.createUser('GpStranger', 'secret1234', 0);
+    buyer.roadbux = 200;
+
+    const basePlace = makeSamplePlace();
+    const place: PublishedPlaceRecord = {
+      ...basePlace,
+      id: 'comm-gp-test',
+      creatorId: creator.id,
+      creatorName: creator.username,
+      scripts: [
+        {
+          id: 'sc-gp',
+          name: 'VipReward',
+          enabled: true,
+          runContext: 'server',
+          stacks: [
+            [
+              { id: 'h1', op: 'ev_server_event', fields: { name: 'claim_vip' } },
+              {
+                id: 'c1',
+                op: 'ctrl_if',
+                fields: { cond: false },
+                inputs: { cond: { id: 'g1', op: 'gp_owns_pass', fields: { pass: 'VIP Lounge' } } },
+                body: [{ id: 's1', op: 'p_add_score', fields: { amt: 10 } }],
+              },
+            ],
+          ],
+        },
+      ],
+    };
+    repo.upsertPlace(place);
+
+    const created = createPlaceGamepass(repo.state, creator, place.id, {
+      name: 'VIP Lounge',
+      description: 'VIP access',
+      priceBux: 50,
+    });
+    assert.equal(created.ok, true);
+    if (!created.ok) return;
+
+    const bought = buyPlaceGamepass(repo.state, buyer, created.gamepass.id);
+    assert.equal(bought.ok, true);
+
+    const room = new ServerGameRoom(
+      'wsrv-gp-test',
+      place.id,
+      repo,
+      { sendBinaryToClient: () => {}, broadcastBinaryToRoom: () => {} },
+      false
+    );
+
+    room.addPlayer('c-creator', 0, creator.id, creator.username, defaultAvatar());
+    room.addPlayer('c-buyer', 1, buyer.id, buyer.username, defaultAvatar());
+    room.addPlayer('c-stranger', 2, stranger.id, stranger.username, defaultAvatar());
+    room.addPlayer('c-guest', 3, null, 'Guest999', defaultAvatar());
+
+    room.handleClientBinary('c-creator', encodeRemoteEventPacket(0, 'claim_vip', ''));
+    room.handleClientBinary('c-buyer', encodeRemoteEventPacket(1, 'claim_vip', ''));
+    room.handleClientBinary('c-stranger', encodeRemoteEventPacket(2, 'claim_vip', ''));
+    room.handleClientBinary('c-guest', encodeRemoteEventPacket(3, 'claim_vip', ''));
+    room.stepServerTick();
+
+    assert.equal(room.world.pCustomScore[0], 10, 'Place creator must pass gp_owns_pass');
+    assert.equal(room.world.pCustomScore[1], 10, 'Gamepass buyer must pass gp_owns_pass');
+    assert.equal(room.world.pCustomScore[2], 0, 'User without gamepass must be denied');
+    assert.equal(room.world.pCustomScore[3], 0, 'Guest without userId must be denied');
 
     room.dispose();
   } finally {

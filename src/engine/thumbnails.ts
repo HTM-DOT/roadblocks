@@ -7,21 +7,12 @@ import { RenderBatches, HAT_TOP } from './instanceBuilder';
 import {
   WorldState,
   MODE_HUB,
-  MODE_OBBY,
-  MODE_SFOTH,
-  MODE_DOOMSPIRE,
-  MODE_DISASTER,
-  MODE_SPLEEF,
   MAT_STUDDED,
   MAT_SMOOTH,
   BF_SOLID,
-  PROJ_ROCKET,
-  PROJ_METEOR,
-  PROJ_SNOWBALL,
-  DISASTER_METEOR,
 } from './physics';
-import { loadMap, loadCustomPlace } from './maps';
-import type { SerializedBrick } from '../../server/types';
+import { loadCustomPlace } from './maps';
+import { unpackBricks, type PackedPlaceBricks, type SerializedBrick } from '../../server/types';
 import { mat4Perspective, mat4LookAt, mat4Ortho, mat4Multiply, mat4Invert } from './math';
 import {
   type AvatarConfig,
@@ -29,9 +20,10 @@ import {
   avatarKey,
 } from './avatar';
 import { PLACE_BY_ID, type PlaceId, type BadgeDef } from '../platform/places';
+import { OFFICIAL_PLACE_JSON_BY_ID, getOfficialPlaceRecord } from '../platform/officialPlaces';
 import { BRICK_COLOR } from './colors';
 
-const THUMB_VERSION = 'v4';
+const THUMB_VERSION = 'v5';
 const THUMB_W = 640;
 const THUMB_H = 360;
 const PORTRAIT_SIZE = 224;
@@ -139,70 +131,36 @@ function placeShowcaseAvatar(
 }
 
 function stagePlaceScene(placeId: PlaceId): void {
-  const place = PLACE_BY_ID[placeId];
   scratchWorld.pConnected.fill(0);
   scratchWorld.pAlive.fill(0);
-  loadMap(scratchWorld, place.mode, place.thumbDisaster, 0, true);
+  const rec = getOfficialPlaceRecord(placeId);
+  if (rec) {
+    loadCustomPlace(
+      scratchWorld,
+      unpackBricks(rec.packedBricks),
+      rec.tools,
+      rec.killPlaneY ?? -28,
+      rec.joints,
+      rec.customTools
+    );
+  }
+  scratchWorld.pConnected.fill(0);
+  scratchWorld.pAlive.fill(0);
   scratchWorld.simTime = 2.4;
 
-  if (place.mode === MODE_HUB) {
-    placeShowcaseAvatar(0, -6, 0.2, 12, 0.4, 3, 1, false);
-    placeShowcaseAvatar(1, 8, 0.2, 8, -0.8, 0, 2, false);
-    placeShowcaseAvatar(2, 0, 19.6, 0, 0.2, 4, 1, false);
-    placeShowcaseAvatar(3, 16, 4.2, 16, -0.5, 2, 1, true);
-  } else if (place.mode === MODE_OBBY) {
-    placeShowcaseAvatar(0, -3.5, 1.3, -13, Math.PI, 0, 1, false);
-    placeShowcaseAvatar(1, 3.5, 3.4, -21.5, Math.PI, 3, 0, true);
-    placeShowcaseAvatar(2, 0, 5.1, -58, Math.PI, 2, 1, false);
-    placeShowcaseAvatar(3, 0, 24.0, -170, 0.2, 4, 1, false);
-  } else if (place.mode === MODE_SFOTH) {
-    placeShowcaseAvatar(0, -5, 1.7, 4, 0.9, 4, 1, false);
-    placeShowcaseAvatar(1, 5, 1.7, -3, -2.2, 2, 1, false);
-    placeShowcaseAvatar(2, 0, 13.7, 0, 0.4, 3, 1, false);
-    placeShowcaseAvatar(3, 12, 5.5, 12, -2.4, 0, 1, true);
-  } else if (place.mode === MODE_DOOMSPIRE) {
-    placeShowcaseAvatar(0, 0, 22.4, 28, Math.PI, 2, 1, false);
-    placeShowcaseAvatar(1, 0, 1.2, 3, 0.4, 3, 1, false);
-    placeShowcaseAvatar(2, -28, 22.4, 0, 1.5, 4, 2, false);
-    // Stage an iconic mid-battle explosion on the Red Tower!
-    scratchWorld.triggerExplosion(0, 11, -24, 9.5, 0);
-    // Add an active glowing rocket mid-flight
-    scratchWorld.prActive[0] = 1;
-    scratchWorld.prType[0] = PROJ_ROCKET;
-    scratchWorld.prPosX[0] = 2;
-    scratchWorld.prPosY[0] = 14;
-    scratchWorld.prPosZ[0] = -8;
-  } else if (place.mode === MODE_DISASTER) {
-    scratchWorld.disasterType = DISASTER_METEOR;
-    placeShowcaseAvatar(0, 2, 0.8, -6, 0.8, 0, 1, false);
-    placeShowcaseAvatar(1, 18, 19.1, -6, -1.2, 3, 0, false);
-    placeShowcaseAvatar(2, -18, 7.8, -14, 0.5, 5, 1, false);
-    // Stage glowing meteors descending & partial house blast
-    scratchWorld.triggerExplosion(-10, 6, 8, 6.5, -1);
-    scratchWorld.prActive[0] = 1;
-    scratchWorld.prType[0] = PROJ_METEOR;
-    scratchWorld.prPosX[0] = 6;
-    scratchWorld.prPosY[0] = 20;
-    scratchWorld.prPosZ[0] = 4;
-    scratchWorld.prActive[1] = 1;
-    scratchWorld.prType[1] = PROJ_METEOR;
-    scratchWorld.prPosX[1] = -8;
-    scratchWorld.prPosY[1] = 25;
-    scratchWorld.prPosZ[1] = -6;
-  } else if (place.mode === MODE_SPLEEF) {
-    placeShowcaseAvatar(0, -6, 16.6, 5, 0.8, 6, 1, false);
-    placeShowcaseAvatar(1, 7, 16.6, -4, -2.1, 2, 1, false);
-    placeShowcaseAvatar(2, 0, 7.2, 2, 0.3, 0, 1, true);
-    // Mark a few tiles flashing/dropped for action!
-    for (const bi of [12, 19, 27, 28, 35]) {
-      if (bi < scratchWorld.brickCount) scratchWorld.bActive[bi] = 0;
-    }
-    if (20 < scratchWorld.brickCount) scratchWorld.bTimer[20] = 0.25;
-    scratchWorld.prActive[0] = 1;
-    scratchWorld.prType[0] = PROJ_SNOWBALL;
-    scratchWorld.prPosX[0] = 1;
-    scratchWorld.prPosY[0] = 19.2;
-    scratchWorld.prPosZ[0] = 1;
+  // Place up to 3 showcase avatars at the official place's real spawn pads
+  const spawnCount = Math.min(3, scratchWorld.spawnCount);
+  for (let i = 0; i < spawnCount; i++) {
+    placeShowcaseAvatar(
+      i,
+      scratchWorld.spawnX[i],
+      scratchWorld.spawnY[i] - 0.8,
+      scratchWorld.spawnZ[i],
+      i * 1.1 + 0.4,
+      i,
+      scratchWorld.customTools && scratchWorld.customTools.length > 0 ? 1 : 0,
+      false
+    );
   }
 }
 
@@ -237,8 +195,9 @@ export async function renderPlaceThumbnails(placeId: PlaceId, force = false): Pr
   const t0 = performance.now();
   stagePlaceScene(placeId);
   const out: string[] = [];
+  const poses = OFFICIAL_PLACE_JSON_BY_ID[placeId]?.cameraPoses || place.cameraPoses;
   for (let i = 0; i < 3; i++) {
-    const pose = place.cameraPoses[i];
+    const pose = poses[i] || place.cameraPoses[i];
     const dataUrl = renderSceneToDataUrl(THUMB_W, THUMB_H, pose.eye, pose.target, 56, 2.4 + i * 0.5);
     const key = `roadblocks_thumb_${THUMB_VERSION}_${placeId}_${i}`;
     if (dataUrl) {
@@ -471,13 +430,14 @@ export function disposeThumbnailRenderer(): void {
  * Renders a 16:9 3D thumbnail of a Studio-built custom Place from the captured Studio camera pose.
  */
 export function renderCustomPlaceThumb(
-  bricks: readonly SerializedBrick[],
+  bricks: readonly SerializedBrick[] | PackedPlaceBricks,
   eye: readonly [number, number, number],
   target: readonly [number, number, number]
 ): string {
   scratchWorld.pConnected.fill(0);
   scratchWorld.pAlive.fill(0);
-  loadCustomPlace(scratchWorld, bricks, [1]);
+  const list = Array.isArray(bricks) ? bricks : unpackBricks(bricks as PackedPlaceBricks);
+  loadCustomPlace(scratchWorld, list, [1]);
   scratchWorld.simTime = 1.5;
   return renderSceneToDataUrl(THUMB_W, THUMB_H, eye, target, 56, 1.5);
 }

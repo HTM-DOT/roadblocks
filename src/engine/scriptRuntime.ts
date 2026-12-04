@@ -9,6 +9,7 @@ import {
   BF_SOLID,
   BF_KILL,
   BF_DYNAMIC,
+  BF_TEAM_SPAWN,
   MAT_STUDDED,
   MAT_SMOOTH,
   MAT_NEON,
@@ -59,6 +60,16 @@ import {
   DISASTER_LIGHTNING,
   DISASTER_SANDSTORM,
   DISASTER_INFERNO,
+  EVENT_NONE,
+  EVENT_DOUBLE_DISASTER,
+  EVENT_LOW_GRAVITY,
+  EVENT_TURBO_SPEED,
+  EVENT_SUPER_DISASTER,
+  EVENT_BLITZ,
+  DISASTER_PHASE_INTERMISSION,
+  DISASTER_PHASE_GRACE,
+  DISASTER_PHASE_ACTIVE,
+  DISASTER_PHASE_RECAP,
   type SimCallbacks,
 } from './physics';
 import { getBrickRGB } from './avatar';
@@ -74,6 +85,7 @@ interface ExecFrame {
   loopNode?: BlockNode;
   loopRemaining?: number;
   playerCursor?: number;
+  savedNoPlayer?: boolean;
 }
 
 interface ScriptThread {
@@ -109,6 +121,10 @@ export interface ScriptRuntimeHooks {
   onGlobalVarChange?: (name: string, val: number | string | boolean) => void;
   onEnvChange?: (kind: 'atmosphere' | 'gravity' | 'fluidLevel', val: string | number) => void;
   onGuiOp?: (slot: number, op: GuiOp) => void; // slot is GUI_ALL for shared ops
+  onHasGamepass?: (playerSlot: number, passRef: string) => boolean;
+  onResetMap?: () => void;
+  onPortalPlace?: (playerSlot: number, placeId: string) => void;
+  onAwardBadge?: (playerSlot: number, badgeId: string) => void;
 }
 
 export type ScriptRuntimeMode = 'solo' | 'server' | 'client';
@@ -124,6 +140,8 @@ const SERVER_ONLY_OPS = new Set<string>([
   'p_jump', 'p_give_tool', 'p_give_custom_tool', 'p_clear_tools', 'p_set_team', 'p_add_score', 'p_award_tix',
   'p_respawn', 'p_eliminate', 'pvar_set', 'ui_round_timer', 'ui_end_round', 'net_fire_client',
   'ds_save_pvar', 'ds_add_pvar', 'ds_load_pvar', 'ds_lb_set', 'ds_lb_top_name', 'ds_lb_top_score', 'ds_lb_rank',
+  'gp_owns_pass',
+  'w_reset_map', 'p_portal_place', 'w_disaster_config', 'w_combat_rules', 'p_award_badge',
 ]);
 
 // Text sockets yield strings; numeric text becomes a number ("007" becomes 7).
@@ -164,6 +182,26 @@ const DISASTER_MAP: Record<string, number> = {
 };
 
 const TEAM_MAP: Record<string, number> = { Red: 0, Blue: 1, Yellow: 2, Green: 3 };
+
+const DISASTER_EVENT_MAP: Record<string, number> = {
+  None: EVENT_NONE,
+  Double: EVENT_DOUBLE_DISASTER,
+  'Double Disaster': EVENT_DOUBLE_DISASTER,
+  LowGravity: EVENT_LOW_GRAVITY,
+  'Low Gravity': EVENT_LOW_GRAVITY,
+  TurboSpeed: EVENT_TURBO_SPEED,
+  'Turbo Speed': EVENT_TURBO_SPEED,
+  Super: EVENT_SUPER_DISASTER,
+  'Super Disaster': EVENT_SUPER_DISASTER,
+  Blitz: EVENT_BLITZ,
+};
+
+const DISASTER_PHASE_MAP: Record<string, number> = {
+  Intermission: DISASTER_PHASE_INTERMISSION,
+  Grace: DISASTER_PHASE_GRACE,
+  Active: DISASTER_PHASE_ACTIVE,
+  Recap: DISASTER_PHASE_RECAP,
+};
 
 export class BlockScriptRuntime {
   public mode: ScriptRuntimeMode = 'solo';
@@ -282,10 +320,12 @@ export class BlockScriptRuntime {
     this.triggerHat('ev_brick_touched', (hat) => String(hat.fields.tag || '').trim() === tag, playerSlot, brickIdx);
   }
 
-  public triggerBrickDestroyed(world: WorldState, brickIdx: number): void {
+  public triggerBrickDestroyed(world: WorldState, brickIdx: number, attackerSlot = -1): void {
     const tag = world.getBrickTag(brickIdx);
     if (!tag) return;
-    this.triggerHat('ev_brick_destroyed', (hat) => String(hat.fields.tag || '').trim() === tag, 0, brickIdx, true);
+    const pSlot = attackerSlot >= 0 ? attackerSlot : 0;
+    const noPlayer = attackerSlot < 0;
+    this.triggerHat('ev_brick_destroyed', (hat) => String(hat.fields.tag || '').trim() === tag, pSlot, brickIdx, noPlayer);
   }
 
   public triggerBrickImpact(world: WorldState, brickIdx: number, speed: number): void {
@@ -319,6 +359,11 @@ export class BlockScriptRuntime {
 
   public triggerPlayerDied(slot: number): void {
     this.triggerHat('ev_player_died', () => true, slot, -1);
+  }
+
+  public triggerPlayerKo(_world: WorldState, killerSlot: number): void {
+    if (killerSlot < 0 || killerSlot >= MAX_PLAYERS) return;
+    this.triggerHat('ev_player_ko', () => true, killerSlot, -1);
   }
 
   public triggerToolUsed(slot: number, toolId: number): void {
@@ -475,9 +520,11 @@ export class BlockScriptRuntime {
             if (nextP < MAX_PLAYERS) {
               top.playerCursor = nextP;
               th.playerSlot = nextP;
+              th.noPlayer = false;
               top.ip = 0;
               continue;
             }
+            th.noPlayer = top.savedNoPlayer ?? false;
           }
           th.frames.pop();
           continue;
@@ -622,6 +669,12 @@ export class BlockScriptRuntime {
         const r = this.hooks.onLeaderboardRank?.(th.playerSlot, board) ?? 0;
         return Number.isFinite(r) ? r : 0;
       }
+      case 'gp_owns_pass': {
+        if (this.mode === 'client' || th.noPlayer || th.playerSlot < 0) return false;
+        const passRef = String(this.evalValue(node, 'pass', world, th) ?? '').trim();
+        if (!passRef) return false;
+        return Boolean(this.hooks.onHasGamepass?.(th.playerSlot, passRef));
+      }
       case 's_player_touching': {
         const tag = String(node.fields.tag || '').trim();
         const standing = world.pStandingBrick[s];
@@ -631,6 +684,16 @@ export class BlockScriptRuntime {
         let c = 0;
         for (let i = 0; i < MAX_PLAYERS; i++) if (world.pConnected[i] && world.pAlive[i]) c++;
         return c;
+      }
+      case 's_player_kos': return world.pRoundKos[s] || 0;
+      case 's_team_spawn_alive': {
+        const teamIdx = TEAM_MAP[String(node.fields.team || 'Red')] ?? 0;
+        for (let i = 0; i < world.brickCount; i++) {
+          if (world.bActive[i] && (world.bFlags[i] & BF_TEAM_SPAWN) && world.bParam[i] === teamIdx) {
+            return true;
+          }
+        }
+        return false;
       }
       case 's_round_time': return Math.max(0, Math.ceil(world.roundTimer));
       case 's_brick_active': {
@@ -787,8 +850,10 @@ export class BlockScriptRuntime {
         let first = 0;
         while (first < MAX_PLAYERS && !world.pConnected[first]) first++;
         if (first < MAX_PLAYERS) {
+          const savedNoPlayer = th.noPlayer;
           th.playerSlot = first;
-          th.frames.push({ nodes: node.body, ip: 0, loopKind: 'players', playerCursor: first });
+          th.noPlayer = false;
+          th.frames.push({ nodes: node.body, ip: 0, loopKind: 'players', playerCursor: first, savedNoPlayer });
         }
         return;
       }
@@ -814,6 +879,7 @@ export class BlockScriptRuntime {
           world.updateBrickInGrid(i);
           world.physicsBackend?.setBrickTransform?.(i, world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
         }
+        if (list.length > 0) world.markRenderStaticDirty();
         if (useTagOp && list.length > 0) this.hooks.onTagOp!(TAG_OP_MOVE, tag, dx, dy, dz);
         if (list.length > 0) this.hooks.onBrickMove?.(tag, dx, dy, dz);
         return;
@@ -832,6 +898,7 @@ export class BlockScriptRuntime {
           world.physicsBackend?.setBrickTransform?.(i, x, y, z);
           count++;
         });
+        if (count > 0) world.markRenderStaticDirty();
         if (useTagOp && count > 0) this.hooks.onTagOp!(TAG_OP_POS, tag, x, y, z);
         return;
       }
@@ -847,6 +914,7 @@ export class BlockScriptRuntime {
             if (!useTagOp) world.markBrickChanged(i);
           }
         });
+        if (changed) world.markRenderStaticDirty();
         if (useTagOp && changed) this.hooks.onTagOp!(TAG_OP_MAT, tag, m, 0, 0);
         return;
       }
@@ -865,6 +933,7 @@ export class BlockScriptRuntime {
           if (!useTagOp) world.markBrickChanged(i);
           world.updateBrickInGrid(i);
         });
+        if (changed) world.markRenderStaticDirty();
         if (useTagOp && changed) this.hooks.onTagOp!(TAG_OP_SCALE, tag, sx, sy, sz);
         return;
       }
@@ -880,6 +949,7 @@ export class BlockScriptRuntime {
           if (!useTagOp) world.markBrickChanged(i);
           world.updateBrickInGrid(i);
         });
+        if (changed) world.markRenderStaticDirty();
         if (useTagOp && changed) this.hooks.onTagOp!(TAG_OP_ROTATE, tag, turns, 0, 0);
         return;
       }
@@ -895,6 +965,7 @@ export class BlockScriptRuntime {
             if (!useTagOp) world.markBrickChanged(i);
           }
         });
+        if (changed) world.markRenderStaticDirty();
         if (useTagOp && changed) this.hooks.onTagOp!(TAG_OP_COLOR, tag, rgb[0], rgb[1], rgb[2]);
         return;
       }
@@ -910,6 +981,7 @@ export class BlockScriptRuntime {
             if (!useTagOp) world.markBrickChanged(i);
           }
         });
+        if (changed) world.markRenderStaticDirty();
         if (useTagOp && changed) this.hooks.onTagOp!(TAG_OP_ALPHA, tag, a, 0, 0);
         return;
       }
@@ -943,6 +1015,7 @@ export class BlockScriptRuntime {
             world.physicsBackend?.setBrickSolid?.(i, on);
           }
         });
+        if (changed) world.markRenderStaticDirty();
         if (useTagOp && changed) this.hooks.onTagOp!(TAG_OP_SOLID, tag, on ? 1 : 0, 0, 0);
         return;
       }
@@ -989,6 +1062,7 @@ export class BlockScriptRuntime {
             else world.bFlags[i] &= ~BF_KILL;
           }
         });
+        if (changed) world.markRenderStaticDirty();
         if (useTagOp && changed) this.hooks.onTagOp!(TAG_OP_KILL, tag, on ? 1 : 0, 0, 0);
         return;
       }
@@ -1039,6 +1113,61 @@ export class BlockScriptRuntime {
         return;
       case 'w_disaster':
         world.disasterType = DISASTER_MAP[String(node.fields.kind || 'None')] ?? DISASTER_NONE;
+        if (world.disasterType === DISASTER_NONE && world.disasterType2 === DISASTER_NONE) {
+          world.acidLevel = -18.0;
+        } else if (world.disasterPhase === DISASTER_PHASE_ACTIVE && world.isActiveDisaster(DISASTER_ACID) && world.acidLevel < -3.0) {
+          world.acidLevel = -3.0;
+        }
+        return;
+      case 'w_disaster_config': {
+        world.disasterModeEnabled = true;
+        if (node.fields.disaster2 !== undefined) {
+          const d2Key = String(node.fields.disaster2);
+          if (d2Key in DISASTER_MAP) world.disasterType2 = DISASTER_MAP[d2Key];
+        }
+        if (node.fields.event !== undefined) {
+          const rawEv = String(node.fields.event).trim();
+          if (rawEv in DISASTER_EVENT_MAP) {
+            world.disasterEvent = DISASTER_EVENT_MAP[rawEv];
+          } else if (rawEv !== '' && Number.isFinite(Number(rawEv))) {
+            world.disasterEvent = Math.max(0, Math.min(5, Math.floor(Number(rawEv))));
+          }
+        }
+        if (node.fields.phase !== undefined) {
+          const rawPh = String(node.fields.phase).trim();
+          if (rawPh in DISASTER_PHASE_MAP) {
+            world.disasterPhase = DISASTER_PHASE_MAP[rawPh];
+          } else if (rawPh !== '' && Number.isFinite(Number(rawPh))) {
+            world.disasterPhase = Math.max(0, Math.min(3, Math.floor(Number(rawPh))));
+          }
+        }
+        if (node.fields.fallDamage !== undefined) {
+          const fd = String(node.fields.fallDamage);
+          if (fd === 'True' || fd === 'False') world.fallDamageEnabled = fd === 'True';
+        }
+        if (node.fields.debrisDamage !== undefined) {
+          const dd = String(node.fields.debrisDamage);
+          if (dd === 'True' || dd === 'False') world.debrisDamageEnabled = dd === 'True';
+        }
+        world.applyDisasterEventModifiers();
+        if (world.disasterPhase === DISASTER_PHASE_INTERMISSION || (world.disasterType === DISASTER_NONE && world.disasterType2 === DISASTER_NONE)) {
+          world.acidLevel = -18.0;
+        } else if (world.disasterPhase === DISASTER_PHASE_ACTIVE && world.isActiveDisaster(DISASTER_ACID) && world.acidLevel < -3.0) {
+          world.acidLevel = -3.0;
+        }
+        return;
+      }
+      case 'w_combat_rules': {
+        if (node.fields.pvp !== undefined) {
+          world.pvpDisabled = String(node.fields.pvp) === 'False';
+        }
+        if (node.fields.friendlyFire !== undefined) {
+          world.teamDamageDisabled = String(node.fields.friendlyFire) === 'False';
+        }
+        return;
+      }
+      case 'w_reset_map':
+        this.hooks.onResetMap?.();
         return;
 
       // Player & Combat
@@ -1134,6 +1263,20 @@ export class BlockScriptRuntime {
         world.pAlive[s] = 0;
         world.pEliminated[s] = 1;
         return;
+      case 'p_portal_place': {
+        const placeId = this.evalStr(node, 'place', world, th).trim();
+        if (placeId && !th.noPlayer && th.playerSlot >= 0) {
+          this.hooks.onPortalPlace?.(th.playerSlot, placeId);
+        }
+        return;
+      }
+      case 'p_award_badge': {
+        const badgeId = this.evalStr(node, 'badge', world, th).trim();
+        if (badgeId && !th.noPlayer && th.playerSlot >= 0) {
+          this.hooks.onAwardBadge?.(th.playerSlot, badgeId);
+        }
+        return;
+      }
 
       // Variables
       case 'var_set': {

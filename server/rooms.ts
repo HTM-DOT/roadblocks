@@ -72,7 +72,8 @@ type BusMessage =
   | { kind: 'room_join'; from: string; seq?: number; roomId: string; member: SharedMember }
   | { kind: 'room_leave'; from: string; seq?: number; roomId: string; clientId: string }
   | { kind: 'room_dispose'; from: string; seq?: number; roomId: string }
-  | { kind: 'json'; from: string; seq?: number; toClientId?: string; toUserId?: string; data: unknown };
+  | { kind: 'json'; from: string; seq?: number; toClientId?: string; toUserId?: string; data: unknown }
+  | { kind: 'gamepass_grant'; from: string; seq?: number; userId: string; passId: string };
 
 export const RELAY_FROM_CLIENT = 0xfe;
 export const RELAY_UNICAST_TO_CLIENT = 0xfd;
@@ -428,6 +429,7 @@ export class WsRoomHub {
         this.deliverWorldDeltaLocal(pid, originRoomId, delta);
         this.publishBus({ kind: 'world_delta', from: this.isolateId, placeId: pid, originRoomId, delta });
       },
+      onNotifyUser: (userId, payload) => this.notifyUser(userId, payload),
     });
     this.gameRooms.set(serverId, gameRoom);
     void gameRoom.initPersistence().catch((e) => console.error('[world] initPersistence failed', placeId, e));
@@ -484,6 +486,22 @@ export class WsRoomHub {
 
     if (msg.kind === 'world_reset') {
       this.applyWorldResetLocal(msg.placeId, msg.newVersion);
+      return;
+    }
+
+    if (msg.kind === 'gamepass_grant') {
+      const user = this.repo.findUserById(msg.userId);
+      if (user) {
+        if (!Array.isArray(user.ownedGamepasses)) user.ownedGamepasses = [];
+        if (!user.ownedGamepasses.includes(msg.passId)) {
+          user.ownedGamepasses.push(msg.passId);
+        }
+        if (!this.repo.state.gamepasses?.[msg.passId]) {
+          void this.repo.reloadFromBackend().catch(() => {});
+        }
+      } else {
+        void this.repo.reloadFromBackend().catch(() => {});
+      }
       return;
     }
 
@@ -1273,6 +1291,10 @@ export class WsRoomHub {
     if (!deliveredLocal) {
       this.publishBus({ kind: 'json', from: this.isolateId, toUserId: userId, data: { type: 'notification', data: payload } });
     }
+  }
+
+  public notifyGamepassGrant(userId: string, passId: string): void {
+    this.publishBus({ kind: 'gamepass_grant', from: this.isolateId, userId, passId });
   }
 
   private broadcastRoomsLocal(): void {

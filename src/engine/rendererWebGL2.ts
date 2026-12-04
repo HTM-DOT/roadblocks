@@ -14,6 +14,7 @@ import {
 import { DEFAULT_ATMOSPHERE, type AtmosphereState } from './atmosphere';
 import {
   RenderBatches,
+  INSTANCE_FLOATS,
   INSTANCE_BYTES,
   MAX_BRICK_INST,
   MAX_TRANSP_INST,
@@ -1291,6 +1292,19 @@ export class WebGL2FallbackRenderer implements IRenderer {
   private lastGpuMs = 0;
   private lastDrawCalls = 0;
   private lastInstances = 0;
+  private lastBatches: RenderBatches | null = null;
+  private lastStaticBrickVer = -1;
+  private lastStaticWedgeVer = -1;
+  private readonly statsObj: RendererStats = {
+    backend: 'WebGL2',
+    tier: 'webgl2-compat',
+    gpuTimeMs: 0,
+    hasTimestampQueries: false,
+    msaaSamples: 1,
+    shadowRes: 0,
+    drawCalls: 0,
+    instances: 0,
+  };
 
   private constructor(gl: WebGL2RenderingContext) {
     this.gl = gl;
@@ -1398,7 +1412,37 @@ export class WebGL2FallbackRenderer implements IRenderer {
     const gl = this.gl;
     gl.bindVertexArray(m.vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, m.instBuf);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 0, count * 24);
+    gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 0, count * INSTANCE_FLOATS);
+    gl.drawElementsInstanced(gl.TRIANGLES, m.indexCount, gl.UNSIGNED_SHORT, 0, count);
+    this.lastDrawCalls++;
+  }
+
+  private drawStaticTrackedBatch(
+    m: GLMesh,
+    data: Float32Array,
+    count: number,
+    staticCount: number,
+    canPartial: boolean
+  ): void {
+    if (count <= 0) return;
+    const gl = this.gl;
+    gl.bindVertexArray(m.vao);
+    if (canPartial) {
+      const tailCount = count - staticCount;
+      if (tailCount > 0) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, m.instBuf);
+        gl.bufferSubData(
+          gl.ARRAY_BUFFER,
+          staticCount * INSTANCE_BYTES,
+          data,
+          staticCount * INSTANCE_FLOATS,
+          tailCount * INSTANCE_FLOATS
+        );
+      }
+    } else {
+      gl.bindBuffer(gl.ARRAY_BUFFER, m.instBuf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, data, 0, count * INSTANCE_FLOATS);
+    }
     gl.drawElementsInstanced(gl.TRIANGLES, m.indexCount, gl.UNSIGNED_SHORT, 0, count);
     this.lastDrawCalls++;
   }
@@ -1436,8 +1480,28 @@ export class WebGL2FallbackRenderer implements IRenderer {
 
     gl.depthMask(true);
     gl.disable(gl.BLEND);
-    this.drawBatch(this.meshBrickOpaque, batches.brickOpaque, batches.brickOpaqueCount);
-    this.drawBatch(this.meshWedgeOpaque, batches.wedgeOpaque, batches.wedgeOpaqueCount);
+    const sameBatches = batches === this.lastBatches;
+    const brickPartial = sameBatches && batches.staticBrickOpaqueVersion === this.lastStaticBrickVer;
+    this.drawStaticTrackedBatch(
+      this.meshBrickOpaque,
+      batches.brickOpaque,
+      batches.brickOpaqueCount,
+      batches.staticBrickOpaqueCount,
+      brickPartial
+    );
+    if (!brickPartial) this.lastStaticBrickVer = batches.staticBrickOpaqueVersion;
+
+    const wedgePartial = sameBatches && batches.staticWedgeOpaqueVersion === this.lastStaticWedgeVer;
+    this.drawStaticTrackedBatch(
+      this.meshWedgeOpaque,
+      batches.wedgeOpaque,
+      batches.wedgeOpaqueCount,
+      batches.staticWedgeOpaqueCount,
+      wedgePartial
+    );
+    if (!wedgePartial) this.lastStaticWedgeVer = batches.staticWedgeOpaqueVersion;
+
+    this.lastBatches = batches;
     this.drawBatch(this.meshHead, batches.heads, batches.headCount);
     this.drawBatch(this.meshSphere, batches.spheres, batches.sphereCount);
     this.drawBatch(this.meshSword, batches.swords, batches.swordCount);
@@ -1470,6 +1534,8 @@ export class WebGL2FallbackRenderer implements IRenderer {
     }
     gl.depthMask(true);
 
+    let propTotal = 0;
+    for (let k = 0; k < batches.propCount.length; k++) propTotal += batches.propCount[k];
     this.lastInstances =
       batches.brickOpaqueCount +
       batches.brickTranspCount +
@@ -1478,21 +1544,16 @@ export class WebGL2FallbackRenderer implements IRenderer {
       batches.headCount +
       batches.sphereCount +
       batches.swordCount +
-      batches.propCount.reduce((a, b) => a + b, 0);
+      propTotal;
     this.lastGpuMs = performance.now() - t0;
   }
 
   public getStats(): RendererStats {
-    return {
-      backend: 'WebGL2',
-      tier: this.tier,
-      gpuTimeMs: this.lastGpuMs,
-      hasTimestampQueries: false,
-      msaaSamples: 1,
-      shadowRes: 0,
-      drawCalls: this.lastDrawCalls,
-      instances: this.lastInstances,
-    };
+    const s = this.statsObj;
+    s.gpuTimeMs = this.lastGpuMs;
+    s.drawCalls = this.lastDrawCalls;
+    s.instances = this.lastInstances;
+    return s;
   }
 
   public dispose(): void {

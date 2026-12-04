@@ -6,8 +6,12 @@ import type { AvatarConfig } from '../src/engine/avatar';
 import type { GuiElement } from '../src/engine/gui';
 import type { SoundPatch } from '../src/engine/audio/patch';
 import type { DailyQuestState } from '../src/platform/quests';
+import type { PlaceGenre, PlaceId } from '../src/platform/places';
 
 export const MAX_STUDIO_BRICKS = 60_000;
+export const MAX_GAMEPASSES_PER_PLACE = 10;
+export const MIN_GAMEPASS_PRICE_BUX = 2;
+export const MAX_GAMEPASS_PRICE_BUX = 1_000_000;
 
 export interface SerializedBrick {
   x: number;
@@ -167,6 +171,26 @@ export interface PublishedPlaceSummary {
   updatedAt: number;
 }
 
+export interface OfficialPlaceJson {
+  format: 'roadblocks-place-v1';
+  id: PlaceId;
+  title: string;
+  description: string;
+  genre: PlaceGenre;
+  maxPlayers: number;
+  tools: number[];
+  killPlaneY: number;
+  copyLocked: false;
+  packedBricks: PackedPlaceBricks;
+  scripts: BlockScriptDoc[];
+  customSfx: CustomSfxAsset[];
+  customTools: CustomToolDef[];
+  customGui: GuiElement[];
+  joints: JointDef[];
+  thumbCamera: StudioCameraPose;
+  cameraPoses: [StudioCameraPose, StudioCameraPose, StudioCameraPose];
+}
+
 export interface PublishedPlaceRecord {
   id: string;
   creatorId: string;
@@ -244,6 +268,21 @@ export interface DataStoreBackend {
   resetWorldState(placeId: string): Promise<number>;
 }
 
+export interface PlaceGamepassRecord {
+  id: string;
+  placeId: string;
+  creatorId: string;
+  creatorName: string;
+  name: string;
+  description: string;
+  priceBux: number;
+  iconColorIdx: number;
+  active: boolean;
+  sales: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface CustomCatalogItem {
   id: string;
   kind: 'tshirt';
@@ -315,6 +354,7 @@ export interface UserRecord {
   ownedFaces: number[];
   ownedTShirts: number[];
   ownedCustomTShirts: string[];
+  ownedGamepasses?: string[];
   badges: Record<string, boolean>;
   favorites: string[];
   votes: Record<string, 'up' | 'down'>;
@@ -459,6 +499,7 @@ export interface DbStateSnapshot {
   limitedMeta?: Record<string, LimitedItemMeta>;
   limitedInstances?: Record<string, LimitedInstanceRecord>;
   trades?: Record<string, TradeRecord>;
+  gamepasses?: Record<string, PlaceGamepassRecord>;
 }
 
 export function packBricks(bricks: readonly SerializedBrick[]): PackedPlaceBricks {

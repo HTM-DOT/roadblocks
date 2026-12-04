@@ -39,6 +39,7 @@ import {
   BTN_SHIFTLOCK,
   BTN_INTERACT,
   BTN_AIM,
+  BF_FINISH,
   SFX_JUMP,
   SFX_BOUNCE,
   SFX_SLASH,
@@ -88,6 +89,7 @@ import {
   lerpAtmosphereInPlace,
   type AtmosphereState,
 } from './atmosphere';
+import { PLACE_BY_MODE } from '../platform/places';
 
 export type AppPhase = 'title' | 'playing' | 'paused' | 'gameover';
 
@@ -105,13 +107,15 @@ export interface EngineOptions {
   customPlace?: { title: string; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; customSfx?: CustomSfxAsset[]; customTools?: CustomToolDef[]; customGui?: import('./gui').GuiElement[]; joints?: import('../../server/types').JointDef[]; killPlaneY?: number };
   onScriptLog?: (line: string) => void;
   onAwardTix?: (amount: number) => void;
+  onHasGamepass?: (passRef: string) => boolean;
+  onAwardBadge?: (badgeId: string) => void;
   qualityScale?: number;
   volume?: number;
   shiftLock?: boolean;
   mouseSensitivity?: number;
   /** Studio playtest only: local in-memory DataStore + ev_world_loaded. Online clients never set this. */
   playtestDataStore?: boolean;
-  onPortalPrompt?: (targetMode: number) => void;
+  onPortalPrompt?: (placeId: any) => void;
   onSessionEvent?: (ev: SessionEvent) => void;
   onPlayersChanged?: () => void;
   onCanvasReplaced?: (newCanvas: HTMLCanvasElement) => void;
@@ -192,7 +196,7 @@ export class BloxGameEngine {
   public readonly atmosphere: AtmosphereState = cloneAtmosphere();
   public readonly net: NetworkManager;
   public readonly scriptRuntime: BlockScriptRuntime;
-  private readonly gui: GuiState;
+  private gui: GuiState;
   private guiLayer: GameGuiLayer | null = null;
   private clientWelcomed = false;
   private readonly playtestStore = new PlaytestDataStore();
@@ -232,6 +236,13 @@ export class BloxGameEngine {
   private hud: HudBridge;
   private rafId = 0;
   private disposed = false;
+  private canvasRectLeft = 0;
+  private canvasRectTop = 0;
+  private canvasRectWidth = 0;
+  private canvasRectHeight = 0;
+  private canvasRectDirty = true;
+  private readonly canvasRectScratch = { left: 0, top: 0, width: 0, height: 0 };
+  private resizeObserver: ResizeObserver | null = null;
 
   // Input state
   private readonly keys = new Set<string>();
@@ -384,6 +395,56 @@ export class BloxGameEngine {
         // shortcut: LAN host only replicates GUI_ALL ops; per-player GUI needs the dedicated server
         if (this.net.role === 'host' && slot === GUI_ALL) this.net.broadcastRaw(encodeGuiOpPacket(applied));
       },
+      onHasGamepass: (slot, passRef) => (slot === this.net.localSlot ? Boolean(this.opts.onHasGamepass?.(passRef)) : false),
+      onResetMap: () => {
+        if (!this.opts.customPlace || this.net.role === 'client') return;
+        this.world.roundId = (this.world.roundId + 1) & 0xff;
+        loadCustomPlace(
+          this.world,
+          this.opts.customPlace.bricks,
+          this.opts.customPlace.tools,
+          this.opts.customPlace.killPlaneY ?? -28,
+          this.opts.customPlace.joints,
+          this.opts.customPlace.customTools
+        );
+        this.world.physicsDirty = true;
+        this.gui = new GuiState(this.opts.customPlace.customGui ?? []);
+        this.guiLayer?.reset();
+        this.roundStartMs = performance.now();
+        this.scriptRuntime.loadScripts(
+          this.opts.customPlace.scripts || [],
+          this.net.role === 'host' ? 'server' : 'solo'
+        );
+        this.scriptRuntime.triggerGameStart();
+        this.scriptRuntime.triggerRoundStart();
+        if (this.net.role === 'host') {
+          this.net.broadcastRoundChange(
+            this.world.mode,
+            this.world.disasterType,
+            '',
+            this.world.disasterMapId,
+            this.world.roundId,
+            this.world.disasterType2,
+            this.world.disasterEvent
+          );
+        }
+        this.syncHudNow();
+      },
+      onPortalPlace: (playerSlot, placeId) => {
+        if (!placeId) return;
+        if (playerSlot === this.net.localSlot) {
+          if (this.portalCooldown > 0) return;
+          this.portalCooldown = 2.8;
+          this.opts.onPortalPrompt?.(placeId);
+        } else if (this.net.role === 'host') {
+          this.net.sendRawToSlot(playerSlot, encodeScriptHudPacket(5, placeId));
+        }
+      },
+      onAwardBadge: (playerSlot, badgeId) => {
+        if (playerSlot === this.net.localSlot && this.net.role !== 'client') {
+          this.opts.onAwardBadge?.(badgeId);
+        }
+      },
     });
 
     this.net = new NetworkManager(this.world, {
@@ -403,6 +464,11 @@ export class BloxGameEngine {
         this.world.pSpeechTimer[slot] = 5.0;
         this.hud.onChat({ id: this.chatMsgId++, sender: name, text });
         if (this.net.role !== 'client') this.scriptRuntime.triggerChat(slot, text);
+      },
+      onPortalPlace: (placeId) => {
+        if (this.portalCooldown > 0 || !placeId) return;
+        this.portalCooldown = 2.8;
+        this.opts.onPortalPrompt?.(placeId);
       },
       onScriptHud: (kind, textA, textB) => {
         if (kind === 1) this.hud.onAnnouncement(textA);
@@ -445,6 +511,27 @@ export class BloxGameEngine {
         if (winnerText) {
           this.world.winnerText = winnerText;
           this.hud.onAnnouncement(winnerText);
+        }
+        if (this.opts.customPlace) {
+          if (roundId !== undefined && roundId !== this.world.roundId) {
+            loadCustomPlace(
+              this.world,
+              this.opts.customPlace.bricks,
+              this.opts.customPlace.tools,
+              this.opts.customPlace.killPlaneY ?? -28,
+              this.opts.customPlace.joints,
+              this.opts.customPlace.customTools
+            );
+            this.world.physicsDirty = true;
+            this.guiLayer?.reset();
+            this.world.roundId = roundId;
+            if (disaster2 !== undefined) this.world.disasterType2 = disaster2;
+            if (event !== undefined) this.world.disasterEvent = event;
+            this.roundStartMs = performance.now();
+            this.sound.playRoundChime();
+          }
+          this.syncHudNow();
+          return;
         }
         const sameDisasterNewMap =
           mode === MODE_DISASTER &&
@@ -769,11 +856,32 @@ export class BloxGameEngine {
     }
   }
 
+  private refreshCanvasRect(): void {
+    const rect = this.canvas.getBoundingClientRect();
+    this.canvasRectLeft = rect.left;
+    this.canvasRectTop = rect.top;
+    this.canvasRectWidth = rect.width;
+    this.canvasRectHeight = rect.height;
+    this.canvasRectDirty = false;
+  }
+
+  private getCanvasRect(): { left: number; top: number; width: number; height: number } {
+    if (this.canvasRectDirty) {
+      this.refreshCanvasRect();
+    }
+    const r = this.canvasRectScratch;
+    r.left = this.canvasRectLeft;
+    r.top = this.canvasRectTop;
+    r.width = this.canvasRectWidth;
+    r.height = this.canvasRectHeight;
+    return r;
+  }
+
   public resizeCanvas(): void {
     const dpr = Math.min(window.devicePixelRatio || 1, 2) * this.qualityScale;
-    const rect = this.canvas.getBoundingClientRect();
-    const w = Math.max(1, Math.round((rect.width || window.innerWidth) * dpr));
-    const h = Math.max(1, Math.round((rect.height || window.innerHeight) * dpr));
+    this.refreshCanvasRect();
+    const w = Math.max(1, Math.round((this.canvasRectWidth || window.innerWidth) * dpr));
+    const h = Math.max(1, Math.round((this.canvasRectHeight || window.innerHeight) * dpr));
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
       this.canvas.height = h;
@@ -783,6 +891,13 @@ export class BloxGameEngine {
 
   private bindEvents(): void {
     window.addEventListener('resize', this.onResize);
+    window.addEventListener('scroll', this.onScroll, { passive: true, capture: true });
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => {
+        this.canvasRectDirty = true;
+      });
+      this.resizeObserver.observe(this.canvas);
+    }
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('blur', this.onWindowBlur);
@@ -795,6 +910,7 @@ export class BloxGameEngine {
   }
 
   private onResize = (): void => this.resizeCanvas();
+  private onScroll = (): void => { this.canvasRectDirty = true; };
   private onContextMenu = (e: MouseEvent): void => e.preventDefault();
 
   private onWindowBlur = (): void => {
@@ -1050,14 +1166,14 @@ export class BloxGameEngine {
     const locked = typeof document !== 'undefined' && document.pointerLockElement === this.canvas;
     const center = locked || this.shiftLock || this.aiming || this.camDist < 1.2 || !this.hasMousePos;
     if (center) {
-      const rect = this.canvas.getBoundingClientRect();
+      const rect = this.getCanvasRect();
       return { x: rect.left + rect.width * 0.5, y: rect.top + rect.height * 0.5, freeCursor: false };
     }
     return { x: this.lastMouseClientX, y: this.lastMouseClientY, freeCursor: true };
   }
 
   private screenToWorldRay(clientX: number, clientY: number): typeof this.rayScratch {
-    const rect = this.canvas.getBoundingClientRect();
+    const rect = this.getCanvasRect();
     const nx = ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1;
     const ny = 1 - ((clientY - rect.top) / Math.max(1, rect.height)) * 2;
     const inv = this.invViewProjMat;
@@ -1126,7 +1242,7 @@ export class BloxGameEngine {
       return;
     }
     const locked = typeof document !== 'undefined' && document.pointerLockElement === this.canvas;
-    const rect = this.canvas.getBoundingClientRect();
+    const rect = this.getCanvasRect();
     const cx = (locked || !this.hasMousePos) ? rect.left + rect.width * 0.5 : this.lastMouseClientX;
     const cy = (locked || !this.hasMousePos) ? rect.top + rect.height * 0.5 : this.lastMouseClientY;
     const ray = this.screenToWorldRay(cx, cy);
@@ -1221,11 +1337,15 @@ export class BloxGameEngine {
         this.world.disasterEvent
       );
       const localSlot = this.net.localSlot;
-      const localWon = mode === MODE_DISASTER
-        ? (this.world.pConnected[localSlot] === 1 && this.world.pEliminated[localSlot] === 0 && this.world.winnerSlot >= 0)
+      const localWon = (mode === MODE_DISASTER || (this.world.standalonePlace && this.world.winnerSlot === -1))
+        ? (this.world.pConnected[localSlot] === 1 && this.world.pEliminated[localSlot] === 0 && (mode !== MODE_DISASTER || this.world.winnerSlot >= 0))
         : (this.world.winnerSlot === localSlot);
       if (localWon) {
-        const obbySec = mode === MODE_OBBY ? (performance.now() - this.roundStartMs) / 1000 : undefined;
+        const stood = this.world.pStandingBrick[localSlot];
+        const finishedByPad = stood >= 0 && (this.world.bFlags[stood] & BF_FINISH) !== 0;
+        const obbySec = (mode === MODE_OBBY || (this.world.standalonePlace && (finishedByPad || this.world.cpCount > 0)))
+          ? (performance.now() - this.roundStartMs) / 1000
+          : undefined;
         this.opts.onSessionEvent?.({ type: 'win', obbySec });
       } else {
         this.opts.onSessionEvent?.({ type: 'round' });
@@ -1236,7 +1356,8 @@ export class BloxGameEngine {
       if (this.portalCooldown > 0) return;
       this.portalCooldown = 2.8;
       if (this.opts.onPortalPrompt) {
-        this.opts.onPortalPrompt(targetMode);
+        const placeId = PLACE_BY_MODE[targetMode]?.id;
+        if (placeId) this.opts.onPortalPrompt(placeId);
       } else if (this.net.role !== 'client') {
         this.selectMinigame(targetMode);
       }
@@ -1257,7 +1378,7 @@ export class BloxGameEngine {
     },
     onBrickInteract: (playerSlot: number, brickIdx: number) => {
       const tag = this.world.getBrickTag(brickIdx);
-      if (playerSlot === this.net.localSlot) {
+      if (!this.world.standalonePlace && playerSlot === this.net.localSlot) {
         if (tag === 'hub_weather_board') {
           const cycle = ['', 'sunset', 'night', 'storm', 'blizzard', 'volcano', 'sandstorm', 'acid'];
           this.hubWeatherIdx = (this.hubWeatherIdx + 1) % cycle.length;
@@ -1278,13 +1399,16 @@ export class BloxGameEngine {
       if (this.net.role !== 'client') this.scriptRuntime.triggerBrickInteract(this.world, playerSlot, brickIdx);
     },
     onBrickDestroyed: (brickIdx: number, attackerSlot: number) => {
-      if (this.net.role !== 'client') this.scriptRuntime.triggerBrickDestroyed(this.world, brickIdx);
+      if (this.net.role !== 'client') this.scriptRuntime.triggerBrickDestroyed(this.world, brickIdx, attackerSlot);
     },
     onPlayerSpawn: (playerSlot: number) => {
       if (this.net.role !== 'client') this.scriptRuntime.triggerPlayerSpawn(playerSlot);
     },
     onPlayerDied: (playerSlot: number, _attackerSlot: number) => {
       if (this.net.role !== 'client') this.scriptRuntime.triggerPlayerDied(playerSlot);
+    },
+    onPlayerKo: (killerSlot: number, _victimSlot: number) => {
+      if (this.net.role !== 'client') this.scriptRuntime.triggerPlayerKo(this.world, killerSlot);
     },
     onPlayerToolUse: (playerSlot: number, _toolId: number) => {
       if (this.net.role !== 'client') this.scriptRuntime.triggerToolUsed(playerSlot, _toolId);
@@ -1690,7 +1814,7 @@ export class BloxGameEngine {
     }
 
     // Update 3D projected floating nametags & overhead speech bubbles
-    const rect = this.canvas.getBoundingClientRect();
+    const rect = this.getCanvasRect();
     this.hud.onProjectLabels(
       this.world,
       this.viewProjMat,
@@ -1912,7 +2036,10 @@ export class BloxGameEngine {
     this.customSfxPlayer.dispose();
     this.world.physicsBackend?.dispose();
     this.world.physicsBackend = null;
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('scroll', this.onScroll, true);
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onWindowBlur);

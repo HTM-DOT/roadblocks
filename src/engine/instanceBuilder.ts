@@ -24,6 +24,7 @@ import {
   BF_SPLEEF,
   BF_BURNING,
   BF_DYNAMIC,
+  BF_MOVING,
   SHAPE_WEDGE,
   SHAPE_CYLINDER,
   SHAPE_SPHERE,
@@ -155,6 +156,97 @@ const BEANIE_COLORS: readonly RGB[] = [C_RED, [0.12, 0.48, 0.86], C_ORANGE, [0.2
 /** Approximate top (head-local y, head top = 0.59) of each hat id, used to frame catalog portraits. */
 export const HAT_TOP: readonly number[] = [0, 0.91, 0.98, 1.48, 0.30, 1.36, 1.48, 1.62, 2.17, 1.66, 1.64, 1.19, 1.12, 0.71, 0.34, 1.75, 1.62, 1.52, 1.18, 1.16, 1.12, 1.04, 1.16, 1.38, 0.86, 1.28, 0.15, 0.15, 0.26, 0.30];
 
+const DEFAULT_HEAD_RGB: RGB = [0.96, 0.80, 0.19];
+const STATIC_EXCL_FLAGS = BF_DYNAMIC | BF_MOVING | BF_VANISHING | BF_SPLEEF | BF_BURNING;
+const CHUNK_INV = 1 / 32;
+
+const SB_BO = 0;  // brickOpaque
+const SB_BT = 1;  // brickTransp
+const SB_WO = 2;  // wedgeOpaque
+const SB_WT = 3;  // wedgeTransp
+const SB_SO = 4;  // spheres (a >= 0.99)
+const SB_ST = 5;  // spheres (a < 0.99)
+const SB_CO = 6;  // cylinder (a >= 0.99)
+const SB_CT = 7;  // cylinder (a < 0.99)
+const SB_CWO = 8; // corner wedge (a >= 0.99)
+const SB_CWT = 9; // corner wedge (a < 0.99)
+const SB_COUNT = 10;
+
+interface StaticChunk {
+  cx: number; cy: number; cz: number;
+  hx: number; hy: number; hz: number;
+  ocx: number; ocy: number; ocz: number;
+  ohx: number; ohy: number; ohz: number;
+  totalCount: number;
+  opaqueCount: number;
+  transpCount: number;
+  counts: Int32Array;
+  views: (Float32Array | null)[];
+  bounds: (Float32Array | null)[];
+  neonOpaqueCount: number;
+  neonOpaqueData: Float32Array | null;
+  neonTranspCount: number;
+  neonTranspData: Float32Array | null;
+}
+
+function writeRotYMat4(
+  buf: Float32Array, o: number,
+  px: number, py: number, pz: number,
+  rot: number,
+  sx: number, sy: number, sz: number
+): void {
+  buf[o + 1] = 0; buf[o + 3] = 0;
+  buf[o + 4] = 0; buf[o + 5] = sy; buf[o + 6] = 0; buf[o + 7] = 0;
+  buf[o + 9] = 0; buf[o + 11] = 0;
+  buf[o + 12] = px; buf[o + 13] = py; buf[o + 14] = pz; buf[o + 15] = 1;
+  if (rot === 0) {
+    buf[o] = sx; buf[o + 2] = 0; buf[o + 8] = 0; buf[o + 10] = sz;
+  } else if (rot === 1) {
+    buf[o] = 0; buf[o + 2] = -sx; buf[o + 8] = sz; buf[o + 10] = 0;
+  } else if (rot === 2) {
+    buf[o] = -sx; buf[o + 2] = 0; buf[o + 8] = 0; buf[o + 10] = -sz;
+  } else {
+    buf[o] = 0; buf[o + 2] = sx; buf[o + 8] = -sz; buf[o + 10] = 0;
+  }
+}
+
+function safeBulkCopy(
+  dst: Float32Array,
+  dstCount: number,
+  maxInst: number,
+  src: Float32Array,
+  srcCount: number
+): number {
+  const avail = maxInst - dstCount;
+  if (avail <= 0 || srcCount <= 0) return dstCount;
+  if (srcCount <= avail) {
+    dst.set(src, dstCount * INSTANCE_FLOATS);
+    return dstCount + srcCount;
+  }
+  const dstOff = dstCount * INSTANCE_FLOATS;
+  const copyFloats = avail * INSTANCE_FLOATS;
+  for (let i = 0; i < copyFloats; i++) {
+    dst[dstOff + i] = src[i];
+  }
+  return maxInst;
+}
+
+function copyOneRecord(dst: Float32Array, dstCount: number, src: Float32Array, so: number): void {
+  const o = dstCount * INSTANCE_FLOATS;
+  dst[o] = src[so]; dst[o + 1] = src[so + 1]; dst[o + 2] = src[so + 2]; dst[o + 3] = src[so + 3];
+  dst[o + 4] = src[so + 4]; dst[o + 5] = src[so + 5]; dst[o + 6] = src[so + 6]; dst[o + 7] = src[so + 7];
+  dst[o + 8] = src[so + 8]; dst[o + 9] = src[so + 9]; dst[o + 10] = src[so + 10]; dst[o + 11] = src[so + 11];
+  dst[o + 12] = src[so + 12]; dst[o + 13] = src[so + 13]; dst[o + 14] = src[so + 14]; dst[o + 15] = src[so + 15];
+  dst[o + 16] = src[so + 16]; dst[o + 17] = src[so + 17]; dst[o + 18] = src[so + 18]; dst[o + 19] = src[so + 19];
+  dst[o + 20] = src[so + 20]; dst[o + 21] = src[so + 21]; dst[o + 22] = src[so + 22]; dst[o + 23] = src[so + 23];
+}
+
+function tricorneCrownZ(y: number): number {
+  const t = (y - 0.70) / 0.55;
+  const v = 1 - t * t;
+  return v > 0 ? 0.62 * Math.sqrt(v) : 0;
+}
+
 export class RenderBatches {
   public readonly brickOpaque = new Float32Array(MAX_BRICK_INST * INSTANCE_FLOATS);
   public brickOpaqueCount = 0;
@@ -178,6 +270,7 @@ export class RenderBatches {
   private readonly sortOrder = new Int32Array(MAX_TRANSP_INST);
   private readonly sortDistSq = new Float32Array(MAX_TRANSP_INST);
   private readonly sortScratch = new Float32Array(MAX_TRANSP_INST * INSTANCE_FLOATS);
+  private readonly sortStack = new Int32Array(64);
 
   public readonly swords = new Float32Array(MAX_SWORD_INST * INSTANCE_FLOATS);
   public swordCount = 0;
@@ -191,27 +284,224 @@ export class RenderBatches {
   public pointLightCount = 0;
   private readonly pointLightDistSq = new Float32Array(MAX_POINT_LIGHTS);
 
-  // 6 frustum planes (a, b, c, d) extracted from viewProj & lightViewProj (zero allocations)
-  private readonly frustumPlanes = new Float32Array(24);
-  private readonly shadowFrustumPlanes = new Float32Array(24);
+  // 6 frustum planes * 7 floats [a, b, c, d, |a|, |b|, |c|] (zero allocations, zero Math.abs in hot loop)
+  private readonly frustumPlanes = new Float32Array(42);
+  private readonly shadowFrustumPlanes = new Float32Array(42);
   public lastCulledCount = 0;
 
+  // Dirty-tracked static prefix counts & versions for partial GPU uploads
+  public staticBrickOpaqueCount = 0;
+  public staticBrickOpaqueVersion = 0;
+  public staticWedgeOpaqueCount = 0;
+  public staticWedgeOpaqueVersion = 0;
+
+  // Lazy-allocated 32x32 spatial chunk cache (0 bytes allocated in constructor)
+  private cachedWorld: WorldState | null = null;
+  private cachedStaticVersion = -1;
+  private cachedBrickCount = -1;
+  private staticChunks: StaticChunk[] = [];
+  private cacheBufs: (Float32Array | null)[] = new Array(SB_COUNT).fill(null);
+  private cacheFullViews: (Float32Array | null)[] = new Array(SB_COUNT).fill(null);
+  private cacheBoundsBufs: (Float32Array | null)[] = new Array(SB_COUNT).fill(null);
+  private cacheTotalCounts = new Int32Array(SB_COUNT);
+  private cacheNeonOpaqueBuf: Float32Array | null = null;
+  private cacheNeonOpaqueCount = 0;
+  private cacheNeonTranspBuf: Float32Array | null = null;
+  private cacheNeonTranspCount = 0;
+  private dynamicBrickIds = new Int32Array(0);
+  private dynamicBrickCount = 0;
+
+  // Static-camera fast-path state
+  private staticCachePopulated = false;
+  private lastStaticDoCull = false;
+  private lastStaticHasShadow = false;
+  private readonly lastViewProj = new Float32Array(16);
+  private readonly lastLightViewProj = new Float32Array(16);
+  private staticBrickTranspCount = 0;
+  private staticWedgeTranspCount = 0;
+  private staticSphereCount = 0;
+  private readonly staticPropCount = new Int32Array(PROP_MESH_COUNT);
+  private staticLastCulledCount = 0;
+  private cachedVisibleTranspBrick: Float32Array | null = null;
+  private cachedVisibleTranspWedge: Float32Array | null = null;
+  private staticVisibleNeon: Float32Array | null = null;
+  private staticVisibleNeonCount = 0;
+  private lastSortCamX = NaN;
+  private lastSortCamY = NaN;
+  private lastSortCamZ = NaN;
+  private lastTranspBrickSortedPure = false;
+  private lastTranspWedgeSortedPure = false;
+
+  // Scratch fields for zero-allocation player & hat loops
+  private readonly headRGBScratch: [number, number, number] = [0.96, 0.80, 0.19];
+  private readonly earShadeScratch: [number, number, number] = [0, 0, 0];
+  private readonly earDeepScratch: [number, number, number] = [0, 0, 0];
+  private readonly earHiScratch: [number, number, number] = [0, 0, 0];
+  private hatPx = 0;
+  private hatPy = 0;
+  private hatPz = 0;
+  private hatYaw = 0;
+  private hatCy = 1;
+  private hatSiny = 0;
+  private hatSxz = 1;
+  private hatSy = 1;
+
   private extractFrustumPlanes(vp: Float32Array, p: Float32Array = this.frustumPlanes): void {
-    p[0] = vp[3] + vp[0];  p[1] = vp[7] + vp[4];  p[2] = vp[11] + vp[8];  p[3] = vp[15] + vp[12];
-    p[4] = vp[3] - vp[0];  p[5] = vp[7] - vp[4];  p[6] = vp[11] - vp[8];  p[7] = vp[15] - vp[12];
-    p[8] = vp[3] + vp[1];  p[9] = vp[7] + vp[5];  p[10] = vp[11] + vp[9]; p[11] = vp[15] + vp[13];
-    p[12] = vp[3] - vp[1]; p[13] = vp[7] - vp[5]; p[14] = vp[11] - vp[9]; p[15] = vp[15] - vp[13];
-    p[16] = vp[3] + vp[2]; p[17] = vp[7] + vp[6]; p[18] = vp[11] + vp[10]; p[19] = vp[15] + vp[14];
-    p[20] = vp[3] - vp[2]; p[21] = vp[7] - vp[6]; p[22] = vp[11] - vp[10]; p[23] = vp[15] - vp[14];
+    let a = vp[3] + vp[0], b = vp[7] + vp[4], c = vp[11] + vp[8];
+    p[0] = a; p[1] = b; p[2] = c; p[3] = vp[15] + vp[12];
+    p[4] = a < 0 ? -a : a; p[5] = b < 0 ? -b : b; p[6] = c < 0 ? -c : c;
+
+    a = vp[3] - vp[0]; b = vp[7] - vp[4]; c = vp[11] - vp[8];
+    p[7] = a; p[8] = b; p[9] = c; p[10] = vp[15] - vp[12];
+    p[11] = a < 0 ? -a : a; p[12] = b < 0 ? -b : b; p[13] = c < 0 ? -c : c;
+
+    a = vp[3] + vp[1]; b = vp[7] + vp[5]; c = vp[11] + vp[9];
+    p[14] = a; p[15] = b; p[16] = c; p[17] = vp[15] + vp[13];
+    p[18] = a < 0 ? -a : a; p[19] = b < 0 ? -b : b; p[20] = c < 0 ? -c : c;
+
+    a = vp[3] - vp[1]; b = vp[7] - vp[5]; c = vp[11] - vp[9];
+    p[21] = a; p[22] = b; p[23] = c; p[24] = vp[15] - vp[13];
+    p[25] = a < 0 ? -a : a; p[26] = b < 0 ? -b : b; p[27] = c < 0 ? -c : c;
+
+    a = vp[3] + vp[2]; b = vp[7] + vp[6]; c = vp[11] + vp[10];
+    p[28] = a; p[29] = b; p[30] = c; p[31] = vp[15] + vp[14];
+    p[32] = a < 0 ? -a : a; p[33] = b < 0 ? -b : b; p[34] = c < 0 ? -c : c;
+
+    a = vp[3] - vp[2]; b = vp[7] - vp[6]; c = vp[11] - vp[10];
+    p[35] = a; p[36] = b; p[37] = c; p[38] = vp[15] - vp[14];
+    p[39] = a < 0 ? -a : a; p[40] = b < 0 ? -b : b; p[41] = c < 0 ? -c : c;
   }
 
-  private aabbInFrustum(cx: number, cy: number, cz: number, hx: number, hy: number, hz: number, p: Float32Array = this.frustumPlanes): boolean {
-    for (let i = 0; i < 24; i += 4) {
-      const a = p[i], b = p[i + 1], c = p[i + 2], d = p[i + 3];
-      const r = hx * Math.abs(a) + hy * Math.abs(b) + hz * Math.abs(c);
-      if (a * cx + b * cy + c * cz + d < -r) return false;
-    }
+  // Returns 0 = OUTSIDE, 1 = INTERSECT, 2 = INSIDE (unrolled, zero Math.abs)
+  private aabbFrustumClassify(cx: number, cy: number, cz: number, hx: number, hy: number, hz: number, p: Float32Array): number {
+    let inside = 2;
+    let d = p[0] * cx + p[1] * cy + p[2] * cz + p[3];
+    let r = hx * p[4] + hy * p[5] + hz * p[6];
+    if (d < -r) return 0;
+    if (d < r) inside = 1;
+
+    d = p[7] * cx + p[8] * cy + p[9] * cz + p[10];
+    r = hx * p[11] + hy * p[12] + hz * p[13];
+    if (d < -r) return 0;
+    if (d < r) inside = 1;
+
+    d = p[14] * cx + p[15] * cy + p[16] * cz + p[17];
+    r = hx * p[18] + hy * p[19] + hz * p[20];
+    if (d < -r) return 0;
+    if (d < r) inside = 1;
+
+    d = p[21] * cx + p[22] * cy + p[23] * cz + p[24];
+    r = hx * p[25] + hy * p[26] + hz * p[27];
+    if (d < -r) return 0;
+    if (d < r) inside = 1;
+
+    d = p[28] * cx + p[29] * cy + p[30] * cz + p[31];
+    r = hx * p[32] + hy * p[33] + hz * p[34];
+    if (d < -r) return 0;
+    if (d < r) inside = 1;
+
+    d = p[35] * cx + p[36] * cy + p[37] * cz + p[38];
+    r = hx * p[39] + hy * p[40] + hz * p[41];
+    if (d < -r) return 0;
+    if (d < r) inside = 1;
+
+    return inside;
+  }
+
+  private aabbInFrustumFast(cx: number, cy: number, cz: number, hx: number, hy: number, hz: number, p: Float32Array): boolean {
+    if (p[0] * cx + p[1] * cy + p[2] * cz + p[3] < -(hx * p[4] + hy * p[5] + hz * p[6])) return false;
+    if (p[7] * cx + p[8] * cy + p[9] * cz + p[10] < -(hx * p[11] + hy * p[12] + hz * p[13])) return false;
+    if (p[14] * cx + p[15] * cy + p[16] * cz + p[17] < -(hx * p[18] + hy * p[19] + hz * p[20])) return false;
+    if (p[21] * cx + p[22] * cy + p[23] * cz + p[24] < -(hx * p[25] + hy * p[26] + hz * p[27])) return false;
+    if (p[28] * cx + p[29] * cy + p[30] * cz + p[31] < -(hx * p[32] + hy * p[33] + hz * p[34])) return false;
+    if (p[35] * cx + p[36] * cy + p[37] * cz + p[38] < -(hx * p[39] + hy * p[40] + hz * p[41])) return false;
     return true;
+  }
+
+  private registerPointLight(
+    cx: number, cy: number, cz: number, radius: number,
+    r: number, g: number, b: number, intensity: number,
+    lightRefX: number, lightRefY: number, lightRefZ: number
+  ): void {
+    const dx = cx - lightRefX;
+    const dy = cy - lightRefY;
+    const dz = cz - lightRefZ;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    const maxDist = radius + 140;
+    if (d2 > maxDist * maxDist) return;
+    if (this.pointLightCount < MAX_POINT_LIGHTS) {
+      const slot = this.pointLightCount++;
+      const lo = slot * 4;
+      this.pointLightPos[lo] = cx;
+      this.pointLightPos[lo + 1] = cy;
+      this.pointLightPos[lo + 2] = cz;
+      this.pointLightPos[lo + 3] = radius;
+      this.pointLightCol[lo] = r;
+      this.pointLightCol[lo + 1] = g;
+      this.pointLightCol[lo + 2] = b;
+      this.pointLightCol[lo + 3] = intensity;
+      this.pointLightDistSq[slot] = d2;
+    } else {
+      let farSlot = 0;
+      let farD2 = this.pointLightDistSq[0];
+      for (let k = 1; k < MAX_POINT_LIGHTS; k++) {
+        if (this.pointLightDistSq[k] > farD2) {
+          farD2 = this.pointLightDistSq[k];
+          farSlot = k;
+        }
+      }
+      if (d2 < farD2) {
+        const lo = farSlot * 4;
+        this.pointLightPos[lo] = cx;
+        this.pointLightPos[lo + 1] = cy;
+        this.pointLightPos[lo + 2] = cz;
+        this.pointLightPos[lo + 3] = radius;
+        this.pointLightCol[lo] = r;
+        this.pointLightCol[lo + 1] = g;
+        this.pointLightCol[lo + 2] = b;
+        this.pointLightCol[lo + 3] = intensity;
+        this.pointLightDistSq[farSlot] = d2;
+      }
+    }
+  }
+
+  private appendVisibleNeon(
+    cx: number, cy: number, cz: number, radius: number,
+    r: number, g: number, b: number, intensity: number
+  ): void {
+    const idx = this.staticVisibleNeonCount;
+    const needed = (idx + 1) * 8;
+    if (!this.staticVisibleNeon || this.staticVisibleNeon.length < needed) {
+      const next = new Float32Array(Math.max(128 * 8, needed * 2));
+      if (this.staticVisibleNeon) next.set(this.staticVisibleNeon);
+      this.staticVisibleNeon = next;
+    }
+    const o = idx * 8;
+    const buf = this.staticVisibleNeon;
+    buf[o] = cx; buf[o + 1] = cy; buf[o + 2] = cz; buf[o + 3] = radius;
+    buf[o + 4] = r; buf[o + 5] = g; buf[o + 6] = b; buf[o + 7] = intensity;
+    this.staticVisibleNeonCount = idx + 1;
+  }
+
+  private appendVisibleNeonBlock(src: Float32Array, count: number, lightRefX: number, lightRefY: number, lightRefZ: number): void {
+    if (count <= 0) return;
+    const start = this.staticVisibleNeonCount;
+    const needed = (start + count) * 8;
+    if (!this.staticVisibleNeon || this.staticVisibleNeon.length < needed) {
+      const next = new Float32Array(Math.max(128 * 8, needed * 2));
+      if (this.staticVisibleNeon) next.set(this.staticVisibleNeon);
+      this.staticVisibleNeon = next;
+    }
+    this.staticVisibleNeon.set(src, start * 8);
+    this.staticVisibleNeonCount = start + count;
+    for (let i = 0; i < count; i++) {
+      const o = i * 8;
+      this.registerPointLight(
+        src[o], src[o + 1], src[o + 2], src[o + 3],
+        src[o + 4], src[o + 5], src[o + 6], src[o + 7],
+        lightRefX, lightRefY, lightRefZ
+      );
+    }
   }
 
   private pushBrickAABB(
@@ -236,6 +526,69 @@ export class RenderBatches {
     else this.brickTranspCount = count + 1;
   }
 
+  private pushBrickRot90(
+    opaque: boolean,
+    px: number, py: number, pz: number,
+    rot: number,
+    sx: number, sy: number, sz: number,
+    r: number, g: number, b: number, a: number,
+    mat: number
+  ): void {
+    const buf = opaque ? this.brickOpaque : this.brickTransp;
+    const max = opaque ? MAX_BRICK_INST : MAX_TRANSP_INST;
+    const count = opaque ? this.brickOpaqueCount : this.brickTranspCount;
+    if (count >= max) return;
+    const o = count * INSTANCE_FLOATS;
+    writeRotYMat4(buf, o, px, py, pz, rot, sx, sy, sz);
+    buf[o + 16] = r; buf[o + 17] = g; buf[o + 18] = b; buf[o + 19] = a;
+    buf[o + 20] = mat; buf[o + 21] = sx; buf[o + 22] = sy; buf[o + 23] = sz;
+    if (opaque) this.brickOpaqueCount = count + 1;
+    else this.brickTranspCount = count + 1;
+  }
+
+  private pushWedgeRot90(
+    opaque: boolean,
+    px: number, py: number, pz: number,
+    rot: number,
+    sx: number, sy: number, sz: number,
+    r: number, g: number, b: number, a: number,
+    mat: number
+  ): void {
+    const buf = opaque ? this.wedgeOpaque : this.wedgeTransp;
+    const max = opaque ? MAX_WEDGE_INST : MAX_WEDGE_TRANSP_INST;
+    const count = opaque ? this.wedgeOpaqueCount : this.wedgeTranspCount;
+    if (count >= max) return;
+    const o = count * INSTANCE_FLOATS;
+    writeRotYMat4(buf, o, px, py, pz, rot, sx, sy, sz);
+    buf[o + 16] = r; buf[o + 17] = g; buf[o + 18] = b; buf[o + 19] = a;
+    buf[o + 20] = mat; buf[o + 21] = sx; buf[o + 22] = sy; buf[o + 23] = sz;
+    if (opaque) this.wedgeOpaqueCount = count + 1;
+    else this.wedgeTranspCount = count + 1;
+  }
+
+  private pushPropRot90(
+    kind: number,
+    px: number, py: number, pz: number,
+    rot: number,
+    sx: number, sy: number, sz: number,
+    r: number, g: number, b: number,
+    mat: number
+  ): void {
+    let buf: Float32Array;
+    let idx: number;
+    if (kind === PROP_SPHERE) {
+      if (this.sphereCount >= MAX_SPHERE_INST) return;
+      buf = this.spheres; idx = this.sphereCount++;
+    } else {
+      if (this.propCount[kind] >= MAX_PROP_INST) return;
+      buf = this.props[kind]; idx = this.propCount[kind]++;
+    }
+    const o = idx * INSTANCE_FLOATS;
+    writeRotYMat4(buf, o, px, py, pz, rot, sx, sy, sz);
+    buf[o + 16] = r; buf[o + 17] = g; buf[o + 18] = b; buf[o + 19] = 1.0;
+    buf[o + 20] = mat; buf[o + 21] = sx; buf[o + 22] = sy; buf[o + 23] = sz;
+  }
+
   public pushWedge(
     opaque: boolean,
     px: number, py: number, pz: number,
@@ -249,7 +602,8 @@ export class RenderBatches {
     const count = opaque ? this.wedgeOpaqueCount : this.wedgeTranspCount;
     if (count >= max) return;
     const o = count * INSTANCE_FLOATS;
-    mat4FromPosEulerScale(buf, o, px, py, pz, 0, ry, 0, sx, sy, sz);
+    if (ry === 0) writeRotYMat4(buf, o, px, py, pz, 0, sx, sy, sz);
+    else mat4FromPosEulerScale(buf, o, px, py, pz, 0, ry, 0, sx, sy, sz);
     buf[o + 16] = r;
     buf[o + 17] = g;
     buf[o + 18] = b;
@@ -604,208 +958,241 @@ export class RenderBatches {
    * 1.18 cylinder (radius 0.59, top at +0.59). R = Ry(yaw+ry)·Rx(rx)·Rz(rz): +rx tilts up toward +z,
    * +rz tilts +x toward +y. Keep HAT_TOP in sync when changing heights.
    */
+  private hatWx(lx: number, lz: number): number {
+    return this.hatPx + (lx * this.hatCy + lz * this.hatSiny) * this.hatSxz;
+  }
+
+  private hatWz(lx: number, lz: number): number {
+    return this.hatPz + (-lx * this.hatSiny + lz * this.hatCy) * this.hatSxz;
+  }
+
+  private hatP(lx: number, ly: number, lz: number, w: number, h: number, d: number, c: RGB, mat = MAT_SMOOTH, rx = 0, rz = 0, ry = 0): void {
+    this.pushBrick(
+      true,
+      this.hatPx + (lx * this.hatCy + lz * this.hatSiny) * this.hatSxz,
+      this.hatPy + ly * this.hatSy,
+      this.hatPz + (-lx * this.hatSiny + lz * this.hatCy) * this.hatSxz,
+      rx, this.hatYaw + ry, rz,
+      w * this.hatSxz, h * this.hatSy, d * this.hatSxz,
+      c[0], c[1], c[2], 1, mat
+    );
+  }
+
+  private hatQ(k: number, lx: number, ly: number, lz: number, w: number, h: number, d: number, c: RGB, mat = MAT_SMOOTH, rx = 0, rz = 0, ry = 0): void {
+    this.pushProp(
+      k,
+      this.hatPx + (lx * this.hatCy + lz * this.hatSiny) * this.hatSxz,
+      this.hatPy + ly * this.hatSy,
+      this.hatPz + (-lx * this.hatSiny + lz * this.hatCy) * this.hatSxz,
+      rx, this.hatYaw + ry, rz,
+      w * this.hatSxz, h * this.hatSy, d * this.hatSxz,
+      c[0], c[1], c[2], mat
+    );
+  }
+
+  private hatSeg(k: number, x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, dia: number, c: RGB, mat = MAT_SMOOTH, depth = dia): void {
+    const dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
+    const L = Math.hypot(dx, dy, dz) || 1;
+    this.hatQ(k, (x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5, dia, L, depth, c, mat, Math.atan2(dz, dy), Math.asin(-dx / L));
+  }
+
+  private hatStar(lx: number, ly: number, lz: number, size: number): void {
+    this.hatQ(PROP_SPHERE, lx, ly, lz, size, size * 0.28, 0.04, C_STAR, MAT_NEON);
+    this.hatQ(PROP_SPHERE, lx, ly, lz, size * 0.28, size, 0.04, C_STAR, MAT_NEON);
+  }
+
   private pushHat(
     hatId: number,
     px: number, headY: number, pz: number,
     yaw: number, cy: number, siny: number,
     sxz: number, sy: number,
     simTime: number,
-    headRGB: RGB = [0.96, 0.80, 0.19]
+    headRGB: RGB = DEFAULT_HEAD_RGB
   ): void {
     if (hatId <= 0) return;
+    this.hatPx = px;
+    this.hatPy = headY;
+    this.hatPz = pz;
+    this.hatYaw = yaw;
+    this.hatCy = cy;
+    this.hatSiny = siny;
+    this.hatSxz = sxz;
+    this.hatSy = sy;
     const HP = Math.PI * 0.5;
     const E = PROP_SPHERE, C = PROP_CYL, K = PROP_CONE, F = PROP_FRUSTUM, T = PROP_TORUS;
-    const wx = (lx: number, lz: number) => px + (lx * cy + lz * siny) * sxz;
-    const wz = (lx: number, lz: number) => pz + (-lx * siny + lz * cy) * sxz;
-    const P = (lx: number, ly: number, lz: number, w: number, h: number, d: number, c: RGB, mat = MAT_SMOOTH, rx = 0, rz = 0, ry = 0) =>
-      this.pushBrick(true, wx(lx, lz), headY + ly * sy, wz(lx, lz), rx, yaw + ry, rz, w * sxz, h * sy, d * sxz, c[0], c[1], c[2], 1, mat);
-    const Q = (k: number, lx: number, ly: number, lz: number, w: number, h: number, d: number, c: RGB, mat = MAT_SMOOTH, rx = 0, rz = 0, ry = 0) =>
-      this.pushProp(k, wx(lx, lz), headY + ly * sy, wz(lx, lz), rx, yaw + ry, rz, w * sxz, h * sy, d * sxz, c[0], c[1], c[2], mat);
-    // Mesh whose local +Y runs from point 0 to point 1 (cylinder/frustum/cone segments of horns, spires, straps).
-    const seg = (k: number, x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, dia: number, c: RGB, mat = MAT_SMOOTH, depth = dia) => {
-      const dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
-      const L = Math.hypot(dx, dy, dz) || 1;
-      Q(k, (x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5, dia, L, depth, c, mat, Math.atan2(dz, dy), Math.asin(-dx / L));
-    };
-    // Four-point sparkle: two crossed flat ellipsoids facing +z.
-    const star = (lx: number, ly: number, lz: number, size: number) => {
-      Q(E, lx, ly, lz, size, size * 0.28, 0.04, C_STAR, MAT_NEON);
-      Q(E, lx, ly, lz, size * 0.28, size, 0.04, C_STAR, MAT_NEON);
-    };
 
     if (hatId === 1) {
       // Red Cap: tall rounded crown, deep sweatband hiding the seam, thick curved bill, crest, back adjuster
-      Q(E, 0, 0.40, -0.02, 1.28, 1.02, 1.28, C_RED);
-      Q(C, 0, 0.27, -0.02, 1.28, 0.16, 1.28, C_RED_D);
-      Q(E, 0, 0.91, -0.02, 0.18, 0.10, 0.18, C_RED_D);
-      Q(C, 0, 0.30, 0.70, 1.12, 0.11, 1.05, C_RED_D, MAT_SMOOTH, 0.30);
-      Q(C, 0, 0.56, 0.595, 0.32, 0.04, 0.28, C_WHITE, MAT_SMOOTH, HP);
-      Q(T, 0, 0.56, 0.617, 0.20, 0.7, 0.18, C_RED, MAT_SMOOTH, HP);
-      Q(C, 0, 0.36, -0.64, 0.34, 0.05, 0.16, C_INK, MAT_SMOOTH, HP);
-      Q(E, 0, 0.36, -0.665, 0.14, 0.07, 0.04, C_SILVER);
+      this.hatQ(E, 0, 0.40, -0.02, 1.28, 1.02, 1.28, C_RED);
+      this.hatQ(C, 0, 0.27, -0.02, 1.28, 0.16, 1.28, C_RED_D);
+      this.hatQ(E, 0, 0.91, -0.02, 0.18, 0.10, 0.18, C_RED_D);
+      this.hatQ(C, 0, 0.30, 0.70, 1.12, 0.11, 1.05, C_RED_D, MAT_SMOOTH, 0.30);
+      this.hatQ(C, 0, 0.56, 0.595, 0.32, 0.04, 0.28, C_WHITE, MAT_SMOOTH, HP);
+      this.hatQ(T, 0, 0.56, 0.617, 0.20, 0.7, 0.18, C_RED, MAT_SMOOTH, HP);
+      this.hatQ(C, 0, 0.36, -0.64, 0.34, 0.05, 0.16, C_INK, MAT_SMOOTH, HP);
+      this.hatQ(E, 0, 0.36, -0.665, 0.14, 0.07, 0.04, C_SILVER);
     } else if (hatId === 2) {
       // Builder's Hard Hat: safety-orange shell + ridge, thick oval brim, reflective stripe, glowing headlamp
-      Q(C, 0, 0.30, 0.06, 1.62, 0.10, 1.80, C_ORANGE_D);
-      Q(E, 0, 0.46, 0, 1.34, 1.00, 1.42, C_ORANGE);
-      Q(E, 0, 0.66, 0, 0.28, 0.64, 1.46, C_ORANGE_L);
-      Q(C, 0, 0.55, 0, 1.34, 0.08, 1.42, C_SILVER, MAT_NEON);
-      Q(C, 0, 0.62, 0.69, 0.28, 0.12, 0.28, C_INK, MAT_SMOOTH, HP);
-      Q(E, 0, 0.62, 0.76, 0.20, 0.20, 0.08, C_LAMP, MAT_NEON);
+      this.hatQ(C, 0, 0.30, 0.06, 1.62, 0.10, 1.80, C_ORANGE_D);
+      this.hatQ(E, 0, 0.46, 0, 1.34, 1.00, 1.42, C_ORANGE);
+      this.hatQ(E, 0, 0.66, 0, 0.28, 0.64, 1.46, C_ORANGE_L);
+      this.hatQ(C, 0, 0.55, 0, 1.34, 0.08, 1.42, C_SILVER, MAT_NEON);
+      this.hatQ(C, 0, 0.62, 0.69, 0.28, 0.12, 0.28, C_INK, MAT_SMOOTH, HP);
+      this.hatQ(E, 0, 0.62, 0.76, 0.20, 0.20, 0.08, C_LAMP, MAT_NEON);
     } else if (hatId === 3) {
       // Top Hat: wide thick brim, tall silk crown (lifted off pure black), sheen lip, crimson band, gold ring buckle
-      Q(C, 0, 0.52, 0, 1.90, 0.10, 1.78, C_BLACK);
-      Q(C, 0, 1.00, 0, 1.08, 0.95, 1.08, C_TOPHAT);
-      Q(C, 0, 1.44, 0, 1.14, 0.08, 1.14, C_BLACK_HI);
-      Q(C, 0, 0.68, 0, 1.12, 0.20, 1.12, C_CRIMSON);
-      Q(T, 0, 0.68, 0.565, 0.26, 0.6, 0.24, C_GOLD, MAT_NEON, HP);
+      this.hatQ(C, 0, 0.52, 0, 1.90, 0.10, 1.78, C_BLACK);
+      this.hatQ(C, 0, 1.00, 0, 1.08, 0.95, 1.08, C_TOPHAT);
+      this.hatQ(C, 0, 1.44, 0, 1.14, 0.08, 1.14, C_BLACK_HI);
+      this.hatQ(C, 0, 0.68, 0, 1.12, 0.20, 1.12, C_CRIMSON);
+      this.hatQ(T, 0, 0.68, 0.565, 0.26, 0.6, 0.24, C_GOLD, MAT_NEON, HP);
     } else if (hatId === 4) {
       // Aviators: large teardrop gradient lenses in gunmetal rims, bridge + brow bar, temples with ear hooks
       for (let s = -1; s <= 1; s += 2) {
-        Q(C, s * 0.28, 0.08, 0.63, 0.48, 0.04, 0.38, C_LENS, MAT_SMOOTH, HP);
-        Q(E, s * 0.24, -0.04, 0.635, 0.36, 0.26, 0.03, C_LENS);
-        Q(E, s * 0.26, -0.01, 0.655, 0.30, 0.12, 0.02, C_LENS_TINT);
-        Q(T, s * 0.28, 0.08, 0.645, 0.52, 0.7, 0.42, C_GUNMETAL, MAT_SMOOTH, HP);
-        seg(C, s * 0.52, 0.16, 0.64, s * 0.62, 0.18, 0.42, 0.06, C_GUNMETAL);
-        seg(C, s * 0.62, 0.18, 0.42, s * 0.62, 0.18, -0.20, 0.06, C_GUNMETAL);
-        seg(C, s * 0.62, 0.18, -0.20, s * 0.60, 0.02, -0.36, 0.07, C_INK);
+        this.hatQ(C, s * 0.28, 0.08, 0.63, 0.48, 0.04, 0.38, C_LENS, MAT_SMOOTH, HP);
+        this.hatQ(E, s * 0.24, -0.04, 0.635, 0.36, 0.26, 0.03, C_LENS);
+        this.hatQ(E, s * 0.26, -0.01, 0.655, 0.30, 0.12, 0.02, C_LENS_TINT);
+        this.hatQ(T, s * 0.28, 0.08, 0.645, 0.52, 0.7, 0.42, C_GUNMETAL, MAT_SMOOTH, HP);
+        this.hatSeg(C, s * 0.52, 0.16, 0.64, s * 0.62, 0.18, 0.42, 0.06, C_GUNMETAL);
+        this.hatSeg(C, s * 0.62, 0.18, 0.42, s * 0.62, 0.18, -0.20, 0.06, C_GUNMETAL);
+        this.hatSeg(C, s * 0.62, 0.18, -0.20, s * 0.60, 0.02, -0.36, 0.07, C_INK);
       }
-      seg(C, -0.08, 0.18, 0.645, 0.08, 0.18, 0.645, 0.05, C_GUNMETAL);
-      seg(C, -0.14, 0.27, 0.645, 0.14, 0.27, 0.645, 0.05, C_GUNMETAL);
-      Q(E, -0.38, 0.16, 0.66, 0.10, 0.035, 0.02, C_WHITE, MAT_NEON);
+      this.hatSeg(C, -0.08, 0.18, 0.645, 0.08, 0.18, 0.645, 0.05, C_GUNMETAL);
+      this.hatSeg(C, -0.14, 0.27, 0.645, 0.14, 0.27, 0.645, 0.05, C_GUNMETAL);
+      this.hatQ(E, -0.38, 0.16, 0.66, 0.10, 0.035, 0.02, C_WHITE, MAT_NEON);
     } else if (hatId === 5) {
       // Viking Helm: taller steel dome, deep bronze band + crest, rivets, nose guard, thick curved ivory horns
-      Q(E, 0, 0.44, 0, 1.34, 1.18, 1.34, C_STEEL);
-      Q(C, 0, 0.30, 0, 1.38, 0.20, 1.38, C_BRONZE);
-      Q(E, 0, 0.66, 0, 0.16, 0.76, 1.40, C_BRONZE);
-      Q(E, 0, 0.10, 0.66, 0.14, 0.46, 0.07, C_STEEL);
+      this.hatQ(E, 0, 0.44, 0, 1.34, 1.18, 1.34, C_STEEL);
+      this.hatQ(C, 0, 0.30, 0, 1.38, 0.20, 1.38, C_BRONZE);
+      this.hatQ(E, 0, 0.66, 0, 0.16, 0.76, 1.40, C_BRONZE);
+      this.hatQ(E, 0, 0.10, 0.66, 0.14, 0.46, 0.07, C_STEEL);
       for (let k = 0; k < 8; k++) {
         const a = (k + 0.5) * Math.PI * 0.25;
-        Q(E, Math.sin(a) * 0.69, 0.30, Math.cos(a) * 0.69, 0.09, 0.09, 0.09, C_STEEL_L);
+        this.hatQ(E, Math.sin(a) * 0.69, 0.30, Math.cos(a) * 0.69, 0.09, 0.09, 0.09, C_STEEL_L);
       }
       for (let s = -1; s <= 1; s += 2) {
-        seg(C, s * 0.58, 0.47, 0, s * 0.70, 0.51, 0, 0.42, C_BRONZE);
-        seg(C, s * 0.62, 0.50, 0, s * 0.92, 0.62, 0, 0.36, C_IVORY_D);
-        Q(E, s * 0.92, 0.62, 0, 0.36, 0.36, 0.36, C_IVORY_D);
-        seg(C, s * 0.92, 0.62, 0, s * 1.12, 0.84, 0, 0.30, C_IVORY);
-        Q(E, s * 1.12, 0.84, 0, 0.30, 0.30, 0.30, C_IVORY);
-        seg(C, s * 1.12, 0.84, 0, s * 1.20, 1.08, 0, 0.23, C_IVORY);
-        Q(E, s * 1.20, 1.08, 0, 0.23, 0.23, 0.23, C_IVORY);
-        seg(K, s * 1.20, 1.08, 0, s * 1.16, 1.36, 0, 0.23, C_IVORY_L);
+        this.hatSeg(C, s * 0.58, 0.47, 0, s * 0.70, 0.51, 0, 0.42, C_BRONZE);
+        this.hatSeg(C, s * 0.62, 0.50, 0, s * 0.92, 0.62, 0, 0.36, C_IVORY_D);
+        this.hatQ(E, s * 0.92, 0.62, 0, 0.36, 0.36, 0.36, C_IVORY_D);
+        this.hatSeg(C, s * 0.92, 0.62, 0, s * 1.12, 0.84, 0, 0.30, C_IVORY);
+        this.hatQ(E, s * 1.12, 0.84, 0, 0.30, 0.30, 0.30, C_IVORY);
+        this.hatSeg(C, s * 1.12, 0.84, 0, s * 1.20, 1.08, 0, 0.23, C_IVORY);
+        this.hatQ(E, s * 1.20, 1.08, 0, 0.23, 0.23, 0.23, C_IVORY);
+        this.hatSeg(K, s * 1.20, 1.08, 0, s * 1.16, 1.36, 0, 0.23, C_IVORY_L);
       }
     } else if (hatId === 6) {
       // Golden Crown: raised gold band framed by bronze/gold rims, velvet fill + dome, tall cone points with pearls, big jewels, orb & cross
-      Q(C, 0, 0.62, 0, 1.30, 0.28, 1.30, C_VELVET);
-      Q(E, 0, 0.74, 0, 1.06, 0.80, 1.06, C_VELVET);
-      Q(C, 0, 0.62, 0, 1.34, 0.28, 1.34, C_GOLD);
-      Q(T, 0, 0.48, 0, 1.40, 1.0, 1.40, C_BRONZE);
-      Q(T, 0, 0.76, 0, 1.40, 0.9, 1.40, C_GOLD_L);
+      this.hatQ(C, 0, 0.62, 0, 1.30, 0.28, 1.30, C_VELVET);
+      this.hatQ(E, 0, 0.74, 0, 1.06, 0.80, 1.06, C_VELVET);
+      this.hatQ(C, 0, 0.62, 0, 1.34, 0.28, 1.34, C_GOLD);
+      this.hatQ(T, 0, 0.48, 0, 1.40, 1.0, 1.40, C_BRONZE);
+      this.hatQ(T, 0, 0.76, 0, 1.40, 0.9, 1.40, C_GOLD_L);
       for (let k = 0; k < 8; k++) {
         const a = k * Math.PI * 0.25;
         const x = Math.sin(a) * 0.62, z = Math.cos(a) * 0.62;
         const tall = (k & 1) === 0;
-        Q(K, x, tall ? 1.05 : 0.97, z, 0.26, tall ? 0.58 : 0.42, 0.26, C_GOLD);
-        if (tall) Q(E, x, 1.36, z, 0.17, 0.17, 0.17, C_PEARL);
-        else Q(E, Math.sin(a) * 0.68, 0.62, Math.cos(a) * 0.68, 0.09, 0.09, 0.09, C_WHITE, MAT_NEON);
+        this.hatQ(K, x, tall ? 1.05 : 0.97, z, 0.26, tall ? 0.58 : 0.42, 0.26, C_GOLD);
+        if (tall) this.hatQ(E, x, 1.36, z, 0.17, 0.17, 0.17, C_PEARL);
+        else this.hatQ(E, Math.sin(a) * 0.68, 0.62, Math.cos(a) * 0.68, 0.09, 0.09, 0.09, C_WHITE, MAT_NEON);
       }
-      Q(E, 0, 0.62, 0.68, 0.22, 0.24, 0.09, C_RUBY, MAT_NEON);
-      Q(E, 0.68, 0.62, 0, 0.08, 0.20, 0.17, C_SAPPHIRE, MAT_NEON);
-      Q(E, -0.68, 0.62, 0, 0.08, 0.20, 0.17, C_SAPPHIRE, MAT_NEON);
-      Q(E, 0, 0.62, -0.68, 0.17, 0.20, 0.08, C_EMERALD, MAT_NEON);
-      Q(E, 0, 1.16, 0, 0.22, 0.22, 0.22, C_GOLD);
-      seg(C, 0, 1.24, 0, 0, 1.48, 0, 0.06, C_GOLD_L, MAT_NEON);
-      seg(C, -0.08, 1.38, 0, 0.08, 1.38, 0, 0.06, C_GOLD_L, MAT_NEON);
+      this.hatQ(E, 0, 0.62, 0.68, 0.22, 0.24, 0.09, C_RUBY, MAT_NEON);
+      this.hatQ(E, 0.68, 0.62, 0, 0.08, 0.20, 0.17, C_SAPPHIRE, MAT_NEON);
+      this.hatQ(E, -0.68, 0.62, 0, 0.08, 0.20, 0.17, C_SAPPHIRE, MAT_NEON);
+      this.hatQ(E, 0, 0.62, -0.68, 0.17, 0.20, 0.08, C_EMERALD, MAT_NEON);
+      this.hatQ(E, 0, 1.16, 0, 0.22, 0.22, 0.22, C_GOLD);
+      this.hatSeg(C, 0, 1.24, 0, 0, 1.48, 0, 0.06, C_GOLD_L, MAT_NEON);
+      this.hatSeg(C, -0.08, 1.38, 0, 0.08, 1.38, 0, 0.06, C_GOLD_L, MAT_NEON);
     } else if (hatId === 7) {
       // Domino Crown: obsidian band with gold rims + dome, four big out-tilted domino tiles with gold outline and glowing pips
-      Q(C, 0, 0.56, 0, 1.36, 0.26, 1.36, C_OBSIDIAN);
-      Q(T, 0, 0.43, 0, 1.42, 0.9, 1.42, C_GOLD_D);
-      Q(T, 0, 0.69, 0, 1.42, 0.9, 1.42, C_GOLD);
-      Q(E, 0, 0.68, 0, 1.00, 0.60, 1.00, C_OBSIDIAN);
-      Q(E, 0, 1.00, 0, 0.26, 0.26, 0.26, C_WHITE, MAT_NEON);
+      this.hatQ(C, 0, 0.56, 0, 1.36, 0.26, 1.36, C_OBSIDIAN);
+      this.hatQ(T, 0, 0.43, 0, 1.42, 0.9, 1.42, C_GOLD_D);
+      this.hatQ(T, 0, 0.69, 0, 1.42, 0.9, 1.42, C_GOLD);
+      this.hatQ(E, 0, 0.68, 0, 1.00, 0.60, 1.00, C_OBSIDIAN);
+      this.hatQ(E, 0, 1.00, 0, 0.26, 0.26, 0.26, C_WHITE, MAT_NEON);
       const tilt = 0.10, st = Math.sin(tilt), ct = Math.cos(tilt);
       for (let k = 0; k < 4; k++) {
         const ry = (k + 0.5) * HP; // diagonal: front view shows two angled faces, not edge-on prongs
         const nx = Math.sin(ry), nz = Math.cos(ry);
         const tx = nx * 0.64, tz = nz * 0.64, ty = 1.08;
-        P(tx - nx * 0.03, ty, tz - nz * 0.03, 0.62, 0.91, 0.10, C_GOLD, MAT_SMOOTH, tilt, 0, ry);
-        P(tx, ty, tz, 0.56, 0.85, 0.14, C_OBSIDIAN_L, MAT_SMOOTH, tilt, 0, ry);
-        // point on the tilted outer face at height h (rel. center) and sideways offset u
-        const face = (h: number, u: number, size: number, c: RGB) => {
-          const out = 0.08 + h * st;
-          Q(E, tx + nx * out + nz * u, ty + h * ct, tz + nz * out - nx * u, size, size, size, c, MAT_NEON);
-        };
-        P(tx + nx * 0.075, ty, tz + nz * 0.075, 0.44, 0.03, 0.02, C_GOLD, MAT_SMOOTH, tilt, 0, ry);
-        face(0.26, 0.13, 0.12, C_WHITE);
-        face(0.12, -0.13, 0.12, C_WHITE);
-        face(-0.20, 0, 0.12, C_WHITE);
+        this.hatP(tx - nx * 0.03, ty, tz - nz * 0.03, 0.62, 0.91, 0.10, C_GOLD, MAT_SMOOTH, tilt, 0, ry);
+        this.hatP(tx, ty, tz, 0.56, 0.85, 0.14, C_OBSIDIAN_L, MAT_SMOOTH, tilt, 0, ry);
+        this.hatP(tx + nx * 0.075, ty, tz + nz * 0.075, 0.44, 0.03, 0.02, C_GOLD, MAT_SMOOTH, tilt, 0, ry);
+        {
+          const o1 = 0.08 + 0.26 * st;
+          this.hatQ(E, tx + nx * o1 + nz * 0.13, ty + 0.26 * ct, tz + nz * o1 - nx * 0.13, 0.12, 0.12, 0.12, C_WHITE, MAT_NEON);
+          const o2 = 0.08 + 0.12 * st;
+          this.hatQ(E, tx + nx * o2 - nz * 0.13, ty + 0.12 * ct, tz + nz * o2 + nx * 0.13, 0.12, 0.12, 0.12, C_WHITE, MAT_NEON);
+          const o3 = 0.08 - 0.20 * st;
+          this.hatQ(E, tx + nx * o3, ty - 0.20 * ct, tz + nz * o3, 0.12, 0.12, 0.12, C_WHITE, MAT_NEON);
+        }
       }
     } else if (hatId === 8) {
       // Wizard Hat: wide thick brim, violet band with gold trim, tall tapering spire bending into a star-lit tip
-      Q(C, 0, 0.50, 0, 2.20, 0.10, 2.20, C_MIDNIGHT_D);
-      Q(C, 0, 0.64, 0, 1.32, 0.18, 1.32, C_VIOLET);
-      Q(T, 0, 0.73, 0, 1.34, 0.8, 1.34, C_GOLD_D);
-      seg(F, 0, 0.58, 0, 0.02, 1.35, 0, 1.30, C_MIDNIGHT);
-      Q(E, 0.02, 1.35, 0, 0.65, 0.65, 0.65, C_MIDNIGHT);
-      seg(F, 0.02, 1.35, 0, 0.14, 1.85, 0, 0.65, C_MIDNIGHT_L);
-      Q(E, 0.14, 1.85, 0, 0.325, 0.325, 0.325, C_MIDNIGHT_L);
-      seg(F, 0.14, 1.85, 0, 0.40, 2.10, 0, 0.325, C_MIDNIGHT_L);
-      Q(E, 0.40, 2.10, 0, 0.16, 0.16, 0.16, C_MIDNIGHT_L);
-      seg(K, 0.40, 2.10, 0, 0.68, 2.08, 0, 0.16, C_MIDNIGHT_L);
-      Q(E, 0.72, 2.08, 0, 0.18, 0.18, 0.18, C_STAR, MAT_NEON);
-      star(-0.25, 0.92, 0.46, 0.26);
-      star(0.32, 0.80, 0.48, 0.20);
-      star(0.10, 1.60, 0.25, 0.18);
+      this.hatQ(C, 0, 0.50, 0, 2.20, 0.10, 2.20, C_MIDNIGHT_D);
+      this.hatQ(C, 0, 0.64, 0, 1.32, 0.18, 1.32, C_VIOLET);
+      this.hatQ(T, 0, 0.73, 0, 1.34, 0.8, 1.34, C_GOLD_D);
+      this.hatSeg(F, 0, 0.58, 0, 0.02, 1.35, 0, 1.30, C_MIDNIGHT);
+      this.hatQ(E, 0.02, 1.35, 0, 0.65, 0.65, 0.65, C_MIDNIGHT);
+      this.hatSeg(F, 0.02, 1.35, 0, 0.14, 1.85, 0, 0.65, C_MIDNIGHT_L);
+      this.hatQ(E, 0.14, 1.85, 0, 0.325, 0.325, 0.325, C_MIDNIGHT_L);
+      this.hatSeg(F, 0.14, 1.85, 0, 0.40, 2.10, 0, 0.325, C_MIDNIGHT_L);
+      this.hatQ(E, 0.40, 2.10, 0, 0.16, 0.16, 0.16, C_MIDNIGHT_L);
+      this.hatSeg(K, 0.40, 2.10, 0, 0.68, 2.08, 0, 0.16, C_MIDNIGHT_L);
+      this.hatQ(E, 0.72, 2.08, 0, 0.18, 0.18, 0.18, C_STAR, MAT_NEON);
+      this.hatStar(-0.25, 0.92, 0.46, 0.26);
+      this.hatStar(0.32, 0.80, 0.48, 0.20);
+      this.hatStar(0.10, 1.60, 0.25, 0.18);
     } else if (hatId === 9) {
       // Valkyrie Helm: steel dome with gold band + crest, cyan brow + gem, flat dark-gold cheek guards, large fanned wings
-      Q(E, 0, 0.44, 0, 1.34, 1.18, 1.34, C_STEEL_L);
-      Q(C, 0, 0.30, 0, 1.38, 0.20, 1.38, C_GOLD_D);
-      Q(E, 0, 0.66, 0, 0.14, 0.76, 1.40, C_GOLD);
-      Q(E, 0, 0.46, 0.67, 0.86, 0.12, 0.12, C_CYAN, MAT_NEON);
-      Q(E, 0, 0.62, 0.64, 0.18, 0.22, 0.10, C_CYAN, MAT_NEON);
+      this.hatQ(E, 0, 0.44, 0, 1.34, 1.18, 1.34, C_STEEL_L);
+      this.hatQ(C, 0, 0.30, 0, 1.38, 0.20, 1.38, C_GOLD_D);
+      this.hatQ(E, 0, 0.66, 0, 0.14, 0.76, 1.40, C_GOLD);
+      this.hatQ(E, 0, 0.46, 0.67, 0.86, 0.12, 0.12, C_CYAN, MAT_NEON);
+      this.hatQ(E, 0, 0.62, 0.64, 0.18, 0.22, 0.10, C_CYAN, MAT_NEON);
       for (let s = -1; s <= 1; s += 2) {
-        Q(E, s * 0.61, 0.08, 0.26, 0.06, 0.46, 0.44, C_GOLD_D);
+        this.hatQ(E, s * 0.61, 0.08, 0.26, 0.06, 0.46, 0.44, C_GOLD_D);
         for (let f = 0; f < 5; f++) {
           const a = 0.10 + 0.30 * f;
           const len = 1.00 - 0.10 * f;
           const c = f < 2 ? C_WHITE : f < 4 ? C_PEARL : C_GOLD_L;
-          Q(E, s * (0.74 + Math.sin(a) * len * 0.5), 0.66 + Math.cos(a) * len * 0.5, -0.12 - 0.02 * f, 0.20, len, 0.09, c, MAT_SMOOTH, 0, -s * a);
+          this.hatQ(E, s * (0.74 + Math.sin(a) * len * 0.5), 0.66 + Math.cos(a) * len * 0.5, -0.12 - 0.02 * f, 0.20, len, 0.09, c, MAT_SMOOTH, 0, -s * a);
         }
-        Q(E, s * 0.72, 0.64, -0.08, 0.18, 0.30, 0.30, C_GOLD);
-        Q(E, s * 0.81, 0.66, -0.06, 0.10, 0.10, 0.10, C_CYAN, MAT_NEON);
+        this.hatQ(E, s * 0.72, 0.64, -0.08, 0.18, 0.30, 0.30, C_GOLD);
+        this.hatQ(E, s * 0.81, 0.66, -0.06, 0.10, 0.10, 0.10, C_CYAN, MAT_NEON);
       }
     } else if (hatId === 10) {
       // Pirate Tricorne: three wide leather walls forming a triangle seen from above (point at the front),
       // tapering ends cross into sharp corners; gold braid peeks over each wall; skull & crossbones above the point
-      const crownZ = (y: number) => 0.62 * Math.sqrt(Math.max(0, 1 - ((y - 0.70) / 0.55) ** 2));
-      Q(C, 0, 0.57, 0, 1.28, 0.08, 1.28, C_LEATHER_D);
-      Q(E, 0, 0.70, 0, 1.24, 1.10, 1.24, C_LEATHER);
+      this.hatQ(C, 0, 0.57, 0, 1.28, 0.08, 1.28, C_LEATHER_D);
+      this.hatQ(E, 0, 0.70, 0, 1.24, 1.10, 1.24, C_LEATHER);
       for (let k = 0; k < 3; k++) {
         const phi = k === 0 ? Math.PI : k === 1 ? Math.PI / 3 : -Math.PI / 3;
         const nx = Math.sin(phi), nz = Math.cos(phi);
         // flat-bottomed wall: straight strip below + half-ellipse above (its lower half hides inside the strip)
-        Q(E, nx * 0.615, 0.80, nz * 0.615, 2.30, 0.58, 0.05, C_GOLD, MAT_SMOOTH, 0, 0, phi);
-        Q(E, nx * 0.64, 0.80, nz * 0.64, 2.22, 0.50, 0.10, C_LEATHER_D, MAT_SMOOTH, 0, 0, phi);
-        P(nx * 0.64, 0.675, nz * 0.64, 2.22, 0.25, 0.11, C_LEATHER_D, MAT_SMOOTH, 0, 0, phi);
+        this.hatQ(E, nx * 0.615, 0.80, nz * 0.615, 2.30, 0.58, 0.05, C_GOLD, MAT_SMOOTH, 0, 0, phi);
+        this.hatQ(E, nx * 0.64, 0.80, nz * 0.64, 2.22, 0.50, 0.10, C_LEATHER_D, MAT_SMOOTH, 0, 0, phi);
+        this.hatP(nx * 0.64, 0.675, nz * 0.64, 2.22, 0.25, 0.11, C_LEATHER_D, MAT_SMOOTH, 0, 0, phi);
       }
-      seg(C, -0.18, 0.98, crownZ(0.98) + 0.01, 0.18, 1.18, crownZ(1.18) + 0.01, 0.06, C_BONE);
-      seg(C, 0.18, 0.98, crownZ(0.98) + 0.01, -0.18, 1.18, crownZ(1.18) + 0.01, 0.06, C_BONE);
-      Q(E, 0, 1.08, crownZ(1.08) + 0.03, 0.30, 0.28, 0.10, C_BONE);
-      Q(E, 0, 0.97, crownZ(0.97) + 0.02, 0.17, 0.08, 0.07, C_BONE);
-      Q(E, -0.065, 1.10, crownZ(1.10) + 0.075, 0.07, 0.07, 0.03, C_INK);
-      Q(E, 0.065, 1.10, crownZ(1.10) + 0.075, 0.07, 0.07, 0.03, C_INK);
-      Q(E, -0.64, 1.12, -0.30, 0.16, 0.95, 0.26, C_RED, MAT_SMOOTH, -0.55, 0.20);
-      Q(E, -0.70, 1.48, -0.58, 0.09, 0.32, 0.18, C_WHITE, MAT_SMOOTH, -0.75, 0.20);
+      this.hatSeg(C, -0.18, 0.98, tricorneCrownZ(0.98) + 0.01, 0.18, 1.18, tricorneCrownZ(1.18) + 0.01, 0.06, C_BONE);
+      this.hatSeg(C, 0.18, 0.98, tricorneCrownZ(0.98) + 0.01, -0.18, 1.18, tricorneCrownZ(1.18) + 0.01, 0.06, C_BONE);
+      this.hatQ(E, 0, 1.08, tricorneCrownZ(1.08) + 0.03, 0.30, 0.28, 0.10, C_BONE);
+      this.hatQ(E, 0, 0.97, tricorneCrownZ(0.97) + 0.02, 0.17, 0.08, 0.07, C_BONE);
+      this.hatQ(E, -0.065, 1.10, tricorneCrownZ(1.10) + 0.075, 0.07, 0.07, 0.03, C_INK);
+      this.hatQ(E, 0.065, 1.10, tricorneCrownZ(1.10) + 0.075, 0.07, 0.07, 0.03, C_INK);
+      this.hatQ(E, -0.64, 1.12, -0.30, 0.16, 0.95, 0.26, C_RED, MAT_SMOOTH, -0.55, 0.20);
+      this.hatQ(E, -0.70, 1.48, -0.58, 0.09, 0.32, 0.18, C_WHITE, MAT_SMOOTH, -0.75, 0.20);
     } else if (hatId === 11) {
       // Propeller Beanie: smooth four-color paneled dome, thick white cuff, raised gold hub, long two-tone propeller
       for (let q = 0; q < 4; q++) {
         const qx = q & 1 ? 1 : -1, qz = q & 2 ? -1 : 1;
-        Q(E, qx * 0.03, 0.48, qz * 0.03, 1.24, 1.04, 1.24, BEANIE_COLORS[q]);
+        this.hatQ(E, qx * 0.03, 0.48, qz * 0.03, 1.24, 1.04, 1.24, BEANIE_COLORS[q]);
       }
-      Q(T, 0, 0.32, 0, 1.30, 1.6, 1.30, C_WHITE);
-      Q(C, 0, 1.05, 0, 0.09, 0.14, 0.09, C_SILVER);
-      Q(E, 0, 1.12, 0, 0.20, 0.14, 0.20, C_GOLD);
+      this.hatQ(T, 0, 0.32, 0, 1.30, 1.6, 1.30, C_WHITE);
+      this.hatQ(C, 0, 1.05, 0, 0.09, 0.14, 0.09, C_SILVER);
+      this.hatQ(E, 0, 1.12, 0, 0.20, 0.14, 0.20, C_GOLD);
       const spin = yaw + simTime * 7.5;
       const hy = headY + 1.16 * sy;
-      const hx = wx(0, 0), hz = wz(0, 0);
+      const hx = this.hatWx(0, 0), hz = this.hatWz(0, 0);
       const ux = Math.cos(spin) * sxz, uz = -Math.sin(spin) * sxz;
       for (let b = -1; b <= 1; b += 2) {
         const c = b > 0 ? C_RED : BEANIE_COLORS[1];
@@ -814,63 +1201,63 @@ export class RenderBatches {
       }
     } else if (hatId === 12) {
       // Charcoal Fedora: mid-grey tapered crown with center dent + front pinches, black band, snap-brim, long teal feather
-      Q(C, 0, 0.50, 0.02, 1.90, 0.10, 1.84, C_FEDORA_D, MAT_SMOOTH, 0.08);
-      Q(C, 0, 0.69, 0, 1.14, 0.48, 1.18, C_FEDORA);
-      Q(E, 0, 0.93, 0, 1.06, 0.30, 1.10, C_FEDORA);
-      Q(E, 0, 1.04, -0.02, 0.24, 0.10, 0.84, C_FEDORA_D);
-      Q(E, -0.24, 0.96, 0.42, 0.14, 0.20, 0.10, C_FEDORA_D);
-      Q(E, 0.24, 0.96, 0.42, 0.14, 0.20, 0.10, C_FEDORA_D);
-      Q(C, 0, 0.58, 0, 1.18, 0.14, 1.22, C_INK);
-      Q(E, 0.58, 0.58, -0.10, 0.07, 0.14, 0.20, C_INK);
-      Q(E, 0.56, 0.84, 0.28, 0.07, 0.55, 0.12, C_TEAL, MAT_SMOOTH, 0, -0.45);
-      Q(E, 0.60, 0.76, 0.22, 0.06, 0.34, 0.09, C_LEATHER, MAT_SMOOTH, 0, -0.75);
+      this.hatQ(C, 0, 0.50, 0.02, 1.90, 0.10, 1.84, C_FEDORA_D, MAT_SMOOTH, 0.08);
+      this.hatQ(C, 0, 0.69, 0, 1.14, 0.48, 1.18, C_FEDORA);
+      this.hatQ(E, 0, 0.93, 0, 1.06, 0.30, 1.10, C_FEDORA);
+      this.hatQ(E, 0, 1.04, -0.02, 0.24, 0.10, 0.84, C_FEDORA_D);
+      this.hatQ(E, -0.24, 0.96, 0.42, 0.14, 0.20, 0.10, C_FEDORA_D);
+      this.hatQ(E, 0.24, 0.96, 0.42, 0.14, 0.20, 0.10, C_FEDORA_D);
+      this.hatQ(C, 0, 0.58, 0, 1.18, 0.14, 1.22, C_INK);
+      this.hatQ(E, 0.58, 0.58, -0.10, 0.07, 0.14, 0.20, C_INK);
+      this.hatQ(E, 0.56, 0.84, 0.28, 0.07, 0.55, 0.12, C_TEAL, MAT_SMOOTH, 0, -0.45);
+      this.hatQ(E, 0.60, 0.76, 0.22, 0.06, 0.34, 0.09, C_LEATHER, MAT_SMOOTH, 0, -0.75);
     } else if (hatId === 13) {
       // Studio Headphones: flat padded strap arching just over the head, silver sliders, round red cups, cushion rings, glowing logo
       let ox = -0.70, oy = 0.34;
       for (let i = 1; i <= 6; i++) {
         const th = -HP + (i / 6) * Math.PI;
         const x = Math.sin(th) * 0.70, y = 0.34 + 0.32 * Math.cos(th);
-        seg(C, ox, oy, 0, x, y, 0, 0.10, C_INK, MAT_SMOOTH, 0.26);
-        if (i < 6) Q(E, x, y, 0, 0.10, 0.10, 0.26, C_INK);
+        this.hatSeg(C, ox, oy, 0, x, y, 0, 0.10, C_INK, MAT_SMOOTH, 0.26);
+        if (i < 6) this.hatQ(E, x, y, 0, 0.10, 0.10, 0.26, C_INK);
         ox = x; oy = y;
       }
       for (let s = -1; s <= 1; s += 2) {
-        seg(C, s * 0.70, 0.34, 0, s * 0.72, 0.22, 0, 0.07, C_SILVER);
-        Q(C, s * 0.74, 0.02, 0, 0.62, 0.18, 0.62, C_RED, MAT_SMOOTH, 0, HP);
-        Q(T, s * 0.64, 0.02, 0, 0.60, 1.2, 0.60, C_CUSHION, MAT_SMOOTH, 0, HP);
-        Q(C, s * 0.64, 0.02, 0, 0.48, 0.06, 0.48, C_CUSHION, MAT_SMOOTH, 0, HP);
-        Q(C, s * 0.84, 0.02, 0, 0.48, 0.04, 0.48, C_RED_D, MAT_SMOOTH, 0, HP);
-        Q(T, s * 0.865, 0.02, 0, 0.24, 0.6, 0.24, C_WHITE, MAT_NEON, 0, HP);
+        this.hatSeg(C, s * 0.70, 0.34, 0, s * 0.72, 0.22, 0, 0.07, C_SILVER);
+        this.hatQ(C, s * 0.74, 0.02, 0, 0.62, 0.18, 0.62, C_RED, MAT_SMOOTH, 0, HP);
+        this.hatQ(T, s * 0.64, 0.02, 0, 0.60, 1.2, 0.60, C_CUSHION, MAT_SMOOTH, 0, HP);
+        this.hatQ(C, s * 0.64, 0.02, 0, 0.48, 0.06, 0.48, C_CUSHION, MAT_SMOOTH, 0, HP);
+        this.hatQ(C, s * 0.84, 0.02, 0, 0.48, 0.04, 0.48, C_RED_D, MAT_SMOOTH, 0, HP);
+        this.hatQ(T, s * 0.865, 0.02, 0, 0.24, 0.6, 0.24, C_WHITE, MAT_NEON, 0, HP);
       }
     } else if (hatId === 14) {
       // Neon Visor: tall curved wraparound lens in a dark frame, head strap for the back view, big magenta emitters, scanline
-      Q(T, 0, 0.14, 0, 1.24, 1.2, 1.24, C_FRAME);
-      Q(E, 0, 0.12, 0.40, 1.38, 0.44, 0.66, C_FRAME);
-      Q(E, 0, 0.12, 0.43, 1.34, 0.34, 0.62, C_CYAN, MAT_NEON);
+      this.hatQ(T, 0, 0.14, 0, 1.24, 1.2, 1.24, C_FRAME);
+      this.hatQ(E, 0, 0.12, 0.40, 1.38, 0.44, 0.66, C_FRAME);
+      this.hatQ(E, 0, 0.12, 0.43, 1.34, 0.34, 0.62, C_CYAN, MAT_NEON);
       for (let s = -1; s <= 1; s += 2) {
-        Q(E, s * 0.68, 0.14, 0.40, 0.12, 0.14, 0.14, C_MAGENTA, MAT_NEON);
+        this.hatQ(E, s * 0.68, 0.14, 0.40, 0.12, 0.14, 0.14, C_MAGENTA, MAT_NEON);
       }
       const scan = Math.sin(simTime * 3) * 0.36;
-      Q(E, scan, 0.12, 0.43 + 0.31 * Math.sqrt(1 - (scan / 0.67) ** 2) + 0.012, 0.06, 0.30, 0.02, C_WHITE, MAT_NEON);
+      this.hatQ(E, scan, 0.12, 0.43 + 0.31 * Math.sqrt(1 - (scan / 0.67) ** 2) + 0.012, 0.06, 0.30, 0.02, C_WHITE, MAT_NEON);
     } else if (hatId === 15) {
       // Ice Crown (special, R$ only): frosted ice tiara, ring of jagged out-leaning crystal shards (some glowing),
       // taller center cluster, and a continuous stateless drift of frost particles rising off the crown.
-      Q(C, 0, 0.42, 0, 1.30, 0.22, 1.30, C_ICE_D);
-      Q(T, 0, 0.31, 0, 1.36, 1.0, 1.36, C_ICE_L);
-      Q(T, 0, 0.53, 0, 1.36, 0.9, 1.36, C_ICE_L);
-      Q(E, 0, 0.56, 0, 1.14, 0.40, 1.14, C_ICE);
+      this.hatQ(C, 0, 0.42, 0, 1.30, 0.22, 1.30, C_ICE_D);
+      this.hatQ(T, 0, 0.31, 0, 1.36, 1.0, 1.36, C_ICE_L);
+      this.hatQ(T, 0, 0.53, 0, 1.36, 0.9, 1.36, C_ICE_L);
+      this.hatQ(E, 0, 0.56, 0, 1.14, 0.40, 1.14, C_ICE);
       const SHARDS = 11;
       for (let i = 0; i < SHARDS; i++) {
         const a = (i / SHARDS) * Math.PI * 2;
         const sa = Math.sin(a), ca = Math.cos(a);
         const h = 0.55 + 0.38 * Math.abs(Math.sin(i * 2.7 + 0.6)) + (Math.abs(a - Math.PI) > 2.4 ? 0.22 : 0); // tallest at front
         const glow = i % 3 === 0;
-        seg(K, sa * 0.56, 0.50, ca * 0.56, sa * (0.56 + h * 0.28), 0.50 + h, ca * (0.56 + h * 0.28), 0.30, glow ? C_ICE_GLOW : (i & 1 ? C_ICE_L : C_ICE), glow ? MAT_NEON : MAT_SMOOTH);
-        Q(E, sa * 0.66, 0.42, ca * 0.66, 0.12, 0.14, 0.12, C_ICE_L, MAT_NEON);
+        this.hatSeg(K, sa * 0.56, 0.50, ca * 0.56, sa * (0.56 + h * 0.28), 0.50 + h, ca * (0.56 + h * 0.28), 0.30, glow ? C_ICE_GLOW : (i & 1 ? C_ICE_L : C_ICE), glow ? MAT_NEON : MAT_SMOOTH);
+        this.hatQ(E, sa * 0.66, 0.42, ca * 0.66, 0.12, 0.14, 0.12, C_ICE_L, MAT_NEON);
       }
-      seg(K, 0, 0.62, 0, 0.04, 1.62, 0.06, 0.34, C_ICE_GLOW, MAT_NEON);
-      seg(K, -0.16, 0.62, -0.04, -0.30, 1.30, 0.02, 0.28, C_ICE_L);
-      seg(K, 0.16, 0.62, -0.04, 0.32, 1.38, -0.06, 0.28, C_ICE);
+      this.hatSeg(K, 0, 0.62, 0, 0.04, 1.62, 0.06, 0.34, C_ICE_GLOW, MAT_NEON);
+      this.hatSeg(K, -0.16, 0.62, -0.04, -0.30, 1.30, 0.02, 0.28, C_ICE_L);
+      this.hatSeg(K, 0.16, 0.62, -0.04, 0.32, 1.38, -0.06, 0.28, C_ICE);
       // frost particles: each loops every ~2.9s, rising and spiralling outward while shrinking and fading
       const PARTS = 22;
       for (let i = 0; i < PARTS; i++) {
@@ -880,7 +1267,7 @@ export class RenderBatches {
         const lx = Math.sin(ang) * rad, lz = Math.cos(ang) * rad;
         const size = (0.20 * (1 - ph) + 0.05) * sxz;
         const c = i % 3 === 0 ? C_ICE_L : C_ICE_D;
-        this.pushBrick(false, wx(lx, lz), headY + (0.70 + ph * 1.55) * sy, wz(lx, lz),
+        this.pushBrick(false, this.hatWx(lx, lz), headY + (0.70 + ph * 1.55) * sy, this.hatWz(lx, lz),
           simTime * 2.1 + i, simTime * 1.7 + i * 0.7, 0.785, size, size, size, c[0], c[1], c[2], 0.35 + 0.6 * (1 - ph), MAT_NEON);
       }
       // twinkles on shard tips
@@ -888,153 +1275,153 @@ export class RenderBatches {
         const tw = Math.max(0, Math.sin(simTime * 3.1 + i * 1.9));
         if (tw <= 0.05) continue;
         const a = (i * 3 / SHARDS) * Math.PI * 2;
-        Q(E, Math.sin(a) * 0.80, 1.20 + 0.06 * i, Math.cos(a) * 0.80, 0.10 * tw, 0.10 * tw, 0.10 * tw, C_WHITE, MAT_NEON);
+        this.hatQ(E, Math.sin(a) * 0.80, 1.20 + 0.06 * i, Math.cos(a) * 0.80, 0.10 * tw, 0.10 * tw, 0.10 * tw, C_WHITE, MAT_NEON);
       }
     } else if (hatId === 16) {
       // Crimson Kabuto: black lacquer hachi dome with radial suji ribs & gold tehen, crimson band + angled mabizashi visor,
       // 3-tier flared shikoro neck/side guard, fukigaeshi ear-flaps, glowing solar maedate, and sweeping golden kuwagata horns.
       // 1. Hachi (dome) + radial crimson/gold ribs + tehen top ornament
-      Q(E, 0, 0.50, -0.02, 1.38, 0.96, 1.42, C_OBSIDIAN);
-      Q(E, 0, 0.54, -0.02, 0.10, 0.94, 1.45, C_GOLD);
-      Q(E, 0, 0.53, -0.02, 1.41, 0.93, 0.12, C_SHOGUN_RED);
-      Q(E, 0, 0.52, -0.02, 1.40, 0.93, 0.10, C_SHOGUN_RED, MAT_SMOOTH, 0, 0, Math.PI * 0.25);
-      Q(E, 0, 0.52, -0.02, 1.40, 0.93, 0.10, C_SHOGUN_RED, MAT_SMOOTH, 0, 0, -Math.PI * 0.25);
-      Q(C, 0, 0.98, -0.02, 0.24, 0.10, 0.24, C_GOLD);
-      Q(E, 0, 1.03, -0.02, 0.14, 0.07, 0.14, C_GOLD_L);
+      this.hatQ(E, 0, 0.50, -0.02, 1.38, 0.96, 1.42, C_OBSIDIAN);
+      this.hatQ(E, 0, 0.54, -0.02, 0.10, 0.94, 1.45, C_GOLD);
+      this.hatQ(E, 0, 0.53, -0.02, 1.41, 0.93, 0.12, C_SHOGUN_RED);
+      this.hatQ(E, 0, 0.52, -0.02, 1.40, 0.93, 0.10, C_SHOGUN_RED, MAT_SMOOTH, 0, 0, Math.PI * 0.25);
+      this.hatQ(E, 0, 0.52, -0.02, 1.40, 0.93, 0.10, C_SHOGUN_RED, MAT_SMOOTH, 0, 0, -Math.PI * 0.25);
+      this.hatQ(C, 0, 0.98, -0.02, 0.24, 0.10, 0.24, C_GOLD);
+      this.hatQ(E, 0, 1.03, -0.02, 0.14, 0.07, 0.14, C_GOLD_L);
 
       // 2. Crimson band hiding head seam + angled black lacquer mabizashi visor with gold front rim
-      Q(C, 0, 0.30, -0.02, 1.42, 0.14, 1.46, C_SHOGUN_RED);
-      P(0, 0.30, 0.68, 1.06, 0.11, 0.38, C_OBSIDIAN_L, MAT_SMOOTH, 0.32);
-      P(0, 0.25, 0.85, 1.08, 0.06, 0.08, C_GOLD, MAT_SMOOTH, 0.32);
+      this.hatQ(C, 0, 0.30, -0.02, 1.42, 0.14, 1.46, C_SHOGUN_RED);
+      this.hatP(0, 0.30, 0.68, 1.06, 0.11, 0.38, C_OBSIDIAN_L, MAT_SMOOTH, 0.32);
+      this.hatP(0, 0.25, 0.85, 1.08, 0.06, 0.08, C_GOLD, MAT_SMOOTH, 0.32);
 
       // 3. Shikoro (3-tier stepped neck & side guard wrapping -z and ±x, clear of +z face)
       for (let tier = 0; tier < 3; tier++) {
         const ly = 0.14 - tier * 0.14;
         const flare = tier * 0.07;
         const col = tier === 1 ? C_OBSIDIAN : C_SHOGUN_RED;
-        P(0, ly, -0.74 - flare, 1.24 + flare * 1.4, 0.13, 0.13, col, MAT_SMOOTH, 0.18);
+        this.hatP(0, ly, -0.74 - flare, 1.24 + flare * 1.4, 0.13, 0.13, col, MAT_SMOOTH, 0.18);
         for (let s = -1; s <= 1; s += 2) {
-          P(s * (0.64 + flare * 0.85), ly, -(0.52 + flare * 0.85), 0.62 + flare * 0.4, 0.13, 0.13, col, MAT_SMOOTH, 0.18, 0, -s * 0.72);
-          P(s * (0.76 + flare), ly, -0.08, 0.13, 0.13, 0.64 + flare * 0.3, col, MAT_SMOOTH, 0, s * 0.18);
+          this.hatP(s * (0.64 + flare * 0.85), ly, -(0.52 + flare * 0.85), 0.62 + flare * 0.4, 0.13, 0.13, col, MAT_SMOOTH, 0.18, 0, -s * 0.72);
+          this.hatP(s * (0.76 + flare), ly, -0.08, 0.13, 0.13, 0.64 + flare * 0.3, col, MAT_SMOOTH, 0, s * 0.18);
         }
       }
       // Gold lower trim along bottom shikoro tier
-      P(0, -0.21, -0.90, 1.54, 0.05, 0.12, C_GOLD, MAT_SMOOTH, 0.18);
+      this.hatP(0, -0.21, -0.90, 1.54, 0.05, 0.12, C_GOLD, MAT_SMOOTH, 0.18);
       for (let s = -1; s <= 1; s += 2) {
-        P(s * 0.79, -0.21, -0.67, 0.70, 0.05, 0.12, C_GOLD, MAT_SMOOTH, 0.18, 0, -s * 0.72);
-        P(s * 0.92, -0.21, -0.08, 0.12, 0.05, 0.72, C_GOLD, MAT_SMOOTH, 0, s * 0.18);
+        this.hatP(s * 0.79, -0.21, -0.67, 0.70, 0.05, 0.12, C_GOLD, MAT_SMOOTH, 0.18, 0, -s * 0.72);
+        this.hatP(s * 0.92, -0.21, -0.08, 0.12, 0.05, 0.72, C_GOLD, MAT_SMOOTH, 0, s * 0.18);
       }
 
       // 4. Fukigaeshi (angled crimson side ear-flaps with gold border & rivet)
       for (let s = -1; s <= 1; s += 2) {
-        P(s * 0.73, 0.22, 0.23, 0.08, 0.34, 0.30, C_GOLD, MAT_SMOOTH, 0, s * 0.25, s * 0.35);
-        P(s * 0.75, 0.22, 0.24, 0.10, 0.28, 0.24, C_SHOGUN_RED, MAT_SMOOTH, 0, s * 0.25, s * 0.35);
-        Q(E, s * 0.80, 0.22, 0.26, 0.10, 0.10, 0.10, C_GOLD_L);
+        this.hatP(s * 0.73, 0.22, 0.23, 0.08, 0.34, 0.30, C_GOLD, MAT_SMOOTH, 0, s * 0.25, s * 0.35);
+        this.hatP(s * 0.75, 0.22, 0.24, 0.10, 0.28, 0.24, C_SHOGUN_RED, MAT_SMOOTH, 0, s * 0.25, s * 0.35);
+        this.hatQ(E, s * 0.80, 0.22, 0.26, 0.10, 0.10, 0.10, C_GOLD_L);
       }
 
       // 5. Maedate (solar crest) + Kuwagata (sweeping golden crescent horns, tips <= 1.58)
-      P(0, 0.56, 0.68, 0.28, 0.24, 0.14, C_GOLD);
-      Q(C, 0, 0.72, 0.72, 0.30, 0.08, 0.30, C_SHOGUN_BRIGHT, MAT_NEON, HP);
-      Q(T, 0, 0.72, 0.72, 0.34, 0.65, 0.34, C_GOLD_L, MAT_SMOOTH, HP);
+      this.hatP(0, 0.56, 0.68, 0.28, 0.24, 0.14, C_GOLD);
+      this.hatQ(C, 0, 0.72, 0.72, 0.30, 0.08, 0.30, C_SHOGUN_BRIGHT, MAT_NEON, HP);
+      this.hatQ(T, 0, 0.72, 0.72, 0.34, 0.65, 0.34, C_GOLD_L, MAT_SMOOTH, HP);
       for (let s = -1; s <= 1; s += 2) {
-        seg(F, s * 0.12, 0.58, 0.70, s * 0.48, 0.78, 0.73, 0.30, C_GOLD, MAT_SMOOTH, 0.13);
-        Q(E, s * 0.48, 0.78, 0.73, 0.22, 0.22, 0.12, C_GOLD);
-        seg(F, s * 0.48, 0.78, 0.73, s * 0.78, 1.08, 0.72, 0.24, C_GOLD, MAT_SMOOTH, 0.12);
-        Q(E, s * 0.78, 1.08, 0.72, 0.20, 0.20, 0.11, C_GOLD);
-        seg(F, s * 0.78, 1.08, 0.72, s * 0.84, 1.38, 0.68, 0.20, C_GOLD_L, MAT_SMOOTH, 0.11);
-        Q(E, s * 0.84, 1.38, 0.68, 0.15, 0.15, 0.10, C_GOLD_L);
-        seg(K, s * 0.84, 1.38, 0.68, s * 0.70, 1.57, 0.64, 0.15, C_GOLD_L, MAT_SMOOTH, 0.10);
+        this.hatSeg(F, s * 0.12, 0.58, 0.70, s * 0.48, 0.78, 0.73, 0.30, C_GOLD, MAT_SMOOTH, 0.13);
+        this.hatQ(E, s * 0.48, 0.78, 0.73, 0.22, 0.22, 0.12, C_GOLD);
+        this.hatSeg(F, s * 0.48, 0.78, 0.73, s * 0.78, 1.08, 0.72, 0.24, C_GOLD, MAT_SMOOTH, 0.12);
+        this.hatQ(E, s * 0.78, 1.08, 0.72, 0.20, 0.20, 0.11, C_GOLD);
+        this.hatSeg(F, s * 0.78, 1.08, 0.72, s * 0.84, 1.38, 0.68, 0.20, C_GOLD_L, MAT_SMOOTH, 0.11);
+        this.hatQ(E, s * 0.84, 1.38, 0.68, 0.15, 0.15, 0.10, C_GOLD_L);
+        this.hatSeg(K, s * 0.84, 1.38, 0.68, s * 0.70, 1.57, 0.64, 0.15, C_GOLD_L, MAT_SMOOTH, 0.10);
       }
     } else if (hatId === 17) {
       // Gambler's Stovepipe: thick curved brim, stepped burgundy cylinder crown (no frustum), crimson band with gold trim & buckle, tucked Ace card.
-      Q(C, 0, 0.34, 0, 1.76, 0.11, 1.88, C_OBSIDIAN);
+      this.hatQ(C, 0, 0.34, 0, 1.76, 0.11, 1.88, C_OBSIDIAN);
       for (let s = -1; s <= 1; s += 2) {
-        Q(C, s * 0.78, 0.40, 0, 0.38, 0.10, 1.52, C_OBSIDIAN_L, MAT_SMOOTH, 0, s * 0.26);
+        this.hatQ(C, s * 0.78, 0.40, 0, 0.38, 0.10, 1.52, C_OBSIDIAN_L, MAT_SMOOTH, 0, s * 0.26);
       }
       // Tall stepped cylindrical crown (top cap at y = 1.48 <= 1.52)
-      Q(C, 0, 0.72, 0, 1.24, 0.72, 1.26, C_BURGUNDY_D);
-      Q(C, 0, 1.18, 0, 1.30, 0.48, 1.32, C_BURGUNDY);
-      Q(C, 0, 1.44, 0, 1.32, 0.08, 1.34, C_OBSIDIAN);
+      this.hatQ(C, 0, 0.72, 0, 1.24, 0.72, 1.26, C_BURGUNDY_D);
+      this.hatQ(C, 0, 1.18, 0, 1.30, 0.48, 1.32, C_BURGUNDY);
+      this.hatQ(C, 0, 1.44, 0, 1.32, 0.08, 1.34, C_OBSIDIAN);
       // Crimson hatband + gold fillets + front gold buckle
-      Q(C, 0, 0.47, 0, 1.30, 0.16, 1.32, C_SHOGUN_RED);
-      Q(C, 0, 0.40, 0, 1.32, 0.035, 1.34, C_GOLD);
-      Q(C, 0, 0.54, 0, 1.32, 0.035, 1.34, C_GOLD);
-      Q(T, 0, 0.47, 0.66, 0.20, 0.6, 0.20, C_GOLD_L, MAT_SMOOTH, HP);
-      P(0, 0.47, 0.675, 0.14, 0.035, 0.035, C_GOLD_D);
+      this.hatQ(C, 0, 0.47, 0, 1.30, 0.16, 1.32, C_SHOGUN_RED);
+      this.hatQ(C, 0, 0.40, 0, 1.32, 0.035, 1.34, C_GOLD);
+      this.hatQ(C, 0, 0.54, 0, 1.32, 0.035, 1.34, C_GOLD);
+      this.hatQ(T, 0, 0.47, 0.66, 0.20, 0.6, 0.20, C_GOLD_L, MAT_SMOOTH, HP);
+      this.hatP(0, 0.47, 0.675, 0.14, 0.035, 0.035, C_GOLD_D);
       // Tucked white Ace playing card on right side with crimson diamond pip & gold pin
-      P(0.63, 0.68, 0.14, 0.06, 0.40, 0.28, C_WHITE, MAT_SMOOTH, -0.10, -0.22, 0.15);
-      P(0.665, 0.70, 0.14, 0.025, 0.11, 0.11, C_SHOGUN_RED, MAT_SMOOTH, Math.PI * 0.25 - 0.10, -0.22, 0.15);
-      Q(E, 0.67, 0.52, 0.15, 0.08, 0.08, 0.08, C_GOLD_L);
+      this.hatP(0.63, 0.68, 0.14, 0.06, 0.40, 0.28, C_WHITE, MAT_SMOOTH, -0.10, -0.22, 0.15);
+      this.hatP(0.665, 0.70, 0.14, 0.025, 0.11, 0.11, C_SHOGUN_RED, MAT_SMOOTH, Math.PI * 0.25 - 0.10, -0.22, 0.15);
+      this.hatQ(E, 0.67, 0.52, 0.15, 0.08, 0.08, 0.08, C_GOLD_L);
     } else if (hatId === 18) {
       // Prospector's Lantern Hat: weathered leather brim, C+E crown (top <= 1.16), dark leather band, bronze buckle & glowing front brass lantern.
-      Q(C, 0, 0.34, 0.04, 1.84, 0.11, 1.94, C_LEATHER_D);
-      Q(C, 0, 0.32, 0.56, 1.28, 0.10, 0.96, C_LEATHER_D, MAT_SMOOTH, 0.12);
+      this.hatQ(C, 0, 0.34, 0.04, 1.84, 0.11, 1.94, C_LEATHER_D);
+      this.hatQ(C, 0, 0.32, 0.56, 1.28, 0.10, 0.96, C_LEATHER_D, MAT_SMOOTH, 0.12);
       // Lower cylinder + rounded dome crown (top at y = 1.16 <= 1.18)
-      Q(C, 0, 0.62, -0.02, 1.28, 0.56, 1.34, C_LEATHER);
-      Q(E, 0, 0.94, -0.02, 1.24, 0.44, 1.30, C_LEATHER_D);
+      this.hatQ(C, 0, 0.62, -0.02, 1.28, 0.56, 1.34, C_LEATHER);
+      this.hatQ(E, 0, 0.94, -0.02, 1.24, 0.44, 1.30, C_LEATHER_D);
       // Dark leather strap + bronze side buckle & rivet
-      Q(C, 0, 0.46, -0.02, 1.32, 0.14, 1.38, C_OBSIDIAN_L);
-      Q(T, 0.66, 0.46, -0.02, 0.16, 0.6, 0.16, C_BRONZE, MAT_SMOOTH, 0, HP);
-      Q(E, -0.66, 0.46, -0.02, 0.08, 0.08, 0.08, C_BRONZE);
+      this.hatQ(C, 0, 0.46, -0.02, 1.32, 0.14, 1.38, C_OBSIDIAN_L);
+      this.hatQ(T, 0.66, 0.46, -0.02, 0.16, 0.6, 0.16, C_BRONZE, MAT_SMOOTH, 0, HP);
+      this.hatQ(E, -0.66, 0.46, -0.02, 0.08, 0.08, 0.08, C_BRONZE);
       // Solid bronze bracket anchoring glowing MAT_NEON amber lantern directly into crown wall (lz = 0.53..0.75)
-      P(0, 0.68, 0.64, 0.22, 0.14, 0.22, C_BRONZE);
+      this.hatP(0, 0.68, 0.64, 0.22, 0.14, 0.22, C_BRONZE);
       const pulse = 1.0 + 0.04 * Math.sin(simTime * 5.0);
-      Q(C, 0, 0.68, 0.74, 0.24 * pulse, 0.26, 0.24 * pulse, C_AMBER_GLOW, MAT_NEON);
-      Q(C, 0, 0.83, 0.74, 0.28, 0.06, 0.28, C_GOLD);
-      Q(E, 0, 0.87, 0.74, 0.18, 0.06, 0.18, C_GOLD_L);
-      Q(C, 0, 0.53, 0.74, 0.28, 0.06, 0.28, C_GOLD);
-      Q(T, 0, 0.91, 0.74, 0.14, 0.65, 0.14, C_BRONZE, MAT_SMOOTH, HP);
+      this.hatQ(C, 0, 0.68, 0.74, 0.24 * pulse, 0.26, 0.24 * pulse, C_AMBER_GLOW, MAT_NEON);
+      this.hatQ(C, 0, 0.83, 0.74, 0.28, 0.06, 0.28, C_GOLD);
+      this.hatQ(E, 0, 0.87, 0.74, 0.18, 0.06, 0.18, C_GOLD_L);
+      this.hatQ(C, 0, 0.53, 0.74, 0.28, 0.06, 0.28, C_GOLD);
+      this.hatQ(T, 0, 0.91, 0.74, 0.14, 0.65, 0.14, C_BRONZE, MAT_SMOOTH, HP);
     } else if (hatId === 19) {
       // Rancher's Cream Hat: wide cream felt brim with upturned side curves, enclosed base crown + cattleman crease, leather band & gold buckle.
-      Q(C, 0, 0.34, 0.02, 1.80, 0.11, 2.02, C_CREAM_FELT);
+      this.hatQ(C, 0, 0.34, 0.02, 1.80, 0.11, 2.02, C_CREAM_FELT);
       for (let s = -1; s <= 1; s += 2) {
-        Q(C, s * 0.80, 0.44, 0.02, 0.42, 0.10, 1.72, C_CREAM_D, MAT_SMOOTH, 0, s * 0.34);
+        this.hatQ(C, s * 0.80, 0.44, 0.02, 0.42, 0.10, 1.72, C_CREAM_D, MAT_SMOOTH, 0, s * 0.34);
       }
       // Sleek tapered cowboy crown enclosing R6 head dome + subtle center crease and front pinches (top <= 1.15)
-      Q(C, 0, 0.62, -0.02, 1.26, 0.48, 1.34, C_CREAM_FELT);
-      Q(C, 0, 0.88, -0.02, 1.12, 0.28, 1.24, C_CREAM_FELT);
-      Q(E, 0, 0.98, -0.02, 1.10, 0.34, 1.22, C_CREAM_FELT);
-      Q(E, 0, 1.11, -0.02, 0.24, 0.08, 0.96, C_CREAM_D);
-      Q(E, -0.28, 0.94, 0.44, 0.14, 0.22, 0.12, C_CREAM_D);
-      Q(E, 0.28, 0.94, 0.44, 0.14, 0.22, 0.12, C_CREAM_D);
+      this.hatQ(C, 0, 0.62, -0.02, 1.26, 0.48, 1.34, C_CREAM_FELT);
+      this.hatQ(C, 0, 0.88, -0.02, 1.12, 0.28, 1.24, C_CREAM_FELT);
+      this.hatQ(E, 0, 0.98, -0.02, 1.10, 0.34, 1.22, C_CREAM_FELT);
+      this.hatQ(E, 0, 1.11, -0.02, 0.24, 0.08, 0.96, C_CREAM_D);
+      this.hatQ(E, -0.28, 0.94, 0.44, 0.14, 0.22, 0.12, C_CREAM_D);
+      this.hatQ(E, 0.28, 0.94, 0.44, 0.14, 0.22, 0.12, C_CREAM_D);
       // Dark leather band + front gold buckle + rear rivet
-      Q(C, 0, 0.46, -0.02, 1.32, 0.15, 1.38, C_LEATHER_D);
-      P(0, 0.46, 0.67, 0.24, 0.16, 0.06, C_GOLD);
-      Q(T, 0, 0.46, 0.69, 0.20, 0.65, 0.20, C_GOLD_L, MAT_SMOOTH, HP);
-      Q(E, 0, 0.46, -0.71, 0.10, 0.10, 0.08, C_GOLD_L);
+      this.hatQ(C, 0, 0.46, -0.02, 1.32, 0.15, 1.38, C_LEATHER_D);
+      this.hatP(0, 0.46, 0.67, 0.24, 0.16, 0.06, C_GOLD);
+      this.hatQ(T, 0, 0.46, 0.69, 0.20, 0.65, 0.20, C_GOLD_L, MAT_SMOOTH, HP);
+      this.hatQ(E, 0, 0.46, -0.71, 0.10, 0.10, 0.08, C_GOLD_L);
     } else if (hatId === 20) {
       // Orbital Astro Helmet: sleek ceramic-white EVA helmet with recessed panoramic dark-sapphire visor,
       // sculpted brow & chin breather guard, titanium neck collar + lock ring, rear life-support pack & cyan antenna.
-      Q(E, 0, 0.12, -0.04, 1.54, 1.36, 1.54, C_CERAMIC);
-      Q(E, 0, 0.26, -0.14, 0.30, 1.10, 1.28, C_CERAMIC_D);
-      P(0, 0.10, -0.76, 0.72, 0.74, 0.24, C_CERAMIC_D);
-      P(0, 0.22, -0.89, 0.52, 0.08, 0.04, C_STEEL);
-      P(0, 0.08, -0.89, 0.52, 0.08, 0.04, C_STEEL);
-      P(0, -0.06, -0.89, 0.52, 0.08, 0.04, C_STEEL);
-      Q(E, 0.22, 0.36, -0.89, 0.10, 0.10, 0.06, C_PLASMA_CYAN, MAT_NEON);
+      this.hatQ(E, 0, 0.12, -0.04, 1.54, 1.36, 1.54, C_CERAMIC);
+      this.hatQ(E, 0, 0.26, -0.14, 0.30, 1.10, 1.28, C_CERAMIC_D);
+      this.hatP(0, 0.10, -0.76, 0.72, 0.74, 0.24, C_CERAMIC_D);
+      this.hatP(0, 0.22, -0.89, 0.52, 0.08, 0.04, C_STEEL);
+      this.hatP(0, 0.08, -0.89, 0.52, 0.08, 0.04, C_STEEL);
+      this.hatP(0, -0.06, -0.89, 0.52, 0.08, 0.04, C_STEEL);
+      this.hatQ(E, 0.22, 0.36, -0.89, 0.10, 0.10, 0.06, C_PLASMA_CYAN, MAT_NEON);
       // Neck collar + external lock torus (no torso penetration)
-      Q(C, 0, -0.50, 0, 1.38, 0.16, 1.38, C_STEEL);
-      Q(T, 0, -0.46, 0, 1.46, 0.55, 1.46, C_GUNMETAL);
+      this.hatQ(C, 0, -0.50, 0, 1.38, 0.16, 1.38, C_STEEL);
+      this.hatQ(T, 0, -0.46, 0, 1.46, 0.55, 1.46, C_GUNMETAL);
       // Recessed wraparound panoramic dark-sapphire visor framed by sculpted brow & chin guard
-      Q(C, 0, 0.10, 0.06, 1.48, 0.54, 1.44, C_VISOR_SAPPHIRE);
-      Q(C, 0, 0.10, 0.08, 1.42, 0.46, 1.44, C_OBSIDIAN);
-      P(0, 0.10, 0.79, 0.96, 0.44, 0.06, C_VISOR_SAPPHIRE);
+      this.hatQ(C, 0, 0.10, 0.06, 1.48, 0.54, 1.44, C_VISOR_SAPPHIRE);
+      this.hatQ(C, 0, 0.10, 0.08, 1.42, 0.46, 1.44, C_OBSIDIAN);
+      this.hatP(0, 0.10, 0.79, 0.96, 0.44, 0.06, C_VISOR_SAPPHIRE);
       // Subtle gold-amber reflective visor glint stripe + slim cyan HUD line
-      P(-0.22, 0.22, 0.825, 0.36, 0.055, 0.025, C_PLASMA_CYAN, MAT_NEON);
+      this.hatP(-0.22, 0.22, 0.825, 0.36, 0.055, 0.025, C_PLASMA_CYAN, MAT_NEON);
       // Sculpted ceramic brow overhang + chin/jaw guard with steel breather vent
-      P(0, 0.42, 0.54, 1.14, 0.18, 0.56, C_CERAMIC, MAT_SMOOTH, 0.16);
-      P(0, 0.34, 0.79, 1.06, 0.06, 0.08, C_GUNMETAL);
-      P(0, -0.24, 0.54, 1.10, 0.24, 0.54, C_CERAMIC, MAT_SMOOTH, -0.10);
-      P(0, -0.26, 0.80, 0.48, 0.14, 0.08, C_GUNMETAL);
-      P(0, -0.26, 0.845, 0.36, 0.04, 0.03, C_STEEL);
+      this.hatP(0, 0.42, 0.54, 1.14, 0.18, 0.56, C_CERAMIC, MAT_SMOOTH, 0.16);
+      this.hatP(0, 0.34, 0.79, 1.06, 0.06, 0.08, C_GUNMETAL);
+      this.hatP(0, -0.24, 0.54, 1.10, 0.24, 0.54, C_CERAMIC, MAT_SMOOTH, -0.10);
+      this.hatP(0, -0.26, 0.80, 0.48, 0.14, 0.08, C_GUNMETAL);
+      this.hatP(0, -0.26, 0.845, 0.36, 0.04, 0.03, C_STEEL);
       // Side temple cheeks + comms pods + left vertical steel antenna (top 1.095 <= 1.12)
       for (let s = -1; s <= 1; s += 2) {
-        P(s * 0.62, 0.10, 0.56, 0.16, 0.56, 0.36, C_CERAMIC_D, MAT_SMOOTH, 0, 0, s * -0.24);
-        Q(C, s * 0.78, 0.08, -0.02, 0.30, 0.14, 0.30, C_GUNMETAL, MAT_SMOOTH, 0, HP);
-        Q(C, s * 0.84, 0.08, -0.02, 0.16, 0.06, 0.16, C_STEEL, MAT_SMOOTH, 0, HP);
+        this.hatP(s * 0.62, 0.10, 0.56, 0.16, 0.56, 0.36, C_CERAMIC_D, MAT_SMOOTH, 0, 0, s * -0.24);
+        this.hatQ(C, s * 0.78, 0.08, -0.02, 0.30, 0.14, 0.30, C_GUNMETAL, MAT_SMOOTH, 0, HP);
+        this.hatQ(C, s * 0.84, 0.08, -0.02, 0.16, 0.06, 0.16, C_STEEL, MAT_SMOOTH, 0, HP);
       }
-      Q(C, -0.82, 0.54, -0.10, 0.07, 0.94, 0.07, C_STEEL);
-      Q(E, -0.82, 1.03, -0.10, 0.13, 0.13, 0.13, C_PLASMA_CYAN, MAT_NEON);
+      this.hatQ(C, -0.82, 0.54, -0.10, 0.07, 0.94, 0.07, C_STEEL);
+      this.hatQ(E, -0.82, 1.03, -0.10, 0.13, 0.13, 0.13, C_PLASMA_CYAN, MAT_NEON);
     } else if (hatId === 21) {
       // Holo-Scouter Headset: 6-segment top arch, 4-segment rear band, right comms cup + antenna + articulated cyan holo lens,
       // left compact ear cup + 2-segment outer boom mic.
@@ -1042,141 +1429,141 @@ export class RenderBatches {
       for (let i = 1; i <= 6; i++) {
         const th = -HP + (i / 6) * Math.PI;
         const x = Math.sin(th) * 0.70, y = 0.34 + 0.32 * Math.cos(th);
-        seg(C, ox, oy, 0, x, y, 0, 0.09, C_GUNMETAL, MAT_SMOOTH, 0.20);
-        if (i < 6) Q(E, x, y, 0, 0.09, 0.09, 0.20, C_OBSIDIAN_L);
+        this.hatSeg(C, ox, oy, 0, x, y, 0, 0.09, C_GUNMETAL, MAT_SMOOTH, 0.20);
+        if (i < 6) this.hatQ(E, x, y, 0, 0.09, 0.09, 0.20, C_OBSIDIAN_L);
         ox = x; oy = y;
       }
-      seg(C, -0.70, 0.34, 0, -0.64, 0.18, 0.0, 0.07, C_STEEL);
-      seg(C, 0.70, 0.34, 0, 0.66, 0.22, 0.04, 0.07, C_STEEL);
+      this.hatSeg(C, -0.70, 0.34, 0, -0.64, 0.18, 0.0, 0.07, C_STEEL);
+      this.hatSeg(C, 0.70, 0.34, 0, 0.66, 0.22, 0.04, 0.07, C_STEEL);
       // Curved 4-segment rear band connecting left & right ear cups (zero gap)
-      seg(C, -0.64, 0.10, 0.0, -0.46, 0.10, -0.46, 0.11, C_GUNMETAL);
-      Q(E, -0.46, 0.10, -0.46, 0.11, 0.11, 0.11, C_OBSIDIAN_L);
-      seg(C, -0.46, 0.10, -0.46, 0, 0.10, -0.63, 0.11, C_GUNMETAL);
-      Q(E, 0, 0.10, -0.63, 0.11, 0.11, 0.11, C_OBSIDIAN_L);
-      seg(C, 0, 0.10, -0.63, 0.46, 0.10, -0.46, 0.11, C_GUNMETAL);
-      Q(E, 0.46, 0.10, -0.46, 0.11, 0.11, 0.11, C_OBSIDIAN_L);
-      seg(C, 0.46, 0.10, -0.46, 0.66, 0.10, 0.04, 0.11, C_GUNMETAL);
+      this.hatSeg(C, -0.64, 0.10, 0.0, -0.46, 0.10, -0.46, 0.11, C_GUNMETAL);
+      this.hatQ(E, -0.46, 0.10, -0.46, 0.11, 0.11, 0.11, C_OBSIDIAN_L);
+      this.hatSeg(C, -0.46, 0.10, -0.46, 0, 0.10, -0.63, 0.11, C_GUNMETAL);
+      this.hatQ(E, 0, 0.10, -0.63, 0.11, 0.11, 0.11, C_OBSIDIAN_L);
+      this.hatSeg(C, 0, 0.10, -0.63, 0.46, 0.10, -0.46, 0.11, C_GUNMETAL);
+      this.hatQ(E, 0.46, 0.10, -0.46, 0.11, 0.11, 0.11, C_OBSIDIAN_L);
+      this.hatSeg(C, 0.46, 0.10, -0.46, 0.66, 0.10, 0.04, 0.11, C_GUNMETAL);
       // Right ear cup + neon cyan ring + angled steel antenna + neon tip (top 1.035 <= 1.04)
-      Q(C, 0.66, 0.10, 0.04, 0.42, 0.18, 0.42, C_OBSIDIAN, MAT_SMOOTH, 0, HP);
-      Q(T, 0.72, 0.10, 0.04, 0.28, 0.55, 0.28, C_PLASMA_CYAN, MAT_NEON, 0, HP);
-      seg(C, 0.72, 0.26, -0.04, 0.78, 0.96, -0.12, 0.07, C_STEEL);
-      Q(E, 0.78, 0.98, -0.12, 0.11, 0.11, 0.11, C_PLASMA_CYAN, MAT_NEON);
+      this.hatQ(C, 0.66, 0.10, 0.04, 0.42, 0.18, 0.42, C_OBSIDIAN, MAT_SMOOTH, 0, HP);
+      this.hatQ(T, 0.72, 0.10, 0.04, 0.28, 0.55, 0.28, C_PLASMA_CYAN, MAT_NEON, 0, HP);
+      this.hatSeg(C, 0.72, 0.26, -0.04, 0.78, 0.96, -0.12, 0.07, C_STEEL);
+      this.hatQ(E, 0.78, 0.98, -0.12, 0.11, 0.11, 0.11, C_PLASMA_CYAN, MAT_NEON);
       // Articulated 2-segment arm strictly outside r = 0.59 holding cyan holo lens + slim frames
-      seg(C, 0.66, 0.10, 0.18, 0.58, 0.10, 0.58, 0.06, C_GUNMETAL);
-      Q(E, 0.58, 0.10, 0.58, 0.08, 0.08, 0.08, C_STEEL);
-      seg(C, 0.58, 0.10, 0.58, 0.38, 0.10, 0.66, 0.06, C_GUNMETAL);
-      P(0.18, 0.10, 0.66, 0.42, 0.24, 0.06, C_PLASMA_CYAN, MAT_NEON);
-      P(0.18, 0.23, 0.66, 0.44, 0.035, 0.075, C_OBSIDIAN_L);
-      P(0.18, -0.03, 0.66, 0.44, 0.035, 0.075, C_OBSIDIAN_L);
+      this.hatSeg(C, 0.66, 0.10, 0.18, 0.58, 0.10, 0.58, 0.06, C_GUNMETAL);
+      this.hatQ(E, 0.58, 0.10, 0.58, 0.08, 0.08, 0.08, C_STEEL);
+      this.hatSeg(C, 0.58, 0.10, 0.58, 0.38, 0.10, 0.66, 0.06, C_GUNMETAL);
+      this.hatP(0.18, 0.10, 0.66, 0.42, 0.24, 0.06, C_PLASMA_CYAN, MAT_NEON);
+      this.hatP(0.18, 0.23, 0.66, 0.44, 0.035, 0.075, C_OBSIDIAN_L);
+      this.hatP(0.18, -0.03, 0.66, 0.44, 0.035, 0.075, C_OBSIDIAN_L);
       // Left compact ear cup + outer boom mic + capsule
-      Q(C, -0.64, 0.10, 0.0, 0.34, 0.14, 0.34, C_GUNMETAL, MAT_SMOOTH, 0, HP);
-      seg(C, -0.64, 0.06, 0.12, -0.64, 0.02, 0.24, 0.05, C_OBSIDIAN_L);
-      seg(C, -0.64, 0.02, 0.24, -0.54, -0.12, 0.54, 0.05, C_OBSIDIAN_L);
-      Q(E, -0.54, -0.12, 0.54, 0.065, 0.065, 0.065, C_STEEL);
-      seg(C, -0.54, -0.12, 0.54, -0.24, -0.16, 0.64, 0.05, C_OBSIDIAN_L);
-      Q(E, -0.24, -0.16, 0.64, 0.12, 0.10, 0.12, C_OBSIDIAN);
+      this.hatQ(C, -0.64, 0.10, 0.0, 0.34, 0.14, 0.34, C_GUNMETAL, MAT_SMOOTH, 0, HP);
+      this.hatSeg(C, -0.64, 0.06, 0.12, -0.64, 0.02, 0.24, 0.05, C_OBSIDIAN_L);
+      this.hatSeg(C, -0.64, 0.02, 0.24, -0.54, -0.12, 0.54, 0.05, C_OBSIDIAN_L);
+      this.hatQ(E, -0.54, -0.12, 0.54, 0.065, 0.065, 0.065, C_STEEL);
+      this.hatSeg(C, -0.54, -0.12, 0.54, -0.24, -0.16, 0.64, 0.05, C_OBSIDIAN_L);
+      this.hatQ(E, -0.24, -0.16, 0.64, 0.12, 0.10, 0.12, C_OBSIDIAN);
     } else if (hatId === 22) {
       // Plasma Halo: titanium emitter band with 4 magnetic nodes, floating cyan + violet neon tori,
       // and 2 orbiting steel/cyan emitter spheres (peak <= 1.09 <= 1.16).
-      Q(C, 0, 0.46, 0, 1.24, 0.11, 1.24, C_GUNMETAL);
+      this.hatQ(C, 0, 0.46, 0, 1.24, 0.11, 1.24, C_GUNMETAL);
       for (let i = 0; i < 4; i++) {
         const a = i * HP;
         const sa = Math.sin(a), ca = Math.cos(a);
-        Q(E, sa * 0.62, 0.46, ca * 0.62, 0.14, 0.14, 0.14, C_STEEL);
-        Q(E, sa * 0.67, 0.46, ca * 0.67, 0.07, 0.07, 0.07, C_PLASMA_CYAN, MAT_NEON);
+        this.hatQ(E, sa * 0.62, 0.46, ca * 0.62, 0.14, 0.14, 0.14, C_STEEL);
+        this.hatQ(E, sa * 0.67, 0.46, ca * 0.67, 0.07, 0.07, 0.07, C_PLASMA_CYAN, MAT_NEON);
       }
       const bob = 0.04 * Math.sin(simTime * 3.0);
       const hy = 0.96 + bob;
-      Q(T, 0, hy, 0, 1.38, 0.55, 1.38, C_PLASMA_CYAN, MAT_NEON);
-      Q(T, 0, hy, 0, 1.14, 0.35, 1.14, C_VIOLET, MAT_NEON);
+      this.hatQ(T, 0, hy, 0, 1.38, 0.55, 1.38, C_PLASMA_CYAN, MAT_NEON);
+      this.hatQ(T, 0, hy, 0, 1.14, 0.35, 1.14, C_VIOLET, MAT_NEON);
       for (let i = 0; i < 2; i++) {
         const a = simTime * 2.2 + i * Math.PI;
         const ox = Math.cos(a) * 0.69, oz = Math.sin(a) * 0.69;
-        Q(E, ox, hy, oz, 0.18, 0.18, 0.18, C_STEEL);
-        Q(E, ox, hy, oz, 0.11, 0.11, 0.20, C_PLASMA_CYAN, MAT_NEON, 0, 0, a);
+        this.hatQ(E, ox, hy, oz, 0.18, 0.18, 0.18, C_STEEL);
+        this.hatQ(E, ox, hy, oz, 0.11, 0.11, 0.20, C_PLASMA_CYAN, MAT_NEON, 0, 0, a);
       }
     } else if (hatId === 23) {
       // Paladin Plume Helm: polished steel greathelm (y >= -0.58), deeply anchored T-visor (zero lateral air gap & zero z-fighting),
       // gold brow/collar/crest mount, and 4 descending crimson plume ellipsoids (top <= 1.36 <= 1.38).
-      Q(C, 0, 0.04, 0, 1.36, 1.24, 1.38, C_STEEL);
-      Q(E, 0, 0.62, 0, 1.34, 0.52, 1.36, C_STEEL_L);
-      Q(C, 0, -0.51, 0, 1.42, 0.14, 1.44, C_GOLD);
-      P(0, 0.06, 0.59, 0.86, 0.78, 0.28, C_STEEL_L);
-      P(0, 0.44, 0.61, 0.94, 0.10, 0.30, C_GOLD);
-      P(0, 0.16, 0.74, 0.72, 0.14, 0.06, C_OBSIDIAN);
-      P(0, -0.115, 0.74, 0.14, 0.41, 0.06, C_OBSIDIAN);
-      for (const s of [-1, 1]) {
-        P(s * 0.24, -0.06, 0.735, 0.14, 0.045, 0.03, C_OBSIDIAN);
-        P(s * 0.24, -0.20, 0.735, 0.14, 0.045, 0.03, C_OBSIDIAN);
+      this.hatQ(C, 0, 0.04, 0, 1.36, 1.24, 1.38, C_STEEL);
+      this.hatQ(E, 0, 0.62, 0, 1.34, 0.52, 1.36, C_STEEL_L);
+      this.hatQ(C, 0, -0.51, 0, 1.42, 0.14, 1.44, C_GOLD);
+      this.hatP(0, 0.06, 0.59, 0.86, 0.78, 0.28, C_STEEL_L);
+      this.hatP(0, 0.44, 0.61, 0.94, 0.10, 0.30, C_GOLD);
+      this.hatP(0, 0.16, 0.74, 0.72, 0.14, 0.06, C_OBSIDIAN);
+      this.hatP(0, -0.115, 0.74, 0.14, 0.41, 0.06, C_OBSIDIAN);
+      for (let s = -1; s <= 1; s += 2) {
+        this.hatP(s * 0.24, -0.06, 0.735, 0.14, 0.045, 0.03, C_OBSIDIAN);
+        this.hatP(s * 0.24, -0.20, 0.735, 0.14, 0.045, 0.03, C_OBSIDIAN);
       }
-      P(0, 0.92, -0.02, 0.18, 0.18, 0.72, C_GOLD);
-      Q(E, 0, 1.14, 0.14, 0.24, 0.28, 0.46, C_SHOGUN_BRIGHT);
-      Q(E, 0, 1.20, -0.14, 0.24, 0.30, 0.50, C_SHOGUN_RED);
-      Q(E, 0, 1.04, -0.44, 0.22, 0.34, 0.44, C_SHOGUN_BRIGHT);
-      Q(E, 0, 0.78, -0.66, 0.20, 0.38, 0.32, C_SHOGUN_RED);
+      this.hatP(0, 0.92, -0.02, 0.18, 0.18, 0.72, C_GOLD);
+      this.hatQ(E, 0, 1.14, 0.14, 0.24, 0.28, 0.46, C_SHOGUN_BRIGHT);
+      this.hatQ(E, 0, 1.20, -0.14, 0.24, 0.30, 0.50, C_SHOGUN_RED);
+      this.hatQ(E, 0, 1.04, -0.44, 0.22, 0.34, 0.44, C_SHOGUN_BRIGHT);
+      this.hatQ(E, 0, 0.78, -0.66, 0.20, 0.38, 0.32, C_SHOGUN_RED);
     } else if (hatId === 24) {
       // Elven Leaf Circlet: 360-deg gold band + rear filigree, front V-tiara + apex joint sphere + neon sapphire gem,
       // and 2 pairs of swept emerald leaves strictly outside r = 0.59 (top <= 0.84 <= 0.86).
-      Q(T, 0, 0.38, 0, 1.34, 0.75, 1.34, C_GOLD);
-      Q(E, 0, 0.38, -0.66, 0.24, 0.14, 0.10, C_GOLD_L);
-      for (const s of [-1, 1]) {
-        seg(C, s * 0.34, 0.42, 0.56, 0, 0.74, 0.64, 0.10, C_GOLD_L);
+      this.hatQ(T, 0, 0.38, 0, 1.34, 0.75, 1.34, C_GOLD);
+      this.hatQ(E, 0, 0.38, -0.66, 0.24, 0.14, 0.10, C_GOLD_L);
+      for (let s = -1; s <= 1; s += 2) {
+        this.hatSeg(C, s * 0.34, 0.42, 0.56, 0, 0.74, 0.64, 0.10, C_GOLD_L);
       }
-      Q(E, 0, 0.74, 0.64, 0.10, 0.10, 0.10, C_GOLD_L);
-      Q(E, 0, 0.56, 0.66, 0.24, 0.30, 0.12, C_GOLD);
-      Q(E, 0, 0.56, 0.71, 0.14, 0.20, 0.08, C_SAPPHIRE, MAT_NEON);
-      for (const s of [-1, 1]) {
-        Q(E, s * 0.68, 0.60, 0.08, 0.12, 0.46, 0.22, C_EMERALD, MAT_SMOOTH, -0.30, -s * 0.35);
-        Q(E, s * 0.68, 0.52, -0.22, 0.11, 0.40, 0.20, C_EMERALD_D, MAT_SMOOTH, -0.55, -s * 0.42);
+      this.hatQ(E, 0, 0.74, 0.64, 0.10, 0.10, 0.10, C_GOLD_L);
+      this.hatQ(E, 0, 0.56, 0.66, 0.24, 0.30, 0.12, C_GOLD);
+      this.hatQ(E, 0, 0.56, 0.71, 0.14, 0.20, 0.08, C_SAPPHIRE, MAT_NEON);
+      for (let s = -1; s <= 1; s += 2) {
+        this.hatQ(E, s * 0.68, 0.60, 0.08, 0.12, 0.46, 0.22, C_EMERALD, MAT_SMOOTH, -0.30, -s * 0.35);
+        this.hatQ(E, s * 0.68, 0.52, -0.22, 0.11, 0.40, 0.20, C_EMERALD_D, MAT_SMOOTH, -0.55, -s * 0.42);
       }
     } else if (hatId === 25) {
       // Jester's Twin Bells: gold band + recessed inner cylinder enclosed by split violet/crimson domes,
       // 2 gently swaying curved tails (peak <= 1.26 <= 1.28) tipped with golden bells & dark grooves.
-      Q(C, 0, 0.34, 0, 1.34, 0.16, 1.36, C_GOLD);
-      Q(C, 0, 0.48, 0, 1.18, 0.26, 1.20, C_OBSIDIAN_L);
-      Q(E, -0.18, 0.52, 0, 1.04, 0.68, 1.32, C_VIOLET);
-      Q(E, 0.18, 0.52, 0, 1.04, 0.68, 1.32, C_SHOGUN_RED);
-      for (const s of [-1, 1]) {
+      this.hatQ(C, 0, 0.34, 0, 1.34, 0.16, 1.36, C_GOLD);
+      this.hatQ(C, 0, 0.48, 0, 1.18, 0.26, 1.20, C_OBSIDIAN_L);
+      this.hatQ(E, -0.18, 0.52, 0, 1.04, 0.68, 1.32, C_VIOLET);
+      this.hatQ(E, 0.18, 0.52, 0, 1.04, 0.68, 1.32, C_SHOGUN_RED);
+      for (let s = -1; s <= 1; s += 2) {
         const col = s < 0 ? C_VIOLET_L : C_SHOGUN_BRIGHT;
         const sway = 0.04 * Math.sin(simTime * 4.0 + s);
-        seg(F, s * 0.26, 0.76, 0, s * 0.60, 1.18, 0.04, 0.24, col);
-        Q(E, s * 0.60, 1.18, 0.04, 0.16, 0.16, 0.16, col);
-        seg(F, s * 0.60, 1.18, 0.04, s * 0.94, 1.06 + sway * 0.5, 0.08, 0.16, col);
-        Q(E, s * 0.94, 1.06 + sway * 0.5, 0.08, 0.12, 0.12, 0.12, col);
-        seg(F, s * 0.94, 1.06 + sway * 0.5, 0.08, s * 1.04, 0.88 + sway, 0.10, 0.12, col);
-        Q(E, s * 1.06, 0.84 + sway, 0.10, 0.22, 0.22, 0.22, C_GOLD_L);
-        Q(T, s * 1.06, 0.84 + sway, 0.10, 0.22, 0.40, 0.22, C_OBSIDIAN_L);
+        this.hatSeg(F, s * 0.26, 0.76, 0, s * 0.60, 1.18, 0.04, 0.24, col);
+        this.hatQ(E, s * 0.60, 1.18, 0.04, 0.16, 0.16, 0.16, col);
+        this.hatSeg(F, s * 0.60, 1.18, 0.04, s * 0.94, 1.06 + sway * 0.5, 0.08, 0.16, col);
+        this.hatQ(E, s * 0.94, 1.06 + sway * 0.5, 0.08, 0.12, 0.12, 0.12, col);
+        this.hatSeg(F, s * 0.94, 1.06 + sway * 0.5, 0.08, s * 1.04, 0.88 + sway, 0.10, 0.12, col);
+        this.hatQ(E, s * 1.06, 0.84 + sway, 0.10, 0.22, 0.22, 0.22, C_GOLD_L);
+        this.hatQ(T, s * 1.06, 0.84 + sway, 0.10, 0.22, 0.40, 0.22, C_OBSIDIAN_L);
       }
     } else if (hatId === 26) {
       // Platinum Roadblocks Chain: neck torus + rear chain beads (outside tapered chin r = 0.521),
       // V-chain routed over z = 0.57 before descending below torso top y = -0.58,
       // and non-coplanar "R" medallion oriented for the viewer (-x = viewer's left).
-      Q(T, 0, -0.52, 0, 1.24, 0.65, 1.18, C_PLATINUM);
-      Q(E, 0, -0.52, -0.56, 0.12, 0.11, 0.12, C_PLATINUM_L);
-      for (const s of [-1, 1]) {
-        Q(E, s * 0.24, -0.52, -0.56, 0.115, 0.105, 0.115, C_PLATINUM_L);
-        Q(E, s * 0.44, -0.52, -0.45, 0.115, 0.105, 0.115, C_PLATINUM_L);
+      this.hatQ(T, 0, -0.52, 0, 1.24, 0.65, 1.18, C_PLATINUM);
+      this.hatQ(E, 0, -0.52, -0.56, 0.12, 0.11, 0.12, C_PLATINUM_L);
+      for (let s = -1; s <= 1; s += 2) {
+        this.hatQ(E, s * 0.24, -0.52, -0.56, 0.115, 0.105, 0.115, C_PLATINUM_L);
+        this.hatQ(E, s * 0.44, -0.52, -0.45, 0.115, 0.105, 0.115, C_PLATINUM_L);
         // V-chain descending over z = 0.57 (clean clearance in front of torso z = 0.50)
-        seg(C, s * 0.44, -0.52, 0.46, s * 0.42, -0.55, 0.57, 0.11, C_PLATINUM);
-        Q(E, s * 0.42, -0.55, 0.57, 0.125, 0.125, 0.125, C_PLATINUM_L);
-        seg(C, s * 0.42, -0.55, 0.57, s * 0.34, -0.80, 0.57, 0.11, C_PLATINUM);
-        Q(E, s * 0.34, -0.80, 0.57, 0.125, 0.125, 0.125, C_PLATINUM_L);
-        seg(C, s * 0.34, -0.80, 0.57, s * 0.20, -1.08, 0.57, 0.11, C_PLATINUM);
-        Q(E, s * 0.20, -1.08, 0.57, 0.125, 0.125, 0.125, C_PLATINUM_L);
-        seg(C, s * 0.20, -1.08, 0.57, s * 0.08, -1.32, 0.57, 0.11, C_PLATINUM);
-        Q(E, s * 0.08, -1.32, 0.57, 0.12, 0.12, 0.12, C_PLATINUM_L);
+        this.hatSeg(C, s * 0.44, -0.52, 0.46, s * 0.42, -0.55, 0.57, 0.11, C_PLATINUM);
+        this.hatQ(E, s * 0.42, -0.55, 0.57, 0.125, 0.125, 0.125, C_PLATINUM_L);
+        this.hatSeg(C, s * 0.42, -0.55, 0.57, s * 0.34, -0.80, 0.57, 0.11, C_PLATINUM);
+        this.hatQ(E, s * 0.34, -0.80, 0.57, 0.125, 0.125, 0.125, C_PLATINUM_L);
+        this.hatSeg(C, s * 0.34, -0.80, 0.57, s * 0.20, -1.08, 0.57, 0.11, C_PLATINUM);
+        this.hatQ(E, s * 0.20, -1.08, 0.57, 0.125, 0.125, 0.125, C_PLATINUM_L);
+        this.hatSeg(C, s * 0.20, -1.08, 0.57, s * 0.08, -1.32, 0.57, 0.11, C_PLATINUM);
+        this.hatQ(E, s * 0.08, -1.32, 0.57, 0.12, 0.12, 0.12, C_PLATINUM_L);
       }
       // Bail & non-coplanar medallion stack
-      Q(T, 0, -1.33, 0.57, 0.16, 0.55, 0.16, C_PLATINUM_L, MAT_SMOOTH, HP);
-      P(0, -1.62, 0.55, 0.62, 0.62, 0.06, C_PLATINUM_D);
-      P(0, -1.62, 0.565, 0.56, 0.56, 0.07, C_PLATINUM_L);
-      P(0, -1.62, 0.595, 0.44, 0.44, 0.05, C_SHOGUN_RED);
+      this.hatQ(T, 0, -1.33, 0.57, 0.16, 0.55, 0.16, C_PLATINUM_L, MAT_SMOOTH, HP);
+      this.hatP(0, -1.62, 0.55, 0.62, 0.62, 0.06, C_PLATINUM_D);
+      this.hatP(0, -1.62, 0.565, 0.56, 0.56, 0.07, C_PLATINUM_L);
+      this.hatP(0, -1.62, 0.595, 0.44, 0.44, 0.05, C_SHOGUN_RED);
       // Raised platinum "R" oriented for viewer (-x = viewer's left, +x = viewer's right)
-      P(-0.10, -1.62, 0.63, 0.07, 0.34, 0.036, C_PLATINUM_L);
-      P(-0.01, -1.48, 0.63, 0.20, 0.065, 0.034, C_PLATINUM_L);
-      P(-0.01, -1.62, 0.63, 0.20, 0.065, 0.034, C_PLATINUM_L);
-      P(0.09, -1.55, 0.63, 0.065, 0.19, 0.035, C_PLATINUM_L);
-      seg(C, 0.00, -1.63, 0.63, 0.11, -1.78, 0.63, 0.068, C_PLATINUM_L, MAT_SMOOTH, 0.036);
+      this.hatP(-0.10, -1.62, 0.63, 0.07, 0.34, 0.036, C_PLATINUM_L);
+      this.hatP(-0.01, -1.48, 0.63, 0.20, 0.065, 0.034, C_PLATINUM_L);
+      this.hatP(-0.01, -1.62, 0.63, 0.20, 0.065, 0.034, C_PLATINUM_L);
+      this.hatP(0.09, -1.55, 0.63, 0.065, 0.19, 0.035, C_PLATINUM_L);
+      this.hatSeg(C, 0.00, -1.63, 0.63, 0.11, -1.78, 0.63, 0.068, C_PLATINUM_L, MAT_SMOOTH, 0.036);
     } else if (hatId === 27) {
       // Impaled Chest Sword: strictly collinear tilted axis piercing the torso front-to-back,
       // flush impact rings parallel to torso, protruding gold hilt & leather grip in front, steel blade & tip out back.
@@ -1185,91 +1572,88 @@ export class RenderBatches {
       const ux = Math.sin(ry) * Math.cos(rx);
       const uy = -Math.sin(rx);
       const uz = Math.cos(ry) * Math.cos(rx);
-      const pt = (s: number): [number, number, number] => [0.06 + s * ux, -1.42 + s * uy, s * uz];
       const sideX = Math.cos(ry);
       const sideZ = -Math.sin(ry);
       const sHit = 0.50 / uz;
-      const fHit = pt(sHit);
-      const bHit = pt(-sHit);
+      const fHitX = 0.06 + sHit * ux, fHitY = -1.42 + sHit * uy;
+      const bHitX = 0.06 - sHit * ux, bHitY = -1.42 - sHit * uy;
       // Flush impact wound rings parallel to torso planes (z = ±0.50)
-      Q(C, fHit[0], fHit[1], 0.515, 0.30, 0.03, 0.30, C_SHOGUN_RED, MAT_SMOOTH, HP);
-      Q(C, fHit[0], fHit[1], 0.522, 0.18, 0.025, 0.18, C_OBSIDIAN_L, MAT_SMOOTH, HP);
-      Q(C, bHit[0], bHit[1], -0.515, 0.28, 0.03, 0.28, C_SHOGUN_RED, MAT_SMOOTH, HP);
-      Q(C, bHit[0], bHit[1], -0.522, 0.17, 0.025, 0.17, C_OBSIDIAN_L, MAT_SMOOTH, HP);
+      this.hatQ(C, fHitX, fHitY, 0.515, 0.30, 0.03, 0.30, C_SHOGUN_RED, MAT_SMOOTH, HP);
+      this.hatQ(C, fHitX, fHitY, 0.522, 0.18, 0.025, 0.18, C_OBSIDIAN_L, MAT_SMOOTH, HP);
+      this.hatQ(C, bHitX, bHitY, -0.515, 0.28, 0.03, 0.28, C_SHOGUN_RED, MAT_SMOOTH, HP);
+      this.hatQ(C, bHitX, bHitY, -0.522, 0.17, 0.025, 0.17, C_OBSIDIAN_L, MAT_SMOOTH, HP);
       // Front blade stub + gold crossguard + leather grip + 3 dark grip rings + gold pommel
-      const f0 = pt(0.50), f1 = pt(0.84);
-      seg(C, f0[0], f0[1], f0[2], f1[0], f1[1], f1[2], 0.18, C_STEEL_L, MAT_SMOOTH, 0.07);
-      const cg = pt(0.86);
-      P(cg[0], cg[1], cg[2], 0.92, 0.13, 0.11, C_GOLD, MAT_SMOOTH, rx, 0, ry);
-      for (const s of [-1, 1]) {
-        Q(E, cg[0] + s * 0.46 * sideX, cg[1], cg[2] + s * 0.46 * sideZ, 0.17, 0.17, 0.17, C_GOLD_L);
+      this.hatSeg(C, 0.06 + 0.50 * ux, -1.42 + 0.50 * uy, 0.50 * uz, 0.06 + 0.84 * ux, -1.42 + 0.84 * uy, 0.84 * uz, 0.18, C_STEEL_L, MAT_SMOOTH, 0.07);
+      const cgX = 0.06 + 0.86 * ux, cgY = -1.42 + 0.86 * uy, cgZ = 0.86 * uz;
+      this.hatP(cgX, cgY, cgZ, 0.92, 0.13, 0.11, C_GOLD, MAT_SMOOTH, rx, 0, ry);
+      for (let s = -1; s <= 1; s += 2) {
+        this.hatQ(E, cgX + s * 0.46 * sideX, cgY, cgZ + s * 0.46 * sideZ, 0.17, 0.17, 0.17, C_GOLD_L);
       }
-      Q(E, cg[0], cg[1], cg[2], 0.14, 0.16, 0.15, C_SHOGUN_BRIGHT);
-      const g0 = pt(0.90), g1 = pt(1.38);
-      seg(C, g0[0], g0[1], g0[2], g1[0], g1[1], g1[2], 0.11, C_LEATHER_D);
-      for (const rs of [1.02, 1.14, 1.26]) {
-        const rp = pt(rs);
-        Q(T, rp[0], rp[1], rp[2], 0.13, 0.45, 0.13, C_OBSIDIAN_L, MAT_SMOOTH, HP + rx, 0, ry);
+      this.hatQ(E, cgX, cgY, cgZ, 0.14, 0.16, 0.15, C_SHOGUN_BRIGHT);
+      this.hatSeg(C, 0.06 + 0.90 * ux, -1.42 + 0.90 * uy, 0.90 * uz, 0.06 + 1.38 * ux, -1.42 + 1.38 * uy, 1.38 * uz, 0.11, C_LEATHER_D);
+      for (let ri = 0; ri < 3; ri++) {
+        const rs = 1.02 + ri * 0.12;
+        this.hatQ(T, 0.06 + rs * ux, -1.42 + rs * uy, rs * uz, 0.13, 0.45, 0.13, C_OBSIDIAN_L, MAT_SMOOTH, HP + rx, 0, ry);
       }
-      const pom = pt(1.44);
-      Q(E, pom[0], pom[1], pom[2], 0.22, 0.22, 0.22, C_GOLD_L);
-      Q(T, pom[0], pom[1], pom[2], 0.22, 0.40, 0.22, C_GOLD, MAT_SMOOTH, HP + rx, 0, ry);
+      const pomX = 0.06 + 1.44 * ux, pomY = -1.42 + 1.44 * uy, pomZ = 1.44 * uz;
+      this.hatQ(E, pomX, pomY, pomZ, 0.22, 0.22, 0.22, C_GOLD_L);
+      this.hatQ(T, pomX, pomY, pomZ, 0.22, 0.40, 0.22, C_GOLD, MAT_SMOOTH, HP + rx, 0, ry);
       // Back protruding steel blade + tapered platinum cone tip
-      const b0 = pt(-0.50), b1 = pt(-1.12), b2 = pt(-1.42);
-      seg(C, b0[0], b0[1], b0[2], b1[0], b1[1], b1[2], 0.18, C_STEEL_L, MAT_SMOOTH, 0.07);
-      seg(K, b1[0], b1[1], b1[2], b2[0], b2[1], b2[2], 0.18, C_PLATINUM_L, MAT_SMOOTH, 0.07);
+      this.hatSeg(C, 0.06 - 0.50 * ux, -1.42 - 0.50 * uy, -0.50 * uz, 0.06 - 1.12 * ux, -1.42 - 1.12 * uy, -1.12 * uz, 0.18, C_STEEL_L, MAT_SMOOTH, 0.07);
+      this.hatSeg(K, 0.06 - 1.12 * ux, -1.42 - 1.12 * uy, -1.12 * uz, 0.06 - 1.42 * ux, -1.42 - 1.42 * uy, -1.42 * uz, 0.18, C_PLATINUM_L, MAT_SMOOTH, 0.07);
     } else if (hatId === 28) {
       // G. Glasses: matte-black angular shades at z = 0.63, silver bridge & "G" temple accents,
       // and continuous 360-deg wraparound temple arms strictly outside head r = 0.59 (top <= 0.24 <= 0.26).
-      P(0, 0.21, 0.63, 0.88, 0.06, 0.06, C_OBSIDIAN_L);
-      P(0, 0.12, 0.64, 0.12, 0.045, 0.05, C_SILVER);
-      for (const s of [-1, 1]) {
+      this.hatP(0, 0.21, 0.63, 0.88, 0.06, 0.06, C_OBSIDIAN_L);
+      this.hatP(0, 0.12, 0.64, 0.12, 0.045, 0.05, C_SILVER);
+      for (let s = -1; s <= 1; s += 2) {
         // Non-coplanar outer frame + dark angular lens + subtle upper-corner glare
-        P(s * 0.25, 0.10, 0.62, 0.42, 0.29, 0.05, C_OBSIDIAN_L);
-        P(s * 0.25, 0.10, 0.63, 0.36, 0.23, 0.06, C_OBSIDIAN);
-        P(s * 0.25 + 0.10, 0.16, 0.664, 0.09, 0.03, 0.012, C_STEEL_L);
+        this.hatP(s * 0.25, 0.10, 0.62, 0.42, 0.29, 0.05, C_OBSIDIAN_L);
+        this.hatP(s * 0.25, 0.10, 0.63, 0.36, 0.23, 0.06, C_OBSIDIAN);
+        this.hatP(s * 0.25 + 0.10, 0.16, 0.664, 0.09, 0.03, 0.012, C_STEEL_L);
         // Continuous 360-deg temple arm strictly outside r = 0.59
-        seg(C, s * 0.44, 0.15, 0.63, s * 0.64, 0.14, 0.46, 0.08, C_OBSIDIAN_L);
-        Q(E, s * 0.64, 0.14, 0.46, 0.09, 0.09, 0.09, C_OBSIDIAN_L);
-        seg(C, s * 0.64, 0.14, 0.46, s * 0.64, 0.12, -0.34, 0.08, C_OBSIDIAN_L);
-        Q(E, s * 0.64, 0.12, -0.34, 0.08, 0.08, 0.08, C_OBSIDIAN_L);
-        seg(C, s * 0.64, 0.12, -0.34, s * 0.60, -0.06, -0.44, 0.075, C_OBSIDIAN);
-        Q(E, s * 0.60, -0.06, -0.44, 0.075, 0.075, 0.075, C_OBSIDIAN);
+        this.hatSeg(C, s * 0.44, 0.15, 0.63, s * 0.64, 0.14, 0.46, 0.08, C_OBSIDIAN_L);
+        this.hatQ(E, s * 0.64, 0.14, 0.46, 0.09, 0.09, 0.09, C_OBSIDIAN_L);
+        this.hatSeg(C, s * 0.64, 0.14, 0.46, s * 0.64, 0.12, -0.34, 0.08, C_OBSIDIAN_L);
+        this.hatQ(E, s * 0.64, 0.12, -0.34, 0.08, 0.08, 0.08, C_OBSIDIAN_L);
+        this.hatSeg(C, s * 0.64, 0.12, -0.34, s * 0.60, -0.06, -0.44, 0.075, C_OBSIDIAN);
+        this.hatQ(E, s * 0.60, -0.06, -0.44, 0.075, 0.075, 0.075, C_OBSIDIAN);
         // Silver "G" accent emblem on outer temple near hinge
-        P(s * 0.675, 0.135, 0.28, 0.025, 0.075, 0.11, C_SILVER);
-        P(s * 0.682, 0.135, 0.28, 0.018, 0.032, 0.055, C_OBSIDIAN_L);
-        P(s * 0.686, 0.130, 0.255, 0.016, 0.020, 0.045, C_SILVER);
+        this.hatP(s * 0.675, 0.135, 0.28, 0.025, 0.075, 0.11, C_SILVER);
+        this.hatP(s * 0.682, 0.135, 0.28, 0.018, 0.032, 0.055, C_OBSIDIAN_L);
+        this.hatP(s * 0.686, 0.130, 0.255, 0.016, 0.020, 0.045, C_SILVER);
       }
     } else if (hatId === 29) {
       // Realistic Sculpted Ears: anatomically layered 3D ears dynamically tinted from headRGB (with hit-flash).
       const skinBase: RGB = headRGB;
-      const skinShade: RGB = [headRGB[0] * 0.72, headRGB[1] * 0.70, headRGB[2] * 0.70];
-      const skinDeep: RGB = [headRGB[0] * 0.52, headRGB[1] * 0.50, headRGB[2] * 0.50];
-      const skinHi: RGB = [
-        Math.min(1, headRGB[0] * 1.06),
-        Math.min(1, headRGB[1] * 1.06),
-        Math.min(1, headRGB[2] * 1.06),
-      ];
-      for (const s of [-1, 1]) {
+      const skinShade = this.earShadeScratch;
+      skinShade[0] = headRGB[0] * 0.72; skinShade[1] = headRGB[1] * 0.70; skinShade[2] = headRGB[2] * 0.70;
+      const skinDeep = this.earDeepScratch;
+      skinDeep[0] = headRGB[0] * 0.52; skinDeep[1] = headRGB[1] * 0.50; skinDeep[2] = headRGB[2] * 0.50;
+      const skinHi = this.earHiScratch;
+      skinHi[0] = Math.min(1, headRGB[0] * 1.06);
+      skinHi[1] = Math.min(1, headRGB[1] * 1.06);
+      skinHi[2] = Math.min(1, headRGB[2] * 1.06);
+      for (let s = -1; s <= 1; s += 2) {
         // Base ear shell
-        Q(E, s * 0.61, 0.04, -0.02, 0.16, 0.40, 0.26, skinBase, MAT_SMOOTH, 0, s * -0.10, s * -0.22);
+        this.hatQ(E, s * 0.61, 0.04, -0.02, 0.16, 0.40, 0.26, skinBase, MAT_SMOOTH, 0, s * -0.10, s * -0.22);
         // 4 curved helix rim segments + joint spheres in skinHi
-        Q(E, s * 0.60, 0.14, 0.08, 0.065, 0.065, 0.065, skinHi);
-        seg(C, s * 0.60, 0.14, 0.08, s * 0.64, 0.23, 0.01, 0.065, skinHi);
-        Q(E, s * 0.64, 0.23, 0.01, 0.068, 0.068, 0.068, skinHi);
-        seg(C, s * 0.64, 0.23, 0.01, s * 0.67, 0.19, -0.09, 0.065, skinHi);
-        Q(E, s * 0.67, 0.19, -0.09, 0.068, 0.068, 0.068, skinHi);
-        seg(C, s * 0.67, 0.19, -0.09, s * 0.67, 0.05, -0.13, 0.065, skinHi);
-        Q(E, s * 0.67, 0.05, -0.13, 0.068, 0.068, 0.068, skinHi);
-        seg(C, s * 0.67, 0.05, -0.13, s * 0.63, -0.11, -0.07, 0.065, skinHi);
-        Q(E, s * 0.63, -0.11, -0.07, 0.065, 0.065, 0.065, skinHi);
+        this.hatQ(E, s * 0.60, 0.14, 0.08, 0.065, 0.065, 0.065, skinHi);
+        this.hatSeg(C, s * 0.60, 0.14, 0.08, s * 0.64, 0.23, 0.01, 0.065, skinHi);
+        this.hatQ(E, s * 0.64, 0.23, 0.01, 0.068, 0.068, 0.068, skinHi);
+        this.hatSeg(C, s * 0.64, 0.23, 0.01, s * 0.67, 0.19, -0.09, 0.065, skinHi);
+        this.hatQ(E, s * 0.67, 0.19, -0.09, 0.068, 0.068, 0.068, skinHi);
+        this.hatSeg(C, s * 0.67, 0.19, -0.09, s * 0.67, 0.05, -0.13, 0.065, skinHi);
+        this.hatQ(E, s * 0.67, 0.05, -0.13, 0.068, 0.068, 0.068, skinHi);
+        this.hatSeg(C, s * 0.67, 0.05, -0.13, s * 0.63, -0.11, -0.07, 0.065, skinHi);
+        this.hatQ(E, s * 0.63, -0.11, -0.07, 0.065, 0.065, 0.065, skinHi);
         // Shaded concha bowl + clearly visible auditory canal
-        Q(E, s * 0.64, 0.04, 0.01, 0.10, 0.24, 0.16, skinShade);
-        Q(E, s * 0.675, 0.00, 0.03, 0.045, 0.11, 0.09, skinDeep);
+        this.hatQ(E, s * 0.64, 0.04, 0.01, 0.10, 0.24, 0.16, skinShade);
+        this.hatQ(E, s * 0.675, 0.00, 0.03, 0.045, 0.11, 0.09, skinDeep);
         // Antihelix ridge, tragus bump, and smoothly blended earlobe
-        Q(E, s * 0.66, 0.07, -0.05, 0.08, 0.18, 0.09, skinBase);
-        Q(E, s * 0.61, 0.00, 0.08, 0.08, 0.09, 0.07, skinHi);
-        Q(E, s * 0.605, -0.13, -0.01, 0.11, 0.14, 0.14, skinBase);
+        this.hatQ(E, s * 0.66, 0.07, -0.05, 0.08, 0.18, 0.09, skinBase);
+        this.hatQ(E, s * 0.61, 0.00, 0.08, 0.08, 0.09, 0.07, skinHi);
+        this.hatQ(E, s * 0.605, -0.13, -0.01, 0.11, 0.14, 0.14, skinBase);
       }
     }
   }
@@ -1290,8 +1674,8 @@ export class RenderBatches {
     const cellW = decalW / 16;
     const cellH = decalH / 16;
     const frontZ = 0.525;
-    const wx = (lx: number, lz: number) => px + (lx * cy + lz * siny) * sxz;
-    const wz = (lx: number, lz: number) => pz + (-lx * siny + lz * cy) * sxz;
+    const fzSin = frontZ * siny;
+    const fzCos = frontZ * cy;
 
     for (let row = 0; row < 16; row++) {
       let col = 0;
@@ -1307,7 +1691,7 @@ export class RenderBatches {
         const rgb = getBrickRGB(val - 1);
         this.pushBrick(
           true,
-          wx(lx, frontZ), ly, wz(lx, frontZ),
+          px + (lx * cy + fzSin) * sxz, ly, pz + (-lx * siny + fzCos) * sxz,
           0, yaw, 0,
           (runLen * cellW + 0.004) * sxz, (cellH + 0.004) * sy, 0.03 * sxz,
           rgb[0], rgb[1], rgb[2], 1.0,
@@ -1330,8 +1714,14 @@ export class RenderBatches {
       dist[i] = dx * dx + dy * dy + dz * dz;
       order[i] = i;
     }
-    // In-place insertion / quicksort hybrid on index array (descending = farthest first)
-    const sortRange = (lo: number, hi: number): void => {
+
+    // Iterative insertion / quicksort hybrid on index array (descending = farthest first).
+    // Always pushes larger partition first -> max stack depth <= 2 * ceil(log2(count)) <= 28.
+    const stack = this.sortStack;
+    let sp = 0;
+    let lo = 0;
+    let hi = count - 1;
+    while (true) {
       if (hi - lo <= 16) {
         for (let i = lo + 1; i <= hi; i++) {
           const idx = order[i];
@@ -1343,7 +1733,10 @@ export class RenderBatches {
           }
           order[j + 1] = idx;
         }
-        return;
+        if (sp === 0) break;
+        hi = stack[--sp];
+        lo = stack[--sp];
+        continue;
       }
       const pivot = dist[order[(lo + hi) >> 1]];
       let i = lo;
@@ -1359,20 +1752,506 @@ export class RenderBatches {
           j--;
         }
       }
-      if (lo < j) sortRange(lo, j);
-      if (i < hi) sortRange(i, hi);
-    };
-    sortRange(0, count - 1);
+      const leftSize = j - lo;
+      const rightSize = hi - i;
+      if (leftSize > rightSize) {
+        if (lo < j) {
+          stack[sp++] = lo;
+          stack[sp++] = j;
+        }
+        if (i < hi) {
+          lo = i;
+        } else if (sp > 0) {
+          hi = stack[--sp];
+          lo = stack[--sp];
+        } else {
+          break;
+        }
+      } else {
+        if (i < hi) {
+          stack[sp++] = i;
+          stack[sp++] = hi;
+        }
+        if (lo < j) {
+          hi = j;
+        } else if (sp > 0) {
+          hi = stack[--sp];
+          lo = stack[--sp];
+        } else {
+          break;
+        }
+      }
+    }
 
     const scratch = this.sortScratch;
     for (let i = 0; i < count; i++) {
-      const src = order[i] * INSTANCE_FLOATS;
-      const dst = i * INSTANCE_FLOATS;
+      const srcOff = order[i] * INSTANCE_FLOATS;
+      const dstOff = i * INSTANCE_FLOATS;
       for (let k = 0; k < INSTANCE_FLOATS; k++) {
-        scratch[dst + k] = buf[src + k];
+        scratch[dstOff + k] = buf[srcOff + k];
       }
     }
-    buf.set(scratch.subarray(0, count * INSTANCE_FLOATS), 0);
+    const totalFloats = count * INSTANCE_FLOATS;
+    for (let i = 0; i < totalFloats; i++) {
+      buf[i] = scratch[i];
+    }
+  }
+
+  private rebuildStaticCache(world: WorldState): void {
+    const n = world.brickCount;
+    const bActive = world.bActive;
+    const bFlags = world.bFlags;
+    const bPosX = world.bPosX;
+    const bPosY = world.bPosY;
+    const bPosZ = world.bPosZ;
+    const bHalfX = world.bHalfX;
+    const bHalfY = world.bHalfY;
+    const bHalfZ = world.bHalfZ;
+    const bRotY = world.bRotY;
+    const bQuat = world.bQuat;
+    const bAlpha = world.bAlpha;
+    const bColR = world.bColR;
+    const bColG = world.bColG;
+    const bColB = world.bColB;
+    const bMat = world.bMat;
+    const bShape = world.bShape;
+
+    this.dynamicBrickCount = 0;
+    const chunkMap = new Map<number, number>();
+    const chunks: StaticChunk[] = [];
+    const totalCounts = this.cacheTotalCounts;
+    totalCounts.fill(0);
+    let totalNeonOpaque = 0;
+    let totalNeonTransp = 0;
+
+    // Temporary flat arrays for Pass 1 -> Pass 2 (allocated only on static cache rebuild)
+    let staticCount = 0;
+    const staticIdxArr = new Int32Array(n);
+    const staticChunkArr = new Int32Array(n);
+    const staticKindArr = new Uint8Array(n);
+
+    for (let i = 0; i < n; i++) {
+      if (!bActive[i]) continue;
+      if ((bFlags[i] & STATIC_EXCL_FLAGS) !== 0) {
+        if (this.dynamicBrickCount >= this.dynamicBrickIds.length) {
+          const next = new Int32Array(Math.max(64, this.dynamicBrickIds.length * 2));
+          next.set(this.dynamicBrickIds);
+          this.dynamicBrickIds = next;
+        }
+        this.dynamicBrickIds[this.dynamicBrickCount++] = i;
+        continue;
+      }
+
+      const cxKey = Math.floor(bPosX[i] * CHUNK_INV);
+      const czKey = Math.floor(bPosZ[i] * CHUNK_INV);
+      const mapKey = (cxKey + 32768) * 65536 + (czKey + 32768);
+      let chunkId = chunkMap.get(mapKey);
+      let chunk: StaticChunk;
+      if (chunkId === undefined) {
+        chunkId = chunks.length;
+        chunkMap.set(mapKey, chunkId);
+        chunk = {
+          cx: 0, cy: 0, cz: 0, hx: 0, hy: 0, hz: 0,
+          ocx: 0, ocy: 0, ocz: 0, ohx: 0, ohy: 0, ohz: 0,
+          totalCount: 0, opaqueCount: 0, transpCount: 0,
+          counts: new Int32Array(SB_COUNT),
+          views: new Array<Float32Array | null>(SB_COUNT).fill(null),
+          bounds: new Array<Float32Array | null>(SB_COUNT).fill(null),
+          neonOpaqueCount: 0, neonOpaqueData: null,
+          neonTranspCount: 0, neonTranspData: null,
+        };
+        chunks.push(chunk);
+      } else {
+        chunk = chunks[chunkId];
+      }
+
+      const opaque = bAlpha[i] >= 0.99;
+      const shape = bShape[i];
+      let kind: number;
+      if (shape === SHAPE_SPHERE) kind = opaque ? SB_SO : SB_ST;
+      else if (shape === SHAPE_CYLINDER) kind = opaque ? SB_CO : SB_CT;
+      else if (shape === SHAPE_CORNER_WEDGE) kind = opaque ? SB_CWO : SB_CWT;
+      else if (shape === SHAPE_WEDGE) kind = opaque ? SB_WO : SB_WT;
+      else kind = opaque ? SB_BO : SB_BT;
+
+      chunk.totalCount++;
+      if (opaque) chunk.opaqueCount++;
+      else chunk.transpCount++;
+      chunk.counts[kind]++;
+      totalCounts[kind]++;
+
+      if (bMat[i] === MAT_NEON) {
+        if (opaque) { chunk.neonOpaqueCount++; totalNeonOpaque++; }
+        else { chunk.neonTranspCount++; totalNeonTransp++; }
+      }
+
+      staticIdxArr[staticCount] = i;
+      staticChunkArr[staticCount] = chunkId;
+      staticKindArr[staticCount] = kind;
+      staticCount++;
+    }
+
+    // Lazy-allocate contiguous backing buffers sized to actual static brick counts
+    for (let k = 0; k < SB_COUNT; k++) {
+      const cnt = totalCounts[k];
+      const needFloats = cnt * INSTANCE_FLOATS;
+      const needBounds = cnt * 6;
+      if (cnt === 0) {
+        this.cacheFullViews[k] = null;
+        continue;
+      }
+      if (!this.cacheBufs[k] || this.cacheBufs[k]!.length < needFloats) {
+        this.cacheBufs[k] = new Float32Array(needFloats);
+      }
+      this.cacheFullViews[k] = this.cacheBufs[k]!.subarray(0, needFloats);
+      if (!this.cacheBoundsBufs[k] || this.cacheBoundsBufs[k]!.length < needBounds) {
+        this.cacheBoundsBufs[k] = new Float32Array(needBounds);
+      }
+    }
+
+    if (totalNeonOpaque > 0 && (!this.cacheNeonOpaqueBuf || this.cacheNeonOpaqueBuf.length < totalNeonOpaque * 8)) {
+      this.cacheNeonOpaqueBuf = new Float32Array(totalNeonOpaque * 8);
+    }
+    if (totalNeonTransp > 0 && (!this.cacheNeonTranspBuf || this.cacheNeonTranspBuf.length < totalNeonTransp * 8)) {
+      this.cacheNeonTranspBuf = new Float32Array(totalNeonTransp * 8);
+    }
+    this.cacheNeonOpaqueCount = totalNeonOpaque;
+    this.cacheNeonTranspCount = totalNeonTransp;
+
+    // Assign pre-sliced per-chunk views once (zero .subarray() in hot frame loop)
+    const numChunks = chunks.length;
+    const cursors = new Int32Array(numChunks * SB_COUNT);
+    const neonOpCursors = new Int32Array(numChunks);
+    const neonTrCursors = new Int32Array(numChunks);
+    const runningOff = new Int32Array(SB_COUNT);
+    let runNeonOp = 0;
+    let runNeonTr = 0;
+
+    // Per-chunk min/max bounds accumulators
+    const minX = new Float64Array(numChunks); const maxX = new Float64Array(numChunks);
+    const minY = new Float64Array(numChunks); const maxY = new Float64Array(numChunks);
+    const minZ = new Float64Array(numChunks); const maxZ = new Float64Array(numChunks);
+    const ominX = new Float64Array(numChunks); const omaxX = new Float64Array(numChunks);
+    const ominY = new Float64Array(numChunks); const omaxY = new Float64Array(numChunks);
+    const ominZ = new Float64Array(numChunks); const omaxZ = new Float64Array(numChunks);
+
+    for (let c = 0; c < numChunks; c++) {
+      const ch = chunks[c];
+      minX[c] = Infinity; minY[c] = Infinity; minZ[c] = Infinity;
+      maxX[c] = -Infinity; maxY[c] = -Infinity; maxZ[c] = -Infinity;
+      ominX[c] = Infinity; ominY[c] = Infinity; ominZ[c] = Infinity;
+      omaxX[c] = -Infinity; omaxY[c] = -Infinity; omaxZ[c] = -Infinity;
+      const baseCursor = c * SB_COUNT;
+      for (let k = 0; k < SB_COUNT; k++) {
+        const cnt = ch.counts[k];
+        if (cnt > 0) {
+          const start = runningOff[k];
+          cursors[baseCursor + k] = start;
+          ch.views[k] = this.cacheBufs[k]!.subarray(start * INSTANCE_FLOATS, (start + cnt) * INSTANCE_FLOATS);
+          ch.bounds[k] = this.cacheBoundsBufs[k]!.subarray(start * 6, (start + cnt) * 6);
+          runningOff[k] = start + cnt;
+        }
+      }
+      if (ch.neonOpaqueCount > 0) {
+        neonOpCursors[c] = runNeonOp;
+        ch.neonOpaqueData = this.cacheNeonOpaqueBuf!.subarray(runNeonOp * 8, (runNeonOp + ch.neonOpaqueCount) * 8);
+        runNeonOp += ch.neonOpaqueCount;
+      }
+      if (ch.neonTranspCount > 0) {
+        neonTrCursors[c] = runNeonTr;
+        ch.neonTranspData = this.cacheNeonTranspBuf!.subarray(runNeonTr * 8, (runNeonTr + ch.neonTranspCount) * 8);
+        runNeonTr += ch.neonTranspCount;
+      }
+    }
+
+    // Pass 2: Precompute exact 24-float records, conservative bounds (+0.25), and neon records
+    for (let s = 0; s < staticCount; s++) {
+      const i = staticIdxArr[s];
+      const c = staticChunkArr[s];
+      const kind = staticKindArr[s];
+      const posIdx = cursors[c * SB_COUNT + kind]++;
+      const buf = this.cacheBufs[kind]!;
+      const bnd = this.cacheBoundsBufs[kind]!;
+
+      const cx = bPosX[i], cy = bPosY[i], cz = bPosZ[i];
+      const hx = bHalfX[i], hy = bHalfY[i], hz = bHalfZ[i];
+      const rot = bRotY[i] & 3;
+      const whx = (rot & 1) ? hz : hx;
+      const whz = (rot & 1) ? hx : hz;
+      const qo = i * 4;
+      const qx = bQuat[qo], qy = bQuat[qo + 1], qz = bQuat[qo + 2];
+      const qw = (qx === 0 && qy === 0 && qz === 0 && bQuat[qo + 3] === 0) ? 1 : bQuat[qo + 3];
+      const aqY = qy < 0 ? -qy : qy;
+      const is90Y = aqY <= 1e-4 || Math.abs(aqY - Math.SQRT1_2) <= 1e-3 || Math.abs(aqY - 1) <= 1e-3;
+      const hasQuat = Math.abs(qx) > 1e-4 || Math.abs(qz) > 1e-4 || (!is90Y && aqY > 1e-4);
+
+      let ex: number, ey: number, ez: number;
+      if (hasQuat) {
+        const rad = Math.hypot(hx, hy, hz) + 0.25;
+        ex = rad; ey = rad; ez = rad;
+      } else {
+        ex = whx + 0.25; ey = hy + 0.25; ez = whz + 0.25;
+      }
+
+      const bo = posIdx * 6;
+      bnd[bo] = cx; bnd[bo + 1] = cy; bnd[bo + 2] = cz;
+      bnd[bo + 3] = ex; bnd[bo + 4] = ey; bnd[bo + 5] = ez;
+
+      if (cx - ex < minX[c]) minX[c] = cx - ex;
+      if (cx + ex > maxX[c]) maxX[c] = cx + ex;
+      if (cy - ey < minY[c]) minY[c] = cy - ey;
+      if (cy + ey > maxY[c]) maxY[c] = cy + ey;
+      if (cz - ez < minZ[c]) minZ[c] = cz - ez;
+      if (cz + ez > maxZ[c]) maxZ[c] = cz + ez;
+
+      const a = bAlpha[i];
+      const opaque = a >= 0.99;
+      if (opaque) {
+        if (cx - ex < ominX[c]) ominX[c] = cx - ex;
+        if (cx + ex > omaxX[c]) omaxX[c] = cx + ex;
+        if (cy - ey < ominY[c]) ominY[c] = cy - ey;
+        if (cy + ey > omaxY[c]) omaxY[c] = cy + ey;
+        if (cz - ez < ominZ[c]) ominZ[c] = cz - ez;
+        if (cz + ez > omaxZ[c]) omaxZ[c] = cz + ez;
+      }
+
+      const o = posIdx * INSTANCE_FLOATS;
+      const sx = hx * 2, sy = hy * 2, sz = hz * 2;
+      const r = bColR[i], g = bColG[i], b = bColB[i];
+      const mat = bMat[i];
+      const shape = bShape[i];
+
+      let outAlpha = a;
+      if (shape === SHAPE_SPHERE) {
+        if (hasQuat) {
+          mat4FromPosQuatScale(buf, o, cx, cy, cz, qx, qy, qz, qw, sx, sy, sz);
+          outAlpha = 1.0; // pushPropQuat semantics
+        } else {
+          writeRotYMat4(buf, o, cx, cy, cz, 0, sx, sy, sz);
+          outAlpha = a; // pushSphere semantics
+        }
+      } else if (shape === SHAPE_CYLINDER || shape === SHAPE_CORNER_WEDGE) {
+        if (hasQuat) {
+          mat4FromPosQuatScale(buf, o, cx, cy, cz, qx, qy, qz, qw, sx, sy, sz);
+        } else {
+          writeRotYMat4(buf, o, cx, cy, cz, rot, sx, sy, sz);
+        }
+        outAlpha = 1.0; // pushProp / pushPropQuat semantics
+      } else if (hasQuat) {
+        mat4FromPosQuatScale(buf, o, cx, cy, cz, qx, qy, qz, qw, sx, sy, sz);
+      } else {
+        writeRotYMat4(buf, o, cx, cy, cz, rot, sx, sy, sz);
+      }
+
+      buf[o + 16] = r; buf[o + 17] = g; buf[o + 18] = b; buf[o + 19] = outAlpha;
+      buf[o + 20] = mat; buf[o + 21] = sx; buf[o + 22] = sy; buf[o + 23] = sz;
+
+      if (mat === MAT_NEON) {
+        const maxH = hx > hy ? (hx > hz ? hx : hz) : (hy > hz ? hy : hz);
+        const radius = Math.min(36, Math.max(10, maxH * 3.5 + 10));
+        const intensity = Math.min(1.4, 0.72 + maxH * 0.08);
+        if (opaque) {
+          const no = (neonOpCursors[c]++) * 8;
+          const nb = this.cacheNeonOpaqueBuf!;
+          nb[no] = cx; nb[no + 1] = cy; nb[no + 2] = cz; nb[no + 3] = radius;
+          nb[no + 4] = r; nb[no + 5] = g; nb[no + 6] = b; nb[no + 7] = intensity;
+        } else {
+          const no = (neonTrCursors[c]++) * 8;
+          const nb = this.cacheNeonTranspBuf!;
+          nb[no] = cx; nb[no + 1] = cy; nb[no + 2] = cz; nb[no + 3] = radius;
+          nb[no + 4] = r; nb[no + 5] = g; nb[no + 6] = b; nb[no + 7] = intensity;
+        }
+      }
+    }
+
+    for (let c = 0; c < numChunks; c++) {
+      const ch = chunks[c];
+      ch.cx = (minX[c] + maxX[c]) * 0.5;
+      ch.cy = (minY[c] + maxY[c]) * 0.5;
+      ch.cz = (minZ[c] + maxZ[c]) * 0.5;
+      ch.hx = (maxX[c] - minX[c]) * 0.5;
+      ch.hy = (maxY[c] - minY[c]) * 0.5;
+      ch.hz = (maxZ[c] - minZ[c]) * 0.5;
+      if (ch.opaqueCount > 0) {
+        ch.ocx = (ominX[c] + omaxX[c]) * 0.5;
+        ch.ocy = (ominY[c] + omaxY[c]) * 0.5;
+        ch.ocz = (ominZ[c] + omaxZ[c]) * 0.5;
+        ch.ohx = (omaxX[c] - ominX[c]) * 0.5;
+        ch.ohy = (omaxY[c] - ominY[c]) * 0.5;
+        ch.ohz = (omaxZ[c] - ominZ[c]) * 0.5;
+      }
+    }
+
+    this.staticChunks = chunks;
+    this.cachedWorld = world;
+    this.cachedStaticVersion = world.renderStaticVersion;
+    this.cachedBrickCount = n;
+    this.staticCachePopulated = false;
+    this.lastTranspBrickSortedPure = false;
+    this.lastTranspWedgeSortedPure = false;
+  }
+
+  private emitSingleBrickLinear(
+    world: WorldState,
+    i: number,
+    doCull: boolean,
+    hasShadowFrustum: boolean,
+    quakeX: number,
+    quakeZ: number,
+    lightRefX: number,
+    lightRefY: number,
+    lightRefZ: number
+  ): void {
+    const cx = world.bPosX[i] + quakeX;
+    const cy = world.bPosY[i];
+    const cz = world.bPosZ[i] + quakeZ;
+    const hx = world.bHalfX[i];
+    const hy = world.bHalfY[i];
+    const hz = world.bHalfZ[i];
+    const rot = world.bRotY[i] & 3;
+    const whx = (rot & 1) ? hz : hx;
+    const whz = (rot & 1) ? hx : hz;
+    const flags = world.bFlags[i];
+    const isDyn = (flags & BF_DYNAMIC) !== 0;
+    const qo = i * 4;
+    const qx = world.bQuat[qo];
+    const qy = world.bQuat[qo + 1];
+    const qz = world.bQuat[qo + 2];
+    const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
+    const aqY = qy < 0 ? -qy : qy;
+    const is90Y = aqY <= 1e-4 || Math.abs(aqY - Math.SQRT1_2) <= 1e-3 || Math.abs(aqY - 1) <= 1e-3;
+    const hasQuat = isDyn || Math.abs(qx) > 1e-4 || Math.abs(qz) > 1e-4 || (!is90Y && aqY > 1e-4);
+    const a = world.bAlpha[i];
+
+    if (doCull) {
+      let ex: number, ey: number, ez: number;
+      if (hasQuat) {
+        const rad = Math.hypot(hx, hy, hz) + 0.25;
+        ex = rad; ey = rad; ez = rad;
+      } else {
+        ex = whx + 0.25; ey = hy + 0.25; ez = whz + 0.25;
+      }
+      if (!this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, this.frustumPlanes)) {
+        const castsVisibleShadow = a >= 0.99 && hasShadowFrustum && this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, this.shadowFrustumPlanes);
+        if (!castsVisibleShadow) {
+          this.lastCulledCount++;
+          return;
+        }
+      }
+    }
+
+    let r = world.bColR[i];
+    let g = world.bColG[i];
+    let b = world.bColB[i];
+    let mat = world.bMat[i];
+
+    if ((flags & (BF_VANISHING | BF_SPLEEF)) && world.bTimer[i] > 0) {
+      const blink = Math.sin(world.simTime * 38) > 0 ? 1 : 0;
+      r = blink ? 1.0 : 0.98;
+      g = blink ? 0.96 : 0.22;
+      b = blink ? 0.96 : 0.18;
+      mat = MAT_NEON;
+    } else if (flags & BF_BURNING) {
+      const flicker = 0.5 + 0.5 * Math.sin(world.simTime * 18 + i * 1.7);
+      r = 1.0;
+      g = 0.22 + flicker * 0.35;
+      b = 0.04;
+      mat = MAT_NEON;
+    }
+
+    if (mat === MAT_NEON) {
+      const maxH = hx > hy ? (hx > hz ? hx : hz) : (hy > hz ? hy : hz);
+      const radius = Math.min(36, Math.max(10, maxH * 3.5 + 10));
+      const intensity = Math.min(1.4, 0.72 + maxH * 0.08);
+      this.registerPointLight(cx, cy, cz, radius, r, g, b, intensity, lightRefX, lightRefY, lightRefZ);
+    }
+
+    const shape = world.bShape[i];
+    if (shape === SHAPE_SPHERE) {
+      if (hasQuat) {
+        this.pushPropQuat(PROP_SPHERE, cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, mat);
+      } else {
+        this.pushSphere(cx, cy, cz, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
+      }
+    } else if (shape === SHAPE_CYLINDER) {
+      if (hasQuat) {
+        this.pushPropQuat(PROP_CYL, cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, mat);
+      } else {
+        this.pushPropRot90(PROP_CYL, cx, cy, cz, rot, hx * 2, hy * 2, hz * 2, r, g, b, mat);
+      }
+    } else if (shape === SHAPE_CORNER_WEDGE) {
+      if (hasQuat) {
+        this.pushPropQuat(PROP_CORNER_WEDGE, cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, mat);
+      } else {
+        this.pushPropRot90(PROP_CORNER_WEDGE, cx, cy, cz, rot, hx * 2, hy * 2, hz * 2, r, g, b, mat);
+      }
+    } else if (shape === SHAPE_WEDGE) {
+      if (hasQuat) {
+        this.pushWedgeQuat(a >= 0.99, cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
+      } else {
+        this.pushWedgeRot90(a >= 0.99, cx, cy, cz, rot, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
+      }
+    } else if (hasQuat) {
+      this.pushBrickQuat(cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, a, mat, a >= 0.99);
+    } else if (rot !== 0) {
+      this.pushBrickRot90(a >= 0.99, cx, cy, cz, rot, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
+    } else {
+      this.pushBrickAABB(a >= 0.99, cx, cy, cz, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
+    }
+  }
+
+  private cullSubBatch(
+    srcView: Float32Array,
+    srcBounds: Float32Array,
+    count: number,
+    dst: Float32Array,
+    dstCount: number,
+    maxInst: number,
+    isOpaque: boolean,
+    checkCam: boolean,
+    checkShadow: boolean,
+    hasNeon: boolean,
+    lightRefX: number,
+    lightRefY: number,
+    lightRefZ: number
+  ): number {
+    const camP = this.frustumPlanes;
+    const shP = this.shadowFrustumPlanes;
+    let culled = 0;
+    for (let i = 0; i < count; i++) {
+      const bo = i * 6;
+      const cx = srcBounds[bo], cy = srcBounds[bo + 1], cz = srcBounds[bo + 2];
+      const ex = srcBounds[bo + 3], ey = srcBounds[bo + 4], ez = srcBounds[bo + 5];
+      let visible = false;
+      if (checkCam) {
+        visible = this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, camP);
+        if (!visible && isOpaque && checkShadow) {
+          visible = this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, shP);
+        }
+      } else if (checkShadow) {
+        visible = this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, shP);
+      }
+      if (!visible) {
+        culled++;
+        continue;
+      }
+      const so = i * INSTANCE_FLOATS;
+      if (hasNeon && srcView[so + 20] === MAT_NEON) {
+        const sx = srcView[so + 21], sy = srcView[so + 22], sz = srcView[so + 23];
+        const maxH = (sx > sy ? (sx > sz ? sx : sz) : (sy > sz ? sy : sz)) * 0.5;
+        const radius = Math.min(36, Math.max(10, maxH * 3.5 + 10));
+        const intensity = Math.min(1.4, 0.72 + maxH * 0.08);
+        const r = srcView[so + 16], g = srcView[so + 17], b = srcView[so + 18];
+        this.appendVisibleNeon(cx, cy, cz, radius, r, g, b, intensity);
+        this.registerPointLight(cx, cy, cz, radius, r, g, b, intensity, lightRefX, lightRefY, lightRefZ);
+      }
+      if (dstCount < maxInst) {
+        copyOneRecord(dst, dstCount, srcView, so);
+        dstCount++;
+      }
+    }
+    this.lastCulledCount += culled;
+    return dstCount;
   }
 
   public buildFromWorld(
@@ -1408,166 +2287,250 @@ export class RenderBatches {
       }
     }
 
-    const quakeX = world.quakeIntensity > 0 ? Math.sin(world.simTime * 42) * world.quakeIntensity : 0;
-    const quakeZ = world.quakeIntensity > 0 ? Math.cos(world.simTime * 37) * world.quakeIntensity : 0;
+    let staticHit = false;
+    const camSortUnchanged =
+      camX !== undefined && camY !== undefined && camZ !== undefined &&
+      camX === this.lastSortCamX && camY === this.lastSortCamY && camZ === this.lastSortCamZ;
 
-    // 1. Static / Kinematic / Spleef World Bricks (fast AABB matrix + 6-plane camera & shadow frustum culling)
-    for (let i = 0; i < world.brickCount; i++) {
-      if (!world.bActive[i]) continue;
-      const cx = world.bPosX[i] + quakeX;
-      const cy = world.bPosY[i];
-      const cz = world.bPosZ[i] + quakeZ;
-      const hx = world.bHalfX[i];
-      const hy = world.bHalfY[i];
-      const hz = world.bHalfZ[i];
-      const whx = world.brickWorldHalfX(i);
-      const whz = world.brickWorldHalfZ(i);
-      const isDyn = (world.bFlags[i] & BF_DYNAMIC) !== 0;
-      const qo = i * 4;
-      const qx = world.bQuat[qo];
-      const qy = world.bQuat[qo + 1];
-      const qz = world.bQuat[qo + 2];
-      const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
-      const is90Y = Math.abs(qy) <= 1e-4 || Math.abs(Math.abs(qy) - Math.SQRT1_2) <= 1e-3 || Math.abs(Math.abs(qy) - 1) <= 1e-3;
-      const hasQuat = isDyn || Math.abs(qx) > 1e-4 || Math.abs(qz) > 1e-4 || (!is90Y && Math.abs(qy) > 1e-4);
-      const a = world.bAlpha[i];
-      if (doCull) {
-        const ex = (hasQuat ? Math.hypot(hx, hy, hz) : whx) + 0.25;
-        const ey = (hasQuat ? Math.hypot(hx, hy, hz) : hy) + 0.25;
-        const ez = (hasQuat ? Math.hypot(hx, hy, hz) : whz) + 0.25;
-        if (!this.aabbInFrustum(cx, cy, cz, ex, ey, ez, this.frustumPlanes)) {
-          // Preserve off-screen opaque bricks inside the sun shadow frustum so shadows never pop out!
-          const castsVisibleShadow = a >= 0.99 && hasShadowFrustum && this.aabbInFrustum(cx, cy, cz, ex, ey, ez, this.shadowFrustumPlanes);
-          if (!castsVisibleShadow) {
-            this.lastCulledCount++;
-            continue;
+    // 1. Static / Kinematic / Spleef World Bricks
+    if (world.quakeIntensity > 0) {
+      // Earthquake fallback: optimized linear fast-path
+      const quakeX = Math.sin(world.simTime * 42) * world.quakeIntensity;
+      const quakeZ = Math.cos(world.simTime * 37) * world.quakeIntensity;
+      const bActive = world.bActive;
+      const n = world.brickCount;
+      for (let i = 0; i < n; i++) {
+        if (!bActive[i]) continue;
+        this.emitSingleBrickLinear(world, i, doCull, hasShadowFrustum, quakeX, quakeZ, lightRefX, lightRefY, lightRefZ);
+      }
+      this.staticCachePopulated = false;
+      this.lastTranspBrickSortedPure = false;
+      this.lastTranspWedgeSortedPure = false;
+      this.staticBrickOpaqueCount = 0;
+      this.staticWedgeOpaqueCount = 0;
+      this.staticBrickOpaqueVersion = (this.staticBrickOpaqueVersion + 1) | 0;
+      this.staticWedgeOpaqueVersion = (this.staticWedgeOpaqueVersion + 1) | 0;
+    } else {
+      let cacheRebuilt = false;
+      if (
+        world !== this.cachedWorld ||
+        world.renderStaticVersion !== this.cachedStaticVersion ||
+        world.brickCount !== this.cachedBrickCount
+      ) {
+        this.rebuildStaticCache(world);
+        cacheRebuilt = true;
+      }
+
+      if (
+        !cacheRebuilt &&
+        this.staticCachePopulated &&
+        doCull === this.lastStaticDoCull &&
+        hasShadowFrustum === this.lastStaticHasShadow
+      ) {
+        if (!doCull) {
+          staticHit = true;
+        } else if (viewProj) {
+          let same = true;
+          const lvp = this.lastViewProj;
+          for (let k = 0; k < 16; k++) {
+            if (viewProj[k] !== lvp[k]) { same = false; break; }
           }
-        }
-      }
-
-      let r = world.bColR[i];
-      let g = world.bColG[i];
-      let b = world.bColB[i];
-      let mat = world.bMat[i];
-
-      if ((world.bFlags[i] & (BF_VANISHING | BF_SPLEEF)) && world.bTimer[i] > 0) {
-        const blink = Math.sin(world.simTime * 38) > 0 ? 1 : 0;
-        r = blink ? 1.0 : 0.98;
-        g = blink ? 0.96 : 0.22;
-        b = blink ? 0.96 : 0.18;
-        mat = MAT_NEON;
-      } else if (world.bFlags[i] & BF_BURNING) {
-        const flicker = 0.5 + 0.5 * Math.sin(world.simTime * 18 + i * 1.7);
-        r = 1.0;
-        g = 0.22 + flicker * 0.35;
-        b = 0.04;
-        mat = MAT_NEON;
-      }
-
-      // Register dynamic point lights for MAT_NEON bricks (nearest 16 to camera)
-      if (mat === MAT_NEON) {
-        const maxH = Math.max(hx, hy, hz);
-        const radius = Math.min(36, Math.max(10, maxH * 3.5 + 10));
-        const dx = cx - lightRefX;
-        const dy = cy - lightRefY;
-        const dz = cz - lightRefZ;
-        const d2 = dx * dx + dy * dy + dz * dz;
-        const maxDist = radius + 140;
-        if (d2 <= maxDist * maxDist) {
-          const intensity = Math.min(1.4, 0.72 + maxH * 0.08);
-          if (this.pointLightCount < MAX_POINT_LIGHTS) {
-            const slot = this.pointLightCount++;
-            const lo = slot * 4;
-            this.pointLightPos[lo] = cx;
-            this.pointLightPos[lo + 1] = cy;
-            this.pointLightPos[lo + 2] = cz;
-            this.pointLightPos[lo + 3] = radius;
-            this.pointLightCol[lo] = r;
-            this.pointLightCol[lo + 1] = g;
-            this.pointLightCol[lo + 2] = b;
-            this.pointLightCol[lo + 3] = intensity;
-            this.pointLightDistSq[slot] = d2;
-          } else {
-            let farSlot = 0;
-            let farD2 = this.pointLightDistSq[0];
-            for (let k = 1; k < MAX_POINT_LIGHTS; k++) {
-              if (this.pointLightDistSq[k] > farD2) {
-                farD2 = this.pointLightDistSq[k];
-                farSlot = k;
-              }
-            }
-            if (d2 < farD2) {
-              const lo = farSlot * 4;
-              this.pointLightPos[lo] = cx;
-              this.pointLightPos[lo + 1] = cy;
-              this.pointLightPos[lo + 2] = cz;
-              this.pointLightPos[lo + 3] = radius;
-              this.pointLightCol[lo] = r;
-              this.pointLightCol[lo + 1] = g;
-              this.pointLightCol[lo + 2] = b;
-              this.pointLightCol[lo + 3] = intensity;
-              this.pointLightDistSq[farSlot] = d2;
+          if (same && hasShadowFrustum && lightViewProj) {
+            const llvp = this.lastLightViewProj;
+            for (let k = 0; k < 16; k++) {
+              if (lightViewProj[k] !== llvp[k]) { same = false; break; }
             }
           }
+          staticHit = same;
         }
       }
 
-      const rot = world.bRotY[i] & 3;
-      const shape = world.bShape[i];
+      if (staticHit) {
+        // Static-camera fast-path: reuse static opaque prefixes in-place!
+        this.brickOpaqueCount = this.staticBrickOpaqueCount;
+        this.wedgeOpaqueCount = this.staticWedgeOpaqueCount;
+        this.brickTranspCount = this.staticBrickTranspCount;
+        this.wedgeTranspCount = this.staticWedgeTranspCount;
+        this.sphereCount = this.staticSphereCount;
+        for (let p = 0; p < PROP_MESH_COUNT; p++) this.propCount[p] = this.staticPropCount[p];
+        this.lastCulledCount = this.staticLastCulledCount;
 
-      if (shape === SHAPE_SPHERE) {
-        if (hasQuat) {
-          this.pushPropQuat(PROP_SPHERE, cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, mat);
-        } else {
-          this.pushSphere(cx, cy, cz, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
+        // Restore pre-dynamic, pre-sort transparent static prefix if prior frame mixed dynamic transparents
+        if (this.staticBrickTranspCount > 0 && !this.lastTranspBrickSortedPure && this.cachedVisibleTranspBrick) {
+          const fl = this.staticBrickTranspCount * INSTANCE_FLOATS;
+          const src = this.cachedVisibleTranspBrick;
+          const dst = this.brickTransp;
+          for (let k = 0; k < fl; k++) dst[k] = src[k];
         }
-      } else if (shape === SHAPE_CYLINDER) {
-        if (hasQuat) {
-          this.pushPropQuat(PROP_CYL, cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, mat);
-        } else {
-          this.pushProp(PROP_CYL, cx, cy, cz, 0, rot * (Math.PI * 0.5), 0, hx * 2, hy * 2, hz * 2, r, g, b, mat);
+        if (this.staticWedgeTranspCount > 0 && !this.lastTranspWedgeSortedPure && this.cachedVisibleTranspWedge) {
+          const fl = this.staticWedgeTranspCount * INSTANCE_FLOATS;
+          const src = this.cachedVisibleTranspWedge;
+          const dst = this.wedgeTransp;
+          for (let k = 0; k < fl; k++) dst[k] = src[k];
         }
-      } else if (shape === SHAPE_CORNER_WEDGE) {
-        if (hasQuat) {
-          this.pushPropQuat(PROP_CORNER_WEDGE, cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, mat);
-        } else {
-          this.pushProp(PROP_CORNER_WEDGE, cx, cy, cz, 0, rot * (Math.PI * 0.5), 0, hx * 2, hy * 2, hz * 2, r, g, b, mat);
+
+        // Re-evaluate visible static neon lights against current lightRef
+        const nCount = this.staticVisibleNeonCount;
+        if (nCount > 0 && this.staticVisibleNeon) {
+          const nb = this.staticVisibleNeon;
+          for (let k = 0; k < nCount; k++) {
+            const o = k * 8;
+            this.registerPointLight(
+              nb[o], nb[o + 1], nb[o + 2], nb[o + 3],
+              nb[o + 4], nb[o + 5], nb[o + 6], nb[o + 7],
+              lightRefX, lightRefY, lightRefZ
+            );
+          }
         }
-      } else if (shape === SHAPE_WEDGE) {
-        if (hasQuat) {
-          this.pushWedgeQuat(a >= 0.99, cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
-        } else {
-          this.pushWedge(
-            a >= 0.99,
-            cx, cy, cz,
-            rot * (Math.PI * 0.5),
-            hx * 2, hy * 2, hz * 2,
-            r, g, b, a, mat
-          );
-        }
-      } else if (hasQuat) {
-        this.pushBrickQuat(
-          cx, cy, cz,
-          qx, qy, qz, qw,
-          hx * 2, hy * 2, hz * 2,
-          r, g, b, a, mat,
-          a >= 0.99
-        );
-      } else if (rot !== 0) {
-        this.pushBrick(
-          a >= 0.99,
-          cx, cy, cz,
-          0, rot * (Math.PI * 0.5), 0,
-          hx * 2, hy * 2, hz * 2,
-          r, g, b, a, mat
-        );
       } else {
-        this.pushBrickAABB(
-          a >= 0.99,
-          cx, cy, cz,
-          hx * 2, hy * 2, hz * 2,
-          r, g, b, a, mat
-        );
+        // Cache miss: emit visible static bricks via chunked hierarchical culling (or single bulk-copy if !doCull)
+        this.staticVisibleNeonCount = 0;
+        if (!doCull) {
+          const tc = this.cacheTotalCounts;
+          const fv = this.cacheFullViews;
+          if (tc[SB_BO] > 0) this.brickOpaqueCount = safeBulkCopy(this.brickOpaque, 0, MAX_BRICK_INST, fv[SB_BO]!, tc[SB_BO]);
+          if (tc[SB_BT] > 0) this.brickTranspCount = safeBulkCopy(this.brickTransp, 0, MAX_TRANSP_INST, fv[SB_BT]!, tc[SB_BT]);
+          if (tc[SB_WO] > 0) this.wedgeOpaqueCount = safeBulkCopy(this.wedgeOpaque, 0, MAX_WEDGE_INST, fv[SB_WO]!, tc[SB_WO]);
+          if (tc[SB_WT] > 0) this.wedgeTranspCount = safeBulkCopy(this.wedgeTransp, 0, MAX_WEDGE_TRANSP_INST, fv[SB_WT]!, tc[SB_WT]);
+          if (tc[SB_SO] > 0) this.sphereCount = safeBulkCopy(this.spheres, this.sphereCount, MAX_SPHERE_INST, fv[SB_SO]!, tc[SB_SO]);
+          if (tc[SB_ST] > 0) this.sphereCount = safeBulkCopy(this.spheres, this.sphereCount, MAX_SPHERE_INST, fv[SB_ST]!, tc[SB_ST]);
+          if (tc[SB_CO] > 0) this.propCount[PROP_CYL] = safeBulkCopy(this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_PROP_INST, fv[SB_CO]!, tc[SB_CO]);
+          if (tc[SB_CT] > 0) this.propCount[PROP_CYL] = safeBulkCopy(this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_PROP_INST, fv[SB_CT]!, tc[SB_CT]);
+          if (tc[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = safeBulkCopy(this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_PROP_INST, fv[SB_CWO]!, tc[SB_CWO]);
+          if (tc[SB_CWT] > 0) this.propCount[PROP_CORNER_WEDGE] = safeBulkCopy(this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_PROP_INST, fv[SB_CWT]!, tc[SB_CWT]);
+          if (this.cacheNeonOpaqueCount > 0 && this.cacheNeonOpaqueBuf) {
+            this.appendVisibleNeonBlock(this.cacheNeonOpaqueBuf.subarray(0, this.cacheNeonOpaqueCount * 8), this.cacheNeonOpaqueCount, lightRefX, lightRefY, lightRefZ);
+          }
+          if (this.cacheNeonTranspCount > 0 && this.cacheNeonTranspBuf) {
+            this.appendVisibleNeonBlock(this.cacheNeonTranspBuf.subarray(0, this.cacheNeonTranspCount * 8), this.cacheNeonTranspCount, lightRefX, lightRefY, lightRefZ);
+          }
+        } else {
+          const chunks = this.staticChunks;
+          const numChunks = chunks.length;
+          const camP = this.frustumPlanes;
+          const shP = this.shadowFrustumPlanes;
+
+          for (let c = 0; c < numChunks; c++) {
+            const ch = chunks[c];
+            const cls = this.aabbFrustumClassify(ch.cx, ch.cy, ch.cz, ch.hx, ch.hy, ch.hz, camP);
+            const cnts = ch.counts;
+            const views = ch.views;
+
+            if (cls === 2) {
+              // Chunk completely INSIDE camera frustum: bulk-copy all non-empty sub-batches
+              if (cnts[SB_BO] > 0) this.brickOpaqueCount = safeBulkCopy(this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, views[SB_BO]!, cnts[SB_BO]);
+              if (cnts[SB_BT] > 0) this.brickTranspCount = safeBulkCopy(this.brickTransp, this.brickTranspCount, MAX_TRANSP_INST, views[SB_BT]!, cnts[SB_BT]);
+              if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = safeBulkCopy(this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, views[SB_WO]!, cnts[SB_WO]);
+              if (cnts[SB_WT] > 0) this.wedgeTranspCount = safeBulkCopy(this.wedgeTransp, this.wedgeTranspCount, MAX_WEDGE_TRANSP_INST, views[SB_WT]!, cnts[SB_WT]);
+              if (cnts[SB_SO] > 0) this.sphereCount = safeBulkCopy(this.spheres, this.sphereCount, MAX_SPHERE_INST, views[SB_SO]!, cnts[SB_SO]);
+              if (cnts[SB_ST] > 0) this.sphereCount = safeBulkCopy(this.spheres, this.sphereCount, MAX_SPHERE_INST, views[SB_ST]!, cnts[SB_ST]);
+              if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = safeBulkCopy(this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_PROP_INST, views[SB_CO]!, cnts[SB_CO]);
+              if (cnts[SB_CT] > 0) this.propCount[PROP_CYL] = safeBulkCopy(this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_PROP_INST, views[SB_CT]!, cnts[SB_CT]);
+              if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = safeBulkCopy(this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_PROP_INST, views[SB_CWO]!, cnts[SB_CWO]);
+              if (cnts[SB_CWT] > 0) this.propCount[PROP_CORNER_WEDGE] = safeBulkCopy(this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_PROP_INST, views[SB_CWT]!, cnts[SB_CWT]);
+              if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
+                this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
+              }
+              if (ch.neonTranspCount > 0 && ch.neonTranspData) {
+                this.appendVisibleNeonBlock(ch.neonTranspData, ch.neonTranspCount, lightRefX, lightRefY, lightRefZ);
+              }
+            } else if (cls === 0) {
+              // Chunk completely OUTSIDE camera frustum: check shadow frustum for opaque bricks only
+              if (hasShadowFrustum && ch.opaqueCount > 0) {
+                const sCls = this.aabbFrustumClassify(ch.ocx, ch.ocy, ch.ocz, ch.ohx, ch.ohy, ch.ohz, shP);
+                if (sCls === 0) {
+                  this.lastCulledCount += ch.totalCount;
+                } else if (sCls === 2) {
+                  if (cnts[SB_BO] > 0) this.brickOpaqueCount = safeBulkCopy(this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, views[SB_BO]!, cnts[SB_BO]);
+                  if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = safeBulkCopy(this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, views[SB_WO]!, cnts[SB_WO]);
+                  if (cnts[SB_SO] > 0) this.sphereCount = safeBulkCopy(this.spheres, this.sphereCount, MAX_SPHERE_INST, views[SB_SO]!, cnts[SB_SO]);
+                  if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = safeBulkCopy(this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_PROP_INST, views[SB_CO]!, cnts[SB_CO]);
+                  if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = safeBulkCopy(this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_PROP_INST, views[SB_CWO]!, cnts[SB_CWO]);
+                  if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
+                    this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
+                  }
+                  this.lastCulledCount += ch.transpCount;
+                } else {
+                  const bnds = ch.bounds;
+                  const hasOpNeon = ch.neonOpaqueCount > 0;
+                  if (cnts[SB_BO] > 0) this.brickOpaqueCount = this.cullSubBatch(views[SB_BO]!, bnds[SB_BO]!, cnts[SB_BO], this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, true, false, true, hasOpNeon, lightRefX, lightRefY, lightRefZ);
+                  if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = this.cullSubBatch(views[SB_WO]!, bnds[SB_WO]!, cnts[SB_WO], this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, true, false, true, hasOpNeon, lightRefX, lightRefY, lightRefZ);
+                  if (cnts[SB_SO] > 0) this.sphereCount = this.cullSubBatch(views[SB_SO]!, bnds[SB_SO]!, cnts[SB_SO], this.spheres, this.sphereCount, MAX_SPHERE_INST, true, false, true, hasOpNeon, lightRefX, lightRefY, lightRefZ);
+                  if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = this.cullSubBatch(views[SB_CO]!, bnds[SB_CO]!, cnts[SB_CO], this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_PROP_INST, true, false, true, hasOpNeon, lightRefX, lightRefY, lightRefZ);
+                  if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = this.cullSubBatch(views[SB_CWO]!, bnds[SB_CWO]!, cnts[SB_CWO], this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_PROP_INST, true, false, true, hasOpNeon, lightRefX, lightRefY, lightRefZ);
+                  this.lastCulledCount += ch.transpCount;
+                }
+              } else {
+                this.lastCulledCount += ch.totalCount;
+              }
+            } else {
+              // Chunk INTERSECTS camera frustum: per-brick precomputed record culling
+              const bnds = ch.bounds;
+              const hasOpNeon = ch.neonOpaqueCount > 0;
+              const hasTrNeon = ch.neonTranspCount > 0;
+              if (cnts[SB_BO] > 0) this.brickOpaqueCount = this.cullSubBatch(views[SB_BO]!, bnds[SB_BO]!, cnts[SB_BO], this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
+              if (cnts[SB_BT] > 0) this.brickTranspCount = this.cullSubBatch(views[SB_BT]!, bnds[SB_BT]!, cnts[SB_BT], this.brickTransp, this.brickTranspCount, MAX_TRANSP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
+              if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = this.cullSubBatch(views[SB_WO]!, bnds[SB_WO]!, cnts[SB_WO], this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
+              if (cnts[SB_WT] > 0) this.wedgeTranspCount = this.cullSubBatch(views[SB_WT]!, bnds[SB_WT]!, cnts[SB_WT], this.wedgeTransp, this.wedgeTranspCount, MAX_WEDGE_TRANSP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
+              if (cnts[SB_SO] > 0) this.sphereCount = this.cullSubBatch(views[SB_SO]!, bnds[SB_SO]!, cnts[SB_SO], this.spheres, this.sphereCount, MAX_SPHERE_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
+              if (cnts[SB_ST] > 0) this.sphereCount = this.cullSubBatch(views[SB_ST]!, bnds[SB_ST]!, cnts[SB_ST], this.spheres, this.sphereCount, MAX_SPHERE_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
+              if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = this.cullSubBatch(views[SB_CO]!, bnds[SB_CO]!, cnts[SB_CO], this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_PROP_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
+              if (cnts[SB_CT] > 0) this.propCount[PROP_CYL] = this.cullSubBatch(views[SB_CT]!, bnds[SB_CT]!, cnts[SB_CT], this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_PROP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
+              if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = this.cullSubBatch(views[SB_CWO]!, bnds[SB_CWO]!, cnts[SB_CWO], this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_PROP_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
+              if (cnts[SB_CWT] > 0) this.propCount[PROP_CORNER_WEDGE] = this.cullSubBatch(views[SB_CWT]!, bnds[SB_CWT]!, cnts[SB_CWT], this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_PROP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
+            }
+          }
+        }
+
+        // Snapshot static prefix counts & transparent snapshots (pre-dynamic, pre-sort)
+        this.staticBrickOpaqueCount = this.brickOpaqueCount;
+        this.staticWedgeOpaqueCount = this.wedgeOpaqueCount;
+        this.staticBrickTranspCount = this.brickTranspCount;
+        this.staticWedgeTranspCount = this.wedgeTranspCount;
+        this.staticSphereCount = this.sphereCount;
+        for (let p = 0; p < PROP_MESH_COUNT; p++) this.staticPropCount[p] = this.propCount[p];
+        this.staticLastCulledCount = this.lastCulledCount;
+
+        if (this.staticBrickTranspCount > 0) {
+          const fl = this.staticBrickTranspCount * INSTANCE_FLOATS;
+          if (!this.cachedVisibleTranspBrick || this.cachedVisibleTranspBrick.length < fl) {
+            this.cachedVisibleTranspBrick = new Float32Array(fl);
+          }
+          const dst = this.cachedVisibleTranspBrick;
+          const src = this.brickTransp;
+          for (let k = 0; k < fl; k++) dst[k] = src[k];
+        }
+        if (this.staticWedgeTranspCount > 0) {
+          const fl = this.staticWedgeTranspCount * INSTANCE_FLOATS;
+          if (!this.cachedVisibleTranspWedge || this.cachedVisibleTranspWedge.length < fl) {
+            this.cachedVisibleTranspWedge = new Float32Array(fl);
+          }
+          const dst = this.cachedVisibleTranspWedge;
+          const src = this.wedgeTransp;
+          for (let k = 0; k < fl; k++) dst[k] = src[k];
+        }
+
+        this.lastStaticDoCull = doCull;
+        this.lastStaticHasShadow = hasShadowFrustum;
+        if (doCull && viewProj) {
+          this.lastViewProj.set(viewProj);
+          if (hasShadowFrustum && lightViewProj) this.lastLightViewProj.set(lightViewProj);
+        }
+        this.staticCachePopulated = true;
+        this.lastTranspBrickSortedPure = false;
+        this.lastTranspWedgeSortedPure = false;
+        this.staticBrickOpaqueVersion = (this.staticBrickOpaqueVersion + 1) | 0;
+        this.staticWedgeOpaqueVersion = (this.staticWedgeOpaqueVersion + 1) | 0;
+      }
+
+      // Dynamic / moving / burning / vanishing / spleef bricks appended after static prefix
+      const dynCount = this.dynamicBrickCount;
+      const dynIds = this.dynamicBrickIds;
+      const bActive = world.bActive;
+      for (let d = 0; d < dynCount; d++) {
+        const bi = dynIds[d];
+        if (!bActive[bi]) continue;
+        this.emitSingleBrickLinear(world, bi, doCull, hasShadowFrustum, 0, 0, lightRefX, lightRefY, lightRefZ);
       }
     }
 
@@ -1673,12 +2636,6 @@ export class RenderBatches {
         }
       }
 
-      const mix = (c: readonly [number, number, number], ch: number) =>
-        c[ch] + (1.0 - c[ch]) * flash;
-
-      const wx = (lx: number, lz: number) => px + (lx * cy + lz * siny) * sxz;
-      const wz = (lx: number, lz: number) => pz + (-lx * siny + lz * cy) * sxz;
-
       // Torso
       const torsoY = py + 3.0 * sy;
       this.pushBrick(
@@ -1686,7 +2643,10 @@ export class RenderBatches {
         px, torsoY, pz,
         0, yaw, 0,
         2.0 * sxz, 2.0 * sy, 1.0 * sxz,
-        mix(torsoRGB, 0), mix(torsoRGB, 1), mix(torsoRGB, 2), 1.0,
+        torsoRGB[0] + (1.0 - torsoRGB[0]) * flash,
+        torsoRGB[1] + (1.0 - torsoRGB[1]) * flash,
+        torsoRGB[2] + (1.0 - torsoRGB[2]) * flash,
+        1.0,
         tshirtId > 0 ? MAT_TSHIRT : MAT_SMOOTH,
         tshirtId > 0 ? tshirtId : 2.0 * sxz
       );
@@ -1698,17 +2658,22 @@ export class RenderBatches {
 
       // Head
       const headY = py + 4.58 * sy;
+      const hr = headRGB[0] + (1.0 - headRGB[0]) * flash;
+      const hg = headRGB[1] + (1.0 - headRGB[1]) * flash;
+      const hb = headRGB[2] + (1.0 - headRGB[2]) * flash;
       this.pushHead(
         px, headY, pz,
         0, yaw, 0,
         1.18 * sxz, 1.18 * sy, 1.18 * sxz,
-        mix(headRGB, 0), mix(headRGB, 1), mix(headRGB, 2),
+        hr, hg, hb,
         faceStyle, flash
       );
 
       // Procedural Hat / Accessory
       if (hatId > 0) {
-        this.pushHat(hatId, px, headY, pz, yaw, cy, siny, sxz, sy, world.simTime, [mix(headRGB, 0), mix(headRGB, 1), mix(headRGB, 2)]);
+        const hs = this.headRGBScratch;
+        hs[0] = hr; hs[1] = hg; hs[2] = hb;
+        this.pushHat(hatId, px, headY, pz, yaw, cy, siny, sxz, sy, world.simTime, hs);
       }
 
       // Left Leg
@@ -1716,7 +2681,15 @@ export class RenderBatches {
         const a = legSwing;
         const offY = -1.0 * Math.cos(a);
         const offZ = -1.0 * Math.sin(a);
-        this.pushBrick(true, wx(-0.50, offZ), py + (2.0 + offY) * sy, wz(-0.50, offZ), a, yaw, 0, 0.98 * sxz, 2.0 * sy, 0.98 * sxz, mix(leftLegRGB, 0), mix(leftLegRGB, 1), mix(leftLegRGB, 2), 1.0, MAT_SMOOTH);
+        this.pushBrick(
+          true,
+          px + (-0.50 * cy + offZ * siny) * sxz, py + (2.0 + offY) * sy, pz + (0.50 * siny + offZ * cy) * sxz,
+          a, yaw, 0, 0.98 * sxz, 2.0 * sy, 0.98 * sxz,
+          leftLegRGB[0] + (1.0 - leftLegRGB[0]) * flash,
+          leftLegRGB[1] + (1.0 - leftLegRGB[1]) * flash,
+          leftLegRGB[2] + (1.0 - leftLegRGB[2]) * flash,
+          1.0, MAT_SMOOTH
+        );
       }
 
       // Right Leg
@@ -1724,7 +2697,15 @@ export class RenderBatches {
         const a = -legSwing;
         const offY = -1.0 * Math.cos(a);
         const offZ = -1.0 * Math.sin(a);
-        this.pushBrick(true, wx(0.50, offZ), py + (2.0 + offY) * sy, wz(0.50, offZ), a, yaw, 0, 0.98 * sxz, 2.0 * sy, 0.98 * sxz, mix(rightLegRGB, 0), mix(rightLegRGB, 1), mix(rightLegRGB, 2), 1.0, MAT_SMOOTH);
+        this.pushBrick(
+          true,
+          px + (0.50 * cy + offZ * siny) * sxz, py + (2.0 + offY) * sy, pz + (-0.50 * siny + offZ * cy) * sxz,
+          a, yaw, 0, 0.98 * sxz, 2.0 * sy, 0.98 * sxz,
+          rightLegRGB[0] + (1.0 - rightLegRGB[0]) * flash,
+          rightLegRGB[1] + (1.0 - rightLegRGB[1]) * flash,
+          rightLegRGB[2] + (1.0 - rightLegRGB[2]) * flash,
+          1.0, MAT_SMOOTH
+        );
       }
 
       // Left Arm
@@ -1732,7 +2713,15 @@ export class RenderBatches {
         const a = leftArmRot;
         const offY = -0.92 * Math.cos(a);
         const offZ = -0.92 * Math.sin(a);
-        this.pushBrick(true, wx(-1.50, offZ), py + (3.85 + offY) * sy, wz(-1.50, offZ), a, yaw, 0, 0.98 * sxz, 1.96 * sy, 0.98 * sxz, mix(leftArmRGB, 0), mix(leftArmRGB, 1), mix(leftArmRGB, 2), 1.0, MAT_SMOOTH);
+        this.pushBrick(
+          true,
+          px + (-1.50 * cy + offZ * siny) * sxz, py + (3.85 + offY) * sy, pz + (1.50 * siny + offZ * cy) * sxz,
+          a, yaw, 0, 0.98 * sxz, 1.96 * sy, 0.98 * sxz,
+          leftArmRGB[0] + (1.0 - leftArmRGB[0]) * flash,
+          leftArmRGB[1] + (1.0 - leftArmRGB[1]) * flash,
+          leftArmRGB[2] + (1.0 - leftArmRGB[2]) * flash,
+          1.0, MAT_SMOOTH
+        );
       }
 
       // Right Arm + Equipped Tool
@@ -1740,14 +2729,22 @@ export class RenderBatches {
         const a = rightArmRot;
         const offY = -0.92 * Math.cos(a);
         const offZ = -0.92 * Math.sin(a);
-        this.pushBrick(true, wx(1.50, offZ), py + (3.85 + offY) * sy, wz(1.50, offZ), a, yaw, 0, 0.98 * sxz, 1.96 * sy, 0.98 * sxz, mix(rightArmRGB, 0), mix(rightArmRGB, 1), mix(rightArmRGB, 2), 1.0, MAT_SMOOTH);
+        this.pushBrick(
+          true,
+          px + (1.50 * cy + offZ * siny) * sxz, py + (3.85 + offY) * sy, pz + (-1.50 * siny + offZ * cy) * sxz,
+          a, yaw, 0, 0.98 * sxz, 1.96 * sy, 0.98 * sxz,
+          rightArmRGB[0] + (1.0 - rightArmRGB[0]) * flash,
+          rightArmRGB[1] + (1.0 - rightArmRGB[1]) * flash,
+          rightArmRGB[2] + (1.0 - rightArmRGB[2]) * flash,
+          1.0, MAT_SMOOTH
+        );
 
         if (tool !== 0) {
           const handY = -1.82 * Math.cos(a);
           const handZ = -1.82 * Math.sin(a);
-          const hx = wx(1.50, handZ);
+          const hx = px + (1.50 * cy + handZ * siny) * sxz;
           const hy = py + (3.85 + handY) * sy;
-          const hz = wz(1.50, handZ);
+          const hz = pz + (-1.50 * siny + handZ * cy) * sxz;
 
           // Tool frame = the fist, rotated with the arm: +y up, +z forward when the arm points forward.
           this.beginTool(hx, hy, hz, a + Math.PI * 0.5, yaw);
@@ -1860,12 +2857,26 @@ export class RenderBatches {
 
     // 7. Sort transparent batches back-to-front relative to camera (eliminates alpha overlap artifacts)
     if (camX !== undefined && camY !== undefined && camZ !== undefined) {
-      if (this.brickTranspCount > 1) {
+      const pureBrick = this.brickTranspCount === this.staticBrickTranspCount && world.quakeIntensity === 0;
+      const skipBrickSort = staticHit && camSortUnchanged && pureBrick && this.lastTranspBrickSortedPure;
+      if (!skipBrickSort && this.brickTranspCount > 1) {
         this.sortBatchBackToFront(this.brickTransp, this.brickTranspCount, camX, camY, camZ);
       }
-      if (this.wedgeTranspCount > 1) {
+      this.lastTranspBrickSortedPure = pureBrick;
+
+      const pureWedge = this.wedgeTranspCount === this.staticWedgeTranspCount && world.quakeIntensity === 0;
+      const skipWedgeSort = staticHit && camSortUnchanged && pureWedge && this.lastTranspWedgeSortedPure;
+      if (!skipWedgeSort && this.wedgeTranspCount > 1) {
         this.sortBatchBackToFront(this.wedgeTransp, this.wedgeTranspCount, camX, camY, camZ);
       }
+      this.lastTranspWedgeSortedPure = pureWedge;
+
+      this.lastSortCamX = camX;
+      this.lastSortCamY = camY;
+      this.lastSortCamZ = camZ;
+    } else {
+      this.lastTranspBrickSortedPure = false;
+      this.lastTranspWedgeSortedPure = false;
     }
   }
 }

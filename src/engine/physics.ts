@@ -76,6 +76,7 @@ export const BF_WATER = 1 << 16;   // Buoyancy / fluid volume
 export const BF_SEAT = 1 << 17;    // Driveable VehicleSeat
 export const BF_CLICKABLE = 1 << 18; // ClickDetector interactive brick
 export const BF_NPC_SPAWN = 1 << 19; // NPC Spawner marker (not built in play; spawns a humanoid)
+export const BF_START_HIDDEN = 1 << 20; // Brick loads inactive (bActive = 0) until activated by script
 
 // Humanoid NPC pool (separate from the 8 player slots)
 export const MAX_NPCS = 32;
@@ -342,6 +343,7 @@ export interface SimCallbacks {
   onBrickDestroyed?: (brickIdx: number, attackerSlot: number) => void;
   onPlayerSpawn?: (playerSlot: number) => void;
   onPlayerDied?: (playerSlot: number, attackerSlot: number) => void;
+  onPlayerKo?: (killerSlot: number, victimSlot: number) => void;
   onPlayerToolUse?: (playerSlot: number, toolId: number) => void;
   onCustomToolUse?: (playerSlot: number, toolName: string, scriptEvent?: string) => void;
   onDisasterStart?: (primary: number, secondary: number, event: number, mapId: number) => void;
@@ -387,6 +389,9 @@ export class WorldState {
   public disasterMapId = 0;
   public disasterEvent = EVENT_NONE;
   public disasterPhase = DISASTER_PHASE_INTERMISSION;
+  public pvpDisabled = false;
+  public teamDamageDisabled = false;
+  public disasterModeEnabled = false;
   public disasterGraceTimer = 0;
   public roundId = 0;
   public disasterTimer = 0;
@@ -434,6 +439,11 @@ export class WorldState {
 
   // Bricks SoA (static/kinematic/destructible world blocks)
   public brickCount = 0;
+  public renderStaticVersion = 0;
+
+  public markRenderStaticDirty(): void {
+    this.renderStaticVersion = (this.renderStaticVersion + 1) | 0;
+  }
   public bPosX = new Float32Array(MAX_BRICKS);
   public bPosY = new Float32Array(MAX_BRICKS);
   public bPosZ = new Float32Array(MAX_BRICKS);
@@ -731,6 +741,7 @@ export class WorldState {
 
   public resetPools(): void {
     this.brickCount = 0;
+    this.markRenderStaticDirty();
     this.npcCount = 0;
     this.nActive.fill(0);
     this.customToolDefs = [];
@@ -760,6 +771,9 @@ export class WorldState {
     this.atmospherePreset = '';
     this.fallDamageEnabled = false;
     this.debrisDamageEnabled = false;
+    this.pvpDisabled = false;
+    this.teamDamageDisabled = false;
+    this.disasterModeEnabled = false;
     this.pDebrisHitCooldown.fill(0);
     this.bChangedFlag.fill(0);
     this.bChangedCount = 0;
@@ -887,6 +901,7 @@ export class WorldState {
     } else {
       this.physicsDirty = true;
     }
+    this.markRenderStaticDirty();
     return idx;
   }
 
@@ -904,6 +919,7 @@ export class WorldState {
     if (idx >= 0) {
       this.bShape[idx] = SHAPE_WEDGE;
       this.setBrickRotation(idx, rotY);
+      this.markRenderStaticDirty();
     }
     return idx;
   }
@@ -919,6 +935,7 @@ export class WorldState {
     this.bQuat[qo + 2] = 0;
     this.bQuat[qo + 3] = Math.cos(half);
     this.physicsDirty = true;
+    this.markRenderStaticDirty();
   }
 
   public setBrickQuat(idx: number, qx: number, qy: number, qz: number, qw: number): void {
@@ -930,6 +947,7 @@ export class WorldState {
     this.bQuat[qo + 2] = qz / len;
     this.bQuat[qo + 3] = qw / len;
     this.physicsDirty = true;
+    this.markRenderStaticDirty();
   }
 
   public setBrickAnchored(idx: number, anchored: boolean, skipNetMark = false): void {
@@ -946,6 +964,7 @@ export class WorldState {
       this.updateBrickInGrid(idx);
     }
     if (!skipNetMark) this.markBrickChanged(idx);
+    this.markRenderStaticDirty();
     this.physicsBackend?.setBrickAnchored(this, idx, anchored);
   }
 
@@ -1155,6 +1174,7 @@ export class WorldState {
         this.bDirtyList[this.bDirtyCount++] = idx;
       }
     }
+    this.markRenderStaticDirty();
   }
 
   public setBrickActive(idx: number, active: number, skipNetMark = false): void {
@@ -1163,6 +1183,7 @@ export class WorldState {
     if (this.bActive[idx] !== v) {
       this.bActive[idx] = v;
       if (!skipNetMark) this.markBrickChanged(idx);
+      this.markRenderStaticDirty();
     }
   }
 
@@ -1369,6 +1390,7 @@ export class WorldState {
     this.bMoveAmp[idx] = amp;
     this.bMoveFreq[idx] = freq;
     this.bMovePhase[idx] = phase;
+    this.markRenderStaticDirty();
   }
 
   public addSpawn(x: number, y: number, z: number, team = -1): void {
@@ -1387,6 +1409,14 @@ export class WorldState {
     this.cpY[i] = y;
     this.cpZ[i] = z;
     return i;
+  }
+
+  public setCheckpointAt(idx: number, x: number, y: number, z: number): void {
+    if (idx < 0 || idx >= MAX_CHECKPOINTS) return;
+    this.cpX[idx] = x;
+    this.cpY[idx] = y;
+    this.cpZ[idx] = z;
+    this.cpCount = Math.max(this.cpCount, idx + 1);
   }
 
   public spawnDebris(
@@ -1445,15 +1475,16 @@ export class WorldState {
   }
 
   public isPlayerDisasterImmune(slot: number): boolean {
-    if (this.mode !== MODE_DISASTER) return false;
-    if (this.roundPhase !== 'active' || this.disasterPhase !== DISASTER_PHASE_ACTIVE) return true;
+    if (this.mode !== MODE_DISASTER && !this.disasterModeEnabled) return false;
+    if (this.mode === MODE_DISASTER && this.roundPhase !== 'active') return true;
+    if (this.disasterPhase !== DISASTER_PHASE_ACTIVE) return true;
     if (this.pEliminated[slot] === 1) return true;
     return this.isInDisasterLobby(this.pPosX[slot], this.pPosY[slot], this.pPosZ[slot]);
   }
 
   public applyDisasterEventModifiers(): void {
-    if (this.mode !== MODE_DISASTER) return;
-    const active = this.roundPhase === 'active' && this.disasterPhase === DISASTER_PHASE_ACTIVE;
+    if (this.mode !== MODE_DISASTER && !this.disasterModeEnabled) return;
+    const active = (this.mode === MODE_DISASTER ? this.roundPhase === 'active' : true) && this.disasterPhase === DISASTER_PHASE_ACTIVE;
     this.gravity = active && this.disasterEvent === EVENT_LOW_GRAVITY ? 27.0 : GRAVITY;
     const spd = active && this.disasterEvent === EVENT_TURBO_SPEED ? 26.0 : MOVE_SPEED;
     const jmp = active && this.disasterEvent === EVENT_TURBO_SPEED ? 31.0 : JUMP_VEL;
@@ -1573,15 +1604,21 @@ export class WorldState {
 
   public spawnPlayerAtMapSpawn(slot: number, cb?: SimCallbacks): void {
     let sx = 0, sy = 4, sz = 0;
-    if (this.mode === MODE_OBBY && this.pCheckpoint[slot] >= 0 && this.pCheckpoint[slot] < this.cpCount) {
+    if ((this.mode === MODE_OBBY || this.standalonePlace) && this.pCheckpoint[slot] >= 0 && this.pCheckpoint[slot] < this.cpCount) {
       const cp = this.pCheckpoint[slot];
       sx = this.cpX[cp];
       sy = this.cpY[cp] + 1.5;
       sz = this.cpZ[cp];
     } else if (this.spawnCount > 0) {
-      // If Doomspire, match player team to spawnTeam
+      // Match player team to spawnTeam in Doomspire or standalone places with team spawns
       let pick = slot % this.spawnCount;
-      if (this.mode === MODE_DOOMSPIRE) {
+      let useTeamSpawns = this.mode === MODE_DOOMSPIRE;
+      if (!useTeamSpawns && this.mode === MODE_HUB && this.standalonePlace) {
+        for (let k = 0; k < this.spawnCount; k++) {
+          if (this.spawnTeam[k] !== 0) { useTeamSpawns = true; break; }
+        }
+      }
+      if (useTeamSpawns) {
         const tm = this.pTeam[slot];
         for (let k = 0; k < this.spawnCount; k++) {
           if (this.spawnTeam[k] === tm) {
@@ -1637,6 +1674,7 @@ export class WorldState {
       this.pKos[killer]++;
       this.pRoundKos[killer]++;
       cb?.onKillFeed?.(slot, killer);
+      cb?.onPlayerKo?.(killer, slot);
     }
 
     // Elimination rules for survival modes
@@ -1846,15 +1884,23 @@ export class WorldState {
         this.pVelX[i] += (dx / dist) * falloff * 28;
         this.pVelY[i] += Math.max(10, falloff * 24);
         this.pVelZ[i] += (dz / dist) * falloff * 28;
-        this.pHitFlash[i] = 0.2;
-        if (i !== owner && owner >= 0) {
-          this.pLastAttacker[i] = owner;
-          this.pLastHitTime[i] = this.simTime;
-        }
-        if (this.mode !== MODE_HUB) {
-          this.pHp[i] -= dmg;
-          if (this.pHp[i] <= 0) {
-            this.killPlayer(i, owner, cb);
+        const friendlyFireBlocked =
+          owner >= 0 &&
+          i !== owner &&
+          (this.mode === MODE_DOOMSPIRE || this.teamDamageDisabled) &&
+          this.pTeam[i] === this.pTeam[owner];
+        const pvpBlocked = owner >= 0 && this.pvpDisabled;
+        if (!friendlyFireBlocked && !pvpBlocked) {
+          this.pHitFlash[i] = 0.2;
+          if (i !== owner && owner >= 0) {
+            this.pLastAttacker[i] = owner;
+            this.pLastHitTime[i] = this.simTime;
+          }
+          if (this.mode !== MODE_HUB || this.standalonePlace) {
+            this.pHp[i] -= dmg;
+            if (this.pHp[i] <= 0) {
+              this.killPlayer(i, owner, cb);
+            }
           }
         }
       }
@@ -1902,9 +1948,9 @@ export class WorldState {
         const hz = pz + Math.cos(yaw) * 2.1;
         this.hitNpcsInSphere(hx, hy, hz, reach, dmg, yaw, isLunge ? 18 : 11, cb);
         for (let j = 0; j < MAX_PLAYERS; j++) {
-          if (this.mode === MODE_DISASTER) break;
+          if (this.mode === MODE_DISASTER || this.pvpDisabled) break;
           if (j === slot || !this.pConnected[j] || !this.pAlive[j]) continue;
-          if (this.mode === MODE_DOOMSPIRE && this.pTeam[j] === this.pTeam[slot]) continue;
+          if ((this.mode === MODE_DOOMSPIRE || this.teamDamageDisabled) && this.pTeam[j] === this.pTeam[slot]) continue;
           const dx = this.pPosX[j] - hx;
           const dy = (this.pPosY[j] + 2.2) - hy;
           const dz = this.pPosZ[j] - hz;
@@ -1923,7 +1969,7 @@ export class WorldState {
                 1.0, 0.92, 0.35, 0.32, 0.32
               );
             }
-            if (this.mode !== MODE_HUB) {
+            if ((this.mode !== MODE_HUB || this.standalonePlace) && !this.pvpDisabled) {
               this.pHp[j] -= dmg;
               if (this.pHp[j] <= 0) {
                 this.killPlayer(j, slot, cb);
@@ -2006,7 +2052,9 @@ export class WorldState {
           const hz = pz + Math.cos(yaw) * 2.2;
           this.hitNpcsInSphere(hx, hy, hz, reach, dmg, yaw, 14, cb);
           for (let j = 0; j < MAX_PLAYERS; j++) {
+            if (this.mode === MODE_DISASTER || this.pvpDisabled) break;
             if (j === slot || !this.pConnected[j] || !this.pAlive[j]) continue;
+            if ((this.mode === MODE_DOOMSPIRE || this.teamDamageDisabled) && this.pTeam[j] === this.pTeam[slot]) continue;
             const dx = this.pPosX[j] - hx, dy = (this.pPosY[j] + 2.2) - hy, dz = this.pPosZ[j] - hz;
             if (dx * dx + dy * dy + dz * dz <= reach * reach) {
               this.pHitFlash[j] = 0.18;
@@ -2015,7 +2063,7 @@ export class WorldState {
               this.pVelX[j] += Math.sin(yaw) * 14;
               this.pVelY[j] += 7;
               this.pVelZ[j] += Math.cos(yaw) * 14;
-              if (this.mode !== MODE_HUB || this.standalonePlace) {
+              if ((this.mode !== MODE_HUB || this.standalonePlace) && !this.pvpDisabled) {
                 this.pHp[j] -= dmg;
                 if (this.pHp[j] <= 0) this.killPlayer(j, slot, cb);
               }
@@ -2028,15 +2076,18 @@ export class WorldState {
         const bHit = this.raycastBricks(mx0, my0, mz0, fx, fy, fz, range, false);
         let bestD = bHit ? bHit.dist : range;
         let hitP = -1;
-        for (let j = 0; j < MAX_PLAYERS; j++) {
-          if (j === slot || !this.pConnected[j] || !this.pAlive[j]) continue;
-          const vx = this.pPosX[j] - mx0, vy = (this.pPosY[j] + 2.4) - my0, vz = this.pPosZ[j] - mz0;
-          const t = vx * fx + vy * fy + vz * fz;
-          if (t <= 0 || t >= bestD) continue;
-          const d2 = (vx - fx * t) ** 2 + (vy - fy * t) ** 2 + (vz - fz * t) ** 2;
-          if (d2 <= 2.25) {
-            bestD = t;
-            hitP = j;
+        if (!this.pvpDisabled && this.mode !== MODE_DISASTER) {
+          for (let j = 0; j < MAX_PLAYERS; j++) {
+            if (j === slot || !this.pConnected[j] || !this.pAlive[j]) continue;
+            if ((this.mode === MODE_DOOMSPIRE || this.teamDamageDisabled) && this.pTeam[j] === this.pTeam[slot]) continue;
+            const vx = this.pPosX[j] - mx0, vy = (this.pPosY[j] + 2.4) - my0, vz = this.pPosZ[j] - mz0;
+            const t = vx * fx + vy * fy + vz * fz;
+            if (t <= 0 || t >= bestD) continue;
+            const d2 = (vx - fx * t) ** 2 + (vy - fy * t) ** 2 + (vz - fz * t) ** 2;
+            if (d2 <= 2.25) {
+              bestD = t;
+              hitP = j;
+            }
           }
         }
         let hitN = -1;
@@ -2058,7 +2109,7 @@ export class WorldState {
         if (!isClient) {
           if (hitN >= 0) {
             if (dmg > 0) this.damageNpc(hitN, dmg, fx * 8, 4, fz * 8, cb);
-          } else if (hitP >= 0 && dmg > 0) {
+          } else if (hitP >= 0 && dmg > 0 && (this.mode !== MODE_HUB || this.standalonePlace) && !this.pvpDisabled) {
             this.pHitFlash[hitP] = 0.2;
             this.pLastAttacker[hitP] = slot;
             this.pLastHitTime[hitP] = this.simTime;
@@ -2183,8 +2234,8 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
   // 2. Natural Disaster active physics (host/solo authoritative; clients receive snapshots)
   if (
     !isClient &&
-    ((world.mode === MODE_DISASTER && world.roundPhase === 'active' && world.disasterPhase === DISASTER_PHASE_ACTIVE) ||
-    (world.mode !== MODE_DISASTER && world.disasterType !== DISASTER_NONE))
+    ((((world.mode === MODE_DISASTER && world.roundPhase === 'active') || world.disasterModeEnabled) && world.disasterPhase === DISASTER_PHASE_ACTIVE) ||
+    (world.mode !== MODE_DISASTER && !world.disasterModeEnabled && world.disasterType !== DISASTER_NONE))
   ) {
     stepDisasters(world, dt, cb);
   } else {
@@ -2245,7 +2296,7 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
     }
 
     // Regenerate HP slowly in Hub/SFOTH or while safely in Disaster Lobby
-    if (world.pHp[i] < world.pMaxHp[i] && (world.mode !== MODE_DISASTER || world.isPlayerDisasterImmune(i))) {
+    if (world.pHp[i] < world.pMaxHp[i] && ((world.mode !== MODE_DISASTER && !world.disasterModeEnabled) || world.isPlayerDisasterImmune(i))) {
       world.pHp[i] = Math.min(world.pMaxHp[i], world.pHp[i] + dt * 2.5);
     }
 
@@ -2819,7 +2870,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
         cb?.onSfx?.(SFX_CHECKPOINT, px, py, pz, i);
       }
     }
-    if ((sf & BF_FINISH) && world.mode === MODE_OBBY && world.roundPhase === 'active') {
+    if ((sf & BF_FINISH) && (world.mode === MODE_OBBY || world.standalonePlace) && world.roundPhase === 'active') {
       world.winnerSlot = i;
       world.pWins[i]++;
       world.roundPhase = 'ended';
@@ -2859,7 +2910,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
 
   // Acid flood / scripted hazard fluid
   if (
-    (world.hazardFluidActive || (world.mode === MODE_DISASTER && world.disasterPhase === DISASTER_PHASE_ACTIVE && world.isActiveDisaster(DISASTER_ACID))) &&
+    (world.hazardFluidActive || ((world.mode === MODE_DISASTER || world.disasterModeEnabled) && world.disasterPhase === DISASTER_PHASE_ACTIVE && world.isActiveDisaster(DISASTER_ACID))) &&
     !world.isPlayerDisasterImmune(i) &&
     py < world.acidLevel - 0.3
   ) {
@@ -3298,13 +3349,20 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
         }
       } else if (type === PROJ_PELLET) {
         if (hitPlayer >= 0) {
-          world.pHitFlash[hitPlayer] = 0.14;
-          world.pLastAttacker[hitPlayer] = owner;
-          world.pLastHitTime[hitPlayer] = world.simTime;
-          if (world.mode !== MODE_HUB || world.standalonePlace) {
-            const dmg = world.prDamage[i] > 0 ? world.prDamage[i] : 18;
-            world.pHp[hitPlayer] -= dmg;
-            if (world.pHp[hitPlayer] <= 0) world.killPlayer(hitPlayer, owner, cb);
+          const ffBlocked =
+            owner >= 0 &&
+            owner !== hitPlayer &&
+            (world.mode === MODE_DOOMSPIRE || world.teamDamageDisabled) &&
+            world.pTeam[hitPlayer] === world.pTeam[owner];
+          if (!ffBlocked && !world.pvpDisabled && world.mode !== MODE_DISASTER) {
+            world.pHitFlash[hitPlayer] = 0.14;
+            world.pLastAttacker[hitPlayer] = owner;
+            world.pLastHitTime[hitPlayer] = world.simTime;
+            if (world.mode !== MODE_HUB || world.standalonePlace) {
+              const dmg = world.prDamage[i] > 0 ? world.prDamage[i] : 18;
+              world.pHp[hitPlayer] -= dmg;
+              if (world.pHp[hitPlayer] <= 0) world.killPlayer(hitPlayer, owner, cb);
+            }
           }
         } else if (hitBrick >= 0 && (world.bFlags[hitBrick] & BF_DESTRUCTIBLE)) {
           // Slingshot chips single destructible brick loose
@@ -3335,7 +3393,8 @@ function stepDebris(world: WorldState, dt: number, cb?: SimCallbacks, isClient =
   for (let i = 0; i < MAX_DEBRIS; i++) {
     if (!world.dActive[i]) continue;
     world.dLife[i] -= dt;
-    if (world.dLife[i] <= 0 || world.dPosY[i] < VOID_Y - 12) {
+    const despawnY = world.standalonePlace ? world.killPlaneY - 4 : VOID_Y - 12;
+    if (world.dLife[i] <= 0 || world.dPosY[i] < despawnY) {
       world.dActive[i] = 0;
       continue;
     }
@@ -3346,9 +3405,41 @@ function stepDebris(world: WorldState, dt: number, cb?: SimCallbacks, isClient =
     let ny = world.dPosY[i] + world.dVelY[i] * dt;
     const nz = world.dPosZ[i] + world.dVelZ[i] * dt;
 
-    // Fast ground plane / major platform bounce check (first 16 base bricks or y=0 in Hub/Island)
+    // Fast ground plane / major platform bounce check
     const minExtent = world.dHalfY[i];
-    if (world.mode === MODE_HUB && ny - minExtent < 0 && Math.abs(nx) < 70 && Math.abs(nz) < 70) {
+    if (world.mode === MODE_HUB && world.standalonePlace) {
+      if (world.dVelY[i] <= 0) {
+        const cCount = world.querySpatialAABB(
+          nx - world.dHalfX[i], ny - minExtent - 0.5, nz - world.dHalfZ[i],
+          nx + world.dHalfX[i], world.dPosY[i] - minExtent + 0.5, nz + world.dHalfZ[i]
+        );
+        let bestTop = -1e9;
+        for (let c = 0; c < cCount; c++) {
+          const b = world.queryOut[c];
+          if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID)) continue;
+          const hx = world.brickWorldHalfX(b);
+          const hz = world.brickWorldHalfZ(b);
+          if (Math.abs(nx - world.bPosX[b]) > hx + world.dHalfX[i]) continue;
+          if (Math.abs(nz - world.bPosZ[b]) > hz + world.dHalfZ[i]) continue;
+          const top = world.bPosY[b] + world.bHalfY[b];
+          if (ny - minExtent < top && world.dPosY[i] - minExtent >= top - 2.0 && top > bestTop) {
+            bestTop = top;
+          }
+        }
+        if (bestTop > -1e8) {
+          ny = bestTop + minExtent;
+          if (world.dVelY[i] < -5) {
+            cb?.onSfx?.(SFX_CLATTER, nx, ny, nz);
+          }
+          world.dVelY[i] = -world.dVelY[i] * 0.35;
+          world.dVelX[i] *= 0.78;
+          world.dVelZ[i] *= 0.78;
+          world.dAngX[i] *= 0.75;
+          world.dAngY[i] *= 0.75;
+          world.dAngZ[i] *= 0.75;
+        }
+      }
+    } else if (world.mode === MODE_HUB && ny - minExtent < 0 && Math.abs(nx) < 70 && Math.abs(nz) < 70) {
       ny = minExtent;
       if (world.dVelY[i] < -5) {
         cb?.onSfx?.(SFX_CLATTER, nx, ny, nz);
@@ -3376,7 +3467,7 @@ function stepDebris(world: WorldState, dt: number, cb?: SimCallbacks, isClient =
     if (
       !isClient &&
       world.debrisDamageEnabled &&
-      (world.mode !== MODE_DISASTER || world.disasterPhase === DISASTER_PHASE_ACTIVE) &&
+      ((world.mode !== MODE_DISASTER && !world.disasterModeEnabled) || world.disasterPhase === DISASTER_PHASE_ACTIVE) &&
       world.dVelY[i] < -14 &&
       world.dHalfX[i] + world.dHalfY[i] + world.dHalfZ[i] >= 2.4
     ) {

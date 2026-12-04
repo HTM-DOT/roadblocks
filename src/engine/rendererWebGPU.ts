@@ -1438,6 +1438,11 @@ export class WebGPURenderer implements IRenderer {
   private lastGpuTimeMs = 0;
   private lastDrawCalls = 0;
   private lastInstances = 0;
+  private lastBatches: RenderBatches | null = null;
+  private lastStaticBrickVer = -1;
+  private lastStaticWedgeVer = -1;
+  private readonly clearColorObj: GPUColorDict = { r: 0.45, g: 0.72, b: 0.96, a: 1.0 };
+  private readonly statsObj: RendererStats;
 
   private constructor(
     device: GPUDevice,
@@ -1590,9 +1595,19 @@ export class WebGPURenderer implements IRenderer {
     };
     this.mainColorAtt = {
       view: this.shadowView, // replaced in render()
-      clearValue: { r: 0.45, g: 0.72, b: 0.96, a: 1.0 },
+      clearValue: this.clearColorObj,
       loadOp: 'clear',
       storeOp: this.sampleCount > 1 ? 'discard' : 'store',
+    };
+    this.statsObj = {
+      backend: 'WebGPU',
+      tier: this.tier,
+      gpuTimeMs: 0,
+      hasTimestampQueries: this.hasTimestamps,
+      msaaSamples: this.sampleCount,
+      shadowRes: this.shadowRes,
+      drawCalls: 0,
+      instances: 0,
     };
     this.mainDepthAtt = {
       view: this.shadowView, // replaced in resize()
@@ -1887,12 +1902,27 @@ export class WebGPURenderer implements IRenderer {
     this.device.queue.writeBuffer(this.frameUniformBuf, 0, u.buffer, u.byteOffset, u.byteLength);
 
     // Upload only active instance ranges (ZERO .subarray() allocations via 5-arg writeBuffer!)
-    if (batches.brickOpaqueCount > 0) {
-      this.device.queue.writeBuffer(
-        this.instBrickOpaqueBuf, 0,
-        batches.brickOpaque.buffer, batches.brickOpaque.byteOffset,
-        batches.brickOpaqueCount * INSTANCE_BYTES
-      );
+    const sameBatches = batches === this.lastBatches;
+    if (sameBatches && batches.staticBrickOpaqueVersion === this.lastStaticBrickVer) {
+      const staticCount = batches.staticBrickOpaqueCount;
+      const tailCount = batches.brickOpaqueCount - staticCount;
+      if (tailCount > 0) {
+        const byteOff = staticCount * INSTANCE_BYTES;
+        this.device.queue.writeBuffer(
+          this.instBrickOpaqueBuf, byteOff,
+          batches.brickOpaque.buffer, batches.brickOpaque.byteOffset + byteOff,
+          tailCount * INSTANCE_BYTES
+        );
+      }
+    } else {
+      if (batches.brickOpaqueCount > 0) {
+        this.device.queue.writeBuffer(
+          this.instBrickOpaqueBuf, 0,
+          batches.brickOpaque.buffer, batches.brickOpaque.byteOffset,
+          batches.brickOpaqueCount * INSTANCE_BYTES
+        );
+      }
+      this.lastStaticBrickVer = batches.staticBrickOpaqueVersion;
     }
     if (batches.brickTranspCount > 0) {
       this.device.queue.writeBuffer(
@@ -1901,13 +1931,28 @@ export class WebGPURenderer implements IRenderer {
         batches.brickTranspCount * INSTANCE_BYTES
       );
     }
-    if (batches.wedgeOpaqueCount > 0) {
-      this.device.queue.writeBuffer(
-        this.instWedgeOpaqueBuf, 0,
-        batches.wedgeOpaque.buffer, batches.wedgeOpaque.byteOffset,
-        batches.wedgeOpaqueCount * INSTANCE_BYTES
-      );
+    if (sameBatches && batches.staticWedgeOpaqueVersion === this.lastStaticWedgeVer) {
+      const staticCount = batches.staticWedgeOpaqueCount;
+      const tailCount = batches.wedgeOpaqueCount - staticCount;
+      if (tailCount > 0) {
+        const byteOff = staticCount * INSTANCE_BYTES;
+        this.device.queue.writeBuffer(
+          this.instWedgeOpaqueBuf, byteOff,
+          batches.wedgeOpaque.buffer, batches.wedgeOpaque.byteOffset + byteOff,
+          tailCount * INSTANCE_BYTES
+        );
+      }
+    } else {
+      if (batches.wedgeOpaqueCount > 0) {
+        this.device.queue.writeBuffer(
+          this.instWedgeOpaqueBuf, 0,
+          batches.wedgeOpaque.buffer, batches.wedgeOpaque.byteOffset,
+          batches.wedgeOpaqueCount * INSTANCE_BYTES
+        );
+      }
+      this.lastStaticWedgeVer = batches.staticWedgeOpaqueVersion;
     }
+    this.lastBatches = batches;
     if (batches.wedgeTranspCount > 0) {
       this.device.queue.writeBuffer(
         this.instWedgeTranspBuf, 0,
@@ -2001,10 +2046,13 @@ export class WebGPURenderer implements IRenderer {
       this.mainColorAtt.resolveTarget = swapView;
     } else {
       this.mainColorAtt.view = swapView;
-      delete this.mainColorAtt.resolveTarget;
+      this.mainColorAtt.resolveTarget = undefined;
     }
 
-    this.mainColorAtt.clearValue = { r: atmosphere.skyHorizon[0], g: atmosphere.skyHorizon[1], b: atmosphere.skyHorizon[2], a: 1.0 };
+    this.clearColorObj.r = atmosphere.skyHorizon[0];
+    this.clearColorObj.g = atmosphere.skyHorizon[1];
+    this.clearColorObj.b = atmosphere.skyHorizon[2];
+    this.mainColorAtt.clearValue = this.clearColorObj;
     const rp = enc.beginRenderPass(this.mainPassDesc);
 
     // Opaque instanced meshes
@@ -2109,6 +2157,8 @@ export class WebGPURenderer implements IRenderer {
     }
 
     this.lastDrawCalls = draws;
+    let propTotal = 0;
+    for (let k = 0; k < batches.propCount.length; k++) propTotal += batches.propCount[k];
     this.lastInstances =
       batches.brickOpaqueCount +
       batches.brickTranspCount +
@@ -2117,20 +2167,15 @@ export class WebGPURenderer implements IRenderer {
       batches.headCount +
       batches.sphereCount +
       batches.swordCount +
-      batches.propCount.reduce((a, b) => a + b, 0);
+      propTotal;
   }
 
   public getStats(): RendererStats {
-    return {
-      backend: 'WebGPU',
-      tier: this.tier,
-      gpuTimeMs: this.lastGpuTimeMs,
-      hasTimestampQueries: this.hasTimestamps,
-      msaaSamples: this.sampleCount,
-      shadowRes: this.shadowRes,
-      drawCalls: this.lastDrawCalls,
-      instances: this.lastInstances,
-    };
+    const s = this.statsObj;
+    s.gpuTimeMs = this.lastGpuTimeMs;
+    s.drawCalls = this.lastDrawCalls;
+    s.instances = this.lastInstances;
+    return s;
   }
 
   public dispose(): void {

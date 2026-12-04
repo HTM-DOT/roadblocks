@@ -38,7 +38,7 @@ import { DISASTER_MAPS } from '../engine/maps';
 import { renderAvatarPortrait } from '../engine/thumbnails';
 import { PLACE_BY_ID, PLACE_BY_MODE, type PlaceId } from '../platform/places';
 import { platformApi } from '../platform/api';
-import type { PublishedPlaceRecord } from '../../server/types';
+import { unpackBricks, type PublishedPlaceRecord } from '../../server/types';
 import { store } from '../platform/store';
 import type { DiscoveredServer, ServerDiscovery } from '../platform/discovery';
 import { BRICK_PALETTE } from '../engine/avatar';
@@ -90,7 +90,8 @@ export class InPageGameClient implements HudBridge {
   private container: HTMLElement;
   private discovery: ServerDiscovery;
   private onLeave: (summary: SessionSummary) => void;
-  private onSwitchPlace: (targetPlaceId: PlaceId) => void;
+  private onSwitchPlace: (targetPlaceId: string) => void;
+  private onAsyncSessionReward?: (summary: SessionSummary) => void;
 
   private req: LaunchRequest;
   private serverId = '';
@@ -149,7 +150,7 @@ export class InPageGameClient implements HudBridge {
   // Crossroads Teleport Prompt
   private teleportOverlay!: HTMLElement;
   private teleportTitleEl!: HTMLElement;
-  private pendingTeleportPlace: PlaceId | null = null;
+  private pendingTeleportPlace: string | null = null;
 
   // Pooled 3D labels
   private readonly labelNodes: HTMLElement[] = [];
@@ -183,13 +184,15 @@ export class InPageGameClient implements HudBridge {
     req: LaunchRequest,
     discovery: ServerDiscovery,
     onLeave: (summary: SessionSummary) => void,
-    onSwitchPlace: (targetPlaceId: PlaceId) => void
+    onSwitchPlace: (targetPlaceId: string) => void,
+    onAsyncSessionReward?: (summary: SessionSummary) => void
   ) {
     this.req = req;
     this.currentPlaceId = req.placeId;
     this.discovery = discovery;
     this.onLeave = onLeave;
     this.onSwitchPlace = onSwitchPlace;
+    this.onAsyncSessionReward = onAsyncSessionReward;
 
     this.container = document.createElement('div');
     this.container.id = 'blox-game-client';
@@ -209,17 +212,26 @@ export class InPageGameClient implements HudBridge {
       localName: platformApi.getActiveUsername(),
       localAvatar: platformApi.getActiveAvatar(),
       localCustomTShirt: platformApi.getActiveCustomTShirtPixels(),
-      customPlace: req.customPlace ? { title: req.customPlace.title, bricks: req.customPlace.bricks || [], tools: req.customPlace.tools, scripts: req.customPlace.scripts, customSfx: req.customPlace.customSfx, customTools: req.customPlace.customTools, customGui: req.customPlace.customGui, joints: req.customPlace.joints, killPlaneY: req.customPlace.killPlaneY } : undefined,
+      customPlace: req.customPlace ? { title: req.customPlace.title, bricks: req.customPlace.packedBricks ? unpackBricks(req.customPlace.packedBricks) : (req.customPlace.bricks || []), tools: req.customPlace.tools, scripts: req.customPlace.scripts, customSfx: req.customPlace.customSfx, customTools: req.customPlace.customTools, customGui: req.customPlace.customGui, joints: req.customPlace.joints, killPlaneY: req.customPlace.killPlaneY } : undefined,
       onScriptLog: (line) => this.appendScriptLog(line),
       playtestDataStore: !!req.isStudioTest,
       qualityScale: prof.settings.qualityScale,
       volume: prof.settings.volume,
       shiftLock: prof.settings.shiftLock,
       mouseSensitivity: prof.settings.mouseSensitivity ?? 1,
-      onPortalPrompt: (targetMode) => {
-        const target = PLACE_BY_MODE[targetMode];
-        if (!target || target.id === this.currentPlaceId) return;
-        this.showTeleportPrompt(target.id);
+      onPortalPrompt: (target: string | number) => {
+        const targetId = typeof target === 'number' ? PLACE_BY_MODE[target]?.id : String(target || '').trim();
+        if (!targetId || targetId === this.currentPlaceId) return;
+        this.showTeleportPrompt(targetId);
+      },
+      onAwardBadge: (badgeId: string) => {
+        if (platformApi.isOnlineMode()) return;
+        const official = PLACE_BY_ID[this.currentPlaceId as PlaceId];
+        if (!official) return;
+        const awarded = store.awardBadge(official.id, badgeId);
+        if (awarded) {
+          this.onAnnouncement(`Badge Unlocked: ${awarded.name} (+${awarded.rewardTix} Tix, +${awarded.rewardBux} R$)`);
+        }
       },
       onSessionEvent: (ev) => {
         if (ev.type === 'ko') this.sessionKos++;
@@ -311,7 +323,7 @@ export class InPageGameClient implements HudBridge {
       }
       this.discovery.startHostingBeacon({
         serverId: this.serverId,
-        placeId: (place?.id || 'crossroads'),
+        placeId: this.currentPlaceId,
         serverName: this.req.serverName || `${uname}'s ${place?.shortTitle || placeTitle}`,
         hostName: prof.username,
         roomCode: this.roomCode,
@@ -343,7 +355,7 @@ export class InPageGameClient implements HudBridge {
   private syncHostBeacon(): void {
     if (this.req.mode !== 'host' || this.disposed) return;
     this.discovery.updateHostedServer({
-      placeId: (PLACE_BY_ID[this.currentPlaceId as PlaceId]?.id || 'crossroads'),
+      placeId: this.currentPlaceId,
       players: this.engine.getRosterPlayers(),
     });
   }
@@ -759,10 +771,11 @@ export class InPageGameClient implements HudBridge {
     this.bindCanvasTouch(this.canvas);
   }
 
-  private showTeleportPrompt(targetPlaceId: PlaceId): void {
+  private showTeleportPrompt(targetPlaceId: string): void {
     this.pendingTeleportPlace = targetPlaceId;
-    const place = PLACE_BY_ID[targetPlaceId];
-    this.teleportTitleEl.textContent = `Teleport to ${place.title}?`;
+    const place = PLACE_BY_ID[targetPlaceId as PlaceId];
+    const comm = !place ? platformApi.communityPlaces.find((p) => p.id === targetPlaceId) : null;
+    this.teleportTitleEl.textContent = `Teleport to ${place?.title || comm?.title || targetPlaceId}?`;
     this.teleportOverlay.classList.remove('hidden');
     this.engine.setPhase('paused');
     this.menuOverlay.classList.add('hidden');
@@ -925,7 +938,7 @@ export class InPageGameClient implements HudBridge {
     this.onLeave(summary);
   }
 
-  private leaveAndSwitch(targetPlaceId: PlaceId): void {
+  private leaveAndSwitch(targetPlaceId: string): void {
     if (this.disposed) return;
     this.finalizeSession();
     this.dispose();
@@ -933,19 +946,40 @@ export class InPageGameClient implements HudBridge {
   }
 
   private finalizeSession(): SessionSummary {
+    const placeId = this.currentPlaceId;
+    const rounds = Math.max(1, this.sessionRounds);
+    if (platformApi.isOnlineMode()) {
+      if (platformApi.isOnline() && platformApi.currentUser) {
+        platformApi
+          .recordSessionResult(placeId, this.sessionKos, this.sessionWins, rounds, this.sessionChat, this.sessionObbyBest)
+          .then((res) => {
+            if (res.earnedTix > 0 || res.earnedBux > 0 || res.newBadges.length > 0) {
+              this.onAsyncSessionReward?.({
+                placeId,
+                earnedTix: res.earnedTix,
+                earnedBux: res.earnedBux,
+                newBadges: res.newBadges,
+              });
+            }
+          })
+          .catch(() => {});
+      }
+      return { placeId, earnedTix: 0, earnedBux: 0, newBadges: [] };
+    }
+    const official = PLACE_BY_ID[placeId as PlaceId];
+    if (!official) {
+      return { placeId, earnedTix: 0, earnedBux: 0, newBadges: [] };
+    }
     const res = store.recordSessionResult(
-      (PLACE_BY_ID[this.currentPlaceId as PlaceId]?.id || 'crossroads'),
+      official.id,
       this.sessionKos,
       this.sessionWins,
-      Math.max(1, this.sessionRounds),
+      rounds,
       this.sessionChat,
       this.sessionObbyBest
     );
-    if (platformApi.isOnline() && platformApi.currentUser) {
-      platformApi.recordSessionResult(this.currentPlaceId, this.sessionKos, this.sessionWins, Math.max(1, this.sessionRounds), this.sessionChat, this.sessionObbyBest).catch(() => {});
-    }
     return {
-      placeId: this.currentPlaceId,
+      placeId,
       earnedTix: res.earnedTix,
       earnedBux: res.earnedBux,
       newBadges: res.newBadges,
@@ -1046,9 +1080,11 @@ export class InPageGameClient implements HudBridge {
     const s = sec % 60;
     this.timerEl.textContent = `${m}:${s < 10 ? '0' : ''}${s}`;
 
-    if (world.mode === MODE_DISASTER) {
+    if (world.mode === MODE_DISASTER || world.disasterModeEnabled) {
       const mapMeta = DISASTER_MAPS[world.disasterMapId] || DISASTER_MAPS[0];
-      this.modeTitleEl.textContent = `Natural Disaster · ${mapMeta.name}`;
+      if (world.mode === MODE_DISASTER && mapMeta?.name) {
+        this.modeTitleEl.textContent = `Natural Disaster · ${mapMeta.name}`;
+      }
 
       this.disasterPhaseEl.classList.remove('hidden');
       if (world.disasterPhase === DISASTER_PHASE_INTERMISSION) {
@@ -1075,7 +1111,7 @@ export class InPageGameClient implements HudBridge {
         if (alertKey !== this.lastClientDisasterKey) {
           this.lastClientDisasterKey = alertKey;
           if (!this.disasterAlertActive) {
-            this.onDisasterAlert(world.disasterType, world.disasterType2, world.disasterEvent, mapMeta.name);
+            this.onDisasterAlert(world.disasterType, world.disasterType2, world.disasterEvent, mapMeta?.name ?? '');
           }
         }
       } else {

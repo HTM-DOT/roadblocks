@@ -5,7 +5,6 @@
 // Completely functional offline without lan-signal.mjs!
 
 import type { AvatarConfig } from '../engine/avatar';
-import type { PlaceId } from './places';
 
 export interface ServerPlayerInfo {
   name: string;
@@ -15,7 +14,7 @@ export interface ServerPlayerInfo {
 
 export interface DiscoveredServer {
   serverId: string;
-  placeId: PlaceId;
+  placeId: string;
   serverName: string;
   hostName: string;
   roomCode: string;
@@ -222,11 +221,11 @@ export class ServerDiscovery {
     return Array.from(out.values()).sort((a, b) => b.players.length - a.players.length);
   }
 
-  public getServersForPlace(placeId: PlaceId): DiscoveredServer[] {
+  public getServersForPlace(placeId: string): DiscoveredServer[] {
     return this.getAllServers().filter((s) => s.placeId === placeId);
   }
 
-  public getActivePlayersForPlace(placeId: PlaceId): number {
+  public getActivePlayersForPlace(placeId: string): number {
     let sum = 0;
     for (const s of this.getServersForPlace(placeId)) {
       sum += s.players.length;

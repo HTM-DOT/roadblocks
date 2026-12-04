@@ -79,6 +79,7 @@ function makeOfficialSystemUser(spec: OfficialAccountSpec): UserRecord {
     ownedFaces: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
     ownedTShirts: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
     ownedCustomTShirts: [],
+    ownedGamepasses: [],
     badges: {},
     favorites: [],
     votes: {},
@@ -116,6 +117,7 @@ function createInitialState(): DbStateSnapshot {
     limitedMeta: {},
     limitedInstances: {},
     trades: {},
+    gamepasses: {},
   };
 }
 
@@ -130,7 +132,7 @@ export interface PersistenceBackend {
   readonly kind: 'local-file' | 'postgres';
 }
 
-class LocalFileBackend implements PersistenceBackend {
+export class LocalFileBackend implements PersistenceBackend {
   public readonly kind = 'local-file' as const;
   private filePath: string;
 
@@ -313,6 +315,9 @@ export class RoadblocksRepository {
    */
   public async withEconomyLock<T>(fn: () => Promise<T> | T): Promise<T> {
     const run = this.economyQueue.then(async () => {
+      if (this.dirtyPlaceRev.size > 0 || this.deletedPlaceRev.size > 0) {
+        await this.flushNow();
+      }
       await this.reloadFromBackend();
       finalizeDueLimiteds(this.state);
       const result = await fn();
@@ -356,6 +361,7 @@ export class RoadblocksRepository {
           limitedMeta: loaded.limitedMeta || {},
           limitedInstances: loaded.limitedInstances || {},
           trades: loaded.trades || {},
+          gamepasses: loaded.gamepasses && typeof loaded.gamepasses === 'object' && !Array.isArray(loaded.gamepasses) ? loaded.gamepasses : {},
         }
       : initial;
 
@@ -440,6 +446,7 @@ export class RoadblocksRepository {
           limitedMeta: loaded.limitedMeta || {},
           limitedInstances: loaded.limitedInstances || {},
           trades: loaded.trades || {},
+          gamepasses: loaded.gamepasses && typeof loaded.gamepasses === 'object' && !Array.isArray(loaded.gamepasses) ? loaded.gamepasses : {},
         };
         bootstrapLimitedCatalog(this.state);
         finalizeDueLimiteds(this.state);
@@ -501,6 +508,7 @@ export class RoadblocksRepository {
       ownedFaces: [0, 1, 2, 3, 4, 5],
       ownedTShirts: [0, 1, 2, 3, 4, 5],
       ownedCustomTShirts: [],
+      ownedGamepasses: [],
       badges: {},
       favorites: [],
       votes: {},
@@ -654,6 +662,15 @@ export class RoadblocksRepository {
     this.deletedPlaceRev.set(placeId, ++this.placeRevSeq);
     delete this.state.guestbook[placeId];
     delete this.state.highScores[placeId];
+    const deletedPassIds = new Set<string>();
+    if (this.state.gamepasses && typeof this.state.gamepasses === 'object' && !Array.isArray(this.state.gamepasses)) {
+      for (const [gpId, gp] of Object.entries(this.state.gamepasses)) {
+        if (gp && gp.placeId === placeId) {
+          deletedPassIds.add(gpId);
+          delete this.state.gamepasses[gpId];
+        }
+      }
+    }
     for (const u of Object.values(this.state.users)) {
       if (u.favorites.includes(placeId)) {
         u.favorites = u.favorites.filter((x) => x !== placeId);
@@ -664,6 +681,9 @@ export class RoadblocksRepository {
       }
       if (u.stats.visitsByPlace && u.stats.visitsByPlace[placeId] !== undefined) {
         delete u.stats.visitsByPlace[placeId];
+      }
+      if (deletedPassIds.size > 0 && Array.isArray(u.ownedGamepasses)) {
+        u.ownedGamepasses = u.ownedGamepasses.filter((id) => !deletedPassIds.has(id));
       }
     }
     this.scheduleSave();
