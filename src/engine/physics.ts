@@ -4115,6 +4115,7 @@ function stepDebris(world: WorldState, dt: number, cb?: SimCallbacks, isClient =
 
     // Spatial-grid floor collision across ALL modes (supports elevated floors in Obby, SFOTH, Spleef, Doomspire, Disaster, Hub)
     const minExtent = world.dHalfY[i];
+    let landed = false;
     if (world.dVelY[i] <= 0) {
       const cCount = world.querySpatialAABB(
         nx - world.dHalfX[i], ny - minExtent - 0.5, nz - world.dHalfZ[i],
@@ -4134,6 +4135,7 @@ function stepDebris(world: WorldState, dt: number, cb?: SimCallbacks, isClient =
         }
       }
       if (bestTop > -1e8) {
+        landed = true;
         ny = bestTop + minExtent;
         if (world.dVelY[i] < -5) {
           cb?.onSfx?.(SFX_CLATTER, nx, ny, nz);
@@ -4144,6 +4146,32 @@ function stepDebris(world: WorldState, dt: number, cb?: SimCallbacks, isClient =
         world.dAngX[i] *= 0.75;
         world.dAngY[i] *= 0.75;
         world.dAngZ[i] *= 0.75;
+      }
+    }
+    // Mode ground planes: fallback when no brick supports the body (standalone Hub is brick-only)
+    if (!landed && !(world.mode === MODE_HUB && world.standalonePlace)) {
+      if (world.mode === MODE_HUB && ny - minExtent < 0 && Math.abs(nx) < 70 && Math.abs(nz) < 70) {
+        ny = minExtent;
+        if (world.dVelY[i] < -5) {
+          cb?.onSfx?.(SFX_CLATTER, nx, ny, nz);
+        }
+        world.dVelY[i] = -world.dVelY[i] * 0.36;
+        world.dVelX[i] *= 0.78;
+        world.dVelZ[i] *= 0.78;
+        world.dAngX[i] *= 0.75;
+        world.dAngY[i] *= 0.75;
+        world.dAngZ[i] *= 0.75;
+      } else if (world.mode === MODE_DISASTER && ny - minExtent < 0 && Math.hypot(nx, nz) < 34) {
+        ny = minExtent;
+        if (world.dVelY[i] < -6) cb?.onSfx?.(SFX_CLATTER, nx, ny, nz);
+        world.dVelY[i] = -world.dVelY[i] * 0.34;
+        world.dVelX[i] *= 0.76;
+        world.dVelZ[i] *= 0.76;
+      } else if (world.mode === MODE_DOOMSPIRE && ny - minExtent < 0 && Math.abs(nx) < 12 && Math.abs(nz) < 12) {
+        ny = minExtent;
+        world.dVelY[i] = -world.dVelY[i] * 0.35;
+        world.dVelX[i] *= 0.78;
+        world.dVelZ[i] *= 0.78;
       }
     }
 

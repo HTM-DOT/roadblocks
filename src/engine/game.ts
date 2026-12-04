@@ -1487,9 +1487,14 @@ export class BloxGameEngine {
 
       if (this.phase === 'playing') {
         this.scriptRuntime.tick(this.world, dt, this.simCallbacks);
-        const next = stepRoundLogic(this.world, dt, this.simCallbacks);
-        if (next >= 0) {
-          this.selectMinigame(next);
+        if (!this.world.standalonePlace) {
+          const next = stepRoundLogic(this.world, dt, this.simCallbacks);
+          if (next >= 0) {
+            this.selectMinigame(next);
+          }
+        } else {
+          if (this.world.roundTimer > 0) this.world.roundTimer = Math.max(0, this.world.roundTimer - dt);
+          if (this.world.disasterGraceTimer > 0) this.world.disasterGraceTimer = Math.max(0, this.world.disasterGraceTimer - dt);
         }
       }
     } else {

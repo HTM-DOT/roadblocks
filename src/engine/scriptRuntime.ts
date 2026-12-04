@@ -1249,11 +1249,33 @@ export class BlockScriptRuntime {
         }
         if (node.fields.phase !== undefined) {
           const rawPh = String(node.fields.phase).trim();
+          let phaseSet = false;
           if (rawPh in DISASTER_PHASE_MAP) {
             world.disasterPhase = DISASTER_PHASE_MAP[rawPh];
+            phaseSet = true;
           } else if (rawPh !== '' && Number.isFinite(Number(rawPh))) {
             world.disasterPhase = Math.max(0, Math.min(3, Math.floor(Number(rawPh))));
+            phaseSet = true;
           }
+          if (phaseSet) {
+            if (world.disasterPhase === DISASTER_PHASE_INTERMISSION) {
+              world.roundPhase = 'intermission';
+              world.disasterGraceTimer = 0;
+            } else if (world.disasterPhase === DISASTER_PHASE_GRACE) {
+              world.roundPhase = 'active';
+              world.disasterGraceTimer = 6.0;
+            } else if (world.disasterPhase === DISASTER_PHASE_ACTIVE) {
+              world.roundPhase = 'active';
+              world.disasterGraceTimer = 0;
+            } else if (world.disasterPhase === DISASTER_PHASE_RECAP) {
+              world.roundPhase = 'ended';
+              world.disasterGraceTimer = 0;
+            }
+          }
+        }
+        if (node.inputs?.mapId !== undefined || (node.fields.mapId !== undefined && String(node.fields.mapId).trim() !== '')) {
+          const rawMap = this.evalNum(node, 'mapId', world, th);
+          world.disasterMapId = Math.max(0, Math.min(4, Math.floor(rawMap)));
         }
         if (node.fields.fallDamage !== undefined) {
           const fd = String(node.fields.fallDamage);
@@ -1490,9 +1512,14 @@ export class BlockScriptRuntime {
         this.hooks.onHudStat(lbl, val);
         return;
       }
-      case 'ui_round_timer':
-        world.roundTimer = Math.max(1, this.evalNum(node, 'sec', world, th));
+      case 'ui_round_timer': {
+        const sec = Math.max(1, this.evalNum(node, 'sec', world, th));
+        world.roundTimer = sec;
+        if (world.disasterModeEnabled && world.disasterPhase === DISASTER_PHASE_GRACE) {
+          world.disasterGraceTimer = sec;
+        }
         return;
+      }
       case 'ui_end_round': {
         const txt = this.evalStr(node, 'text', world, th);
         world.roundPhase = 'ended';

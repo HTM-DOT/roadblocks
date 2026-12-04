@@ -10,6 +10,7 @@ import {
   MAX_PLAYERS,
   MODE_HUB,
   MODE_DISASTER,
+  DISASTER_PHASE_INTERMISSION,
   DISASTER_PHASE_ACTIVE,
   MODE_TOOLS,
   BF_DYNAMIC,
@@ -881,6 +882,31 @@ export class ServerGameRoom {
       if (this.world.roundPhase === 'active' && this.world.disasterPhase === DISASTER_PHASE_ACTIVE) {
         this.world.pEliminated[slot] = 1;
       }
+    } else if (
+      this.world.standalonePlace &&
+      this.world.disasterModeEnabled &&
+      this.world.disasterPhase === DISASTER_PHASE_INTERMISSION
+    ) {
+      this.world.spawnPlayerAtMapSpawn(slot, this.simCallbacks);
+      const lobbyBricks = this.world.getBricksByTag('lobby_spawn');
+      if (lobbyBricks.length > 0) {
+        let chosen = -1;
+        for (let k = 0; k < lobbyBricks.length; k++) {
+          const bi = lobbyBricks[(slot + k) % lobbyBricks.length];
+          if (this.world.bActive[bi]) {
+            chosen = bi;
+            break;
+          }
+        }
+        if (chosen >= 0) {
+          this.world.pPosX[slot] = this.world.bPosX[chosen];
+          this.world.pPosY[slot] = this.world.bPosY[chosen] + this.world.bHalfY[chosen] + 0.6;
+          this.world.pPosZ[slot] = this.world.bPosZ[chosen];
+          this.world.pVelX[slot] = 0;
+          this.world.pVelY[slot] = 0;
+          this.world.pVelZ[slot] = 0;
+        }
+      }
     } else {
       this.world.spawnPlayerAtMapSpawn(slot, this.simCallbacks);
     }
@@ -1600,6 +1626,13 @@ export class ServerGameRoom {
             )
           )
         );
+      }
+    } else {
+      if (this.world.roundTimer > 0) {
+        this.world.roundTimer = Math.max(0, this.world.roundTimer - FIXED_DT);
+      }
+      if (this.world.disasterGraceTimer > 0) {
+        this.world.disasterGraceTimer = Math.max(0, this.world.disasterGraceTimer - FIXED_DT);
       }
     }
 
