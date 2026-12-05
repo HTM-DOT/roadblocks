@@ -17,6 +17,12 @@ import {
 } from './meshes';
 import { DEFAULT_ATMOSPHERE, type AtmosphereState } from './atmosphere';
 import {
+  LIVE_DECAL_ATLAS_H,
+  LIVE_DECAL_ATLAS_W,
+  getLiveDecalAtlasPixels,
+  getLiveDecalAtlasVersion,
+} from './liveDecals';
+import {
   RenderBatches,
   INSTANCE_BYTES,
   MAX_BRICK_INST,
@@ -136,6 +142,16 @@ ${WGSL_COMMON}
 @group(0) @binding(1) var<storage, read> instances: array<InstanceData>;
 @group(0) @binding(2) var shadowTex: texture_depth_2d;
 @group(0) @binding(3) var shadowSamp: sampler_comparison;
+@group(0) @binding(4) var liveDecalTex: texture_2d<f32>;
+@group(0) @binding(5) var liveDecalSamp: sampler;
+
+fn sampleLiveDecal(slot: i32, nx: f32, ny: f32) -> vec4<f32> {
+  let col = f32(slot - (slot / 16) * 16);
+  let row = f32(slot / 16);
+  let tx = clamp(nx, 0.5 / 128.0, 127.5 / 128.0);
+  let ty = clamp(ny, 0.5 / 128.0, 127.5 / 128.0);
+  return textureSampleLevel(liveDecalTex, liveDecalSamp, vec2<f32>((col + tx) / 16.0, (row + ty) / 7.0), 0.0);
+}
 
 struct VSIn {
   @location(0) pos: vec3<f32>,
@@ -194,6 +210,12 @@ fn evalClassicFace(lp: vec3<f32>, style: f32) -> vec4<f32> {
   let fx = lp.x;
   let fy = lp.y;
   let st = i32(style + 0.5);
+  if (st >= 200 && st <= 255) {
+    if (abs(fx) > 0.35 || abs(fy) > 0.35) { return vec4<f32>(0.0); }
+    let s = sampleLiveDecal(st - 200, (fx + 0.35) / 0.70, (fy + 0.35) / 0.70);
+    if (s.a <= 0.004) { return vec4<f32>(0.0); }
+    return vec4<f32>(s.rgb / max(s.a, 0.004), s.a);
+  }
   let inkCol = vec3<f32>(0.06, 0.06, 0.07);
   var ink = 0.0;
 
@@ -533,6 +555,10 @@ fn evalTShirt(lp: vec3<f32>, ln: vec3<f32>, baseCol: vec3<f32>, tid: i32) -> vec
   if (ln.z < 0.7) { return baseCol; }
   let u = lp.x;
   let v = lp.y;
+  if (tid >= 200 && tid <= 255) {
+    let s = sampleLiveDecal(56 + (tid - 200), u + 0.5, v + 0.5);
+    return baseCol * (1.0 - s.a) + s.rgb;
+  }
   if (tid == 1) {
     if (abs(u) < 0.30 && abs(v) < 0.30) {
       var c = vec3<f32>(0.97, 0.97, 0.98);
@@ -1518,6 +1544,11 @@ export class WebGPURenderer implements IRenderer {
   private shadowTex: GPUTexture;
   private shadowView: GPUTextureView;
   private shadowSamp: GPUSampler;
+  private liveDecalTex: GPUTexture;
+  private liveDecalView: GPUTextureView;
+  private liveDecalSamp: GPUSampler;
+  private liveDecalVer = -1;
+  private liveDecalAtlasAllocated = false;
 
   private frameUniformBuf: GPUBuffer;
   private readonly frameUniformData = new Float32Array(220); // 3 mat4 (48) + 7 vec4 (28) + 32 vec4 pointLights (128) + 1 mat4 lightViewProjFar (16) = 220 floats (880 bytes)
@@ -1689,6 +1720,25 @@ export class WebGPURenderer implements IRenderer {
       minFilter: 'linear',
     });
 
+    this.liveDecalTex = device.createTexture({
+      size: [1, 1],
+      format: 'rgba8unorm',
+      usage: GPUTextureUsage.TEXTURE_BINDING | (GPUTextureUsage.COPY_DST ?? 2),
+    });
+    device.queue.writeTexture?.(
+      { texture: this.liveDecalTex },
+      new Uint8Array(4),
+      { bytesPerRow: 4, rowsPerImage: 1 },
+      { width: 1, height: 1 }
+    );
+    this.liveDecalView = this.liveDecalTex.createView();
+    this.liveDecalSamp = device.createSampler({
+      magFilter: 'linear',
+      minFilter: 'linear',
+      addressModeU: 'clamp-to-edge',
+      addressModeV: 'clamp-to-edge',
+    });
+
     const mkShadowBG = (instBuf: GPUBuffer) =>
       device.createBindGroup({
         layout: this.shadowPipe.getBindGroupLayout(0),
@@ -1698,32 +1748,21 @@ export class WebGPURenderer implements IRenderer {
         ],
       });
 
-    const mkMainBG = (pipe: GPURenderPipeline, instBuf: GPUBuffer) =>
-      device.createBindGroup({
-        layout: pipe.getBindGroupLayout(0),
-        entries: [
-          { binding: 0, resource: { buffer: this.frameUniformBuf } },
-          { binding: 1, resource: { buffer: instBuf } },
-          { binding: 2, resource: this.shadowView },
-          { binding: 3, resource: this.shadowSamp },
-        ],
-      });
-
     this.shadowBG_Brick = mkShadowBG(this.instBrickOpaqueBuf);
     this.shadowBG_Wedge = mkShadowBG(this.instWedgeOpaqueBuf);
     this.shadowBG_Head = mkShadowBG(this.instHeadBuf);
     this.shadowBG_Sphere = mkShadowBG(this.instSphereBuf);
-    this.mainBG_Brick = mkMainBG(this.opaquePipe, this.instBrickOpaqueBuf);
-    this.mainBG_Transp = mkMainBG(this.transpPipe, this.instBrickTranspBuf);
-    this.mainBG_Wedge = mkMainBG(this.opaquePipe, this.instWedgeOpaqueBuf);
-    this.mainBG_WedgeTransp = mkMainBG(this.transpPipe, this.instWedgeTranspBuf);
-    this.mainBG_Head = mkMainBG(this.opaquePipe, this.instHeadBuf);
-    this.mainBG_Sphere = mkMainBG(this.opaquePipe, this.instSphereBuf);
-    this.mainBG_SphereTransp = mkMainBG(this.transpPipe, this.instSphereTranspBuf);
-    this.mainBG_CylTransp = mkMainBG(this.transpPipe, this.instCylTranspBuf);
-    this.mainBG_CwTransp = mkMainBG(this.transpPipe, this.instCwTranspBuf);
     this.shadowBG_Props = this.instPropBufs.map((b) => mkShadowBG(b));
-    this.mainBG_Props = this.instPropBufs.map((b) => mkMainBG(this.opaquePipe, b));
+    this.mainBG_Brick = this.mkMainBG(this.opaquePipe, this.instBrickOpaqueBuf);
+    this.mainBG_Transp = this.mkMainBG(this.transpPipe, this.instBrickTranspBuf);
+    this.mainBG_Wedge = this.mkMainBG(this.opaquePipe, this.instWedgeOpaqueBuf);
+    this.mainBG_WedgeTransp = this.mkMainBG(this.transpPipe, this.instWedgeTranspBuf);
+    this.mainBG_Head = this.mkMainBG(this.opaquePipe, this.instHeadBuf);
+    this.mainBG_Sphere = this.mkMainBG(this.opaquePipe, this.instSphereBuf);
+    this.mainBG_SphereTransp = this.mkMainBG(this.transpPipe, this.instSphereTranspBuf);
+    this.mainBG_CylTransp = this.mkMainBG(this.transpPipe, this.instCylTranspBuf);
+    this.mainBG_CwTransp = this.mkMainBG(this.transpPipe, this.instCwTranspBuf);
+    this.mainBG_Props = this.instPropBufs.map((b) => this.mkMainBG(this.opaquePipe, b));
     this.skyBG = device.createBindGroup({
       layout: this.skyPipe.getBindGroupLayout(0),
       entries: [{ binding: 0, resource: { buffer: this.frameUniformBuf } }],
@@ -2072,6 +2111,59 @@ export class WebGPURenderer implements IRenderer {
     }
   }
 
+  private mkMainBG(pipe: GPURenderPipeline, instBuf: GPUBuffer): GPUBindGroup {
+    return this.device.createBindGroup({
+      layout: pipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.frameUniformBuf } },
+        { binding: 1, resource: { buffer: instBuf } },
+        { binding: 2, resource: this.shadowView },
+        { binding: 3, resource: this.shadowSamp },
+        { binding: 4, resource: this.liveDecalView },
+        { binding: 5, resource: this.liveDecalSamp },
+      ],
+    });
+  }
+
+  private rebuildMainBindGroups(): void {
+    this.mainBG_Brick = this.mkMainBG(this.opaquePipe, this.instBrickOpaqueBuf);
+    this.mainBG_Transp = this.mkMainBG(this.transpPipe, this.instBrickTranspBuf);
+    this.mainBG_Wedge = this.mkMainBG(this.opaquePipe, this.instWedgeOpaqueBuf);
+    this.mainBG_WedgeTransp = this.mkMainBG(this.transpPipe, this.instWedgeTranspBuf);
+    this.mainBG_Head = this.mkMainBG(this.opaquePipe, this.instHeadBuf);
+    this.mainBG_Sphere = this.mkMainBG(this.opaquePipe, this.instSphereBuf);
+    this.mainBG_SphereTransp = this.mkMainBG(this.transpPipe, this.instSphereTranspBuf);
+    this.mainBG_CylTransp = this.mkMainBG(this.transpPipe, this.instCylTranspBuf);
+    this.mainBG_CwTransp = this.mkMainBG(this.transpPipe, this.instCwTranspBuf);
+    this.mainBG_Props = this.instPropBufs.map((b) => this.mkMainBG(this.opaquePipe, b));
+  }
+
+  private syncLiveDecalAtlas(): void {
+    const ver = getLiveDecalAtlasVersion();
+    if (ver === this.liveDecalVer) return;
+    const px = getLiveDecalAtlasPixels();
+    if (px) {
+      if (!this.liveDecalAtlasAllocated) {
+        this.liveDecalTex.destroy();
+        this.liveDecalTex = this.device.createTexture({
+          size: [LIVE_DECAL_ATLAS_W, LIVE_DECAL_ATLAS_H],
+          format: 'rgba8unorm',
+          usage: GPUTextureUsage.TEXTURE_BINDING | (GPUTextureUsage.COPY_DST ?? 2),
+        });
+        this.liveDecalView = this.liveDecalTex.createView();
+        this.liveDecalAtlasAllocated = true;
+        this.rebuildMainBindGroups();
+      }
+      this.device.queue.writeTexture?.(
+        { texture: this.liveDecalTex },
+        px,
+        { bytesPerRow: LIVE_DECAL_ATLAS_W * 4, rowsPerImage: LIVE_DECAL_ATLAS_H },
+        { width: LIVE_DECAL_ATLAS_W, height: LIVE_DECAL_ATLAS_H }
+      );
+    }
+    this.liveDecalVer = ver;
+  }
+
   public render(
     viewProj: Float32Array,
     invViewProj: Float32Array,
@@ -2083,6 +2175,7 @@ export class WebGPURenderer implements IRenderer {
     lightViewProjFar?: Float32Array
   ): void {
     if (this.lost) return;
+    this.syncLiveDecalAtlas();
     // Acquire swapchain texture first and guarantee MSAA/depth attachments match its exact dimensions!
     const swapTex = this.ctx.getCurrentTexture();
     const sw = swapTex.width || this.width;
@@ -2537,6 +2630,7 @@ export class WebGPURenderer implements IRenderer {
     this.depthTex?.destroy();
     this.msaaTex?.destroy();
     this.shadowTex.destroy();
+    this.liveDecalTex.destroy();
     this.frameUniformBuf.destroy();
     this.instBrickOpaqueBuf.destroy();
     this.instBrickTranspBuf.destroy();

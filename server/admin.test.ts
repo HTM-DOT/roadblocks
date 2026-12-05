@@ -140,3 +140,43 @@ test('HTTP admin portal: guard, live item launch, banners, theme, limited conver
     if (prevKey === undefined) delete process.env.ROADBLOCKS_ADMIN_KEY; else process.env.ROADBLOCKS_ADMIN_KEY = prevKey;
   }
 });
+
+test('Live JSON items: hat, face and tshirt share ID 200 without collision, preserve portraitMode and clamp built-ins', async () => {
+  const { FACE_DEFS, TSHIRT_DEFS, LIVE_FACE_LAYERS, LIVE_TSHIRT_LAYERS, registerLiveItems, sanitizeLiveItem } = await import('../src/engine/avatar');
+  const hat = sanitizeLiveItem({
+    kind: 'hat', id: 200, name: 'Test Scarf', desc: 'Warm.', currency: 'tix', price: 20, portraitMode: 'full',
+    parts: [{ s: 'torus', p: [0, -0.55, 0], d: [1.4, 0.6, 1.4], c: '#cc2229' }],
+  });
+  const face = sanitizeLiveItem({
+    kind: 'face', id: 200, name: 'Test Face', desc: 'Merry.', currency: 'tix', price: 25,
+    layers: [{ s: 'ellipse', p: [0, 0], d: [0.1, 0.1], c: '#111111' }],
+  });
+  const tshirt = sanitizeLiveItem({
+    kind: 'tshirt', id: 200, name: 'Test Knit', desc: 'Cozy.', currency: 'bux', price: 5, limitedUStock: 100,
+    layers: [{ s: 'rect', p: [0, 0], d: [0.6, 0.6], c: '#1e6b3a' }],
+  });
+  assert.equal(typeof hat, 'object');
+  assert.equal(typeof face, 'object');
+  assert.equal(typeof tshirt, 'object');
+  assert.equal((hat as any).portraitMode, 'full');
+  assert.equal((face as any).creator, 'Jemni');
+  assert.equal((tshirt as any).creator, 'Klautthe');
+
+  try {
+    registerLiveItems([hat as any, face as any, tshirt as any]);
+    assert.ok(HAT_DEFS.some((h) => h.id === 200));
+    assert.ok(FACE_DEFS.some((f) => f.id === 200));
+    assert.ok(TSHIRT_DEFS.some((t) => t.id === 200));
+    assert.equal(LIVE_FACE_LAYERS.get(200)?.length, 1);
+    assert.equal(LIVE_TSHIRT_LAYERS.get(200)?.length, 1);
+
+    // Live IDs pass through; invalid built-in index 30 clamps to 0 (not 30!)
+    const av = sanitizeAvatar({ hat: 200, face: 200, tshirt: 200 });
+    assert.equal(av.hat, 200);
+    assert.equal(av.face, 200);
+    assert.equal(av.tshirt, 200);
+    assert.equal(sanitizeAvatar({ hat: 30 }).hat, 0);
+  } finally {
+    registerLiveItems([]);
+  }
+});

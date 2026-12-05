@@ -130,6 +130,12 @@ interface GPUQueue {
     dataOffset?: number,
     size?: number
   ): void;
+  writeTexture(
+    destination: { texture: GPUTexture },
+    data: ArrayBufferView | ArrayBuffer,
+    dataLayout: { bytesPerRow: number; rowsPerImage?: number },
+    size: { width: number; height: number; depthOrArrayLayers?: number }
+  ): void;
   submit(cmds: GPUCommandBuffer[]): void;
 }
 
@@ -183,6 +189,7 @@ declare const GPUBufferUsage: {
 };
 
 declare const GPUTextureUsage: {
+  readonly COPY_DST: number;
   readonly TEXTURE_BINDING: number;
   readonly RENDER_ATTACHMENT: number;
 };

@@ -12,6 +12,12 @@ import {
 } from './meshes';
 import { DEFAULT_ATMOSPHERE, type AtmosphereState } from './atmosphere';
 import {
+  LIVE_DECAL_ATLAS_H,
+  LIVE_DECAL_ATLAS_W,
+  getLiveDecalAtlasPixels,
+  getLiveDecalAtlasVersion,
+} from './liveDecals';
+import {
   RenderBatches,
   INSTANCE_FLOATS,
   INSTANCE_BYTES,
@@ -129,15 +135,30 @@ uniform int uPointLightCount;
 uniform vec4 uPointLightPos[16];
 uniform vec4 uPointLightCol[16];
 uniform highp sampler2DShadow uShadowMap;
+uniform sampler2D uLiveDecalAtlas;
 uniform float uCsmEnabled;
 
 out vec4 fragColor;
+
+vec4 sampleLiveDecal(int slot, float nx, float ny) {
+  float col = float(slot - (slot / 16) * 16);
+  float row = float(slot / 16);
+  float tx = clamp(nx, 0.5 / 128.0, 127.5 / 128.0);
+  float ty = clamp(ny, 0.5 / 128.0, 127.5 / 128.0);
+  return textureLod(uLiveDecalAtlas, vec2((col + tx) / 16.0, (row + ty) / 7.0), 0.0);
+}
 
 vec4 evalClassicFace(vec3 lp, float style) {
   if (lp.z < 0.20) return vec4(0.0);
   float fx = lp.x;
   float fy = lp.y;
   int st = int(style + 0.5);
+  if (st >= 200 && st <= 255) {
+    if (abs(fx) > 0.35 || abs(fy) > 0.35) return vec4(0.0);
+    vec4 s = sampleLiveDecal(st - 200, (fx + 0.35) / 0.70, (fy + 0.35) / 0.70);
+    if (s.a <= 0.004) return vec4(0.0);
+    return vec4(s.rgb / max(s.a, 0.004), s.a);
+  }
   vec3 inkCol = vec3(0.06, 0.06, 0.07);
   float ink = 0.0;
 
@@ -482,6 +503,10 @@ vec3 evalTShirt(vec3 lp, vec3 ln, vec3 baseCol, int tid) {
   if (ln.z < 0.7) return baseCol;
   float u = lp.x; // -0.5..0.5
   float v = lp.y; // -0.5..0.5
+  if (tid >= 200 && tid <= 255) {
+    vec4 s = sampleLiveDecal(56 + (tid - 200), u + 0.5, v + 0.5);
+    return baseCol * (1.0 - s.a) + s.rgb;
+  }
   if (tid == 1) {
     // Roadblocks "R" Emblem
     if (abs(u) < 0.30 && abs(v) < 0.30) {
@@ -1441,6 +1466,9 @@ export class WebGL2FallbackRenderer implements IRenderer {
   private uPointLightPos: WebGLUniformLocation | null = null;
   private uPointLightCol: WebGLUniformLocation | null = null;
   private uShadowMap: WebGLUniformLocation | null = null;
+  private uLiveDecalAtlas: WebGLUniformLocation | null = null;
+  private liveDecalTex: WebGLTexture | null = null;
+  private liveDecalVer = -1;
 
   private uShadowLightVP: WebGLUniformLocation | null = null;
 
@@ -1554,6 +1582,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.uPointLightPos = gl.getUniformLocation(this.progMain, 'uPointLightPos');
     this.uPointLightCol = gl.getUniformLocation(this.progMain, 'uPointLightCol');
     this.uShadowMap = gl.getUniformLocation(this.progMain, 'uShadowMap');
+    this.uLiveDecalAtlas = gl.getUniformLocation(this.progMain, 'uLiveDecalAtlas');
 
     this.uShadowLightVP = gl.getUniformLocation(this.shadowProg, 'uLightVP');
 
@@ -1612,6 +1641,17 @@ export class WebGL2FallbackRenderer implements IRenderer {
 
         this.shadowTex = shadowTex;
         this.shadowFbo = shadowFbo;
+      }
+      const decalTex = gl.createTexture();
+      if (decalTex) {
+        gl.bindTexture(gl.TEXTURE_2D, decalTex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        this.liveDecalTex = decalTex;
       }
     }
 
@@ -1926,6 +1966,21 @@ export class WebGL2FallbackRenderer implements IRenderer {
       gl.bindTexture?.(gl.TEXTURE_2D, this.shadowTex);
       gl.uniform1i(this.uShadowMap, 1);
     }
+    if (this.liveDecalTex) {
+      gl.activeTexture?.(gl.TEXTURE2);
+      gl.bindTexture?.(gl.TEXTURE_2D, this.liveDecalTex);
+      const ver = getLiveDecalAtlasVersion();
+      if (ver !== this.liveDecalVer) {
+        const px = getLiveDecalAtlasPixels();
+        if (px) {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, LIVE_DECAL_ATLAS_W, LIVE_DECAL_ATLAS_H, 0, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        } else {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+        }
+        this.liveDecalVer = ver;
+      }
+      gl.uniform1i(this.uLiveDecalAtlas, 2);
+    }
 
     gl.depthMask(true);
     gl.disable(gl.BLEND);
@@ -2060,6 +2115,10 @@ export class WebGL2FallbackRenderer implements IRenderer {
       if (this.shadowTex) {
         gl.deleteTexture?.(this.shadowTex);
         this.shadowTex = null;
+      }
+      if (this.liveDecalTex) {
+        gl.deleteTexture?.(this.liveDecalTex);
+        this.liveDecalTex = null;
       }
       for (const m of [
         this.meshBrickOpaque,

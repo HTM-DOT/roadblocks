@@ -21,6 +21,7 @@ import {
   CLASSIC_AVATAR_PRESETS,
   avatarKey,
   liveHatTop,
+  onLiveItemsChanged,
 } from './avatar';
 import { PLACE_BY_ID, type PlaceId, type BadgeDef } from '../platform/places';
 import { loadOfficialPlaceJson, loadOfficialPlaceRecord } from '../platform/officialPlaces/lazy';
@@ -113,6 +114,10 @@ const lightViewProjMat = new Float32Array(16);
 
 const memThumbCache = new Map<string, string>();
 const memPortraitCache = new Map<string, string>();
+export function clearPortraitCache(): void {
+  memPortraitCache.clear();
+}
+onLiveItemsChanged(() => { memPortraitCache.clear(); });
 const memBadgeCache = new Map<string, string>();
 let lastThumbGenMs = 0;
 let placeRenderDepth = 0;

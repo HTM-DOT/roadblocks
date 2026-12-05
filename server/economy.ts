@@ -191,6 +191,35 @@ export function bootstrapLimitedCatalog(state: DbStateSnapshot, nowMs = Date.now
     }
   }
 
+  for (const t of TSHIRT_DEFS) {
+    if (t.id <= 0) continue;
+    const key = `tshirt:${t.id}`;
+    if (t.limitedUStock && t.limitedUStock > 0 && !limitedMeta[key]) {
+      const meta: LimitedItemMeta = {
+        itemKey: key,
+        status: 'limited-u',
+        stock: t.limitedUStock,
+        minted: 0,
+        recentSales: [],
+      };
+      limitedMeta[key] = meta;
+      mintInstancesForExistingOwners(state, meta, true, nowMs);
+      if (meta.stock !== undefined && meta.minted > meta.stock) {
+        meta.stock = meta.minted;
+      }
+      changed = true;
+    } else if (t.limitedScheduleHours && t.limitedScheduleHours > 0 && !limitedMeta[key]) {
+      limitedMeta[key] = {
+        itemKey: key,
+        status: 'scheduled',
+        scheduledLimitedAt: nowMs + t.limitedScheduleHours * 3_600_000,
+        minted: 0,
+        recentSales: [],
+      };
+      changed = true;
+    }
+  }
+
   return changed;
 }
 

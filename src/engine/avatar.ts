@@ -68,6 +68,9 @@ export interface FaceDef extends PricedItemDef {
   creator: 'Jemni';
   desc: string;
   featured?: boolean;
+  /** Live (admin-launched JSON) items only: 2D SDF decal layers. */
+  kind?: 'face';
+  layers?: LiveDecalLayer[];
 }
 
 export const FACE_DEFS: readonly FaceDef[] = [
@@ -106,6 +109,7 @@ export interface HatDef extends PricedItemDef {
   featured?: boolean;
   portraitMode?: 'bust' | 'full';
   /** Live (admin-launched JSON) items only: primitive parts drawn by pushHat. */
+  kind?: 'hat';
   parts?: LiveHatPart[];
 }
 
@@ -222,6 +226,56 @@ export function sanitizeLiveHat(raw: unknown): HatDef | string {
   }
   const previewHex = typeof o.previewHex === 'string' && HEX_RE.test(o.previewHex) ? o.previewHex : parts[0].c;
   const def: HatDef = { id, name, desc, currency, price, creator: 'Klautthe', previewHex, parts };
+  if (o.kind === 'hat') def.kind = 'hat';
+  if (o.featured === true) def.featured = true;
+  if (o.portraitMode !== undefined) {
+    if (o.portraitMode !== 'bust' && o.portraitMode !== 'full') return 'portraitMode must be bust or full.';
+    def.portraitMode = o.portraitMode;
+  }
+  if (o.limitedUStock !== undefined) {
+    const s = o.limitedUStock;
+    if (typeof s !== 'number' || !Number.isInteger(s) || s < 1 || s > 100_000) return 'limitedUStock must be an integer 1..100000.';
+    def.limitedUStock = s;
+  }
+  return def;
+}
+
+export type LiveItemKind = 'hat' | 'face' | 'tshirt';
+export type LiveItemDef =
+  | (HatDef & { kind?: 'hat' })
+  | (FaceDef & { kind: 'face' })
+  | (TShirtDef & { kind: 'tshirt' });
+
+export const LIVE_FACE_LAYERS = new Map<number, LiveDecalLayer[]>();
+export const LIVE_TSHIRT_LAYERS = new Map<number, LiveDecalLayer[]>();
+
+const liveChangeListeners: Array<() => void> = [];
+export function onLiveItemsChanged(fn: () => void): void {
+  if (!liveChangeListeners.includes(fn)) liveChangeListeners.push(fn);
+}
+function notifyLiveItemsChanged(): void {
+  for (const fn of liveChangeListeners) {
+    try { fn(); } catch { /* ignore */ }
+  }
+}
+
+export function sanitizeLiveFace(raw: unknown): (FaceDef & { kind: 'face' }) | string {
+  if (!raw || typeof raw !== 'object') return 'Item must be a JSON object.';
+  const o = raw as Record<string, unknown>;
+  const id = o.id;
+  if (typeof id !== 'number' || !Number.isInteger(id) || id < LIVE_HAT_MIN_ID || id > LIVE_HAT_MAX_ID) {
+    return `id must be an integer from ${LIVE_HAT_MIN_ID} to ${LIVE_HAT_MAX_ID}.`;
+  }
+  const name = typeof o.name === 'string' ? o.name.trim() : '';
+  if (!name || name.length > 40) return 'name is required (max 40 chars).';
+  const desc = typeof o.desc === 'string' ? o.desc.trim().slice(0, 200) : '';
+  const currency = o.currency ?? 'tix';
+  if (currency !== 'free' && currency !== 'tix' && currency !== 'bux') return 'currency must be free, tix or bux.';
+  const price = currency === 'free' ? 0 : o.price;
+  if (typeof price !== 'number' || !Number.isInteger(price) || price < 0 || price > 1_000_000) return 'price must be an integer 0..1000000.';
+  const layers = sanitizeLiveDecalLayers(o.layers);
+  if (typeof layers === 'string') return layers;
+  const def: FaceDef & { kind: 'face' } = { kind: 'face', id, name, desc, currency, price, creator: 'Jemni', layers };
   if (o.featured === true) def.featured = true;
   if (o.limitedUStock !== undefined) {
     const s = o.limitedUStock;
@@ -231,8 +285,44 @@ export function sanitizeLiveHat(raw: unknown): HatDef | string {
   return def;
 }
 
+export function sanitizeLiveTShirt(raw: unknown): (TShirtDef & { kind: 'tshirt' }) | string {
+  if (!raw || typeof raw !== 'object') return 'Item must be a JSON object.';
+  const o = raw as Record<string, unknown>;
+  const id = o.id;
+  if (typeof id !== 'number' || !Number.isInteger(id) || id < LIVE_HAT_MIN_ID || id > LIVE_HAT_MAX_ID) {
+    return `id must be an integer from ${LIVE_HAT_MIN_ID} to ${LIVE_HAT_MAX_ID}.`;
+  }
+  const name = typeof o.name === 'string' ? o.name.trim() : '';
+  if (!name || name.length > 40) return 'name is required (max 40 chars).';
+  const desc = typeof o.desc === 'string' ? o.desc.trim().slice(0, 200) : '';
+  const currency = o.currency ?? 'tix';
+  if (currency !== 'free' && currency !== 'tix' && currency !== 'bux') return 'currency must be free, tix or bux.';
+  const price = currency === 'free' ? 0 : o.price;
+  if (typeof price !== 'number' || !Number.isInteger(price) || price < 0 || price > 1_000_000) return 'price must be an integer 0..1000000.';
+  const layers = sanitizeLiveDecalLayers(o.layers);
+  if (typeof layers === 'string') return layers;
+  const previewHex = typeof o.previewHex === 'string' && HEX_RE.test(o.previewHex) ? o.previewHex : layers[0].c;
+  const def: TShirtDef & { kind: 'tshirt' } = { kind: 'tshirt', id, name, desc, currency, price, creator: 'Klautthe', previewHex, layers };
+  if (o.featured === true) def.featured = true;
+  if (o.limitedUStock !== undefined) {
+    const s = o.limitedUStock;
+    if (typeof s !== 'number' || !Number.isInteger(s) || s < 1 || s > 100_000) return 'limitedUStock must be an integer 1..100000.';
+    def.limitedUStock = s;
+  }
+  return def;
+}
+
+export function sanitizeLiveItem(raw: unknown): LiveItemDef | string {
+  if (!raw || typeof raw !== 'object') return 'Item must be a JSON object.';
+  const kind = (raw as Record<string, unknown>).kind;
+  if (kind === undefined || kind === 'hat') return sanitizeLiveHat(raw);
+  if (kind === 'face') return sanitizeLiveFace(raw);
+  if (kind === 'tshirt') return sanitizeLiveTShirt(raw);
+  return 'kind must be hat, face or tshirt.';
+}
+
 /** Replaces every live hat in HAT_DEFS (and the render tables) with `defs`. */
-export function registerLiveHats(defs: readonly HatDef[]): void {
+export function registerLiveHats(defs: readonly HatDef[], notify = true): void {
   // HAT_DEFS is readonly for callers; live items are the one sanctioned runtime mutation.
   const all = HAT_DEFS as HatDef[];
   for (let i = all.length - 1; i >= 0; i--) if (all[i].id >= LIVE_HAT_MIN_ID) all.splice(i, 1);
@@ -254,6 +344,36 @@ export function registerLiveHats(defs: readonly HatDef[]): void {
     }));
     LIVE_HAT_TOP.set(def.id, top);
   }
+  if (notify) notifyLiveItemsChanged();
+}
+
+/** Replaces every live face, T-shirt, and hat across catalog tables and rebuilds the 2D decal atlas. */
+export function registerLiveItems(defs: readonly LiveItemDef[]): void {
+  const hats: HatDef[] = [];
+  const faces = FACE_DEFS as FaceDef[];
+  const tshirts = TSHIRT_DEFS as TShirtDef[];
+  for (let i = faces.length - 1; i >= 0; i--) if (faces[i].id >= LIVE_HAT_MIN_ID) faces.splice(i, 1);
+  for (let i = tshirts.length - 1; i >= 0; i--) if (tshirts[i].id >= LIVE_HAT_MIN_ID) tshirts.splice(i, 1);
+  LIVE_FACE_LAYERS.clear();
+  LIVE_TSHIRT_LAYERS.clear();
+
+  for (const def of defs) {
+    if (!def || def.id < LIVE_HAT_MIN_ID || def.id > LIVE_HAT_MAX_ID) continue;
+    if (def.kind === 'face') {
+      if (!def.layers || def.layers.length === 0) continue;
+      faces.push(def);
+      LIVE_FACE_LAYERS.set(def.id, def.layers);
+    } else if (def.kind === 'tshirt') {
+      if (!def.layers || def.layers.length === 0) continue;
+      tshirts.push(def);
+      LIVE_TSHIRT_LAYERS.set(def.id, def.layers);
+    } else {
+      hats.push(def);
+    }
+  }
+  registerLiveHats(hats, false);
+  rebuildLiveDecalAtlas(LIVE_FACE_LAYERS, LIVE_TSHIRT_LAYERS);
+  notifyLiveItemsChanged();
 }
 
 /** Shop label for a hat: Free, Tix, or R$. */
@@ -262,12 +382,19 @@ export const hatPriceLabel = (h: HatDef): string => formatItemPrice(h);
 export interface TShirtDef extends PricedItemDef {
   id: number;
   name: string;
+  /** Hours from initial server boot until this item becomes Limited (off-sale & tradable). */
+  limitedScheduleHours?: number;
+  /** Fixed serial stock for items born as Limited-U. */
+  limitedUStock?: number;
   /** If set, item can only be purchased primarily through the referenced bundle ID. */
   bundleOnly?: string;
   creator: 'Klautthe';
   desc: string;
   previewHex: string;
   featured?: boolean;
+  /** Live (admin-launched JSON) items only: 2D SDF decal layers. */
+  kind?: 'tshirt';
+  layers?: LiveDecalLayer[];
 }
 
 export const TSHIRT_DEFS: readonly TShirtDef[] = [
@@ -396,7 +523,7 @@ export function getOfficialItemDef(itemKey: string): OfficialItemRef | null {
   if (kind === 'tshirt') {
     const t = TSHIRT_DEFS.find((x) => x.id === id);
     if (!t) return null;
-    return { kind: 'tshirt', id: t.id, itemKey, name: t.name, currency: t.currency, price: t.price, bundleOnly: t.bundleOnly };
+    return { kind: 'tshirt', id: t.id, itemKey, name: t.name, currency: t.currency, price: t.price, limitedScheduleHours: t.limitedScheduleHours, limitedUStock: t.limitedUStock, bundleOnly: t.bundleOnly };
   }
   return null;
 }
@@ -412,6 +539,12 @@ export interface AvatarConfig {
   hat: number;
   tshirt: number;
 }
+
+import {
+  rebuildLiveDecalAtlas,
+  sanitizeLiveDecalLayers,
+  type LiveDecalLayer,
+} from './liveDecals';
 
 export const AVATAR_BYTES = 9;
 
@@ -467,6 +600,10 @@ export function defaultAvatar(): AvatarConfig {
   return { ...CLASSIC_AVATAR_PRESETS[0].config };
 }
 
+const BUILTIN_FACE_COUNT = FACE_DEFS.length;
+const BUILTIN_HAT_COUNT = HAT_DEFS.length;
+const BUILTIN_TSHIRT_COUNT = TSHIRT_DEFS.length;
+
 export function sanitizeAvatar(raw: Partial<AvatarConfig> | null | undefined): AvatarConfig {
   const def = defaultAvatar();
   if (!raw || typeof raw !== 'object') return def;
@@ -480,11 +617,15 @@ export function sanitizeAvatar(raw: Partial<AvatarConfig> | null | undefined): A
     rightArm: clampIdx(raw.rightArm, maxC, def.rightArm),
     leftLeg: clampIdx(raw.leftLeg, maxC, def.leftLeg),
     rightLeg: clampIdx(raw.rightLeg, maxC, def.rightLeg),
-    face: clampIdx(raw.face, FACE_DEFS.length, def.face),
+    face: typeof raw.face === 'number' && raw.face >= LIVE_HAT_MIN_ID && LIVE_FACE_LAYERS.has(raw.face)
+      ? raw.face
+      : clampIdx(raw.face, BUILTIN_FACE_COUNT, def.face),
     hat: typeof raw.hat === 'number' && raw.hat >= LIVE_HAT_MIN_ID && LIVE_HAT_PARTS.has(raw.hat)
       ? raw.hat
-      : clampIdx(raw.hat, HAT_DEFS.length, def.hat),
-    tshirt: clampIdx(raw.tshirt, TSHIRT_DEFS.length, def.tshirt),
+      : clampIdx(raw.hat, BUILTIN_HAT_COUNT, def.hat),
+    tshirt: typeof raw.tshirt === 'number' && raw.tshirt >= LIVE_HAT_MIN_ID && LIVE_TSHIRT_LAYERS.has(raw.tshirt)
+      ? raw.tshirt
+      : clampIdx(raw.tshirt, BUILTIN_TSHIRT_COUNT, def.tshirt),
   };
 }
 

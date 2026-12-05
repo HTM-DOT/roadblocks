@@ -37,7 +37,7 @@ import {
   isItemFree,
   defaultAvatar,
   sanitizeAvatar,
-  registerLiveHats,
+  registerLiveItems,
   type AvatarConfig,
   type OfficialAccountSpec,
 } from '../src/engine/avatar';
@@ -370,7 +370,7 @@ export class RoadblocksRepository {
       : initial;
 
     const repo = new RoadblocksRepository(backend, merged);
-    registerLiveHats(repo.state.liveItems || []);
+    registerLiveItems(repo.state.liveItems || []);
     bootstrapLimitedCatalog(repo.state);
     finalizeDueLimiteds(repo.state);
     repo.pruneExpiredSessions();
@@ -453,7 +453,7 @@ export class RoadblocksRepository {
           trades: loaded.trades || {},
           gamepasses: loaded.gamepasses && typeof loaded.gamepasses === 'object' && !Array.isArray(loaded.gamepasses) ? loaded.gamepasses : {},
         };
-        registerLiveHats(this.state.liveItems || []);
+        registerLiveItems(this.state.liveItems || []);
         bootstrapLimitedCatalog(this.state);
         finalizeDueLimiteds(this.state);
       }

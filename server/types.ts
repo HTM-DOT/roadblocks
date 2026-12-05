@@ -2,7 +2,7 @@
 // Supports 60,000-brick compact packed serialization, Scratch-style visual block scripts,
 // official accounts (Roadblocks, Klautthe, Jemni), and zero fake seeded data.
 
-import type { AvatarConfig, HatDef } from '../src/engine/avatar';
+import type { AvatarConfig, LiveItemDef } from '../src/engine/avatar';
 import type { GuiElement } from '../src/engine/gui';
 import type { CustomAnimation } from '../src/engine/charLook';
 import type { SoundPatch } from '../src/engine/audio/patch';
@@ -555,7 +555,7 @@ export interface DbStateSnapshot {
   gamepasses?: Record<string, PlaceGamepassRecord>;
   siteNotices?: SiteNotice[];
   siteTheme?: { name: SiteThemeName; endsAt: number | null; setAt: number };
-  liveItems?: HatDef[];
+  liveItems?: LiveItemDef[];
   adminLog?: AdminLogEntry[];
 }
 

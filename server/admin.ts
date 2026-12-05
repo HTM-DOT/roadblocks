@@ -10,7 +10,14 @@ import type { RoadblocksRepository } from './db';
 import type { WsRoomHub } from './rooms';
 import { activeSiteTheme, isUserBanned, SITE_THEMES, type SiteNotice, type UserRecord } from './types';
 import { bootstrapLimitedCatalog, promoteItemToLimited } from './economy';
-import { HAT_DEFS, LIVE_HAT_MIN_ID, registerLiveHats, sanitizeLiveHat, type HatDef } from '../src/engine/avatar';
+import {
+  HAT_DEFS,
+  LIVE_HAT_MIN_ID,
+  registerLiveItems,
+  sanitizeLiveItem,
+  type LiveItemDef,
+  type LiveItemKind,
+} from '../src/engine/avatar';
 
 const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const PROXY_HEADERS = ['cf-connecting-ip', 'cf-ray', 'x-forwarded-for', 'x-real-ip', 'forwarded', 'tailscale-user-login'];
@@ -35,10 +42,12 @@ function safeEqual(a: string, b: string): boolean {
 
 const str = (v: unknown, max: number): string => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
-const isLimitedHat = (repo: RoadblocksRepository, hatId: number): boolean => {
-  const st = repo.state.limitedMeta?.[`hat:${hatId}`]?.status;
+const liveItemKind = (d: Pick<LiveItemDef, 'kind'>): LiveItemKind => d.kind ?? 'hat';
+const isLimitedItem = (repo: RoadblocksRepository, kind: LiveItemKind, id: number): boolean => {
+  const st = repo.state.limitedMeta?.[`${kind}:${id}`]?.status;
   return st === 'limited' || st === 'limited-u';
 };
+const isLimitedHat = (repo: RoadblocksRepository, hatId: number): boolean => isLimitedItem(repo, 'hat', hatId);
 
 function publicUserView(u: UserRecord) {
   const { passwordHash: _ph, salt: _s, ...rest } = u;
@@ -350,40 +359,51 @@ export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hu
   });
 
   r.get('/items', (_req, res) => {
-    const owners = (id: number) => Object.values(repo.state.users).filter((u) => u.ownedHats.includes(id)).length;
+    const owners = (kind: LiveItemKind, id: number) => Object.values(repo.state.users).filter((u) =>
+      kind === 'face' ? u.ownedFaces.includes(id) : kind === 'tshirt' ? u.ownedTShirts.includes(id) : u.ownedHats.includes(id)
+    ).length;
     res.json({
-      items: (repo.state.liveItems || []).map((d) => ({ ...d, owners: owners(d.id), sales: repo.state.catalogSales[`hat:${d.id}`] || 0, limited: repo.state.limitedMeta?.[`hat:${d.id}`] || null })),
+      items: (repo.state.liveItems || []).map((d) => {
+        const kind = liveItemKind(d);
+        const key = `${kind}:${d.id}`;
+        return { ...d, kind, owners: owners(kind, d.id), sales: repo.state.catalogSales[key] || 0, limited: repo.state.limitedMeta?.[key] || null };
+      }),
       builtIn: HAT_DEFS.filter((h) => h.id > 0 && h.id < LIVE_HAT_MIN_ID).map((h) => ({ id: h.id, name: h.name, currency: h.currency, price: h.price, limited: repo.state.limitedMeta?.[`hat:${h.id}`] || null })),
     });
   });
 
   r.put('/items', (req, res) => {
-    const def = sanitizeLiveHat(req.body);
+    const def = sanitizeLiveItem(req.body);
     if (typeof def === 'string') { res.status(400).json({ error: def }); return; }
-    const list: HatDef[] = (repo.state.liveItems ||= []);
-    const i = list.findIndex((d) => d.id === def.id);
-    if (i >= 0 && isLimitedHat(repo, def.id) && (def.price !== list[i].price || def.currency !== list[i].currency)) {
+    const kind = liveItemKind(def);
+    const list: LiveItemDef[] = (repo.state.liveItems ||= []);
+    const i = list.findIndex((d) => liveItemKind(d) === kind && d.id === def.id);
+    if (i >= 0 && isLimitedItem(repo, kind, def.id) && (def.price !== list[i].price || def.currency !== list[i].currency)) {
       res.status(400).json({ error: 'Item is already Limited: price and currency are locked.' });
       return;
     }
     if (i >= 0) list[i] = def; else list.push(def);
-    registerLiveHats(list);
+    registerLiveItems(list);
     bootstrapLimitedCatalog(repo.state); // mints Limited-U meta for limitedUStock items
-    log(i >= 0 ? 'update-item' : 'launch-item', `hat:${def.id}`, def.name);
+    log(i >= 0 ? 'update-item' : 'launch-item', `${kind}:${def.id}`, def.name);
     res.json({ ok: true, item: def });
   });
 
   r.delete('/items/:id', (req, res) => {
     const id = Number(req.params.id);
+    const rawKind = req.query.kind;
+    const kind: LiveItemKind = rawKind === 'face' || rawKind === 'tshirt' ? rawKind : 'hat';
     const list = repo.state.liveItems || [];
-    const i = list.findIndex((d) => d.id === id);
+    const i = list.findIndex((d) => liveItemKind(d) === kind && d.id === id);
     if (i < 0) { res.status(404).json({ error: 'Live item not found.' }); return; }
-    const owned = Object.values(repo.state.users).some((u) => u.ownedHats.includes(id)) ||
-      Object.values(repo.state.limitedInstances || {}).some((x) => x.itemKey === `hat:${id}`);
+    const key = `${kind}:${id}`;
+    const owned = Object.values(repo.state.users).some((u) =>
+      kind === 'face' ? u.ownedFaces.includes(id) : kind === 'tshirt' ? u.ownedTShirts.includes(id) : u.ownedHats.includes(id)
+    ) || Object.values(repo.state.limitedInstances || {}).some((x) => x.itemKey === key);
     if (owned) { res.status(409).json({ error: 'Players own this item; it cannot be deleted.' }); return; }
     const [gone] = list.splice(i, 1);
-    registerLiveHats(list);
-    log('delete-item', `hat:${id}`, gone.name);
+    registerLiveItems(list);
+    log('delete-item', key, gone.name);
     res.json({ ok: true });
   });
 

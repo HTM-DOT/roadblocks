@@ -51,8 +51,8 @@ import {
   BUNDLE_DEFS,
   formatItemPrice,
   isItemFree,
-  registerLiveHats,
-  type HatDef,
+  registerLiveItems,
+  type LiveItemDef,
 } from '../engine/avatar';
 import { store, getOrCreateDefaultPlayerName } from './store';
 import { sanitizeGui, type GuiElement } from '../engine/gui';
@@ -505,11 +505,11 @@ export class PlatformClient {
   /** Pulls banners, the seasonal theme and live JSON hats; re-registers hats only when the payload changed. */
   public async refreshLive(emit = true): Promise<void> {
     try {
-      const res = await this.apiFetch<{ notices: SiteNotice[]; theme?: SiteThemeName; items: HatDef[] }>('/api/live');
+      const res = await this.apiFetch<{ notices: SiteNotice[]; theme?: SiteThemeName; items: LiveItemDef[] }>('/api/live');
       const sig = JSON.stringify(res);
       if (sig === this.liveSig) return;
       this.liveSig = sig;
-      registerLiveHats(res.items || []);
+      registerLiveItems(res.items || []);
       this.liveNotices = res.notices || [];
       // On <html> so both the portal and the in-game HUD (index.css) follow it, even mid-game.
       document.documentElement.dataset.theme = res.theme && res.theme !== 'none' ? res.theme : '';
