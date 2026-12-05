@@ -49,8 +49,10 @@ export function hashPassword(password: string, salt?: string): { salt: string; h
   return { salt: s, hash: h };
 }
 
+export const MAX_PASSWORD_LENGTH = 128;
+
 export function verifyPassword(password: string, salt: string, expectedHash: string): boolean {
-  if (!salt || !expectedHash) return false;
+  if (!salt || !expectedHash || password.length > MAX_PASSWORD_LENGTH) return false;
   const actual = crypto.scryptSync(password, salt, 64);
   const expected = Buffer.from(expectedHash, 'hex');
   if (actual.length !== expected.length) return false;
@@ -476,6 +478,9 @@ export class RoadblocksRepository {
     }
     if (password.length < 4) {
       throw new Error('Password must be at least 4 characters.');
+    }
+    if (password.length > MAX_PASSWORD_LENGTH) {
+      throw new Error(`Password must be at most ${MAX_PASSWORD_LENGTH} characters.`);
     }
     if (this.findUserByUsername(clean)) {
       throw new Error('That username is already taken.');

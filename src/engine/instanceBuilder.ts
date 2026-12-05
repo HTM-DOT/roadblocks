@@ -7,6 +7,7 @@
 
 import { mat4FromPosEulerScale, mat4FromPosQuatScale, clamp } from './math';
 import { BRICK_COLOR } from './colors';
+import { resolveSkyboxId } from './atmosphere';
 import { AVATAR_BYTES, getBrickRGB, LIVE_HAT_MIN_ID, LIVE_HAT_PARTS } from './avatar';
 import { ANIM_CH_COUNT, MAX_ACCESSORY_BRICKS, findAnimation, sampleAnimation, type CharAccessory, type CharPart, type CharLook, type CustomAnimation } from './charLook';
 import type { CustomToolDef } from '../../server/types';
@@ -234,9 +235,7 @@ function safeBulkCopy(
   }
   const dstOff = dstCount * INSTANCE_FLOATS;
   const copyFloats = avail * INSTANCE_FLOATS;
-  for (let i = 0; i < copyFloats; i++) {
-    dst[dstOff + i] = src[i];
-  }
+  dst.set(src.subarray(0, copyFloats), dstOff);
   return maxInst;
 }
 
@@ -311,6 +310,7 @@ export class RenderBatches {
   // Dirty-tracked static prefix counts & versions for partial GPU uploads
   public staticBrickOpaqueCount = 0;
   public staticBrickOpaqueVersion = 0;
+  public skyboxId = 0;
   public staticBrickShadowStart = 0;
   public staticBrickMainEnd = 0;
   public staticWedgeOpaqueCount = 0;
@@ -2546,6 +2546,7 @@ export class RenderBatches {
     this.propCount.fill(0);
     this.pointLightCount = 0;
     this.lastCulledCount = 0;
+    this.skyboxId = resolveSkyboxId(world);
 
     const lightRefX = camX ?? 0;
     const lightRefY = camY ?? 12;
@@ -3118,6 +3119,14 @@ export class RenderBatches {
         rLegA = -legSwing;
         leftArmRot = -2.3 + Math.sin(phase * 1.4) * 0.55;
         rightArmRot = -2.3 - Math.sin(phase * 1.4) * 0.55;
+      } else if (world.pSwimming[i]) {
+        const swimP = phase * 1.45 + world.simTime * 3.8;
+        leftArmRot = -2.05 + Math.sin(swimP) * 0.72;
+        rightArmRot = -2.05 - Math.sin(swimP) * 0.72;
+        lArmR = -0.35;
+        rArmR = 0.35;
+        lLegA = Math.sin(swimP * 1.5) * 0.55;
+        rLegA = -Math.sin(swimP * 1.5) * 0.55;
       } else if (!world.pGrounded[i]) {
         leftArmRot = -2.45;
         rightArmRot = -2.45;

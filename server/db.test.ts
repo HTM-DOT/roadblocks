@@ -246,3 +246,169 @@ test('withEconomyLock flushes pending dirty places before reloadFromBackend so n
   assert.equal(repo.state.places[p.id]?.title, 'Pending Place');
   assert.equal(pool.placeRows.has(p.id), true);
 });
+
+test('Password max length (128) is enforced in createUser and verifyPassword to prevent scrypt CPU DoS', async () => {
+  const { hashPassword, verifyPassword, MAX_PASSWORD_LENGTH } = await import('./db');
+  const pool = new FakePgPool();
+  const repo = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', pool));
+
+  const longPw = 'a'.repeat(MAX_PASSWORD_LENGTH + 1);
+  assert.throws(() => repo.createUser('LongPwUser', longPw), /128/);
+
+  const okPw = 'b'.repeat(MAX_PASSWORD_LENGTH);
+  const user = repo.createUser('MaxPwUser', okPw);
+  assert.equal(verifyPassword(okPw, user.salt, user.passwordHash), true);
+  assert.equal(verifyPassword(longPw, user.salt, user.passwordHash), false);
+
+  const { salt, hash } = hashPassword('shortpw');
+  assert.equal(verifyPassword(longPw, salt, hash), false);
+});
+
+test('WsRoomHub security: private presence hides roomId, private join_room rejects non-creators, serverId entropy, guest impersonation, MAX_ACTIVE_ROOMS & MAX_WS_PER_IP', async () => {
+  const { WsRoomHub, MAX_ACTIVE_ROOMS, MAX_WS_PER_IP } = await import('./rooms');
+  const pool = new FakePgPool();
+  const repo = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', pool));
+  const userA = repo.createUser('SecOwner', 'secret123');
+  const userB = repo.createUser('SecOther', 'secret123');
+  const tokA = repo.createSession(userA.id);
+  const tokB = repo.createSession(userB.id);
+
+  const hub = new WsRoomHub(null, repo);
+  const makeFakeWs = (remoteAddress?: string) => {
+    const sent: unknown[] = [];
+    let closedCode: number | undefined;
+    const handlers: Record<string, Array<(...args: unknown[]) => void>> = {};
+    const ws = {
+      readyState: 1,
+      _socket: remoteAddress ? { remoteAddress, setNoDelay: () => {} } : undefined,
+      send: (d: unknown) => {
+        if (typeof d === 'string') {
+          try { sent.push(JSON.parse(d)); } catch { sent.push(d); }
+        }
+      },
+      close: (code?: number) => {
+        closedCode = code;
+        ws.readyState = 3;
+        for (const fn of handlers.close || []) fn();
+      },
+      terminate: () => { ws.readyState = 3; },
+      on: (ev: string, fn: (...args: unknown[]) => void) => {
+        (handlers[ev] ||= []).push(fn);
+      },
+    };
+    return { ws, sent, getClosedCode: () => closedCode };
+  };
+
+  try {
+    const cA = makeFakeWs();
+    const cB = makeFakeWs();
+    const cGuest = makeFakeWs();
+    hub.handleConnection(cA.ws as never);
+    hub.handleConnection(cB.ws as never);
+    hub.handleConnection(cGuest.ws as never);
+    const clients = Array.from((hub as unknown as { clients: Map<string, { username: string }> }).clients.values());
+    const handleCtrl = (hub as unknown as { handleControlMessage: (c: unknown, raw: string) => Promise<void> }).handleControlMessage.bind(hub);
+
+    await handleCtrl(clients[0], JSON.stringify({ type: 'auth', token: tokA }));
+    await handleCtrl(clients[1], JSON.stringify({ type: 'auth', token: tokB }));
+
+    // Guest trying to impersonate registered or official account gets Guest_ prefix
+    await handleCtrl(clients[2], JSON.stringify({ type: 'auth', username: 'Klautthe' }));
+    assert.ok(clients[2].username.startsWith('Guest_'), `Expected Guest_ prefix for official name, got ${clients[2].username}`);
+    await handleCtrl(clients[2], JSON.stringify({ type: 'auth', username: 'SecOwner' }));
+    assert.ok(clients[2].username.startsWith('Guest_'), `Expected Guest_ prefix for registered name, got ${clients[2].username}`);
+
+    // User A creates a private room -> serverId has 12 hex chars (48 bits entropy)
+    await handleCtrl(clients[0], JSON.stringify({ type: 'create_room', placeId: 'crossroads', isPrivate: true }));
+    const joined = cA.sent.find((m) => (m as { type?: string }).type === 'room_joined') as { serverId: string } | undefined;
+    assert.ok(joined && /^wsrv-[0-9a-f]{12}$/.test(joined.serverId), `Expected 12-hex serverId, got ${joined?.serverId}`);
+
+    // Presence for user in private room omits roomId
+    const pres = hub.getUserPresence(userA.id);
+    assert.equal(pres.status, 'playing');
+    assert.equal(pres.roomId, undefined, 'Private room presence must omit roomId');
+
+    // User B cannot join User A's private room via join_room
+    cB.sent.length = 0;
+    await handleCtrl(clients[1], JSON.stringify({ type: 'join_room', serverId: joined!.serverId }));
+    assert.ok(cB.sent.some((m) => (m as { type?: string }).type === 'room_error'), 'join_room into another user private room must fail');
+    assert.ok(!cB.sent.some((m) => (m as { type?: string }).type === 'room_joined'));
+
+    // MAX_WS_PER_IP enforces 24 connections per IP
+    const ipSockets: Array<ReturnType<typeof makeFakeWs>> = [];
+    for (let i = 0; i < MAX_WS_PER_IP; i++) {
+      const s = makeFakeWs('203.0.113.9');
+      hub.handleConnection(s.ws as never);
+      assert.equal(s.getClosedCode(), undefined);
+      ipSockets.push(s);
+    }
+    const overflowSock = makeFakeWs('203.0.113.9');
+    hub.handleConnection(overflowSock.ws as never);
+    assert.equal(overflowSock.getClosedCode(), 1008, '25th connection from same IP must be rejected with 1008');
+    // Closing one frees a slot
+    ipSockets[0].ws.close();
+    const retrySock = makeFakeWs('203.0.113.9');
+    hub.handleConnection(retrySock.ws as never);
+    assert.equal(retrySock.getClosedCode(), undefined, 'Connection should succeed after a slot is freed');
+
+    // MAX_ACTIVE_ROOMS enforces 64 rooms cap
+    const roomsMap = (hub as unknown as { rooms: Map<string, unknown> }).rooms;
+    while (roomsMap.size < MAX_ACTIVE_ROOMS) {
+      roomsMap.set(`wsrv-dummy-${roomsMap.size}`, { serverId: `wsrv-dummy-${roomsMap.size}`, placeId: 'crossroads', placeTitle: 'X', serverName: 'X', hostClientId: 'server', maxPlayers: 8, isPrivate: false, members: {}, createdAt: Date.now() });
+    }
+    cB.sent.length = 0;
+    await handleCtrl(clients[1], JSON.stringify({ type: 'create_room', placeId: 'crossroads', isPrivate: false }));
+    assert.ok(cB.sent.some((m) => (m as { type?: string }).type === 'room_error'), 'Creating 65th room must fail with room_error');
+  } finally {
+    hub.dispose();
+  }
+});
+
+test('ServerGameRoom rate-limits PKT_PING (~5/s) and PKT_AVATAR (~2/s)', async () => {
+  const { ServerGameRoom } = await import('./gameRoom');
+  const { PKT_PING, PKT_AVATAR, PKT_PONG } = await import('../src/engine/netcode');
+  const { defaultAvatar, packAvatarBytes, AVATAR_BYTES } = await import('../src/engine/avatar');
+  const pool = new FakePgPool();
+  const repo = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', pool));
+
+  const sentToClient: Uint8Array[] = [];
+  const broadcasts: Uint8Array[] = [];
+  const gr = new ServerGameRoom(
+    'wsrv-ratelimit-test',
+    'crossroads',
+    repo,
+    {
+      sendBinaryToClient: (_cid, data) => sentToClient.push(new Uint8Array(data)),
+      broadcastBinaryToRoom: (data) => broadcasts.push(new Uint8Array(data)),
+    },
+    false
+  );
+  try {
+    gr.addPlayer('c1', 0, null, 'Spammer', defaultAvatar());
+    sentToClient.length = 0;
+    broadcasts.length = 0;
+
+    // Send 10 PKT_PING packets in rapid succession -> at most 5 PKT_PONG replies
+    const pingBuf = Buffer.alloc(9);
+    pingBuf[0] = PKT_PING;
+    pingBuf.writeDoubleLE(Date.now(), 1);
+    for (let i = 0; i < 10; i++) {
+      gr.handleClientBinary('c1', pingBuf);
+    }
+    const pongs = sentToClient.filter((b) => b[0] === PKT_PONG);
+    assert.equal(pongs.length, 5, 'PKT_PING must be rate-limited to 5/sec');
+
+    // Send 6 PKT_AVATAR packets in rapid succession -> at most 2 avatar broadcasts
+    const avBuf = new Uint8Array(2 + AVATAR_BYTES);
+    avBuf[0] = PKT_AVATAR;
+    avBuf[1] = 0;
+    packAvatarBytes(defaultAvatar(), avBuf, 2);
+    for (let i = 0; i < 6; i++) {
+      gr.handleClientBinary('c1', avBuf);
+    }
+    const avBroadcasts = broadcasts.filter((b) => b[0] === PKT_AVATAR);
+    assert.equal(avBroadcasts.length, 2, 'PKT_AVATAR must be rate-limited to 2/sec');
+  } finally {
+    await gr.dispose();
+  }
+});

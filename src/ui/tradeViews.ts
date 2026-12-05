@@ -148,7 +148,7 @@ export async function renderTradesPageView(
                         <button type="button" data-trade-user="${esc(fromName)}" class="text-[#196ec7] hover:underline cursor-pointer">${esc(fromName)}</button>
                         <span class="mx-1">&rarr;</span>
                         <button type="button" data-trade-user="${esc(toName)}" class="text-[#196ec7] hover:underline cursor-pointer">${esc(toName)}</button>
-                        <span class="text-[#64748b] font-normal ml-2">${new Date(tr.createdAt).toLocaleString()}</span>
+                        <span class="text-rb-text-3 font-normal ml-2">${new Date(tr.createdAt).toLocaleString()}</span>
                       </div>
                       <div class="flex items-center gap-2">
                         ${statusBadge(tr.status)}
@@ -269,7 +269,7 @@ export async function openTradeComposerModal(
   const render = () => {
     const pickGrid = (list: LimitedInstanceRecord[], selected: Set<string>, side: 'mine' | 'theirs') => {
       if (list.length === 0) {
-        return `<div class="text-xs text-[#64748b] italic py-4 text-center">No unlisted Limited items available.</div>`;
+        return `<div class="text-xs text-rb-text-3 italic py-4 text-center">No unlisted Limited items available.</div>`;
       }
       return `<div class="grid grid-cols-2 gap-2 max-h-56 overflow-y-auto">
         ${list.map((inst) => {
@@ -292,11 +292,12 @@ export async function openTradeComposerModal(
 
     host.innerHTML = `
       <div class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4" id="trc-backdrop" role="dialog" aria-modal="true" aria-label="Trade with ${esc(targetUsername)}">
-        <div class="rbx-panel w-full max-w-3xl max-h-[90vh] overflow-y-auto p-5 space-y-4">
-          <div class="flex items-center justify-between border-b border-[#cfd6e0] pb-2">
-            <h2 class="text-lg font-extrabold text-[#16202c]">Trade with ${esc(targetUsername)}</h2>
-            <button id="trc-close" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs">Close</button>
+        <div class="rbx-panel w-full max-w-3xl max-h-[90vh] overflow-hidden flex flex-col">
+          <div class="rbx-modal-header px-4 py-2.5 flex items-center justify-between shrink-0">
+            <h2 class="text-sm font-extrabold">Trade with ${esc(targetUsername)}</h2>
+            <button id="trc-close" type="button" class="text-xs font-bold text-blue-100 hover:text-white cursor-pointer">Close</button>
           </div>
+          <div class="p-5 space-y-4 overflow-y-auto">
 
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div class="space-y-2">
@@ -325,6 +326,7 @@ export async function openTradeComposerModal(
           <div class="flex items-center justify-end gap-2 pt-2 border-t border-[#cfd6e0]">
             <button id="trc-cancel" type="button" class="rbx-btn-grey px-4 py-2 rounded text-xs">Cancel</button>
             <button id="trc-send" type="button" class="rbx-btn-play px-5 py-2 rounded text-xs">Send Trade Offer</button>
+          </div>
           </div>
         </div>
       </div>

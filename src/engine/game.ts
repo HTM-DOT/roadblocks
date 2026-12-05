@@ -64,6 +64,10 @@ import {
   PROJ_LAVA,
   BF_SOLID,
   BF_CLICKABLE,
+  BF_DYNAMIC,
+  BF_WATER,
+  BF_SEAT,
+  type RaycastHit,
   SHAPE_WEDGE,
   getWedgeSurfaceY,
 } from './physics';
@@ -219,6 +223,9 @@ export class BloxGameEngine {
   private aimToggled = false;
   public aimOverEnemy = false;
   public hoveredClickBrick = -1;
+  private hoverHitScratch: RaycastHit = { brickIdx: -1, dist: 0, hx: 0, hy: 0, hz: 0, nx: 0, ny: 0, nz: 0 };
+  private lastHoverCheckMs = 0;
+  private prevLocalSwimming = 0;
   public hoveredClickScreenX = 0;
   public hoveredClickScreenY = 0;
   private currentFovDeg = 65;
@@ -282,6 +289,8 @@ export class BloxGameEngine {
   private readonly lightViewMat = new Float32Array(16);
   private readonly lightProjMat = new Float32Array(16);
   private readonly lightViewProjMat = new Float32Array(16);
+  private lightProjFarMat = new Float32Array(16);
+  private lightViewProjFarMat = new Float32Array(16);
   private readonly projScratch = new Float32Array(3);
 
   private camPosX = 0;
@@ -583,9 +592,21 @@ export class BloxGameEngine {
     this.initPlayersAndHub();
     const rapierBackend = new RapierPhysicsBackend();
     this.world.physicsBackend = rapierBackend;
-    void initRapierPhysics().then((ok) => {
-      if (ok && !this.disposed) this.world.physicsDirty = true;
-    });
+    let needsRapier = this.world.joints.length > 0;
+    if (!needsRapier) {
+      const n = this.world.brickCount;
+      for (let i = 0; i < n; i++) {
+        if ((this.world.bFlags[i] & (BF_DYNAMIC | BF_WATER | BF_SEAT)) !== 0) {
+          needsRapier = true;
+          break;
+        }
+      }
+    }
+    if (needsRapier) {
+      void initRapierPhysics().then((ok) => {
+        if (ok && !this.disposed) this.world.physicsDirty = true;
+      });
+    }
     this.bindEvents();
     this.exposeAutomationAPI();
   }
@@ -1317,20 +1338,23 @@ export class BloxGameEngine {
   }
 
   private updateHoverClick(): void {
-    if (this.phase !== 'playing' || this.aiming) {
+    if (this.phase !== 'playing' || this.aiming || this.world.clickableBrickCount === 0) {
       this.hoveredClickBrick = -1;
       if (this.canvas.style.cursor) this.canvas.style.cursor = '';
       return;
     }
+    const nowMs = performance.now();
+    if (nowMs - this.lastHoverCheckMs < 50 && this.hoveredClickBrick < 0) return;
+    this.lastHoverCheckMs = nowMs;
     const locked = typeof document !== 'undefined' && document.pointerLockElement === this.canvas;
     const rect = this.getCanvasRect();
     const cx = (locked || !this.hasMousePos) ? rect.left + rect.width * 0.5 : this.lastMouseClientX;
     const cy = (locked || !this.hasMousePos) ? rect.top + rect.height * 0.5 : this.lastMouseClientY;
     const ray = this.screenToWorldRay(cx, cy);
-    const hit = this.world.raycastBricks(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, 160, true);
-    if (hit && (this.world.bFlags[hit.brickIdx] & BF_CLICKABLE)) {
+    const hasHit = this.world.raycastBricksInto(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, 160, true, this.hoverHitScratch);
+    if (hasHit && (this.world.bFlags[this.hoverHitScratch.brickIdx] & BF_CLICKABLE)) {
       const s = this.net.localSlot;
-      const b = hit.brickIdx;
+      const b = this.hoverHitScratch.brickIdx;
       const px = this.world.pPosX[s], py = this.world.pPosY[s] + 2.5, pz = this.world.pPosZ[s];
       const whx = this.world.brickWorldHalfX(b), hy = this.world.bHalfY[b], whz = this.world.brickWorldHalfZ(b);
       const sx = clamp(px, this.world.bPosX[b] - whx, this.world.bPosX[b] + whx);
@@ -1653,7 +1677,7 @@ export class BloxGameEngine {
   private computeCameraMatrices(px: number, py: number, pz: number): void {
     const aspect = (this.canvas.width || 1280) / Math.max(1, this.canvas.height || 720);
     const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
-    mat4Perspective(this.projMat, (this.currentFovDeg * Math.PI) / 180, aspect, 0.4, 1800.0, z01);
+    mat4Perspective(this.projMat, (this.currentFovDeg * Math.PI) / 180, aspect, 0.6, 2400.0, z01);
 
     let ex = 0, ey = 16, ez = 36;
     let tx = 0, ty = 6, tz = 0;
@@ -1748,10 +1772,9 @@ export class BloxGameEngine {
     const lx = sdx / sunLen;
     const ly = sdy / sunLen;
     const lz = sdz / sunLen;
-    const sunDist = 120;
-    const orthoSpan = 80;
+    const sunDist = 140;
     const shadowRes = this.renderer ? this.renderer.shadowRes : 2048;
-    const texelWorldSize = (2 * orthoSpan) / shadowRes;
+    const cascadeRes = Math.max(512, shadowRes >> 1);
     const focusY = clamp(ty, -500, 1000);
     const upX = Math.abs(ly) > 0.98 ? 1 : 0;
     const upY = Math.abs(ly) > 0.98 ? 0 : 1;
@@ -1767,11 +1790,22 @@ export class BloxGameEngine {
       upY,
       0
     );
-    const lv = this.lightViewMat;
-    lv[12] = Math.round(lv[12] / texelWorldSize) * texelWorldSize;
-    lv[13] = Math.round(lv[13] / texelWorldSize) * texelWorldSize;
-    mat4Ortho(this.lightProjMat, -orthoSpan, orthoSpan, -orthoSpan, orthoSpan, 5, 260, z01);
+    const baseLv12 = this.lightViewMat[12];
+    const baseLv13 = this.lightViewMat[13];
+    // Cascade 0 (Near): 42 studs (ultra-sharp close shadows around player)
+    const orthoNear = 42;
+    const texelNear = (2 * orthoNear) / cascadeRes;
+    this.lightViewMat[12] = Math.floor((baseLv12 + 0.5 * texelNear) / texelNear) * texelNear;
+    this.lightViewMat[13] = Math.floor((baseLv13 + 0.5 * texelNear) / texelNear) * texelNear;
+    mat4Ortho(this.lightProjMat, -orthoNear, orthoNear, -orthoNear, orthoNear, 4, 280, z01);
     mat4Multiply(this.lightViewProjMat, this.lightProjMat, this.lightViewMat);
+    // Cascade 1 (Far): 165 studs (extended macro shadows)
+    const orthoFar = 165;
+    const texelFar = (2 * orthoFar) / cascadeRes;
+    this.lightViewMat[12] = Math.floor((baseLv12 + 0.5 * texelFar) / texelFar) * texelFar;
+    this.lightViewMat[13] = Math.floor((baseLv13 + 0.5 * texelFar) / texelFar) * texelFar;
+    mat4Ortho(this.lightProjFarMat, -orthoFar, orthoFar, -orthoFar, orthoFar, 4, 340, z01);
+    mat4Multiply(this.lightViewProjFarMat, this.lightProjFarMat, this.lightViewMat);
   }
 
   private pointHitsSolidBrick(x: number, y: number, z: number): boolean {
@@ -1936,7 +1970,7 @@ export class BloxGameEngine {
       this.camPosX,
       this.camPosY,
       this.camPosZ,
-      this.renderer ? this.lightViewProjMat : undefined,
+      this.renderer ? this.lightViewProjFarMat : undefined,
       z01
     );
 
@@ -1946,6 +1980,27 @@ export class BloxGameEngine {
     const flash = Math.min(1, this.world.lightningStrikeFlash);
     lerpAtmosphereInPlace(this.atmosphere, targetAtmos, Math.min(1, dt * 2.4), flash);
 
+    // Water splash feedback & underwater camera fog tint
+    const ls = this.net.localSlot;
+    if (ls >= 0) {
+      const nowSwim = this.world.pSwimming[ls] || 0;
+      if (nowSwim !== this.prevLocalSwimming) {
+        this.prevLocalSwimming = nowSwim;
+        const px = this.world.pPosX[ls], py = this.world.pWaterSurfaceY[ls] || (this.world.pPosY[ls] + 2.0), pz = this.world.pPosZ[ls];
+        for (let sp = 0; sp < 10; sp++) {
+          const ang = (sp / 10) * Math.PI * 2;
+          const spd = 2.5 + (sp % 3) * 1.4;
+          this.world.spawnParticle(px, py, pz, Math.cos(ang) * spd, 4.5 + (sp % 4) * 1.3, Math.sin(ang) * spd, 0.68, 0.89, 1.0, 0.35, 0.55, 22);
+        }
+      }
+      if (nowSwim && this.camPosY < this.world.pWaterSurfaceY[ls]) {
+        this.atmosphere.fogDensity = Math.max(this.atmosphere.fogDensity, 0.84);
+        this.atmosphere.fogColor[0] = this.atmosphere.fogColor[0] * 0.25 + 0.05;
+        this.atmosphere.fogColor[1] = this.atmosphere.fogColor[1] * 0.25 + 0.26;
+        this.atmosphere.fogColor[2] = this.atmosphere.fogColor[2] * 0.25 + 0.44;
+      }
+    }
+
     if (this.renderer) {
       this.renderer.render(
         this.viewProjMat,
@@ -1954,7 +2009,8 @@ export class BloxGameEngine {
         this.camPosX, this.camPosY, this.camPosZ,
         this.world.simTime,
         this.batches,
-        this.atmosphere
+        this.atmosphere,
+        this.lightViewProjFarMat
       );
       // Record perf sample into preallocated ring buffer (zero allocations!)
       const stats = this.renderer.getStats();
@@ -2183,7 +2239,7 @@ export class BloxGameEngine {
     this.net.disconnectAll();
     this.renderer?.dispose();
     this.renderer = null;
-    this.sound.stopAll();
+    this.sound.dispose();
     this.customSfxPlayer.dispose();
     this.world.physicsBackend?.dispose();
     this.world.physicsBackend = null;

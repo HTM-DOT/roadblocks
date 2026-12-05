@@ -369,7 +369,8 @@ export class GameGuiLayer {
     }
     if (d.pad !== undefined && !hasAutoLayout(d)) {
       const py = Math.max(2, Math.round(d.pad * 0.65));
-      e.label.style.padding = `${py}px ${d.pad}px`;
+      const pr = d.kind === 'button' && d.key ? Math.max(d.pad, 24) : d.pad;
+      e.label.style.padding = `${py}px ${pr}px ${py}px ${d.pad}px`;
     }
     if (d.barValue !== undefined) this.setBar(e, d.barValue);
     if (d.text !== undefined) this.setText(e, d.text);

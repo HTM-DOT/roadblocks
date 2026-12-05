@@ -62,7 +62,7 @@ export interface CustomToolDef {
 
 export interface JointDef {
   id?: string;
-  type: 'weld' | 'hinge' | 'spring' | 'rope';
+  type: 'weld' | 'hinge' | 'spring' | 'rope' | 'motor';
   brickA: number;
   brickB: number;
   anchorA?: [number, number, number];
@@ -70,6 +70,10 @@ export interface JointDef {
   axis?: [number, number, number];
   breakForce?: number;
   motorSpeed?: number;
+  motorMaxTorque?: number;
+  driveRole?: 'none' | 'drive' | 'steer' | 'drive_steer';
+  invertDrive?: boolean;
+  maxSteerAngle?: number;
   stiffness?: number;
   damping?: number;
   restLength?: number;
@@ -198,6 +202,7 @@ export interface OfficialPlaceJson {
   customAnimations?: CustomAnimation[];
   joints: JointDef[];
   teams?: PlaceTeamDef[];
+  skybox?: string;
   thumbCamera: StudioCameraPose;
   cameraPoses: [StudioCameraPose, StudioCameraPose, StudioCameraPose];
   corridor?: { sessionsPerRound: number };
@@ -223,6 +228,7 @@ export interface PublishedPlaceRecord {
   customAnimations?: CustomAnimation[];
   joints?: JointDef[];
   teams?: PlaceTeamDef[];
+  skybox?: string;
   killPlaneY?: number;
   copyLocked?: boolean; // default true: prevents other users from opening/copying in Studio or viewing server scripts
   persistentWorld?: boolean;

@@ -974,9 +974,11 @@ export function loadCustomPlace(
   killPlaneY = -28,
   joints?: readonly Omit<JointRecord, 'id'>[],
   customToolDefs?: readonly CustomToolDef[],
-  teams?: readonly PlaceTeamDef[]
+  teams?: readonly PlaceTeamDef[],
+  skybox?: string
 ): void {
   world.resetPools();
+  world.skyboxPreset = (typeof skybox === 'string' && skybox.trim()) ? skybox.trim() : 'classic';
   if (Array.isArray(teams) && teams.length > 0) {
     world.teamDefs = teams.slice(0, 16).map((t, idx) => ({
       id: typeof t.id === 'number' && Number.isFinite(t.id) ? Math.max(0, Math.min(15, Math.floor(t.id))) : idx,
@@ -1050,7 +1052,7 @@ export function loadCustomPlace(
     if (worldIdx) worldIdx[i] = idx;
     if (idx >= 0) {
       if (baseFlags & BF_START_HIDDEN) {
-        world.bActive[idx] = 0;
+        world.setBrickActive(idx, 0, true);
       }
       if (b.shape === SHAPE_WEDGE || b.shape === SHAPE_CYLINDER || b.shape === SHAPE_SPHERE || b.shape === SHAPE_CORNER_WEDGE) {
         world.bShape[idx] = b.shape;
@@ -1104,7 +1106,15 @@ export function loadCustomPlace(
       const a = worldIdx && jd.brickA < maxLoad ? worldIdx[jd.brickA] : -1;
       const b = worldIdx && jd.brickB < maxLoad ? worldIdx[jd.brickB] : -1;
       if (!(a >= 0) || !(b >= 0)) continue; // joint touched an NPC spawner or an unloaded brick
-      world.addJoint(a === jd.brickA && b === jd.brickB ? jd : { ...jd, brickA: a, brickB: b });
+      world.addJoint({
+        ...jd,
+        brickA: a,
+        brickB: b,
+        motorMaxTorque: jd.motorMaxTorque,
+        driveRole: jd.driveRole,
+        invertDrive: jd.invertDrive,
+        maxSteerAngle: jd.maxSteerAngle,
+      });
     }
   }
 

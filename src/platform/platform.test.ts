@@ -354,3 +354,103 @@ test('Offline publishPlace preserves existing customGui and customAnimations whe
   assert.equal(republished.customAnimations?.length, 1, 'omitted customAnimations must preserve stored offline animations');
   assert.equal(republished.customAnimations?.[0].name, 'Wave');
 });
+
+test('PlatformClient Track 1 parity: offline resetPlaceWorld, votePlace, favoritePlace, buyCatalogItem equip & no double charge, and markMessageRead changed flag', async () => {
+  const mem = new Map<string, string>();
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, String(v)); },
+    removeItem: (k: string) => { mem.delete(k); },
+  };
+  (globalThis as any).window = {
+    location: { origin: 'http://localhost:3000', protocol: 'http:', host: 'localhost:3000', hostname: 'localhost', search: '' },
+  };
+  const { PlatformClient } = await import('./api');
+  const { store } = await import('./store');
+
+  const client = new PlatformClient();
+  client.appMode = 'offline';
+  client.mode = 'offline';
+
+  let emits = 0;
+  const unsub = client.subscribe(() => { emits++; });
+
+  // 1. Offline resetPlaceWorld clears local keys and returns { ok: true, version: 1 }
+  mem.set('rb_ds_offline_my-place', JSON.stringify({ players: {}, globals: { k: 1 }, boards: {} }));
+  const resetRes = await client.resetPlaceWorld('my-place');
+  assert.deepEqual(resetRes, { ok: true, version: 1 });
+  assert.equal(mem.has('rb_ds_offline_my-place'), false);
+
+  // 2. Offline votePlace and favoritePlace delegate to store + emit()
+  const emitsBeforeSocial = emits;
+  await client.votePlace('crossroads', 'up');
+  assert.equal(store.get().votes['crossroads'], 'up');
+  assert.ok(emits > emitsBeforeSocial);
+
+  const fav1 = await client.favoritePlace('crossroads');
+  assert.equal(fav1, true);
+  assert.equal(store.get().favorites.includes('crossroads'), true);
+  const fav2 = await client.favoritePlace('crossroads');
+  assert.equal(fav2, false);
+  assert.equal(store.get().favorites.includes('crossroads'), false);
+
+  // 3. Offline buyCatalogItem equips bundle + colors and prevents double charge
+  store.get().tix = 300;
+  store.get().ownedHats = [0, 1, 2];
+  store.get().ownedFaces = [0, 1, 2, 3, 4, 5];
+  store.get().ownedTShirts = [0, 1, 2, 3, 4, 5];
+  await client.buyCatalogItem('bundle', 'bundle-knight');
+  assert.equal(store.get().tix, 235); // 300 - 65
+  assert.equal(store.get().avatar.hat, 5);
+  assert.equal(store.get().avatar.face, 2);
+  assert.equal(store.get().avatar.tshirt, 3);
+  assert.equal(store.get().avatar.torso, 10); // def.colors applied
+
+  // Second call must not charge again
+  await client.buyCatalogItem('bundle', 'bundle-knight');
+  assert.equal(store.get().tix, 235);
+
+  // 4. Online markMessageRead only decrements unreadMessages when res.changed !== false
+  client.appMode = 'online';
+  client.mode = 'online';
+  client.serverUrl = 'http://127.0.0.1:9999';
+  client.currentUser = {
+    id: 'u1',
+    username: 'Tester',
+    createdAt: 1,
+    unreadMessages: 2,
+    tix: 0,
+    roadbux: 0,
+    bio: '',
+    statusBlurb: '',
+    avatar: store.get().avatar,
+    customTShirtId: null,
+    customTShirtPixels: null,
+    ownedHats: [],
+    ownedFaces: [],
+    ownedTShirts: [],
+    ownedCustomTShirts: [],
+    badges: {},
+    favorites: [],
+    votes: {},
+    stats: { totalWins: 0, totalKos: 0, roundsPlayed: 0, obbyBestSec: null, visitsByPlace: {}, recentlyPlayed: [] },
+  };
+  const origFetch = globalThis.fetch;
+  try {
+    let nextChanged = false;
+    (globalThis as any).fetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ ok: true, changed: nextChanged }),
+    });
+    await client.markMessageRead('pm-1');
+    assert.equal(client.currentUser.unreadMessages, 2, 'unreadMessages must not decrement when changed === false');
+
+    nextChanged = true;
+    await client.markMessageRead('pm-1');
+    assert.equal(client.currentUser.unreadMessages, 1, 'unreadMessages must decrement when changed === true');
+  } finally {
+    globalThis.fetch = origFetch;
+    unsub();
+  }
+});

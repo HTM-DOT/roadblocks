@@ -458,13 +458,13 @@ export function renderCatalogBrowseView(
           const footerLeft = item.offSale
             ? (item.bestResaleBux !== null
                 ? `<span class="text-[#15803d] tabular-nums">From ${item.bestResaleBux.toLocaleString('en-US')} R$</span>`
-                : `<span class="text-[#64748b]">Off Sale</span>`)
+                : `<span class="text-rb-text-3">Off Sale</span>`)
             : (item.bundleOnly
                 ? `<span class="text-rb-blue-dark">Bundle Only</span>`
                 : `<span class="${priceColor} tabular-nums">${formatItemPrice(item)}</span>`);
           const footerRight = item.rapBux !== null
             ? `<span class="text-[#0f766e] tabular-nums">RAP ${item.rapBux.toLocaleString('en-US')} R$</span>`
-            : `<span class="text-[#64748b] font-normal tabular-nums">${item.sales} sold</span>`;
+            : `<span class="text-rb-text-3 font-normal tabular-nums">${item.sales} sold</span>`;
           return `
             <article class="rbx-card overflow-hidden flex flex-col cursor-pointer" role="button" tabindex="0" data-open-item="${esc(item.key)}">
               <div class="relative aspect-square bg-gradient-to-b from-[#98c8f2] to-[#d9ebfa] border-b border-[#c4ccd6] overflow-hidden">
@@ -594,7 +594,7 @@ export function mountCatalogItemDetailView(
 
   const priceBlockHtml = item.offSale
     ? (item.bundleOnly && !isLimitedActive && item.bestResaleBux === null
-        ? `<span class="text-xl font-extrabold text-[#64748b]">Off Sale (Bundle Sold Out)</span>`
+        ? `<span class="text-xl font-extrabold text-rb-text-3">Off Sale (Bundle Sold Out)</span>`
         : `<span class="text-xl font-extrabold text-[#15803d] tabular-nums">${item.bestResaleBux !== null ? `${item.bestResaleBux.toLocaleString('en-US')} R$` : 'Off Sale'}</span>
            ${item.bestResaleBux !== null ? `<span class="text-[11px] font-bold text-[#556375]">Best Reseller Price</span>` : ''}
            ${item.rapBux !== null ? `<span class="text-xs font-extrabold text-[#0f766e] tabular-nums">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`)
@@ -650,10 +650,10 @@ export function mountCatalogItemDetailView(
                 ${item.bundleOnly
                   ? (!item.offSale
                       ? `<button id="cid-view-bundle" type="button" class="rbx-btn-play px-5 py-2 rounded text-sm">View Bundle</button>`
-                      : (!owned ? `<span class="text-xs font-bold text-[#64748b] py-2">${isLimitedActive ? 'Buy from Resellers below or Trade' : 'Off Sale (Bundle Sold Out)'}</span>` : ''))
+                      : (!owned ? `<span class="text-xs font-bold text-rb-text-3 py-2">${isLimitedActive ? 'Buy from Resellers below or Trade' : 'Off Sale (Bundle Sold Out)'}</span>` : ''))
                   : (canBuyOfficial
                       ? `<button id="cid-buy" type="button" class="rbx-btn-play px-6 py-2.5 rounded text-sm">${isItemFree(item) ? 'Get Free & Wear' : `Buy (${formatItemPrice(item)})`}</button>`
-                      : (!owned ? `<span class="text-xs font-bold text-[#64748b] py-2">${item.offSale ? (isBundleLimitedU ? 'Off Sale (Sold Out)' : 'Buy from Resellers below or Trade') : ''}</span>` : ''))
+                      : (!owned ? `<span class="text-xs font-bold text-rb-text-3 py-2">${item.offSale ? (isBundleLimitedU ? 'Off Sale (Sold Out)' : 'Buy from Resellers below or Trade') : ''}</span>` : ''))
                 }
               </div>
             </div>
@@ -904,7 +904,7 @@ export function mountCatalogItemDetailView(
     const renderComments = async () => {
       const comments = await platformApi.fetchItemComments(item.key);
       if (comments.length === 0) {
-        listEl.innerHTML = `<div class="text-[#64748b]">No comments yet.</div>`;
+        listEl.innerHTML = `<div class="text-rb-text-3">No comments yet.</div>`;
         return;
       }
       if (cancelCommentsHydrate) { cancelCommentsHydrate(); cancelCommentsHydrate = null; }

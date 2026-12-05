@@ -254,7 +254,7 @@ export class AnimationEditor {
     this.drawPreview();
   }
 
-  private stopPlayback(): void {
+  public stopPlayback(): void {
     this.playing = false;
     if (this.raf) cancelAnimationFrame(this.raf);
     this.raf = 0;

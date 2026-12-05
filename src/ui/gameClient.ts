@@ -136,6 +136,7 @@ export class InPageGameClient implements HudBridge {
   private shiftBtn!: HTMLButtonElement;
   private audioBtn!: HTMLButtonElement;
 
+  private chatWrap!: HTMLElement;
   private chatListEl!: HTMLElement;
   private chatForm!: HTMLFormElement;
   private chatInput!: HTMLInputElement;
@@ -210,7 +211,7 @@ export class InPageGameClient implements HudBridge {
 
     this.container = document.createElement('div');
     this.container.id = 'blox-game-client';
-    this.container.className = 'fixed inset-0 z-50 bg-[#1b2430] text-white overflow-hidden select-none';
+    this.container.className = 'fixed inset-0 z-[55] bg-[#1b2430] text-white overflow-hidden select-none';
     mountParent.appendChild(this.container);
     document.body.dataset.mode = 'game';
 
@@ -280,7 +281,7 @@ export class InPageGameClient implements HudBridge {
       } else if (e.code === 'Tab' && this.engine.phase === 'playing') {
         e.preventDefault();
         this.lbVisible = !this.lbVisible;
-        this.lbWrap.classList.toggle('hidden', !this.lbVisible);
+        this.syncLeaderboardVisibility();
       }
     };
     window.addEventListener('keydown', this.globalKeyHandler);
@@ -395,7 +396,7 @@ export class InPageGameClient implements HudBridge {
 
         <!-- ClickDetector Hover Badge -->
         <div id="gc-click-hint" class="fixed top-0 left-0 z-[25] hidden px-2.5 py-1 hud-card text-[11px] font-extrabold flex items-center gap-1.5 pointer-events-none">
-          <span class="px-1 py-0.5 rounded bg-[#38bdf8] text-[#082f49] font-mono text-rb-sm font-black">CLICK</span>
+          <span class="px-1 py-0.5 rounded bg-[#134a8a] border border-[#09264a] text-[#ffdf33] font-mono text-rb-sm font-black">CLICK</span>
           <span id="gc-click-text">Interact</span>
         </div>
 
@@ -433,10 +434,10 @@ export class InPageGameClient implements HudBridge {
         <div id="gc-disaster-card" class="fixed top-[108px] left-1/2 -translate-x-1/2 w-[340px] max-w-[calc(100vw-24px)] hud-card px-3.5 py-2.5 text-center hidden pointer-events-none z-30"></div>
 
         <!-- Spectator in Lobby Pill -->
-        <div id="gc-spectator-pill" class="fixed bottom-24 left-1/2 -translate-x-1/2 hud-card px-4 py-1 text-xs font-extrabold hidden pointer-events-none z-20"></div>
+        <div id="gc-spectator-pill" class="fixed top-14 sm:top-auto sm:bottom-24 left-1/2 -translate-x-1/2 hud-card px-4 py-1 text-xs font-extrabold hidden pointer-events-none z-20"></div>
 
         <!-- Top-Left Classic Chat Box -->
-        <div class="fixed top-12 left-3 w-[min(210px,54vw)] sm:w-80 z-20">
+        <div id="gc-chat-wrap" class="fixed top-12 left-3 w-[min(210px,54vw)] sm:w-80 z-20">
           <div class="hud-panel overflow-hidden">
           <div id="gc-chat-list" class="px-2.5 py-2 h-24 sm:h-32 overflow-y-auto text-xs space-y-1 hud-text-shadow"></div>
           <form id="gc-chat-form" class="flex bg-[#09264a]/70 border-t border-[#09264a]">
@@ -470,16 +471,16 @@ export class InPageGameClient implements HudBridge {
         </div>
 
         ${this.req.isStudioTest ? `
-        <div id="gc-ds-panel" class="fixed top-12 right-60 w-72 max-h-72 overflow-y-auto hud-panel px-2.5 py-2 text-[11px] text-white z-25 hidden">
+        <div id="gc-ds-panel" class="fixed top-12 right-3 sm:right-60 w-72 max-w-[calc(100vw-24px)] max-h-72 overflow-y-auto hud-panel px-2.5 py-2 text-[11px] text-white z-25 hidden">
           <div class="flex items-center justify-between gap-2 pb-1 mb-1.5 border-b border-white/20">
             <span class="font-extrabold text-[#ffdf33]">Playtest DataStore</span>
-            <label class="flex items-center gap-1 text-[10px] font-bold cursor-pointer">
+            <label class="flex items-center gap-1 text-[11px] font-bold cursor-pointer">
               <input id="gc-ds-persist" type="checkbox" /> Persist
             </label>
           </div>
           <div id="gc-ds-body" class="space-y-2 font-mono text-[11px]"></div>
           <div class="pt-1.5 mt-1.5 border-t border-white/20 flex justify-end">
-            <button id="gc-ds-clear-all" type="button" tabindex="-1" class="rbx-btn-red text-white text-[10px] font-bold px-2 py-0.5 rounded cursor-pointer">Clear All</button>
+            <button id="gc-ds-clear-all" type="button" tabindex="-1" class="rbx-btn-red text-white text-[11px] font-bold px-2 py-0.5 rounded cursor-pointer">Clear All</button>
           </div>
         </div>
         <div id="gc-script-debug" class="fixed bottom-4 right-3 w-72 max-h-36 overflow-y-auto hud-panel px-2.5 py-1.5 text-[11px] font-mono text-[#dbeafe] z-20 hidden">
@@ -576,11 +577,12 @@ export class InPageGameClient implements HudBridge {
     this.shiftBtn = this.container.querySelector('#gc-shiftlock') as HTMLButtonElement;
     this.audioBtn = this.container.querySelector('#gc-audio') as HTMLButtonElement;
 
+    this.chatWrap = this.container.querySelector('#gc-chat-wrap') as HTMLElement;
     this.chatListEl = this.container.querySelector('#gc-chat-list') as HTMLElement;
     this.chatForm = this.container.querySelector('#gc-chat-form') as HTMLFormElement;
     this.chatInput = this.container.querySelector('#gc-chat-input') as HTMLInputElement;
     this.lbWrap = this.container.querySelector('#gc-leaderboard') as HTMLElement;
-    this.lbWrap.classList.toggle('hidden', !this.lbVisible);
+    this.syncLeaderboardVisibility();
     this.lbBody = this.container.querySelector('#gc-lb-body') as HTMLElement;
     this.hotbarEl = this.container.querySelector('#gc-hotbar') as HTMLElement;
     this.hpFillEl = this.container.querySelector('#gc-hp-fill') as HTMLElement;
@@ -620,6 +622,11 @@ export class InPageGameClient implements HudBridge {
     }
   }
 
+  private syncLeaderboardVisibility(): void {
+    this.lbWrap.classList.toggle('hidden', !this.lbVisible);
+    this.chatWrap?.classList.toggle('max-sm:hidden', this.lbVisible);
+  }
+
   private wireActions(): void {
     this.container.querySelector('#gc-btn-menu')?.addEventListener('click', () => {
       this.engine.setPhase(this.engine.phase === 'paused' ? 'playing' : 'paused');
@@ -629,7 +636,7 @@ export class InPageGameClient implements HudBridge {
     });
     this.container.querySelector('#gc-lb-toggle')?.addEventListener('click', () => {
       this.lbVisible = !this.lbVisible;
-      this.lbWrap.classList.toggle('hidden', !this.lbVisible);
+      this.syncLeaderboardVisibility();
     });
     this.shiftBtn.addEventListener('click', () => this.engine.toggleShiftLock());
     this.audioBtn.addEventListener('click', () => {

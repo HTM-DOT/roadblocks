@@ -56,7 +56,8 @@ export const MAT_INLET = 7;
 export const MAT_WELD = 8;
 export const MAT_GLUE = 9;
 export const MAT_UNIVERSAL = 10;
-export const MAT_MAX = 10;
+export const MAT_WATER = 11;
+export const MAT_MAX = 11;
 
 // Brick flags (bitmask)
 export const BF_SOLID = 1 << 0;
@@ -134,7 +135,7 @@ export const SHAPE_CYLINDER = 2;
 export const SHAPE_SPHERE = 3;
 export const SHAPE_CORNER_WEDGE = 4;
 
-export type JointType = 'weld' | 'hinge' | 'spring' | 'rope';
+export type JointType = 'weld' | 'hinge' | 'spring' | 'rope' | 'motor';
 
 export interface JointRecord {
   id: string;
@@ -146,10 +147,25 @@ export interface JointRecord {
   axis?: [number, number, number];
   breakForce?: number;
   motorSpeed?: number;
+  motorMaxTorque?: number;
+  driveRole?: 'none' | 'drive' | 'steer' | 'drive_steer';
+  invertDrive?: boolean;
+  maxSteerAngle?: number;
   stiffness?: number;
   damping?: number;
   restLength?: number;
   broken?: boolean;
+}
+
+export interface RaycastHit {
+  brickIdx: number;
+  dist: number;
+  hx: number;
+  hy: number;
+  hz: number;
+  nx: number;
+  ny: number;
+  nz: number;
 }
 
 export interface PhysicsBackendLike {
@@ -453,6 +469,8 @@ export class WorldState {
   public customHudLabel = '';
   public customHudValue = '';
   public atmospherePreset = '';
+  public skyboxPreset: string = 'classic';
+  public clickableBrickCount = 0;
   public fallDamageEnabled = false;
   public debrisDamageEnabled = false;
 
@@ -638,6 +656,8 @@ export class WorldState {
   public pMaxHp = new Float32Array(MAX_PLAYERS);
   public pGrounded = new Uint8Array(MAX_PLAYERS);
   public pClimbing = new Uint8Array(MAX_PLAYERS);
+  public pSwimming = new Uint8Array(MAX_PLAYERS);
+  public pWaterSurfaceY = new Float32Array(MAX_PLAYERS);
   public pCoyote = new Float32Array(MAX_PLAYERS);
   public pJumpBuf = new Float32Array(MAX_PLAYERS);
   public pRespawn = new Float32Array(MAX_PLAYERS);
@@ -861,6 +881,8 @@ export class WorldState {
     this.bPrompts = [''];
     this.bPromptMap.clear();
     this.atmospherePreset = '';
+    this.skyboxPreset = 'classic';
+    this.clickableBrickCount = 0;
     this.fallDamageEnabled = false;
     this.debrisDamageEnabled = false;
     this.pvpDisabled = false;
@@ -953,6 +975,8 @@ export class WorldState {
     this.pClimbNormX.fill(0);
     this.pClimbNormZ.fill(0);
     this.pSeatCooldown.fill(0);
+    this.pSwimming.fill(0);
+    this.pWaterSurfaceY.fill(0);
     this.resetTeams();
   }
 
@@ -1065,6 +1089,9 @@ export class WorldState {
     }
     if (flags & BF_DYNAMIC) {
       this.addDynamicBrickTrack(idx);
+    }
+    if (flags & BF_CLICKABLE) {
+      this.clickableBrickCount++;
     }
     if (this.gridBuilt) {
       this.insertBrickIntoGrid(idx);
@@ -1283,8 +1310,14 @@ export class WorldState {
 
   public setBrickClickable(idx: number, enabled: boolean, maxDist = 32): void {
     if (idx < 0 || idx >= this.brickCount) return;
-    if (enabled) this.bFlags[idx] |= BF_CLICKABLE;
-    else this.bFlags[idx] &= ~BF_CLICKABLE;
+    const wasClickable = (this.bFlags[idx] & BF_CLICKABLE) !== 0;
+    if (enabled && !wasClickable) {
+      this.bFlags[idx] |= BF_CLICKABLE;
+      if (this.bActive[idx]) this.clickableBrickCount++;
+    } else if (!enabled && wasClickable) {
+      this.bFlags[idx] &= ~BF_CLICKABLE;
+      if (this.bActive[idx] && this.clickableBrickCount > 0) this.clickableBrickCount--;
+    }
     this.bClickDist[idx] = clamp(maxDist, 2, 256);
     this.updateBrickInGrid(idx);
   }
@@ -1555,14 +1588,15 @@ export class WorldState {
     return bestIdx;
   }
 
-  public raycastBricks(
+  public raycastBricksInto(
     ox: number, oy: number, oz: number,
     dx: number, dy: number, dz: number,
-    maxDist = 400,
-    solidOrClickable = false
-  ): { brickIdx: number; dist: number; hx: number; hy: number; hz: number; nx: number; ny: number; nz: number } | null {
-    const bestIdx = this.raycastBrickHit(ox, oy, oz, dx, dy, dz, maxDist, solidOrClickable);
-    if (bestIdx < 0) return null;
+    maxDist: number,
+    onlyClickable: boolean,
+    out: RaycastHit
+  ): boolean {
+    const bestIdx = this.raycastBrickHit(ox, oy, oz, dx, dy, dz, maxDist, onlyClickable);
+    if (bestIdx < 0) return false;
     const bestT = this.rayHitT;
     const hx = ox + dx * bestT;
     const hyP = oy + dy * bestT;
@@ -1581,14 +1615,25 @@ export class WorldState {
     else if (rx >= rz) { bnx = hx > bx ? 1 : -1; bny = 0; bnz = 0; }
     else { bnx = 0; bny = 0; bnz = hz > bz ? 1 : -1; }
 
-    return {
-      brickIdx: bestIdx,
-      dist: bestT,
-      hx,
-      hy: hyP,
-      hz,
-      nx: bnx, ny: bny, nz: bnz,
-    };
+    out.brickIdx = bestIdx;
+    out.dist = bestT;
+    out.hx = hx;
+    out.hy = hyP;
+    out.hz = hz;
+    out.nx = bnx;
+    out.ny = bny;
+    out.nz = bnz;
+    return true;
+  }
+
+  public raycastBricks(
+    ox: number, oy: number, oz: number,
+    dx: number, dy: number, dz: number,
+    maxDist = 400,
+    solidOrClickable = false
+  ): RaycastHit | null {
+    const out: RaycastHit = { brickIdx: -1, dist: 0, hx: 0, hy: 0, hz: 0, nx: 0, ny: 1, nz: 0 };
+    return this.raycastBricksInto(ox, oy, oz, dx, dy, dz, maxDist, solidOrClickable, out) ? out : null;
   }
 
   public setBrickTag(idx: number, tag: string): void {
@@ -1656,6 +1701,10 @@ export class WorldState {
     const v = active ? 1 : 0;
     if (this.bActive[idx] !== v) {
       this.bActive[idx] = v;
+      if (this.bFlags[idx] & BF_CLICKABLE) {
+        if (v === 1) this.clickableBrickCount++;
+        else if (this.clickableBrickCount > 0) this.clickableBrickCount--;
+      }
       if (v === 0) {
         this.removeFromDynamicGridList(idx);
       } else if (this.gridBuilt) {
@@ -2163,6 +2212,8 @@ export class WorldState {
     this.pAlive[slot] = 1;
     this.pGrounded[slot] = 0;
     this.pClimbing[slot] = 0;
+    this.pSwimming[slot] = 0;
+    this.pWaterSurfaceY[slot] = 0;
     this.pCoyote[slot] = 0;
     this.pJumpBuf[slot] = 0;
     this.pRespawn[slot] = 0;
@@ -2294,6 +2345,8 @@ export class WorldState {
     this.pAlive[slot] = 1;
     this.pGrounded[slot] = 0;
     this.pClimbing[slot] = 0;
+    this.pSwimming[slot] = 0;
+    this.pWaterSurfaceY[slot] = 0;
     this.pCoyote[slot] = 0;
     this.pJumpBuf[slot] = 0;
     this.pRespawn[slot] = 0;
@@ -2326,6 +2379,8 @@ export class WorldState {
     this.pClimbNormX[slot] = 0;
     this.pClimbNormZ[slot] = 0;
     this.pSeatCooldown[slot] = 0.5;
+    this.pSwimming[slot] = 0;
+    this.pWaterSurfaceY[slot] = 0;
 
     // Credit KO if recent attacker
     const killer = attacker >= 0 ? attacker : (this.simTime - this.pLastHitTime[slot] < 5.0 ? this.pLastAttacker[slot] : -1);
@@ -3292,6 +3347,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
       world.pVelZ[i] = world.bVelZ[seatB];
       world.pGrounded[i] = 1;
       world.pClimbing[i] = 0;
+      world.pSwimming[i] = 0;
       world.pClimbBrick[i] = -1;
       world.pStandingBrick[i] = seatB;
       if (fwdX * fwdX + fwdZ * fwdZ > 1e-6) {
@@ -3375,55 +3431,132 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     }
   }
 
-  // Horizontal acceleration
-  const speed = world.pWalkSpeed[i] > 0 ? world.pWalkSpeed[i] : MOVE_SPEED;
-  const targetVx = normX * speed;
-  const targetVz = normZ * speed;
-  const accel = world.pGrounded[i] ? 22.0 : 10.5;
-  const blend = Math.min(1, dt * accel);
-  world.pVelX[i] += (targetVx - world.pVelX[i]) * blend;
-  world.pVelZ[i] += (targetVz - world.pVelZ[i]) * blend;
-
-  // Coyote time & Jump buffer + Hold Space auto-hop
-  if (world.pGrounded[i] || world.pClimbing[i]) {
-    world.pCoyote[i] = 0.11;
-  } else if (world.pCoyote[i] > 0) {
-    world.pCoyote[i] = Math.max(0, world.pCoyote[i] - dt);
+  // 3D Swimming in BF_WATER volumes (only when not seated)
+  let inWater = false;
+  let waterTop = -Infinity;
+  {
+    const wpx = world.pPosX[i];
+    const wpy = world.pPosY[i];
+    const wpz = world.pPosZ[i];
+    const wCount = world.querySpatialAABB(
+      wpx - 0.9, wpy, wpz - 0.9,
+      wpx + 0.9, wpy + 4.4, wpz + 0.9
+    );
+    const wOut = world.queryOut;
+    for (let wc = 0; wc < wCount; wc++) {
+      const wb = wOut[wc];
+      if (!world.bActive[wb] || !(world.bFlags[wb] & BF_WATER)) continue;
+      const whx = world.brickWorldHalfX(wb);
+      const why = world.bHalfY[wb];
+      const whz = world.brickWorldHalfZ(wb);
+      const wbx = world.bPosX[wb];
+      const wby = world.bPosY[wb];
+      const wbz = world.bPosZ[wb];
+      if (
+        wpx + 0.9 > wbx - whx && wpx - 0.9 < wbx + whx &&
+        wpz + 0.9 > wbz - whz && wpz - 0.9 < wbz + whz &&
+        wpy + 4.4 > wby - why && wpy < wby + why
+      ) {
+        const top = wby + why;
+        if (top > waterTop) waterTop = top;
+      }
+    }
+    if (waterTop > -Infinity && wpy + 2.4 < waterTop) {
+      inWater = true;
+    }
   }
 
-  if (btns & BTN_JUMP) {
-    world.pJumpBuf[i] = 0.12;
-  } else if (world.pJumpBuf[i] > 0) {
-    world.pJumpBuf[i] = Math.max(0, world.pJumpBuf[i] - dt);
-  }
-
-  if (world.pJumpBuf[i] > 0 && world.pCoyote[i] > 0) {
-    world.pVelY[i] = world.pJumpPower[i] > 0 ? world.pJumpPower[i] : JUMP_VEL;
+  let wasClimbing = false;
+  if (inWater) {
+    world.pSwimming[i] = 1;
+    world.pWaterSurfaceY[i] = waterTop;
     world.pGrounded[i] = 0;
     world.pClimbing[i] = 0;
     world.pClimbBrick[i] = -1;
     world.pCoyote[i] = 0;
     world.pJumpBuf[i] = 0;
-    world.pSquashY[i] = 1.18;
-    cb?.onSfx?.(SFX_JUMP, world.pPosX[i], world.pPosY[i], world.pPosZ[i], i);
-  }
 
-  // Gravity (suspended while climbing truss; supports climb up, hold, and climb down)
-  const wasClimbing = world.pClimbing[i] !== 0;
-  if (wasClimbing) {
-    const cnx = world.pClimbNormX[i];
-    const cnz = world.pClimbNormZ[i];
-    if (cnx !== 0 || cnz !== 0) {
-      const push = -(mx * cnx + mz * cnz);
-      if (push > 0.1) world.pVelY[i] = 13.0;
-      else if (push < -0.1) world.pVelY[i] = -10.0;
-      else world.pVelY[i] = 0.0;
+    const swimDrag = 4.2;
+    const swimBlend = Math.min(1, dt * swimDrag);
+    const swimSpeed = 11.5;
+    world.pVelX[i] += (normX * swimSpeed - world.pVelX[i]) * swimBlend;
+    world.pVelZ[i] += (normZ * swimSpeed - world.pVelZ[i]) * swimBlend;
+
+    const curPy = world.pPosY[i];
+    if (btns & BTN_JUMP) {
+      if (curPy + 2.6 >= waterTop - 0.5) {
+        // Surface water-exit leap
+        world.pVelY[i] = 23.5;
+        world.pSwimming[i] = 0;
+        world.pSquashY[i] = 1.18;
+        cb?.onSfx?.(SFX_JUMP, world.pPosX[i], curPy, world.pPosZ[i], i);
+      } else {
+        // Swim upward
+        world.pVelY[i] += (10.5 - world.pVelY[i]) * Math.min(1, dt * 6.0);
+      }
+    } else if (inputLen > 0.1 && world.inPitch[i] < -0.25) {
+      // Dive downward proportional to negative pitch
+      const diveTarget = Math.sin(world.inPitch[i]) * 10.5;
+      world.pVelY[i] += (diveTarget - world.pVelY[i]) * swimBlend;
     } else {
-      world.pVelY[i] = inputLen > 0.1 ? 13.0 : 0.0;
+      // Gentle stabilizing buoyancy near surface (waterTop - 2.6)
+      const targetY = waterTop - 2.6;
+      const buoyVel = clamp((targetY - curPy) * 3.5, -4.5, 5.5);
+      world.pVelY[i] += (buoyVel - world.pVelY[i]) * swimBlend;
     }
   } else {
-    world.pVelY[i] -= world.gravity * dt;
-    if (world.pVelY[i] < -80) world.pVelY[i] = -80;
+    world.pSwimming[i] = 0;
+
+    // Horizontal acceleration
+    const speed = world.pWalkSpeed[i] > 0 ? world.pWalkSpeed[i] : MOVE_SPEED;
+    const targetVx = normX * speed;
+    const targetVz = normZ * speed;
+    const accel = world.pGrounded[i] ? 22.0 : 10.5;
+    const blend = Math.min(1, dt * accel);
+    world.pVelX[i] += (targetVx - world.pVelX[i]) * blend;
+    world.pVelZ[i] += (targetVz - world.pVelZ[i]) * blend;
+
+    // Coyote time & Jump buffer + Hold Space auto-hop
+    if (world.pGrounded[i] || world.pClimbing[i]) {
+      world.pCoyote[i] = 0.11;
+    } else if (world.pCoyote[i] > 0) {
+      world.pCoyote[i] = Math.max(0, world.pCoyote[i] - dt);
+    }
+
+    if (btns & BTN_JUMP) {
+      world.pJumpBuf[i] = 0.12;
+    } else if (world.pJumpBuf[i] > 0) {
+      world.pJumpBuf[i] = Math.max(0, world.pJumpBuf[i] - dt);
+    }
+
+    if (world.pJumpBuf[i] > 0 && world.pCoyote[i] > 0) {
+      world.pVelY[i] = world.pJumpPower[i] > 0 ? world.pJumpPower[i] : JUMP_VEL;
+      world.pGrounded[i] = 0;
+      world.pClimbing[i] = 0;
+      world.pClimbBrick[i] = -1;
+      world.pCoyote[i] = 0;
+      world.pJumpBuf[i] = 0;
+      world.pSquashY[i] = 1.18;
+      cb?.onSfx?.(SFX_JUMP, world.pPosX[i], world.pPosY[i], world.pPosZ[i], i);
+    }
+
+    // Gravity (suspended while climbing truss; supports climb up, hold, and climb down)
+    wasClimbing = world.pClimbing[i] !== 0;
+    if (wasClimbing) {
+      const cnx = world.pClimbNormX[i];
+      const cnz = world.pClimbNormZ[i];
+      if (cnx !== 0 || cnz !== 0) {
+        const push = -(mx * cnx + mz * cnz);
+        if (push > 0.1) world.pVelY[i] = 13.0;
+        else if (push < -0.1) world.pVelY[i] = -10.0;
+        else world.pVelY[i] = 0.0;
+      } else {
+        world.pVelY[i] = inputLen > 0.1 ? 13.0 : 0.0;
+      }
+    } else {
+      world.pVelY[i] -= world.gravity * dt;
+      if (world.pVelY[i] < -80) world.pVelY[i] = -80;
+    }
   }
 
   // Integrate & resolve axis-separated AABB collisions

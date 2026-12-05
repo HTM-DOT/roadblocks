@@ -148,10 +148,11 @@ export class GraphicsLayer implements IRenderer {
     camX: number, camY: number, camZ: number,
     simTime: number,
     batches: RenderBatches,
-    atmosphere?: Readonly<AtmosphereState>
+    atmosphere?: Readonly<AtmosphereState>,
+    lightViewProjFar?: Float32Array
   ): void {
     if (this.recovering || this.disposed) return;
-    this.active.render(viewProj, invViewProj, lightViewProj, camX, camY, camZ, simTime, batches, atmosphere);
+    this.active.render(viewProj, invViewProj, lightViewProj, camX, camY, camZ, simTime, batches, atmosphere, lightViewProjFar);
   }
 
   public getStats(): RendererStats {

@@ -351,7 +351,7 @@ export async function renderMessagesView(
                               <span class="font-extrabold text-[#16202c]">${esc(m.subject)}</span>
                               <span class="text-[#556375]">from <button data-open-user="${esc(m.fromUsername)}" type="button" class="font-bold text-[#196ec7] hover:underline cursor-pointer">${esc(m.fromUsername)}</button></span>
                             </div>
-                            <span class="text-[11px] text-[#64748b]">${new Date(m.createdAt).toLocaleString()}</span>
+                            <span class="text-[11px] text-rb-text-3">${new Date(m.createdAt).toLocaleString()}</span>
                           </div>
                           <p class="text-xs text-[#243040] whitespace-pre-wrap">${esc(m.body)}</p>
                           <div class="flex gap-2 pt-1">
@@ -371,7 +371,7 @@ export async function renderMessagesView(
                               <span class="font-extrabold text-[#16202c]">${esc(m.subject)}</span>
                               <span class="text-[#556375]"> to <button data-open-user="${esc(m.toUsername)}" type="button" class="font-bold text-[#196ec7] hover:underline cursor-pointer">${esc(m.toUsername)}</button></span>
                             </div>
-                            <span class="text-[11px] text-[#64748b]">${new Date(m.createdAt).toLocaleString()}</span>
+                            <span class="text-[11px] text-rb-text-3">${new Date(m.createdAt).toLocaleString()}</span>
                           </div>
                           <p class="text-xs text-[#243040] whitespace-pre-wrap">${esc(m.body)}</p>
                         </div>
@@ -457,7 +457,7 @@ export async function renderLeaderboardsView(
           : rows.map((r, i) => `
               <div class="py-2 flex items-center justify-between gap-2">
                 <div class="flex items-center gap-2.5 min-w-0 cursor-pointer" role="button" tabindex="0" data-open-user="${esc(r.username)}">
-                  <span class="w-6 text-center font-mono font-black tabular-nums ${i === 0 ? 'text-[#854d0e]' : i === 1 ? 'text-[#64748b]' : i === 2 ? 'text-[#b45309]' : 'text-rb-text-3'}">#${i + 1}</span>
+                  <span class="w-6 text-center font-mono font-black tabular-nums ${i === 0 ? 'text-[#854d0e]' : i === 1 ? 'text-rb-text-3' : i === 2 ? 'text-[#b45309]' : 'text-rb-text-3'}">#${i + 1}</span>
                   <img src="${renderAvatarPortrait(r.avatar, 'bust', r.customTShirtPixels)}" alt="" class="w-8 h-8 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0" />
                   <span class="font-extrabold text-[#196ec7] hover:underline truncate">${esc(r.username)}</span>
                 </div>
@@ -487,7 +487,7 @@ export async function renderLeaderboardsView(
               : data.topPlaces.map((p, i) => `
                   <div class="py-2 flex items-center justify-between gap-2 cursor-pointer hover:bg-[#f8fafc] px-1 rounded" role="button" tabindex="0" data-open-place="${esc(p.id)}">
                     <div class="flex items-center gap-2 min-w-0">
-                      <span class="w-6 text-center font-mono font-black text-[#64748b] tabular-nums">#${i + 1}</span>
+                      <span class="w-6 text-center font-mono font-black text-rb-text-3 tabular-nums">#${i + 1}</span>
                       <div class="min-w-0">
                         <div class="font-extrabold text-[#143d70] truncate">${esc(p.title)}</div>
                         <div class="text-[11px] text-[#556375]">by ${esc(p.creatorName)}</div>

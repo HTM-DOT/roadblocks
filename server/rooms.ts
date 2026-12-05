@@ -2,7 +2,7 @@
 // Supports both single-process in-memory mode and multi-isolate cloud mode
 // (PostgreSQL shared room table + LISTEN/NOTIFY binary & control frame bus).
 
-import type { Server as HttpServer } from 'node:http';
+import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import crypto from 'node:crypto';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
@@ -45,6 +45,8 @@ export interface SharedRoom {
   placeTitle: string;
   serverName: string;
   hostClientId: string;
+  creatorUserId?: string | null;
+  creatorClientId?: string;
   authoritativeIsolateId?: string;
   maxPlayers: number;
   isPrivate: boolean;
@@ -99,6 +101,8 @@ export const RELAY_UNICAST_TO_CLIENT = 0xfd;
 
 const BUS_CHANNEL = 'roadblocks_bus';
 const ROOM_TTL_MS = 45 * 1000; // Auto-expire ghost rooms if host stops heartbeating for 45s
+export const MAX_ACTIVE_ROOMS = 64;
+export const MAX_WS_PER_IP = 24;
 const MAX_RX_BIN_SEQ = 4096;
 const BROADCAST_COALESCE_MS = 150;
 
@@ -131,7 +135,9 @@ export class WsRoomHub {
   private pgInitPromise: Promise<void> | null = null;
   private listenerClient: PgClient | null = null;
   private listenerClosingTimer: ReturnType<typeof setTimeout> | null = null;
+  private listenerReconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private listenerConnecting = false;
+  private wsCountByIp = new Map<string, number>();
   private busAdapter: BusAdapter | null = null;
   private busAdapterSubscribed = false;
   private busAdapterSubPromise: Promise<void> | null = null;
@@ -159,7 +165,7 @@ export class WsRoomHub {
     this.datastore = opts?.datastore;
     if (httpServer) {
       this.wss = new WebSocketServer({ server: httpServer, path: '/ws', maxPayload: 64 * 1024, perMessageDeflate: false });
-      this.wss.on('connection', (ws) => this.handleConnection(ws));
+      this.wss.on('connection', (ws, req) => this.handleConnection(ws, req));
     }
     const dbUrl = process.env.DATABASE_URL?.trim();
     const singleInstance = process.env.ROADBLOCKS_SINGLE_INSTANCE === '1';
@@ -233,6 +239,10 @@ export class WsRoomHub {
     if (this.listenerClosingTimer) {
       clearTimeout(this.listenerClosingTimer);
       this.listenerClosingTimer = null;
+    }
+    if (this.listenerReconnectTimer) {
+      clearTimeout(this.listenerReconnectTimer);
+      this.listenerReconnectTimer = null;
     }
     if (this.roomsBroadcastTimer) {
       clearTimeout(this.roomsBroadcastTimer);
@@ -416,6 +426,10 @@ export class WsRoomHub {
       clearTimeout(this.listenerClosingTimer);
       this.listenerClosingTimer = null;
     }
+    if (this.listenerReconnectTimer) {
+      clearTimeout(this.listenerReconnectTimer);
+      this.listenerReconnectTimer = null;
+    }
     if (this.listenerClient || this.listenerConnecting) return;
     this.listenerConnecting = true;
     try {
@@ -425,17 +439,22 @@ export class WsRoomHub {
         connectionString: listenUrl,
         ssl: pgSslOption(listenUrl),
       });
+      const scheduleListenerReconnect = () => {
+        if (this.clients.size > 0 && !this.disposed && !this.listenerReconnectTimer) {
+          this.listenerReconnectTimer = setTimeout(() => {
+            this.listenerReconnectTimer = null;
+            void this.ensureListener();
+          }, 1000);
+          this.listenerReconnectTimer.unref?.();
+        }
+      };
       client.on('error', () => {
         if (this.listenerClient === client) this.listenerClient = null;
-        if (this.clients.size > 0 && !this.disposed) {
-          setTimeout(() => void this.ensureListener(), 1000).unref?.();
-        }
+        scheduleListenerReconnect();
       });
       client.on('end', () => {
         if (this.listenerClient === client) this.listenerClient = null;
-        if (this.clients.size > 0 && !this.disposed) {
-          setTimeout(() => void this.ensureListener(), 1000).unref?.();
-        }
+        scheduleListenerReconnect();
       });
       client.on('notification', (n) => {
         if (n.channel !== BUS_CHANNEL || !n.payload) return;
@@ -924,9 +943,29 @@ export class WsRoomHub {
     });
   }
 
-  public handleConnection(ws: WebSocket): void {
+  public handleConnection(ws: WebSocket, req?: IncomingMessage): void {
+    const rawSocket = (ws as unknown as { _socket?: { setNoDelay?: (v: boolean) => void; remoteAddress?: string } })._socket;
+    const xff = process.env.TRUST_PROXY === '1' ? req?.headers?.['x-forwarded-for'] : undefined;
+    const forwardedIp = typeof xff === 'string' ? xff.split(',')[0].trim() : '';
+    const clientIp = forwardedIp || req?.socket?.remoteAddress || rawSocket?.remoteAddress || '';
+    if (clientIp) {
+      const curCount = this.wsCountByIp.get(clientIp) || 0;
+      if (curCount >= MAX_WS_PER_IP) {
+        try { ws.close(1008, 'Too many connections from this IP'); } catch { /* ignore */ }
+        return;
+      }
+      this.wsCountByIp.set(clientIp, curCount + 1);
+    }
+    let ipReleased = false;
+    const releaseIp = () => {
+      if (ipReleased || !clientIp) return;
+      ipReleased = true;
+      const next = (this.wsCountByIp.get(clientIp) || 1) - 1;
+      if (next <= 0) this.wsCountByIp.delete(clientIp);
+      else this.wsCountByIp.set(clientIp, next);
+    };
     // Disable Nagle's algorithm immediately for minimal input/snapshot latency
-    (ws as unknown as { _socket?: { setNoDelay?: (v: boolean) => void } })._socket?.setNoDelay?.(true);
+    rawSocket?.setNoDelay?.(true);
     const cid = 'ws-' + crypto.randomBytes(5).toString('hex');
     const client: WsClient = {
       id: cid,
@@ -961,6 +1000,7 @@ export class WsRoomHub {
     });
 
     ws.on('close', () => {
+      releaseIp();
       void this.leaveRoom(client);
       this.clients.delete(cid);
       this.pruneRxBinSeqForTarget(cid);
@@ -969,6 +1009,7 @@ export class WsRoomHub {
     });
 
     ws.on('error', () => {
+      releaseIp();
       void this.leaveRoom(client);
       this.clients.delete(cid);
       this.pruneRxBinSeqForTarget(cid);
@@ -1098,7 +1139,10 @@ export class WsRoomHub {
       } else {
         client.userId = null;
         if (typeof msg.username === 'string' && msg.username.trim()) {
-          client.username = msg.username.trim().slice(0, 18);
+          const requested = msg.username.trim().slice(0, 18);
+          client.username = this.repo.findUserByUsername(requested)
+            ? `Guest_${requested}`.slice(0, 18)
+            : requested;
         }
         if (msg.avatar && typeof msg.avatar === 'object') {
           client.avatar = enforceOwnedAvatar(this.repo, null, msg.avatar as AvatarConfig);
@@ -1139,6 +1183,10 @@ export class WsRoomHub {
       }
       client.lastCreateRoomMs = now;
       await this.leaveRoom(client);
+      if (this.rooms.size >= MAX_ACTIVE_ROOMS) {
+        this.sendJson(client.ws, { type: 'room_error', error: 'Maximum active servers reached. Please try again later.' });
+        return;
+      }
       const placeId = String(msg.placeId || 'crossroads').slice(0, 48);
       if (!PLACE_BY_ID[placeId as PlaceId] && !this.repo.state.places[placeId]) {
         await this.repo.reloadFromBackend();
@@ -1147,7 +1195,7 @@ export class WsRoomHub {
       const serverName = String(msg.serverName || `${client.username}'s ${placeTitle}`).slice(0, 48);
       const maxPlayers = Math.min(MAX_PLAYERS, Math.max(2, Number(msg.maxPlayers) || MAX_PLAYERS));
       const isPrivate = Boolean(msg.isPrivate);
-      const serverId = 'wsrv-' + crypto.randomBytes(4).toString('hex');
+      const serverId = 'wsrv-' + crypto.randomBytes(6).toString('hex');
       const sessionToken = this.signRoomToken(serverId, 0, client.userId);
 
       client.roomId = serverId;
@@ -1159,6 +1207,8 @@ export class WsRoomHub {
         placeTitle,
         serverName,
         hostClientId: 'server',
+        creatorUserId: client.userId,
+        creatorClientId: client.id,
         authoritativeIsolateId: this.isolateId,
         maxPlayers,
         isPrivate,
@@ -1205,6 +1255,13 @@ export class WsRoomHub {
         | { ok: false; error: string }
       >(serverId, (room) => {
         if (!room) return { action: 'noop', result: { ok: false, error: 'Server is no longer active.' } };
+        if (room.isPrivate && room.creatorUserId) {
+          const isCreator = client.userId !== null && client.userId === room.creatorUserId;
+          const isExistingMember = Boolean(room.members[client.id]) || Object.values(room.members).some((m) => m.userId !== null && m.userId === client.userId);
+          if (!isCreator && !isExistingMember) {
+            return { action: 'noop', result: { ok: false, error: 'This server is private.' } };
+          }
+        }
         const memberList = Object.values(room.members);
         if (memberList.length >= room.maxPlayers) {
           return { action: 'noop', result: { ok: false, error: 'Server is full.' } };
@@ -1595,7 +1652,9 @@ export class WsRoomHub {
     for (const r of this.rooms.values()) {
       for (const m of Object.values(r.members)) {
         if (m.userId === userId) {
-          return { status: 'playing', placeId: r.placeId, placeTitle: r.placeTitle, roomId: r.serverId };
+          return r.isPrivate
+            ? { status: 'playing', placeId: r.placeId, placeTitle: r.placeTitle }
+            : { status: 'playing', placeId: r.placeId, placeTitle: r.placeTitle, roomId: r.serverId };
         }
       }
     }

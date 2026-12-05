@@ -383,6 +383,13 @@ export function buyOfficialCatalogItem(
     if (isBundleOffSale(state, def.id)) {
       return { ok: false, status: 400, error: 'This bundle is off-sale because it contains a Limited item.' };
     }
+    if (
+      user.ownedHats.includes(def.hatId) &&
+      user.ownedFaces.includes(def.faceId) &&
+      user.ownedTShirts.includes(def.tshirtId)
+    ) {
+      return { ok: false, status: 409, error: 'Already owned.' };
+    }
     if (!isItemFree(def)) {
       if (def.currency === 'bux') {
         if (user.roadbux < def.price) return { ok: false, status: 400, error: 'Not enough Roadbux.' };

@@ -6,7 +6,7 @@ import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import express, { type Request, type Response } from 'express';
-import { RoadblocksRepository, verifyPassword } from './db';
+import { MAX_PASSWORD_LENGTH, RoadblocksRepository, verifyPassword } from './db';
 import { WsRoomHub } from './rooms';
 import { registerAdminRoutes } from './admin';
 import { InMemoryDataStore, PostgresDataStore, sanitizeDataStoreKey, sanitizeDataStoreValue } from './datastore';
@@ -70,12 +70,20 @@ function extractToken(req: Request): string | undefined {
   return m ? m[1] : undefined;
 }
 
-function setSessionCookie(res: Response, token: string): void {
-  res.setHeader('Set-Cookie', `roadblocks_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${30 * 86400}`);
+function isHttpsRequest(req: Request): boolean {
+  const xfp = req.headers['x-forwarded-proto'];
+  const proto = Array.isArray(xfp) ? xfp[0] : String(xfp || '').split(',')[0].trim().toLowerCase();
+  return Boolean(req.secure || proto === 'https');
 }
 
-function clearSessionCookie(res: Response): void {
-  res.setHeader('Set-Cookie', `roadblocks_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const secureAttr = isHttpsRequest(req) ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `roadblocks_session=${token}; Path=/; HttpOnly; SameSite=Lax${secureAttr}; Max-Age=${30 * 86400}`);
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const secureAttr = isHttpsRequest(req) ? '; Secure' : '';
+  res.setHeader('Set-Cookie', `roadblocks_session=; Path=/; HttpOnly; SameSite=Lax${secureAttr}; Max-Age=0`);
 }
 
 function sanitizeUserForSelf(user: UserRecord, repo: RoadblocksRepository) {
@@ -156,7 +164,7 @@ export async function startServer(
       const h = u.hostname.toLowerCase();
       if (defaultAllowedOrigins.has(u.origin.toLowerCase())) return true;
       if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return true;
-      if (h.endsWith('.trycloudflare.com')) return true;
+      if (process.env.ALLOW_TRYCLOUDFLARE === '1' && h.endsWith('.trycloudflare.com')) return true;
       return false;
     } catch {
       return false;
@@ -177,7 +185,7 @@ export async function startServer(
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
     }
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     if (req.method === 'OPTIONS') { res.sendStatus(204); return; }
     next();
@@ -267,7 +275,7 @@ export async function startServer(
       const { username, password, starterPreset } = req.body || {};
       const user = repo.createUser(String(username || ''), String(password || ''), Number(starterPreset) || 0);
       const token = repo.createSession(user.id);
-      setSessionCookie(res, token);
+      setSessionCookie(req, res, token);
       res.status(201).json({ token, user: sanitizeUserForSelf(user, repo), dailyStipendAwarded: true });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
@@ -277,6 +285,10 @@ export async function startServer(
   app.post('/api/auth/login', rateLimit('auth', 25, 60_000), (req, res) => {
     const { username, password } = req.body || {};
     const pw = String(password || '');
+    if (pw.length > MAX_PASSWORD_LENGTH) {
+      res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
     const user = repo.findUserByUsername(String(username || ''));
     if (!user) {
       res.status(401).json({ error: 'Invalid username or password.' });
@@ -301,14 +313,14 @@ export async function startServer(
     }
     const dailyStipendAwarded = repo.claimDailyStipend(user);
     const token = repo.createSession(user.id);
-    setSessionCookie(res, token);
+    setSessionCookie(req, res, token);
     res.json({ token, user: sanitizeUserForSelf(user, repo), dailyStipendAwarded });
   });
 
   app.post('/api/auth/logout', (req, res) => {
     const token = extractToken(req);
     if (token) repo.deleteSession(token);
-    clearSessionCookie(res);
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
@@ -321,7 +333,7 @@ export async function startServer(
   });
 
   // --- Profile & Session Results ---
-  app.patch('/api/me/profile', (req, res) => {
+  app.patch('/api/me/profile', rateLimit('profile', 30, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
     const { bio, statusBlurb, avatar, customTShirtId } = req.body || {};
@@ -351,6 +363,9 @@ export async function startServer(
   });
 
   const lastSessionSubmit = new Map<string, number>();
+  const SESSION_DAILY_TIX_CAP = 250;
+  const SESSION_DAILY_BUX_CAP = 25;
+  const sessionDailyRewards = new Map<string, { day: string; tix: number; bux: number }>();
   app.post('/api/me/session-result', rateLimit('session', 4, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
@@ -360,6 +375,11 @@ export async function startServer(
       res.status(429).json({ error: 'Session results can only be submitted once every 12 seconds.' });
       return;
     }
+    if (lastSessionSubmit.size > 256) {
+      for (const [uid, ts] of lastSessionSubmit.entries()) {
+        if (nowMs - ts > 60_000) lastSessionSubmit.delete(uid);
+      }
+    }
     lastSessionSubmit.set(user.id, nowMs);
     const { placeId, deltaKos = 0, deltaWins = 0, roundsPlayed = 1, sentChat = false, obbySec } = req.body || {};
     // Anti-exploit: cap unverified client-submitted session deltas conservatively
@@ -367,8 +387,18 @@ export async function startServer(
     const wins = Math.max(0, Math.min(3, Math.floor(Number(deltaWins) || 0)));
     const rounds = Math.max(0, Math.min(3, Math.floor(Number(roundsPlayed) || 0)));
 
-    const earnedTix = kos * 5 + wins * 20 + rounds * 10;
-    const earnedBux = wins * 5;
+    const utcDay = new Date(nowMs).toISOString().slice(0, 10);
+    let daily = sessionDailyRewards.get(user.id);
+    if (!daily || daily.day !== utcDay) {
+      daily = { day: utcDay, tix: 0, bux: 0 };
+      sessionDailyRewards.set(user.id, daily);
+    }
+    const rawTix = kos * 5 + wins * 20 + rounds * 10;
+    const rawBux = wins * 5;
+    const earnedTix = Math.max(0, Math.min(rawTix, SESSION_DAILY_TIX_CAP - daily.tix));
+    const earnedBux = Math.max(0, Math.min(rawBux, SESSION_DAILY_BUX_CAP - daily.bux));
+    daily.tix += earnedTix;
+    daily.bux += earnedBux;
     user.tix += earnedTix;
     user.roadbux += earnedBux;
     user.stats.totalKos += kos;
@@ -490,7 +520,7 @@ export async function startServer(
     res.status(201).json({ ok: true, requestId: fr.id, status: 'pending' });
   });
 
-  app.post('/api/friends/respond', (req, res) => {
+  app.post('/api/friends/respond', rateLimit('social', 30, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
     const { requestId, action } = req.body || {};
@@ -528,7 +558,7 @@ export async function startServer(
     res.json({ notifications: list, unread: list.filter((n) => !n.read).length });
   });
 
-  app.post('/api/notifications/read', (req, res) => {
+  app.post('/api/notifications/read', rateLimit('social', 30, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
     for (const n of repo.state.notifications) if (n.userId === user.id) n.read = true;
@@ -977,9 +1007,15 @@ export async function startServer(
   app.post('/api/places/:id/guestbook', rateLimit('social', 20, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to post comments.' }); return; }
+    const pid = String(req.params.id || '').trim();
+    if (!pid || pid.length > 64) { res.status(400).json({ error: 'Invalid place ID.' }); return; }
+    if (!repo.state.places[pid] && !PLACE_BY_ID[pid as PlaceId]) {
+      res.status(404).json({ error: 'Place not found.' });
+      return;
+    }
     const text = String(req.body?.text || '').trim();
     if (!text) { res.status(400).json({ error: 'Comment cannot be empty.' }); return; }
-    const entry = repo.addGuestbookEntry(req.params.id, user.username, user.avatar, text);
+    const entry = repo.addGuestbookEntry(pid, user.username, user.avatar, text);
     res.status(201).json({ comment: entry });
   });
 
@@ -1309,60 +1345,95 @@ export async function startServer(
     res.json({ comments: repo.state.itemComments[req.params.id] || [] });
   });
 
+  const isValidCatalogItemId = (rawId: string): boolean => {
+    if (!rawId || rawId.length > 64) return false;
+    if (getOfficialItemDef(rawId)) return true;
+    if (/^(hat|face|tshirt)-\d+$/.test(rawId) && getOfficialItemDef(rawId.replace('-', ':'))) return true;
+    if (rawId.startsWith('bundle:')) return BUNDLE_DEFS.some((b) => b.id === rawId.slice(7));
+    if (BUNDLE_DEFS.some((b) => b.id === rawId)) return true;
+    if (rawId.startsWith('custom-tshirt:')) return Boolean(repo.state.customCatalog[rawId.slice(14)]);
+    if (repo.state.customCatalog[rawId]) return true;
+    return false;
+  };
+
   app.post('/api/catalog/:id/comments', rateLimit('social', 20, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to comment.' }); return; }
+    const itemId = String(req.params.id || '').trim();
+    if (!itemId || itemId.length > 64) { res.status(400).json({ error: 'Invalid item ID.' }); return; }
+    if (!isValidCatalogItemId(itemId)) { res.status(404).json({ error: 'Catalog item not found.' }); return; }
     const text = String(req.body?.text || '').trim();
     if (!text) { res.status(400).json({ error: 'Comment cannot be empty.' }); return; }
-    const comment = repo.addItemComment(req.params.id, user.username, user.avatar, text);
+    const comment = repo.addItemComment(itemId, user.username, user.avatar, text);
     res.status(201).json({ comment });
   });
 
   // --- Live Servers ---
   // --- Economy: Classic Trade Currency (Tix <-> Roadbux) ---
-  app.post('/api/economy/exchange', rateLimit('economy', 30, 60_000), (req, res) => {
-    const user = authUser(req);
-    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+  app.post('/api/economy/exchange', rateLimit('economy', 30, 60_000), async (req, res) => {
+    const auth = authUser(req);
+    if (!auth) { res.status(401).json({ error: 'Sign in required.' }); return; }
     const { direction, amount } = req.body || {};
-    const result = computeCurrencyExchange(user.tix, user.roadbux, direction, Number(amount));
-    if (!result.ok) { res.status(400).json({ error: result.error }); return; }
-    user.tix = result.nextTix;
-    user.roadbux = result.nextBux;
-    repo.scheduleSave();
+    const out = await repo.withEconomyLock(() => {
+      const user = repo.findUserById(auth.id);
+      if (!user) return { ok: false as const, status: 401, error: 'Sign in required.' };
+      const result = computeCurrencyExchange(user.tix, user.roadbux, direction, Number(amount));
+      if (!result.ok) return { ok: false as const, status: 400, error: result.error };
+      user.tix = result.nextTix;
+      user.roadbux = result.nextBux;
+      return {
+        ok: true as const,
+        spentLabel: result.spentLabel,
+        gainedLabel: result.gainedLabel,
+        user: sanitizeUserForSelf(user, repo),
+      };
+    });
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
     res.json({
       ok: true,
-      spentLabel: result.spentLabel,
-      gainedLabel: result.gainedLabel,
-      user: sanitizeUserForSelf(user, repo),
+      spentLabel: out.spentLabel,
+      gainedLabel: out.gainedLabel,
+      user: out.user,
     });
   });
 
   // --- Daily Quests Claim ---
-  app.post('/api/me/quests/claim', rateLimit('economy', 20, 60_000), (req, res) => {
-    const user = authUser(req);
-    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+  app.post('/api/me/quests/claim', rateLimit('economy', 20, 60_000), async (req, res) => {
+    const auth = authUser(req);
+    if (!auth) { res.status(401).json({ error: 'Sign in required.' }); return; }
     const questId = String(req.body?.questId || '');
     const def = DAILY_QUEST_DEFS.find((q) => q.id === questId);
     if (!def) { res.status(404).json({ error: 'Quest not found.' }); return; }
-    const state = repo.ensureUserQuests(user);
-    if (state.claimed[def.id]) { res.status(400).json({ error: 'Quest already claimed today.' }); return; }
-    if ((state.progress[def.id] || 0) < def.target) {
-      res.status(400).json({ error: 'Quest objective is not completed yet.' });
-      return;
-    }
-    state.claimed[def.id] = true;
-    user.tix += def.rewardTix;
-    user.roadbux += def.rewardBux;
-    const n = repo.addNotification(
-      user.id,
-      'quest',
-      `Daily Quest Claimed: ${def.title} (+${def.rewardTix} Tix, +${def.rewardBux} R$)`,
-      undefined,
-      '#/home'
-    );
-    hub.notifyUser(user.id, n);
-    repo.scheduleSave();
-    res.json({ ok: true, rewardTix: def.rewardTix, rewardBux: def.rewardBux, user: sanitizeUserForSelf(user, repo) });
+    const out = await repo.withEconomyLock(() => {
+      const user = repo.findUserById(auth.id);
+      if (!user) return { ok: false as const, status: 401, error: 'Sign in required.' };
+      const state = repo.ensureUserQuests(user);
+      if (state.claimed[def.id]) return { ok: false as const, status: 400, error: 'Quest already claimed today.' };
+      if ((state.progress[def.id] || 0) < def.target) {
+        return { ok: false as const, status: 400, error: 'Quest objective is not completed yet.' };
+      }
+      state.claimed[def.id] = true;
+      user.tix += def.rewardTix;
+      user.roadbux += def.rewardBux;
+      const n = repo.addNotification(
+        user.id,
+        'quest',
+        `Daily Quest Claimed: ${def.title} (+${def.rewardTix} Tix, +${def.rewardBux} R$)`,
+        undefined,
+        '#/home'
+      );
+      return {
+        ok: true as const,
+        userId: user.id,
+        notification: n,
+        rewardTix: def.rewardTix,
+        rewardBux: def.rewardBux,
+        user: sanitizeUserForSelf(user, repo),
+      };
+    });
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    hub.notifyUser(out.userId, out.notification);
+    res.json({ ok: true, rewardTix: out.rewardTix, rewardBux: out.rewardBux, user: out.user });
   });
 
   // --- Avatar Saved Outfits ---
@@ -1395,7 +1466,7 @@ export async function startServer(
     res.status(201).json({ outfit: rec, user: sanitizeUserForSelf(user, repo) });
   });
 
-  app.delete('/api/me/outfits/:id', (req, res) => {
+  app.delete('/api/me/outfits/:id', rateLimit('social', 20, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
     repo.ensureUserQuests(user);
@@ -1407,7 +1478,7 @@ export async function startServer(
   });
 
   // --- Unfriend / Cancel Friend Request ---
-  app.post('/api/friends/remove', (req, res) => {
+  app.post('/api/friends/remove', rateLimit('social', 20, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
     const target = repo.findUserByUsername(String(req.body?.username || ''));
@@ -1417,7 +1488,7 @@ export async function startServer(
   });
 
   // --- Delete Published Place (creator only) ---
-  app.delete('/api/places/:id', async (req, res) => {
+  app.delete('/api/places/:id', rateLimit('publish', 15, 60_000), async (req, res) => {
     const auth = authUser(req);
     if (!auth) { res.status(401).json({ error: 'Sign in required.' }); return; }
     const out = await repo.withEconomyLock(() => {
@@ -1469,12 +1540,16 @@ export async function startServer(
     res.status(201).json({ message: msg });
   });
 
-  app.post('/api/messages/:id/read', (req, res) => {
+  app.post('/api/messages/:id/read', rateLimit('social', 30, 60_000), (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
-    const ok = repo.markMessageRead(user.id, req.params.id);
-    if (!ok) { res.status(404).json({ error: 'Message not found.' }); return; }
-    res.json({ ok: true });
+    const existing = (Array.isArray(repo.state.messages) ? repo.state.messages : []).find(
+      (m) => m.id === req.params.id && m.toUserId === user.id
+    );
+    if (!existing) { res.status(404).json({ error: 'Message not found.' }); return; }
+    const changed = !existing.read;
+    repo.markMessageRead(user.id, req.params.id);
+    res.json({ ok: true, changed });
   });
 
   // --- Global Leaderboards (100% real data, zero fake/seeded scores) ---

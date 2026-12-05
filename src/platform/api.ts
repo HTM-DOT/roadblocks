@@ -1094,6 +1094,16 @@ export class PlatformClient {
   }
 
   public async resetPlaceWorld(placeId: string): Promise<{ ok: boolean; version: number }> {
+    if (this.isOfflineMode()) {
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.removeItem(this.offlineDataStoreKey(placeId));
+          localStorage.removeItem(`rb_world_offline_${placeId}`);
+        }
+      } catch { /* ignore */ }
+      this.emit();
+      return { ok: true, version: 1 };
+    }
     return this.apiFetch<{ ok: boolean; version: number }>(`/api/places/${encodeURIComponent(placeId)}/world/reset`, { method: 'POST' });
   }
 
@@ -1234,6 +1244,11 @@ export class PlatformClient {
   }
 
   public async votePlace(placeId: string, vote: 'up' | 'down'): Promise<void> {
+    if (this.isOfflineMode()) {
+      store.setVote(placeId, vote);
+      this.emit();
+      return;
+    }
     if (this.isOnline() && this.currentUser) {
       const res = await this.apiFetch<{ vote: 'up' | 'down' | null; likes: number; dislikes: number }>(
         `/api/places/${encodeURIComponent(placeId)}/vote`,
@@ -1249,6 +1264,11 @@ export class PlatformClient {
   }
 
   public async favoritePlace(placeId: string): Promise<boolean> {
+    if (this.isOfflineMode()) {
+      const favorited = store.toggleFavorite(placeId);
+      this.emit();
+      return favorited;
+    }
     if (this.isOnline() && this.currentUser) {
       const res = await this.apiFetch<{ favorited: boolean; favorites: number }>(
         `/api/places/${encodeURIComponent(placeId)}/favorite`,
@@ -1570,46 +1590,64 @@ export class PlatformClient {
     itemId: number | string
   ): Promise<OnlineUserSelf | null> {
     if (this.isOfflineMode()) {
-      let currency: 'free' | 'tix' | 'bux' = 'tix';
-      let price = 0;
-      let alreadyOwned = false;
+      const profile = store.get();
       if (kind === 'hat') {
         const d = HAT_DEFS.find((x) => x.id === Number(itemId));
         if (!d) throw new Error('Item not found');
         if (d.bundleOnly) throw new Error('This item is only sold as part of a bundle.');
-        alreadyOwned = store.isHatUnlocked(d.id);
-        currency = d.currency; price = d.price;
+        const alreadyOwned = store.isHatUnlocked(d.id);
+        if (!alreadyOwned && !isItemFree(d)) {
+          const ok = d.currency === 'bux' ? store.spendCurrency(0, d.price) : store.spendCurrency(d.price, 0);
+          if (!ok) throw new Error(d.currency === 'bux' ? 'Not enough R$ (Roadbux)' : 'Not enough Tix');
+        }
+        store.grantOwnedItem('hat', d.id);
+        store.setAvatar({ ...store.get().avatar, hat: d.id });
       } else if (kind === 'face') {
         const d = FACE_DEFS.find((x) => x.id === Number(itemId));
         if (!d) throw new Error('Item not found');
         if (d.bundleOnly) throw new Error('This item is only sold as part of a bundle.');
-        alreadyOwned = store.isFaceUnlocked(d.id);
-        currency = d.currency; price = d.price;
+        const alreadyOwned = store.isFaceUnlocked(d.id);
+        if (!alreadyOwned && !isItemFree(d)) {
+          const ok = d.currency === 'bux' ? store.spendCurrency(0, d.price) : store.spendCurrency(d.price, 0);
+          if (!ok) throw new Error(d.currency === 'bux' ? 'Not enough R$ (Roadbux)' : 'Not enough Tix');
+        }
+        store.grantOwnedItem('face', d.id);
+        store.setAvatar({ ...store.get().avatar, face: d.id });
       } else if (kind === 'tshirt') {
         const d = TSHIRT_DEFS.find((x) => x.id === Number(itemId));
         if (!d) throw new Error('Item not found');
         if (d.bundleOnly) throw new Error('This item is exclusive to its bundle and cannot be purchased separately.');
-        alreadyOwned = store.isTShirtUnlocked(d.id);
-        currency = d.currency; price = d.price;
+        const alreadyOwned = store.isTShirtUnlocked(d.id);
+        if (!alreadyOwned && !isItemFree(d)) {
+          const ok = d.currency === 'bux' ? store.spendCurrency(0, d.price) : store.spendCurrency(d.price, 0);
+          if (!ok) throw new Error(d.currency === 'bux' ? 'Not enough R$ (Roadbux)' : 'Not enough Tix');
+        }
+        store.grantOwnedItem('tshirt', d.id);
+        store.setAvatar({ ...store.get().avatar, tshirt: d.id });
+        store.setCustomTShirt(null, null);
       } else if (kind === 'bundle') {
         const d = BUNDLE_DEFS.find((x) => x.id === String(itemId));
         if (!d) throw new Error('Bundle not found');
-        alreadyOwned = store.isHatUnlocked(d.hatId) && store.isFaceUnlocked(d.faceId) && store.isTShirtUnlocked(d.tshirtId);
-        currency = d.currency; price = d.price;
-      }
-      if (!alreadyOwned && currency !== 'free' && price > 0) {
-        const ok = currency === 'bux'
-          ? store.spendCurrency(0, price)
-          : store.spendCurrency(price, 0);
-        if (!ok) throw new Error(currency === 'bux' ? 'Not enough R$ (Roadbux)' : 'Not enough Tix');
-      }
-      if (kind === 'bundle') {
-        const d = BUNDLE_DEFS.find((x) => x.id === String(itemId))!;
+        const alreadyOwned = store.isHatUnlocked(d.hatId) && store.isFaceUnlocked(d.faceId) && store.isTShirtUnlocked(d.tshirtId);
+        if (!alreadyOwned && !isItemFree(d)) {
+          const ok = d.currency === 'bux' ? store.spendCurrency(0, d.price) : store.spendCurrency(d.price, 0);
+          if (!ok) throw new Error(d.currency === 'bux' ? 'Not enough R$ (Roadbux)' : 'Not enough Tix');
+        }
         store.grantOwnedItem('hat', d.hatId);
         store.grantOwnedItem('face', d.faceId);
         store.grantOwnedItem('tshirt', d.tshirtId);
-      } else {
-        store.grantOwnedItem(kind, itemId);
+        store.setAvatar({ ...store.get().avatar, ...d.colors, hat: d.hatId, face: d.faceId, tshirt: d.tshirtId });
+        store.setCustomTShirt(null, null);
+      } else if (kind === 'custom-tshirt') {
+        const item = this.offlineTShirts.find((c) => c.id === String(itemId));
+        if (!item) throw new Error('Community T-Shirt not found');
+        const alreadyOwned = profile.ownedCustomTShirts.includes(item.id);
+        if (!alreadyOwned && item.priceTix > 0) {
+          if (!store.spendCurrency(item.priceTix, 0)) throw new Error('Not enough Tix');
+        }
+        store.grantOwnedItem('custom-tshirt', item.id);
+        store.setCustomTShirt(item.id, item.pixels16);
+        store.setAvatar({ ...store.get().avatar, tshirt: 0 });
       }
       this.emit();
       return null;
@@ -1857,8 +1895,8 @@ export class PlatformClient {
   }
 
   public async markMessageRead(msgId: string): Promise<void> {
-    await this.apiFetch(`/api/messages/${encodeURIComponent(msgId)}/read`, { method: 'POST' });
-    if (this.currentUser && (this.currentUser.unreadMessages || 0) > 0) {
+    const res = await this.apiFetch<{ ok?: boolean; changed?: boolean }>(`/api/messages/${encodeURIComponent(msgId)}/read`, { method: 'POST' });
+    if (res.changed !== false && this.currentUser && (this.currentUser.unreadMessages || 0) > 0) {
       this.currentUser.unreadMessages = Math.max(0, (this.currentUser.unreadMessages || 0) - 1);
       this.emit();
     }

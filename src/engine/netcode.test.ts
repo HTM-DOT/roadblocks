@@ -50,6 +50,7 @@ import {
   DISASTER_PHASE_ACTIVE,
   BF_BURNING,
   BF_KILL,
+  BF_START_HIDDEN,
   MAX_PROJECTILES,
   MAX_DEBRIS,
 } from './physics';
@@ -1061,4 +1062,121 @@ test('Workstream C P2 #28 regression: packBricks / unpackBricks round-trip numer
   assert.equal(unpacked[1].friction, 0.4);
   assert.equal(unpacked[1].restitution, 0.2);
   assert.equal(unpacked[1].clickDist, 24);
+});
+
+test('Track 5 Netcode #1: BF_START_HIDDEN bricks are skipped by idle fallback and untracked inactive bricks do not re-broadcast at 30Hz', () => {
+  const host = new WorldState();
+  host.resetPools();
+  host.pConnected[0] = 1;
+  host.pAlive[0] = 1;
+
+  // Add 100 intentionally hidden bricks (BF_START_HIDDEN -> bActive=0) and 10 active bricks
+  for (let i = 0; i < 100; i++) {
+    const idx = host.addBrick(i * 2, 2, 0, 2, 2, 2, 0.5, 0.5, 0.5, 0, BF_SOLID | BF_START_HIDDEN);
+    host.bActive[idx] = 0;
+  }
+  for (let i = 0; i < 10; i++) {
+    host.addBrick(i * 2, 6, 0, 2, 2, 2, 0.2, 0.7, 0.3, 0, BF_SOLID);
+  }
+  assert.equal(host.bChangedCount, 0);
+  assert.equal(host.bDirtyCount, 0);
+
+  // Baseline snapshot with 100 BF_START_HIDDEN bricks must send 0 brick deltas (no 1700B waste!)
+  const hiddenSnap = new Uint8Array(encodeSnapshotPacket(host, 1));
+  assert.ok(
+    hiddenSnap.byteLength < 250,
+    `Idle snapshot with 100 BF_START_HIDDEN bricks must not encode hidden bricks (got ${hiddenSnap.byteLength}B)`
+  );
+
+  // Manually deactivate one normal brick (without markBrickChanged) -> first snapshot sends it once
+  host.bActive[100] = 0;
+  const firstDestroySnap = new Uint8Array(encodeSnapshotPacket(host, 2));
+  assert.equal(
+    firstDestroySnap.byteLength,
+    hiddenSnap.byteLength + 17,
+    'First fallback snapshot must send the newly inactive non-BF_START_HIDDEN brick (17B)'
+  );
+
+  const client = new WorldState();
+  client.resetPools();
+  for (let i = 0; i < 100; i++) {
+    const idx = client.addBrick(i * 2, 2, 0, 2, 2, 2, 0.5, 0.5, 0.5, 0, BF_SOLID | BF_START_HIDDEN);
+    client.bActive[idx] = 0;
+  }
+  for (let i = 0; i < 10; i++) {
+    client.addBrick(i * 2, 6, 0, 2, 2, 2, 0.2, 0.7, 0.3, 0, BF_SOLID);
+  }
+  applySnapshotPacket(new DataView(firstDestroySnap.buffer, firstDestroySnap.byteOffset, firstDestroySnap.byteLength), client, 1);
+  assert.equal(client.bActive[100], 0, 'Deactivated brick must replicate on first fallback snapshot');
+
+  // Subsequent idle tick with bSyncAllBricksTicks === 0 must NOT re-broadcast the same inactive brick
+  host.bSyncAllBricksTicks = 0;
+  const idleRepeatSnap = new Uint8Array(encodeSnapshotPacket(host, 3));
+  assert.equal(
+    idleRepeatSnap.byteLength,
+    hiddenSnap.byteLength,
+    'Idle repeat snapshot must not re-send already-synced inactive brick'
+  );
+
+  // Late-joiner catch-up (bSyncAllBricksTicks > 0) must still resend the non-BF_START_HIDDEN inactive brick
+  host.bSyncAllBricksTicks = 2;
+  const catchupSnap = new Uint8Array(encodeSnapshotPacket(host, 4));
+  assert.equal(
+    catchupSnap.byteLength,
+    hiddenSnap.byteLength + 17,
+    'Late-joiner sync (bSyncAllBricksTicks > 0) must resend non-BF_START_HIDDEN inactive brick'
+  );
+});
+
+test('Track 5 Netcode #2: SnapshotInterpolator adapts delay below 100ms under low jitter and above 100ms under high jitter', () => {
+  const w = new WorldState();
+  w.resetPools();
+  w.pConnected[0] = 1;
+  w.pConnected[1] = 1;
+  const interp = new SnapshotInterpolator();
+
+  // Initial delay starts at INTERP_DELAY_MS (100ms) for compatibility
+  assert.equal(interp.getInterpDelayMs(), INTERP_DELAY_MS);
+
+  // Feed 25 steady 30 Hz (~33.3ms) snapshots (zero jitter)
+  let t = 1000;
+  for (let i = 0; i < 25; i++) {
+    w.pPosX[0] = i * 2;
+    w.pVelX[0] = 60;
+    interp.pushSnapshot(t, w);
+    t += 33.333;
+  }
+  const lowJitterDelay = interp.getInterpDelayMs();
+  assert.ok(
+    lowJitterDelay >= 48 && lowJitterDelay < 70,
+    `Steady arrivals must adapt delay well below 100ms (got ${lowJitterDelay.toFixed(2)}ms)`
+  );
+
+  // Verify smooth interpolation uses the reduced adaptive delay
+  const lastT = t - 33.333;
+  const sampleNow = lastT + lowJitterDelay - 33.333 * 1.5; // renderTime = lastT - 1.5 ticks => between i=22 (44) and i=23 (46) => x=45
+  interp.sampleRemotePlayers(sampleNow, 1, w);
+  assert.ok(
+    Math.abs(w.pPosX[0] - 45.0) < 0.25,
+    `Expected smooth interpolated x ~45.0 at adapted delay, got ${w.pPosX[0]}`
+  );
+
+  // Now inject high arrival jitter (alternating 8ms and 80ms intervals)
+  const jitterIntervals = [8, 80, 10, 85, 7, 90, 9, 82, 8, 88, 10, 84, 8, 90, 9, 86];
+  let x = 50;
+  for (const dt of jitterIntervals) {
+    t += dt;
+    x += 2;
+    w.pPosX[0] = x;
+    interp.pushSnapshot(t, w);
+  }
+  const highJitterDelay = interp.getInterpDelayMs();
+  assert.ok(
+    highJitterDelay > 100 && highJitterDelay <= 160,
+    `High jitter must raise adaptive delay above 100ms and clamp <= 160ms (got ${highJitterDelay.toFixed(2)}ms)`
+  );
+
+  // clear() must reset adaptive state back to default INTERP_DELAY_MS
+  interp.clear();
+  assert.equal(interp.getInterpDelayMs(), INTERP_DELAY_MS);
 });

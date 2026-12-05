@@ -134,6 +134,10 @@ export class CustomSfxEditor {
   private startMeterLoop(): void {
     const tick = () => {
       if (this.disposed) return;
+      if (!this.host.offsetParent) {
+        this.rafId = requestAnimationFrame(tick);
+        return;
+      }
       const { state, timeDomain, freqBins } = this.player.getTelemetry();
 
       // Draw real-time oscilloscope
@@ -714,10 +718,10 @@ export class CustomSfxEditor {
       asset.midiMutedTracks = [];
       asset.midiTimbre = 'chiptune';
       if (this.assets.length >= 32) {
-        this.assets[this.assets.length - 1] = asset;
-      } else {
-        this.assets.push(asset);
+        this.onToast('Max 32 custom SFX per Place.');
+        return;
       }
+      this.assets.push(asset);
       this.selectedId = asset.id;
       this.emitChange();
       this.render();
@@ -793,8 +797,11 @@ export class CustomSfxEditor {
         if (!item) return;
         const created = createSfxAsset(item.label, 'wave');
         created.patch = item.patch();
-        if (this.assets.length >= 32) this.assets[this.assets.length - 1] = created;
-        else this.assets.push(created);
+        if (this.assets.length >= 32) {
+          this.onToast('Max 32 custom SFX per Place.');
+          return;
+        }
+        this.assets.push(created);
         this.selectedId = created.id;
         this.emitChange();
         this.render();
@@ -812,8 +819,11 @@ export class CustomSfxEditor {
         created.midiTrimEnd = +dur.toFixed(2);
         created.duration = +dur.toFixed(2);
         created.midiTimbre = 'chiptune';
-        if (this.assets.length >= 32) this.assets[this.assets.length - 1] = created;
-        else this.assets.push(created);
+        if (this.assets.length >= 32) {
+          this.onToast('Max 32 custom SFX per Place.');
+          return;
+        }
+        this.assets.push(created);
         this.selectedId = created.id;
         this.emitChange();
         this.render();

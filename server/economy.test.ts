@@ -1262,3 +1262,165 @@ test('Place gamepasses: userOwnsGamepass supports ID, case-insensitive name, cre
   assert.equal(userOwnsGamepass(state, buyer.id, 'p1', '   '), false);
   assert.equal(userOwnsGamepass(state, buyer.id, '', g1.gamepass.id), false);
 });
+
+test('Non-Limited-U bundle rejects duplicate purchase with 409 Already owned without charging twice', () => {
+  const t0 = 1_700_000_000_000;
+  const alice = makeUser('u1', 'Alice', { tix: 500, roadbux: 100 });
+  const state = makeState([alice]);
+
+  const first = buyOfficialCatalogItem(state, alice, 'bundle', 'bundle-knight', t0);
+  assert.equal(first.ok, true);
+  assert.equal(alice.tix, 435); // 500 - 65
+
+  const second = buyOfficialCatalogItem(state, alice, 'bundle', 'bundle-knight', t0 + 1);
+  assert.equal(second.ok, false);
+  if (!second.ok) {
+    assert.equal(second.status, 409);
+    assert.match(second.error, /already owned/i);
+  }
+  assert.equal(alice.tix, 435, 'Second bundle purchase must not debit Tix again');
+});
+
+test('HTTP Track 1 security & economy regressions: CORS PUT/trycloudflare, Secure cookie, guestbook/comments validation, message read changed, locked exchange/quests', async () => {
+  const os = await import('node:os');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const tmpDb = path.join(os.tmpdir(), `roadblocks-track1-http-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevCf = process.env.ALLOW_TRYCLOUDFLARE;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.ALLOW_TRYCLOUDFLARE;
+
+  const { startServer } = await import('./index');
+  const srv = await startServer(0, { host: '127.0.0.1', attachWs: false });
+  const base = `http://127.0.0.1:${srv.port}`;
+
+  try {
+    // 1. CORS includes PUT and blocks .trycloudflare.com unless ALLOW_TRYCLOUDFLARE=1
+    const corsDenied = await fetch(`${base}/api/health`, {
+      headers: { Origin: 'https://evil-tunnel.trycloudflare.com' },
+    });
+    assert.ok(corsDenied.headers.get('access-control-allow-methods')?.includes('PUT'), 'CORS methods must include PUT');
+    assert.equal(corsDenied.headers.get('access-control-allow-origin'), null, '.trycloudflare.com must not be allowed by default');
+
+    process.env.ALLOW_TRYCLOUDFLARE = '1';
+    const corsAllowed = await fetch(`${base}/api/health`, {
+      headers: { Origin: 'https://my-tunnel.trycloudflare.com' },
+    });
+    assert.equal(corsAllowed.headers.get('access-control-allow-origin'), 'https://my-tunnel.trycloudflare.com');
+    delete process.env.ALLOW_TRYCLOUDFLARE;
+
+    // 2. Secure cookie set when x-forwarded-proto is https, omitted on plain http
+    const regHttp = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'Track1Alice', password: 'password123' }),
+    });
+    assert.equal(regHttp.status, 201);
+    const httpCookieHeader = regHttp.headers.get('set-cookie') || '';
+    assert.ok(!/;\s*Secure\b/i.test(httpCookieHeader), 'Plain HTTP cookie should not have Secure');
+    const aliceCookie = httpCookieHeader.split(';')[0];
+    const aliceUser = ((await regHttp.json()) as any).user;
+
+    const regHttps = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-Proto': 'https' },
+      body: JSON.stringify({ username: 'Track1Bob', password: 'password123' }),
+    });
+    assert.equal(regHttps.status, 201);
+    const httpsCookieHeader = regHttps.headers.get('set-cookie') || '';
+    assert.ok(/;\s*Secure\b/i.test(httpsCookieHeader), 'HTTPS cookie must include Secure attribute');
+    const bobCookie = httpsCookieHeader.split(';')[0];
+
+    // 3. Guestbook & Catalog comments reject nonexistent / overly long IDs
+    const badGb = await fetch(`${base}/api/places/nonexistent-place-xyz/guestbook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ text: 'spam' }),
+    });
+    assert.equal(badGb.status, 404);
+    assert.equal(srv.repo.state.guestbook['nonexistent-place-xyz'], undefined);
+
+    const longGb = await fetch(`${base}/api/places/${'x'.repeat(70)}/guestbook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ text: 'spam' }),
+    });
+    assert.equal(longGb.status, 400);
+
+    const okGb = await fetch(`${base}/api/places/crossroads/guestbook`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ text: 'Nice map!' }),
+    });
+    assert.equal(okGb.status, 201);
+
+    const badComment = await fetch(`${base}/api/catalog/fake-item-key/comments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ text: 'spam' }),
+    });
+    assert.equal(badComment.status, 404);
+    assert.equal(srv.repo.state.itemComments['fake-item-key'], undefined);
+
+    const okComment = await fetch(`${base}/api/catalog/hat:1/comments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ text: 'Classic cap!' }),
+    });
+    assert.equal(okComment.status, 201);
+
+    // 4. POST /api/messages/:id/read returns changed: true first time, changed: false second time
+    const sendMsg = await fetch(`${base}/api/messages`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ toUsername: 'Track1Bob', subject: 'Hello', body: 'World' }),
+    });
+    assert.equal(sendMsg.status, 201);
+    const msgId = ((await sendMsg.json()) as any).message.id;
+
+    const read1 = await fetch(`${base}/api/messages/${msgId}/read`, {
+      method: 'POST',
+      headers: { Cookie: bobCookie },
+    });
+    assert.equal(read1.status, 200);
+    assert.deepEqual(await read1.json(), { ok: true, changed: true });
+
+    const read2 = await fetch(`${base}/api/messages/${msgId}/read`, {
+      method: 'POST',
+      headers: { Cookie: bobCookie },
+    });
+    assert.equal(read2.status, 200);
+    assert.deepEqual(await read2.json(), { ok: true, changed: false });
+
+    // 5. Economy exchange & quests claim work through withEconomyLock
+    const exRes = await fetch(`${base}/api/economy/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ direction: 'tix_to_bux', amount: 2 }),
+    });
+    assert.equal(exRes.status, 200);
+    const exData = await exRes.json() as any;
+    assert.equal(exData.user.roadbux, aliceUser.roadbux + 2);
+
+    srv.repo.state.users[aliceUser.id].dailyQuests!.progress.win_match = 1;
+    const qRes = await fetch(`${base}/api/me/quests/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ questId: 'win_match' }),
+    });
+    assert.equal(qRes.status, 200);
+    const qResDup = await fetch(`${base}/api/me/quests/claim`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
+      body: JSON.stringify({ questId: 'win_match' }),
+    });
+    assert.equal(qResDup.status, 400);
+  } finally {
+    srv.httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.httpServer.close(() => resolve()));
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevCf === undefined) delete process.env.ALLOW_TRYCLOUDFLARE; else process.env.ALLOW_TRYCLOUDFLARE = prevCf;
+  }
+});

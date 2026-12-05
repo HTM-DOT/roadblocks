@@ -68,6 +68,7 @@ layout(location=8) in vec4 iParams;
 
 uniform mat4 uViewProj;
 uniform mat4 uLightVP;
+uniform mat4 uLightVPFar;
 
 out vec3 vWorldPos;
 out vec3 vWorldNorm;
@@ -76,6 +77,7 @@ out vec3 vLocalNorm;
 out vec4 vColor;
 out vec4 vParams;
 out vec4 vLightPos;
+out vec4 vLightPosFar;
 out vec3 vTanX;
 out vec3 vTanZ;
 
@@ -96,7 +98,8 @@ void main() {
   vLocalNorm = aNorm;
   vColor = iColor;
   vParams = iParams;
-  vLightPos = uLightVP * vec4(wp.xyz + wn * 0.18, 1.0);
+  vLightPos = uLightVP * vec4(wp.xyz + wn * 0.14, 1.0);
+  vLightPosFar = uLightVPFar * vec4(wp.xyz + wn * 0.28, 1.0);
   vTanX = rx;
   vTanZ = rz;
   gl_Position = uViewProj * wp;
@@ -112,6 +115,7 @@ in vec3 vLocalNorm;
 in vec4 vColor;
 in vec4 vParams;
 in vec4 vLightPos;
+in vec4 vLightPosFar;
 in vec3 vTanX;
 in vec3 vTanZ;
 
@@ -125,6 +129,7 @@ uniform int uPointLightCount;
 uniform vec4 uPointLightPos[16];
 uniform vec4 uPointLightCol[16];
 uniform highp sampler2DShadow uShadowMap;
+uniform float uCsmEnabled;
 
 out vec4 fragColor;
 
@@ -1058,16 +1063,15 @@ vec3 evalTShirt(vec3 lp, vec3 ln, vec3 baseCol, int tid) {
   return baseCol;
 }
 
-float sampleShadowPCF(vec4 lp, float texel) {
-  vec3 proj = lp.xyz / lp.w * 0.5 + 0.5;
-  if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
-    return 1.0;
-  }
-  float depth = clamp(proj.z - 0.0012, 0.0, 1.0);
+float sampleShadowTile(vec3 proj, vec2 tileMin, vec2 tileScale, float texel, float bias) {
+  float depth = clamp(proj.z - bias, 0.0, 1.0);
+  vec2 baseUv = tileMin + proj.xy * tileScale;
+  vec2 uvLo = tileMin + vec2(texel);
+  vec2 uvHi = tileMin + tileScale - vec2(texel);
   float sum = 0.0;
   for (int dy = -1; dy <= 1; dy++) {
     for (int dx = -1; dx <= 1; dx++) {
-      vec2 uv = clamp(proj.xy + vec2(float(dx), float(dy)) * texel, vec2(0.0), vec2(1.0));
+      vec2 uv = clamp(baseUv + vec2(float(dx), float(dy)) * texel, uvLo, uvHi);
       sum += texture(uShadowMap, vec3(uv, depth));
     }
   }
@@ -1075,6 +1079,28 @@ float sampleShadowPCF(vec4 lp, float texel) {
   float edgeDist = min(min(proj.x, 1.0 - proj.x), min(proj.y, 1.0 - proj.y));
   float borderFade = smoothstep(0.0, 0.06, edgeDist);
   return mix(1.0, rawShadow, borderFade);
+}
+
+float sampleShadowCSM(vec4 lpNear, vec4 lpFar, float texel, float dist) {
+  if (uCsmEnabled > 0.5) {
+    vec3 p0 = lpNear.xyz / lpNear.w * 0.5 + 0.5;
+    if (p0.x > 0.02 && p0.x < 0.98 && p0.y > 0.02 && p0.y < 0.98 && p0.z >= 0.0 && p0.z <= 1.0) {
+      return sampleShadowTile(p0, vec2(0.0, 0.0), vec2(0.5, 0.5), texel, 0.0010);
+    }
+    if (dist <= 170.0) {
+      vec3 p1 = lpFar.xyz / lpFar.w * 0.5 + 0.5;
+      if (p1.x >= 0.0 && p1.x <= 1.0 && p1.y >= 0.0 && p1.y <= 1.0 && p1.z >= 0.0 && p1.z <= 1.0) {
+        return sampleShadowTile(p1, vec2(0.5, 0.0), vec2(0.5, 0.5), texel, 0.0022);
+      }
+    }
+    return 1.0;
+  }
+  if (dist > 95.0) return 1.0;
+  vec3 proj = lpNear.xyz / lpNear.w * 0.5 + 0.5;
+  if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
+    return 1.0;
+  }
+  return sampleShadowTile(proj, vec2(0.0, 0.0), vec2(1.0, 1.0), texel, 0.0012);
 }
 
 void main() {
@@ -1183,8 +1209,26 @@ void main() {
       float decal = clamp(ring + rays * 0.85 + center, 0.0, 1.0);
       baseCol = mix(baseCol, vec3(0.98, 0.99, 1.0), decal * 0.88);
     }
+  } else if (matType == 11) {
+    // Animated Water (MAT_WATER): dual-layer ripples, caustics & edge foam
+    float wt = uCamPos.w;
+    vec2 wp = vWorldPos.xz;
+    float w1 = sin(wp.x * 0.55 + wt * 2.1 + cos(wp.y * 0.42 - wt * 1.3));
+    float w2 = cos(wp.y * 0.65 - wt * 1.7 + sin(wp.x * 0.38 + wt * 1.1));
+    if (vLocalNorm.y > 0.7) {
+      N = normalize(N + vec3(w1 * 0.09, 0.0, w2 * 0.09));
+      float caustic = smoothstep(0.35, 0.95, (w1 + w2) * 0.5 + 0.5);
+      baseCol = mix(baseCol * 0.88, baseCol + vec3(0.14, 0.22, 0.26), caustic * 0.38);
+      float ex = (0.5 - abs(vLocalPos.x)) * vParams.y;
+      float ez = (0.5 - abs(vLocalPos.z)) * vParams.w;
+      float foam = 1.0 - smoothstep(0.05, 0.42, min(ex, ez));
+      baseCol = mix(baseCol, vec3(0.88, 0.96, 1.0), foam * 0.55);
+    }
+    specPow = 96.0;
+    specStr = 0.85;
   }
 
+  float dist = length(uCamPos.xyz - vWorldPos);
   vec3 L = normalize(uSunDir.xyz);
   vec3 V = normalize(uCamPos.xyz - vWorldPos);
   vec3 H = normalize(L + V);
@@ -1192,14 +1236,25 @@ void main() {
   float hemi = N.y * 0.5 + 0.5;
   float ambTint = uSkyZenith.w;
   float flash = uFogColor.w;
-  vec3 ambient = mix(vec3(0.18, 0.22, 0.30), vec3(0.34, 0.43, 0.56), hemi) * ambTint + vec3(flash * 0.45);
-  float shadow = (matType == 2 || ndotl <= 0.0) ? 1.0 : sampleShadowPCF(vLightPos, uSunDir.w);
+  // Atmosphere-coupled hemispheric lighting + warm ground bounce
+  vec3 skyAmb = mix(uSkyHorizon.xyz, uSkyZenith.xyz, 0.45) * 0.58 + vec3(0.10, 0.12, 0.16);
+  vec3 gndAmb = mix(uSkyHorizon.xyz * 0.34, vec3(0.22, 0.20, 0.18), 0.50);
+  vec3 ambient = mix(gndAmb, skyAmb, hemi) * ambTint + vec3(flash * 0.45);
+  // Distance LOD: skip 9-tap PCF beyond shadow frustum (95 studs)
+  float shadow = (matType == 2 || ndotl <= 0.0 || dist > 170.0) ? 1.0 : sampleShadowCSM(vLightPos, vLightPosFar, uSunDir.w, dist);
   vec3 sunCol = uSunColor.xyz;
   float spec = pow(max(dot(N, H), 0.0), specPow) * specStr * shadow * step(0.01, ndotl);
+  float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
 
   vec3 lit = baseCol * (ambient + sunCol * ndotl * shadow * 0.88) + sunCol * spec;
+  if (matType == 11) {
+    lit = mix(lit, uSkyHorizon.xyz * 0.95 + sunCol * 0.15, fresnel * 0.52);
+  } else if (matType != 2) {
+    lit += uSkyHorizon.xyz * fresnel * 0.09 * ambTint;
+  }
 
-  if (matType != 2 && uPointLightCount > 0) {
+  // Distance LOD: skip point light loop beyond 220 studs
+  if (matType != 2 && uPointLightCount > 0 && dist < 220.0) {
     for (int pi = 0; pi < 16; pi++) {
       if (pi >= uPointLightCount) break;
       vec4 plP = uPointLightPos[pi];
@@ -1220,16 +1275,23 @@ void main() {
 
   lit = mix(lit, baseCol * 1.15, emissive);
 
-  float dist = length(uCamPos.xyz - vWorldPos);
+  // Aerial perspective fog with solar in-scattering & far horizon blend (up to 2400 studs)
   float fogDens = uSkyHorizon.w;
-  float fogStart = mix(155.0, 28.0, fogDens);
-  float fogRange = mix(280.0, 95.0, fogDens);
-  float fogMax = mix(0.65, 0.90, fogDens);
+  float fogStart = mix(185.0, 28.0, fogDens);
+  float fogRange = mix(620.0, 105.0, fogDens);
+  float fogMax = mix(0.68, 0.92, fogDens);
   float fogAmt = clamp((dist - fogStart) / fogRange, 0.0, fogMax);
-  vec3 fogCol = clamp(uFogColor.xyz + vec3(flash * 0.35), 0.0, 1.0);
+  float farFade = smoothstep(950.0, 2250.0, dist) * 0.96;
+  fogAmt = max(fogAmt, farFade);
+  float sunScatter = pow(max(dot(-V, L), 0.0), 6.0) * (1.0 - fogDens * 0.65) * 0.22;
+  vec3 fogCol = clamp(uFogColor.xyz + sunCol * sunScatter + vec3(flash * 0.35), 0.0, 1.0);
   lit = mix(lit, fogCol, fogAmt);
-  vec3 finalRgb = clamp(pow(clamp(lit, 0.0, 1.35), vec3(0.96)), 0.0, 1.0);
-  fragColor = vec4(finalRgb, vColor.a);
+
+  // Smooth ACES filmic tone mapping preserving vibrant classic BrickColors
+  vec3 x = max(lit, vec3(0.0)) * 1.06;
+  vec3 finalRgb = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+  float outAlpha = (matType == 11) ? clamp(vColor.a + fresnel * 0.26, 0.35, 0.94) : vColor.a;
+  fragColor = vec4(finalRgb, outAlpha);
 }
 `;
 
@@ -1282,21 +1344,60 @@ void main() {
   vec3 below = mix(horizon, zenith * 0.75, 0.35);
   vec3 sky = h < 0.0 ? mix(horizon, below, clamp(-h * 4.0, 0.0, 1.0)) : mix(horizon, zenith, pow(max(h, 0.0001), 0.58));
 
-  if (dir.y > 0.03) {
-    float t = uCamPos.w * 0.015;
+  int skyMode = int(uSunColor.w + 0.5);
+  float t = uCamPos.w * 0.015;
+
+  // Starfield for night_stars (2), space_nebula (3), aurora (7)
+  if (skyMode == 2 || skyMode == 3 || skyMode == 7) {
+    if (dir.y > -0.05) {
+      vec2 suv = dir.xz / (abs(dir.y) + 0.35) * (skyMode == 3 ? 65.0 : 48.0);
+      vec2 sid = floor(suv);
+      float rnd = hash2(sid);
+      float thresh = (skyMode == 3) ? 0.965 : 0.978;
+      if (rnd > thresh) {
+        vec2 sf = fract(suv) - 0.5;
+        float tw = 0.65 + 0.35 * sin(uCamPos.w * 2.5 + rnd * 90.0);
+        float star = smoothstep(0.28, 0.04, length(sf)) * tw * smoothstep(-0.02, 0.16, dir.y);
+        sky += vec3(0.88, 0.93, 1.0) * star * 1.15;
+      }
+    }
+  }
+  // Cosmic nebula ribbons for space_nebula (3)
+  if (skyMode == 3 && dir.y > -0.1) {
+    vec2 nuv = dir.xz / (abs(dir.y) + 0.45) * 1.8 + vec2(t * 0.2, -t * 0.15);
+    float n1 = fbm(nuv);
+    float n2 = fbm(nuv * 1.7 + vec2(4.2, 8.1));
+    vec3 neb = mix(vec3(0.28, 0.10, 0.52), vec3(0.08, 0.45, 0.62), n2);
+    sky += neb * smoothstep(0.45, 0.80, n1) * 0.55 * smoothstep(-0.08, 0.25, dir.y);
+  }
+  // Aurora borealis curtains for aurora (7)
+  if (skyMode == 7 && dir.y > 0.04) {
+    vec2 auv = dir.xz / (dir.y + 0.28);
+    float wave = sin(auv.x * 2.4 + uCamPos.w * 0.55) * 0.45 + cos(auv.y * 1.9 - uCamPos.w * 0.4) * 0.35;
+    float band = exp(-abs(auv.y + wave - 0.4) * 3.2) * fbm(auv * 2.2 + vec2(t * 2.0, 0.0));
+    vec3 aurCol = mix(vec3(0.10, 0.92, 0.55), vec3(0.24, 0.58, 0.98), clamp(dir.y * 1.8, 0.0, 1.0));
+    sky += aurCol * band * 0.95 * smoothstep(0.04, 0.22, dir.y);
+  }
+  // Procedural drifting clouds (skipped in space_nebula, denser in overcast)
+  if (skyMode != 3 && dir.y > 0.03) {
     vec2 uv = dir.xz / (dir.y + 0.18) * 1.45 + vec2(t, t * 0.4);
     float c = fbm(uv);
-    float mask = smoothstep(0.50, 0.74, c) * smoothstep(0.03, 0.22, dir.y);
+    float cLo = (skyMode == 4) ? 0.34 : 0.50;
+    float cHi = (skyMode == 4) ? 0.66 : 0.74;
+    float cOp = (skyMode == 2 || skyMode == 7) ? 0.35 : (skyMode == 4 ? 0.96 : 0.90);
+    float mask = smoothstep(cLo, cHi, c) * smoothstep(0.03, 0.22, dir.y);
     vec3 cloudLo = mix(horizon * 0.85, vec3(0.85, 0.91, 0.98), 0.35 * uSkyZenith.w);
     vec3 cloudHi = mix(horizon * 1.05, vec3(1.0, 1.0, 0.98), 0.55 * uSkyZenith.w);
-    vec3 shade = mix(cloudLo, cloudHi, smoothstep(0.54, 0.78, c));
-    sky = mix(sky, shade, mask * 0.90);
+    vec3 shade = mix(cloudLo, cloudHi, smoothstep(cLo + 0.04, cHi + 0.04, c));
+    sky = mix(sky, shade, mask * cOp);
   }
   vec3 sunD = normalize(uSunDir.xyz);
   float sdot = max(dot(dir, sunD), 0.0);
   float sunVis = clamp(uSkyZenith.w * (1.0 - uSkyHorizon.w * 0.6), 0.15, 1.0);
-  sky += uSunColor.xyz * pow(sdot, 22.0) * 0.26 * sunVis;
-  sky += mix(uSunColor.xyz, vec3(1.0), 0.5) * smoothstep(0.9972, 0.9990, sdot) * 1.1 * sunVis;
+  float haloPow = (skyMode == 1 || skyMode == 6) ? 12.0 : 22.0;
+  float discEdge = (skyMode == 1 || skyMode == 6) ? 0.9955 : 0.9972;
+  sky += uSunColor.xyz * pow(sdot, haloPow) * 0.28 * sunVis;
+  sky += mix(uSunColor.xyz, vec3(1.0), 0.5) * smoothstep(discEdge, discEdge + 0.0018, sdot) * 1.15 * sunVis;
   sky += vec3(uFogColor.w * 0.45);
   fragColor = vec4(clamp(sky, 0.0, 1.0), 1.0);
 }
@@ -1331,6 +1432,8 @@ export class WebGL2FallbackRenderer implements IRenderer {
 
   private uViewProj: WebGLUniformLocation | null = null;
   private uLightVP: WebGLUniformLocation | null = null;
+  private uLightVPFar: WebGLUniformLocation | null = null;
+  private uCsmEnabled: WebGLUniformLocation | null = null;
   private uCamPos: WebGLUniformLocation | null = null;
   private uSunDir: WebGLUniformLocation | null = null;
   private uMainSkyZenith: WebGLUniformLocation | null = null;
@@ -1367,6 +1470,11 @@ export class WebGL2FallbackRenderer implements IRenderer {
   private lastDrawCalls = 0;
   private lastInstances = 0;
   private lastBatches: RenderBatches | null = null;
+  private lastShadowLvp = new Float32Array(16);
+  private lastShadowBrickVer = -1;
+  private lastShadowWedgeVer = -1;
+  private shadowValid = false;
+  private lastShadowDynCount = -1;
   private lastStaticBrickVer = -1;
   private lastStaticWedgeVer = -1;
   private uploadedSpheresStaticVersion = -1;
@@ -1435,6 +1543,8 @@ export class WebGL2FallbackRenderer implements IRenderer {
 
     this.uViewProj = gl.getUniformLocation(this.progMain, 'uViewProj');
     this.uLightVP = gl.getUniformLocation(this.progMain, 'uLightVP');
+    this.uLightVPFar = gl.getUniformLocation(this.progMain, 'uLightVPFar');
+    this.uCsmEnabled = gl.getUniformLocation(this.progMain, 'uCsmEnabled');
     this.uCamPos = gl.getUniformLocation(this.progMain, 'uCamPos');
     this.uSunDir = gl.getUniformLocation(this.progMain, 'uSunDir');
     this.uMainSkyZenith = gl.getUniformLocation(this.progMain, 'uSkyZenith');
@@ -1631,6 +1741,26 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.lastDrawCalls++;
   }
 
+  private drawUploadedMeshRange(m: GLMesh, firstInstance: number, count: number): void {
+    if (count <= 0) return;
+    if (firstInstance <= 0) {
+      this.drawUploadedMesh(m, count);
+      return;
+    }
+    const gl = this.gl;
+    gl.bindVertexArray(m.vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, m.instBuf);
+    const baseOff = firstInstance * INSTANCE_BYTES;
+    for (let k = 0; k < 6; k++) {
+      gl.vertexAttribPointer(3 + k, 4, gl.FLOAT, false, INSTANCE_BYTES, baseOff + k * 16);
+    }
+    gl.drawElementsInstanced(gl.TRIANGLES, m.indexCount, gl.UNSIGNED_SHORT, 0, count);
+    for (let k = 0; k < 6; k++) {
+      gl.vertexAttribPointer(3 + k, 4, gl.FLOAT, false, INSTANCE_BYTES, k * 16);
+    }
+    this.lastDrawCalls++;
+  }
+
   private drawBatch(m: GLMesh, data: Float32Array, count: number): void {
     if (count <= 0) return;
     const gl = this.gl;
@@ -1648,7 +1778,8 @@ export class WebGL2FallbackRenderer implements IRenderer {
     camX: number, camY: number, camZ: number,
     simTime: number,
     batches: RenderBatches,
-    atmosphere: Readonly<AtmosphereState> = DEFAULT_ATMOSPHERE
+    atmosphere: Readonly<AtmosphereState> = DEFAULT_ATMOSPHERE,
+    lightViewProjFar?: Float32Array
   ): void {
     if (this.contextLost) return;
     const t0 = performance.now();
@@ -1702,29 +1833,64 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.uploadBatch(this.meshHead, batches.heads, batches.headCount);
     this.lastBatches = batches;
 
-    // 1. Directional Sun Shadow Map Pass (2048x2048 depth-only)
+    // 1. Directional Sun Shadow Map Pass (2048x2048 depth-only, Segment A culled + static dirty skip)
     if (this.shadowFbo && this.shadowTex) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
-      gl.viewport(0, 0, SHADOW_RES, SHADOW_RES);
-      gl.colorMask?.(false, false, false, false);
-      gl.depthMask(true);
-      gl.disable(gl.BLEND);
-      gl.clear(gl.DEPTH_BUFFER_BIT);
-      gl.enable(gl.POLYGON_OFFSET_FILL);
-      gl.polygonOffset?.(2.0, 4.0);
-      gl.useProgram(this.shadowProg);
-      gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProj);
-      this.drawUploadedMesh(this.meshBrickOpaque, batches.brickOpaqueCount);
-      this.drawUploadedMesh(this.meshWedgeOpaque, batches.wedgeOpaqueCount);
-      this.drawUploadedMesh(this.meshHead, batches.headCount);
-      this.drawUploadedMesh(this.meshSphere, batches.sphereCount);
+      let currDynCount = batches.headCount + batches.sphereCount +
+        (batches.brickOpaqueCount - batches.staticBrickOpaqueCount) +
+        (batches.wedgeOpaqueCount - batches.staticWedgeOpaqueCount);
       for (let k = 0; k < this.meshProps.length; k++) {
-        this.drawUploadedMesh(this.meshProps[k], batches.propCount[k]);
+        currDynCount += Math.max(0, batches.propCount[k] - batches.propsStaticCount[k]);
       }
-      gl.disable(gl.POLYGON_OFFSET_FILL);
-      gl.colorMask?.(true, true, true, true);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, gl.drawingBufferWidth || this.viewportWidth, gl.drawingBufferHeight || this.viewportHeight);
+      let lvpChanged = !this.shadowValid || !sameBatches ||
+        currDynCount > 0 || currDynCount !== this.lastShadowDynCount ||
+        batches.staticBrickOpaqueVersion !== this.lastShadowBrickVer ||
+        batches.staticWedgeOpaqueVersion !== this.lastShadowWedgeVer;
+      if (!lvpChanged) {
+        for (let i = 0; i < 16; i++) {
+          if (Math.abs(lightViewProj[i] - this.lastShadowLvp[i]) > 1e-5) { lvpChanged = true; break; }
+        }
+      }
+      if (lvpChanged) {
+        this.lastShadowLvp.set(lightViewProj);
+        this.lastShadowBrickVer = batches.staticBrickOpaqueVersion;
+        this.lastShadowWedgeVer = batches.staticWedgeOpaqueVersion;
+        this.lastShadowDynCount = currDynCount;
+        this.shadowValid = true;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
+        gl.viewport(0, 0, SHADOW_RES, SHADOW_RES);
+        gl.colorMask?.(false, false, false, false);
+        gl.depthMask(true);
+        gl.disable(gl.BLEND);
+        gl.clear(gl.DEPTH_BUFFER_BIT);
+        gl.enable(gl.POLYGON_OFFSET_FILL);
+        gl.polygonOffset?.(2.0, 4.0);
+        gl.useProgram(this.shadowProg);
+        const drawShadowCasters = () => {
+          this.drawUploadedMeshRange(this.meshBrickOpaque, batches.staticBrickShadowStart, batches.brickOpaqueCount - batches.staticBrickShadowStart);
+          this.drawUploadedMeshRange(this.meshWedgeOpaque, batches.staticWedgeShadowStart, batches.wedgeOpaqueCount - batches.staticWedgeShadowStart);
+          this.drawUploadedMesh(this.meshHead, batches.headCount);
+          this.drawUploadedMesh(this.meshSphere, batches.sphereCount);
+          for (let k = 0; k < this.meshProps.length; k++) {
+            this.drawUploadedMesh(this.meshProps[k], batches.propCount[k]);
+          }
+        };
+        if (lightViewProjFar) {
+          const half = SHADOW_RES >> 1;
+          gl.viewport(0, 0, half, half);
+          gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProj);
+          drawShadowCasters();
+          gl.viewport(half, 0, half, half);
+          gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProjFar);
+          drawShadowCasters();
+        } else {
+          gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProj);
+          drawShadowCasters();
+        }
+        gl.disable(gl.POLYGON_OFFSET_FILL);
+        gl.colorMask?.(true, true, true, true);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.viewport(0, 0, gl.drawingBufferWidth || this.viewportWidth, gl.drawingBufferHeight || this.viewportHeight);
+      }
     }
 
     // 2. Main Color + Depth Pass
@@ -1739,6 +1905,8 @@ export class WebGL2FallbackRenderer implements IRenderer {
     gl.useProgram(this.progMain);
     gl.uniformMatrix4fv(this.uViewProj, false, viewProj);
     gl.uniformMatrix4fv(this.uLightVP, false, lightViewProj);
+    gl.uniformMatrix4fv(this.uLightVPFar, false, lightViewProjFar ?? lightViewProj);
+    gl.uniform1f?.(this.uCsmEnabled, lightViewProjFar ? 1.0 : 0.0);
     gl.uniform4f(this.uCamPos, camX, camY, camZ, simTime);
     gl.uniform4f(this.uSunDir, sdx, sdy, sdz, 1.0 / SHADOW_RES);
     gl.uniform4f(this.uMainSkyZenith, atmosphere.skyZenith[0], atmosphere.skyZenith[1], atmosphere.skyZenith[2], atmosphere.ambientTint);
@@ -1758,18 +1926,20 @@ export class WebGL2FallbackRenderer implements IRenderer {
 
     gl.depthMask(true);
     gl.disable(gl.BLEND);
-    const mainBrickCount =
-      batches.staticBrickMainEnd < batches.staticBrickOpaqueCount &&
-      batches.brickOpaqueCount === batches.staticBrickOpaqueCount
-        ? batches.staticBrickMainEnd
-        : batches.brickOpaqueCount;
-    const mainWedgeCount =
-      batches.staticWedgeMainEnd < batches.staticWedgeOpaqueCount &&
-      batches.wedgeOpaqueCount === batches.staticWedgeOpaqueCount
-        ? batches.staticWedgeMainEnd
-        : batches.wedgeOpaqueCount;
-    this.drawUploadedMesh(this.meshBrickOpaque, mainBrickCount);
-    this.drawUploadedMesh(this.meshWedgeOpaque, mainWedgeCount);
+    if (batches.staticBrickMainEnd < batches.staticBrickOpaqueCount) {
+      this.drawUploadedMesh(this.meshBrickOpaque, batches.staticBrickMainEnd);
+      const dynBricks = batches.brickOpaqueCount - batches.staticBrickOpaqueCount;
+      if (dynBricks > 0) this.drawUploadedMeshRange(this.meshBrickOpaque, batches.staticBrickOpaqueCount, dynBricks);
+    } else {
+      this.drawUploadedMesh(this.meshBrickOpaque, batches.brickOpaqueCount);
+    }
+    if (batches.staticWedgeMainEnd < batches.staticWedgeOpaqueCount) {
+      this.drawUploadedMesh(this.meshWedgeOpaque, batches.staticWedgeMainEnd);
+      const dynWedges = batches.wedgeOpaqueCount - batches.staticWedgeOpaqueCount;
+      if (dynWedges > 0) this.drawUploadedMeshRange(this.meshWedgeOpaque, batches.staticWedgeOpaqueCount, dynWedges);
+    } else {
+      this.drawUploadedMesh(this.meshWedgeOpaque, batches.wedgeOpaqueCount);
+    }
     this.drawUploadedMesh(this.meshHead, batches.headCount);
     this.drawUploadedMesh(this.meshSphere, batches.sphereCount);
     for (let k = 0; k < this.meshProps.length; k++) {
@@ -1786,7 +1956,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
     gl.uniform4f(this.uSkySkyZenith, atmosphere.skyZenith[0], atmosphere.skyZenith[1], atmosphere.skyZenith[2], atmosphere.ambientTint);
     gl.uniform4f(this.uSkySkyHorizon, atmosphere.skyHorizon[0], atmosphere.skyHorizon[1], atmosphere.skyHorizon[2], atmosphere.fogDensity);
     gl.uniform4f(this.uSkyFogColor, atmosphere.fogColor[0], atmosphere.fogColor[1], atmosphere.fogColor[2], atmosphere.flashBoost);
-    gl.uniform4f(this.uSkySunColor, atmosphere.sunColor[0], atmosphere.sunColor[1], atmosphere.sunColor[2], 1.0);
+    gl.uniform4f(this.uSkySunColor, atmosphere.sunColor[0], atmosphere.sunColor[1], atmosphere.sunColor[2], batches.skyboxId);
     gl.bindVertexArray(this.skyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     this.lastDrawCalls++;

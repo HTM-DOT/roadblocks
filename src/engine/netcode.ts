@@ -24,6 +24,7 @@ import {
   BF_BURNING,
   BF_SOLID,
   BF_KILL,
+  BF_START_HIDDEN,
   TAG_OP_ACTIVE,
   TAG_OP_COLOR,
   TAG_OP_ALPHA,
@@ -125,11 +126,12 @@ let txWelcomeView = new DataView(txWelcomeBuf);
 let txWelcomeU8 = new Uint8Array(txWelcomeBuf);
 
 // Per-WorldState round-robin cursors for fair projectile & debris snapshot replication
-const SNAP_CURSORS = new WeakMap<WorldState, { proj: number; debris: number }>();
-function getSnapCursors(world: WorldState): { proj: number; debris: number } {
+// plus a 1024-bit mask avoiding permanent 30 Hz re-broadcast of unchanged inactive bricks
+const SNAP_CURSORS = new WeakMap<WorldState, { proj: number; debris: number; fallbackSentMask: Uint32Array }>();
+function getSnapCursors(world: WorldState): { proj: number; debris: number; fallbackSentMask: Uint32Array } {
   let c = SNAP_CURSORS.get(world);
   if (!c) {
-    c = { proj: 0, debris: 0 };
+    c = { proj: 0, debris: 0, fallbackSentMask: new Uint32Array(32) };
     SNAP_CURSORS.set(world, c);
   }
   return c;
@@ -369,19 +371,30 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
     }
   } else if (world.bChangedCount === 0 && dSent === 0) {
     const scanCap = Math.min(world.brickCount, 1024);
-    for (let idx = 0; idx < scanCap && dSent < MAX_BRICK_DELTAS && o + 17 <= TX_SNAP_BUF.byteLength; idx++) {
-      if (!world.bActive[idx] && world.bTagIdx[idx] === 0) {
-        v.setUint16(o, idx, true); o += 2;
-        v.setUint8(o++, 0);
-        v.setUint32(o, world.bFlags[idx], true); o += 4;
-        v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColR[idx] * 255))));
-        v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColG[idx] * 255))));
-        v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColB[idx] * 255))));
-        v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bAlpha[idx] * 255))));
-        v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosX[idx] * 32))), true); o += 2;
-        v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosY[idx] * 32))), true); o += 2;
-        v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosZ[idx] * 32))), true); o += 2;
-        dSent++;
+    const mask = cursors.fallbackSentMask;
+    const forceSync = world.bSyncAllBricksTicks > 0;
+    for (let idx = 0; idx < scanCap; idx++) {
+      const word = idx >>> 5;
+      const bit = 1 << (idx & 31);
+      if (!world.bActive[idx] && world.bTagIdx[idx] === 0 && (world.bFlags[idx] & BF_START_HIDDEN) === 0) {
+        if (forceSync || (mask[word] & bit) === 0) {
+          if (dSent < MAX_BRICK_DELTAS && o + 17 <= TX_SNAP_BUF.byteLength) {
+            v.setUint16(o, idx, true); o += 2;
+            v.setUint8(o++, 0);
+            v.setUint32(o, world.bFlags[idx], true); o += 4;
+            v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColR[idx] * 255))));
+            v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColG[idx] * 255))));
+            v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColB[idx] * 255))));
+            v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bAlpha[idx] * 255))));
+            v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosX[idx] * 32))), true); o += 2;
+            v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosY[idx] * 32))), true); o += 2;
+            v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosZ[idx] * 32))), true); o += 2;
+            mask[word] |= bit;
+            dSent++;
+          }
+        }
+      } else if ((mask[word] & bit) !== 0) {
+        mask[word] &= ~bit;
       }
     }
   }
@@ -1081,14 +1094,42 @@ export class SnapshotInterpolator {
   private readonly pPresent = new Uint8Array(SNAP_RING_SIZE * MAX_PLAYERS);
   private head = 0;
   private count = 0;
+  private lastArrivalMs = -1;
+  private emaIntervalMs = 0;
+  public emaJitterMs = (INTERP_DELAY_MS - 50) / 2.5;
+  public adaptiveDelayMs = INTERP_DELAY_MS;
+
+  public getInterpDelayMs(): number {
+    return this.adaptiveDelayMs;
+  }
 
   public clear(): void {
     this.head = 0;
     this.count = 0;
     this.pPresent.fill(0);
+    this.lastArrivalMs = -1;
+    this.emaIntervalMs = 0;
+    this.emaJitterMs = (INTERP_DELAY_MS - 50) / 2.5;
+    this.adaptiveDelayMs = INTERP_DELAY_MS;
   }
 
   public pushSnapshot(nowMs: number, world: WorldState): void {
+    if (this.lastArrivalMs >= 0) {
+      const dt = nowMs - this.lastArrivalMs;
+      if (dt > 0 && dt < 1000) {
+        if (this.emaIntervalMs <= 0) {
+          this.emaIntervalMs = dt;
+        } else {
+          const instJitter = Math.abs(dt - this.emaIntervalMs);
+          this.emaIntervalMs += (dt - this.emaIntervalMs) * 0.15;
+          const alpha = instJitter > this.emaJitterMs ? 0.25 : 0.15;
+          this.emaJitterMs += (instJitter - this.emaJitterMs) * alpha;
+          const target = 50 + 2.5 * this.emaJitterMs;
+          this.adaptiveDelayMs = target < 48 ? 48 : target > 160 ? 160 : target;
+        }
+      }
+    }
+    this.lastArrivalMs = nowMs;
     const slot = this.head;
     this.head = (this.head + 1) % SNAP_RING_SIZE;
     if (this.count < SNAP_RING_SIZE) this.count++;
@@ -1112,7 +1153,7 @@ export class SnapshotInterpolator {
    */
   public sampleRemotePlayers(nowMs: number, localSlot: number, world: WorldState): void {
     if (this.count < 1) return;
-    const renderTime = nowMs - INTERP_DELAY_MS;
+    const renderTime = nowMs - this.adaptiveDelayMs;
 
     // Find newest snapshot <= renderTime and oldest > renderTime
     let idxA = -1;

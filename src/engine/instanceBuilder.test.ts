@@ -1872,3 +1872,18 @@ test('20. (P1 #6) Inactive STATIC_EXCL_FLAGS brick stays tracked in dynamicBrick
   assert.equal(batches.brickOpaqueCount, 71, 'respawned spleef brick must render in dynamic tail');
   assert.equal(batches.staticBrickOpaqueVersion, ver1, 'spleef toggle must not invalidate static opaque cache');
 });
+
+test('skyboxId reflects WorldState.skyboxPreset and R6 swimming animates limbs', () => {
+  const w = new WorldState();
+  w.skyboxPreset = 'aurora';
+  w.pConnected[0] = 1;
+  w.pAlive[0] = 1;
+  w.pPosX[0] = 0; w.pPosY[0] = 4; w.pPosZ[0] = 0;
+  w.pSwimming[0] = 1;
+  w.simTime = 1.25;
+  const batches = new RenderBatches();
+  batches.buildFromWorld(w, -1);
+  assert.equal(batches.skyboxId, 7);
+  assert.ok(batches.brickOpaqueCount >= 5, 'Swimming R6 player emits limbs');
+  assert.equal(batches.headCount, 1);
+});

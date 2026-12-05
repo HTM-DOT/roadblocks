@@ -75,6 +75,10 @@ class NeonWsAdapter extends EventEmitter {
     clearInterval(this.keepalive);
     try { this.sock.close(code, reason); } catch { /* ignore */ }
   }
+
+  terminate(): void {
+    this.close(1001, 'Idle timeout');
+  }
 }
 
 export default {

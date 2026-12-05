@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
-import { RoadblocksStudioEngine, STUDIO_PARTS, MAX_STUDIO_BRICKS } from './studio';
+import { RoadblocksStudioEngine, STUDIO_PARTS, MAX_STUDIO_BRICKS, makeCarDemoTemplate } from './studio';
 import { buildGuiPreset, hotkeyError, type GuiPresetKind } from './guiEditor';
 import { isGameIcon } from '../ui/gameIcons';
 import { sanitizeGui } from '../engine/gui';
@@ -13,10 +13,13 @@ import {
   MAT_STUDDED,
   MAT_NEON,
   MAT_SMOOTH,
+  MAT_WATER,
   BF_SOLID,
   BF_KILL,
   BF_MOVING,
   BF_WATER,
+  BF_SEAT,
+  BF_DYNAMIC,
   BF_CLICKABLE,
   BTN_USE,
   BTN_AIM,
@@ -820,4 +823,139 @@ test('all 6 official places customGui use native Roadblocks classic-navy style a
       assert.equal(rawText.toLowerCase().includes('#475569'), false, 'doomspire.json must not use low-contrast #475569');
     }
   }
+});
+
+test('Studio P0/P1 Fix: deleteSelected removes orphan joints, remaps surviving brickA/brickB, and undo/redo restores joints', () => {
+  const st = makeHeadlessStudio();
+  st.replaceAllBricks([
+    { x: 0, y: 0, z: 0, sx: 4, sy: 2, sz: 4, colorIdx: 1, mat: MAT_STUDDED, flags: BF_SOLID, tag: 'b0' },
+    { x: 5, y: 0, z: 0, sx: 4, sy: 2, sz: 4, colorIdx: 2, mat: MAT_STUDDED, flags: BF_SOLID, tag: 'b1' },
+    { x: 10, y: 0, z: 0, sx: 4, sy: 2, sz: 4, colorIdx: 3, mat: MAT_STUDDED, flags: BF_SOLID, tag: 'b2' },
+    { x: 15, y: 0, z: 0, sx: 4, sy: 2, sz: 4, colorIdx: 4, mat: MAT_STUDDED, flags: BF_SOLID, tag: 'b3' },
+  ]);
+
+  // Create two joints: (0, 1) and (2, 3)
+  st.selectedIndices = new Set([0, 1]);
+  assert.equal(st.addJointBetweenSelected('weld', 250), 1);
+  st.selectedIndices = new Set([2, 3]);
+  assert.equal(st.addJointBetweenSelected('motor', 22), 1);
+  assert.equal(st.joints.length, 2);
+  assert.notEqual(st.joints[0].id, st.joints[1].id);
+  assert.deepEqual(st.joints[1].axis, [1, 0, 0]);
+  assert.equal(st.joints[1].motorMaxTorque, 36);
+
+  // Delete brick #1 -> joint (0, 1) must be removed; joint (2, 3) must remap to (1, 2)
+  st.selectedIndices = new Set([1]);
+  st.deleteSelected();
+  assert.equal(st.bricks.length, 3);
+  assert.equal(st.joints.length, 1);
+  assert.equal(st.joints[0].type, 'motor');
+  assert.equal(st.joints[0].brickA, 1);
+  assert.equal(st.joints[0].brickB, 2);
+  assert.equal(st.bricks[st.joints[0].brickA].tag, 'b2');
+  assert.equal(st.bricks[st.joints[0].brickB].tag, 'b3');
+
+  // Undo restores brick #1 and both original joints (0,1) and (2,3)
+  st.undo();
+  assert.equal(st.bricks.length, 4);
+  assert.equal(st.joints.length, 2);
+  assert.equal(st.joints[0].brickA, 0);
+  assert.equal(st.joints[0].brickB, 1);
+  assert.equal(st.joints[1].brickA, 2);
+  assert.equal(st.joints[1].brickB, 3);
+
+  // Redo removes brick #1 and remaps joint back to (1, 2)
+  st.redo();
+  assert.equal(st.bricks.length, 3);
+  assert.equal(st.joints.length, 1);
+  assert.equal(st.joints[0].brickA, 1);
+  assert.equal(st.joints[0].brickB, 2);
+
+  // Duplicate & copy/paste clone internal joints cleanly
+  st.selectedIndices = new Set([1, 2]);
+  st.duplicateSelected();
+  assert.equal(st.bricks.length, 5);
+  assert.equal(st.joints.length, 2);
+  assert.equal(st.joints[1].brickA, 3);
+  assert.equal(st.joints[1].brickB, 4);
+  st.undo();
+  assert.equal(st.joints.length, 1);
+
+  st.selectedIndices = new Set([1, 2]);
+  st.copySelected();
+  st.pasteClipboard(2, 0, 2);
+  assert.equal(st.joints.length, 2);
+  assert.equal(st.joints[1].brickA, 3);
+  assert.equal(st.joints[1].brickB, 4);
+
+  // Loading another template clears orphan joints and undo restores them
+  st.loadTemplate('baseplate');
+  assert.equal(st.joints.length, 0);
+  st.undo();
+  assert.equal(st.joints.length, 2);
+
+  st.dispose();
+});
+
+test('Studio Car Demo Template: generates dynamic car with BF_SEAT, 4 cylindrical motor wheels, and MAT_WATER pool', () => {
+  const demo = makeCarDemoTemplate();
+  assert.ok(demo.bricks.length >= 15);
+  assert.equal(demo.skybox, 'classic');
+
+  const st = makeHeadlessStudio();
+  st.loadTemplate('car_demo');
+  assert.equal(st.bricks.length, demo.bricks.length);
+  assert.equal(st.joints.length, demo.joints.length);
+
+  // Verify VehicleSeat (BF_SEAT + BF_DYNAMIC)
+  const seats = st.bricks.filter((b) => (b.flags & BF_SEAT) !== 0);
+  assert.equal(seats.length, 1);
+  assert.ok((seats[0].flags & BF_DYNAMIC) !== 0);
+
+  // Verify 4 cylindrical wheels connected via motor constraints
+  const motorJoints = st.joints.filter((j) => j.type === 'motor');
+  assert.equal(motorJoints.length, 4);
+  for (const mj of motorJoints) {
+    assert.deepEqual(mj.axis, [1, 0, 0]);
+    assert.equal(mj.motorMaxTorque, 36);
+    assert.ok(mj.driveRole === 'drive' || mj.driveRole === 'drive_steer');
+    const wheel = st.bricks[mj.brickB];
+    assert.equal(wheel.shape, SHAPE_CYLINDER);
+    assert.ok((wheel.flags & BF_DYNAMIC) !== 0);
+    const chassis = st.bricks[mj.brickA];
+    assert.ok((chassis.flags & BF_DYNAMIC) !== 0);
+  }
+
+  // Verify water pool with BF_WATER and MAT_WATER
+  const waterParts = st.bricks.filter((b) => (b.flags & BF_WATER) !== 0);
+  assert.ok(waterParts.length >= 1);
+  assert.equal(waterParts[0].mat, MAT_WATER);
+
+  // Verify Water palette part and setSelectedWater use MAT_WATER
+  const waterPalette = STUDIO_PARTS.find((part) => part.id === 'water');
+  assert.equal(waterPalette?.mat, MAT_WATER);
+  assert.equal(waterPalette?.alpha, 0.62);
+
+  // Verify skybox setter and viewportActive guard
+  st.setSkybox('sunset');
+  assert.equal(st.skybox, 'sunset');
+  st.setViewportActive(false);
+  assert.equal(st.viewportActive, false);
+
+  st.dispose();
+});
+
+test('rotateSelectedAxis rotates brick in 3D via quaternion with undo/redo and selectBrickByIndex works', () => {
+  const s = new RoadblocksStudioEngine(null as unknown as HTMLCanvasElement, [{ x: 0, y: 1, z: 0, sx: 4, sy: 2, sz: 4, colorIdx: 0, mat: 0, flags: 1 }], () => {}, []);
+  s.selectBrickByIndex(0, false);
+  assert.equal(s.selectedIdx, 0);
+  s.rotateSelectedAxis(0, 45);
+  const q1 = s.bricks[0].quat;
+  assert.ok(q1 && q1.length === 4, 'quat should be set after 3D rotation');
+  assert.ok(Math.abs(q1[0] - Math.sin(Math.PI / 8)) < 1e-3);
+  s.undo();
+  assert.equal(s.bricks[0].quat, undefined);
+  s.redo();
+  const q2 = s.bricks[0].quat as [number, number, number, number] | undefined;
+  assert.ok(q2 && q2.length === 4);
 });

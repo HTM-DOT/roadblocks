@@ -13,11 +13,13 @@ export function rbConfirm(title: string, message: string, okLabel = 'OK', danger
   const titleId = `rb-cf-title-${id}`;
   const msgId = `rb-cf-msg-${id}`;
   return new Promise((resolve) => {
+    const isOffline = document.body.dataset.appMode === 'offline';
     const host = document.createElement('div');
+    host.dataset.appMode = isOffline ? 'offline' : 'online';
     host.innerHTML = `
       <div class="fixed inset-0 z-[70] bg-black/55 flex items-center justify-center p-4" data-rb-backdrop data-no-click-sound>
-        <div role="alertdialog" aria-modal="true" aria-labelledby="${titleId}" aria-describedby="${msgId}" class="w-full max-w-sm rbx-panel overflow-hidden text-rb-base">
-          <div class="rbx-panel-header px-4 py-2 font-bold text-rb-text" id="${titleId}">${esc(title)}</div>
+        <div role="alertdialog" aria-modal="true" aria-labelledby="${titleId}" aria-describedby="${msgId}" class="w-full max-w-sm rbx-panel ${isOffline ? 'border-[#262d38]' : ''} overflow-hidden text-rb-base">
+          <div class="rbx-modal-header px-4 py-2.5 font-bold" id="${titleId}">${esc(title)}</div>
           <p class="px-4 py-4 text-rb-text-2" id="${msgId}">${esc(message)}</p>
           <div class="px-4 pb-4 flex justify-end gap-2">
             <button type="button" data-rb-cancel class="rbx-btn-grey px-4 py-1.5">Cancel</button>

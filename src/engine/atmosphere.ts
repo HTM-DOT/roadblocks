@@ -25,6 +25,42 @@ export type AtmospherePresetName =
   | 'sandstorm'
   | 'acid';
 
+export type SkyboxPresetName =
+  | 'classic'
+  | 'sunset'
+  | 'night_stars'
+  | 'space_nebula'
+  | 'overcast'
+  | 'volcano'
+  | 'desert'
+  | 'aurora';
+
+export interface SkyboxPresetMeta {
+  id: number;
+  name: SkyboxPresetName;
+  label: string;
+  atmosphere: AtmospherePresetName;
+}
+
+export const SKYBOX_PRESETS: Record<SkyboxPresetName, SkyboxPresetMeta> = {
+  classic: { id: 0, name: 'classic', label: 'Classic Day', atmosphere: 'day' },
+  sunset: { id: 1, name: 'sunset', label: 'Golden Sunset', atmosphere: 'sunset' },
+  night_stars: { id: 2, name: 'night_stars', label: 'Starry Night', atmosphere: 'night' },
+  space_nebula: { id: 3, name: 'space_nebula', label: 'Space Nebula', atmosphere: 'night' },
+  overcast: { id: 4, name: 'overcast', label: 'Overcast Storm', atmosphere: 'storm' },
+  volcano: { id: 5, name: 'volcano', label: 'Volcanic Ash', atmosphere: 'volcano' },
+  desert: { id: 6, name: 'desert', label: 'Desert Dunes', atmosphere: 'sandstorm' },
+  aurora: { id: 7, name: 'aurora', label: 'Polar Aurora', atmosphere: 'night' },
+};
+
+export function resolveSkyboxId(world: WorldState): number {
+  const key = world.skyboxPreset as SkyboxPresetName;
+  if (key && key in SKYBOX_PRESETS) {
+    return SKYBOX_PRESETS[key].id;
+  }
+  return SKYBOX_PRESETS.classic.id;
+}
+
 export interface AtmosphereState {
   skyZenith: [number, number, number];
   skyHorizon: [number, number, number];
@@ -153,6 +189,9 @@ export function resolveAtmospherePresetName(world: WorldState): AtmospherePreset
       if (world.isActiveDisaster(DISASTER_TSUNAMI) || world.isActiveDisaster(DISASTER_TORNADO)) return 'storm';
     }
     if (world.disasterMapId === 4) return 'sunset'; // Sandstone Fortress warm desert sky
+  }
+  if (world.skyboxPreset && world.skyboxPreset in SKYBOX_PRESETS) {
+    return SKYBOX_PRESETS[world.skyboxPreset as SkyboxPresetName].atmosphere;
   }
   return 'day';
 }

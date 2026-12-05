@@ -394,3 +394,22 @@ test('GameGuiLayer adds rb-gui-has-kbd class on buttons with a hotkey', () => {
     assert.ok(host.children[0].className.split(/\s+/).includes('rb-gui-has-kbd'));
   });
 });
+
+test('GameGuiLayer enforces minimum 24px right padding on hotkey buttons when pad is set', () => {
+  withMockDom((host) => {
+    const layer = new GameGuiLayer(
+      host as unknown as HTMLElement,
+      [
+        base({ id: 'b1', name: 'Dash', kind: 'button', text: 'Dash', key: 'F', pad: 6 }),
+        base({ id: 'b2', name: 'Wide', kind: 'button', text: 'Wide', key: 'G', pad: 30 }),
+        base({ id: 'b3', name: 'Plain', kind: 'button', text: 'Plain', pad: 6 }),
+      ],
+      () => {},
+    );
+    const [b1, b2, b3] = host.children;
+    assert.equal(b1.children[0].style.padding, '4px 24px 4px 6px');
+    assert.equal(b2.children[0].style.padding, '20px 30px 20px 30px');
+    assert.equal(b3.children[0].style.padding, '4px 6px 4px 6px');
+    layer.destroy();
+  });
+});

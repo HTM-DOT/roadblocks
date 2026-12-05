@@ -218,6 +218,10 @@ interface RoomPlayerState {
   lastChatMs: number;
   remoteWindowStart: number;
   remoteCount: number;
+  pingWindowStart: number;
+  pingCount: number;
+  avatarWindowStart: number;
+  avatarCount: number;
   lastAvatarMs: number;
   guiTokens: number; // click token bucket; capacity and refill are GUI_LIMITS.maxClicksPerSec
   guiRefillMs: number;
@@ -926,6 +930,10 @@ export class ServerGameRoom {
       lastChatMs: 0,
       remoteWindowStart: now,
       remoteCount: 0,
+      pingWindowStart: now,
+      pingCount: 0,
+      avatarWindowStart: now,
+      avatarCount: 0,
       lastAvatarMs: 0,
       guiTokens: GUI_LIMITS.maxClicksPerSec,
       guiRefillMs: now,
@@ -1654,6 +1662,12 @@ export class ServerGameRoom {
     }
 
     if (kind === PKT_PING && buf.byteLength >= 9) {
+      // Anti-spam rate limit: max 5 pings/sec per player
+      if (now - p.pingWindowStart >= 1000) {
+        p.pingWindowStart = now;
+        p.pingCount = 0;
+      }
+      if (++p.pingCount > 5) return;
       const ts = view.getFloat64(1, true);
       if (buf.byteLength >= 11) {
         this.updatePlayerRtt(p, view.getUint16(9, true));
@@ -1718,7 +1732,12 @@ export class ServerGameRoom {
     }
 
     if (kind === PKT_AVATAR && buf.byteLength >= 2 + AVATAR_BYTES) {
-      if (now - p.lastAvatarMs < 1000) return;
+      // Anti-spam rate limit: max 2 avatar updates/sec per player
+      if (now - p.avatarWindowStart >= 1000) {
+        p.avatarWindowStart = now;
+        p.avatarCount = 0;
+      }
+      if (++p.avatarCount > 2) return;
       p.lastAvatarMs = now;
       const av = this.enforceOwnedAvatar(p.userId, unpackAvatarBytes(buf, 2));
       this.world.setPlayerAvatar(s, av);

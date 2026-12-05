@@ -1,4 +1,4 @@
-// Create / Roadblocks Studio (12,000-Brick 3D Editor + Scratch-Style Visual Block Scripting)
+// Create / Roadblocks Studio (60,000-Brick 3D Editor + Scratch-Style Visual Block Scripting)
 // & 16x16 Pixel-Art T-Shirt Publisher Views.
 
 import { rbConfirm } from './rbDialog';
@@ -23,9 +23,13 @@ import {
   BF_TEAM_SPAWN,
   BF_CLICKABLE,
   BF_NPC_SPAWN,
+  MAT_WATER,
+  MAT_SPAWN,
+  MAT_MAX,
   encodeNpcParam,
   decodeNpcParam,
 } from '../engine/physics';
+import { SKYBOX_PRESETS, type SkyboxPresetName } from '../engine/atmosphere';
 import {
   RoadblocksStudioEngine,
   MAX_STUDIO_BRICKS,
@@ -47,7 +51,7 @@ import { RPG_HUD_GUI } from '../studio/rpgHudTemplate';
 import type { GuiElement } from '../engine/gui';
 import { AvatarViewport } from './avatarViewport';
 import { platformApi } from '../platform/api';
-import { unpackBricks, type PublishedPlaceRecord, type CustomSfxAsset, type CustomToolDef } from '../../server/types';
+import { unpackBricks, type PublishedPlaceRecord, type CustomSfxAsset, type CustomToolDef, type JointDef } from '../../server/types';
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -77,7 +81,7 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
       <section class="rbx-panel p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 class="text-xl font-extrabold text-[#16202c]">Create on Roadblocks ${isOffline ? '<span class="text-xs font-bold px-2 py-0.5 rounded bg-[#fef3c7] text-[#92400e] border border-[#f59e0b] ml-1">Offline Sandbox</span>' : ''}</h1>
-          <p class="text-xs text-[#556375]">Build up to 12,000-brick 3D Places with visual block scripting in Roadblocks Studio, or design 16×16 pixel-art T-Shirts.</p>
+          <p class="text-xs text-[#556375]">Build up to 60,000-brick 3D Places with visual block scripting in Roadblocks Studio, or design 16×16 pixel-art T-Shirts.</p>
         </div>
         <div class="flex flex-col gap-2 sm:w-60 shrink-0">
           <button id="cr-new-place" type="button" class="rbx-btn-play px-4 py-2 rounded text-xs">+ Open Roadblocks Studio</button>
@@ -95,7 +99,7 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
           ${myPlaces.length === 0
             ? `<div class="rbx-subpanel p-5 text-center text-xs text-[#556375]">
                 <div class="font-bold text-[#243040] mb-1">No Places created here yet</div>
-                <p class="mb-3">Launch Roadblocks Studio to build 3D worlds up to 12,000 bricks and add Scratch-style visual block scripts.</p>
+                <p class="mb-3">Launch Roadblocks Studio to build 3D worlds up to 60,000 bricks and add Scratch-style visual block scripts.</p>
                 <button id="cr-empty-studio" type="button" class="rbx-btn-play px-4 py-1.5 rounded text-xs">Create Your First Place</button>
               </div>`
             : `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -237,6 +241,7 @@ export function drawPixels16(canvas: HTMLCanvasElement, pixels: number[]): void 
 const TOOL_UI: Record<StudioTool, { label: string; tip: string; hint: string }> = {
   select: { label: 'Select', tip: 'Select — click a part, Shift+click to add more', hint: 'Click a part to select it · Shift+Click adds to the selection · drag a selected part to slide it' },
   move: { label: 'Move', tip: 'Move — drag the colored arrows', hint: 'Drag the red / green / blue arrows to move along X / Y / Z · drag the part itself to slide it on the ground' },
+  rotate: { label: 'Rotate 3D', tip: 'Free 3D rotation gizmo (X/Y/Z rings)', hint: 'Drag X/Y/Z rings to rotate in 3D' },
   resize: { label: 'Scale', tip: 'Scale — drag a face handle to resize that side', hint: 'Drag a colored face handle to grow or shrink that side of the part' },
   place: { label: 'Place', tip: 'Place — click the world to build the chosen part', hint: 'Click to place the chosen part · R rotates it · pick another part on the left' },
   paint: { label: 'Paint', tip: 'Paint — click parts to apply the BrickColor', hint: 'Click parts to paint them with the selected BrickColor' },
@@ -273,6 +278,7 @@ export function mountBloxStudioView(
   let customToolsList: CustomToolDef[] = existingPlace?.customTools ? existingPlace.customTools.map((t) => ({ ...t })) : [];
   let customGuiList: GuiElement[] = existingPlace?.customGui ? existingPlace.customGui.map((e) => ({ ...e })) : [];
   let persistentWorld = existingPlace?.persistentWorld ?? false;
+  const initialSkybox: SkyboxPresetName = (existingPlace?.skybox && existingPlace.skybox in SKYBOX_PRESETS) ? (existingPlace.skybox as SkyboxPresetName) : 'classic';
 
   container.innerHTML = `
     <div class="st-root flex flex-col gap-2">
@@ -336,6 +342,7 @@ export function mountBloxStudioView(
                   <option value="island">Island</option>
                   <option value="obby">Obby</option>
                   <option value="arena">Arena</option>
+                  <option value="car_demo">Car Demo (Constraints)</option>
                 </select></span>
               Template
             </label>
@@ -392,7 +399,7 @@ export function mountBloxStudioView(
           <div class="aero-hint text-white px-3 py-1.5 text-[11px] flex items-center justify-between gap-2">
             <span class="flex items-center gap-2 min-w-0"><span id="st-drag" class="aero-chip hidden"></span><span id="st-hint" class="line-clamp-2 leading-snug"></span></span>
             <span class="flex items-center gap-2 shrink-0">
-              <span id="st-count" class="font-mono font-bold text-[#ffdf33] whitespace-nowrap tabular-nums">0 / 12,000 bricks</span>
+              <span id="st-count" class="font-mono font-bold text-[#ffdf33] whitespace-nowrap tabular-nums">0 / 60,000 bricks</span>
               <button id="st-keys-btn" type="button" aria-label="Keyboard and mouse shortcuts" title="Keyboard & mouse shortcuts" class="inline-flex items-center justify-center w-6 h-6 rounded border border-white/25 bg-white/10 hover:bg-white/25 cursor-pointer [&>svg]:w-full [&>svg]:h-full p-0.5">${STUDIO_ICONS.keys}</button>
             </span>
           </div>
@@ -470,13 +477,13 @@ export function mountBloxStudioView(
             <div class="text-[11px] text-[#556375]">Click any brick to inspect, tag, or resize.</div>
           </div>
 
-          <!-- Tag Explorer -->
+          <!-- Hierarchical Scene Explorer -->
           <div id="st-tags-panel" class="rbx-subpanel p-2.5 space-y-1.5">
             <div class="flex items-center justify-between">
-              <span class="font-extrabold text-[#134a8a]">Tag Explorer</span>
-              <span class="text-rb-sm text-[#556375]">Click to select</span>
+              <span class="font-extrabold text-[#134a8a]">Scene Explorer</span>
+              <span class="text-rb-sm text-[#556375]">Workspace tree</span>
             </div>
-            <div id="st-tags-list" class="flex flex-wrap gap-1 text-[11px]"></div>
+            <div id="st-tags-list" class="space-y-1.5 text-[11px] max-h-56 overflow-y-auto pr-0.5"></div>
           </div>
 
           <!-- Box Fill / Wall Extrude -->
@@ -519,6 +526,12 @@ export function mountBloxStudioView(
               </div>
             </div>
             <div>
+              <label class="block font-bold text-[#354354] mb-0.5" for="st-skybox">Skybox</label>
+              <select id="st-skybox" class="w-full rb-input px-1.5 py-1">
+                ${(Object.values(SKYBOX_PRESETS)).map((sk) => `<option value="${sk.name}" ${sk.name === initialSkybox ? 'selected' : ''}>${esc(sk.label)}</option>`).join('')}
+              </select>
+            </div>
+            <div>
               <div class="font-bold text-[#354354] mb-1">Default Tools (up to 3)</div>
               <div class="flex flex-wrap gap-1.5">
                 ${[
@@ -538,7 +551,7 @@ export function mountBloxStudioView(
             <div id="st-teams-panel" class="rbx-subpanel p-2 space-y-1.5">
               <div class="flex items-center justify-between">
                 <span class="font-extrabold text-[#134a8a]">Teams</span>
-                <span id="st-teams-count" class="text-[10px] text-[#556375] tabular-nums">0 / 16</span>
+                <span id="st-teams-count" class="text-[11px] text-[#556375] tabular-nums">0 / 16</span>
               </div>
               <div id="st-teams-list" class="space-y-1 text-[11px]"></div>
               <div class="flex flex-wrap items-center gap-1 pt-1 border-t border-[#d8e0eb]">
@@ -546,7 +559,7 @@ export function mountBloxStudioView(
                 <select id="st-team-color" class="rb-input-sm px-1 py-0.5 text-[11px]" title="Team color">
                   ${BRICK_PALETTE.map((sw) => `<option value="${sw.id}">${esc(sw.name)}</option>`).join('')}
                 </select>
-                <label class="flex items-center gap-0.5 text-[10px] font-bold text-[#354354] cursor-pointer" title="Auto-assign joining players to this team">
+                <label class="flex items-center gap-0.5 text-[11px] font-bold text-[#354354] cursor-pointer" title="Auto-assign joining players to this team">
                   <input id="st-team-auto" type="checkbox" checked /> Auto
                 </label>
                 <button id="st-team-add" type="button" class="rbx-btn-blue px-2 py-0.5 rounded text-[11px] font-bold">+ Add</button>
@@ -608,13 +621,46 @@ export function mountBloxStudioView(
 
   const updateTagExplorer = () => {
     const tags = studio.getTagCounts();
-    if (tags.length === 0) {
-      tagsListEl.innerHTML = `<span class="text-[#556375]">No tagged parts yet. Set a Tag above to group parts or script triggers.</span>`;
-      return;
+    const untagged: number[] = [];
+    const specials: Array<{ idx: number; label: string }> = [];
+    for (let i = 0; i < studio.bricks.length; i++) {
+      const br = studio.bricks[i];
+      if (!br.tag) untagged.push(i);
+      if (br.flags & BF_SEAT) specials.push({ idx: i, label: `VehicleSeat #${i + 1}` });
+      else if (br.mat === MAT_SPAWN) specials.push({ idx: i, label: `Spawn #${i + 1}` });
     }
-    tagsListEl.innerHTML = tags.map((t) =>
-      `<button data-seltag="${esc(t.tag)}" type="button" class="px-1.5 py-0.5 rounded bg-[#eef3fa] hover:bg-[#d8e6f8] border border-[#b4c4d8] text-[#143d70] font-bold cursor-pointer">${esc(t.tag)} <span class="text-[#556375] font-normal">(${t.count})</span></button>`
-    ).join('');
+    const maxListed = 40;
+    tagsListEl.innerHTML = `
+      <details open class="border border-[#d0d7e0] rounded bg-white/70 px-1.5 py-1">
+        <summary class="font-bold text-[#143d70] cursor-pointer select-none">Models &amp; Tags (${tags.length})</summary>
+        <div class="flex flex-wrap gap-1 pt-1">
+          ${tags.length === 0
+            ? `<span class="text-[#556375]">No tagged models yet.</span>`
+            : tags.map((t) => `<button data-seltag="${esc(t.tag)}" type="button" class="px-1.5 py-0.5 rounded bg-[#eef3fa] hover:bg-[#d8e6f8] border border-[#b4c4d8] text-[#143d70] font-bold cursor-pointer">${esc(t.tag)} <span class="text-[#556375] font-normal">(${t.count})</span></button>`).join('')}
+        </div>
+      </details>
+      <details class="border border-[#d0d7e0] rounded bg-white/70 px-1.5 py-1">
+        <summary class="font-bold text-[#354354] cursor-pointer select-none">Untagged Parts (${untagged.length})</summary>
+        <div class="flex flex-wrap gap-1 pt-1">
+          ${untagged.slice(0, maxListed).map((idx) => `<button data-selidx="${idx}" type="button" class="px-1.5 py-0.5 rounded ${studio.selectedIndices.has(idx) ? 'bg-[#134a8a] text-white' : 'bg-[#f3f5f8] hover:bg-[#e2e8f0] text-[#243040]'} border border-[#c5ced9] cursor-pointer tabular-nums">Part #${idx + 1}</button>`).join('')}
+          ${untagged.length > maxListed ? `<span class="text-[#556375]">+${untagged.length - maxListed} more</span>` : ''}
+        </div>
+      </details>
+      ${specials.length > 0 ? `
+      <details open class="border border-[#d0d7e0] rounded bg-white/70 px-1.5 py-1">
+        <summary class="font-bold text-[#15803d] cursor-pointer select-none">Spawns &amp; Seats (${specials.length})</summary>
+        <div class="flex flex-wrap gap-1 pt-1">
+          ${specials.map((sp) => `<button data-selidx="${sp.idx}" type="button" class="px-1.5 py-0.5 rounded bg-[#ecfdf5] hover:bg-[#d1fae5] border border-[#86efac] text-[#166534] font-bold cursor-pointer">${esc(sp.label)}</button>`).join('')}
+        </div>
+      </details>` : ''}
+      ${studio.joints.length > 0 ? `
+      <details class="border border-[#d0d7e0] rounded bg-white/70 px-1.5 py-1">
+        <summary class="font-bold text-[#b45309] cursor-pointer select-none">Constraints (${studio.joints.length})</summary>
+        <div class="space-y-0.5 pt-1">
+          ${studio.joints.slice(0, 32).map((j, ji) => `<div class="flex items-center justify-between gap-1 bg-[#fffbeb] border border-[#fde68a] rounded px-1.5 py-0.5"><button data-seljoint="${ji}" type="button" class="text-left font-bold text-[#92400e] hover:underline cursor-pointer truncate">${esc(j.type.toUpperCase())} #${j.brickA + 1} ↔ #${j.brickB + 1}</button><button data-deljoint="${ji}" type="button" class="text-[#b91c1c] font-bold px-1 cursor-pointer" title="Remove constraint">×</button></div>`).join('')}
+        </div>
+      </details>` : ''}
+    `;
     tagsListEl.querySelectorAll<HTMLButtonElement>('[data-seltag]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         const tag = btn.dataset.seltag || '';
@@ -625,6 +671,31 @@ export function mountBloxStudioView(
         const tag = btn.dataset.seltag || '';
         studio.selectByTag(tag, false);
         studio.focusSelected();
+      });
+    });
+    tagsListEl.querySelectorAll<HTMLButtonElement>('[data-selidx]').forEach((btn) => {
+      btn.addEventListener('click', (e) => {
+        const idx = Number(btn.dataset.selidx);
+        studio.selectBrickByIndex(idx, (e as MouseEvent).shiftKey);
+      });
+      btn.addEventListener('dblclick', () => {
+        const idx = Number(btn.dataset.selidx);
+        studio.selectBrickByIndex(idx, false);
+        studio.focusSelected();
+      });
+    });
+    tagsListEl.querySelectorAll<HTMLButtonElement>('[data-seljoint]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const j = studio.joints[Number(btn.dataset.seljoint)];
+        if (!j) return;
+        studio.selectBrickByIndex(j.brickA, false);
+        studio.selectBrickByIndex(j.brickB, true);
+        studio.focusSelected();
+      });
+    });
+    tagsListEl.querySelectorAll<HTMLButtonElement>('[data-deljoint]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        studio.removeJointAt(Number(btn.dataset.deljoint));
       });
     });
   };
@@ -710,6 +781,7 @@ export function mountBloxStudioView(
           <option value="8" ${b.mat === 8 ? 'selected' : ''}>Weld</option>
           <option value="9" ${b.mat === 9 ? 'selected' : ''}>Glue</option>
           <option value="10" ${b.mat === 10 ? 'selected' : ''}>Universal</option>
+          <option value="${MAT_WATER}" ${b.mat === MAT_WATER ? 'selected' : ''}>Water</option>
         </select>
         <select id="st-prop-shape" class="rb-input-sm px-1 py-0.5 text-rb-sm font-bold" title="Shape">
           <option value="0" ${(b.shape || 0) === 0 ? 'selected' : ''}>Box</option>
@@ -800,15 +872,48 @@ export function mountBloxStudioView(
             <button data-dist="x" type="button" class="rbx-btn-grey py-0.5 rounded text-rb-sm" title="Distribute along X (3+)">Spc X</button>
             <button data-dist="z" type="button" class="rbx-btn-grey py-0.5 rounded text-rb-sm" title="Distribute along Z (3+)">Spc Z</button>
           </div>
-          <div class="grid grid-cols-2 gap-1 pt-0.5">
+          <div class="grid grid-cols-3 gap-1 pt-0.5">
             <button id="st-joint-weld" type="button" class="rbx-btn-blue py-1 rounded text-[11px] font-bold">Weld (${selCount})</button>
-            <button id="st-joint-hinge" type="button" class="rbx-btn-grey py-1 rounded text-[11px] font-bold">Hinge Motor</button>
+            <button id="st-joint-motor" type="button" class="rbx-btn-grey py-1 rounded text-[11px] font-bold">Motor</button>
+            <button id="st-joint-hinge" type="button" class="rbx-btn-grey py-1 rounded text-[11px] font-bold">Hinge</button>
             <button id="st-joint-spring" type="button" class="rbx-btn-grey py-1 rounded text-[11px] font-bold">Spring</button>
             <button id="st-joint-rope" type="button" class="rbx-btn-grey py-1 rounded text-[11px] font-bold">Rope</button>
           </div>
           ${studio.joints.length > 0 ? `<button id="st-joint-clear" type="button" class="rbx-btn-grey w-full py-0.5 rounded text-rb-sm text-[#b91c1c]">Remove Joints on Selection</button>` : ''}
         </div>
       ` : ''}
+      ${(() => {
+        const connected = studio.joints
+          .map((j, jIdx) => ({ j, jIdx }))
+          .filter(({ j }) => studio.selectedIndices.has(j.brickA) || studio.selectedIndices.has(j.brickB));
+        if (connected.length === 0) return '';
+        return `
+          <div class="pt-1 border-t border-[#d8e0eb] space-y-1">
+            <div class="text-rb-sm font-bold text-[#354354]">Constraints (${connected.length})</div>
+            <div class="space-y-1 max-h-32 overflow-y-auto">
+              ${connected.map(({ j, jIdx }) => {
+                const otherIdx = studio.selectedIndices.has(j.brickA) ? j.brickB : j.brickA;
+                const other = studio.bricks[otherIdx];
+                const otherLabel = other?.tag ? other.tag : `#${otherIdx}`;
+                const role = j.driveRole || 'none';
+                const showRole = j.type === 'hinge' || j.type === 'motor';
+                return `<div class="flex items-center justify-between gap-1 bg-[#f4f7fb] border border-[#cbd5e1] rounded px-1.5 py-0.5 text-[11px]">
+                  <span class="truncate font-semibold text-[#16202c]" title="${esc(j.type)} ↔ ${esc(otherLabel)}">${esc(j.type)} → ${esc(otherLabel)}</span>
+                  <span class="flex items-center gap-1 shrink-0">
+                    ${showRole ? `<select data-joint-role="${jIdx}" class="rb-input-sm px-1 py-0 text-[11px]" title="Drive Role">
+                      <option value="none" ${role === 'none' ? 'selected' : ''}>None</option>
+                      <option value="drive" ${role === 'drive' ? 'selected' : ''}>Drive</option>
+                      <option value="steer" ${role === 'steer' ? 'selected' : ''}>Steer</option>
+                      <option value="drive_steer" ${role === 'drive_steer' ? 'selected' : ''}>Drive+Steer</option>
+                    </select>` : ''}
+                    <button data-joint-rm="${jIdx}" type="button" class="text-[#b91c1c] font-bold px-1 hover:bg-[#fee2e2] rounded cursor-pointer" title="Remove constraint" aria-label="Remove constraint">×</button>
+                  </span>
+                </div>`;
+              }).join('')}
+            </div>
+          </div>
+        `;
+      })()}
       <div class="text-[11px] text-[#556375]">Tip: Shift+Click 2+ parts to Align or Joint · ${studio.joints.length} joint${studio.joints.length === 1 ? '' : 's'}</div>
     `;
     inspectorEl.querySelector('#st-act-copy')?.addEventListener('click', () => {
@@ -903,6 +1008,11 @@ export function mountBloxStudioView(
       cb.onToast(`Created ${n} breakable Weld joint${n === 1 ? '' : 's'}!`);
       updateInspector();
     });
+    inspectorEl.querySelector('#st-joint-motor')?.addEventListener('click', () => {
+      const n = studio.addJointBetweenSelected('motor', 22);
+      cb.onToast(`Created ${n} Motor joint${n === 1 ? '' : 's'}!`);
+      updateInspector();
+    });
     inspectorEl.querySelector('#st-joint-hinge')?.addEventListener('click', () => {
       const n = studio.addJointBetweenSelected('hinge', 6);
       cb.onToast(`Created ${n} motorized Hinge joint${n === 1 ? '' : 's'}!`);
@@ -922,6 +1032,22 @@ export function mountBloxStudioView(
       const n = studio.removeJointsForSelected();
       cb.onToast(`Removed ${n} joint${n === 1 ? '' : 's'}.`);
       updateInspector();
+    });
+    inspectorEl.querySelectorAll<HTMLSelectElement>('[data-joint-role]').forEach((sel) => {
+      sel.addEventListener('change', () => {
+        const jIdx = Number(sel.dataset.jointRole);
+        const role = sel.value as NonNullable<JointDef['driveRole']>;
+        studio.updateJointAt(jIdx, { driveRole: role });
+      });
+    });
+    inspectorEl.querySelectorAll<HTMLButtonElement>('[data-joint-rm]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const jIdx = Number(btn.dataset.jointRm);
+        if (studio.removeJointAt(jIdx)) {
+          cb.onToast('Removed constraint.');
+          updateInspector();
+        }
+      });
     });
     inspectorEl.querySelector('#st-prop-tag')?.addEventListener('change', (e) => {
       studio.setSelectedTag((e.target as HTMLInputElement).value);
@@ -966,6 +1092,10 @@ export function mountBloxStudioView(
   if (typeof existingPlace?.killPlaneY === 'number') studio.killPlaneY = existingPlace.killPlaneY;
   if (Array.isArray(existingPlace?.joints)) studio.joints = existingPlace.joints.map((j) => ({ ...j }));
   if (Array.isArray(existingPlace?.teams)) studio.teams = existingPlace.teams.map((t) => ({ ...t }));
+  studio.setSkybox(existingPlace?.skybox || 'classic');
+  container.querySelector('#st-skybox')?.addEventListener('change', (e) => {
+    studio.setSkybox((e.target as HTMLSelectElement).value as SkyboxPresetName);
+  });
 
   const teamsListEl = container.querySelector('#st-teams-list') as HTMLElement | null;
   const teamsCountEl = container.querySelector('#st-teams-count') as HTMLElement | null;
@@ -983,9 +1113,9 @@ export function mountBloxStudioView(
         <span class="flex items-center gap-1.5 min-w-0">
           <span class="w-3 h-3 rounded-xs border border-black/30 shrink-0" style="background:${esc(hex)}"></span>
           <span class="font-bold text-[#16202c] truncate">${esc(t.name)}</span>
-          <span class="text-[10px] text-[#556375]">#${t.id}${t.autoAssign === false ? ' · manual' : ''}</span>
+          <span class="text-[11px] text-[#556375]">#${t.id}${t.autoAssign === false ? ' · manual' : ''}</span>
         </span>
-        <button data-rm-team="${t.id}" type="button" class="text-[10px] font-bold text-[#b91c1c] hover:underline cursor-pointer shrink-0">Remove</button>
+        <button data-rm-team="${t.id}" type="button" class="text-[11px] font-bold text-[#b91c1c] hover:underline cursor-pointer shrink-0">Remove</button>
       </div>`;
     }).join('');
     teamsListEl.querySelectorAll<HTMLButtonElement>('[data-rm-team]').forEach((btn) => {
@@ -1089,6 +1219,7 @@ export function mountBloxStudioView(
 
   const setViewMode = (mode: '3d' | 'scripts' | 'tools' | 'sfx' | 'split' | 'gui' | 'anims') => {
     viewMode = mode;
+    studio.setViewportActive(viewMode === '3d');
     paneGui.classList.add('hidden');
     paneAnims.classList.add('hidden');
     container.querySelectorAll<HTMLButtonElement>('[data-vmode]').forEach((b) => {
@@ -1206,6 +1337,7 @@ export function mountBloxStudioView(
       joints: studio.joints.map((j) => ({ ...j })),
       teams: studio.teams.map((t) => ({ ...t })),
       killPlaneY: studio.killPlaneY,
+      skybox: studio.skybox,
       persistentWorld,
       thumbCamera: studio.thumbCamera,
       thumbDataUrl,
@@ -1313,6 +1445,9 @@ export function mountBloxStudioView(
       maxPlayers: draft.maxPlayers,
       tools: draft.tools,
       killPlaneY: draft.killPlaneY,
+      skybox: draft.skybox || 'classic',
+      persistentWorld: !!draft.persistentWorld,
+      teams: draft.teams || [],
       bricks: draft.bricks || [],
       scripts: draft.scripts || [],
       customSfx: draft.customSfx || [],
@@ -1346,14 +1481,18 @@ export function mountBloxStudioView(
       if (!rawBricks || rawBricks.length === 0) {
         throw new Error('Invalid Place JSON: missing non-empty bricks or packedBricks.');
       }
-      const cleanBricks = rawBricks
-        .slice(0, MAX_STUDIO_BRICKS)
-        .filter((b: any) =>
-          b && Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.z) &&
-          Number.isFinite(b.sx) && Number.isFinite(b.sy) && Number.isFinite(b.sz) &&
-          b.sx > 0 && b.sy > 0 && b.sz > 0
-        )
-        .map((b: any) => ({
+      const slicedRaw = rawBricks.slice(0, MAX_STUDIO_BRICKS);
+      const oldToNew = new Map<number, number>();
+      const cleanBricks: ReturnType<typeof unpackBricks> = [];
+      for (let i = 0; i < slicedRaw.length; i++) {
+        const b = slicedRaw[i];
+        if (
+          !b || !Number.isFinite(b.x) || !Number.isFinite(b.y) || !Number.isFinite(b.z) ||
+          !Number.isFinite(b.sx) || !Number.isFinite(b.sy) || !Number.isFinite(b.sz) ||
+          b.sx <= 0 || b.sy <= 0 || b.sz <= 0
+        ) continue;
+        oldToNew.set(i, cleanBricks.length);
+        cleanBricks.push({
           x: Math.max(-512, Math.min(512, Number(b.x))),
           y: Math.max(-64, Math.min(512, Number(b.y))),
           z: Math.max(-512, Math.min(512, Number(b.z))),
@@ -1361,7 +1500,7 @@ export function mountBloxStudioView(
           sy: Math.max(0.1, Math.min(256, Number(b.sy))),
           sz: Math.max(0.25, Math.min(256, Number(b.sz))),
           colorIdx: Math.max(0, Math.min(23, Math.floor(Number(b.colorIdx) || 0))),
-          mat: Math.max(0, Math.min(10, Math.floor(Number(b.mat) || 0))),
+          mat: Math.max(0, Math.min(MAT_MAX, Math.floor(Number(b.mat) || 0))),
           flags: Number.isFinite(Number(b.flags)) ? Math.max(0, Math.floor(Number(b.flags))) : 1,
           alpha: typeof b.alpha === 'number' && Number.isFinite(b.alpha) ? Math.max(0.1, Math.min(1, b.alpha)) : undefined,
           param: typeof b.param === 'number' && Number.isFinite(b.param) ? Math.floor(b.param) : undefined,
@@ -1381,17 +1520,44 @@ export function mountBloxStudioView(
           moveAmp: typeof b.moveAmp === 'number' && Number.isFinite(b.moveAmp) ? b.moveAmp : undefined,
           moveFreq: typeof b.moveFreq === 'number' && Number.isFinite(b.moveFreq) ? b.moveFreq : undefined,
           movePhase: typeof b.movePhase === 'number' && Number.isFinite(b.movePhase) ? b.movePhase : undefined,
-        }));
+        });
+      }
       if (cleanBricks.length === 0) throw new Error('No valid bricks found in JSON.');
-      studio.replaceAllBricks(cleanBricks);
+      const remappedJoints: JointDef[] = [];
+      if (Array.isArray(parsed.joints)) {
+        for (const j of parsed.joints.slice(0, 256)) {
+          if (!j || typeof j !== 'object') continue;
+          const na = oldToNew.get(Number(j.brickA));
+          const nb = oldToNew.get(Number(j.brickB));
+          if (na !== undefined && nb !== undefined) {
+            remappedJoints.push({ ...j, brickA: na, brickB: nb });
+          }
+        }
+      }
+      studio.replaceAllBricks(cleanBricks, remappedJoints);
       if (Array.isArray(parsed.scripts)) studio.scripts = parsed.scripts.filter((sc: any) => sc && typeof sc.id === 'string' && typeof sc.name === 'string' && Array.isArray(sc.stacks)).slice(0, 24);
       if (Array.isArray(parsed.customSfx) && parsed.customSfx.length > 0) sfxEditor.setAssets(parsed.customSfx);
+      else sfxEditor.setAssets([]);
       if (Array.isArray(parsed.customTools)) toolEditor.setTools(parsed.customTools);
       if (Array.isArray(parsed.customGui)) guiEditor.setElements(parsed.customGui);
       if (Array.isArray(parsed.customAnimations)) animEditor.setAnimations(sanitizeAnimations(parsed.customAnimations));
-      if (Array.isArray(parsed.joints)) studio.joints = parsed.joints.slice(0, 256);
+      if (Array.isArray(parsed.teams)) {
+        studio.teams = parsed.teams.slice(0, 16).map((t: any) => ({ ...t }));
+        renderTeamsList();
+      }
+      if (typeof parsed.persistentWorld === 'boolean') {
+        persistentWorld = parsed.persistentWorld;
+        const pwIn = container.querySelector('#st-persistent-world') as HTMLInputElement | null;
+        if (pwIn) pwIn.checked = persistentWorld;
+      }
+      const nextSky = typeof parsed.skybox === 'string' ? parsed.skybox : 'classic';
+      studio.setSkybox(nextSky);
+      const skySel = container.querySelector('#st-skybox') as HTMLSelectElement | null;
+      if (skySel) skySel.value = studio.skybox;
       if (typeof parsed.killPlaneY === 'number' && Number.isFinite(parsed.killPlaneY)) {
         studio.killPlaneY = Math.max(-256, Math.min(256, parsed.killPlaneY));
+        const kpIn = container.querySelector('#st-killplane') as HTMLInputElement | null;
+        if (kpIn) kpIn.value = String(studio.killPlaneY);
       }
       if (typeof parsed.title === 'string' && parsed.title.trim()) {
         const titleInput = container.querySelector('#st-title') as HTMLInputElement | null;
@@ -1445,6 +1611,8 @@ export function mountBloxStudioView(
     const sel = e.target as HTMLSelectElement;
     if (sel.value) {
       studio.loadTemplate(sel.value as StudioTemplate);
+      const skySel = container.querySelector('#st-skybox') as HTMLSelectElement | null;
+      if (skySel) skySel.value = studio.skybox;
       sel.value = '';
     }
   });
@@ -1510,6 +1678,7 @@ export function mountBloxStudioView(
       document.removeEventListener('pointerdown', closeFileMenu);
       window.removeEventListener('keydown', onGlobalCmdKey);
       guiEditor.destroy();
+      animEditor?.stopPlayback?.();
       sfxEditor.dispose();
       studio.dispose();
     },

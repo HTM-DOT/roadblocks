@@ -4,7 +4,7 @@
 // and integrated Scratch-style visual block scripts.
 
 import { WebGL2FallbackRenderer } from '../engine/rendererWebGL2';
-import { RenderBatches, PROP_CYL, PROP_CONE, PROP_SPHERE, PROP_CORNER_WEDGE } from '../engine/instanceBuilder';
+import { RenderBatches, PROP_CYL, PROP_CONE, PROP_SPHERE, PROP_TORUS, PROP_CORNER_WEDGE } from '../engine/instanceBuilder';
 import {
   WorldState,
   MAT_STUDDED,
@@ -16,6 +16,7 @@ import {
   MAT_WELD,
   MAT_GLUE,
   MAT_UNIVERSAL,
+  MAT_WATER,
   MAT_MAX,
   BF_SOLID,
   BF_KILL,
@@ -38,7 +39,9 @@ import {
   SHAPE_CYLINDER,
   SHAPE_SPHERE,
   SHAPE_CORNER_WEDGE,
+  type JointType,
 } from '../engine/physics';
+import { ATMOSPHERE_PRESETS, SKYBOX_PRESETS, type SkyboxPresetName } from '../engine/atmosphere';
 import { mat4Perspective, mat4LookAt, mat4Ortho, mat4Multiply, mat4Invert, clamp } from '../engine/math';
 import { getBrickRGB } from '../engine/avatar';
 import { renderCustomPlaceThumb } from '../engine/thumbnails';
@@ -50,15 +53,15 @@ export const STUDIO_MAX_XZ = 512;
 export const STUDIO_MIN_Y = -64;
 export const STUDIO_MAX_Y = 512;
 
-export type StudioTool = 'select' | 'move' | 'resize' | 'place' | 'paint' | 'delete' | 'boxfill';
+export type StudioTool = 'select' | 'move' | 'resize' | 'rotate' | 'place' | 'paint' | 'delete' | 'boxfill';
 
 /** Number-key order for tool shortcuts (1..7). */
-export const STUDIO_TOOL_KEYS: readonly StudioTool[] = ['select', 'move', 'resize', 'place', 'paint', 'boxfill', 'delete'];
+export const STUDIO_TOOL_KEYS: readonly StudioTool[] = ['select', 'move', 'resize', 'rotate', 'place', 'paint', 'boxfill', 'delete'];
 
 interface GizmoHandle { axis: 0 | 1 | 2; sign: 1 | -1 }
 interface StudioRay { ox: number; oy: number; oz: number; dx: number; dy: number; dz: number }
 interface DragState {
-  mode: 'move' | 'resize' | 'plane';
+  mode: 'move' | 'resize' | 'rotate' | 'plane';
   handle: GizmoHandle | null;
   startS: number;
   startX: number;
@@ -74,7 +77,7 @@ export type StudioPartKind =
   | 'spawn' | 'kill' | 'bounce' | 'vanish' | 'truss' | 'destructible' | 'moving'
   | 'water' | 'seat' | 'button' | 'clicker' | 'checkpoint' | 'finish' | 'npc'
   | 'prefab_tree' | 'prefab_tower';
-export type StudioTemplate = 'baseplate' | 'island' | 'obby' | 'arena';
+export type StudioTemplate = 'baseplate' | 'island' | 'obby' | 'arena' | 'car_demo';
 
 export type StudioPartCategory = 'basic' | 'gameplay' | 'interactive' | 'prefabs';
 
@@ -110,7 +113,7 @@ export const STUDIO_PARTS: readonly StudioPartDef[] = [
   { id: 'truss',        category: 'interactive', label: 'Truss Ladder',    size: [2, 10, 2],   defaultColor: 12, mat: MAT_TRUSS,   flags: BF_SOLID | BF_TRUSS },
   { id: 'destructible', category: 'gameplay',    label: 'Destructible',    size: [4, 4, 2],    defaultColor: 4,  mat: MAT_STUDDED, flags: BF_SOLID | BF_DESTRUCTIBLE },
   { id: 'moving',       category: 'gameplay',    label: 'Moving Platform', size: [6, 1, 6],    defaultColor: 6,  mat: MAT_STUDDED, flags: BF_SOLID | BF_MOVING, moveAxis: 1 },
-  { id: 'water',        category: 'interactive', label: 'Water Volume',    size: [12, 6, 12],  defaultColor: 1,  mat: MAT_SMOOTH,  flags: BF_WATER, alpha: 0.55 },
+  { id: 'water',        category: 'interactive', label: 'Water Volume',    size: [12, 6, 12],  defaultColor: 1,  mat: MAT_WATER,   flags: BF_WATER, alpha: 0.62 },
   { id: 'seat',         category: 'interactive', label: 'Vehicle Seat',    size: [3, 1.5, 3],  defaultColor: 12, mat: MAT_SMOOTH,  flags: BF_SOLID | BF_SEAT | BF_DYNAMIC },
   { id: 'button',       category: 'interactive', label: 'Prompt Button',   size: [3, 1.5, 3],  defaultColor: 2,  mat: MAT_NEON,    flags: BF_SOLID, defaultTag: 'button', defaultPrompt: 'Press' },
   { id: 'clicker',      category: 'interactive', label: 'ClickDetector',   size: [3, 1.5, 3],  defaultColor: 6,  mat: MAT_NEON,    flags: BF_SOLID | BF_CLICKABLE, defaultTag: 'clicker', clickDist: 32 },
@@ -195,7 +198,116 @@ export function buildPrefabBricks(
   return null;
 }
 
+export function makeCarDemoTemplate(): { bricks: SerializedBrick[]; joints: JointDef[]; skybox: SkyboxPresetName } {
+  const bricks: SerializedBrick[] = [];
+  const joints: JointDef[] = [];
+  const add = (b: SerializedBrick): number => {
+    const idx = bricks.length;
+    bricks.push(b);
+    return idx;
+  };
+
+  // Flat test track baseplate (top at y = 0) + lane stripes + spawn pad
+  add({ x: 0, y: -1, z: 0, sx: 180, sy: 2, sz: 180, colorIdx: 11, mat: MAT_STUDDED, flags: BF_SOLID, tag: 'track' });
+  add({ x: 0, y: 0.05, z: -24, sx: 18, sy: 0.1, sz: 120, colorIdx: 12, mat: MAT_SMOOTH, flags: BF_SOLID, tag: 'road' });
+  add({ x: -12, y: 0.5, z: 4, sx: 6, sy: 1, sz: 6, colorIdx: 9, mat: MAT_SPAWN, flags: BF_SOLID, tag: 'spawn' });
+
+  // Gentle test ramp + landing deck
+  add({ x: 0, y: 2, z: -42, sx: 16, sy: 4, sz: 18, colorIdx: 4, mat: MAT_STUDDED, flags: BF_SOLID, shape: SHAPE_WEDGE, rotY: 2, tag: 'ramp' });
+  add({ x: 0, y: 2, z: -57, sx: 16, sy: 4, sz: 12, colorIdx: 10, mat: MAT_STUDDED, flags: BF_SOLID, tag: 'ramp_deck' });
+  add({ x: 0, y: 2, z: -72, sx: 16, sy: 4, sz: 18, colorIdx: 4, mat: MAT_STUDDED, flags: BF_SOLID, shape: SHAPE_WEDGE, rotY: 0, tag: 'ramp_down' });
+
+  // Buoyancy & swimming water pool (solid floor + low walls + BF_WATER & MAT_WATER volume)
+  add({ x: 34, y: 0.25, z: -10, sx: 28, sy: 0.5, sz: 28, colorIdx: 17, mat: MAT_STUDDED, flags: BF_SOLID, tag: 'pool_floor' });
+  add({ x: 34, y: 2.5, z: -24.5, sx: 30, sy: 5, sz: 1, colorIdx: 10, mat: MAT_SMOOTH, flags: BF_SOLID, tag: 'pool_wall' });
+  add({ x: 34, y: 2.5, z: 4.5, sx: 30, sy: 5, sz: 1, colorIdx: 10, mat: MAT_SMOOTH, flags: BF_SOLID, tag: 'pool_wall' });
+  add({ x: 48.5, y: 2.5, z: -10, sx: 1, sy: 5, sz: 28, colorIdx: 10, mat: MAT_SMOOTH, flags: BF_SOLID, tag: 'pool_wall' });
+  add({ x: 19.5, y: 2.5, z: -10, sx: 1, sy: 5, sz: 28, colorIdx: 10, mat: MAT_SMOOTH, flags: BF_SOLID, tag: 'pool_wall' });
+  add({ x: 14, y: 2.5, z: -10, sx: 10, sy: 5, sz: 10, colorIdx: 10, mat: MAT_STUDDED, flags: BF_SOLID, shape: SHAPE_WEDGE, rotY: 1, tag: 'pool_ramp' });
+  add({ x: 34, y: 2.75, z: -10, sx: 28, sy: 4.5, sz: 28, colorIdx: 1, mat: MAT_WATER, flags: BF_WATER, alpha: 0.62, tag: 'water_pool' });
+
+  // Dynamic Constraint Car (100% BF_DYNAMIC parts welded to chassis + 4 cylindrical motor wheels)
+  const chassis = add({
+    x: 0, y: 2.2, z: 0, sx: 4.0, sy: 0.8, sz: 6.4,
+    colorIdx: 3, mat: MAT_SMOOTH, flags: BF_SOLID | BF_DYNAMIC, anchored: false, density: 1.0, friction: 0.5, tag: 'car_chassis',
+  });
+  const frontBumper = add({
+    x: 0, y: 2.0, z: -3.5, sx: 4.2, sy: 0.6, sz: 0.6,
+    colorIdx: 10, mat: MAT_SMOOTH, flags: BF_SOLID | BF_DYNAMIC, anchored: false, density: 0.5, tag: 'car_bumper_f',
+  });
+  const rearBumper = add({
+    x: 0, y: 2.0, z: 3.5, sx: 4.2, sy: 0.6, sz: 0.6,
+    colorIdx: 10, mat: MAT_SMOOTH, flags: BF_SOLID | BF_DYNAMIC, anchored: false, density: 0.5, tag: 'car_bumper_r',
+  });
+  const hood = add({
+    x: 0, y: 2.85, z: -1.8, sx: 3.6, sy: 0.5, sz: 2.4,
+    colorIdx: 3, mat: MAT_SMOOTH, flags: BF_SOLID | BF_DYNAMIC, anchored: false, density: 0.5, tag: 'car_hood',
+  });
+  const windshield = add({
+    x: 0, y: 3.65, z: -0.5, sx: 3.4, sy: 1.1, sz: 0.3,
+    colorIdx: 6, mat: MAT_SMOOTH, flags: BF_SOLID | BF_DYNAMIC, anchored: false, alpha: 0.45, density: 0.25, tag: 'car_windshield',
+  });
+  const headlightL = add({
+    x: -1.4, y: 2.45, z: -3.3, sx: 0.7, sy: 0.4, sz: 0.3,
+    colorIdx: 0, mat: MAT_NEON, flags: BF_SOLID | BF_DYNAMIC, anchored: false, density: 0.2, tag: 'car_headlight',
+  });
+  const headlightR = add({
+    x: 1.4, y: 2.45, z: -3.3, sx: 0.7, sy: 0.4, sz: 0.3,
+    colorIdx: 0, mat: MAT_NEON, flags: BF_SOLID | BF_DYNAMIC, anchored: false, density: 0.2, tag: 'car_headlight',
+  });
+  const taillightL = add({
+    x: -1.4, y: 2.45, z: 3.3, sx: 0.7, sy: 0.4, sz: 0.3,
+    colorIdx: 3, mat: MAT_NEON, flags: BF_SOLID | BF_DYNAMIC, anchored: false, density: 0.2, tag: 'car_taillight',
+  });
+  const taillightR = add({
+    x: 1.4, y: 2.45, z: 3.3, sx: 0.7, sy: 0.4, sz: 0.3,
+    colorIdx: 3, mat: MAT_NEON, flags: BF_SOLID | BF_DYNAMIC, anchored: false, density: 0.2, tag: 'car_taillight',
+  });
+  const seat = add({
+    x: 0, y: 2.9, z: 0.6, sx: 2.0, sy: 0.6, sz: 2.0,
+    colorIdx: 12, mat: MAT_SMOOTH, flags: BF_SOLID | BF_DYNAMIC | BF_SEAT, anchored: false, density: 0.5, tag: 'car_seat',
+  });
+
+  const weldedParts = [frontBumper, rearBumper, hood, windshield, headlightL, headlightR, taillightL, taillightR, seat];
+  for (let i = 0; i < weldedParts.length; i++) {
+    joints.push({ id: `car-weld-${i + 1}`, type: 'weld', brickA: chassis, brickB: weldedParts[i], breakForce: 0 });
+  }
+
+  // 4 Cylindrical wheels rotated 90 deg around Z so cylinder axis aligns with X
+  const halfZ = Math.PI * 0.25;
+  const wheelQuat: [number, number, number, number] = [0, 0, Math.sin(halfZ), Math.cos(halfZ)];
+  const wheelSpecs: Array<{ x: number; y: number; z: number; role: 'drive_steer' | 'drive'; tag: string }> = [
+    { x: -2.5, y: 1.5, z: -2.0, role: 'drive_steer', tag: 'wheel_fl' },
+    { x: 2.5, y: 1.5, z: -2.0, role: 'drive_steer', tag: 'wheel_fr' },
+    { x: -2.5, y: 1.5, z: 2.0, role: 'drive', tag: 'wheel_rl' },
+    { x: 2.5, y: 1.5, z: 2.0, role: 'drive', tag: 'wheel_rr' },
+  ];
+  for (let i = 0; i < wheelSpecs.length; i++) {
+    const ws = wheelSpecs[i];
+    const wIdx = add({
+      x: ws.x, y: ws.y, z: ws.z, sx: 2.0, sy: 0.8, sz: 2.0,
+      colorIdx: 12, mat: MAT_SMOOTH, flags: BF_SOLID | BF_DYNAMIC, anchored: false,
+      shape: SHAPE_CYLINDER, quat: [...wheelQuat], density: 1.0, friction: 1.15, restitution: 0.05, tag: ws.tag,
+    });
+    joints.push({
+      id: `car-motor-${i + 1}`,
+      type: 'motor',
+      brickA: chassis,
+      brickB: wIdx,
+      axis: [1, 0, 0],
+      motorSpeed: 22,
+      motorMaxTorque: 36,
+      driveRole: ws.role,
+      invertDrive: false,
+      maxSteerAngle: ws.role === 'drive_steer' ? 0.45 : undefined,
+    });
+  }
+
+  return { bricks, joints, skybox: 'classic' };
+}
+
 export function makeTemplateBricks(tpl: StudioTemplate): SerializedBrick[] {
+  if (tpl === 'car_demo') return makeCarDemoTemplate().bricks;
   if (tpl === 'island') {
     return [
       { x: 0, y: -1, z: 0, sx: 54, sy: 2, sz: 54, colorIdx: 17, mat: MAT_STUDDED, flags: BF_SOLID, tag: 'beach' },
@@ -233,11 +345,25 @@ export function makeTemplateBricks(tpl: StudioTemplate): SerializedBrick[] {
   ];
 }
 
-type UndoDelta =
+function cloneJoint(j: JointDef): JointDef {
+  return {
+    ...j,
+    anchorA: j.anchorA ? [j.anchorA[0], j.anchorA[1], j.anchorA[2]] : undefined,
+    anchorB: j.anchorB ? [j.anchorB[0], j.anchorB[1], j.anchorB[2]] : undefined,
+    axis: j.axis ? [j.axis[0], j.axis[1], j.axis[2]] : undefined,
+  };
+}
+
+function cloneJoints(list: readonly JointDef[]): JointDef[] {
+  return list.map(cloneJoint);
+}
+
+type UndoDelta = (
   | { kind: 'add'; startIdx: number; bricks: SerializedBrick[] }
   | { kind: 'remove'; entries: Array<{ idx: number; brick: SerializedBrick }> }
   | { kind: 'modify'; entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> }
-  | { kind: 'replace'; before: SerializedBrick[]; after: SerializedBrick[] };
+  | { kind: 'replace'; before: SerializedBrick[]; after: SerializedBrick[] }
+) & { jointsBefore?: JointDef[]; jointsAfter?: JointDef[] };
 
 const MAX_UNDO_STEPS = 100;
 
@@ -251,6 +377,8 @@ export class RoadblocksStudioEngine {
   public scripts: BlockScriptDoc[] = [];
   public teams: PlaceTeamDef[] = [];
   public killPlaneY = -28;
+  public skybox: SkyboxPresetName = 'classic';
+  public viewportActive = true;
   public selectedIndices = new Set<number>();
   public tool: StudioTool = 'place';
   public partKind: StudioPartKind = 'brick';
@@ -271,6 +399,8 @@ export class RoadblocksStudioEngine {
   private undoStack: UndoDelta[] = [];
   private redoStack: UndoDelta[] = [];
   private clipboard: SerializedBrick[] = [];
+  private clipboardJoints: JointDef[] = [];
+  private jointSeq = 0;
   public commandHistory: string[] = [];
   private worldDirty = true;
 
@@ -335,6 +465,23 @@ export class RoadblocksStudioEngine {
 
   public get clipboardCount(): number {
     return this.clipboard.length;
+  }
+
+  public setViewportActive(v: boolean): void {
+    this.viewportActive = v;
+    if (!v) this.keys.clear();
+  }
+
+  public setSkybox(preset: SkyboxPresetName | string): void {
+    const valid: SkyboxPresetName = (preset && preset in SKYBOX_PRESETS) ? (preset as SkyboxPresetName) : 'classic';
+    this.skybox = valid;
+    this.world.skyboxPreset = valid;
+    this.onChange();
+  }
+
+  private nextJointId(): string {
+    this.jointSeq += 1;
+    return `jnt-${Date.now()}-${this.jointSeq}`;
   }
 
   public getNamedTags(): string[] {
@@ -403,6 +550,9 @@ export class RoadblocksStudioEngine {
     } else if (d.kind === 'replace') {
       this.bricks = d.before.map((b) => ({ ...b }));
     }
+    if (d.jointsBefore !== undefined) {
+      this.joints = cloneJoints(d.jointsBefore);
+    }
     this.selectedIndices.clear();
     this.markDirty();
   }
@@ -424,23 +574,48 @@ export class RoadblocksStudioEngine {
     } else if (d.kind === 'replace') {
       this.bricks = d.after.map((b) => ({ ...b }));
     }
+    if (d.jointsAfter !== undefined) {
+      this.joints = cloneJoints(d.jointsAfter);
+    }
     this.selectedIndices.clear();
     this.markDirty();
   }
 
-  public loadTemplate(tpl: StudioTemplate): void {
+  public loadTemplate(tpl: StudioTemplate, joints?: JointDef[]): void {
     const before = this.bricks.map((b) => ({ ...b }));
-    const after = makeTemplateBricks(tpl);
-    this.pushDelta({ kind: 'replace', before, after });
+    const jointsBefore = cloneJoints(this.joints);
+    let after: SerializedBrick[];
+    let nextJoints: JointDef[];
+    if (tpl === 'car_demo') {
+      const demo = makeCarDemoTemplate();
+      after = demo.bricks;
+      nextJoints = joints ? cloneJoints(joints) : cloneJoints(demo.joints);
+      this.skybox = demo.skybox;
+      this.world.skyboxPreset = demo.skybox;
+    } else {
+      after = makeTemplateBricks(tpl);
+      nextJoints = joints ? cloneJoints(joints) : [];
+    }
+    this.pushDelta({ kind: 'replace', before, after, jointsBefore, jointsAfter: cloneJoints(nextJoints) });
     this.bricks = after.map((b) => ({ ...b }));
+    this.joints = nextJoints;
     this.selectedIndices.clear();
     this.markDirty();
   }
 
-  public replaceAllBricks(newBricks: SerializedBrick[]): void {
+  public replaceAllBricks(newBricks: SerializedBrick[], joints?: JointDef[]): void {
     const clamped = newBricks.slice(0, MAX_STUDIO_BRICKS).map((b) => ({ ...b }));
-    this.pushDelta({ kind: 'replace', before: this.bricks.map((b) => ({ ...b })), after: clamped });
+    const jointsBefore = cloneJoints(this.joints);
+    const nextJoints = joints ? cloneJoints(joints) : [];
+    this.pushDelta({
+      kind: 'replace',
+      before: this.bricks.map((b) => ({ ...b })),
+      after: clamped,
+      jointsBefore,
+      jointsAfter: cloneJoints(nextJoints),
+    });
     this.bricks = clamped.map((b) => ({ ...b }));
+    this.joints = nextJoints;
     this.selectedIndices.clear();
     this.markDirty();
   }
@@ -711,7 +886,8 @@ export class RoadblocksStudioEngine {
       const before = { ...this.bricks[idx] };
       if (isWater) {
         this.bricks[idx].flags = (this.bricks[idx].flags | BF_WATER) & ~BF_SOLID;
-        this.bricks[idx].alpha = 0.55;
+        this.bricks[idx].mat = MAT_WATER;
+        this.bricks[idx].alpha = 0.62;
       } else {
         this.bricks[idx].flags &= ~BF_WATER;
       }
@@ -790,15 +966,37 @@ export class RoadblocksStudioEngine {
 
   public joints: JointDef[] = [];
 
-  public addJointBetweenSelected(type: 'weld' | 'hinge' | 'spring' | 'rope', param = 250): number {
+  public addJointBetweenSelected(type: JointType, param = 250): number {
     const sel = Array.from(this.selectedIndices).filter((i) => i >= 0 && i < this.bricks.length);
     if (sel.length < 2) return 0;
+    const jointsBefore = cloneJoints(this.joints);
     let created = 0;
     const base = sel[0];
     for (let k = 1; k < sel.length; k++) {
-      const id = `jnt-${Date.now()}-${k}`;
-      if (type === 'hinge') {
-        this.joints.push({ id, type: 'hinge', brickA: base, brickB: sel[k], axis: [0, 0, 1], motorSpeed: param });
+      const id = this.nextJointId();
+      if (type === 'motor') {
+        this.joints.push({
+          id,
+          type: 'motor',
+          brickA: base,
+          brickB: sel[k],
+          axis: [1, 0, 0],
+          motorSpeed: param,
+          motorMaxTorque: 36,
+          driveRole: 'drive',
+          invertDrive: false,
+        });
+      } else if (type === 'hinge') {
+        this.joints.push({
+          id,
+          type: 'hinge',
+          brickA: base,
+          brickB: sel[k],
+          axis: [1, 0, 0],
+          motorSpeed: param,
+          motorMaxTorque: 36,
+          driveRole: 'drive',
+        });
       } else if (type === 'spring') {
         this.joints.push({ id, type: 'spring', brickA: base, brickB: sel[k], stiffness: param, damping: 4 });
       } else if (type === 'rope') {
@@ -811,17 +1009,40 @@ export class RoadblocksStudioEngine {
       }
       created++;
     }
+    this.pushDelta({ kind: 'modify', entries: [], jointsBefore, jointsAfter: cloneJoints(this.joints) });
     this.markDirty();
     return created;
   }
 
   public removeJointsForSelected(): number {
     if (this.selectedIndices.size === 0 || this.joints.length === 0) return 0;
+    const jointsBefore = cloneJoints(this.joints);
     const beforeLen = this.joints.length;
     this.joints = this.joints.filter((j) => !this.selectedIndices.has(j.brickA) && !this.selectedIndices.has(j.brickB));
     const removed = beforeLen - this.joints.length;
-    if (removed > 0) this.markDirty();
+    if (removed > 0) {
+      this.pushDelta({ kind: 'modify', entries: [], jointsBefore, jointsAfter: cloneJoints(this.joints) });
+      this.markDirty();
+    }
     return removed;
+  }
+
+  public removeJointAt(index: number): boolean {
+    if (index < 0 || index >= this.joints.length) return false;
+    const jointsBefore = cloneJoints(this.joints);
+    this.joints.splice(index, 1);
+    this.pushDelta({ kind: 'modify', entries: [], jointsBefore, jointsAfter: cloneJoints(this.joints) });
+    this.markDirty();
+    return true;
+  }
+
+  public updateJointAt(index: number, patch: Partial<JointDef>): boolean {
+    if (index < 0 || index >= this.joints.length) return false;
+    const jointsBefore = cloneJoints(this.joints);
+    this.joints[index] = { ...this.joints[index], ...patch };
+    this.pushDelta({ kind: 'modify', entries: [], jointsBefore, jointsAfter: cloneJoints(this.joints) });
+    this.markDirty();
+    return true;
   }
 
   public setSelectedMaterial(mat: number): void {
@@ -902,8 +1123,21 @@ export class RoadblocksStudioEngine {
     if (this.selectedIndices.size === 0) return 0;
     const copied: SerializedBrick[] = [];
     const sorted = Array.from(this.selectedIndices).filter((i) => i >= 0 && i < this.bricks.length).sort((a, b) => a - b);
-    for (const idx of sorted) copied.push({ ...this.bricks[idx] });
+    const origToClip = new Map<number, number>();
+    for (let i = 0; i < sorted.length; i++) {
+      const idx = sorted[i];
+      origToClip.set(idx, i);
+      copied.push({ ...this.bricks[idx] });
+    }
     this.clipboard = copied;
+    this.clipboardJoints = [];
+    for (const j of this.joints) {
+      const a = origToClip.get(j.brickA);
+      const b = origToClip.get(j.brickB);
+      if (a !== undefined && b !== undefined) {
+        this.clipboardJoints.push({ ...cloneJoint(j), brickA: a, brickB: b });
+      }
+    }
     return copied.length;
   }
 
@@ -912,6 +1146,7 @@ export class RoadblocksStudioEngine {
     const avail = MAX_STUDIO_BRICKS - this.bricks.length;
     if (avail <= 0) return 0;
     const startIdx = this.bricks.length;
+    const jointsBefore = cloneJoints(this.joints);
     const added: SerializedBrick[] = [];
     const nextSel = new Set<number>();
     for (let i = 0; i < this.clipboard.length && added.length < avail; i++) {
@@ -928,7 +1163,23 @@ export class RoadblocksStudioEngine {
       nextSel.add(ni);
     }
     if (added.length > 0) {
-      this.pushDelta({ kind: 'add', startIdx, bricks: added });
+      for (const cj of this.clipboardJoints) {
+        if (cj.brickA < added.length && cj.brickB < added.length) {
+          this.joints.push({
+            ...cloneJoint(cj),
+            id: this.nextJointId(),
+            brickA: startIdx + cj.brickA,
+            brickB: startIdx + cj.brickB,
+          });
+        }
+      }
+      this.pushDelta({
+        kind: 'add',
+        startIdx,
+        bricks: added,
+        jointsBefore,
+        jointsAfter: cloneJoints(this.joints),
+      });
       this.selectedIndices = nextSel;
       this.markDirty();
     }
@@ -1429,9 +1680,9 @@ export class RoadblocksStudioEngine {
         return { ok: true, message: ax === 0 ? 'Cleared moving platform motion.' : `Set motion along ${args[0].toUpperCase()}.` };
       }
       case 'joint': {
-        const jt = (args[0] || 'weld').toLowerCase() as 'weld' | 'hinge' | 'spring' | 'rope';
-        if (!['weld', 'hinge', 'spring', 'rope'].includes(jt)) return { ok: false, message: 'Joints: weld, hinge, spring, rope' };
-        const defaultParam = jt === 'hinge' ? 6 : jt === 'rope' ? 0 : jt === 'spring' ? 120 : 250;
+        const jt = (args[0] || 'weld').toLowerCase() as JointType;
+        if (!['weld', 'hinge', 'motor', 'spring', 'rope'].includes(jt)) return { ok: false, message: 'Joints: weld, hinge, motor, spring, rope' };
+        const defaultParam = jt === 'motor' ? 22 : jt === 'hinge' ? 6 : jt === 'rope' ? 0 : jt === 'spring' ? 120 : 250;
         const n = this.addJointBetweenSelected(jt, num(1, defaultParam));
         return n > 0 ? { ok: true, message: `Created ${n} ${jt} joint(s).` } : { ok: false, message: 'Select 2+ parts to joint.' };
       }
@@ -1496,8 +1747,10 @@ export class RoadblocksStudioEngine {
     const avail = MAX_STUDIO_BRICKS - this.bricks.length;
     if (avail <= 0) return;
     const startIdx = this.bricks.length;
+    const jointsBefore = cloneJoints(this.joints);
     const added: SerializedBrick[] = [];
     const nextSel = new Set<number>();
+    const origToCopy = new Map<number, number>();
     for (const idx of this.selectedIndices) {
       if (added.length >= avail || idx < 0 || idx >= this.bricks.length) continue;
       const orig = this.bricks[idx];
@@ -1506,9 +1759,28 @@ export class RoadblocksStudioEngine {
       this.bricks.push(copy);
       added.push({ ...copy });
       nextSel.add(ni);
+      origToCopy.set(idx, ni);
     }
     if (added.length > 0) {
-      this.pushDelta({ kind: 'add', startIdx, bricks: added });
+      for (const j of jointsBefore) {
+        const na = origToCopy.get(j.brickA);
+        const nb = origToCopy.get(j.brickB);
+        if (na !== undefined && nb !== undefined) {
+          this.joints.push({
+            ...cloneJoint(j),
+            id: this.nextJointId(),
+            brickA: na,
+            brickB: nb,
+          });
+        }
+      }
+      this.pushDelta({
+        kind: 'add',
+        startIdx,
+        bricks: added,
+        jointsBefore,
+        jointsAfter: cloneJoints(this.joints),
+      });
       this.selectedIndices = nextSel;
       this.markDirty();
     }
@@ -1540,15 +1812,79 @@ export class RoadblocksStudioEngine {
     const sorted = Array.from(this.selectedIndices).filter((i) => i >= 0 && i < this.bricks.length).sort((a, b) => a - b);
     if (sorted.length === 0) return;
     const entries = sorted.map((idx) => ({ idx, brick: { ...this.bricks[idx] } }));
-    this.pushDelta({ kind: 'remove', entries });
+    const jointsBefore = cloneJoints(this.joints);
+    const deletedSet = new Set(sorted);
+    const oldToNew = new Map<number, number>();
+    let newIdx = 0;
+    for (let i = 0; i < this.bricks.length; i++) {
+      if (!deletedSet.has(i)) {
+        oldToNew.set(i, newIdx++);
+      }
+    }
     for (let i = sorted.length - 1; i >= 0; i--) {
       this.bricks.splice(sorted[i], 1);
     }
+    const remappedJoints: JointDef[] = [];
+    for (const j of this.joints) {
+      const na = oldToNew.get(j.brickA);
+      const nb = oldToNew.get(j.brickB);
+      if (na !== undefined && nb !== undefined) {
+        remappedJoints.push({ ...cloneJoint(j), brickA: na, brickB: nb });
+      }
+    }
+    this.joints = remappedJoints;
+    this.pushDelta({ kind: 'remove', entries, jointsBefore, jointsAfter: cloneJoints(this.joints) });
     this.selectedIndices.clear();
     this.markDirty();
   }
 
   /** Frames the selection (keeping the current view angle) and makes it the camera's orbit pivot. */
+  public selectBrickByIndex(idx: number, additive = false): void {
+    if (idx < 0 || idx >= this.bricks.length) return;
+    if (!additive) this.selectedIndices.clear();
+    this.selectedIndices.add(idx);
+    this.selectedIdx = idx;
+    this.onChange();
+  }
+
+  public rotateSelectedAxis(axis: 0 | 1 | 2, deg: number): void {
+    if (this.selectedIndices.size === 0 || !Number.isFinite(deg) || deg === 0) return;
+    const rad = (deg * Math.PI) / 180;
+    const half = rad * 0.5;
+    const sh = Math.sin(half);
+    const ch = Math.cos(half);
+    const dqX = axis === 0 ? sh : 0;
+    const dqY = axis === 1 ? sh : 0;
+    const dqZ = axis === 2 ? sh : 0;
+    const dqW = ch;
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      const b = this.bricks[idx];
+      if (!b) continue;
+      const before = { ...b, quat: b.quat ? ([...b.quat] as [number, number, number, number]) : undefined };
+      let qx = 0, qy = 0, qz = 0, qw = 1;
+      if (b.quat && b.quat.length === 4) {
+        [qx, qy, qz, qw] = b.quat;
+      } else if (b.rotY) {
+        const ry = (b.rotY * Math.PI) * 0.25;
+        qy = Math.sin(ry);
+        qw = Math.cos(ry);
+      }
+      // qNew = dq * q
+      let nx = dqW * qx + dqX * qw + dqY * qz - dqZ * qy;
+      let ny = dqW * qy - dqX * qz + dqY * qw + dqZ * qx;
+      let nz = dqW * qz + dqX * qy - dqY * qx + dqZ * qw;
+      let nw = dqW * qw - dqX * qx - dqY * qy - dqZ * qz;
+      const len = Math.hypot(nx, ny, nz, nw) || 1;
+      nx /= len; ny /= len; nz /= len; nw /= len;
+      b.quat = [Number(nx.toFixed(5)), Number(ny.toFixed(5)), Number(nz.toFixed(5)), Number(nw.toFixed(5))];
+      entries.push({ idx, before, after: { ...b, quat: [...b.quat] as [number, number, number, number] } });
+    }
+    if (entries.length > 0) {
+      this.commitModify(entries);
+    }
+  }
+
   public focusSelected(): void {
     const bb = this.selectionBounds();
     if (!bb) return;
@@ -1677,7 +2013,7 @@ export class RoadblocksStudioEngine {
   }
 
   private gizmoActive(): boolean {
-    return (this.tool === 'move' || this.tool === 'resize') && this.selectedIndices.size > 0;
+    return (this.tool === 'move' || this.tool === 'resize' || this.tool === 'rotate') && this.selectedIndices.size > 0;
   }
 
   /** Move: arrow segment [p0,p1]; Resize: handle center p0. */
@@ -1791,18 +2127,49 @@ export class RoadblocksStudioEngine {
           if (b) b[key] = clamp(b0[key] + delta, lo, hi);
         }
         info = 'Move ' + label + ' ' + (delta >= 0 ? '+' : '') + delta;
+      } else if (dr.mode === 'rotate') {
+        const deg = Math.round(((sNow - dr.startS) * 18) / 15) * 15;
+        const rad = (deg * Math.PI) / 180;
+        const half = rad * 0.5;
+        const sh = Math.sin(half);
+        const ch = Math.cos(half);
+        const dqX = axis === 0 ? sh : 0;
+        const dqY = axis === 1 ? sh : 0;
+        const dqZ = axis === 2 ? sh : 0;
+        const dqW = ch;
+        for (const [idx, b0] of dr.before) {
+          const b = this.bricks[idx];
+          if (!b) continue;
+          let qx = 0, qy = 0, qz = 0, qw = 1;
+          if (b0.quat && b0.quat.length === 4) {
+            [qx, qy, qz, qw] = b0.quat;
+          } else if (b0.rotY) {
+            const ry = (b0.rotY * Math.PI) * 0.25;
+            qy = Math.sin(ry);
+            qw = Math.cos(ry);
+          }
+          let nx = dqW * qx + dqX * qw + dqY * qz - dqZ * qy;
+          let ny = dqW * qy - dqX * qz + dqY * qw + dqZ * qx;
+          let nz = dqW * qz + dqX * qy - dqY * qx + dqZ * qw;
+          let nw = dqW * qw - dqX * qx - dqY * qy - dqZ * qz;
+          const len = Math.hypot(nx, ny, nz, nw) || 1;
+          b.quat = [Number((nx / len).toFixed(5)), Number((ny / len).toFixed(5)), Number((nz / len).toFixed(5)), Number((nw / len).toFixed(5))];
+        }
+        info = 'Rotate ' + label + ' ' + (deg >= 0 ? '+' : '') + deg + '°';
       } else {
         const raw = (sNow - dr.startS) * dr.handle.sign;
+        const lo = axis === 1 ? STUDIO_MIN_Y : STUDIO_MIN_XZ;
+        const hi = axis === 1 ? STUDIO_MAX_Y : STUDIO_MAX_XZ;
         let shown = 0;
         for (const [idx, b0] of dr.before) {
           const b = this.bricks[idx];
           if (!b) continue;
           const rotOdd = ((b0.rotY || 0) & 1) !== 0;
           const sKey = axis === 1 ? 'sy' : (axis === 0) !== rotOdd ? 'sx' : 'sz';
-          const size = Math.max(Math.min(this.snapGrid, 1), this.snap(b0[sKey] + raw));
+          const size = clamp(this.snap(b0[sKey] + raw), Math.min(this.snapGrid, 1), 1024);
           const grown = size - b0[sKey];
           b[sKey] = size;
-          b[key] = b0[key] + dr.handle.sign * grown * 0.5; // grow only the dragged face
+          b[key] = clamp(b0[key] + dr.handle.sign * grown * 0.5, lo, hi); // grow only the dragged face
           shown = size;
         }
         info = 'Resize ' + label + ' → ' + shown;
@@ -1865,6 +2232,17 @@ export class RoadblocksStudioEngine {
           this.batches.pushProp(PROP_SPHERE, geo.p0[0], geo.p0[1], geo.p0[2], 0, 0, 0, d, d, d, rgb[0], rgb[1], rgb[2], MAT_NEON);
           continue;
         }
+        if (this.tool === 'rotate') {
+          const d = (lit ? 0.68 : 0.56) * s;
+          this.batches.pushProp(PROP_SPHERE, geo.p0[0], geo.p0[1], geo.p0[2], 0, 0, 0, d, d, d, rgb[0], rgb[1], rgb[2], MAT_NEON);
+          if (sign === 1) {
+            const rad = Math.max(bb.h[0], bb.h[1], bb.h[2]) + 1.3 * s;
+            const ringRx = axis === 2 ? HP : 0;
+            const ringRz = axis === 0 ? HP : 0;
+            this.batches.pushProp(PROP_TORUS, bb.c[0], bb.c[1], bb.c[2], ringRx, 0, ringRz, rad, (lit ? 0.14 : 0.09) * s, rad, rgb[0], rgb[1], rgb[2], MAT_NEON);
+          }
+          continue;
+        }
         // orient the meshes' +Y along the arrow direction
         const rx = axis === 2 ? sign * HP : axis === 1 && sign < 0 ? Math.PI : 0;
         const rz = axis === 0 ? -sign * HP : 0;
@@ -1881,6 +2259,39 @@ export class RoadblocksStudioEngine {
       }
     }
   }
+  private drawJoints(): void {
+    for (let i = 0; i < this.joints.length; i++) {
+      const j = this.joints[i];
+      const a = this.bricks[j.brickA];
+      const b = this.bricks[j.brickB];
+      if (!a || !b) continue;
+      let r = 0.22, g = 0.58, bCol = 1.0; // weld = blue
+      if (j.type === 'hinge' || j.type === 'motor') {
+        r = 1.0; g = 0.56; bCol = 0.12; // hinge/motor = orange
+      } else if (j.type === 'spring') {
+        r = 0.18; g = 0.90; bCol = 0.36; // spring = green
+      } else if (j.type === 'rope') {
+        r = 1.0; g = 0.88; bCol = 0.18; // rope = yellow
+      }
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dz = b.z - a.z;
+      const len = Math.hypot(dx, dy, dz);
+      const mx = (a.x + b.x) * 0.5;
+      const my = (a.y + b.y) * 0.5;
+      const mz = (a.z + b.z) * 0.5;
+      if (len > 1e-4) {
+        const ux = dx / len;
+        const uy = dy / len;
+        const uz = dz / len;
+        const rx = -Math.asin(clamp(uy, -1, 1));
+        const ry = Math.atan2(ux, uz);
+        this.batches.pushBrick(true, mx, my, mz, rx, ry, 0, 0.14, 0.14, len, r, g, bCol, 1.0, MAT_NEON);
+      }
+      this.batches.pushProp(PROP_SPHERE, mx, my, mz, 0, 0, 0, 0.28, 0.28, 0.28, r, g, bCol, MAT_NEON);
+    }
+  }
+
 
   private placePartAt(x: number, y: number, z: number): void {
     const def = STUDIO_PARTS.find((p) => p.id === this.partKind) || STUDIO_PARTS[0];
@@ -1971,7 +2382,7 @@ export class RoadblocksStudioEngine {
     if (e.button !== 0) return;
     const ray = this.screenRay(e.clientX, e.clientY);
     const handle = this.pickHandle(ray);
-    if (handle && this.beginDrag(this.tool === 'resize' ? 'resize' : 'move', handle, ray)) return;
+    if (handle && this.beginDrag(this.tool === 'resize' ? 'resize' : this.tool === 'rotate' ? 'rotate' : 'move', handle, ray)) return;
     const hit = this.raycastBricks(ray);
     // grab an already-selected part and slide it across its ground plane
     if (hit && !e.shiftKey && (this.tool === 'select' || this.tool === 'move') && this.selectedIndices.has(hit.idx)) {
@@ -2062,6 +2473,7 @@ export class RoadblocksStudioEngine {
   };
 
   private onKeyDown = (e: KeyboardEvent) => {
+    if (!this.viewportActive) return;
     const tag = (e.target as HTMLElement | null)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') { e.preventDefault(); this.undo(); return; }
@@ -2150,6 +2562,7 @@ export class RoadblocksStudioEngine {
 
   private syncWorldFromBricks(): void {
     this.world.resetPools();
+    this.world.skyboxPreset = this.skybox;
     for (let i = 0; i < this.bricks.length; i++) {
       const b = this.bricks[i];
       const rgb = getBrickRGB(b.colorIdx);
@@ -2227,6 +2640,7 @@ export class RoadblocksStudioEngine {
         this.drawBoxEdges(hb, tint, 0.1, 0.08);
       }
       this.drawGizmo();
+      this.drawJoints();
 
       if (this.ghostPos && this.tool === 'place') {
         const def = STUDIO_PARTS.find((p) => p.id === this.partKind) || STUDIO_PARTS[0];
@@ -2285,7 +2699,10 @@ export class RoadblocksStudioEngine {
       mat4Ortho(this.lightProjMat, -90, 90, -90, 90, 5, 240, this.renderer.zeroToOneDepth);
       mat4Multiply(this.lightViewProjMat, this.lightProjMat, this.lightViewMat);
 
-      this.renderer.render(this.viewProjMat, this.invViewProjMat, this.lightViewProjMat, this.camX, this.camY, this.camZ, this.world.simTime, this.batches);
+      const skyMeta = SKYBOX_PRESETS[this.skybox] || SKYBOX_PRESETS.classic;
+      const atmo = ATMOSPHERE_PRESETS[skyMeta.atmosphere] || ATMOSPHERE_PRESETS.day;
+      this.world.skyboxPreset = skyMeta.name;
+      this.renderer.render(this.viewProjMat, this.invViewProjMat, this.lightViewProjMat, this.camX, this.camY, this.camZ, this.world.simTime, this.batches, atmo);
     }
 
     this.rafId = requestAnimationFrame(this.loop);

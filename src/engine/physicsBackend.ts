@@ -116,6 +116,8 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
   private readonly scratchVec2 = { x: 0, y: 0, z: 0 };
   private readonly scratchQuat = { x: 0, y: 0, z: 0, w: 1 };
   private readonly drivenSeats = new Int32Array(MAX_PLAYERS);
+  private readonly vehicleChassisSet = new Set<number>();
+  private readonly vehicleBfsQueue: number[] = [];
 
   public isReady(): boolean {
     return rapierReady && RAPIER !== null;
@@ -524,21 +526,31 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
         z: vz + qw * tz + (qx * ty - qy * tx),
       };
     };
-    // Default anchors sit at the midpoint between A and B rotated into each body's local frame
+    // Default anchors sit at the midpoint between A and B rotated into each body's local frame,
+    // except wheel hinges/motors on cylinder/sphere brickB which pivot at brickB's center so wheels spin in place.
+    const isRevolute = rec.type === 'hinge' || rec.type === 'motor';
+    const bShape = this.lastWorld ? this.lastWorld.bShape[rec.brickB] : 0;
+    const useWheelCenter = isRevolute && !rec.anchorA && !rec.anchorB && (bShape === SHAPE_CYLINDER || bShape === SHAPE_SPHERE);
+
     const midX = (tA.x + tB.x) * 0.5;
     const midY = (tA.y + tB.y) * 0.5;
     const midZ = (tA.z + tB.z) * 0.5;
-    const aA = rec.anchorA
-      ? { x: rec.anchorA[0], y: rec.anchorA[1], z: rec.anchorA[2] }
-      : rotByInvQuat(midX - tA.x, midY - tA.y, midZ - tA.z, rA);
-    const aB = rec.anchorB
-      ? { x: rec.anchorB[0], y: rec.anchorB[1], z: rec.anchorB[2] }
-      : rotByInvQuat(midX - tB.x, midY - tB.y, midZ - tB.z, rB);
+    const aA = useWheelCenter
+      ? rotByInvQuat(tB.x - tA.x, tB.y - tA.y, tB.z - tA.z, rA)
+      : rec.anchorA
+        ? { x: rec.anchorA[0], y: rec.anchorA[1], z: rec.anchorA[2] }
+        : rotByInvQuat(midX - tA.x, midY - tA.y, midZ - tA.z, rA);
+    const aB = useWheelCenter
+      ? { x: 0, y: 0, z: 0 }
+      : rec.anchorB
+        ? { x: rec.anchorB[0], y: rec.anchorB[1], z: rec.anchorB[2] }
+        : rotByInvQuat(midX - tB.x, midY - tB.y, midZ - tB.z, rB);
 
     let jData: RAPIER_NS.JointData;
-    if (rec.type === 'hinge') {
+    if (isRevolute) {
       const ax = rec.axis || [0, 1, 0];
-      jData = R.JointData.revolute(aA, aB, { x: ax[0], y: ax[1], z: ax[2] });
+      const axLen = Math.hypot(ax[0], ax[1], ax[2]) || 1;
+      jData = R.JointData.revolute(aA, aB, { x: ax[0] / axLen, y: ax[1] / axLen, z: ax[2] / axLen });
     } else if (rec.type === 'spring') {
       const rest = rec.restLength ?? Math.max(0.5, Math.hypot(tB.x - tA.x, tB.y - tA.y, tB.z - tA.z));
       jData = R.JointData.spring(rest, rec.stiffness ?? 60, rec.damping ?? 6, aA, aB);
@@ -546,17 +558,25 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       const maxLen = rec.restLength ?? Math.max(1.0, Math.hypot(tB.x - tA.x, tB.y - tA.y, tB.z - tA.z));
       jData = R.JointData.rope(maxLen, aA, aB);
     } else {
-      // Default: WeldConstraint (FixedJoint)
+      // Default: WeldConstraint (FixedJoint) preserving relative orientation: relFrameB = conj(rB) * rA
+      const bx = -rB.x, by = -rB.y, bz = -rB.z, bw = rB.w;
+      const ax = rA.x, ay = rA.y, az = rA.z, aw = rA.w;
+      const rx = bw * ax + bx * aw + by * az - bz * ay;
+      const ry = bw * ay - bx * az + by * aw + bz * ax;
+      const rz = bw * az + bx * ay - by * ax + bz * aw;
+      const rw = bw * aw - bx * ax - by * ay - bz * az;
+      const rLen = Math.hypot(rx, ry, rz, rw) || 1;
+      const relFrameB = { x: rx / rLen, y: ry / rLen, z: rz / rLen, w: rw / rLen };
       jData = R.JointData.fixed(
         aA, { x: 0, y: 0, z: 0, w: 1 },
-        aB, { x: 0, y: 0, z: 0, w: 1 }
+        aB, relFrameB
       );
     }
 
     const handle = rWorld.createImpulseJoint(jData, rbA, rbB, true);
     handle.setContactsEnabled(false);
-    if (rec.type === 'hinge' && typeof rec.motorSpeed === 'number' && Math.abs(rec.motorSpeed) > 0.001) {
-      (handle as RAPIER_NS.RevoluteImpulseJoint).configureMotorVelocity(rec.motorSpeed, 20.0);
+    if (isRevolute && typeof rec.motorSpeed === 'number' && Math.abs(rec.motorSpeed) > 0.001) {
+      (handle as RAPIER_NS.RevoluteImpulseJoint).configureMotorVelocity(rec.motorSpeed, rec.motorMaxTorque ?? 24.0);
     }
     this.jointEntries.push({ record: rec, handle });
   }
@@ -1080,37 +1100,16 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
             this.scratchVec.y = av.y * angDamp;
             this.scratchVec.z = av.z * angDamp;
             rb.setAngvel(this.scratchVec, true);
-          }
-        }
-      }
 
-      // Gentle player swimming buoyancy inside BF_WATER volumes
-      for (let p = 0; p < MAX_PLAYERS; p++) {
-        if (!world.pConnected[p] || !world.pAlive[p]) continue;
-        const px = world.pPosX[p];
-        const py = world.pPosY[p];
-        const pz = world.pPosZ[p];
-        if (px < wMinX || px > wMaxX || pz < wMinZ || pz > wMaxZ || py >= wMaxY || py + PLAYER_HEIGHT <= wMinY) {
-          continue;
-        }
-        for (let w = 0; w < this.waterBrickList.length; w++) {
-          const wb = this.waterBrickList[w];
-          if (!world.bActive[wb]) continue;
-          const whx = world.brickWorldHalfX(wb);
-          const why = world.bHalfY[wb];
-          const whz = world.brickWorldHalfZ(wb);
-          const wTop = world.bPosY[wb] + why;
-          const wBot = world.bPosY[wb] - why;
-          if (
-            Math.abs(px - world.bPosX[wb]) <= whx &&
-            Math.abs(pz - world.bPosZ[wb]) <= whz &&
-            py < wTop - 0.5 && py + PLAYER_HEIGHT > wBot
-          ) {
-            world.pVelY[p] += world.gravity * 1.18 * dt;
-            world.pVelY[p] *= Math.max(0.82, 1 - 3.0 * dt);
-            world.pVelX[p] *= Math.max(0.88, 1 - 1.5 * dt);
-            world.pVelZ[p] *= Math.max(0.88, 1 - 1.5 * dt);
-            break;
+            // Hydrostatic roll/pitch restoring torque so boats & rafts stabilize upright on water
+            const r = rb.rotation();
+            const upX = 2 * (r.x * r.y - r.w * r.z);
+            const upZ = 2 * (r.y * r.z + r.w * r.x);
+            const restore = mass * submerged * Math.max(1.5, (hx + hz) * 0.5) * 4.5 * dt;
+            this.scratchVec.x = -upZ * restore;
+            this.scratchVec.y = 0;
+            this.scratchVec.z = upX * restore;
+            rb.applyTorqueImpulse(this.scratchVec, true);
           }
         }
       }
@@ -1155,7 +1154,7 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       }
     }
 
-    // 3b. VehicleSeat driving: convert seated player WASD into chassis thrust, steering torque & hinge wheel motors (max 1 driver per seat)
+    // 3b. VehicleSeat driving: traverse weld graph via BFS from seatB to drive coupled hinge/motor wheels & steer chassis
     let drivenCount = 0;
     for (let p = 0; p < MAX_PLAYERS; p++) {
       if (!world.pConnected[p] || !world.pAlive[p]) continue;
@@ -1167,38 +1166,98 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       }
       if (alreadyDriven) continue;
       this.drivenSeats[drivenCount++] = seatB;
-      const rb = this.bodyByBrick.get(seatB);
-      if (!rb || !rb.isDynamic()) continue;
+
+      // BFS over active weld joints connected to seatB
+      const chassisSet = this.vehicleChassisSet;
+      const queue = this.vehicleBfsQueue;
+      chassisSet.clear();
+      queue.length = 0;
+      chassisSet.add(seatB);
+      queue.push(seatB);
+      let qHead = 0;
+      while (qHead < queue.length) {
+        const cur = queue[qHead++];
+        for (let j = 0; j < world.joints.length; j++) {
+          const jrec = world.joints[j];
+          if (jrec.broken || jrec.type !== 'weld') continue;
+          if (jrec.brickA === cur && !chassisSet.has(jrec.brickB)) {
+            chassisSet.add(jrec.brickB);
+            queue.push(jrec.brickB);
+          } else if (jrec.brickB === cur && !chassisSet.has(jrec.brickA)) {
+            chassisSet.add(jrec.brickA);
+            queue.push(jrec.brickA);
+          }
+        }
+      }
+
+      let totalMass = 0;
+      let chassisRb: RAPIER_NS.RigidBody | null = null;
+      let heaviestMass = -1;
+      for (let q = 0; q < queue.length; q++) {
+        const cbIdx = queue[q];
+        const crb = this.bodyByBrick.get(cbIdx);
+        if (crb && crb.isDynamic()) {
+          const m = Math.max(0.1, crb.mass());
+          totalMass += m;
+          if (m > heaviestMass) {
+            heaviestMass = m;
+            chassisRb = crb;
+          }
+        }
+      }
+      if (!chassisRb || totalMass <= 0) continue;
 
       const throttle = -world.inMoveZ[p]; // W = forward (+1), S = reverse (-1)
       const steer = -world.inMoveX[p];    // A = left (+1), D = right (-1)
-      if (Math.abs(throttle) > 0.05 || Math.abs(steer) > 0.05) {
-        rb.wakeUp();
+      const hasInput = Math.abs(throttle) > 0.05 || Math.abs(steer) > 0.05;
+
+      // Drive all hinge/motor joints coupled to any brick in the welded chassis
+      let hasDriveMotor = false;
+      for (let j = 0; j < this.jointEntries.length; j++) {
+        const je = this.jointEntries[j];
+        const rec = je.record;
+        if (rec.broken || (rec.type !== 'hinge' && rec.type !== 'motor')) continue;
+        if (!chassisSet.has(rec.brickA) && !chassisSet.has(rec.brickB)) continue;
+        if (hasInput) {
+          this.bodyByBrick.get(rec.brickA)?.wakeUp();
+          this.bodyByBrick.get(rec.brickB)?.wakeUp();
+        }
+        if (rec.driveRole !== 'steer') {
+          const dir = rec.invertDrive ? -1 : 1;
+          const maxSpeed = (typeof rec.motorSpeed === 'number' && Math.abs(rec.motorSpeed) > 0.001)
+            ? Math.abs(rec.motorSpeed)
+            : 18.0;
+          const maxTorque = rec.motorMaxTorque ?? 24.0;
+          (je.handle as RAPIER_NS.RevoluteImpulseJoint).configureMotorVelocity(throttle * maxSpeed * dir, maxTorque);
+          hasDriveMotor = true;
+        }
+      }
+
+      if (hasInput) {
+        for (let q = 0; q < queue.length; q++) {
+          this.bodyByBrick.get(queue[q])?.wakeUp();
+        }
         const qo = seatB * 4;
         const qx = world.bQuat[qo];
         const qy = world.bQuat[qo + 1];
         const qz = world.bQuat[qo + 2];
-        const qw = world.bQuat[qo + 3];
-        // Forward axis (0, 0, -1) rotated by chassis quaternion
+        const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
+        // Forward axis (0, 0, -1) rotated by seat quaternion
         const fx = -2 * (qx * qz + qw * qy);
         const fz = -(1 - 2 * (qx * qx + qy * qy));
-        const mass = Math.max(1, rb.mass());
-        const driveImp = throttle * mass * 26.0 * dt;
-        this.scratchVec.x = fx * driveImp;
-        this.scratchVec.y = 0;
-        this.scratchVec.z = fz * driveImp;
-        rb.applyImpulse(this.scratchVec, true);
-        this.scratchVec.x = 0;
-        this.scratchVec.y = steer * mass * 9.0 * dt;
-        this.scratchVec.z = 0;
-        rb.applyTorqueImpulse(this.scratchVec, true);
-      }
-
-      // Drive any hinge wheel motors attached to this VehicleSeat chassis
-      for (let j = 0; j < this.jointEntries.length; j++) {
-        const je = this.jointEntries[j];
-        if (je.record.type === 'hinge' && (je.record.brickA === seatB || je.record.brickB === seatB)) {
-          (je.handle as RAPIER_NS.RevoluteImpulseJoint).configureMotorVelocity(throttle * 18.0, 24.0);
+        const mass = Math.max(1, totalMass);
+        if (!hasDriveMotor) {
+          const driveImp = throttle * mass * 26.0 * dt;
+          this.scratchVec.x = fx * driveImp;
+          this.scratchVec.y = 0;
+          this.scratchVec.z = fz * driveImp;
+          chassisRb.applyImpulse(this.scratchVec, true);
+        }
+        if (Math.abs(steer) > 0.05) {
+          this.scratchVec.x = 0;
+          this.scratchVec.y = steer * mass * 12.0 * dt;
+          this.scratchVec.z = 0;
+          chassisRb.applyTorqueImpulse(this.scratchVec, true);
         }
       }
     }
@@ -1209,7 +1268,7 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
     if (!anyAwake) {
       for (let j = 0; j < this.jointEntries.length; j++) {
         const rec = this.jointEntries[j].record;
-        if (!rec.broken && rec.type === 'hinge' && typeof rec.motorSpeed === 'number' && Math.abs(rec.motorSpeed) > 0.001) {
+        if (!rec.broken && (rec.type === 'hinge' || rec.type === 'motor') && typeof rec.motorSpeed === 'number' && Math.abs(rec.motorSpeed) > 0.001) {
           anyAwake = true;
           break;
         }

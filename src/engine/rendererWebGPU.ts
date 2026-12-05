@@ -59,7 +59,8 @@ export interface IRenderer {
     camX: number, camY: number, camZ: number,
     simTime: number,
     batches: RenderBatches,
-    atmosphere?: Readonly<AtmosphereState>
+    atmosphere?: Readonly<AtmosphereState>,
+    lightViewProjFar?: Float32Array
   ): void;
   getStats(): RendererStats;
   dispose(): void;
@@ -85,6 +86,7 @@ struct FrameUniforms {
   pointLightInfo: vec4<f32>, // x = count (0..16)
   pointLightPos: array<vec4<f32>, 16>, // xyz = pos, w = radius
   pointLightCol: array<vec4<f32>, 16>, // rgb = color, w = intensity
+  lightViewProjFar: mat4x4<f32>,
 };
 
 struct InstanceData {
@@ -117,6 +119,14 @@ fn vs_shadow(in: VSIn) -> @builtin(position) vec4<f32> {
   let wp = model * vec4<f32>(in.pos, 1.0);
   return frame.lightViewProj * wp;
 }
+
+@vertex
+fn vs_shadow_far(in: VSIn) -> @builtin(position) vec4<f32> {
+  let inst = instances[in.instIdx];
+  let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
+  let wp = model * vec4<f32>(in.pos, 1.0);
+  return frame.lightViewProjFar * wp;
+}
 `;
 
 export const WGSL_MAIN = /* wgsl */ `
@@ -145,6 +155,7 @@ struct VSOut {
   @location(6) lightPos: vec4<f32>,
   @location(7) tanX: vec3<f32>,
   @location(8) tanZ: vec3<f32>,
+  @location(9) lightPosFar: vec4<f32>,
 };
 
 @vertex
@@ -171,7 +182,8 @@ fn vs_main(in: VSIn) -> VSOut {
   out.color = inst.color;
   out.params = inst.params;
   // Normal offset bias avoids shadow acne on plastic studs/faces
-  out.lightPos = frame.lightViewProj * vec4<f32>(wp.xyz + wn * 0.18, 1.0);
+  out.lightPos = frame.lightViewProj * vec4<f32>(wp.xyz + wn * 0.14, 1.0);
+  out.lightPosFar = frame.lightViewProjFar * vec4<f32>(wp.xyz + wn * 0.28, 1.0);
   out.tanX = rx;
   out.tanZ = rz;
   return out;
@@ -1094,25 +1106,47 @@ fn evalTShirt(lp: vec3<f32>, ln: vec3<f32>, baseCol: vec3<f32>, tid: i32) -> vec
   return baseCol;
 }
 
-fn sampleShadowPCF(lp: vec4<f32>, texel: f32) -> f32 {
-  let proj = lp.xyz / lp.w;
-  let uv = vec2<f32>(proj.x * 0.5 + 0.5, 0.5 - proj.y * 0.5);
-  let inBounds = uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && proj.z >= 0.0 && proj.z <= 1.0;
-  if (!inBounds) {
-    return 1.0;
-  }
-  let depth = clamp(proj.z - 0.0012, 0.0, 1.0);
+fn sampleShadowTile(uv: vec2<f32>, pz: f32, tileMin: vec2<f32>, tileScale: vec2<f32>, texel: f32, bias: f32) -> f32 {
+  let depth = clamp(pz - bias, 0.0, 1.0);
+  let baseUv = tileMin + uv * tileScale;
+  let uvLo = tileMin + vec2<f32>(texel, texel);
+  let uvHi = tileMin + tileScale - vec2<f32>(texel, texel);
   var sum = 0.0;
   for (var dy: i32 = -1; dy <= 1; dy++) {
     for (var dx: i32 = -1; dx <= 1; dx++) {
       let off = vec2<f32>(f32(dx), f32(dy)) * texel;
-      sum += textureSampleCompareLevel(shadowTex, shadowSamp, clamp(uv + off, vec2<f32>(0.0), vec2<f32>(1.0)), depth);
+      sum += textureSampleCompareLevel(shadowTex, shadowSamp, clamp(baseUv + off, uvLo, uvHi), depth);
     }
   }
   let pcfVis = sum / 9.0;
   let edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5));
   let fade = smoothstep(0.44, 0.50, edge);
   return mix(pcfVis, 1.0, fade);
+}
+
+fn sampleShadowCSM(lpNear: vec4<f32>, lpFar: vec4<f32>, texel: f32, dist: f32) -> f32 {
+  if (frame.pointLightInfo.y > 0.5) {
+    let p0 = lpNear.xyz / lpNear.w;
+    let uv0 = vec2<f32>(p0.x * 0.5 + 0.5, 0.5 - p0.y * 0.5);
+    if (uv0.x > 0.02 && uv0.x < 0.98 && uv0.y > 0.02 && uv0.y < 0.98 && p0.z >= 0.0 && p0.z <= 1.0) {
+      return sampleShadowTile(uv0, p0.z, vec2<f32>(0.0, 0.0), vec2<f32>(0.5, 0.5), texel, 0.0010);
+    }
+    if (dist <= 170.0) {
+      let p1 = lpFar.xyz / lpFar.w;
+      let uv1 = vec2<f32>(p1.x * 0.5 + 0.5, 0.5 - p1.y * 0.5);
+      if (uv1.x >= 0.0 && uv1.x <= 1.0 && uv1.y >= 0.0 && uv1.y <= 1.0 && p1.z >= 0.0 && p1.z <= 1.0) {
+        return sampleShadowTile(uv1, p1.z, vec2<f32>(0.5, 0.0), vec2<f32>(0.5, 0.5), texel, 0.0022);
+      }
+    }
+    return 1.0;
+  }
+  if (dist > 95.0) { return 1.0; }
+  let proj = lpNear.xyz / lpNear.w;
+  let uv = vec2<f32>(proj.x * 0.5 + 0.5, 0.5 - proj.y * 0.5);
+  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
+    return 1.0;
+  }
+  return sampleShadowTile(uv, proj.z, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), texel, 0.0012);
 }
 
 @fragment
@@ -1239,31 +1273,57 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
       let decal = clamp(ring + rays * 0.85 + center, 0.0, 1.0);
       baseCol = mix(baseCol, vec3<f32>(0.98, 0.99, 1.0), decal * 0.88);
     }
+  } else if (matType == 11) {
+    // Animated Water (MAT_WATER): dual-layer ripples, caustics & edge foam
+    let wt = frame.camPos.w;
+    let wp = in.worldPos.xz;
+    let w1 = sin(wp.x * 0.55 + wt * 2.1 + cos(wp.y * 0.42 - wt * 1.3));
+    let w2 = cos(wp.y * 0.65 - wt * 1.7 + sin(wp.x * 0.38 + wt * 1.1));
+    if (in.localNorm.y > 0.7) {
+      N = normalize(N + vec3<f32>(w1 * 0.09, 0.0, w2 * 0.09));
+      let caustic = smoothstep(0.35, 0.95, (w1 + w2) * 0.5 + 0.5);
+      baseCol = mix(baseCol * 0.88, baseCol + vec3<f32>(0.14, 0.22, 0.26), caustic * 0.38);
+      let ex = (0.5 - abs(in.localPos.x)) * in.params.y;
+      let ez = (0.5 - abs(in.localPos.z)) * in.params.w;
+      let foam = 1.0 - smoothstep(0.05, 0.42, min(ex, ez));
+      baseCol = mix(baseCol, vec3<f32>(0.88, 0.96, 1.0), foam * 0.55);
+    }
+    specPower = 96.0;
+    specStrength = 0.85;
   }
 
-  // Sun & Hemisphere Classic Daytime Lighting (punchy vibrant plastic contrast!)
+  let dist = length(frame.camPos.xyz - in.worldPos);
   let L = normalize(frame.sunDir.xyz);
   let V = normalize(frame.camPos.xyz - in.worldPos);
   let H = normalize(L + V);
   let ndotl = max(dot(N, L), 0.0);
   var shadow = 1.0;
-  if (matType != 2 && ndotl > 0.0) {
-    shadow = sampleShadowPCF(in.lightPos, frame.sunDir.w);
+  // Distance LOD: skip 9-tap PCF beyond shadow frustum (95 studs)
+  if (matType != 2 && ndotl > 0.0 && dist <= 170.0) {
+    shadow = sampleShadowCSM(in.lightPos, in.lightPosFar, frame.sunDir.w, dist);
   }
 
-  // Dynamic hemisphere ambient + directional sun key + lightning flash boost
+  // Atmosphere-coupled hemisphere ambient + warm ground bounce + directional sun key
   let hemi = N.y * 0.5 + 0.5;
   let ambTint = frame.skyZenith.w;
   let flash = frame.fogColor.w;
-  let ambient = mix(vec3<f32>(0.18, 0.22, 0.30), vec3<f32>(0.34, 0.43, 0.56), hemi) * ambTint + vec3<f32>(flash * 0.45);
+  let skyAmb = mix(frame.skyHorizon.xyz, frame.skyZenith.xyz, 0.45) * 0.58 + vec3<f32>(0.10, 0.12, 0.16);
+  let gndAmb = mix(frame.skyHorizon.xyz * 0.34, vec3<f32>(0.22, 0.20, 0.18), 0.50);
+  let ambient = mix(gndAmb, skyAmb, hemi) * ambTint + vec3<f32>(flash * 0.45);
   let sunCol = frame.sunColor.xyz;
   let spec = pow(max(dot(N, H), 0.0), specPower) * specStrength * shadow * step(0.01, ndotl);
+  let fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
 
   var lit = baseCol * (ambient + sunCol * ndotl * shadow * 0.88) + sunCol * spec;
+  if (matType == 11) {
+    lit = mix(lit, frame.skyHorizon.xyz * 0.95 + sunCol * 0.15, fresnel * 0.52);
+  } else if (matType != 2) {
+    lit = lit + frame.skyHorizon.xyz * fresnel * 0.09 * ambTint;
+  }
 
-  // Dynamic MAT_NEON point lights (up to 16 nearest emissive bricks)
+  // Distance LOD: skip point light loop beyond 220 studs
   let plCount = i32(frame.pointLightInfo.x + 0.5);
-  if (matType != 2 && plCount > 0) {
+  if (matType != 2 && plCount > 0 && dist < 220.0) {
     for (var pi: i32 = 0; pi < 16; pi = pi + 1) {
       if (pi >= plCount) { break; }
       let plP = frame.pointLightPos[pi];
@@ -1284,19 +1344,23 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
 
   lit = mix(lit, baseCol * 1.15, emissive);
 
-  // Dynamic atmospheric distance fog (clear day -> dense blizzard/storm/sandstorm)
-  let dist = length(frame.camPos.xyz - in.worldPos);
+  // Aerial perspective fog with solar in-scattering & far horizon blend (up to 2400 studs)
   let fogDens = frame.skyHorizon.w;
-  let fogStart = mix(155.0, 28.0, fogDens);
-  let fogRange = mix(280.0, 95.0, fogDens);
-  let fogMax = mix(0.65, 0.90, fogDens);
-  let fogAmt = clamp((dist - fogStart) / fogRange, 0.0, fogMax);
-  let fogCol = clamp(frame.fogColor.xyz + vec3<f32>(flash * 0.35), vec3<f32>(0.0), vec3<f32>(1.0));
+  let fogStart = mix(185.0, 28.0, fogDens);
+  let fogRange = mix(620.0, 105.0, fogDens);
+  let fogMax = mix(0.68, 0.92, fogDens);
+  var fogAmt = clamp((dist - fogStart) / fogRange, 0.0, fogMax);
+  let farFade = smoothstep(950.0, 2250.0, dist) * 0.96;
+  fogAmt = max(fogAmt, farFade);
+  let sunScatter = pow(max(dot(-V, L), 0.0), 6.0) * (1.0 - fogDens * 0.65) * 0.22;
+  let fogCol = clamp(frame.fogColor.xyz + sunCol * sunScatter + vec3<f32>(flash * 0.35), vec3<f32>(0.0), vec3<f32>(1.0));
   lit = mix(lit, fogCol, fogAmt);
 
-  // Crisp BrickColor response without washing out primary BrickColors
-  let finalRgb = clamp(pow(clamp(lit, vec3<f32>(0.0), vec3<f32>(1.35)), vec3<f32>(0.96)), vec3<f32>(0.0), vec3<f32>(1.0));
-  return vec4<f32>(finalRgb, in.color.a);
+  // Smooth ACES filmic tone mapping preserving vibrant classic BrickColors
+  let x = max(lit, vec3<f32>(0.0)) * 1.06;
+  let finalRgb = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+  let outAlpha = select(in.color.a, clamp(in.color.a + fresnel * 0.26, 0.35, 0.94), matType == 11);
+  return vec4<f32>(finalRgb, outAlpha);
 }
 `;
 
@@ -1365,24 +1429,62 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
   let below = mix(horizon, zenith * 0.75, 0.35);
   var sky = select(mix(horizon, zenith, pow(max(h, 0.0001), 0.58)), mix(horizon, below, clamp(-h * 4.0, 0.0, 1.0)), h < 0.0);
 
+  let skyMode = i32(frame.sunColor.w + 0.5);
+  let t = frame.camPos.w * 0.015;
+
+  // Starfield for night_stars (2), space_nebula (3), aurora (7)
+  if (skyMode == 2 || skyMode == 3 || skyMode == 7) {
+    if (dir.y > -0.05) {
+      let suv = dir.xz / (abs(dir.y) + 0.35) * select(48.0, 65.0, skyMode == 3);
+      let sid = floor(suv);
+      let rnd = hash2(sid);
+      let thresh = select(0.978, 0.965, skyMode == 3);
+      if (rnd > thresh) {
+        let sf = fract(suv) - vec2<f32>(0.5, 0.5);
+        let tw = 0.65 + 0.35 * sin(frame.camPos.w * 2.5 + rnd * 90.0);
+        let star = smoothstep(0.28, 0.04, length(sf)) * tw * smoothstep(-0.02, 0.16, dir.y);
+        sky += vec3<f32>(0.88, 0.93, 1.0) * star * 1.15;
+      }
+    }
+  }
+  // Cosmic nebula ribbons for space_nebula (3)
+  if (skyMode == 3 && dir.y > -0.1) {
+    let nuv = dir.xz / (abs(dir.y) + 0.45) * 1.8 + vec2<f32>(t * 0.2, -t * 0.15);
+    let n1 = fbm(nuv);
+    let n2 = fbm(nuv * 1.7 + vec2<f32>(4.2, 8.1));
+    let neb = mix(vec3<f32>(0.28, 0.10, 0.52), vec3<f32>(0.08, 0.45, 0.62), n2);
+    sky += neb * smoothstep(0.45, 0.80, n1) * 0.55 * smoothstep(-0.08, 0.25, dir.y);
+  }
+  // Aurora borealis curtains for aurora (7)
+  if (skyMode == 7 && dir.y > 0.04) {
+    let auv = dir.xz / (dir.y + 0.28);
+    let wave = sin(auv.x * 2.4 + frame.camPos.w * 0.55) * 0.45 + cos(auv.y * 1.9 - frame.camPos.w * 0.4) * 0.35;
+    let band = exp(-abs(auv.y + wave - 0.4) * 3.2) * fbm(auv * 2.2 + vec2<f32>(t * 2.0, 0.0));
+    let aurCol = mix(vec3<f32>(0.10, 0.92, 0.55), vec3<f32>(0.24, 0.58, 0.98), clamp(dir.y * 1.8, 0.0, 1.0));
+    sky += aurCol * band * 0.95 * smoothstep(0.04, 0.22, dir.y);
+  }
   // Procedural drifting clouds tinted by atmosphere
-  if (dir.y > 0.03) {
-    let t = frame.camPos.w * 0.015;
+  if (skyMode != 3 && dir.y > 0.03) {
     let cloudUV = dir.xz / (dir.y + 0.18) * 1.45 + vec2<f32>(t, t * 0.4);
     let c = fbm(cloudUV);
-    let cloudMask = smoothstep(0.50, 0.74, c) * smoothstep(0.03, 0.22, dir.y);
+    let cLo = select(0.50, 0.34, skyMode == 4);
+    let cHi = select(0.74, 0.66, skyMode == 4);
+    let cOp = select(select(0.90, 0.96, skyMode == 4), 0.35, skyMode == 2 || skyMode == 7);
+    let cloudMask = smoothstep(cLo, cHi, c) * smoothstep(0.03, 0.22, dir.y);
     let cloudLo = mix(horizon * 0.85, vec3<f32>(0.85, 0.91, 0.98), 0.35 * frame.skyZenith.w);
     let cloudHi = mix(horizon * 1.05, vec3<f32>(1.0, 1.0, 0.98), 0.55 * frame.skyZenith.w);
-    let cloudShade = mix(cloudLo, cloudHi, smoothstep(0.54, 0.78, c));
-    sky = mix(sky, cloudShade, cloudMask * 0.90);
+    let cloudShade = mix(cloudLo, cloudHi, smoothstep(cLo + 0.04, cHi + 0.04, c));
+    sky = mix(sky, cloudShade, cloudMask * cOp);
   }
 
   // Sun Disc & Halo + Lightning Flash Boost
   let sunD = normalize(frame.sunDir.xyz);
   let sdot = max(dot(dir, sunD), 0.0);
   let sunVis = clamp(frame.skyZenith.w * (1.0 - frame.skyHorizon.w * 0.6), 0.15, 1.0);
-  sky += frame.sunColor.xyz * pow(sdot, 22.0) * 0.26 * sunVis;
-  sky += mix(frame.sunColor.xyz, vec3<f32>(1.0), 0.5) * smoothstep(0.9972, 0.9990, sdot) * 1.1 * sunVis;
+  let haloPow = select(22.0, 12.0, skyMode == 1 || skyMode == 6);
+  let discEdge = select(0.9972, 0.9955, skyMode == 1 || skyMode == 6);
+  sky += frame.sunColor.xyz * pow(sdot, haloPow) * 0.28 * sunVis;
+  sky += mix(frame.sunColor.xyz, vec3<f32>(1.0), 0.5) * smoothstep(discEdge, discEdge + 0.0018, sdot) * 1.15 * sunVis;
   sky += vec3<f32>(frame.fogColor.w * 0.45);
 
   return vec4<f32>(clamp(sky, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
@@ -1420,7 +1522,7 @@ export class WebGPURenderer implements IRenderer {
   private shadowSamp: GPUSampler;
 
   private frameUniformBuf: GPUBuffer;
-  private readonly frameUniformData = new Float32Array(204); // 3 mat4 (48) + 7 vec4 (28) + 32 vec4 pointLights (128) = 204 floats (816 bytes)
+  private readonly frameUniformData = new Float32Array(220); // 3 mat4 (48) + 7 vec4 (28) + 32 vec4 pointLights (128) + 1 mat4 lightViewProjFar (16) = 220 floats (880 bytes)
 
   private instBrickOpaqueBuf: GPUBuffer;
   private instBrickTranspBuf: GPUBuffer;
@@ -1442,6 +1544,7 @@ export class WebGPURenderer implements IRenderer {
   private meshSphere: GPUMeshBuf;
 
   private shadowPipe: GPURenderPipeline;
+  private shadowPipeFar: GPURenderPipeline;
   private opaquePipe: GPURenderPipeline;
   private transpPipe: GPURenderPipeline;
   private skyPipe: GPURenderPipeline;
@@ -1480,6 +1583,11 @@ export class WebGPURenderer implements IRenderer {
   private lastDrawCalls = 0;
   private lastInstances = 0;
   private lastBatches: RenderBatches | null = null;
+  private lastShadowLvp = new Float32Array(16);
+  private lastShadowBrickVer = -1;
+  private lastShadowWedgeVer = -1;
+  private shadowValid = false;
+  private lastShadowDynCount = -1;
   private lastStaticBrickVer = -1;
   private lastStaticWedgeVer = -1;
   private uploadedSpheresStaticVersion = -1;
@@ -1503,6 +1611,7 @@ export class WebGPURenderer implements IRenderer {
     shadowRes: number,
     maxTexDim: number,
     shadowPipe: GPURenderPipeline,
+    shadowPipeFar: GPURenderPipeline,
     opaquePipe: GPURenderPipeline,
     transpPipe: GPURenderPipeline,
     skyPipe: GPURenderPipeline,
@@ -1517,6 +1626,7 @@ export class WebGPURenderer implements IRenderer {
     this.shadowRes = shadowRes;
     this.maxTexDim = maxTexDim;
     this.shadowPipe = shadowPipe;
+    this.shadowPipeFar = shadowPipeFar;
     this.opaquePipe = opaquePipe;
     this.transpPipe = transpPipe;
     this.skyPipe = skyPipe;
@@ -1720,6 +1830,7 @@ export class WebGPURenderer implements IRenderer {
     sampleCount: number
   ): Promise<{
     shadowPipe: GPURenderPipeline;
+    shadowPipeFar: GPURenderPipeline;
     opaquePipe: GPURenderPipeline;
     transpPipe: GPURenderPipeline;
     skyPipe: GPURenderPipeline;
@@ -1786,7 +1897,24 @@ export class WebGPURenderer implements IRenderer {
       console.warn(`[Roadblocks WebGPU] Pipeline validation failed (${sampleCount}x MSAA):`, err.message);
       return null;
     }
-    return { shadowPipe, opaquePipe, transpPipe, skyPipe };
+    const shadowPipeFar = device.createRenderPipeline({
+      layout: typeof device.createPipelineLayout === 'function' ? device.createPipelineLayout({ bindGroupLayouts: [shadowPipe.getBindGroupLayout(0)] }) : 'auto',
+      vertex: {
+        module: shadowMod,
+        entryPoint: 'vs_shadow_far',
+        buffers: [{
+          arrayStride: 32,
+          attributes: [
+            { shaderLocation: 0, offset: 0, format: 'float32x3' },
+            { shaderLocation: 1, offset: 12, format: 'float32x3' },
+            { shaderLocation: 2, offset: 24, format: 'float32x2' },
+          ],
+        }],
+      },
+      primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
+      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
+    });
+    return { shadowPipe, shadowPipeFar, opaquePipe, transpPipe, skyPipe };
   }
 
   public static async create(
@@ -1871,7 +1999,7 @@ export class WebGPURenderer implements IRenderer {
 
       const r = new WebGPURenderer(
         device, ctx, format, hasTimestamps, isFallback, sampleCount, shadowRes, maxTexDim,
-        pipes.shadowPipe, pipes.opaquePipe, pipes.transpPipe, pipes.skyPipe,
+        pipes.shadowPipe, pipes.shadowPipeFar, pipes.opaquePipe, pipes.transpPipe, pipes.skyPipe,
         onDeviceLost
       );
       r.resize(canvas.width || 1280, canvas.height || 720);
@@ -1941,7 +2069,8 @@ export class WebGPURenderer implements IRenderer {
     camX: number, camY: number, camZ: number,
     simTime: number,
     batches: RenderBatches,
-    atmosphere: Readonly<AtmosphereState> = DEFAULT_ATMOSPHERE
+    atmosphere: Readonly<AtmosphereState> = DEFAULT_ATMOSPHERE,
+    lightViewProjFar?: Float32Array
   ): void {
     if (this.lost) return;
     // Acquire swapchain texture first and guarantee MSAA/depth attachments match its exact dimensions!
@@ -1967,10 +2096,11 @@ export class WebGPURenderer implements IRenderer {
     u[56] = atmosphere.skyZenith[0]; u[57] = atmosphere.skyZenith[1]; u[58] = atmosphere.skyZenith[2]; u[59] = atmosphere.ambientTint;
     u[60] = atmosphere.skyHorizon[0]; u[61] = atmosphere.skyHorizon[1]; u[62] = atmosphere.skyHorizon[2]; u[63] = atmosphere.fogDensity;
     u[64] = atmosphere.fogColor[0]; u[65] = atmosphere.fogColor[1]; u[66] = atmosphere.fogColor[2]; u[67] = atmosphere.flashBoost;
-    u[68] = atmosphere.sunColor[0]; u[69] = atmosphere.sunColor[1]; u[70] = atmosphere.sunColor[2]; u[71] = 1.0;
-    u[72] = batches.pointLightCount; u[73] = 0; u[74] = 0; u[75] = 0;
+    u[68] = atmosphere.sunColor[0]; u[69] = atmosphere.sunColor[1]; u[70] = atmosphere.sunColor[2]; u[71] = batches.skyboxId;
+    u[72] = batches.pointLightCount; u[73] = lightViewProjFar ? 1.0 : 0.0; u[74] = 0; u[75] = 0;
     u.set(batches.pointLightPos, 76);
     u.set(batches.pointLightCol, 140);
+    u.set(lightViewProjFar ?? lightViewProj, 204);
     this.device.queue.writeBuffer(this.frameUniformBuf, 0, u.buffer, u.byteOffset, u.byteLength);
 
     // Upload only active instance ranges (ZERO .subarray() allocations via 5-arg writeBuffer!)
@@ -2127,49 +2257,84 @@ export class WebGPURenderer implements IRenderer {
     const enc = this.device.createCommandEncoder();
     let draws = 0;
 
-    // 1. Directional Sun Shadow Pass (bricks, wedges, R6 heads, spheres, props)
-    const sp = enc.beginRenderPass(this.shadowPassDesc) as GPURenderPassEncoderExt;
-    sp.setPipeline(this.shadowPipe);
-    const shadowBrickCount = batches.brickOpaqueCount - batches.staticBrickShadowStart;
-    if (shadowBrickCount > 0) {
-      sp.setBindGroup(0, this.shadowBG_Brick);
-      sp.setVertexBuffer(0, this.meshBrick.vb);
-      sp.setIndexBuffer(this.meshBrick.ib, 'uint16');
-      sp.drawIndexed(this.meshBrick.indexCount, shadowBrickCount, 0, 0, batches.staticBrickShadowStart);
-      draws++;
-    }
-    const shadowWedgeCount = batches.wedgeOpaqueCount - batches.staticWedgeShadowStart;
-    if (shadowWedgeCount > 0) {
-      sp.setBindGroup(0, this.shadowBG_Wedge);
-      sp.setVertexBuffer(0, this.meshWedge.vb);
-      sp.setIndexBuffer(this.meshWedge.ib, 'uint16');
-      sp.drawIndexed(this.meshWedge.indexCount, shadowWedgeCount, 0, 0, batches.staticWedgeShadowStart);
-      draws++;
-    }
-    if (batches.headCount > 0) {
-      sp.setBindGroup(0, this.shadowBG_Head);
-      sp.setVertexBuffer(0, this.meshHead.vb);
-      sp.setIndexBuffer(this.meshHead.ib, 'uint16');
-      sp.drawIndexed(this.meshHead.indexCount, batches.headCount);
-      draws++;
-    }
-    if (batches.sphereCount > 0) {
-      sp.setBindGroup(0, this.shadowBG_Sphere);
-      sp.setVertexBuffer(0, this.meshSphere.vb);
-      sp.setIndexBuffer(this.meshSphere.ib, 'uint16');
-      sp.drawIndexed(this.meshSphere.indexCount, batches.sphereCount);
-      draws++;
-    }
+    // 1. Directional Sun Shadow Pass (with static dirty skip when scene/sun is idle)
+    let currDynCount = batches.headCount + batches.sphereCount +
+      (batches.brickOpaqueCount - batches.staticBrickOpaqueCount) +
+      (batches.wedgeOpaqueCount - batches.staticWedgeOpaqueCount);
     for (let k = 0; k < this.meshProps.length; k++) {
-      const n = batches.propCount[k];
-      if (n <= 0) continue;
-      sp.setBindGroup(0, this.shadowBG_Props[k]);
-      sp.setVertexBuffer(0, this.meshProps[k].vb);
-      sp.setIndexBuffer(this.meshProps[k].ib, 'uint16');
-      sp.drawIndexed(this.meshProps[k].indexCount, n);
-      draws++;
+      currDynCount += Math.max(0, batches.propCount[k] - batches.propsStaticCount[k]);
+    }
+    let shadowDirty = !this.shadowValid || !sameBatches ||
+      currDynCount > 0 || currDynCount !== this.lastShadowDynCount ||
+      batches.staticBrickOpaqueVersion !== this.lastShadowBrickVer ||
+      batches.staticWedgeOpaqueVersion !== this.lastShadowWedgeVer;
+    if (!shadowDirty) {
+      for (let i = 0; i < 16; i++) {
+        if (Math.abs(lightViewProj[i] - this.lastShadowLvp[i]) > 1e-5) { shadowDirty = true; break; }
+      }
+    }
+    if (shadowDirty) {
+      this.lastShadowLvp.set(lightViewProj);
+      this.lastShadowBrickVer = batches.staticBrickOpaqueVersion;
+      this.lastShadowWedgeVer = batches.staticWedgeOpaqueVersion;
+      this.lastShadowDynCount = currDynCount;
+      this.shadowValid = true;
+    const sp = enc.beginRenderPass(this.shadowPassDesc) as GPURenderPassEncoderExt;
+    const drawGpuShadowCasters = () => {
+      const shadowBrickCount = batches.brickOpaqueCount - batches.staticBrickShadowStart;
+      if (shadowBrickCount > 0) {
+        sp.setBindGroup(0, this.shadowBG_Brick);
+        sp.setVertexBuffer(0, this.meshBrick.vb);
+        sp.setIndexBuffer(this.meshBrick.ib, 'uint16');
+        sp.drawIndexed(this.meshBrick.indexCount, shadowBrickCount, 0, 0, batches.staticBrickShadowStart);
+        draws++;
+      }
+      const shadowWedgeCount = batches.wedgeOpaqueCount - batches.staticWedgeShadowStart;
+      if (shadowWedgeCount > 0) {
+        sp.setBindGroup(0, this.shadowBG_Wedge);
+        sp.setVertexBuffer(0, this.meshWedge.vb);
+        sp.setIndexBuffer(this.meshWedge.ib, 'uint16');
+        sp.drawIndexed(this.meshWedge.indexCount, shadowWedgeCount, 0, 0, batches.staticWedgeShadowStart);
+        draws++;
+      }
+      if (batches.headCount > 0) {
+        sp.setBindGroup(0, this.shadowBG_Head);
+        sp.setVertexBuffer(0, this.meshHead.vb);
+        sp.setIndexBuffer(this.meshHead.ib, 'uint16');
+        sp.drawIndexed(this.meshHead.indexCount, batches.headCount);
+        draws++;
+      }
+      if (batches.sphereCount > 0) {
+        sp.setBindGroup(0, this.shadowBG_Sphere);
+        sp.setVertexBuffer(0, this.meshSphere.vb);
+        sp.setIndexBuffer(this.meshSphere.ib, 'uint16');
+        sp.drawIndexed(this.meshSphere.indexCount, batches.sphereCount);
+        draws++;
+      }
+      for (let k = 0; k < this.meshProps.length; k++) {
+        const n = batches.propCount[k];
+        if (n <= 0) continue;
+        sp.setBindGroup(0, this.shadowBG_Props[k]);
+        sp.setVertexBuffer(0, this.meshProps[k].vb);
+        sp.setIndexBuffer(this.meshProps[k].ib, 'uint16');
+        sp.drawIndexed(this.meshProps[k].indexCount, n);
+        draws++;
+      }
+    };
+    if (lightViewProjFar) {
+      const half = this.shadowRes >> 1;
+      sp.setViewport(0, 0, half, half, 0, 1);
+      sp.setPipeline(this.shadowPipe);
+      drawGpuShadowCasters();
+      sp.setViewport(half, 0, half, half, 0, 1);
+      sp.setPipeline(this.shadowPipeFar);
+      drawGpuShadowCasters();
+    } else {
+      sp.setPipeline(this.shadowPipe);
+      drawGpuShadowCasters();
     }
     sp.end();
+    }
 
     // 2. Main Color + Depth Pass (with optional GPU timestamp queries, preallocated descriptor)
     const swapView = swapTex.createView();

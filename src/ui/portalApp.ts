@@ -43,13 +43,8 @@ import {
 import { drawQRToCanvas } from '../engine/qrcode';
 import { AvatarViewport, type AvatarPose } from './avatarViewport';
 import type { InPageGameClient, LaunchRequest, SessionSummary } from './gameClient';
-import {
-  renderCatalogBrowseView,
-  mountCatalogItemDetailView,
-  type CatalogFilterState,
-} from './catalogViews';
+import type { CatalogFilterState } from './catalogViews';
 import type { StudioMountHandle } from './studioViews';
-import { renderTradesPageView, openTradeComposerModal } from './tradeViews';
 import {
   renderDailyQuestsCardHtml,
   wireDailyQuestsCard,
@@ -108,6 +103,7 @@ export class BloxPortalApp {
   private activeProfileUsername = '';
   private messageComposeTo = '';
   private mobileMenuOpen = false;
+  private desktopSearchOpen = false;
   private globalSearchTimer = 0;
   private editingStudioPlace: PublishedPlaceRecord | undefined = undefined;
   private detailTab: DetailTab = 'about';
@@ -160,6 +156,7 @@ export class BloxPortalApp {
   private toastEl!: HTMLElement;
   private toastTimer = 0;
 
+  private static readonly MAX_PLACE_GALLERIES = 16;
   private placeGalleries = new Map<string, string[]>();
   private pendingServerAvatarSpecs = new Map<string, AvatarHydrationSpec>();
 
@@ -263,7 +260,26 @@ export class BloxPortalApp {
     }
   }
 
+  private getPlaceGallery(id: string): string[] | undefined {
+    const urls = this.placeGalleries.get(id);
+    if (!urls) return undefined;
+    this.placeGalleries.delete(id);
+    this.placeGalleries.set(id, urls);
+    return urls;
+  }
+
+  private setPlaceGallery(id: string, urls: string[]): void {
+    this.placeGalleries.delete(id);
+    this.placeGalleries.set(id, urls);
+    while (this.placeGalleries.size > BloxPortalApp.MAX_PLACE_GALLERIES) {
+      const oldest = this.placeGalleries.keys().next().value;
+      if (oldest === undefined) break;
+      this.placeGalleries.delete(oldest);
+    }
+  }
+
   private buildShell(): void {
+    document.body.dataset.appMode = platformApi.isOfflineMode() ? 'offline' : 'online';
     this.root.innerHTML = `
       <div id="portal-shell" class="min-h-screen flex flex-col bg-[#e3e6ea]">
         <header id="portal-topbar" class="rbx-topbar sticky top-0 z-[45]"></header>
@@ -520,7 +536,7 @@ export class BloxPortalApp {
     const unreadMsg = isOffline ? 0 : (user?.unreadMessages || 0);
 
     this.topbarEl.className = isOffline ? 'rbx-topbar-offline sticky top-0 z-[45]' : 'rbx-topbar sticky top-0 z-[45]';
-    document.body.dataset.appMode = platformApi.appMode;
+    document.body.dataset.appMode = isOffline ? 'offline' : 'online';
 
     const navBtn = (id: PortalPage, label: string, badge = 0) => {
       const active =
@@ -556,10 +572,19 @@ export class BloxPortalApp {
             ${navBtn('avatar', 'Avatar')}
             ${navBtn('servers', isOffline ? 'LAN' : 'Servers')}
           </nav>
-          <button id="nav-search-toggle" type="button" aria-label="Search" title="Search" class="hidden ${isOffline ? '' : 'xl:inline-flex'} bg-white/15 hover:bg-white/25 border border-white/25 rounded px-1.5 py-1 text-white text-xs cursor-pointer">${uiIcon('search')}</button>
+          <div class="relative hidden ${isOffline ? '' : 'xl:inline-block'}">
+            <button id="nav-search-toggle" type="button" aria-label="Search" title="Search" aria-expanded="${this.desktopSearchOpen ? 'true' : 'false'}" class="inline-flex bg-white/15 hover:bg-white/25 border border-white/25 rounded px-1.5 py-1 text-white text-xs cursor-pointer">${uiIcon('search')}</button>
+            ${!isOffline && this.desktopSearchOpen ? `
+              <div id="nav-search-popover" class="absolute right-0 top-full mt-1.5 w-80 bg-[#0f294a] border-2 border-[#1b5fa8] rounded shadow-2xl p-2 z-50">
+                <input id="nav-desktop-search" type="search" placeholder="Search places, items, players..."
+                  class="w-full bg-black/30 border border-white/25 rounded px-2.5 py-1.5 text-xs text-white placeholder-white/65 focus-visible:outline-2 focus-visible:outline-rb-tix focus-visible:outline-offset-1 focus:border-[#7dd3fc]" />
+                <div id="nav-desktop-search-results" class="hidden mt-1.5 w-full bg-white text-[#16202c] border-2 border-[#134a8a] rounded shadow-xl max-h-72 overflow-y-auto text-xs"></div>
+              </div>
+            ` : ''}
+          </div>
           ${isOffline ? `<div class="relative hidden xl:block ml-1">
             <input id="nav-global-search" type="search" placeholder="Search games"
-              class="w-36 2xl:w-52 bg-black/25 border border-white/25 rounded px-2.5 py-1 text-[11px] text-white placeholder-white/65 focus-visible:outline-2 focus-visible:outline-rb-tix focus-visible:outline-offset-1 focus:bg-black/40 focus:border-[#7dd3fc]" />
+              class="w-36 2xl:w-52 bg-black/25 border border-white/25 rounded px-2.5 py-1 text-[11px] text-white placeholder-white/65 focus-visible:outline-2 focus-visible:outline-[#f59e0b] focus-visible:outline-offset-1 focus:bg-black/40 focus:border-[#f59e0b]" />
             <div id="nav-search-results" class="hidden absolute left-0 top-full mt-1 w-72 bg-white text-[#16202c] border-2 ${isOffline ? 'border-[#343d4b]' : 'border-[#134a8a]'} rounded shadow-2xl z-50 max-h-80 overflow-y-auto text-xs"></div>
           </div>` : ''}
         </div>
@@ -571,7 +596,7 @@ export class BloxPortalApp {
                </span>
                <button id="nav-go-online" type="button" class="js-go-online hidden sm:inline-block rbx-btn-blue px-2.5 py-1 rounded text-[11px]">Go Online</button>`
             : `<button id="nav-conn-pill" type="button" title="Mode & Server Settings"
-                 class="hidden md:inline-flex items-center gap-1.5 bg-[#0b2a52] hover:bg-[#0e3568] border border-white/25 rounded-full px-2.5 py-0.5 text-rb-sm font-extrabold text-emerald-300 cursor-pointer">
+                 class="hidden md:inline-flex items-center gap-1.5 bg-[#0b2a52] hover:bg-[#0e3568] border border-white/25 rounded-full px-2.5 py-0.5 text-rb-sm font-extrabold text-rb-bux cursor-pointer">
                  <span class="w-2 h-2 rounded-full ${platformApi.mode === 'online' ? 'bg-[#2ecc40]' : 'bg-[#38bdf8]'}"></span>
                  <span class="hidden 2xl:inline">${platformApi.mode === 'online' ? 'ONLINE' : 'CONNECTING'}</span>
                </button>`
@@ -614,7 +639,7 @@ export class BloxPortalApp {
         <div id="nav-mobile-drawer" class="${isOffline ? '2xl:hidden' : ''} ${isOffline ? 'bg-[#1d232c]' : 'bg-[#0f294a]'} border-t border-white/15 px-4 py-2.5 space-y-2 text-xs">
           <div class="relative">
             <input id="nav-mobile-search" type="search" placeholder="Search places, items, players..."
-              class="w-full bg-black/30 border border-white/25 rounded px-2.5 py-1.5 text-xs text-white placeholder-white/65 focus-visible:outline-2 focus-visible:outline-rb-tix focus-visible:outline-offset-1 focus:border-[#7dd3fc]" />
+              class="w-full bg-black/30 border border-white/25 rounded px-2.5 py-1.5 text-xs text-white placeholder-white/65 focus-visible:outline-2 focus-visible:outline-offset-1 ${isOffline ? 'focus-visible:outline-[#f59e0b] focus:border-[#f59e0b]' : 'focus-visible:outline-rb-tix focus:border-[#7dd3fc]'}" />
             <div id="nav-mobile-search-results" class="hidden mt-1 w-full bg-white text-[#16202c] border-2 ${isOffline ? 'border-[#343d4b]' : 'border-[#134a8a]'} rounded shadow-xl max-h-64 overflow-y-auto text-xs"></div>
           </div>
           <div class="flex flex-wrap gap-1.5">
@@ -641,11 +666,19 @@ export class BloxPortalApp {
     `;
 
     this.topbarEl.querySelector('#nav-brand')?.addEventListener('click', () => this.navigate('home'));
-    this.topbarEl.querySelectorAll('#nav-mobile-toggle, #nav-search-toggle').forEach((b) => b.addEventListener('click', () => {
+    this.topbarEl.querySelector('#nav-mobile-toggle')?.addEventListener('click', () => {
       this.mobileMenuOpen = !this.mobileMenuOpen;
+      this.desktopSearchOpen = false;
       this.renderTopbar();
       if (this.mobileMenuOpen) (this.topbarEl.querySelector('#nav-mobile-search') as HTMLInputElement | null)?.focus();
-    }));
+    });
+    this.topbarEl.querySelector('#nav-search-toggle')?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.desktopSearchOpen = !this.desktopSearchOpen;
+      this.mobileMenuOpen = false;
+      this.renderTopbar();
+      if (this.desktopSearchOpen) (this.topbarEl.querySelector('#nav-desktop-search') as HTMLInputElement | null)?.focus();
+    });
     this.topbarEl.querySelector('#nav-msg-btn')?.addEventListener('click', () => {
       this.messageComposeTo = '';
       this.navigate('messages');
@@ -698,6 +731,10 @@ export class BloxPortalApp {
     bindSearchBox(
       this.topbarEl.querySelector('#nav-mobile-search') as HTMLInputElement | null,
       this.topbarEl.querySelector('#nav-mobile-search-results') as HTMLElement | null
+    );
+    bindSearchBox(
+      this.topbarEl.querySelector('#nav-desktop-search') as HTMLInputElement | null,
+      this.topbarEl.querySelector('#nav-desktop-search-results') as HTMLElement | null
     );
     this.topbarEl.querySelector('#nav-conn-pill')?.addEventListener('click', () => this.openConnectionModal());
     this.topbarEl.querySelectorAll('.js-switch-mode').forEach((b) => b.addEventListener('click', () => platformApi.openModeChooser()));
@@ -815,11 +852,19 @@ export class BloxPortalApp {
     else if (this.page === 'games') this.renderGamesCatalogPage();
     else if (this.page === 'game-detail') this.renderGameDetailPage();
     else if (this.page === 'catalog') {
-      const h = renderCatalogBrowseView(this.mainEl, this.catalogFilter, () => this.renderPage(), this.catalogCallbacks());
-      this.activeCleanup = () => h.dispose();
+      runAsyncView('Catalog', async () => {
+        const { renderCatalogBrowseView } = await import('./catalogViews');
+        if (isStale()) return;
+        const h = renderCatalogBrowseView(this.mainEl, this.catalogFilter, () => this.renderPage(), this.catalogCallbacks());
+        this.activeCleanup = () => h.dispose();
+      });
     } else if (this.page === 'catalog-item') {
-      const h = mountCatalogItemDetailView(this.mainEl, this.activeCatalogItemKey, this.catalogCallbacks());
-      this.activeCleanup = () => h.dispose();
+      runAsyncView('Catalog Item', async () => {
+        const { mountCatalogItemDetailView } = await import('./catalogViews');
+        if (isStale()) return;
+        const h = mountCatalogItemDetailView(this.mainEl, this.activeCatalogItemKey, this.catalogCallbacks());
+        this.activeCleanup = () => h.dispose();
+      });
     } else if (this.page === 'create') {
       runAsyncView('Create Hub', async () => {
         const { renderCreateHubView } = await import('./studioViews');
@@ -856,12 +901,16 @@ export class BloxPortalApp {
     } else if (this.page === 'messages') {
       runAsyncView('Messages', () => renderMessagesView(this.mainEl, this.messageComposeTo, this.platformCallbacks(), isStale));
     } else if (this.page === 'trades') {
-      runAsyncView('Limited Trades', () => renderTradesPageView(this.mainEl, {
-        onOpenItem: (itemKey) => this.navigate('catalog-item', { itemKey }),
-        onOpenUser: (username) => this.navigate('user-profile', { username }),
-        onToast: (m) => this.showToast(m),
-        onChanged: () => this.renderTopbar(),
-      }, isStale));
+      runAsyncView('Limited Trades', async () => {
+        const { renderTradesPageView } = await import('./tradeViews');
+        if (isStale()) return;
+        await renderTradesPageView(this.mainEl, {
+          onOpenItem: (itemKey) => this.navigate('catalog-item', { itemKey }),
+          onOpenUser: (username) => this.navigate('user-profile', { username }),
+          onToast: (m) => this.showToast(m),
+          onChanged: () => this.renderTopbar(),
+        }, isStale);
+      });
     } else if (this.page === 'leaderboards') {
       runAsyncView('Global Leaderboards', () => renderLeaderboardsView(this.mainEl, this.platformCallbacks(), isStale));
     } else if (this.page === 'avatar') {
@@ -915,10 +964,10 @@ export class BloxPortalApp {
       },
       onOpenTrade: (toUsername: string) => {
         this.clearModal();
-        openTradeComposerModal(this.modalHostEl, toUsername, {
+        void import('./tradeViews').then(({ openTradeComposerModal }) => openTradeComposerModal(this.modalHostEl, toUsername, {
           onCreated: () => this.navigate('trades'),
           onToast: (m) => this.showToast(m),
-        }).then((cleanup) => {
+        })).then((cleanup) => {
           if (cleanup) this.activeModalCleanup = cleanup;
         });
       },
@@ -1514,7 +1563,7 @@ export class BloxPortalApp {
     const servers = this.getUnifiedServers(this.activePlaceId);
 
     const gallery = official
-      ? (this.placeGalleries.get(official.id) || [getCachedPlaceThumb(official.id, 0) || '', getCachedPlaceThumb(official.id, 1) || '', getCachedPlaceThumb(official.id, 2) || ''])
+      ? (this.getPlaceGallery(official.id) || [getCachedPlaceThumb(official.id, 0) || '', getCachedPlaceThumb(official.id, 1) || '', getCachedPlaceThumb(official.id, 2) || ''])
       : [community!.thumbDataUrl || ''];
     const heroImg = gallery[this.galleryIdx % gallery.length] || '';
 
@@ -1805,7 +1854,7 @@ export class BloxPortalApp {
     this.mainEl.querySelector('#gd-dislike')?.addEventListener('click', () => handleVote('down'));
     const updateGalleryView = () => {
       const currentGallery = official
-        ? (this.placeGalleries.get(official.id) || gallery)
+        ? (this.getPlaceGallery(official.id) || gallery)
         : gallery;
       const nextHero = currentGallery[this.galleryIdx % currentGallery.length] || '';
       const hero = this.mainEl.querySelector('#gd-hero-img') as HTMLImageElement | null;
@@ -1840,7 +1889,7 @@ export class BloxPortalApp {
     if (official && (!gallery[0] || !gallery[1] || !gallery[2])) {
       const detailSeq = this.renderSeq;
       renderPlaceThumbnails(official.id).then((urls) => {
-        this.placeGalleries.set(official.id, urls);
+        this.setPlaceGallery(official.id, urls);
         if (detailSeq === this.renderSeq && this.page === 'game-detail' && this.activePlaceId === official.id) {
           const hero = this.mainEl.querySelector('#gd-hero-img') as HTMLImageElement | null;
           if (hero && urls[this.galleryIdx]) { hero.src = urls[this.galleryIdx]; hero.classList.remove('opacity-0'); }
@@ -2745,12 +2794,12 @@ export class BloxPortalApp {
     });
 
     await new Promise((r) => window.setTimeout(r, 100));
-    if (this.joiningCancelled) return;
+    if (this.joiningCancelled) { this.renderPage(); return; }
     setStatus(`Connecting to ${serverLabel}...`);
 
     const wasStudioTest = !!req.isStudioTest;
     const { InPageGameClient } = await import('./gameClient');
-    if (this.joiningCancelled) return;
+    if (this.joiningCancelled) { this.renderPage(); return; }
     const client = new InPageGameClient(
       document.body,
       { ...req, customPlace },
@@ -2784,11 +2833,12 @@ export class BloxPortalApp {
       client.dispose();
       this.activeClient = null;
       if (!keepModal) this.clearModal();
+      this.renderPage();
       this.showToast(`Connection failed: ${(err as Error).message}`);
       return;
     }
 
-    if (this.joiningCancelled) { client.dispose(); this.activeClient = null; return; }
+    if (this.joiningCancelled) { client.dispose(); this.activeClient = null; this.renderPage(); return; }
     if (!keepModal) {
       setStatus('Loading 3D Brickworld...');
       await new Promise((r) => window.setTimeout(r, 110));

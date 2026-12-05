@@ -5,11 +5,14 @@ import path from 'node:path';
 import fs from 'node:fs';
 import {
   WorldState,
+  stepWorld,
   stepSinglePlayer,
   BF_SOLID,
   BF_KILL,
   BF_SEAT,
   BF_DYNAMIC,
+  BF_WATER,
+  BF_CLICKABLE,
   BF_TRUSS,
   BF_DESTRUCTIBLE,
   BF_TEAM_SPAWN,
@@ -18,6 +21,8 @@ import {
   MAT_SMOOTH,
   MAT_SPAWN,
   MAT_TRUSS,
+  MAT_WATER,
+  MAT_MAX,
   SHAPE_CYLINDER,
   SHAPE_SPHERE,
   TOOL_ROCKET,
@@ -26,7 +31,15 @@ import {
   PROJ_ROCKET,
   PROJ_PELLET,
   PROJ_SNOWBALL,
+  type RaycastHit,
 } from './physics';
+import {
+  SKYBOX_PRESETS,
+  resolveSkyboxId,
+  resolveAtmospherePresetName,
+  type SkyboxPresetName,
+} from './atmosphere';
+import { initRapierPhysics, RapierPhysicsBackend } from './physicsBackend';
 import { loadCustomPlace } from './maps';
 import { RenderBatches, INSTANCE_FLOATS } from './instanceBuilder';
 import {
@@ -879,4 +892,272 @@ test('M4 regression: sparse team IDs preserve teamScores in snapshot and loadCus
   assert.equal(client.teamScores[0], 12);
   assert.equal(client.teamScores[5], 77, 'sparse team ID score must survive snapshot round-trip');
   assert.equal(client.pTeam[0], 5);
+});
+
+// ============================================================================
+// Core Engine Mechanics Overhaul: 3D Swimming, Zero-Alloc Raycast, Skyboxes, 4-Wheel VehicleSeat
+// ============================================================================
+
+test('Core Overhaul: 3D swimming in BF_WATER (enter, dive with negative pitch, swim up, surface exit leap)', () => {
+  const w = new WorldState();
+  w.resetPools();
+  // Pool floor at y = -1 (top at 0), water volume from y = 0 to y = 20 (center y = 10, height = 20)
+  w.addBrick(0, -1, 0, 40, 2, 40, 0.4, 0.4, 0.4, MAT_STUDDED, BF_SOLID);
+  w.addBrick(0, 10, 0, 30, 20, 30, 0.1, 0.5, 0.9, MAT_WATER, BF_WATER, 0.65);
+  w.rebuildSpatialGrid();
+
+  w.pConnected[0] = 1;
+  w.pAlive[0] = 1;
+  w.pPosX[0] = 0;
+  w.pPosY[0] = 10;
+  w.pPosZ[0] = 0;
+  w.pVelX[0] = 0;
+  w.pVelY[0] = 0;
+  w.pVelZ[0] = 0;
+  w.inMoveX[0] = 0;
+  w.inMoveZ[0] = 0;
+  w.inPitch[0] = 0;
+  w.inButtons[0] = 0;
+
+  // 1. Entering water activates pSwimming and records surface Y = 20
+  stepSinglePlayer(w, 0, 1 / 30);
+  assert.equal(w.pSwimming[0], 1, 'Player inside BF_WATER must have pSwimming === 1');
+  assert.equal(w.pWaterSurfaceY[0], 20, 'pWaterSurfaceY must match water top');
+  assert.equal(w.pGrounded[0], 0);
+
+  // 2. Diving with negative pitch and forward input pushes player downward
+  const yBeforeDive = w.pPosY[0];
+  w.inMoveZ[0] = -1;
+  w.inPitch[0] = -0.8;
+  for (let t = 0; t < 15; t++) stepSinglePlayer(w, 0, 1 / 30);
+  assert.equal(w.pSwimming[0], 1);
+  assert.ok(w.pVelY[0] < -2.0, `Expected negative dive velocity, got ${w.pVelY[0]}`);
+  assert.ok(w.pPosY[0] < yBeforeDive - 1.5, `Expected player to dive deeper: before=${yBeforeDive}, after=${w.pPosY[0]}`);
+
+  // 3. Swimming upward from deep underwater with BTN_JUMP
+  const yBeforeRise = w.pPosY[0];
+  w.inMoveZ[0] = 0;
+  w.inPitch[0] = 0;
+  w.inButtons[0] = BTN_JUMP;
+  for (let t = 0; t < 15; t++) stepSinglePlayer(w, 0, 1 / 30);
+  assert.ok(w.pVelY[0] > 4.0, `Expected upward swim velocity with BTN_JUMP, got ${w.pVelY[0]}`);
+  assert.ok(w.pPosY[0] > yBeforeRise + 1.5, `Expected player to rise: before=${yBeforeRise}, after=${w.pPosY[0]}`);
+
+  // 4. Surface exit leap when near surface (py + 2.6 >= wTop - 0.5 and py + 2.4 < wTop)
+  w.pPosY[0] = 17.2; // 17.2 + 2.4 = 19.6 < 20, 17.2 + 2.6 = 19.8 >= 19.5
+  w.pVelY[0] = 0;
+  w.inButtons[0] = BTN_JUMP;
+  stepSinglePlayer(w, 0, 1 / 30);
+  assert.equal(w.pSwimming[0], 0, 'Surface exit leap must clear pSwimming');
+  assert.ok(w.pVelY[0] >= 23.0, `Expected surface exit leap velocity ~23.5, got ${w.pVelY[0]}`);
+
+  // 5. killPlayer resets pSwimming and pWaterSurfaceY
+  w.pSwimming[0] = 1;
+  w.pWaterSurfaceY[0] = 20;
+  w.killPlayer(0, -1);
+  assert.equal(w.pSwimming[0], 0);
+  assert.equal(w.pWaterSurfaceY[0], 0);
+});
+
+test('Core Overhaul: raycastBricksInto zero-alloc matches raycastBricks and tracks clickableBrickCount', () => {
+  const w = new WorldState();
+  w.resetPools();
+  assert.equal(w.clickableBrickCount, 0);
+
+  const solidB = w.addBrick(0, 2, -10, 4, 4, 4, 0.8, 0.2, 0.2, MAT_STUDDED, BF_SOLID);
+  const clickB = w.addBrick(0, 2, -5, 2, 2, 2, 0.2, 0.8, 0.2, MAT_SMOOTH, BF_CLICKABLE);
+  assert.equal(w.clickableBrickCount, 1);
+
+  w.setBrickClickable(solidB, true, 40);
+  assert.equal(w.clickableBrickCount, 2);
+  w.setBrickClickable(solidB, false);
+  assert.equal(w.clickableBrickCount, 1);
+
+  w.setBrickActive(clickB, 0);
+  assert.equal(w.clickableBrickCount, 0);
+  w.setBrickActive(clickB, 1);
+  assert.equal(w.clickableBrickCount, 1);
+  w.rebuildSpatialGrid();
+
+  const out: RaycastHit = { brickIdx: -1, dist: 0, hx: 0, hy: 0, hz: 0, nx: 0, ny: 0, nz: 0 };
+
+  // Solid-only ray skips non-solid clickable brick and hits solidB
+  const refSolid = w.raycastBricks(0, 2, 0, 0, 0, -1, 100, false);
+  const hitSolid = w.raycastBricksInto(0, 2, 0, 0, 0, -1, 100, false, out);
+  assert.equal(hitSolid, true);
+  assert.ok(refSolid);
+  assert.equal(out.brickIdx, solidB);
+  assert.deepEqual(out, refSolid);
+
+  // Solid-or-clickable ray hits closer clickB
+  const refClick = w.raycastBricks(0, 2, 0, 0, 0, -1, 100, true);
+  const hitClick = w.raycastBricksInto(0, 2, 0, 0, 0, -1, 100, true, out);
+  assert.equal(hitClick, true);
+  assert.ok(refClick);
+  assert.equal(out.brickIdx, clickB);
+  assert.deepEqual(out, refClick);
+
+  // Miss ray returns false
+  assert.equal(w.raycastBricksInto(0, 2, 0, 0, 1, 0, 100, true, out), false);
+
+  w.resetPools();
+  assert.equal(w.clickableBrickCount, 0);
+});
+
+test('Core Overhaul: SKYBOX_PRESETS, resolveSkyboxId, resolveAtmospherePresetName, MAT_WATER and loadCustomPlace', () => {
+  assert.equal(MAT_WATER, 11);
+  assert.equal(MAT_MAX, 11);
+
+  const names: SkyboxPresetName[] = [
+    'classic', 'sunset', 'night_stars', 'space_nebula',
+    'overcast', 'volcano', 'desert', 'aurora',
+  ];
+  const ids = new Set<number>();
+  for (const name of names) {
+    const meta = SKYBOX_PRESETS[name];
+    assert.ok(meta, `Missing SKYBOX_PRESETS.${name}`);
+    assert.equal(meta.name, name);
+    assert.ok(meta.id >= 0 && meta.id <= 7);
+    ids.add(meta.id);
+  }
+  assert.equal(ids.size, 8);
+
+  const w = new WorldState();
+  w.resetPools();
+  assert.equal(w.skyboxPreset, 'classic');
+  assert.equal(resolveSkyboxId(w), 0);
+  assert.equal(resolveAtmospherePresetName(w), 'day');
+
+  w.skyboxPreset = 'volcano';
+  assert.equal(resolveSkyboxId(w), SKYBOX_PRESETS.volcano.id);
+  assert.equal(resolveAtmospherePresetName(w), 'volcano');
+
+  // Explicit atmospherePreset overrides skyboxPreset atmosphere
+  w.atmospherePreset = 'blizzard';
+  assert.equal(resolveAtmospherePresetName(w), 'blizzard');
+
+  // Unknown skybox falls back to classic (id 0)
+  w.skyboxPreset = 'nonexistent';
+  assert.equal(resolveSkyboxId(w), 0);
+
+  // loadCustomPlace applies skybox and copies extended joint fields
+  loadCustomPlace(
+    w,
+    [
+      { x: 0, y: 2, z: 0, sx: 4, sy: 1, sz: 6, colorIdx: 1, mat: MAT_STUDDED, flags: BF_SOLID | BF_DYNAMIC, anchored: false },
+      { x: 2.5, y: 1.5, z: 2, sx: 1, sy: 1, sz: 1, colorIdx: 2, mat: MAT_SMOOTH, flags: BF_SOLID | BF_DYNAMIC, shape: SHAPE_CYLINDER, anchored: false },
+    ],
+    [1],
+    -28,
+    [
+      {
+        type: 'motor',
+        brickA: 0,
+        brickB: 1,
+        axis: [1, 0, 0],
+        motorSpeed: 20,
+        motorMaxTorque: 42,
+        driveRole: 'drive_steer',
+        invertDrive: true,
+        maxSteerAngle: 0.45,
+      },
+    ],
+    undefined,
+    undefined,
+    'aurora',
+  );
+  assert.equal(w.skyboxPreset, 'aurora');
+  assert.equal(resolveSkyboxId(w), SKYBOX_PRESETS.aurora.id);
+  assert.equal(w.joints.length, 1);
+  assert.equal(w.joints[0].type, 'motor');
+  assert.equal(w.joints[0].motorMaxTorque, 42);
+  assert.equal(w.joints[0].driveRole, 'drive_steer');
+  assert.equal(w.joints[0].invertDrive, true);
+  assert.equal(w.joints[0].maxSteerAngle, 0.45);
+});
+
+test('Core Overhaul (Rapier3D): 4-wheel car (BF_DYNAMIC chassis + welded VehicleSeat + 4 motor wheels) accelerates and steers', async () => {
+  await initRapierPhysics();
+  const w = new WorldState();
+  w.resetPools();
+  const backend = new RapierPhysicsBackend();
+  w.physicsBackend = backend;
+
+  // Flat road surface at y = -1 (top at y = 0)
+  w.addBrick(0, -1, 0, 300, 2, 300, 0.3, 0.3, 0.3, MAT_STUDDED, BF_SOLID);
+
+  // Dynamic chassis + welded VehicleSeat on top
+  const chassis = w.addBrick(0, 2.2, 0, 4.0, 0.8, 6.4, 0.85, 0.15, 0.15, MAT_SMOOTH, BF_SOLID | BF_DYNAMIC);
+  w.bDensity[chassis] = 1.0;
+  const seat = w.addBrick(0, 2.9, 0.4, 1.8, 0.6, 1.8, 0.2, 0.2, 0.25, MAT_SMOOTH, BF_SOLID | BF_DYNAMIC | BF_SEAT);
+  w.bDensity[seat] = 0.5;
+  w.addJoint({ type: 'weld', brickA: chassis, brickB: seat });
+
+  // 4 cylindrical wheels rotated 90 deg around Z so cylinder axis lies along X (rolling along Z)
+  const wheelCoords: Array<[number, number, number]> = [
+    [-2.5, 1.5, -2.0],
+    [2.5, 1.5, -2.0],
+    [-2.5, 1.5, 2.0],
+    [2.5, 1.5, 2.0],
+  ];
+  const halfZ = Math.PI * 0.25; // 90 deg / 2
+  for (const [wx, wy, wz] of wheelCoords) {
+    const wheel = w.addBrick(wx, wy, wz, 2.0, 0.8, 2.0, 0.1, 0.1, 0.1, MAT_SMOOTH, BF_SOLID | BF_DYNAMIC);
+    w.bShape[wheel] = SHAPE_CYLINDER;
+    w.setBrickQuat(wheel, 0, 0, Math.sin(halfZ), Math.cos(halfZ));
+    w.bFriction[wheel] = 1.1;
+    w.bDensity[wheel] = 1.0;
+    w.addJoint({
+      type: 'motor',
+      brickA: chassis,
+      brickB: wheel,
+      axis: [1, 0, 0],
+      motorSpeed: 22,
+      motorMaxTorque: 36,
+      driveRole: 'drive',
+      invertDrive: false,
+    });
+  }
+
+  w.rebuildSpatialGrid();
+
+  // Seat player 0 in the welded VehicleSeat
+  w.pConnected[0] = 1;
+  w.pAlive[0] = 1;
+  w.pSeatedBrick[0] = seat;
+  w.inButtons[0] = 0;
+  w.inMoveX[0] = 0;
+  w.inMoveZ[0] = 0;
+
+  // Let car settle on road briefly
+  for (let t = 0; t < 15; t++) stepWorld(w, 1 / 30);
+  const startZ = w.bPosZ[chassis];
+
+  // Accelerate forward (W => inMoveZ = -1 => throttle = +1)
+  w.inMoveZ[0] = -1.0;
+  w.inMoveX[0] = 0;
+  for (let t = 0; t < 45; t++) stepWorld(w, 1 / 30);
+
+  const forwardDz = startZ - w.bPosZ[chassis];
+  assert.equal(w.pSeatedBrick[0], seat, 'Player must stay seated while driving');
+  assert.ok(forwardDz > 2.0, `4-wheel motor car must accelerate forward along -Z (moved ${forwardDz.toFixed(2)} studs)`);
+
+  // Steer left while driving (A => inMoveX = -1 => steer = +1)
+  const qo0 = chassis * 4;
+  const yawBefore = Math.atan2(
+    2 * (w.bQuat[qo0 + 3] * w.bQuat[qo0 + 1] + w.bQuat[qo0] * w.bQuat[qo0 + 2]),
+    1 - 2 * (w.bQuat[qo0 + 1] * w.bQuat[qo0 + 1] + w.bQuat[qo0 + 2] * w.bQuat[qo0 + 2]),
+  );
+  w.inMoveX[0] = -1.0;
+  w.inMoveZ[0] = -1.0;
+  for (let t = 0; t < 45; t++) stepWorld(w, 1 / 30);
+
+  const yawAfter = Math.atan2(
+    2 * (w.bQuat[qo0 + 3] * w.bQuat[qo0 + 1] + w.bQuat[qo0] * w.bQuat[qo0 + 2]),
+    1 - 2 * (w.bQuat[qo0 + 1] * w.bQuat[qo0 + 1] + w.bQuat[qo0 + 2] * w.bQuat[qo0 + 2]),
+  );
+  const deltaYaw = Math.abs(yawAfter - yawBefore);
+  assert.ok(deltaYaw > 0.12, `VehicleSeat steering must rotate welded 4-wheel car (deltaYaw=${deltaYaw.toFixed(3)} rad)`);
+
+  backend.dispose();
 });
