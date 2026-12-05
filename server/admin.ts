@@ -47,6 +47,21 @@ function publicUserView(u: UserRecord) {
 
 export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hub: WsRoomHub): void {
   const adminKey = process.env.ROADBLOCKS_ADMIN_KEY?.trim() || crypto.randomBytes(24).toString('hex');
+  // The desktop shortcut (local/open-admin.mjs) reads this file to arm the portal; it sits beside the data file.
+  const dataPath = process.env.ROADBLOCKS_DB_PATH || path.resolve(process.cwd(), 'data', 'roadblocks.json');
+  try {
+    fs.mkdirSync(path.dirname(dataPath), { recursive: true });
+    fs.writeFileSync(`${dataPath}.admin-key`, adminKey, { mode: 0o600 });
+  } catch (err) {
+    console.warn('[admin] could not write admin key file:', (err as Error).message);
+  }
+
+  // The portal is off until the shortcut arms it; the open page keeps it alive with heartbeats.
+  // ARM_MS stays above Chrome's 1-minute timer throttling for hidden tabs.
+  let armedUntil = 0;
+  const ARM_MS = 90_000;
+  const CLOSE_GRACE_MS = 5_000; // a reload re-arms within this window, a closed tab does not
+  const isArmed = (): boolean => Date.now() < armedUntil;
 
   const log = (action: string, target: string, detail?: string): void => {
     const list = (repo.state.adminLog ||= []);
@@ -68,6 +83,10 @@ export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hu
   // --- The portal page itself (local/admin-portal.html, git-ignored) ---
   app.get('/admin', (req, res) => {
     if (!isDirectLocalRequest(req)) { res.status(404).send('Not found.'); return; }
+    if (!isArmed()) {
+      res.status(404).type('html').send('<!DOCTYPE html><meta charset="utf-8"><title>Portal desligado</title><body style="font:15px system-ui;background:#0f1318;color:#e6ebf1;display:grid;place-items:center;height:100vh;margin:0"><p>Portal do Admin desligado. Use o atalho <b>Roadblocks Admin</b> na área de trabalho.</p>');
+      return;
+    }
     const file = path.resolve(process.cwd(), 'local', 'admin-portal.html');
     if (!fs.existsSync(file)) { res.status(404).send('local/admin-portal.html not found on this machine.'); return; }
     res.setHeader('Cache-Control', 'no-store');
@@ -81,6 +100,23 @@ export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hu
     const supplied = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
     if (!isDirectLocalRequest(req) || !safeEqual(supplied, adminKey)) { res.status(404).json({ error: 'Not found.' }); return; }
     next();
+  });
+
+  r.post('/arm', (_req, res) => {
+    armedUntil = Date.now() + ARM_MS;
+    res.json({ ok: true });
+  });
+  r.use((_req: Request, res: Response, next: NextFunction) => {
+    if (!isArmed()) { res.status(423).json({ error: 'Portal desligado. Use o atalho na área de trabalho.', off: true }); return; }
+    next();
+  });
+  r.post('/heartbeat', (_req, res) => {
+    armedUntil = Date.now() + ARM_MS;
+    res.json({ ok: true });
+  });
+  r.post('/closing', (_req, res) => {
+    armedUntil = Math.min(armedUntil, Date.now() + CLOSE_GRACE_MS);
+    res.json({ ok: true });
   });
 
   const findUser = (req: Request, res: Response): UserRecord | null => {
@@ -364,7 +400,8 @@ export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hu
 
   // Every successful admin mutation persists.
   app.use('/api/admin/portal', (req, res, next) => {
-    if (req.method !== 'GET') res.on('finish', () => { if (res.statusCode < 400) repo.scheduleSave(); });
+    const control = req.path === '/arm' || req.path === '/heartbeat' || req.path === '/closing';
+    if (req.method !== 'GET' && !control) res.on('finish', () => { if (res.statusCode < 400) repo.scheduleSave(); });
     next();
   }, r);
 }

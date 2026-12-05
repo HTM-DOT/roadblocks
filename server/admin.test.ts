@@ -54,7 +54,14 @@ test('HTTP admin portal: guard, live item launch, banners, theme, limited conver
     // Guard: wrong key and tunnel-forwarded requests look like a missing route.
     assert.equal((await fetch(`${base}/api/admin/portal/overview`, { headers: { Authorization: 'Bearer nope' } })).status, 404);
     assert.equal((await admin('/overview', 'GET', undefined, { 'CF-Connecting-IP': '1.2.3.4' })).status, 404);
+
+    // Off until the desktop shortcut arms it with the key file written beside the data file.
+    assert.equal(fs.readFileSync(`${tmpDb}.admin-key`, 'utf8'), 'test-admin-key');
+    assert.equal((await admin('/overview')).status, 423);
+    assert.equal((await fetch(`${base}/admin`)).status, 404);
+    assert.equal((await admin('/arm', 'POST')).status, 200);
     assert.equal((await admin('/overview')).status, 200);
+    assert.equal((await admin('/heartbeat', 'POST')).status, 200);
 
     // Launch a live JSON hat: it reaches /api/live, HAT_DEFS, render tables and avatar sanitizing.
     const put = await admin('/items', 'PUT', HAT);
@@ -119,10 +126,16 @@ test('HTTP admin portal: guard, live item launch, banners, theme, limited conver
 
     const logEntries = ((await (await admin('/log')).json()) as any).log.map((e: any) => e.action);
     assert.ok(logEntries.includes('ban') && logEntries.includes('launch-item') && logEntries.includes('make-limited'));
+
+    // Closing the tab leaves only a short grace window (a reload heartbeats inside it).
+    assert.equal((await admin('/closing', 'POST')).status, 200);
+    assert.equal((await admin('/overview')).status, 200);
+    await new Promise((r) => setTimeout(r, 5_100));
+    assert.equal((await admin('/overview')).status, 423);
   } finally {
     srv.httpServer.closeAllConnections?.();
     await new Promise<void>((resolve) => srv.httpServer.close(() => resolve()));
-    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+    for (const f of [tmpDb, `${tmpDb}.admin-key`]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
     if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
     if (prevKey === undefined) delete process.env.ROADBLOCKS_ADMIN_KEY; else process.env.ROADBLOCKS_ADMIN_KEY = prevKey;
   }
