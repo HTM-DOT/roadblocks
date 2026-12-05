@@ -1124,11 +1124,19 @@ void main() {
       specStr = 0.40 * (1.0 - face.a * 0.8);
     }
   } else if (matType == 4) {
-    float u = abs(vLocalNorm.x) > 0.5 ? lz : lx;
+    float u;
+    float v;
+    if (abs(vLocalNorm.y) > 0.5) {
+      u = lx;
+      v = lz;
+    } else {
+      u = abs(vLocalNorm.x) > 0.5 ? lz : lx;
+      v = ly;
+    }
     float fU = fract(u * 0.5);
-    float fY = fract(ly * 0.5);
-    float border = min(min(fU, 1.0 - fU), min(fY, 1.0 - fY));
-    float diag = min(abs(fU - fY), abs(fU + fY - 1.0));
+    float fV = fract(v * 0.5);
+    float border = min(min(fU, 1.0 - fU), min(fV, 1.0 - fV));
+    float diag = min(abs(fU - fV), abs(fU + fV - 1.0));
     float bar = 1.0 - smoothstep(0.08, 0.13, min(border, diag * 0.85));
     baseCol = mix(baseCol * 0.35, baseCol * 1.45 + vec3(0.18), bar);
     specPow = 64.0;

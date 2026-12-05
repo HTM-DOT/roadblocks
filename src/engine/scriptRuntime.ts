@@ -87,10 +87,11 @@ const MAX_REMOTE_EVENTS_PER_TICK = 16;
 interface ExecFrame {
   nodes: BlockNode[];
   ip: number;
-  loopKind?: 'repeat' | 'while' | 'players';
+  loopKind?: 'repeat' | 'while' | 'players' | 'team';
   loopNode?: BlockNode;
   loopRemaining?: number;
   playerCursor?: number;
+  teamFilter?: number;
   savedNoPlayer?: boolean;
 }
 
@@ -123,6 +124,10 @@ export interface ScriptRuntimeHooks {
   onBrickMove?: (tag: string, dx: number, dy: number, dz: number) => void;
   onDataStoreSave?: (playerSlot: number, key: string, val: number | string | boolean) => void;
   onDataStoreLoad?: (playerSlot: number, key: string) => number | string | boolean | undefined;
+  onDataStoreDelete?: (playerSlot: number, key: string) => void;
+  onDataStoreHas?: (playerSlot: number, key: string) => boolean;
+  onGlobalDataSave?: (key: string, val: number | string | boolean) => void;
+  onGlobalDataLoad?: (key: string) => number | string | boolean | undefined;
   onLeaderboardSet?: (playerSlot: number, board: string, score: number) => void;
   onLeaderboardTopName?: (board: string, pos: number) => string;
   onLeaderboardTopScore?: (board: string, pos: number) => number;
@@ -149,7 +154,10 @@ const SERVER_ONLY_OPS = new Set<string>([
   'p_tp_pos', 'p_tp_tag', 'p_launch', 'p_damage', 'p_heal', 'p_max_hp', 'p_speed',
   'p_jump', 'p_give_tool', 'p_give_custom_tool', 'p_clear_tools', 'p_set_team', 'p_add_score', 'p_award_tix',
   'p_respawn', 'p_eliminate', 'pvar_set', 'ui_round_timer', 'ui_end_round', 'net_fire_client',
-  'ds_save_pvar', 'ds_add_pvar', 'ds_load_pvar', 'ds_lb_set', 'ds_lb_top_name', 'ds_lb_top_score', 'ds_lb_rank',
+  't_add_score', 't_set_score',
+  'ds_save_pvar', 'ds_add_pvar', 'ds_load_pvar', 'ds_delete_pvar', 'ds_has_pvar',
+  'ds_save_global', 'ds_load_global',
+  'ds_lb_set', 'ds_lb_top_name', 'ds_lb_top_score', 'ds_lb_rank',
   'gp_owns_pass',
   'w_reset_map', 'p_portal_place', 'w_disaster_config', 'w_combat_rules', 'p_award_badge',
   'gui_visible', 'gui_grid_add', 'gui_grid_remove', 'gui_grid_clear',
@@ -210,7 +218,6 @@ const DISASTER_MAP: Record<string, number> = {
 };
 
 const TEAM_MAP: Record<string, number> = { Red: 0, Blue: 1, Yellow: 2, Green: 3 };
-const TEAM_NAMES: readonly string[] = ['Red', 'Blue', 'Yellow', 'Green'];
 const TOOL_NAMES: readonly string[] = ['', 'Sword', 'Rocket', 'Slingshot', 'Bomb', 'Snowball'];
 const EMPTY_BRICK_LIST: readonly number[] = [];
 
@@ -268,6 +275,7 @@ export class BlockScriptRuntime {
   private remoteEventsThisTick = 0;
   private broadcastsThisTick = new Map<string, number>();
   private teamSpawnCache = new WeakMap<WorldState, { brickCount: number; roundId: number; indices: number[] }>();
+  private dsWarned = false;
 
   public readonly debugLogs: string[] = [];
   public throttledLoopCount = 0;
@@ -347,7 +355,57 @@ export class BlockScriptRuntime {
     this.broadcastsThisTick.clear();
     this.teamSpawnCache = new WeakMap();
     this.throttledLoopCount = 0;
+    this.dsWarned = false;
     this.debugLogs.length = 0;
+  }
+
+  public reset(): void {
+    this.threads = [];
+    this.globals.clear();
+    for (let i = 0; i < this.playerVars.length; i++) this.playerVars[i].clear();
+    this.touchCooldowns.clear();
+    this.tempBricks = [];
+    this.freeTempBrickSlots = [];
+    this.tixAwardedThisRound = 0;
+    this.lastClickedTag = '';
+    this.lastEventData = '';
+    this.curThreadOps = 0;
+    this.curGlobalOps = 0;
+    this.remoteEventsThisTick = 0;
+    this.broadcastsThisTick.clear();
+    this.teamSpawnCache = new WeakMap();
+    this.throttledLoopCount = 0;
+    this.dsWarned = false;
+  }
+
+  private warnMissingDataStore(op: string): void {
+    if (this.dsWarned) return;
+    this.dsWarned = true;
+    this.log(`[DataStore] '${op}' ignored: DataStore is not active in this session.`);
+  }
+
+  private resolveTeamIdx(raw: number | string | boolean, world: WorldState): number {
+    if (typeof raw === 'number') {
+      return Number.isFinite(raw) ? Math.max(0, Math.min(15, Math.floor(raw))) : 0;
+    }
+    const str = String(raw ?? '').trim();
+    if (!str) return 0;
+    const low = str.toLowerCase();
+    for (let i = 0; i < world.teamDefs.length; i++) {
+      if (world.teamDefs[i].name.trim().toLowerCase() === low) {
+        return Math.max(0, Math.min(15, world.teamDefs[i].id | 0));
+      }
+    }
+    if (str in TEAM_MAP) return TEAM_MAP[str];
+    if (low === 'red') return 0;
+    if (low === 'blue') return 1;
+    if (low === 'yellow') return 2;
+    if (low === 'green') return 3;
+    if (CANONICAL_DECIMAL_RE.test(str)) {
+      const n = Number(str);
+      if (Number.isFinite(n)) return Math.max(0, Math.min(15, Math.floor(n)));
+    }
+    return 0;
   }
 
   public log(msg: string): void {
@@ -698,6 +756,18 @@ export class BlockScriptRuntime {
             }
             th.noPlayer = top.savedNoPlayer ?? false;
           }
+          if (top.loopKind === 'team' && top.playerCursor !== undefined && top.teamFilter !== undefined) {
+            let nextP = top.playerCursor + 1;
+            while (nextP < MAX_PLAYERS && (!world.pConnected[nextP] || world.pTeam[nextP] !== top.teamFilter)) nextP++;
+            if (nextP < MAX_PLAYERS) {
+              top.playerCursor = nextP;
+              th.playerSlot = nextP;
+              th.noPlayer = false;
+              top.ip = 0;
+              continue;
+            }
+            th.noPlayer = top.savedNoPlayer ?? false;
+          }
           th.frames.pop();
           continue;
         }
@@ -801,7 +871,19 @@ export class BlockScriptRuntime {
       case 's_player_grounded':
         return !!world.pGrounded[s];
       case 's_player_team':
-        return TEAM_NAMES[world.pTeam[s] & 3] || 'Red';
+        return world.getTeamName(world.pTeam[s]);
+      case 't_get_score': {
+        const tIdx = this.resolveTeamIdx(this.evalValue(node, 'team', world, th, nextDepth), world);
+        return world.teamScores[tIdx] ?? 0;
+      }
+      case 't_player_count': {
+        const tIdx = this.resolveTeamIdx(this.evalValue(node, 'team', world, th, nextDepth), world);
+        let c = 0;
+        for (let i = 0; i < MAX_PLAYERS; i++) {
+          if (world.pConnected[i] && world.pTeam[i] === tIdx) c++;
+        }
+        return c;
+      }
       case 's_player_tool': {
         const tid = world.getEquippedToolId(s);
         if (tid === 0) return 'None';
@@ -858,23 +940,58 @@ export class BlockScriptRuntime {
         const def = coerceNumericText(this.evalValue(node, 'def', world, th, nextDepth));
         const key = String(node.fields.key || '').trim();
         if (this.mode === 'client' || !key) return def;
-        return this.hooks.onDataStoreLoad?.(th.playerSlot, key) ?? def;
+        if (!this.hooks.onDataStoreLoad) {
+          this.warnMissingDataStore('ds_load_pvar');
+          return def;
+        }
+        return this.hooks.onDataStoreLoad(th.playerSlot, key) ?? def;
+      }
+      case 'ds_has_pvar': {
+        const key = String(node.fields.key || '').trim();
+        if (this.mode === 'client' || !key) return false;
+        if (!this.hooks.onDataStoreHas) {
+          this.warnMissingDataStore('ds_has_pvar');
+          return false;
+        }
+        return Boolean(this.hooks.onDataStoreHas(th.playerSlot, key));
+      }
+      case 'ds_load_global': {
+        const def = coerceNumericText(this.evalValue(node, 'def', world, th, nextDepth));
+        const key = String(node.fields.key || '').trim();
+        if (this.mode === 'client' || !key) return def;
+        if (!this.hooks.onGlobalDataLoad) {
+          this.warnMissingDataStore('ds_load_global');
+          return def;
+        }
+        return this.hooks.onGlobalDataLoad(key) ?? def;
       }
       case 'ds_lb_top_name': {
         if (this.mode === 'client') return '';
         const board = String(node.fields.board || '').trim();
-        return this.hooks.onLeaderboardTopName?.(board, this.evalNum(node, 'pos', world, th, nextDepth)) ?? '';
+        if (!this.hooks.onLeaderboardTopName) {
+          this.warnMissingDataStore('ds_lb_top_name');
+          return '';
+        }
+        return this.hooks.onLeaderboardTopName(board, this.evalNum(node, 'pos', world, th, nextDepth)) ?? '';
       }
       case 'ds_lb_top_score': {
         if (this.mode === 'client') return 0;
         const board = String(node.fields.board || '').trim();
-        const n = this.hooks.onLeaderboardTopScore?.(board, this.evalNum(node, 'pos', world, th, nextDepth)) ?? 0;
+        if (!this.hooks.onLeaderboardTopScore) {
+          this.warnMissingDataStore('ds_lb_top_score');
+          return 0;
+        }
+        const n = this.hooks.onLeaderboardTopScore(board, this.evalNum(node, 'pos', world, th, nextDepth)) ?? 0;
         return Number.isFinite(n) ? n : 0;
       }
       case 'ds_lb_rank': {
         if (this.mode === 'client') return 0;
         const board = String(node.fields.board || '').trim();
-        const r = this.hooks.onLeaderboardRank?.(th.playerSlot, board) ?? 0;
+        if (!this.hooks.onLeaderboardRank) {
+          this.warnMissingDataStore('ds_lb_rank');
+          return 0;
+        }
+        const r = this.hooks.onLeaderboardRank(th.playerSlot, board) ?? 0;
         return Number.isFinite(r) ? r : 0;
       }
       case 'gp_owns_pass': {
@@ -895,7 +1012,7 @@ export class BlockScriptRuntime {
       }
       case 's_player_kos': return world.pRoundKos[s] || 0;
       case 's_team_spawn_alive': {
-        const teamIdx = TEAM_MAP[String(node.fields.team || 'Red')] ?? 0;
+        const teamIdx = this.resolveTeamIdx(this.evalValue(node, 'team', world, th, nextDepth), world);
         const spawns = this.getTeamSpawnBricks(world);
         for (let i = 0; i < spawns.length; i++) {
           const bi = spawns[i];
@@ -1085,6 +1202,19 @@ export class BlockScriptRuntime {
         }
         return;
       }
+      case 'ctrl_for_team': {
+        if (!node.body || node.body.length === 0) return;
+        const tIdx = this.resolveTeamIdx(this.evalValue(node, 'team', world, th), world);
+        let first = 0;
+        while (first < MAX_PLAYERS && (!world.pConnected[first] || world.pTeam[first] !== tIdx)) first++;
+        if (first < MAX_PLAYERS) {
+          const savedNoPlayer = th.noPlayer;
+          th.playerSlot = first;
+          th.noPlayer = false;
+          th.frames.push({ nodes: node.body, ip: 0, loopKind: 'team', playerCursor: first, teamFilter: tIdx, savedNoPlayer });
+        }
+        return;
+      }
       case 'ctrl_broadcast': {
         const bCount = this.broadcastsThisTick.get(th.scriptId) || 0;
         if (bCount >= MAX_BROADCASTS_PER_SCRIPT_TICK) return;
@@ -1096,7 +1226,7 @@ export class BlockScriptRuntime {
         for (let fi = th.frames.length - 1; fi >= 0; fi--) {
           const frame = th.frames[fi];
           if (frame.loopKind) {
-            if (frame.loopKind === 'players') {
+            if (frame.loopKind === 'players' || frame.loopKind === 'team') {
               th.noPlayer = frame.savedNoPlayer ?? false;
             }
             th.frames.length = fi;
@@ -1585,8 +1715,20 @@ export class BlockScriptRuntime {
         world.pToolSlot[s] = 0;
         return;
       case 'p_set_team':
-        world.pTeam[s] = TEAM_MAP[String(node.fields.team || 'Red')] ?? 0;
+        world.pTeam[s] = this.resolveTeamIdx(this.evalValue(node, 'team', world, th), world);
         return;
+      case 't_add_score': {
+        const tIdx = this.resolveTeamIdx(this.evalValue(node, 'team', world, th), world);
+        const by = Math.round(this.evalNum(node, 'by', world, th));
+        world.teamScores[tIdx] = (world.teamScores[tIdx] || 0) + by;
+        return;
+      }
+      case 't_set_score': {
+        const tIdx = this.resolveTeamIdx(this.evalValue(node, 'team', world, th), world);
+        const val = Math.round(this.evalNum(node, 'val', world, th));
+        world.teamScores[tIdx] = val;
+        return;
+      }
       case 'p_add_score':
         world.pCustomScore[s] += Math.round(this.evalNum(node, 'amt', world, th));
         return;
@@ -1664,23 +1806,55 @@ export class BlockScriptRuntime {
       case 'ds_save_pvar': {
         const key = String(node.fields.key || '').trim();
         if (!key) return;
-        this.hooks.onDataStoreSave?.(th.playerSlot, key, coerceNumericText(this.evalValue(node, 'val', world, th)));
+        if (!this.hooks.onDataStoreSave) {
+          this.warnMissingDataStore('ds_save_pvar');
+          return;
+        }
+        this.hooks.onDataStoreSave(th.playerSlot, key, coerceNumericText(this.evalValue(node, 'val', world, th)));
         return;
       }
       case 'ds_add_pvar': {
         const key = String(node.fields.key || '').trim();
         const by = Number(this.evalValue(node, 'by', world, th));
         if (!key || !Number.isFinite(by)) return;
+        if (!this.hooks.onDataStoreSave) {
+          this.warnMissingDataStore('ds_add_pvar');
+          return;
+        }
         const cur = this.hooks.onDataStoreLoad?.(th.playerSlot, key);
         const base = typeof cur === 'boolean' || cur === undefined ? NaN : Number(cur);
-        this.hooks.onDataStoreSave?.(th.playerSlot, key, (Number.isFinite(base) ? base : 0) + by);
+        this.hooks.onDataStoreSave(th.playerSlot, key, (Number.isFinite(base) ? base : 0) + by);
+        return;
+      }
+      case 'ds_delete_pvar': {
+        const key = String(node.fields.key || '').trim();
+        if (!key) return;
+        if (!this.hooks.onDataStoreDelete) {
+          this.warnMissingDataStore('ds_delete_pvar');
+          return;
+        }
+        this.hooks.onDataStoreDelete(th.playerSlot, key);
+        return;
+      }
+      case 'ds_save_global': {
+        const key = String(node.fields.key || '').trim();
+        if (!key) return;
+        if (!this.hooks.onGlobalDataSave) {
+          this.warnMissingDataStore('ds_save_global');
+          return;
+        }
+        this.hooks.onGlobalDataSave(key, coerceNumericText(this.evalValue(node, 'val', world, th)));
         return;
       }
       case 'ds_lb_set': {
         const board = String(node.fields.board || '').trim();
         const score = Number(this.evalValue(node, 'score', world, th));
         if (!board || !Number.isFinite(score)) return;
-        this.hooks.onLeaderboardSet?.(th.playerSlot, board, score);
+        if (!this.hooks.onLeaderboardSet) {
+          this.warnMissingDataStore('ds_lb_set');
+          return;
+        }
+        this.hooks.onLeaderboardSet(th.playerSlot, board, score);
         return;
       }
 

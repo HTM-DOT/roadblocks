@@ -3070,7 +3070,8 @@ export class RenderBatches {
         if (anim) animOn = sampleAnimation(anim, world.simTime - world.pLookAnimStart[i], this.animPose);
       }
       const pose = this.animPose;
-      const py = animOn ? pyBase + pose[10] * sy : pyBase; // pose[10] = rootY
+      const isSeated = world.pSeatedBrick[i] >= 0;
+      const py = (animOn ? pyBase + pose[10] * sy : pyBase) - (isSeated ? 1.35 * sy : 0); // pose[10] = rootY
       const cullK = look && look.acc.length > 0 ? 3 : 1; // accessories can reach past the body box
       if (
         hasFrustum &&
@@ -3092,14 +3093,25 @@ export class RenderBatches {
       let leftArmRot = -legSwing * 0.9;
       let rightArmRot = legSwing * 0.9;
 
-      if (world.pClimbing[i]) {
+      let lLegA = legSwing, rLegA = -legSwing, lArmR = 0, rArmR = 0, lLegR = 0, rLegR = 0, headPitch = 0, headYaw = 0;
+      if (isSeated) {
+        lLegA = -1.48;
+        rLegA = -1.48;
+        lLegR = -0.06;
+        rLegR = 0.06;
+        leftArmRot = -1.15;
+        rightArmRot = -1.15;
+      } else if (world.pClimbing[i]) {
         legSwing = Math.sin(phase * 1.4) * 0.65;
+        lLegA = legSwing;
+        rLegA = -legSwing;
         leftArmRot = -2.3 + Math.sin(phase * 1.4) * 0.55;
         rightArmRot = -2.3 - Math.sin(phase * 1.4) * 0.55;
       } else if (!world.pGrounded[i]) {
         leftArmRot = -2.45;
         rightArmRot = -2.45;
-        legSwing = 0.28;
+        lLegA = 0.28;
+        rLegA = -0.28;
       }
 
       const tool = world.getEquippedToolId(i);
@@ -3117,7 +3129,6 @@ export class RenderBatches {
       }
 
       // Custom animation replaces the procedural pose (ANIM_CHANNELS order; swing + = forward, raise + = outward)
-      let lLegA = legSwing, rLegA = -legSwing, lArmR = 0, rArmR = 0, lLegR = 0, rLegR = 0, headPitch = 0, headYaw = 0;
       if (animOn) {
         const D = Math.PI / 180;
         headPitch = pose[0] * D; headYaw = pose[1] * D;

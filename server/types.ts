@@ -172,6 +172,14 @@ export interface PublishedPlaceSummary {
   updatedAt: number;
 }
 
+export interface PlaceTeamDef {
+  id: number;
+  name: string;
+  colorIdx: number;
+  hex?: string;
+  autoAssign?: boolean;
+}
+
 export interface OfficialPlaceJson {
   format: 'roadblocks-place-v1';
   id: PlaceId;
@@ -189,6 +197,7 @@ export interface OfficialPlaceJson {
   customGui: GuiElement[];
   customAnimations?: CustomAnimation[];
   joints: JointDef[];
+  teams?: PlaceTeamDef[];
   thumbCamera: StudioCameraPose;
   cameraPoses: [StudioCameraPose, StudioCameraPose, StudioCameraPose];
   corridor?: { sessionsPerRound: number };
@@ -213,6 +222,7 @@ export interface PublishedPlaceRecord {
   customGui?: GuiElement[];
   customAnimations?: CustomAnimation[];
   joints?: JointDef[];
+  teams?: PlaceTeamDef[];
   killPlaneY?: number;
   copyLocked?: boolean; // default true: prevents other users from opening/copying in Studio or viewing server scripts
   persistentWorld?: boolean;
@@ -271,6 +281,11 @@ export interface DataStoreBackend {
   loadWorldState(placeId: string): Promise<PersistedWorldState>;
   mergeWorldDelta(placeId: string, delta: WorldStateDelta): Promise<{ applied: boolean; currentVersion: number }>;
   resetWorldState(placeId: string): Promise<number>;
+  deletePlayerKey?(placeId: string, userId: string, key: string): Promise<void>;
+  listPlacePlayerData?(placeId: string, limit?: number): Promise<Array<{ userId: string; data: PlayerDataMap }>>;
+  clearLeaderboard?(placeId: string, boardKey: string): Promise<void>;
+  loadGlobalData?(placeId: string): Promise<PlayerDataMap>;
+  saveGlobalKey?(placeId: string, key: string, val: DataStorePrimitive | null): Promise<void>;
 }
 
 export interface PlaceGamepassRecord {

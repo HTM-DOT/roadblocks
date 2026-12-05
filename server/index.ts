@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import express, { type Request, type Response } from 'express';
 import { RoadblocksRepository, verifyPassword } from './db';
 import { WsRoomHub } from './rooms';
-import { InMemoryDataStore, PostgresDataStore } from './datastore';
+import { InMemoryDataStore, PostgresDataStore, sanitizeDataStoreKey, sanitizeDataStoreValue } from './datastore';
 import {
   MAX_STUDIO_BRICKS,
   packBricks,
@@ -16,6 +16,7 @@ import {
   sanitizePlaceForPlay,
   type UserRecord,
   type UserPublicSummary,
+  type PlaceTeamDef,
   type PublishedPlaceRecord,
   type CustomCatalogItem,
   type SavedOutfitRecord,
@@ -740,6 +741,24 @@ export async function startServer(
             ...(typeof j.restLength === 'number' && Number.isFinite(j.restLength) ? { restLength: Math.max(0.1, Math.min(200, j.restLength)) } : {}),
           }));
       })(),
+      teams: (() => {
+        if (!Array.isArray(body.teams)) return existing?.teams;
+        const usedIds = new Set<number>();
+        const out: PlaceTeamDef[] = [];
+        for (const raw of body.teams) {
+          if (out.length >= 16) break;
+          if (!raw || typeof raw !== 'object') continue;
+          const id = Number.isInteger(raw.id) && raw.id >= 0 && raw.id <= 15 ? raw.id : -1;
+          if (id < 0 || usedIds.has(id)) continue;
+          usedIds.add(id);
+          const name = String(raw.name ?? '').trim().slice(0, 24) || `Team ${id + 1}`;
+          const colorIdx = Math.max(0, Math.min(23, Math.floor(Number(raw.colorIdx) || 0)));
+          const hex = typeof raw.hex === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.hex) ? raw.hex : undefined;
+          const autoAssign = raw.autoAssign !== false;
+          out.push(hex ? { id, name, colorIdx, hex, autoAssign } : { id, name, colorIdx, autoAssign });
+        }
+        return out;
+      })(),
       killPlaneY: typeof body.killPlaneY === 'number' && Number.isFinite(body.killPlaneY) ? Math.max(-256, Math.min(256, body.killPlaneY)) : -28,
       copyLocked: body.copyLocked === false ? false : true,
       // A republish that omits the flag must not silently turn persistence off.
@@ -780,6 +799,90 @@ export async function startServer(
     } catch (err) {
       console.error(`[datastore] world reset failed (${place.id}):`, err);
       res.status(500).json({ error: 'Could not reset the world. Try again.' });
+    }
+  });
+
+  app.get('/api/places/:id/datastore', rateLimit('dsread', 30, 60_000), async (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in to inspect DataStore.' }); return; }
+    const place = repo.state.places[req.params.id];
+    if (!place) { res.status(404).json({ error: 'Place not found.' }); return; }
+    if (place.creatorId !== user.id) { res.status(403).json({ error: 'Only the creator can inspect this Place DataStore.' }); return; }
+    try {
+      const [globals, rawPlayers, leaderboards] = await Promise.all([
+        datastore.loadGlobalData(place.id),
+        datastore.listPlacePlayerData(place.id, 100),
+        datastore.listPlaceLeaderboards(place.id, 10),
+      ]);
+      const players = rawPlayers.map((entry) => ({
+        userId: entry.userId,
+        username: repo.findUserById(entry.userId)?.username || entry.userId,
+        data: entry.data,
+      }));
+      res.json({ globals, players, leaderboards });
+    } catch (err) {
+      console.error(`[datastore] inspect failed (${place.id}):`, err);
+      res.status(500).json({ error: 'Could not load DataStore.' });
+    }
+  });
+
+  app.put('/api/places/:id/datastore/player/:userId', rateLimit('dswrite', 30, 60_000), async (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in to edit DataStore.' }); return; }
+    const place = repo.state.places[req.params.id];
+    if (!place) { res.status(404).json({ error: 'Place not found.' }); return; }
+    if (place.creatorId !== user.id) { res.status(403).json({ error: 'Only the creator can edit this Place DataStore.' }); return; }
+    const targetUserId = String(req.params.userId || '').trim().slice(0, 64);
+    const key = sanitizeDataStoreKey(req.body?.key);
+    const val = sanitizeDataStoreValue(req.body?.value);
+    if (!targetUserId || !key) { res.status(400).json({ error: 'Invalid userId or key.' }); return; }
+    if (val === null) { res.status(400).json({ error: 'Value must be a string, finite number, or boolean.' }); return; }
+    try {
+      const cur = await datastore.loadPlayerData(place.id, targetUserId);
+      Object.defineProperty(cur, key, { value: val, enumerable: true, writable: true, configurable: true });
+      await datastore.savePlayerData(place.id, targetUserId, cur);
+      hub.invalidatePlaceDataStore(place.id, { userId: targetUserId, key, val });
+      res.json({ ok: true, key, value: val });
+    } catch (err) {
+      console.error(`[datastore] update key failed (${place.id}):`, err);
+      res.status(500).json({ error: 'Could not update DataStore key.' });
+    }
+  });
+
+  app.delete('/api/places/:id/datastore/player/:userId/:key', rateLimit('dswrite', 30, 60_000), async (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in to edit DataStore.' }); return; }
+    const place = repo.state.places[req.params.id];
+    if (!place) { res.status(404).json({ error: 'Place not found.' }); return; }
+    if (place.creatorId !== user.id) { res.status(403).json({ error: 'Only the creator can edit this Place DataStore.' }); return; }
+    const targetUserId = String(req.params.userId || '').trim().slice(0, 64);
+    const key = sanitizeDataStoreKey(req.params.key);
+    if (!targetUserId || !key) { res.status(400).json({ error: 'Invalid userId or key.' }); return; }
+    try {
+      await datastore.deletePlayerKey(place.id, targetUserId, key);
+      hub.invalidatePlaceDataStore(place.id, { userId: targetUserId, key, val: null });
+      res.json({ ok: true });
+    } catch (err) {
+      console.error(`[datastore] delete key failed (${place.id}):`, err);
+      res.status(500).json({ error: 'Could not delete DataStore key.' });
+    }
+  });
+
+  app.delete('/api/places/:id/datastore/leaderboard/:boardKey', rateLimit('dswrite', 20, 60_000), async (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in to edit DataStore.' }); return; }
+    const place = repo.state.places[req.params.id];
+    if (!place) { res.status(404).json({ error: 'Place not found.' }); return; }
+    if (place.creatorId !== user.id) { res.status(403).json({ error: 'Only the creator can edit this Place DataStore.' }); return; }
+    const boardKey = sanitizeDataStoreKey(req.params.boardKey);
+    if (!boardKey) { res.status(400).json({ error: 'Invalid leaderboard key.' }); return; }
+    try {
+      await datastore.clearLeaderboard(place.id, boardKey);
+      hub.invalidatePlaceDataStore(place.id, { clearBoard: boardKey });
+      res.json({ ok: true });
+    } catch (err) {
+      console.error(`[datastore] clear leaderboard failed (${place.id}):`, err);
+      res.status(500).json({ error: 'Could not clear leaderboard.' });
     }
   });
 

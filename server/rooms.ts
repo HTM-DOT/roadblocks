@@ -8,7 +8,7 @@ import crypto from 'node:crypto';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { Pool, Client as PgClient } from 'pg';
 import { pgSslOption, type RoadblocksRepository } from './db';
-import type { DataStoreBackend, LiveWsServerInfo, WorldStateDelta } from './types';
+import type { DataStoreBackend, DataStorePrimitive, LiveWsServerInfo, WorldStateDelta } from './types';
 import { defaultAvatar, type AvatarConfig } from '../src/engine/avatar';
 import { MAX_PLAYERS } from '../src/engine/physics';
 import { PLACE_BY_ID, type PlaceId } from '../src/platform/places';
@@ -68,6 +68,20 @@ type BusMessage =
   | { kind: 'rooms_sync'; from: string; seq?: number }
   | { kind: 'world_delta'; from: string; seq?: number; placeId: string; originRoomId: string; delta: WorldStateDelta }
   | { kind: 'world_reset'; from: string; seq?: number; placeId: string; newVersion: number }
+  | {
+      kind: 'datastore_invalidate';
+      from: string;
+      seq?: number;
+      placeId: string;
+      opts: {
+        userId?: string;
+        key?: string;
+        val?: DataStorePrimitive | null;
+        clearBoard?: string;
+        globalKey?: string;
+        globalVal?: DataStorePrimitive | null;
+      };
+    }
   | { kind: 'bin'; from: string; seq?: number; toClientId?: string; roomId?: string; excludeClientId?: string; b64: string; z?: 1 }
   | { kind: 'bin_to_room'; from: string; seq?: number; roomId: string; senderClientId: string; b64: string; z?: 1 }
   | { kind: 'room_join'; from: string; seq?: number; roomId: string; member: SharedMember; isRejoin?: boolean }
@@ -505,6 +519,37 @@ export class WsRoomHub {
     this.publishBus({ kind: 'world_reset', from: this.isolateId, placeId, newVersion });
   }
 
+  private invalidatePlaceDataStoreLocal(
+    placeId: string,
+    opts: {
+      userId?: string;
+      key?: string;
+      val?: DataStorePrimitive | null;
+      clearBoard?: string;
+      globalKey?: string;
+      globalVal?: DataStorePrimitive | null;
+    }
+  ): void {
+    for (const gr of this.gameRooms.values()) {
+      if (gr.placeId === placeId) gr.invalidateDataStore(opts);
+    }
+  }
+
+  public invalidatePlaceDataStore(
+    placeId: string,
+    opts: {
+      userId?: string;
+      key?: string;
+      val?: DataStorePrimitive | null;
+      clearBoard?: string;
+      globalKey?: string;
+      globalVal?: DataStorePrimitive | null;
+    }
+  ): void {
+    this.invalidatePlaceDataStoreLocal(placeId, opts);
+    this.publishBus({ kind: 'datastore_invalidate', from: this.isolateId, placeId, opts });
+  }
+
   private handleBusPayload(raw: string): void {
     let msg: BusMessage;
     try {
@@ -570,6 +615,11 @@ export class WsRoomHub {
 
     if (msg.kind === 'world_reset') {
       this.applyWorldResetLocal(msg.placeId, msg.newVersion);
+      return;
+    }
+
+    if (msg.kind === 'datastore_invalidate') {
+      this.invalidatePlaceDataStoreLocal(msg.placeId, msg.opts);
       return;
     }
 

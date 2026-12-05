@@ -19,9 +19,17 @@ const PLAYER_MAX_KEYS = 64;
 const PLAYER_MAX_BYTES = 16 * 1024;
 const BOARDS_MAX_PER_PLACE = 8;
 const GLOBAL_MAX_KEYS = 128;
-const GLOBAL_MAX_BYTES = 32 * 1024;
+const GLOBAL_MAX_BYTES = 16 * 1024;
 const TAG_MAX_KEYS = 512;
 const TAG_MAX_BYTES = 64 * 1024;
+const RESERVED_DATASTORE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+export function sanitizeDataStoreKey(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const k = raw.trim();
+  if (!k || k.length > 64 || RESERVED_DATASTORE_KEYS.has(k)) return null;
+  return k;
+}
 
 export function sanitizeDataStoreValue(val: unknown): DataStorePrimitive | null {
   if (typeof val === 'string') return val.slice(0, 256);
@@ -35,9 +43,14 @@ export function fitPlayerData(data: PlayerDataMap): PlayerDataMap {
   return fitRecord(primitiveEntries(data), PLAYER_MAX_KEYS, PLAYER_MAX_BYTES);
 }
 
+export function fitGlobalData(data: PlayerDataMap): PlayerDataMap {
+  return fitRecord(primitiveEntries(data), GLOBAL_MAX_KEYS, GLOBAL_MAX_BYTES);
+}
+
 function primitiveEntries(src: Record<string, unknown> | undefined): Array<[string, DataStorePrimitive]> {
   const out: Array<[string, DataStorePrimitive]> = [];
   for (const [k, v] of Object.entries(src ?? {})) {
+    if (!k || RESERVED_DATASTORE_KEYS.has(k)) continue;
     const s = sanitizeDataStoreValue(v);
     if (s !== null) out.push([k, s]);
   }
@@ -49,8 +62,9 @@ function fitRecord<T>(entries: Array<[string, T]>, maxKeys: number, maxBytes: nu
   const out: Record<string, T> = {};
   let count = 0;
   for (const [k, v] of entries) {
+    if (!k || RESERVED_DATASTORE_KEYS.has(k)) continue;
     if (count >= maxKeys) break;
-    out[k] = v;
+    Object.defineProperty(out, k, { value: v, enumerable: true, writable: true, configurable: true });
     if (Buffer.byteLength(JSON.stringify(out)) > maxBytes) {
       delete out[k];
       break;
@@ -245,6 +259,74 @@ export class InMemoryDataStore implements DataStoreBackend {
     this.scheduleSave();
     return w.version;
   }
+
+  public async deletePlayerKey(placeId: string, userId: string, key: string): Promise<void> {
+    const cleanKey = sanitizeDataStoreKey(key);
+    if (!cleanKey) return;
+    const pk = playerKey(placeId, userId);
+    const cur = this.players.get(pk);
+    if (!cur || !Object.prototype.hasOwnProperty.call(cur, cleanKey)) return;
+    const next = { ...cur };
+    delete next[cleanKey];
+    if (Object.keys(next).length === 0) this.players.delete(pk);
+    else this.players.set(pk, next);
+    this.scheduleSave();
+  }
+
+  public async listPlacePlayerData(placeId: string, limit = 100): Promise<Array<{ userId: string; data: PlayerDataMap }>> {
+    const max = Math.max(1, Math.min(200, Number.isFinite(limit) ? Math.floor(limit) : 100));
+    const out: Array<{ userId: string; data: PlayerDataMap }> = [];
+    for (const [k, data] of this.players.entries()) {
+      if (out.length >= max) break;
+      try {
+        const parsed = JSON.parse(k) as [string, string];
+        if (Array.isArray(parsed) && parsed[0] === placeId && typeof parsed[1] === 'string') {
+          out.push({ userId: parsed[1], data: { ...data } });
+        }
+      } catch {
+        // ignore malformed key
+      }
+    }
+    return out;
+  }
+
+  public async clearLeaderboard(placeId: string, boardKey: string): Promise<void> {
+    const places = this.boards.get(placeId);
+    if (!places || !places.delete(boardKey)) return;
+    if (places.size === 0) this.boards.delete(placeId);
+    this.scheduleSave();
+  }
+
+  public async listPlaceLeaderboards(placeId: string, topLimit = 10): Promise<Record<string, LeaderboardEntry[]>> {
+    const places = this.boards.get(placeId);
+    const out: Record<string, LeaderboardEntry[]> = {};
+    if (!places) return out;
+    for (const boardKey of places.keys()) {
+      out[boardKey] = await this.getLeaderboardTop(placeId, boardKey, topLimit);
+    }
+    return out;
+  }
+
+  public async loadGlobalData(placeId: string): Promise<PlayerDataMap> {
+    return { ...this.world(placeId).globalVars };
+  }
+
+  public async saveGlobalKey(placeId: string, key: string, val: DataStorePrimitive | null): Promise<void> {
+    const cleanKey = sanitizeDataStoreKey(key);
+    if (!cleanKey) return;
+    const w = this.world(placeId);
+    const next: PlayerDataMap = { ...w.globalVars };
+    if (val === null) {
+      if (!Object.prototype.hasOwnProperty.call(next, cleanKey)) return;
+      delete next[cleanKey];
+    } else {
+      const cleanVal = sanitizeDataStoreValue(val);
+      if (cleanVal === null) return;
+      Object.defineProperty(next, cleanKey, { value: cleanVal, enumerable: true, writable: true, configurable: true });
+    }
+    w.globalVars = fitRecord(primitiveEntries(next), GLOBAL_MAX_KEYS, GLOBAL_MAX_BYTES);
+    this.scheduleSave();
+  }
 }
 
 export class PostgresDataStore implements DataStoreBackend {
@@ -431,5 +513,84 @@ export class PostgresDataStore implements DataStoreBackend {
       [placeId]
     );
     return Number(res.rows[0].version);
+  }
+
+  public async deletePlayerKey(placeId: string, userId: string, key: string): Promise<void> {
+    const cleanKey = sanitizeDataStoreKey(key);
+    if (!cleanKey) return;
+    await this.ensureTables();
+    await this.pool.query(
+      `UPDATE roadblocks_player_data SET data = data - $3, updated_at = NOW() WHERE place_id = $1 AND user_id = $2`,
+      [placeId, userId, cleanKey]
+    );
+  }
+
+  public async listPlacePlayerData(placeId: string, limit = 100): Promise<Array<{ userId: string; data: PlayerDataMap }>> {
+    await this.ensureTables();
+    const max = Math.max(1, Math.min(200, Number.isFinite(limit) ? Math.floor(limit) : 100));
+    const res = await this.pool.query(
+      `SELECT user_id, data FROM roadblocks_player_data WHERE place_id = $1 ORDER BY updated_at DESC LIMIT $2`,
+      [placeId, max]
+    );
+    return res.rows.map((r) => ({
+      userId: String(r.user_id),
+      data: (r.data as PlayerDataMap | undefined) ?? {},
+    }));
+  }
+
+  public async clearLeaderboard(placeId: string, boardKey: string): Promise<void> {
+    await this.ensureTables();
+    await this.pool.query(
+      `DELETE FROM roadblocks_place_leaderboard WHERE place_id = $1 AND board_key = $2`,
+      [placeId, boardKey]
+    );
+  }
+
+  public async listPlaceLeaderboards(placeId: string, topLimit = 10): Promise<Record<string, LeaderboardEntry[]>> {
+    await this.ensureTables();
+    const res = await this.pool.query(
+      `SELECT DISTINCT board_key FROM roadblocks_place_leaderboard WHERE place_id = $1 ORDER BY board_key ASC LIMIT $2`,
+      [placeId, BOARDS_MAX_PER_PLACE]
+    );
+    const out: Record<string, LeaderboardEntry[]> = {};
+    for (const r of res.rows) {
+      const bk = String(r.board_key);
+      out[bk] = await this.getLeaderboardTop(placeId, bk, topLimit);
+    }
+    return out;
+  }
+
+  public async loadGlobalData(placeId: string): Promise<PlayerDataMap> {
+    const w = await this.loadWorldState(placeId);
+    return { ...(w.globalVars ?? {}) };
+  }
+
+  public async saveGlobalKey(placeId: string, key: string, val: DataStorePrimitive | null): Promise<void> {
+    const cleanKey = sanitizeDataStoreKey(key);
+    if (!cleanKey) return;
+    await this.ensureTables();
+    await this.pool.query(
+      `INSERT INTO roadblocks_world_state (place_id) VALUES ($1) ON CONFLICT (place_id) DO NOTHING`,
+      [placeId]
+    );
+    if (val === null) {
+      await this.pool.query(
+        `UPDATE roadblocks_world_state SET global_vars = global_vars - $2, updated_at = NOW() WHERE place_id = $1`,
+        [placeId, cleanKey]
+      );
+      return;
+    }
+    const cleanVal = sanitizeDataStoreValue(val);
+    if (cleanVal === null) return;
+    const patch = JSON.stringify({ [cleanKey]: cleanVal });
+    await this.pool.query(
+      `UPDATE roadblocks_world_state
+       SET global_vars = global_vars || $2::jsonb,
+           updated_at = NOW()
+       WHERE place_id = $1
+         AND (SELECT COUNT(*) FROM jsonb_object_keys(global_vars || $2::jsonb)) <= ${GLOBAL_MAX_KEYS}
+         AND octet_length((global_vars || $2::jsonb)::text) <= ${GLOBAL_MAX_BYTES}`,
+      [placeId, patch]
+    );
   }
 }

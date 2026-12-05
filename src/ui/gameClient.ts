@@ -80,7 +80,17 @@ function toolSvg(toolId: number): string {
 }
 
 function escapeHtml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function contrastTextForHex(hex: string): string {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return '#ffffff';
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return lum > 0.5 ? '#111827' : '#ffffff';
 }
 
 export class InPageGameClient implements HudBridge {
@@ -141,6 +151,10 @@ export class InPageGameClient implements HudBridge {
   private hpGhostEl!: HTMLElement;
   private hpTextEl!: HTMLElement;
   private lastHotbarKey = '';
+  private lastDsKey = '';
+  private lastCrosshairVisible = false;
+  private dsPanelEl: HTMLElement | null = null;
+  private dsBodyEl: HTMLElement | null = null;
 
   // Classic Esc Platform Menu
   private menuOverlay!: HTMLElement;
@@ -212,9 +226,11 @@ export class InPageGameClient implements HudBridge {
       localName: platformApi.getActiveUsername(),
       localAvatar: platformApi.getActiveAvatar(),
       localCustomTShirt: platformApi.getActiveCustomTShirtPixels(),
-      customPlace: req.customPlace ? { title: req.customPlace.title, bricks: req.customPlace.packedBricks ? unpackBricks(req.customPlace.packedBricks) : (req.customPlace.bricks || []), tools: req.customPlace.tools, scripts: req.customPlace.scripts, customSfx: req.customPlace.customSfx, customTools: req.customPlace.customTools, customGui: req.customPlace.customGui, customAnimations: req.customPlace.customAnimations, joints: req.customPlace.joints, killPlaneY: req.customPlace.killPlaneY, corridor: !!req.customPlace.corridor } : undefined,
+      customPlace: req.customPlace ? { title: req.customPlace.title, bricks: req.customPlace.packedBricks ? unpackBricks(req.customPlace.packedBricks) : (req.customPlace.bricks || []), tools: req.customPlace.tools, scripts: req.customPlace.scripts, customSfx: req.customPlace.customSfx, customTools: req.customPlace.customTools, customGui: req.customPlace.customGui, customAnimations: req.customPlace.customAnimations, joints: req.customPlace.joints, teams: req.customPlace.teams, killPlaneY: req.customPlace.killPlaneY, corridor: !!req.customPlace.corridor } : undefined,
       onScriptLog: (line) => this.appendScriptLog(line),
-      playtestDataStore: !!req.isStudioTest,
+      playtestDataStore: !!req.isStudioTest || (!(req.mode === 'ws-join' || req.mode === 'ws-host') && !!req.customPlace),
+      playtestPersistPlaceId: !(req.mode === 'ws-join' || req.mode === 'ws-host') && !!req.customPlace && !req.isStudioTest ? req.placeId : null,
+      onCrosshairFrame: (x, y, _freeCursor, overEnemy, visible) => this.updateCrosshairFrame(x, y, overEnemy, visible),
       qualityScale: prof.settings.qualityScale,
       volume: prof.settings.volume,
       shiftLock: prof.settings.shiftLock,
@@ -406,7 +422,7 @@ export class InPageGameClient implements HudBridge {
             <button id="gc-lb-toggle" type="button" tabindex="-1" class="sm:hidden classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer" aria-label="Toggle Players">Players</button>
             <button id="gc-shiftlock" type="button" tabindex="-1" class="hidden sm:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Shift-Lock</button>
             <button id="gc-audio" type="button" tabindex="-1" class="hidden sm:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">SFX On</button>
-            ${this.req.isStudioTest ? `<button id="gc-stop-test" type="button" tabindex="-1" class="rbx-btn-red text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer">Stop Testing</button><button id="gc-clear-test-data" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Clear Test Data</button>` : ""}<button id="gc-reset" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Reset [R]</button>
+            ${this.req.isStudioTest ? `<button id="gc-stop-test" type="button" tabindex="-1" class="rbx-btn-red text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer">Stop Testing</button><button id="gc-ds-toggle" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">DataStore</button><button id="gc-clear-test-data" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Clear Test Data</button>` : ""}<button id="gc-reset" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Reset [R]</button>
           </div>
         </div>
 
@@ -454,6 +470,18 @@ export class InPageGameClient implements HudBridge {
         </div>
 
         ${this.req.isStudioTest ? `
+        <div id="gc-ds-panel" class="fixed top-12 right-60 w-72 max-h-72 overflow-y-auto hud-panel px-2.5 py-2 text-[11px] text-white z-25 hidden">
+          <div class="flex items-center justify-between gap-2 pb-1 mb-1.5 border-b border-white/20">
+            <span class="font-extrabold text-[#ffdf33]">Playtest DataStore</span>
+            <label class="flex items-center gap-1 text-[10px] font-bold cursor-pointer">
+              <input id="gc-ds-persist" type="checkbox" /> Persist
+            </label>
+          </div>
+          <div id="gc-ds-body" class="space-y-2 font-mono text-[11px]"></div>
+          <div class="pt-1.5 mt-1.5 border-t border-white/20 flex justify-end">
+            <button id="gc-ds-clear-all" type="button" tabindex="-1" class="rbx-btn-red text-white text-[10px] font-bold px-2 py-0.5 rounded cursor-pointer">Clear All</button>
+          </div>
+        </div>
         <div id="gc-script-debug" class="fixed bottom-4 right-3 w-72 max-h-36 overflow-y-auto hud-panel px-2.5 py-1.5 text-[11px] font-mono text-[#dbeafe] z-20 hidden">
           <div class="font-bold text-[#ffdf33] mb-0.5">Script Debug Console</div>
           <div id="gc-script-debug-lines" class="space-y-0.5"></div>
@@ -609,7 +637,34 @@ export class InPageGameClient implements HudBridge {
       this.audioBtn.textContent = this.engine.sound.isMuted() ? 'SFX Off' : 'SFX On';
     });
     this.container.querySelector('#gc-stop-test')?.addEventListener('click', () => this.leaveGame());
-    this.container.querySelector('#gc-clear-test-data')?.addEventListener('click', () => this.engine.clearPlaytestData());
+    this.dsPanelEl = this.container.querySelector('#gc-ds-panel');
+    this.dsBodyEl = this.container.querySelector('#gc-ds-body');
+    this.container.querySelector('#gc-ds-toggle')?.addEventListener('click', () => {
+      if (!this.dsPanelEl) return;
+      this.dsPanelEl.classList.toggle('hidden');
+      if (!this.dsPanelEl.classList.contains('hidden')) {
+        this.lastDsKey = '';
+        this.renderPlaytestDataStorePanel();
+      }
+    });
+    this.container.querySelector('#gc-ds-persist')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      const ds = this.engine.getPlaytestDataStore();
+      if (checked) {
+        ds.enablePersistence(this.req.placeId || 'draft-studio');
+      } else {
+        ds.setPersist(false);
+      }
+      this.lastDsKey = '';
+      this.renderPlaytestDataStorePanel();
+    });
+    const clearDs = () => {
+      this.engine.clearPlaytestData();
+      this.lastDsKey = '';
+      this.renderPlaytestDataStorePanel();
+    };
+    this.container.querySelector('#gc-clear-test-data')?.addEventListener('click', clearDs);
+    this.container.querySelector('#gc-ds-clear-all')?.addEventListener('click', clearDs);
     this.container.querySelector('#gc-reset')?.addEventListener('click', () => {
       this.engine.triggerResetCharacter();
     });
@@ -1170,16 +1225,6 @@ export class InPageGameClient implements HudBridge {
     }
 
     this.shiftBtn.textContent = shiftLock ? 'Shift-Lock: ON' : 'Shift-Lock';
-    const eqToolId = world.getEquippedToolId(localSlot);
-    const showAim = this.engine.phase === 'playing' && (shiftLock || this.engine.camDist < 1.2 || this.engine.aiming || world.isRangedTool(eqToolId));
-    this.crosshairEl.classList.toggle('hidden', !showAim);
-    if (showAim) {
-      const ch = this.engine.getCrosshairScreenPos();
-      this.crosshairEl.style.left = `${Math.round(ch.x)}px`;
-      this.crosshairEl.style.top = `${Math.round(ch.y)}px`;
-      this.crosshairEl.style.color = this.engine.aimOverEnemy ? '#ff4757' : (this.engine.aiming ? '#ffdf33' : '#ffffff');
-      this.crosshairEl.style.transform = `translate(-50%, -50%) scale(${this.engine.aiming ? 0.8 : 1.0})`;
-    }
 
     // Health bar
     const hp = Math.max(0, Math.round(world.pHp[localSlot]));
@@ -1229,25 +1274,170 @@ export class InPageGameClient implements HudBridge {
       });
     }
 
-    // Leaderboard
-    const rows: Array<{ slot: number; name: string; wins: number; kos: number }> = [];
+    // Leaderboard (grouped by team when world.teamDefs.length > 0)
+    const rows: Array<{ slot: number; name: string; wins: number; kos: number; team: number }> = [];
     for (let i = 0; i < MAX_PLAYERS; i++) {
       if (!world.pConnected[i]) continue;
-      rows.push({ slot: i, name: world.pNames[i], wins: world.pWins[i], kos: world.pKos[i] });
+      rows.push({ slot: i, name: world.pNames[i], wins: world.pWins[i], kos: world.pKos[i], team: world.pTeam[i] });
     }
-    rows.sort((a, b) => b.wins - a.wins || b.kos - a.kos);
-    const lbKey = rows.map((r) => `${r.slot}:${r.name}:${r.wins}:${r.kos}`).join('|');
-    if (lbKey !== this.lastLbKey) {
-      this.lastLbKey = lbKey;
-      this.lbBody.innerHTML = rows
-        .map((r) => `
-          <div class="px-2.5 py-1 flex items-center justify-between ${r.slot === localSlot ? 'bg-[#ffd426] text-[#3d2600] font-bold' : 'text-white hud-text-shadow'}">
-            <span class="truncate max-w-[118px]">${escapeHtml(r.name)}</span>
-            <span class="flex gap-4 font-mono tabular-nums"><span>${r.wins}</span><span>${r.kos}</span></span>
-          </div>
-        `)
-        .join('');
+    if (world.teamDefs.length > 0) {
+      const teamScoresSig = world.teamDefs.map((t) => `${t.id}:${t.name}:${world.teamScores[t.id] || 0}`).join(',');
+      const lbKey = `T|${teamScoresSig}|${rows.map((r) => `${r.slot}:${r.team}:${r.name}:${r.wins}:${r.kos}`).join('|')}`;
+      if (lbKey !== this.lastLbKey) {
+        this.lastLbKey = lbKey;
+        const knownIds = new Set(world.teamDefs.map((t) => t.id));
+        const groups = world.teamDefs.map((t) => {
+          const members = rows.filter((r) => r.team === t.id).sort((a, b) => b.wins - a.wins || b.kos - a.kos);
+          const sumWins = members.reduce((acc, m) => acc + m.wins, 0);
+          const score = world.teamScores[t.id] !== 0 ? world.teamScores[t.id] : sumWins;
+          const hex = t.hex || BRICK_PALETTE[t.colorIdx]?.hex || '#2563eb';
+          return { id: t.id, name: t.name, hex, score, members };
+        });
+        groups.sort((a, b) => b.score - a.score || a.id - b.id);
+        const unassigned = rows.filter((r) => !knownIds.has(r.team)).sort((a, b) => b.wins - a.wins || b.kos - a.kos);
+        const parts: string[] = [];
+        for (const g of groups) {
+          const fg = contrastTextForHex(g.hex);
+          parts.push(`
+            <div class="px-2.5 py-0.5 flex items-center justify-between text-[11px] font-extrabold" style="background:${escapeHtml(g.hex)};color:${fg}">
+              <span class="truncate max-w-[140px]">${escapeHtml(g.name)}</span>
+              <span class="font-mono tabular-nums">${g.score}</span>
+            </div>
+          `);
+          for (const r of g.members) {
+            parts.push(`
+              <div class="px-2.5 py-1 flex items-center justify-between ${r.slot === localSlot ? 'bg-[#ffd426] text-[#3d2600] font-bold' : 'text-white hud-text-shadow'}">
+                <span class="truncate max-w-[118px]">${escapeHtml(r.name)}</span>
+                <span class="flex gap-4 font-mono tabular-nums"><span>${r.wins}</span><span>${r.kos}</span></span>
+              </div>
+            `);
+          }
+        }
+        if (unassigned.length > 0) {
+          parts.push(`<div class="px-2.5 py-0.5 text-[11px] font-bold bg-[#334155] text-white">Neutral</div>`);
+          for (const r of unassigned) {
+            parts.push(`
+              <div class="px-2.5 py-1 flex items-center justify-between ${r.slot === localSlot ? 'bg-[#ffd426] text-[#3d2600] font-bold' : 'text-white hud-text-shadow'}">
+                <span class="truncate max-w-[118px]">${escapeHtml(r.name)}</span>
+                <span class="flex gap-4 font-mono tabular-nums"><span>${r.wins}</span><span>${r.kos}</span></span>
+              </div>
+            `);
+          }
+        }
+        this.lbBody.innerHTML = parts.join('');
+      }
+    } else {
+      rows.sort((a, b) => b.wins - a.wins || b.kos - a.kos);
+      const lbKey = rows.map((r) => `${r.slot}:${r.name}:${r.wins}:${r.kos}`).join('|');
+      if (lbKey !== this.lastLbKey) {
+        this.lastLbKey = lbKey;
+        this.lbBody.innerHTML = rows
+          .map((r) => `
+            <div class="px-2.5 py-1 flex items-center justify-between ${r.slot === localSlot ? 'bg-[#ffd426] text-[#3d2600] font-bold' : 'text-white hud-text-shadow'}">
+              <span class="truncate max-w-[118px]">${escapeHtml(r.name)}</span>
+              <span class="flex gap-4 font-mono tabular-nums"><span>${r.wins}</span><span>${r.kos}</span></span>
+            </div>
+          `)
+          .join('');
+      }
     }
+
+    if (this.dsPanelEl && !this.dsPanelEl.classList.contains('hidden')) {
+      this.renderPlaytestDataStorePanel();
+    }
+  }
+
+  private updateCrosshairFrame(x: number, y: number, overEnemy: boolean, visible: boolean): void {
+    if (this.disposed) return;
+    if (visible !== this.lastCrosshairVisible) {
+      this.lastCrosshairVisible = visible;
+      this.crosshairEl.classList.toggle('hidden', !visible);
+    }
+    if (visible) {
+      this.crosshairEl.style.left = `${Math.round(x)}px`;
+      this.crosshairEl.style.top = `${Math.round(y)}px`;
+      this.crosshairEl.style.color = overEnemy ? '#ff4757' : (this.engine.aiming ? '#ffdf33' : '#ffffff');
+      this.crosshairEl.style.transform = `translate(-50%, -50%) scale(${this.engine.aiming ? 0.8 : 1.0})`;
+    }
+  }
+
+  private renderPlaytestDataStorePanel(): void {
+    if (!this.dsBodyEl) return;
+    const ds = this.engine.getPlaytestDataStore();
+    const snap = ds.snapshot();
+    const sig = JSON.stringify(snap);
+    if (sig === this.lastDsKey) return;
+    this.lastDsKey = sig;
+
+    const playerEntries = Object.entries(snap.players);
+    const globalEntries = Object.entries(snap.globals);
+    const boardEntries = Object.entries(snap.boards);
+    const parts: string[] = [];
+
+    parts.push(`<div class="font-bold text-[#93c5fd]">Players (${playerEntries.length})</div>`);
+    if (playerEntries.length === 0) {
+      parts.push(`<div class="text-white/60">No player keys saved yet.</div>`);
+    } else {
+      for (const [slotStr, rec] of playerEntries) {
+        parts.push(`<div class="text-[#fde68a] font-bold mt-1">Player ${Number(slotStr) + 1}</div>`);
+        for (const [k, v] of Object.entries(rec)) {
+          parts.push(`<div class="flex items-center justify-between gap-1 pl-1">
+            <span class="truncate">${escapeHtml(k)} = ${escapeHtml(String(v))}</span>
+            <button data-ds-del-p="${escapeHtml(slotStr)}" data-ds-key="${escapeHtml(k)}" type="button" tabindex="-1" class="text-[#fca5a5] hover:underline cursor-pointer shrink-0">del</button>
+          </div>`);
+        }
+      }
+    }
+
+    parts.push(`<div class="font-bold text-[#93c5fd] mt-2">Globals (${globalEntries.length})</div>`);
+    if (globalEntries.length === 0) {
+      parts.push(`<div class="text-white/60">No global keys saved yet.</div>`);
+    } else {
+      for (const [k, v] of globalEntries) {
+        parts.push(`<div class="flex items-center justify-between gap-1 pl-1">
+          <span class="truncate">${escapeHtml(k)} = ${escapeHtml(String(v))}</span>
+          <button data-ds-del-g="${escapeHtml(k)}" type="button" tabindex="-1" class="text-[#fca5a5] hover:underline cursor-pointer shrink-0">del</button>
+        </div>`);
+      }
+    }
+
+    parts.push(`<div class="font-bold text-[#93c5fd] mt-2">Leaderboards (${boardEntries.length})</div>`);
+    if (boardEntries.length === 0) {
+      parts.push(`<div class="text-white/60">No leaderboards yet.</div>`);
+    } else {
+      for (const [board, list] of boardEntries) {
+        parts.push(`<div class="flex items-center justify-between gap-1 mt-1">
+          <span class="text-[#fde68a] font-bold truncate">${escapeHtml(board)}</span>
+          <button data-ds-clr-b="${escapeHtml(board)}" type="button" tabindex="-1" class="text-[#fca5a5] hover:underline cursor-pointer shrink-0">clear</button>
+        </div>`);
+        for (const row of list.slice(0, 5)) {
+          parts.push(`<div class="pl-1 text-white/85 truncate">${escapeHtml(row.name)}: ${row.score}</div>`);
+        }
+      }
+    }
+
+    this.dsBodyEl.innerHTML = parts.join('');
+    this.dsBodyEl.querySelectorAll<HTMLButtonElement>('[data-ds-del-p]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        ds.deletePlayerKey(Number(btn.dataset.dsDelP), btn.dataset.dsKey || '');
+        this.lastDsKey = '';
+        this.renderPlaytestDataStorePanel();
+      });
+    });
+    this.dsBodyEl.querySelectorAll<HTMLButtonElement>('[data-ds-del-g]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        ds.saveGlobal(btn.dataset.dsDelG || '', null);
+        this.lastDsKey = '';
+        this.renderPlaytestDataStorePanel();
+      });
+    });
+    this.dsBodyEl.querySelectorAll<HTMLButtonElement>('[data-ds-clr-b]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        ds.clearBoard(btn.dataset.dsClrB || '');
+        this.lastDsKey = '';
+        this.renderPlaytestDataStorePanel();
+      });
+    });
   }
 
   public onProjectLabels(

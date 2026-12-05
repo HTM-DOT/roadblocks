@@ -115,6 +115,7 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
   private readonly scratchVec = { x: 0, y: 0, z: 0 };
   private readonly scratchVec2 = { x: 0, y: 0, z: 0 };
   private readonly scratchQuat = { x: 0, y: 0, z: 0, w: 1 };
+  private readonly drivenSeats = new Int32Array(MAX_PLAYERS);
 
   public isReady(): boolean {
     return rapierReady && RAPIER !== null;
@@ -1154,11 +1155,18 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       }
     }
 
-    // 3b. VehicleSeat driving: convert seated player WASD into chassis thrust, steering torque & hinge wheel motors
+    // 3b. VehicleSeat driving: convert seated player WASD into chassis thrust, steering torque & hinge wheel motors (max 1 driver per seat)
+    let drivenCount = 0;
     for (let p = 0; p < MAX_PLAYERS; p++) {
       if (!world.pConnected[p] || !world.pAlive[p]) continue;
       const seatB = world.pSeatedBrick[p];
       if (seatB < 0) continue;
+      let alreadyDriven = false;
+      for (let d = 0; d < drivenCount; d++) {
+        if (this.drivenSeats[d] === seatB) { alreadyDriven = true; break; }
+      }
+      if (alreadyDriven) continue;
+      this.drivenSeats[drivenCount++] = seatB;
       const rb = this.bodyByBrick.get(seatB);
       if (!rb || !rb.isDynamic()) continue;
 

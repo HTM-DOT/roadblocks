@@ -3,8 +3,8 @@
 
 import { clamp, quatIntegrate } from './math';
 import { BRICK_COLOR, BOT_NAMES } from './colors';
-import { AVATAR_BYTES, CLASSIC_AVATAR_PRESETS, packAvatarBytes, unpackAvatarBytes, getBrickRGB, type AvatarConfig } from './avatar';
-import type { CustomToolDef } from '../../server/types';
+import { AVATAR_BYTES, BRICK_PALETTE, CLASSIC_AVATAR_PRESETS, packAvatarBytes, unpackAvatarBytes, getBrickRGB, type AvatarConfig } from './avatar';
+import type { CustomToolDef, PlaceTeamDef } from '../../server/types';
 import type { CharLook, CustomAnimation } from './charLook';
 
 const EMPTY_IDS: readonly number[] = Object.freeze([]) as readonly number[];
@@ -700,8 +700,15 @@ export class WorldState {
   public pEliminated = new Uint8Array(MAX_PLAYERS); // for last-player-standing rounds
   public pStandingBrick = new Int32Array(MAX_PLAYERS).fill(-1); // brick index stood on last tick (-1 if airborne)
   public pSeatedBrick = new Int32Array(MAX_PLAYERS).fill(-1);
+  public pClimbBrick = new Int32Array(MAX_PLAYERS).fill(-1);
+  public pClimbNormX = new Float32Array(MAX_PLAYERS);
+  public pClimbNormZ = new Float32Array(MAX_PLAYERS);
   public pSkipStep = new Uint8Array(MAX_PLAYERS);
   public pSeatCooldown = new Float32Array(MAX_PLAYERS);
+
+  // Custom & classic teams (up to 16 teams)
+  public teamDefs: PlaceTeamDef[] = [];
+  public teamScores = new Int32Array(16);
   public pWalkSpeed = new Float32Array(MAX_PLAYERS);
   public pJumpPower = new Float32Array(MAX_PLAYERS);
   public pCustomScore = new Int32Array(MAX_PLAYERS);
@@ -942,7 +949,43 @@ export class WorldState {
     this.bChangedCursor = 0;
     this.pStandingBrick.fill(-1);
     this.pSeatedBrick.fill(-1);
+    this.pClimbBrick.fill(-1);
+    this.pClimbNormX.fill(0);
+    this.pClimbNormZ.fill(0);
     this.pSeatCooldown.fill(0);
+    this.resetTeams();
+  }
+
+  public resetTeams(): void {
+    this.teamDefs = [];
+    this.teamScores.fill(0);
+  }
+
+  public getTeamName(t: number): string {
+    for (let i = 0; i < this.teamDefs.length; i++) {
+      if (this.teamDefs[i].id === t) return this.teamDefs[i].name;
+    }
+    if (t === 0) return 'Red';
+    if (t === 1) return 'Blue';
+    if (t === 2) return 'Yellow';
+    if (t === 3) return 'Green';
+    return `Team ${t + 1}`;
+  }
+
+  public getTeamHex(t: number): string {
+    for (let i = 0; i < this.teamDefs.length; i++) {
+      const d = this.teamDefs[i];
+      if (d.id === t) {
+        if (d.hex) return d.hex;
+        const sw = BRICK_PALETTE[d.colorIdx];
+        if (sw) return sw.hex;
+      }
+    }
+    if (t === 0) return '#c4281c';
+    if (t === 1) return '#0d69ac';
+    if (t === 2) return '#f5cd30';
+    if (t === 3) return '#4b974b';
+    return '#888888';
   }
 
   public addBrick(
@@ -2129,6 +2172,10 @@ export class WorldState {
     this.pLungeTimer[slot] = 0;
     this.pLastAttacker[slot] = -1;
     this.pStandingBrick[slot] = -1;
+    this.pSeatedBrick[slot] = -1;
+    this.pClimbBrick[slot] = -1;
+    this.pClimbNormX[slot] = 0;
+    this.pClimbNormZ[slot] = 0;
     this.pDebrisHitCooldown[slot] = 0;
     cb?.onPlayerSpawn?.(slot);
   }
@@ -2221,7 +2268,7 @@ export class WorldState {
       let useTeamSpawns = this.mode === MODE_DOOMSPIRE;
       if (!useTeamSpawns && this.mode === MODE_HUB && this.standalonePlace) {
         for (let k = 0; k < this.spawnCount; k++) {
-          if (this.spawnTeam[k] !== 0) { useTeamSpawns = true; break; }
+          if (this.spawnTeam[k] >= 0) { useTeamSpawns = true; break; }
         }
       }
       if (useTeamSpawns) {
@@ -2257,6 +2304,9 @@ export class WorldState {
     this.pLastAttacker[slot] = -1;
     this.pStandingBrick[slot] = -1;
     this.pSeatedBrick[slot] = -1;
+    this.pClimbBrick[slot] = -1;
+    this.pClimbNormX[slot] = 0;
+    this.pClimbNormZ[slot] = 0;
     this.pSeatCooldown[slot] = 0;
     // Auto-equip slot 1 in combat/spleef modes
     if (this.mode === MODE_SFOTH || this.mode === MODE_DOOMSPIRE || this.mode === MODE_SPLEEF) {
@@ -2272,6 +2322,9 @@ export class WorldState {
     this.pRespawn[slot] = 3.0;
     this.pStandingBrick[slot] = -1;
     this.pSeatedBrick[slot] = -1;
+    this.pClimbBrick[slot] = -1;
+    this.pClimbNormX[slot] = 0;
+    this.pClimbNormZ[slot] = 0;
     this.pSeatCooldown[slot] = 0.5;
 
     // Credit KO if recent attacker
@@ -2702,10 +2755,11 @@ export class WorldState {
     const py = this.pPosY[slot];
     const pz = this.pPosZ[slot];
     const yaw = this.pYaw[slot];
-    const pitch = clamp(this.pPitch[slot], -1.1, 1.1);
-    const fx = Math.sin(yaw) * Math.cos(pitch);
+    const pitch = clamp(this.pPitch[slot], -1.25, 1.25);
+    const cosP = Math.cos(pitch);
+    const fx = Math.sin(yaw) * cosP;
     const fy = Math.sin(pitch);
-    const fz = Math.cos(yaw) * Math.cos(pitch);
+    const fz = Math.cos(yaw) * cosP;
 
     if (tool === TOOL_SWORD) {
       this.pSwingTimer[slot] = 0.28;
@@ -2769,7 +2823,7 @@ export class WorldState {
       this.pCooldown[slot] = 1.15;
       this.pSwingTimer[slot] = 0.2;
       const spd = 56;
-      const sx = px + fx * 2.2, sy = py + 3.0 + fy * 1.2, sz = pz + fz * 2.2;
+      const sx = px + fx * 1.55, sy = py + 3.0 + fy * 1.55, sz = pz + fz * 1.55;
       const vx = fx * spd, vy = fy * spd, vz = fz * spd;
       if (isClient) {
         cb?.onLocalProjectilePred?.(PROJ_ROCKET, slot, sx, sy, sz, vx, vy, vz, 4.0);
@@ -2781,8 +2835,8 @@ export class WorldState {
       this.pCooldown[slot] = 0.28;
       this.pSwingTimer[slot] = 0.15;
       const spd = 62;
-      const sx = px + fx * 1.8, sy = py + 3.0 + fy * 1.0, sz = pz + fz * 1.8;
-      const vx = fx * spd, vy = fy * spd + 6.5, vz = fz * spd;
+      const sx = px + fx * 1.45, sy = py + 3.0 + fy * 1.45, sz = pz + fz * 1.45;
+      const vx = fx * spd, vy = fy * spd + 5.0 * cosP, vz = fz * spd;
       if (isClient) {
         cb?.onLocalProjectilePred?.(PROJ_PELLET, slot, sx, sy, sz, vx, vy, vz, 3.0);
       } else {
@@ -2804,8 +2858,8 @@ export class WorldState {
       this.pCooldown[slot] = 0.25;
       this.pSwingTimer[slot] = 0.16;
       const spd = 68;
-      const sx = px + fx * 1.8, sy = py + 3.0 + fy * 1.0, sz = pz + fz * 1.8;
-      const vx = fx * spd, vy = fy * spd + 4.0, vz = fz * spd;
+      const sx = px + fx * 1.45, sy = py + 3.0 + fy * 1.45, sz = pz + fz * 1.45;
+      const vx = fx * spd, vy = fy * spd + 3.2 * cosP, vz = fz * spd;
       if (isClient) {
         cb?.onLocalProjectilePred?.(PROJ_SNOWBALL, slot, sx, sy, sz, vx, vy, vz, 2.6);
       } else {
@@ -2855,7 +2909,7 @@ export class WorldState {
         }
       } else if (def.kind === 'beam') {
         const range = clamp(def.range, 10, 400);
-        const mx0 = px + fx * 1.8, my0 = py + 3.0 + fy * 1.0, mz0 = pz + fz * 1.8;
+        const mx0 = px + fx * 1.5, my0 = py + 3.0 + fy * 1.5, mz0 = pz + fz * 1.5;
         const bHitIdx = this.raycastBrickHit(mx0, my0, mz0, fx, fy, fz, range, false);
         let bestD = bHitIdx >= 0 ? this.rayHitT : range;
         let hitP = -1;
@@ -2918,8 +2972,8 @@ export class WorldState {
       } else {
         // projectile or explosive
         const spd = clamp(def.speed, 10, 140);
-        const sx = px + fx * 2.0, sy = py + 3.0 + fy * 1.1, sz = pz + fz * 2.0;
-        const vx = fx * spd, vy = fy * spd + (def.gravityScale > 0 ? 4.0 * def.gravityScale : 0), vz = fz * spd;
+        const sx = px + fx * 1.55, sy = py + 3.0 + fy * 1.55, sz = pz + fz * 1.55;
+        const vx = fx * spd, vy = fy * spd + (def.gravityScale > 0 ? 4.0 * def.gravityScale * cosP : 0), vz = fz * spd;
         const pType = def.kind === 'explosive' ? PROJ_ROCKET : PROJ_PELLET;
         const life = clamp(def.range / Math.max(10, spd), 0.5, 6.0);
         if (isClient) {
@@ -3163,6 +3217,16 @@ function hasStepHeadroom(
   return true;
 }
 
+export function trySeatPlayerOnBrick(world: WorldState, i: number, b: number): boolean {
+  if (!(world.bFlags[b] & BF_SEAT)) return false;
+  if (world.pSeatCooldown[i] > 0 || world.pSeatedBrick[i] >= 0) return false;
+  for (let j = 0; j < MAX_PLAYERS; j++) {
+    if (j !== i && world.pConnected[j] && world.pSeatedBrick[j] === b) return false;
+  }
+  world.pSeatedBrick[i] = b;
+  return true;
+}
+
 export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: SimCallbacks, isClient = false): void {
   const btns = world.inButtons[i];
   const prevBtns = world.inPrevButtons[i];
@@ -3176,6 +3240,105 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
       world.killPlayer(i, -1, cb);
     }
     return;
+  }
+
+  if (world.pSeatCooldown[i] > 0) world.pSeatCooldown[i] = Math.max(0, world.pSeatCooldown[i] - dt);
+  if (world.pDebrisHitCooldown[i] > 0) {
+    world.pDebrisHitCooldown[i] = Math.max(0, world.pDebrisHitCooldown[i] - dt);
+  }
+
+  // VehicleSeat coupling: runs BEFORE pYaw rotation & normal BTN_JUMP so Space doesn't double-jump and WASD doesn't spin avatar
+  const seatB = world.pSeatedBrick[i];
+  if (seatB >= 0) {
+    if (seatB >= world.brickCount || !world.bActive[seatB] || !(world.bFlags[seatB] & BF_SEAT)) {
+      world.pSeatedBrick[i] = -1;
+    } else {
+      const qo = seatB * 4;
+      const qx = world.bQuat[qo];
+      const qy = world.bQuat[qo + 1];
+      const qz = world.bQuat[qo + 2];
+      const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
+      // Rotated up vector (0, 1, 0) and forward vector (0, 0, -1)
+      const upX = 2 * (qx * qy - qw * qz);
+      const upY = 1 - 2 * (qx * qx + qz * qz);
+      const upZ = 2 * (qy * qz + qw * qx);
+      const fwdX = -2 * (qx * qz + qw * qy);
+      const fwdZ = -(1 - 2 * (qx * qx + qy * qy));
+      const upOff = world.bHalfY[seatB] + 0.05;
+      const spx = world.bPosX[seatB] + upX * upOff;
+      const spy = world.bPosY[seatB] + upY * upOff;
+      const spz = world.bPosZ[seatB] + upZ * upOff;
+
+      if (btns & BTN_JUMP) {
+        // Eject cleanly along rotated up and return immediately so local vehicle input isn't applied as walk velocity
+        world.pSeatedBrick[i] = -1;
+        world.pSeatCooldown[i] = 0.75;
+        world.pPosX[i] = spx + upX * 1.2;
+        world.pPosY[i] = spy + upY * 1.2;
+        world.pPosZ[i] = spz + upZ * 1.2;
+        world.pVelX[i] = world.bVelX[seatB];
+        world.pVelY[i] = 15.0;
+        world.pVelZ[i] = world.bVelZ[seatB];
+        world.pGrounded[i] = 0;
+        world.pStandingBrick[i] = -1;
+        return;
+      }
+
+      world.pPosX[i] = spx;
+      world.pPosY[i] = spy;
+      world.pPosZ[i] = spz;
+      world.pVelX[i] = world.bVelX[seatB];
+      world.pVelY[i] = world.bVelY[seatB];
+      world.pVelZ[i] = world.bVelZ[seatB];
+      world.pGrounded[i] = 1;
+      world.pClimbing[i] = 0;
+      world.pClimbBrick[i] = -1;
+      world.pStandingBrick[i] = seatB;
+      if (fwdX * fwdX + fwdZ * fwdZ > 1e-6) {
+        world.pYaw[i] = Math.atan2(fwdX, fwdZ);
+      }
+      world.pPitch[i] = world.inPitch[i];
+
+      // Lightweight trigger check while seated (supports both AABB & OBB bricks)
+      const sCandCount = world.querySpatialAABB(
+        spx - PLAYER_HALF_W - 0.5, spy - 0.5, spz - PLAYER_HALF_W - 0.5,
+        spx + PLAYER_HALF_W + 0.5, spy + PLAYER_HEIGHT + 0.5, spz + PLAYER_HALF_W + 0.5
+      );
+      const sCands = world.queryOut;
+      for (let c = 0; c < sCandCount; c++) {
+        const b = sCands[c];
+        if (b === seatB || !world.bActive[b]) continue;
+        const flags = world.bFlags[b];
+        const hasTag = world.bTagIdx[b] !== 0;
+        if (!(flags & (BF_KILL | BF_PORTAL | BF_FINISH | BF_WATER)) && !hasTag) continue;
+        const hit = isRotatedBrick(world, b)
+          ? resolvePlayerOBB(spx, spy, spz, world, b)
+          : overlapPlayerBrickExpanded(spx, spy, spz, world, b, 0.22);
+        if (!hit) continue;
+        if (hasTag) cb?.onBrickTouch?.(i, b);
+        if (flags & BF_KILL) {
+          world.killPlayer(i, -1, isClient ? undefined : cb);
+          return;
+        }
+        if ((flags & BF_PORTAL) && world.mode === MODE_HUB && !world.pIsBot[i]) {
+          const target = world.bParam[b];
+          if (target >= 1 && target <= 5) cb?.onPortalEnter?.(target, i);
+        }
+        if ((flags & BF_FINISH) && (world.mode === MODE_OBBY || world.standalonePlace) && world.roundPhase === 'active') {
+          world.winnerSlot = i;
+          world.pWins[i]++;
+          world.roundPhase = 'ended';
+          world.roundTimer = 5.5;
+          world.winnerText = `${world.pNames[i]} finished the Obby first!`;
+          cb?.onSfx?.(SFX_CHIME, spx, spy, spz, i);
+          cb?.onRoundEnd?.(world.pNames[i], world.mode);
+        }
+      }
+      if (spy < world.killPlaneY) {
+        world.killPlayer(i, -1, isClient ? undefined : cb);
+      }
+      return;
+    }
   }
 
   const mx = world.inMoveX[i];
@@ -3201,10 +3364,6 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     world.usePlayerTool(i, true, cb, isClient);
   } else if (btns & BTN_USE) {
     world.usePlayerTool(i, false, cb, isClient);
-  }
-
-  if (world.pDebrisHitCooldown[i] > 0) {
-    world.pDebrisHitCooldown[i] = Math.max(0, world.pDebrisHitCooldown[i] - dt);
   }
 
   // ProximityPrompt [E] rising-edge interaction trigger
@@ -3242,15 +3401,26 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     world.pVelY[i] = world.pJumpPower[i] > 0 ? world.pJumpPower[i] : JUMP_VEL;
     world.pGrounded[i] = 0;
     world.pClimbing[i] = 0;
+    world.pClimbBrick[i] = -1;
     world.pCoyote[i] = 0;
     world.pJumpBuf[i] = 0;
     world.pSquashY[i] = 1.18;
     cb?.onSfx?.(SFX_JUMP, world.pPosX[i], world.pPosY[i], world.pPosZ[i], i);
   }
 
-  // Gravity (suspended while climbing truss)
-  if (world.pClimbing[i]) {
-    world.pVelY[i] = inputLen > 0.1 ? 13.0 : 0.0;
+  // Gravity (suspended while climbing truss; supports climb up, hold, and climb down)
+  const wasClimbing = world.pClimbing[i] !== 0;
+  if (wasClimbing) {
+    const cnx = world.pClimbNormX[i];
+    const cnz = world.pClimbNormZ[i];
+    if (cnx !== 0 || cnz !== 0) {
+      const push = -(mx * cnx + mz * cnz);
+      if (push > 0.1) world.pVelY[i] = 13.0;
+      else if (push < -0.1) world.pVelY[i] = -10.0;
+      else world.pVelY[i] = 0.0;
+    } else {
+      world.pVelY[i] = inputLen > 0.1 ? 13.0 : 0.0;
+    }
   } else {
     world.pVelY[i] -= world.gravity * dt;
     if (world.pVelY[i] < -80) world.pVelY[i] = -80;
@@ -3261,31 +3431,6 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
   let py = world.pPosY[i];
   let pz = world.pPosZ[i];
   const wasGrounded = world.pGrounded[i] !== 0;
-
-  if (world.pSeatCooldown[i] > 0) world.pSeatCooldown[i] = Math.max(0, world.pSeatCooldown[i] - dt);
-
-  // VehicleSeat coupling: lock player onto seat brick; Jump exits seat
-  const seatB = world.pSeatedBrick[i];
-  if (seatB >= 0) {
-    if (seatB >= world.brickCount || !world.bActive[seatB] || !(world.bFlags[seatB] & BF_SEAT)) {
-      world.pSeatedBrick[i] = -1;
-    } else if (world.inButtons[i] & BTN_JUMP) {
-      world.pSeatedBrick[i] = -1;
-      world.pSeatCooldown[i] = 0.75;
-      world.pVelY[i] = 15.0;
-      world.pGrounded[i] = 0;
-    } else {
-      world.pPosX[i] = world.bPosX[seatB];
-      world.pPosY[i] = world.bPosY[seatB] + world.bHalfY[seatB] + 0.05;
-      world.pPosZ[i] = world.bPosZ[seatB];
-      world.pVelX[i] = world.bVelX[seatB];
-      world.pVelY[i] = world.bVelY[seatB];
-      world.pVelZ[i] = world.bVelZ[seatB];
-      world.pGrounded[i] = 1;
-      world.pStandingBrick[i] = seatB;
-      return;
-    }
-  }
 
   // Carry by moving or dynamic platform BEFORE horizontal/vertical collision (using brick stood on last tick)
   const prevStand = world.pStandingBrick[i];
@@ -3298,6 +3443,32 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
   world.pGrounded[i] = 0;
   world.pClimbing[i] = 0;
   world.pStandingBrick[i] = -1;
+
+  // Maintain truss adherence (+0.08 stud horizontal margin) when releasing keys on a solid truss
+  if (wasClimbing && world.pClimbBrick[i] >= 0) {
+    const cbIdx = world.pClimbBrick[i];
+    if (cbIdx < world.brickCount && world.bActive[cbIdx] && (world.bFlags[cbIdx] & BF_TRUSS)) {
+      const cwhx = world.brickWorldHalfX(cbIdx) + 0.08;
+      const cwhz = world.brickWorldHalfZ(cbIdx) + 0.08;
+      const chy = world.bHalfY[cbIdx];
+      if (
+        px + PLAYER_HALF_W > world.bPosX[cbIdx] - cwhx &&
+        px - PLAYER_HALF_W < world.bPosX[cbIdx] + cwhx &&
+        pz + PLAYER_HALF_W > world.bPosZ[cbIdx] - cwhz &&
+        pz - PLAYER_HALF_W < world.bPosZ[cbIdx] + cwhz &&
+        py + PLAYER_HEIGHT > world.bPosY[cbIdx] - chy &&
+        py < world.bPosY[cbIdx] + chy + 0.05
+      ) {
+        world.pClimbing[i] = 1;
+      } else {
+        world.pClimbBrick[i] = -1;
+      }
+    } else {
+      world.pClimbBrick[i] = -1;
+    }
+  } else {
+    world.pClimbBrick[i] = -1;
+  }
 
   // Query spatial hash broadphase once for swept player AABB (zero allocations!)
   const dxStep = world.pVelX[i] * dt;
@@ -3380,7 +3551,10 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     if (!overlapPlayerBrick(px, py, pz, world, b)) continue;
     if (flags & BF_TRUSS) {
       world.pClimbing[i] = 1;
-      continue;
+      world.pClimbBrick[i] = b;
+      world.pClimbNormX[i] = prevPx <= world.bPosX[b] ? -1 : 1;
+      world.pClimbNormZ[i] = 0;
+      if (!(flags & BF_SOLID)) continue;
     }
     const shape = world.bShape[b];
     const isWedge = shape === SHAPE_WEDGE || shape === SHAPE_CORNER_WEDGE;
@@ -3452,7 +3626,10 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     if (!overlapPlayerBrick(px, py, pz, world, b)) continue;
     if (flags & BF_TRUSS) {
       world.pClimbing[i] = 1;
-      continue;
+      world.pClimbBrick[i] = b;
+      world.pClimbNormX[i] = 0;
+      world.pClimbNormZ[i] = prevPz <= world.bPosZ[b] ? -1 : 1;
+      if (!(flags & BF_SOLID)) continue;
     }
     const shape = world.bShape[b];
     const isWedge = shape === SHAPE_WEDGE || shape === SHAPE_CORNER_WEDGE;
@@ -3587,8 +3764,8 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
           landedThisTick = true;
           hitVerticalStop = true;
           if (flags & BF_BOUNCE) landedBounce = true;
-          if ((flags & BF_SEAT) && world.pSeatCooldown[i] <= 0 && world.pSeatedBrick[i] < 0) {
-            world.pSeatedBrick[i] = b;
+          if (flags & BF_SEAT) {
+            trySeatPlayerOnBrick(world, i, b);
           }
         }
       } else {
@@ -3647,6 +3824,9 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
         if (world.bFlags[b] & BF_BOUNCE) landedBounce = true;
       } else if (wny < -0.5 && world.pVelY[i] > 0) {
         world.pVelY[i] = 0;
+      }
+      if ((world.bFlags[b] & BF_SEAT) && (wny > 0.5 || world.bPosY[b] + world.bHalfY[b] <= py + 1.5)) {
+        trySeatPlayerOnBrick(world, i, b);
       }
       const vn = world.pVelX[i] * wnx + world.pVelZ[i] * wnz;
       if (vn < 0) {
@@ -3746,8 +3926,22 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     if (hasTag) {
       cb?.onBrickTouch?.(i, b);
     }
-    if (flags & BF_TRUSS) {
+    if ((flags & BF_TRUSS) && (!(flags & BF_SOLID) || py < world.bPosY[b] + world.bHalfY[b] - 0.05)) {
       world.pClimbing[i] = 1;
+      if (world.pClimbBrick[i] !== b) {
+        world.pClimbBrick[i] = b;
+        const dxC = px - world.bPosX[b];
+        const dzC = pz - world.bPosZ[b];
+        const whxC = Math.max(0.01, world.brickWorldHalfX(b));
+        const whzC = Math.max(0.01, world.brickWorldHalfZ(b));
+        if (Math.abs(dxC) / whxC >= Math.abs(dzC) / whzC) {
+          world.pClimbNormX[i] = dxC < 0 ? -1 : 1;
+          world.pClimbNormZ[i] = 0;
+        } else {
+          world.pClimbNormX[i] = 0;
+          world.pClimbNormZ[i] = dzC < 0 ? -1 : 1;
+        }
+      }
     }
     if (flags & BF_KILL) {
       world.pPosX[i] = px; world.pPosY[i] = py; world.pPosZ[i] = pz;

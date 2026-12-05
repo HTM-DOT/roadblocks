@@ -31,6 +31,7 @@ import {
   BF_SEAT,
   BF_CLICKABLE,
   BF_NPC_SPAWN,
+  BF_TEAM_SPAWN,
   NPC_DEFAULT_PARAM,
   SHAPE_BOX,
   SHAPE_WEDGE,
@@ -41,7 +42,7 @@ import {
 import { mat4Perspective, mat4LookAt, mat4Ortho, mat4Multiply, mat4Invert, clamp } from '../engine/math';
 import { getBrickRGB } from '../engine/avatar';
 import { renderCustomPlaceThumb } from '../engine/thumbnails';
-import { MAX_STUDIO_BRICKS, type SerializedBrick, type StudioCameraPose, type BlockScriptDoc, type JointDef } from '../../server/types';
+import { MAX_STUDIO_BRICKS, type SerializedBrick, type StudioCameraPose, type BlockScriptDoc, type JointDef, type PlaceTeamDef } from '../../server/types';
 
 export { MAX_STUDIO_BRICKS };
 export const STUDIO_MIN_XZ = -512;
@@ -75,8 +76,11 @@ export type StudioPartKind =
   | 'prefab_tree' | 'prefab_tower';
 export type StudioTemplate = 'baseplate' | 'island' | 'obby' | 'arena';
 
+export type StudioPartCategory = 'basic' | 'gameplay' | 'interactive' | 'prefabs';
+
 export interface StudioPartDef {
   id: StudioPartKind;
+  category: StudioPartCategory;
   label: string;
   size: [number, number, number];
   defaultColor: number;
@@ -92,30 +96,104 @@ export interface StudioPartDef {
 }
 
 export const STUDIO_PARTS: readonly StudioPartDef[] = [
-  { id: 'brick',        label: 'Plastic Brick',  size: [4, 2, 4],    defaultColor: 3,  mat: MAT_STUDDED, flags: BF_SOLID },
-  { id: 'wedge',        label: 'Wedge Ramp',     size: [4, 4, 6],    defaultColor: 10, mat: MAT_STUDDED, flags: BF_SOLID, shape: SHAPE_WEDGE },
-  { id: 'corner_wedge', label: 'Corner Wedge',   size: [4, 4, 4],    defaultColor: 10, mat: MAT_STUDDED, flags: BF_SOLID, shape: SHAPE_CORNER_WEDGE },
-  { id: 'cylinder',     label: 'Cylinder',       size: [4, 4, 4],    defaultColor: 3,  mat: MAT_SMOOTH,  flags: BF_SOLID, shape: SHAPE_CYLINDER },
-  { id: 'sphere',       label: 'Sphere',         size: [4, 4, 4],    defaultColor: 3,  mat: MAT_SMOOTH,  flags: BF_SOLID, shape: SHAPE_SPHERE },
-  { id: 'smooth',       label: 'Smooth Block',   size: [4, 2, 4],    defaultColor: 10, mat: MAT_SMOOTH,  flags: BF_SOLID },
-  { id: 'neon',         label: 'Neon Brick',     size: [4, 1, 4],    defaultColor: 6,  mat: MAT_NEON,    flags: BF_SOLID },
-  { id: 'spawn',        label: 'Spawn Pad',      size: [6, 1, 6],    defaultColor: 9,  mat: MAT_SPAWN,   flags: BF_SOLID },
-  { id: 'kill',         label: 'Kill-Brick',     size: [4, 1, 4],    defaultColor: 3,  mat: MAT_NEON,    flags: BF_KILL },
-  { id: 'bounce',       label: 'Bounce Pad',     size: [5, 1, 5],    defaultColor: 6,  mat: MAT_NEON,    flags: BF_SOLID | BF_BOUNCE },
-  { id: 'vanish',       label: 'Vanish Pad',     size: [5, 1, 5],    defaultColor: 14, mat: MAT_NEON,    flags: BF_SOLID | BF_VANISHING },
-  { id: 'truss',        label: 'Truss Ladder',   size: [2, 10, 2],   defaultColor: 12, mat: MAT_TRUSS,   flags: BF_TRUSS },
-  { id: 'destructible', label: 'Destructible',   size: [4, 4, 2],    defaultColor: 4,  mat: MAT_STUDDED, flags: BF_SOLID | BF_DESTRUCTIBLE },
-  { id: 'moving',       label: 'Moving Plat.',   size: [6, 1, 6],    defaultColor: 6,  mat: MAT_STUDDED, flags: BF_SOLID | BF_MOVING, moveAxis: 1 },
-  { id: 'water',        label: 'Water Volume',   size: [12, 6, 12],  defaultColor: 1,  mat: MAT_SMOOTH,  flags: BF_WATER, alpha: 0.55 },
-  { id: 'seat',         label: 'Vehicle Seat',   size: [3, 1.5, 3],  defaultColor: 12, mat: MAT_SMOOTH,  flags: BF_SOLID | BF_SEAT },
-  { id: 'button',       label: 'Prompt Button',  size: [3, 1.5, 3],  defaultColor: 2,  mat: MAT_NEON,    flags: BF_SOLID, defaultTag: 'button', defaultPrompt: 'Press' },
-  { id: 'clicker',      label: 'ClickDetector',  size: [3, 1.5, 3],  defaultColor: 6,  mat: MAT_NEON,    flags: BF_SOLID | BF_CLICKABLE, defaultTag: 'clicker', clickDist: 32 },
-  { id: 'checkpoint',   label: 'Checkpoint',     size: [5, 1, 5],    defaultColor: 21, mat: MAT_SPAWN,   flags: BF_SOLID | BF_CHECKPOINT },
-  { id: 'npc',          label: 'NPC Spawner',    size: [2, 5, 2],    defaultColor: 3,  mat: MAT_NEON,    flags: BF_NPC_SPAWN, alpha: 0.6, param: NPC_DEFAULT_PARAM },
-  { id: 'finish',       label: 'Finish Trophy',  size: [8, 1, 8],    defaultColor: 22, mat: MAT_NEON,    flags: BF_SOLID | BF_FINISH },
-  { id: 'prefab_tree',  label: 'Blocky Tree',    size: [6, 10, 6],   defaultColor: 7,  mat: MAT_STUDDED, flags: BF_SOLID },
-  { id: 'prefab_tower', label: 'Brick Tower',    size: [10, 14, 10], defaultColor: 1,  mat: MAT_STUDDED, flags: BF_SOLID | BF_DESTRUCTIBLE },
+  { id: 'brick',        category: 'basic',       label: 'Plastic Brick',   size: [4, 2, 4],    defaultColor: 3,  mat: MAT_STUDDED, flags: BF_SOLID },
+  { id: 'wedge',        category: 'basic',       label: 'Wedge Ramp',      size: [4, 4, 6],    defaultColor: 10, mat: MAT_STUDDED, flags: BF_SOLID, shape: SHAPE_WEDGE },
+  { id: 'corner_wedge', category: 'basic',       label: 'Corner Wedge',    size: [4, 4, 4],    defaultColor: 10, mat: MAT_STUDDED, flags: BF_SOLID, shape: SHAPE_CORNER_WEDGE },
+  { id: 'cylinder',     category: 'basic',       label: 'Cylinder',        size: [4, 4, 4],    defaultColor: 3,  mat: MAT_SMOOTH,  flags: BF_SOLID, shape: SHAPE_CYLINDER },
+  { id: 'sphere',       category: 'basic',       label: 'Sphere',          size: [4, 4, 4],    defaultColor: 3,  mat: MAT_SMOOTH,  flags: BF_SOLID, shape: SHAPE_SPHERE },
+  { id: 'smooth',       category: 'basic',       label: 'Smooth Block',    size: [4, 2, 4],    defaultColor: 10, mat: MAT_SMOOTH,  flags: BF_SOLID },
+  { id: 'neon',         category: 'basic',       label: 'Neon Brick',      size: [4, 1, 4],    defaultColor: 6,  mat: MAT_NEON,    flags: BF_SOLID },
+  { id: 'spawn',        category: 'gameplay',    label: 'Spawn Pad',       size: [6, 1, 6],    defaultColor: 9,  mat: MAT_SPAWN,   flags: BF_SOLID },
+  { id: 'kill',         category: 'gameplay',    label: 'Kill-Brick',      size: [4, 1, 4],    defaultColor: 3,  mat: MAT_NEON,    flags: BF_KILL },
+  { id: 'bounce',       category: 'gameplay',    label: 'Bounce Pad',      size: [5, 1, 5],    defaultColor: 6,  mat: MAT_NEON,    flags: BF_SOLID | BF_BOUNCE },
+  { id: 'vanish',       category: 'gameplay',    label: 'Vanish Pad',      size: [5, 1, 5],    defaultColor: 14, mat: MAT_NEON,    flags: BF_SOLID | BF_VANISHING },
+  { id: 'truss',        category: 'interactive', label: 'Truss Ladder',    size: [2, 10, 2],   defaultColor: 12, mat: MAT_TRUSS,   flags: BF_SOLID | BF_TRUSS },
+  { id: 'destructible', category: 'gameplay',    label: 'Destructible',    size: [4, 4, 2],    defaultColor: 4,  mat: MAT_STUDDED, flags: BF_SOLID | BF_DESTRUCTIBLE },
+  { id: 'moving',       category: 'gameplay',    label: 'Moving Platform', size: [6, 1, 6],    defaultColor: 6,  mat: MAT_STUDDED, flags: BF_SOLID | BF_MOVING, moveAxis: 1 },
+  { id: 'water',        category: 'interactive', label: 'Water Volume',    size: [12, 6, 12],  defaultColor: 1,  mat: MAT_SMOOTH,  flags: BF_WATER, alpha: 0.55 },
+  { id: 'seat',         category: 'interactive', label: 'Vehicle Seat',    size: [3, 1.5, 3],  defaultColor: 12, mat: MAT_SMOOTH,  flags: BF_SOLID | BF_SEAT | BF_DYNAMIC },
+  { id: 'button',       category: 'interactive', label: 'Prompt Button',   size: [3, 1.5, 3],  defaultColor: 2,  mat: MAT_NEON,    flags: BF_SOLID, defaultTag: 'button', defaultPrompt: 'Press' },
+  { id: 'clicker',      category: 'interactive', label: 'ClickDetector',   size: [3, 1.5, 3],  defaultColor: 6,  mat: MAT_NEON,    flags: BF_SOLID | BF_CLICKABLE, defaultTag: 'clicker', clickDist: 32 },
+  { id: 'checkpoint',   category: 'gameplay',    label: 'Checkpoint',      size: [5, 1, 5],    defaultColor: 21, mat: MAT_SPAWN,   flags: BF_SOLID | BF_CHECKPOINT },
+  { id: 'npc',          category: 'interactive', label: 'NPC Spawner',     size: [2, 5, 2],    defaultColor: 3,  mat: MAT_NEON,    flags: BF_NPC_SPAWN, alpha: 0.6, param: NPC_DEFAULT_PARAM },
+  { id: 'finish',       category: 'gameplay',    label: 'Finish Trophy',   size: [8, 1, 8],    defaultColor: 22, mat: MAT_NEON,    flags: BF_SOLID | BF_FINISH },
+  { id: 'prefab_tree',  category: 'prefabs',     label: 'Blocky Tree',     size: [7, 12, 7],   defaultColor: 7,  mat: MAT_STUDDED, flags: BF_SOLID },
+  { id: 'prefab_tower', category: 'prefabs',     label: 'Brick Tower',     size: [11, 12, 11], defaultColor: 1,  mat: MAT_STUDDED, flags: BF_SOLID | BF_DESTRUCTIBLE },
 ];
+
+export function buildPrefabBricks(
+  id: string,
+  cx: number,
+  baseY: number,
+  cz: number,
+  rotY: number,
+  colorIdx: number
+): SerializedBrick[] | null {
+  const r = ((Math.round(rotY) % 4) + 4) & 3;
+  const place = (
+    ox: number,
+    oy: number,
+    oz: number,
+    sx: number,
+    sy: number,
+    sz: number,
+    col: number,
+    mat: number,
+    flags: number,
+    shape: number = SHAPE_BOX,
+    localRot = 0
+  ): SerializedBrick => {
+    let rx = ox;
+    let rz = oz;
+    if (r === 1) { rx = oz; rz = -ox; }
+    else if (r === 2) { rx = -ox; rz = -oz; }
+    else if (r === 3) { rx = -oz; rz = ox; }
+    return {
+      x: clamp(cx + rx, STUDIO_MIN_XZ, STUDIO_MAX_XZ),
+      y: clamp(baseY + oy, STUDIO_MIN_Y, STUDIO_MAX_Y),
+      z: clamp(cz + rz, STUDIO_MIN_XZ, STUDIO_MAX_XZ),
+      sx,
+      sy,
+      sz,
+      colorIdx: col,
+      mat,
+      flags,
+      shape,
+      rotY: (localRot + r) & 3,
+    };
+  };
+
+  if (id === 'prefab_tree') {
+    return [
+      place(0, 0.4, 0, 3, 0.8, 3, 16, MAT_STUDDED, BF_SOLID, SHAPE_CYLINDER),
+      place(0, 3.0, 0, 2, 6.0, 2, 16, MAT_STUDDED, BF_SOLID, SHAPE_CYLINDER),
+      place(0, 7.0, 0, 7, 2.6, 7, 7, MAT_STUDDED, BF_SOLID, SHAPE_BOX),
+      place(0, 9.2, 0, 5.5, 2.4, 5.5, 2, MAT_STUDDED, BF_SOLID, SHAPE_SPHERE),
+      place(0, 11.0, 0, 3.5, 2.0, 3.5, 7, MAT_STUDDED, BF_SOLID, SHAPE_SPHERE),
+    ];
+  }
+
+  if (id === 'prefab_tower') {
+    const out: SerializedBrick[] = [
+      place(0, 0.5, 0, 10, 1, 10, 10, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE),
+    ];
+    for (const ox of [-4, 4]) {
+      for (const oz of [-4, 4]) {
+        out.push(place(ox, 5, oz, 2, 8, 2, colorIdx, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE));
+      }
+    }
+    out.push(place(0, 9.5, 0, 11, 1, 11, colorIdx, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE));
+    for (const ox of [-4.5, 4.5]) {
+      for (const oz of [-4.5, 4.5]) {
+        out.push(place(ox, 11, oz, 2, 2, 2, colorIdx, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE));
+      }
+    }
+    out.push(place(0, 5, 5.2, 2, 9, 1, 12, MAT_TRUSS, BF_SOLID | BF_TRUSS | BF_DESTRUCTIBLE));
+    return out;
+  }
+
+  return null;
+}
 
 export function makeTemplateBricks(tpl: StudioTemplate): SerializedBrick[] {
   if (tpl === 'island') {
@@ -171,6 +249,7 @@ export class RoadblocksStudioEngine {
 
   public bricks: SerializedBrick[] = [];
   public scripts: BlockScriptDoc[] = [];
+  public teams: PlaceTeamDef[] = [];
   public killPlaneY = -28;
   public selectedIndices = new Set<number>();
   public tool: StudioTool = 'place';
@@ -229,12 +308,14 @@ export class RoadblocksStudioEngine {
     canvas: HTMLCanvasElement,
     initialBricks: SerializedBrick[],
     onChange: () => void,
-    initialScripts: BlockScriptDoc[] = []
+    initialScripts: BlockScriptDoc[] = [],
+    initialTeams: PlaceTeamDef[] = []
   ) {
     this.canvas = canvas;
     this.onChange = onChange;
     this.bricks = initialBricks.length > 0 ? initialBricks.slice(0, MAX_STUDIO_BRICKS).map((b) => ({ ...b })) : makeTemplateBricks('baseplate');
     this.scripts = initialScripts.map((s) => JSON.parse(JSON.stringify(s)) as BlockScriptDoc);
+    this.teams = initialTeams.map((t) => ({ ...t }));
     this.initRenderer();
     this.bindEvents();
     if (this.canvas && typeof requestAnimationFrame !== 'undefined') {
@@ -390,6 +471,24 @@ export class RoadblocksStudioEngine {
 
     const base = this.selectedIdx >= 0 ? this.bricks[this.selectedIdx] : null;
     const def = STUDIO_PARTS.find((p) => p.id === this.partKind) || STUDIO_PARTS[0];
+    if (def.id.startsWith('prefab_')) {
+      const px = base ? base.x : 0;
+      const py = base ? base.y + base.sy * 0.5 : 0;
+      const pz = base ? base.z : 0;
+      const prefab = buildPrefabBricks(def.id, px, py, pz, this.placeRotY, this.colorIdx);
+      if (!prefab || prefab.length === 0 || prefab.length > avail) return 0;
+      const startIdx = this.bricks.length;
+      const added: SerializedBrick[] = [];
+      for (const b of prefab) {
+        this.bricks.push(b);
+        added.push({ ...b });
+      }
+      this.pushDelta({ kind: 'add', startIdx, bricks: added });
+      this.selectedIndices.clear();
+      for (let i = startIdx; i < startIdx + added.length; i++) this.selectedIndices.add(i);
+      this.markDirty();
+      return added.length;
+    }
     const sx = base ? base.sx : def.size[0];
     const sy = base ? base.sy : def.size[1];
     const sz = base ? base.sz : def.size[2];
@@ -629,8 +728,44 @@ export class RoadblocksStudioEngine {
     for (const idx of this.selectedIndices) {
       if (idx < 0 || idx >= this.bricks.length) continue;
       const before = { ...this.bricks[idx] };
-      if (isSeat) this.bricks[idx].flags |= BF_SEAT | BF_SOLID;
+      if (isSeat) this.bricks[idx].flags |= BF_SEAT | BF_SOLID | BF_DYNAMIC;
       else this.bricks[idx].flags &= ~BF_SEAT;
+      entries.push({ idx, before, after: { ...this.bricks[idx] } });
+    }
+    if (entries.length > 0) {
+      this.commitModify(entries);
+    }
+  }
+
+  public setSelectedTruss(on: boolean): void {
+    if (this.selectedIndices.size === 0) return;
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length) continue;
+      const before = { ...this.bricks[idx] };
+      if (on) this.bricks[idx].flags |= BF_TRUSS | BF_SOLID;
+      else this.bricks[idx].flags &= ~BF_TRUSS;
+      entries.push({ idx, before, after: { ...this.bricks[idx] } });
+    }
+    if (entries.length > 0) {
+      this.commitModify(entries);
+    }
+  }
+
+  public setSelectedTeamSpawn(on: boolean, teamId?: number): void {
+    if (this.selectedIndices.size === 0) return;
+    const tid = Math.max(0, Math.min(15, Math.floor(teamId ?? 0)));
+    const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    for (const idx of this.selectedIndices) {
+      if (idx < 0 || idx >= this.bricks.length) continue;
+      const before = { ...this.bricks[idx] };
+      if (on) {
+        this.bricks[idx].flags |= BF_TEAM_SPAWN | BF_SOLID;
+        this.bricks[idx].mat = MAT_SPAWN;
+        this.bricks[idx].param = tid;
+      } else {
+        this.bricks[idx].flags &= ~BF_TEAM_SPAWN;
+      }
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
@@ -697,6 +832,7 @@ export class RoadblocksStudioEngine {
       if (idx < 0 || idx >= this.bricks.length) continue;
       const before = { ...this.bricks[idx] };
       this.bricks[idx].mat = clamped;
+      if (clamped === MAT_TRUSS) this.bricks[idx].flags |= BF_TRUSS | BF_SOLID;
       entries.push({ idx, before, after: { ...this.bricks[idx] } });
     }
     if (entries.length > 0) {
@@ -1086,7 +1222,7 @@ export class RoadblocksStudioEngine {
       case '?':
         return {
           ok: true,
-          message: 'Commands: select (all|none|invert|tag|color|mat|shape), move dx dy dz, scale sx sy sz, rotate, mirror x|z, drop, align minx|cx|maxx|miny|cy|maxy|minz|cz|maxz, distribute x|y|z, copy, paste, dup, stack n [axis] [gap], array nx ny nz [gap], color id, recolor from to, mat name, shape name, tag name|clear, prompt text|clear, alpha 0..1, solid|anchor|kill|bounce|vanish|destruct|water|seat on|off, motion off|x|y|z [amp] [freq], joint weld|hinge|spring|rope [param], unjoint, tp x y z, cam iso|top|front|side|origin, focus, snap v, killplane y, delete, stats, undo, redo',
+          message: 'Commands: select (all|none|invert|tag|color|mat|shape), move dx dy dz, scale sx sy sz, rotate, mirror x|z, drop, align minx|cx|maxx|miny|cy|maxy|minz|cz|maxz, distribute x|y|z, copy, paste, dup, stack n [axis] [gap], array nx ny nz [gap], color id, recolor from to, mat name, shape name, tag name|clear, prompt text|clear, alpha 0..1, solid|anchor|kill|bounce|vanish|destruct|water|seat|truss on|off, motion off|x|y|z [amp] [freq], joint weld|hinge|spring|rope [param], unjoint, tp x y z, cam iso|top|front|side|origin, focus, snap v, killplane y, delete, stats, undo, redo',
         };
       case 'stats': {
         const tags = this.getTagCounts().length;
@@ -1261,13 +1397,15 @@ export class RoadblocksStudioEngine {
       case 'vanish':
       case 'destruct':
       case 'water':
-      case 'seat': {
+      case 'seat':
+      case 'truss': {
         if (!needSel()) return { ok: false, message: 'No parts selected.' };
         const toggle = cmd === 'unanchor' ? false : (args[0] ? !['off', 'false', '0'].includes(args[0].toLowerCase()) : true);
         if (cmd === 'solid') this.setSelectedSolid(toggle);
         else if (cmd === 'anchor' || cmd === 'unanchor') this.setSelectedAnchored(toggle);
         else if (cmd === 'water') this.setSelectedWater(toggle);
         else if (cmd === 'seat') this.setSelectedSeat(toggle);
+        else if (cmd === 'truss') this.setSelectedTruss(toggle);
         else if (cmd === 'kill') this.setSelectedFlag(BF_KILL, toggle);
         else if (cmd === 'bounce') this.setSelectedFlag(BF_BOUNCE, toggle);
         else if (cmd === 'vanish') this.setSelectedFlag(BF_VANISHING, toggle);
@@ -1754,41 +1892,39 @@ export class RoadblocksStudioEngine {
     const added: SerializedBrick[] = [];
     const push = (b: SerializedBrick) => { this.bricks.push(b); added.push({ ...b }); };
 
-    if (def.id === 'prefab_tree') {
-      push({ x: cx, y: cy + 3, z: cz, sx: 2, sy: 6, sz: 2, colorIdx: 16, mat: MAT_STUDDED, flags: BF_SOLID });
-      push({ x: cx, y: cy + 7.5, z: cz, sx: 7, sy: 3, sz: 7, colorIdx: 7, mat: MAT_STUDDED, flags: BF_SOLID });
-      push({ x: cx, y: cy + 10, z: cz, sx: 4.5, sy: 2.5, sz: 4.5, colorIdx: 2, mat: MAT_STUDDED, flags: BF_SOLID });
-    } else if (def.id === 'prefab_tower') {
-      push({ x: cx, y: cy + 0.5, z: cz, sx: 10, sy: 1, sz: 10, colorIdx: 10, mat: MAT_STUDDED, flags: BF_SOLID | BF_DESTRUCTIBLE });
-      for (const ox of [-4, 4]) for (const oz of [-4, 4]) {
-        push({ x: cx + ox, y: cy + 5, z: cz + oz, sx: 2, sy: 8, sz: 2, colorIdx: this.colorIdx, mat: MAT_STUDDED, flags: BF_SOLID | BF_DESTRUCTIBLE });
-      }
-      push({ x: cx, y: cy + 9.5, z: cz, sx: 11, sy: 1, sz: 11, colorIdx: this.colorIdx, mat: MAT_STUDDED, flags: BF_SOLID | BF_DESTRUCTIBLE });
-      push({ x: cx, y: cy + 5, z: cz + 5.2, sx: 2, sy: 9, sz: 1, colorIdx: 12, mat: MAT_TRUSS, flags: BF_TRUSS });
-    } else {
-      const col = (
-        def.id === 'brick' || def.id === 'wedge' || def.id === 'corner_wedge' ||
-        def.id === 'cylinder' || def.id === 'sphere' || def.id === 'smooth' ||
-        def.id === 'neon' || def.id === 'destructible'
-      ) ? this.colorIdx : def.defaultColor;
-      push({
-        x: cx, y: cy + def.size[1] * 0.5, z: cz,
-        sx: def.size[0], sy: def.size[1], sz: def.size[2],
-        colorIdx: col,
-        mat: def.mat,
-        flags: def.flags,
-        shape: def.shape ?? SHAPE_BOX,
-        alpha: def.alpha,
-        tag: def.defaultTag,
-        prompt: def.defaultPrompt,
-        clickDist: def.clickDist,
-        param: def.param,
-        rotY: this.placeRotY,
-        moveAxis: def.moveAxis,
-        moveAmp: def.moveAxis ? 6 : undefined,
-        moveFreq: def.moveAxis ? 1.6 : undefined,
-      });
+    const prefab = buildPrefabBricks(def.id, cx, cy, cz, this.placeRotY, this.colorIdx);
+    if (prefab) {
+      if (this.bricks.length + prefab.length > MAX_STUDIO_BRICKS) return;
+      for (const pb of prefab) push(pb);
+      this.pushDelta({ kind: 'add', startIdx, bricks: added });
+      this.selectedIndices.clear();
+      for (let i = startIdx; i < startIdx + added.length; i++) this.selectedIndices.add(i);
+      this.markDirty();
+      return;
     }
+
+    const col = (
+      def.id === 'brick' || def.id === 'wedge' || def.id === 'corner_wedge' ||
+      def.id === 'cylinder' || def.id === 'sphere' || def.id === 'smooth' ||
+      def.id === 'neon' || def.id === 'destructible'
+    ) ? this.colorIdx : def.defaultColor;
+    push({
+      x: cx, y: cy + def.size[1] * 0.5, z: cz,
+      sx: def.size[0], sy: def.size[1], sz: def.size[2],
+      colorIdx: col,
+      mat: def.mat,
+      flags: def.flags,
+      shape: def.shape ?? SHAPE_BOX,
+      alpha: def.alpha,
+      tag: def.defaultTag,
+      prompt: def.defaultPrompt,
+      clickDist: def.clickDist,
+      param: def.param,
+      rotY: this.placeRotY,
+      moveAxis: def.moveAxis,
+      moveAmp: def.moveAxis ? 6 : undefined,
+      moveFreq: def.moveAxis ? 1.6 : undefined,
+    });
     this.pushDelta({ kind: 'add', startIdx, bricks: added });
     this.selectedIdx = this.bricks.length - 1;
     this.markDirty();
@@ -2094,18 +2230,54 @@ export class RoadblocksStudioEngine {
 
       if (this.ghostPos && this.tool === 'place') {
         const def = STUDIO_PARTS.find((p) => p.id === this.partKind) || STUDIO_PARTS[0];
-        const ghostRy = this.placeRotY * (Math.PI * 0.5);
-        const gy = this.ghostPos[1] + def.size[1] * 0.5;
-        if (def.shape === SHAPE_WEDGE) {
-          this.batches.pushWedge(false, this.ghostPos[0], gy, this.ghostPos[2], ghostRy, def.size[0], def.size[1], def.size[2], 0.25, 0.95, 0.45, 0.42, MAT_NEON);
-        } else if (def.shape === SHAPE_CYLINDER) {
-          this.batches.pushProp(PROP_CYL, this.ghostPos[0], gy, this.ghostPos[2], 0, ghostRy, 0, def.size[0], def.size[1], def.size[2], 0.25, 0.95, 0.45, MAT_NEON);
-        } else if (def.shape === SHAPE_SPHERE) {
-          this.batches.pushProp(PROP_SPHERE, this.ghostPos[0], gy, this.ghostPos[2], 0, 0, 0, def.size[0], def.size[1], def.size[2], 0.25, 0.95, 0.45, MAT_NEON);
-        } else if (def.shape === SHAPE_CORNER_WEDGE) {
-          this.batches.pushProp(PROP_CORNER_WEDGE, this.ghostPos[0], gy, this.ghostPos[2], 0, ghostRy, 0, def.size[0], def.size[1], def.size[2], 0.25, 0.95, 0.45, MAT_NEON);
+        const prefabGhost = buildPrefabBricks(def.id, this.ghostPos[0], this.ghostPos[1], this.ghostPos[2], this.placeRotY, this.colorIdx);
+        if (prefabGhost && prefabGhost.length > 0) {
+          let minX = Infinity, minY = Infinity, minZ = Infinity;
+          let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+          for (let i = 0; i < prefabGhost.length; i++) {
+            const pb = prefabGhost[i];
+            const rotOdd = ((pb.rotY || 0) & 1) !== 0;
+            const hx = (rotOdd ? pb.sz : pb.sx) * 0.5;
+            const hy = pb.sy * 0.5;
+            const hz = (rotOdd ? pb.sx : pb.sz) * 0.5;
+            if (pb.x - hx < minX) minX = pb.x - hx;
+            if (pb.x + hx > maxX) maxX = pb.x + hx;
+            if (pb.y - hy < minY) minY = pb.y - hy;
+            if (pb.y + hy > maxY) maxY = pb.y + hy;
+            if (pb.z - hz < minZ) minZ = pb.z - hz;
+            if (pb.z + hz > maxZ) maxZ = pb.z + hz;
+          }
+          this.batches.pushBrick(
+            false,
+            (minX + maxX) * 0.5,
+            (minY + maxY) * 0.5,
+            (minZ + maxZ) * 0.5,
+            0,
+            0,
+            0,
+            maxX - minX,
+            maxY - minY,
+            maxZ - minZ,
+            0.25,
+            0.95,
+            0.45,
+            0.42,
+            MAT_NEON
+          );
         } else {
-          this.batches.pushBrick(false, this.ghostPos[0], gy, this.ghostPos[2], 0, ghostRy, 0, def.size[0], def.size[1], def.size[2], 0.25, 0.95, 0.45, 0.42, MAT_NEON);
+          const ghostRy = this.placeRotY * (Math.PI * 0.5);
+          const gy = this.ghostPos[1] + def.size[1] * 0.5;
+          if (def.shape === SHAPE_WEDGE) {
+            this.batches.pushWedge(false, this.ghostPos[0], gy, this.ghostPos[2], ghostRy, def.size[0], def.size[1], def.size[2], 0.25, 0.95, 0.45, 0.42, MAT_NEON);
+          } else if (def.shape === SHAPE_CYLINDER) {
+            this.batches.pushProp(PROP_CYL, this.ghostPos[0], gy, this.ghostPos[2], 0, ghostRy, 0, def.size[0], def.size[1], def.size[2], 0.25, 0.95, 0.45, MAT_NEON);
+          } else if (def.shape === SHAPE_SPHERE) {
+            this.batches.pushProp(PROP_SPHERE, this.ghostPos[0], gy, this.ghostPos[2], 0, 0, 0, def.size[0], def.size[1], def.size[2], 0.25, 0.95, 0.45, MAT_NEON);
+          } else if (def.shape === SHAPE_CORNER_WEDGE) {
+            this.batches.pushProp(PROP_CORNER_WEDGE, this.ghostPos[0], gy, this.ghostPos[2], 0, ghostRy, 0, def.size[0], def.size[1], def.size[2], 0.25, 0.95, 0.45, MAT_NEON);
+          } else {
+            this.batches.pushBrick(false, this.ghostPos[0], gy, this.ghostPos[2], 0, ghostRy, 0, def.size[0], def.size[1], def.size[2], 0.25, 0.95, 0.45, 0.42, MAT_NEON);
+          }
         }
       }
 

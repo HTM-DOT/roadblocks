@@ -106,7 +106,7 @@ export interface EngineOptions {
   localName?: string;
   localAvatar?: AvatarConfig;
   localCustomTShirt?: number[] | null;
-  customPlace?: { title: string; corridor?: boolean; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; customSfx?: CustomSfxAsset[]; customTools?: CustomToolDef[]; customGui?: import('./gui').GuiElement[]; customAnimations?: CustomAnimation[]; joints?: import('../../server/types').JointDef[]; killPlaneY?: number };
+  customPlace?: { title: string; corridor?: boolean; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; customSfx?: CustomSfxAsset[]; customTools?: CustomToolDef[]; customGui?: import('./gui').GuiElement[]; customAnimations?: CustomAnimation[]; joints?: import('../../server/types').JointDef[]; teams?: import('../../server/types').PlaceTeamDef[]; killPlaneY?: number };
   onScriptLog?: (line: string) => void;
   onAwardTix?: (amount: number) => void;
   onHasGamepass?: (passRef: string) => boolean;
@@ -117,10 +117,12 @@ export interface EngineOptions {
   mouseSensitivity?: number;
   /** Studio playtest only: local in-memory DataStore + ev_world_loaded. Online clients never set this. */
   playtestDataStore?: boolean;
+  playtestPersistPlaceId?: string | null;
   onPortalPrompt?: (placeId: any) => void;
   onSessionEvent?: (ev: SessionEvent) => void;
   onPlayersChanged?: () => void;
   onCanvasReplaced?: (newCanvas: HTMLCanvasElement) => void;
+  onCrosshairFrame?: (x: number, y: number, freeCursor: boolean, overEnemy: boolean, visible: boolean) => void;
 }
 
 export interface ChatMessage {
@@ -283,6 +285,9 @@ export class BloxGameEngine {
   private readonly projScratch = new Float32Array(3);
 
   private camPosX = 0;
+  private camTargetX = 0;
+  private camTargetY = 6;
+  private camTargetZ = 0;
   private camPosY = 12;
   private camPosZ = 28;
   private smoothCamX = 0;
@@ -335,6 +340,10 @@ export class BloxGameEngine {
       this.sound.setVolume(opts.volume);
     }
     if (typeof opts.botCount === 'number') this.world.botCount = clamp(Math.round(opts.botCount), 0, MAX_PLAYERS - 1);
+
+    if (opts.playtestDataStore && opts.playtestPersistPlaceId) {
+      this.playtestStore.enablePersistence(opts.playtestPersistPlaceId);
+    }
 
     this.scriptRuntime = new BlockScriptRuntime({
       ...(opts.playtestDataStore ? this.playtestStore.hooks() : {}),
@@ -416,7 +425,8 @@ export class BloxGameEngine {
           this.opts.customPlace.tools,
           this.opts.customPlace.killPlaneY ?? -28,
           this.opts.customPlace.joints,
-          this.opts.customPlace.customTools
+          this.opts.customPlace.customTools,
+          this.opts.customPlace.teams
         );
         this.world.physicsDirty = true;
         this.gui = new GuiState(this.opts.customPlace.customGui ?? []);
@@ -534,7 +544,8 @@ export class BloxGameEngine {
               this.opts.customPlace.tools,
               this.opts.customPlace.killPlaneY ?? -28,
               this.opts.customPlace.joints,
-              this.opts.customPlace.customTools
+              this.opts.customPlace.customTools,
+              this.opts.customPlace.teams
             );
             this.world.physicsDirty = true;
             this.guiLayer?.reset();
@@ -597,7 +608,8 @@ export class BloxGameEngine {
         this.opts.customPlace.tools,
         this.opts.customPlace.killPlaneY ?? -28,
         this.opts.customPlace.joints,
-        this.opts.customPlace.customTools
+        this.opts.customPlace.customTools,
+        this.opts.customPlace.teams
       );
       this.scriptRuntime.loadScripts(this.opts.customPlace.scripts || []);
       this.scriptRuntime.triggerGameStart();
@@ -751,6 +763,10 @@ export class BloxGameEngine {
   /** Studio playtest: wipes the in-memory DataStore only (never Postgres). */
   public clearPlaytestData(): void {
     this.playtestStore.clear();
+  }
+
+  public getPlaytestDataStore(): PlaytestDataStore {
+    return this.playtestStore;
   }
 
   public selectMinigame(mode: number, disasterOverride?: number, mapOverride?: number): void {
@@ -1168,15 +1184,22 @@ export class BloxGameEngine {
     const rX = cosY;
     const rZ = -sinY;
 
-    let mx = fX * fwd + rX * right;
-    let mz = fZ * fwd + rZ * right;
-    const len = Math.hypot(mx, mz);
-    if (len > 1) { mx /= len; mz /= len; }
+    if (this.world.pSeatedBrick[s] >= 0) {
+      // Unrotated local vehicle controls matching physicsBackend.ts (throttle = -inMoveZ, steer = -inMoveX)
+      this.world.inMoveZ[s] = clamp(-fwd, -1, 1);
+      this.world.inMoveX[s] = clamp(right, -1, 1);
+    } else {
+      let mx = fX * fwd + rX * right;
+      let mz = fZ * fwd + rZ * right;
+      const len = Math.hypot(mx, mz);
+      if (len > 1) { mx /= len; mz /= len; }
 
-    this.world.inMoveX[s] = mx;
-    this.world.inMoveZ[s] = mz;
+      this.world.inMoveX[s] = mx;
+      this.world.inMoveZ[s] = mz;
+    }
 
     if (hasRanged) {
+      this.computeCameraMatrices(this.world.pPosX[s], this.world.pPosY[s], this.world.pPosZ[s]);
       this.computeAimTarget(s, fX, fZ);
     } else {
       this.aimOverEnemy = false;
@@ -1228,31 +1251,58 @@ export class BloxGameEngine {
   private computeAimTarget(s: number, fallbackFx: number, fallbackFz: number): void {
     const pos = this.getCrosshairScreenPos();
     const ray = this.screenToWorldRay(pos.x, pos.y);
-    const bHit = this.world.raycastBricks(ray.ox, ray.oy, ray.oz, ray.dx, ray.dy, ray.dz, 400, false);
-    let bestD = bHit ? bHit.dist : 320;
+    const mx = this.world.pPosX[s];
+    const my = this.world.pPosY[s] + 3.0;
+    const mz = this.world.pPosZ[s];
+    const playerDist = (mx - ray.ox) * ray.dx + (my - ray.oy) * ray.dy + (mz - ray.oz) * ray.dz;
+    const tMin = this.camDist < 1.2 ? 0.35 : Math.max(0.5, playerDist + 0.35);
+    const bHit = this.world.raycastBricks(
+      ray.ox + ray.dx * tMin,
+      ray.oy + ray.dy * tMin,
+      ray.oz + ray.dz * tMin,
+      ray.dx,
+      ray.dy,
+      ray.dz,
+      Math.max(1, 400 - tMin),
+      false
+    );
+    let bestD = bHit ? tMin + bHit.dist : 320;
     let hitPlayer = -1;
+    const filterAllies = this.world.mode === MODE_DOOMSPIRE || this.world.teamDamageDisabled;
     for (let j = 0; j < MAX_PLAYERS; j++) {
       if (j === s || !this.world.pConnected[j] || !this.world.pAlive[j]) continue;
+      if (filterAllies && this.world.pTeam[j] === this.world.pTeam[s]) continue;
       const vx = this.world.pPosX[j] - ray.ox;
       const vy = (this.world.pPosY[j] + 2.6) - ray.oy;
       const vz = this.world.pPosZ[j] - ray.oz;
       const t = vx * ray.dx + vy * ray.dy + vz * ray.dz;
-      if (t <= 2 || t >= bestD) continue;
+      if (t < tMin || t >= bestD) continue;
       const d2 = (vx - ray.dx * t) ** 2 + (vy - ray.dy * t) ** 2 + (vz - ray.dz * t) ** 2;
       if (d2 <= 3.24) {
         bestD = t;
         hitPlayer = j;
       }
     }
-    this.aimOverEnemy = hitPlayer >= 0;
+    let hitNpc = -1;
+    for (let n = 0; n < this.world.npcCount; n++) {
+      if (this.world.nActive[n] === 0 || this.world.nHp[n] <= 0) continue;
+      const vx = this.world.nPosX[n] - ray.ox;
+      const vy = (this.world.nPosY[n] + 2.4) - ray.oy;
+      const vz = this.world.nPosZ[n] - ray.oz;
+      const t = vx * ray.dx + vy * ray.dy + vz * ray.dz;
+      if (t < tMin || t >= bestD) continue;
+      const d2 = (vx - ray.dx * t) ** 2 + (vy - ray.dy * t) ** 2 + (vz - ray.dz * t) ** 2;
+      if (d2 <= 3.24) {
+        bestD = t;
+        hitNpc = n;
+        hitPlayer = -1;
+      }
+    }
+    this.aimOverEnemy = hitPlayer >= 0 || hitNpc >= 0;
 
-    const tx = hitPlayer >= 0 ? this.world.pPosX[hitPlayer] : bHit ? bHit.hx : ray.ox + ray.dx * 260;
-    const ty = hitPlayer >= 0 ? this.world.pPosY[hitPlayer] + 2.6 : bHit ? bHit.hy : ray.oy + ray.dy * 260;
-    const tz = hitPlayer >= 0 ? this.world.pPosZ[hitPlayer] : bHit ? bHit.hz : ray.oz + ray.dz * 260;
-
-    const mx = this.world.pPosX[s];
-    const my = this.world.pPosY[s] + 3.0;
-    const mz = this.world.pPosZ[s];
+    const tx = hitNpc >= 0 ? this.world.nPosX[hitNpc] : hitPlayer >= 0 ? this.world.pPosX[hitPlayer] : bHit ? bHit.hx : ray.ox + ray.dx * 260;
+    const ty = hitNpc >= 0 ? this.world.nPosY[hitNpc] + 2.4 : hitPlayer >= 0 ? this.world.pPosY[hitPlayer] + 2.6 : bHit ? bHit.hy : ray.oy + ray.dy * 260;
+    const tz = hitNpc >= 0 ? this.world.nPosZ[hitNpc] : hitPlayer >= 0 ? this.world.pPosZ[hitPlayer] : bHit ? bHit.hz : ray.oz + ray.dz * 260;
     const dx = tx - mx;
     const dy = ty - my;
     const dz = tz - mz;
@@ -1538,29 +1588,27 @@ export class BloxGameEngine {
     this.net.tickNetwork(nowMs);
   }
 
-  private updateCamera(dt: number): void {
-    const aspect = (this.canvas.width || 1280) / Math.max(1, this.canvas.height || 720);
-    const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
+  private advanceCameraState(dt: number): void {
+    // Poll gamepad right stick smoothly at display refresh rate for camera orbit
+    if (this.phase === 'playing' && typeof navigator !== 'undefined' && navigator.getGamepads) {
+      const pads = navigator.getGamepads();
+      for (let gi = 0; gi < pads.length; gi++) {
+        const gp = pads[gi];
+        if (!gp || !gp.connected) continue;
+        const rx = Math.abs(gp.axes[2] || 0) > 0.15 ? gp.axes[2] : 0;
+        const ry = Math.abs(gp.axes[3] || 0) > 0.15 ? gp.axes[3] : 0;
+        if (rx !== 0 || ry !== 0) {
+          this.camYaw -= rx * dt * 2.6;
+          this.camPitch = clamp(this.camPitch + ry * dt * 1.9, -1.15, 1.25);
+        }
+        break;
+      }
+    }
+
     const targetFov = this.aiming && this.phase === 'playing' ? 46 : 65;
     this.currentFovDeg += (targetFov - this.currentFovDeg) * Math.min(1, dt * 14);
-    mat4Perspective(this.projMat, (this.currentFovDeg * Math.PI) / 180, aspect, 0.4, 1800.0, z01);
 
-    let ex = 0, ey = 16, ez = 36;
-    let tx = 0, ty = 6, tz = 0;
-
-    if (this.fixedCamActive) {
-      ex = this.fixedCam[0]; ey = this.fixedCam[1]; ez = this.fixedCam[2];
-      tx = this.fixedCam[3]; ty = this.fixedCam[4]; tz = this.fixedCam[5];
-    } else if (this.phase === 'title') {
-      // Live World Camera Tour orbiting Crossroads Hub Lobby!
-      const a = this.world.simTime * 0.16;
-      ex = Math.sin(a) * 44;
-      ey = 21 + Math.sin(a * 1.5) * 3.0;
-      ez = Math.cos(a) * 44;
-      tx = 0;
-      ty = 7.5;
-      tz = -6;
-    } else {
+    if (!this.fixedCamActive && this.phase !== 'title') {
       const s = this.net.localSlot;
       const px = this.world.pPosX[s];
       const py = this.world.pPosY[s];
@@ -1574,11 +1622,10 @@ export class BloxGameEngine {
       const cosP = Math.cos(this.camPitch);
       const sinP = Math.sin(this.camPitch);
 
-      tx = px + cosY * shoulderOff;
-      ty = py + 4.0;
-      tz = pz - sinY * shoulderOff;
+      const tx = px + cosY * shoulderOff;
+      const ty = py + 4.0;
+      const tz = pz - sinY * shoulderOff;
 
-      // Desired third-person offset with basic brick pull-in so camera never clips inside walls
       let dist = effectiveCamDist;
       const dirX = sinY * cosP;
       const dirY = sinP;
@@ -1598,9 +1645,47 @@ export class BloxGameEngine {
         }
       }
 
-      const desiredDist = dist;
-      const distDamp = desiredDist < this.smoothWallDist ? 1 - Math.exp(-28 * dt) : 1 - Math.exp(-14 * dt);
-      this.smoothWallDist += (desiredDist - this.smoothWallDist) * distDamp;
+      const distDamp = dist < this.smoothWallDist ? 1 - Math.exp(-28 * dt) : 1 - Math.exp(-14 * dt);
+      this.smoothWallDist += (dist - this.smoothWallDist) * distDamp;
+    }
+  }
+
+  private computeCameraMatrices(px: number, py: number, pz: number): void {
+    const aspect = (this.canvas.width || 1280) / Math.max(1, this.canvas.height || 720);
+    const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
+    mat4Perspective(this.projMat, (this.currentFovDeg * Math.PI) / 180, aspect, 0.4, 1800.0, z01);
+
+    let ex = 0, ey = 16, ez = 36;
+    let tx = 0, ty = 6, tz = 0;
+
+    if (this.fixedCamActive) {
+      ex = this.fixedCam[0]; ey = this.fixedCam[1]; ez = this.fixedCam[2];
+      tx = this.fixedCam[3]; ty = this.fixedCam[4]; tz = this.fixedCam[5];
+    } else if (this.phase === 'title') {
+      // Live World Camera Tour orbiting Crossroads Hub Lobby!
+      const a = this.world.simTime * 0.16;
+      ex = Math.sin(a) * 44;
+      ey = 21 + Math.sin(a * 1.5) * 3.0;
+      ez = Math.cos(a) * 44;
+      tx = 0;
+      ty = 7.5;
+      tz = -6;
+    } else {
+      const s = this.net.localSlot;
+      const effectiveCamDist = this.aiming ? Math.min(this.camDist, 9.5) : this.camDist;
+      const shoulderOff = this.aiming && effectiveCamDist >= 1.2 ? 1.65 : (this.shiftLock && effectiveCamDist >= 1.2 ? 1.5 : 0);
+      const cosY = Math.cos(this.camYaw);
+      const sinY = Math.sin(this.camYaw);
+      const cosP = Math.cos(this.camPitch);
+      const sinP = Math.sin(this.camPitch);
+
+      tx = px + cosY * shoulderOff;
+      ty = py + 4.0;
+      tz = pz - sinY * shoulderOff;
+
+      const dirX = sinY * cosP;
+      const dirY = sinP;
+      const dirZ = cosY * cosP;
       const effDist = this.smoothWallDist;
 
       const desiredX = tx + dirX * effDist;
@@ -1615,10 +1700,11 @@ export class BloxGameEngine {
       const sx = shake > 0.002 ? Math.sin(this.world.simTime * 57) * shake : 0;
       const sy = shake > 0.002 ? Math.cos(this.world.simTime * 63) * shake : 0;
 
-      if (dist < 1.2) {
-        // First-person view
+      if (effectiveCamDist < 1.2) {
+        // First-person view (lower eye height when seated to match seated R6 pose)
+        const seatDrop = this.world.pSeatedBrick[s] >= 0 ? 1.35 : 0;
         ex = px;
-        ey = py + 4.45 + sy;
+        ey = py + 4.45 - seatDrop + sy;
         ez = pz;
         tx = ex - sinY * cosP * 10;
         ty = ey - sinP * 10;
@@ -1630,34 +1716,30 @@ export class BloxGameEngine {
       }
     }
 
-    // Poll gamepad right stick smoothly at display refresh rate for camera orbit
-    if (this.phase === 'playing' && typeof navigator !== 'undefined' && navigator.getGamepads) {
-      const pads = navigator.getGamepads();
-      for (let gi = 0; gi < pads.length; gi++) {
-        const gp = pads[gi];
-        if (!gp || !gp.connected) continue;
-        const rx = Math.abs(gp.axes[2] || 0) > 0.15 ? gp.axes[2] : 0;
-        const ry = Math.abs(gp.axes[3] || 0) > 0.15 ? gp.axes[3] : 0;
-        if (rx !== 0 || ry !== 0) {
-          this.camYaw -= rx * dt * 2.6;
-          this.camPitch = clamp(this.camPitch + ry * dt * 1.9, -1.15, 1.25);
-        }
-        break;
-      }
-    }
-
     this.camPosX = ex;
     this.camPosY = ey;
     this.camPosZ = ez;
-    this.sound.setListener(ex, ey, ez, this.camYaw);
-    detectMovementSounds(this.world, this.moveAudio, MAX_PLAYERS, this.onMoveSound);
+    this.camTargetX = tx;
+    this.camTargetY = ty;
+    this.camTargetZ = tz;
 
     mat4LookAt(this.viewMat, ex, ey, ez, tx, ty, tz, 0, 1, 0);
     mat4Multiply(this.viewProjMat, this.projMat, this.viewMat);
     mat4Invert(this.invViewProjMat, this.viewProjMat);
+  }
+
+  private updateCameraForRender(): void {
+    const s = this.net.localSlot;
+    this.computeCameraMatrices(this.world.pPosX[s], this.world.pPosY[s], this.world.pPosZ[s]);
+    this.sound.setListener(this.camPosX, this.camPosY, this.camPosZ, this.camYaw);
+    detectMovementSounds(this.world, this.moveAudio, MAX_PLAYERS, this.onMoveSound);
     this.updateHoverClick();
 
     // Directional Sun Shadow Matrix snapped in light-space texel increments around the active player
+    const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
+    const tx = this.camTargetX;
+    const ty = this.camTargetY;
+    const tz = this.camTargetZ;
     const sd = this.atmosphere.sunDir;
     const sdx = sd ? sd[0] : 0.45;
     const sdy = sd ? sd[1] : 0.78;
@@ -1747,6 +1829,8 @@ export class BloxGameEngine {
       this.prevGamepadStart = startDown;
     }
 
+    this.advanceCameraState(dt);
+
     if (this.phase !== 'paused') {
       this.simAccum += dt;
       let steps = 0;
@@ -1835,7 +1919,13 @@ export class BloxGameEngine {
       }
     }
 
-    this.updateCamera(dt);
+    this.updateCameraForRender();
+    if (this.opts.onCrosshairFrame) {
+      const s = this.net.localSlot;
+      const visible = this.phase === 'playing' && (this.shiftLock || this.camDist < 1.2 || this.aiming || this.world.isRangedTool(this.world.getEquippedToolId(s)));
+      const cp = this.getCrosshairScreenPos();
+      this.opts.onCrosshairFrame(cp.x, cp.y, cp.freeCursor, this.aimOverEnemy, visible);
+    }
 
     const firstPerson = this.phase === 'playing' && !this.fixedCamActive && this.camDist < 1.2;
     const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;

@@ -32,6 +32,10 @@ import {
   type LimitedInstanceRecord,
   type TradeRecord,
   type PlaceGamepassRecord,
+  type PlaceTeamDef,
+  type DataStorePrimitive,
+  type PlayerDataMap,
+  type LeaderboardEntry,
 } from '../../server/types';
 import { computeSellerPayout } from './economy';
 import { createDailyQuestState, type DailyQuestState } from './quests';
@@ -51,6 +55,12 @@ import { sanitizeGui, type GuiElement } from '../engine/gui';
 import { sanitizeAnimations, type CustomAnimation } from '../engine/charLook';
 
 export type PlaceGamepassView = PlaceGamepassRecord & { owned: boolean };
+
+export interface PlaceDataStoreSnapshot {
+  globals: PlayerDataMap;
+  players: Array<{ userId: string; username?: string; data: PlayerDataMap }>;
+  leaderboards: Record<string, LeaderboardEntry[]>;
+}
 
 export interface ResaleListingView {
   instanceId: string;
@@ -909,6 +919,7 @@ export class PlatformClient {
     customGui?: GuiElement[];
     customAnimations?: CustomAnimation[];
     joints?: JointDef[];
+    teams?: PlaceTeamDef[];
     thumbCamera: StudioCameraPose;
     thumbDataUrl: string;
   }): Promise<PublishedPlaceRecord> {
@@ -921,6 +932,7 @@ export class PlatformClient {
     const cleanJoints = (payload.joints || []).slice(0, 256);
     // undefined = not supplied, so the server keeps the stored animations on republish (like customGui).
     const cleanAnims = payload.customAnimations === undefined ? undefined : sanitizeAnimations(payload.customAnimations);
+    const cleanTeams = payload.teams === undefined ? undefined : payload.teams.slice(0, 16);
 
     if (this.isOnlineMode()) {
       if (!this.isOnline() || !this.currentUser) {
@@ -943,13 +955,14 @@ export class PlatformClient {
           customGui: cleanGui,
           customAnimations: cleanAnims,
           joints: cleanJoints,
+          teams: cleanTeams,
           killPlaneY: payload.killPlaneY ?? -28,
           persistentWorld: payload.persistentWorld,
           thumbCamera: payload.thumbCamera,
           thumbDataUrl: payload.thumbDataUrl,
         }),
       });
-      const full: PublishedPlaceRecord = { ...res.place, bricks: cleanBricks, scripts: cleanScripts, customSfx: cleanSfx, customTools: cleanCustomTools, customGui: cleanGui ?? res.place.customGui, customAnimations: cleanAnims ?? res.place.customAnimations, joints: cleanJoints };
+      const full: PublishedPlaceRecord = { ...res.place, bricks: cleanBricks, scripts: cleanScripts, customSfx: cleanSfx, customTools: cleanCustomTools, customGui: cleanGui ?? res.place.customGui, customAnimations: cleanAnims ?? res.place.customAnimations, joints: cleanJoints, teams: cleanTeams ?? res.place.teams };
       this.fullPlaceCache.set(full.id, full);
       const summary: PublishedPlaceSummary = {
         id: full.id,
@@ -997,6 +1010,7 @@ export class PlatformClient {
       customGui: cleanGui !== undefined ? cleanGui : (existing?.customGui ?? []),
       customAnimations: cleanAnims !== undefined ? cleanAnims : (existing?.customAnimations ?? []),
       joints: cleanJoints,
+      teams: cleanTeams !== undefined ? cleanTeams : existing?.teams,
       killPlaneY: payload.killPlaneY ?? -28,
       persistentWorld: payload.persistentWorld ?? false,
       thumbCamera: payload.thumbCamera,
@@ -1045,6 +1059,7 @@ export class PlatformClient {
       customGui: draft.customGui,
       customAnimations: draft.customAnimations,
       joints: draft.joints || [],
+      teams: draft.teams,
       killPlaneY: draft.killPlaneY ?? -28,
       persistentWorld: draft.persistentWorld,
       thumbCamera: draft.thumbCamera,
@@ -1054,6 +1069,136 @@ export class PlatformClient {
 
   public async resetPlaceWorld(placeId: string): Promise<{ ok: boolean; version: number }> {
     return this.apiFetch<{ ok: boolean; version: number }>(`/api/places/${encodeURIComponent(placeId)}/world/reset`, { method: 'POST' });
+  }
+
+  private offlineDataStoreKey(placeId: string): string {
+    return `rb_ds_offline_${placeId}`;
+  }
+
+  private readOfflineDataStoreRaw(placeId: string): {
+    players: Record<string, Record<string, DataStorePrimitive>>;
+    globals: Record<string, DataStorePrimitive>;
+    boards: Record<string, Array<[number, number]>>;
+  } {
+    const empty = { players: {}, globals: {}, boards: {} };
+    try {
+      if (typeof localStorage === 'undefined') return empty;
+      const raw = localStorage.getItem(this.offlineDataStoreKey(placeId));
+      if (!raw) return empty;
+      const parsed = JSON.parse(raw) as {
+        players?: Record<string, Record<string, DataStorePrimitive>>;
+        globals?: Record<string, DataStorePrimitive>;
+        boards?: Record<string, Array<[number, number]>>;
+      };
+      return {
+        players: parsed && typeof parsed.players === 'object' && parsed.players ? parsed.players : {},
+        globals: parsed && typeof parsed.globals === 'object' && parsed.globals ? parsed.globals : {},
+        boards: parsed && typeof parsed.boards === 'object' && parsed.boards ? parsed.boards : {},
+      };
+    } catch {
+      return empty;
+    }
+  }
+
+  private writeOfflineDataStoreRaw(
+    placeId: string,
+    payload: {
+      players: Record<string, Record<string, DataStorePrimitive>>;
+      globals: Record<string, DataStorePrimitive>;
+      boards: Record<string, Array<[number, number]>>;
+    }
+  ): void {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      localStorage.setItem(this.offlineDataStoreKey(placeId), JSON.stringify(payload));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  public async fetchPlaceDataStore(placeId: string): Promise<PlaceDataStoreSnapshot> {
+    if (this.isOnlineMode()) {
+      return this.apiFetch<PlaceDataStoreSnapshot>(`/api/places/${encodeURIComponent(placeId)}/datastore`);
+    }
+    const raw = this.readOfflineDataStoreRaw(placeId);
+    const players = Object.entries(raw.players).map(([uid, data]) => {
+      const slotNum = Number(uid);
+      const username = Number.isInteger(slotNum) && slotNum >= 0 ? `Player ${slotNum + 1}` : uid;
+      return { userId: uid, username, data: { ...data } };
+    });
+    const leaderboards: Record<string, LeaderboardEntry[]> = {};
+    for (const [boardKey, rows] of Object.entries(raw.boards)) {
+      if (!Array.isArray(rows)) continue;
+      const sorted = rows
+        .filter((r): r is [number, number] => Array.isArray(r) && r.length >= 2 && Number.isFinite(Number(r[1])))
+        .sort((a, b) => Number(b[1]) - Number(a[1]));
+      leaderboards[boardKey] = sorted.map(([slot, score], idx) => ({
+        userId: String(slot),
+        username: `Player ${Number(slot) + 1}`,
+        score: Number(score),
+        rank: idx + 1,
+      }));
+    }
+    return { globals: { ...raw.globals }, players, leaderboards };
+  }
+
+  public async setPlacePlayerDataKey(
+    placeId: string,
+    userId: string,
+    key: string,
+    value: DataStorePrimitive
+  ): Promise<void> {
+    const k = key.trim();
+    if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') {
+      throw new Error('Invalid DataStore key.');
+    }
+    if (this.isOnlineMode()) {
+      await this.apiFetch<{ ok: boolean }>(
+        `/api/places/${encodeURIComponent(placeId)}/datastore/player/${encodeURIComponent(userId)}`,
+        { method: 'PUT', body: JSON.stringify({ key: k, value }) }
+      );
+      return;
+    }
+    const raw = this.readOfflineDataStoreRaw(placeId);
+    const rec = raw.players[userId] ? { ...raw.players[userId] } : {};
+    Object.defineProperty(rec, k, { value, enumerable: true, writable: true, configurable: true });
+    raw.players[userId] = rec;
+    this.writeOfflineDataStoreRaw(placeId, raw);
+  }
+
+  public async deletePlacePlayerDataKey(placeId: string, userId: string, key: string): Promise<void> {
+    const k = key.trim();
+    if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') return;
+    if (this.isOnlineMode()) {
+      await this.apiFetch<{ ok: boolean }>(
+        `/api/places/${encodeURIComponent(placeId)}/datastore/player/${encodeURIComponent(userId)}/${encodeURIComponent(k)}`,
+        { method: 'DELETE' }
+      );
+      return;
+    }
+    const raw = this.readOfflineDataStoreRaw(placeId);
+    if (raw.players[userId]) {
+      delete raw.players[userId][k];
+      if (Object.keys(raw.players[userId]).length === 0) delete raw.players[userId];
+      this.writeOfflineDataStoreRaw(placeId, raw);
+    }
+  }
+
+  public async clearPlaceLeaderboard(placeId: string, boardKey: string): Promise<void> {
+    const bk = boardKey.trim();
+    if (!bk || bk === '__proto__' || bk === 'constructor' || bk === 'prototype') return;
+    if (this.isOnlineMode()) {
+      await this.apiFetch<{ ok: boolean }>(
+        `/api/places/${encodeURIComponent(placeId)}/datastore/leaderboard/${encodeURIComponent(bk)}`,
+        { method: 'DELETE' }
+      );
+      return;
+    }
+    const raw = this.readOfflineDataStoreRaw(placeId);
+    if (Object.prototype.hasOwnProperty.call(raw.boards, bk)) {
+      delete raw.boards[bk];
+      this.writeOfflineDataStoreRaw(placeId, raw);
+    }
   }
 
   public async visitPlace(placeId: string): Promise<void> {

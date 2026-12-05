@@ -3,7 +3,7 @@
 
 import { BRICK_COLOR, type RGB } from './colors';
 import { getBrickRGB } from './avatar';
-import { MAX_STUDIO_BRICKS, type SerializedBrick, type JointDef, type CustomToolDef } from '../../server/types';
+import { MAX_STUDIO_BRICKS, type SerializedBrick, type JointDef, type CustomToolDef, type PlaceTeamDef } from '../../server/types';
 import {
   WorldState,
   MODE_HUB,
@@ -477,6 +477,13 @@ function buildSFOTH(w: WorldState): void {
  * Every wall, floor, pillar, and bridge brick unanchors into real Rapier3D rigid bodies on blast!
  */
 function buildDoomspire(w: WorldState): void {
+  w.teamDefs = [
+    { id: 0, name: 'Red', colorIdx: 3, hex: '#c4281c', autoAssign: true },
+    { id: 1, name: 'Blue', colorIdx: 1, hex: '#0d69ac', autoAssign: true },
+    { id: 2, name: 'Yellow', colorIdx: 0, hex: '#f5cd30', autoAssign: true },
+    { id: 3, name: 'Green', colorIdx: 2, hex: '#4b974b', autoAssign: true },
+  ];
+  w.teamScores.fill(0);
   // Central indestructible small hub stone pad
   addBox(w, 0, 0, 0, 16, 2, 16, BRICK_COLOR.MED_STONE_GREY, MAT_STUDDED, BF_SOLID);
   addBox(w, 0, 1.2, 0, 6, 0.5, 6, BRICK_COLOR.DARK_STONE_GREY, MAT_STUDDED, BF_SOLID);
@@ -966,9 +973,19 @@ export function loadCustomPlace(
   tools?: readonly number[],
   killPlaneY = -28,
   joints?: readonly Omit<JointRecord, 'id'>[],
-  customToolDefs?: readonly CustomToolDef[]
+  customToolDefs?: readonly CustomToolDef[],
+  teams?: readonly PlaceTeamDef[]
 ): void {
   world.resetPools();
+  if (Array.isArray(teams) && teams.length > 0) {
+    world.teamDefs = teams.slice(0, 16).map((t, idx) => ({
+      id: typeof t.id === 'number' && Number.isFinite(t.id) ? Math.max(0, Math.min(15, Math.floor(t.id))) : idx,
+      name: String(t.name || `Team ${idx + 1}`).slice(0, 24),
+      colorIdx: typeof t.colorIdx === 'number' && Number.isFinite(t.colorIdx) ? Math.max(0, Math.min(23, Math.floor(t.colorIdx))) : (idx % 4),
+      hex: typeof t.hex === 'string' && /^#[0-9a-fA-F]{6}$/.test(t.hex) ? t.hex : undefined,
+      autoAssign: t.autoAssign !== false,
+    }));
+  }
   world.mode = MODE_HUB;
   world.standalonePlace = true;
   const baseTools = tools !== undefined ? [...tools] : [1];
@@ -985,11 +1002,13 @@ export function loadCustomPlace(
   world.roundPhase = 'active';
   world.roundTimer = 120;
 
+  const autoTeams = world.teamDefs.filter((t) => t.autoAssign !== false);
+  const assignPool = autoTeams.length > 0 ? autoTeams : world.teamDefs;
   for (let i = 0; i < MAX_PLAYERS; i++) {
     world.pCheckpoint[i] = -1;
     world.pRoundKos[i] = 0;
     world.pEliminated[i] = 0;
-    world.pTeam[i] = i % 4;
+    world.pTeam[i] = assignPool.length > 0 ? assignPool[i % assignPool.length].id : (i % 4);
     world.pToolSlot[i] = world.customTools.length > 0 ? 1 : 0;
   }
 
@@ -1061,7 +1080,7 @@ export function loadCustomPlace(
       }
     }
     if ((b.mat === MAT_SPAWN || (b.flags & BF_TEAM_SPAWN)) && !(b.flags & BF_CHECKPOINT)) {
-      world.addSpawn(bx, by + bsy * 0.5 + 1.0, bz, (b.flags & BF_TEAM_SPAWN) ? (b.param ?? 0) : 0);
+      world.addSpawn(bx, by + bsy * 0.5 + 1.0, bz, (b.flags & BF_TEAM_SPAWN) ? (b.param ?? 0) : -1);
       hasSpawn = true;
     }
     if (b.flags & BF_CHECKPOINT) {
@@ -1075,7 +1094,7 @@ export function loadCustomPlace(
   if (!hasSpawn) {
     for (let i = 0; i < 8; i++) {
       const a = (i / 8) * Math.PI * 2;
-      world.addSpawn(Math.cos(a) * 6, 3.0, Math.sin(a) * 6, i % 4);
+      world.addSpawn(Math.cos(a) * 6, 3.0, Math.sin(a) * 6, -1);
     }
   }
 

@@ -6,6 +6,7 @@ import {
   BLOCK_CATEGORIES,
   BLOCK_SPECS,
   BLOCK_SPEC_MAP,
+  CATEGORY_COLOR,
   SCRIPT_TEMPLATES,
   makeBlock,
   type BlockCategory,
@@ -27,6 +28,7 @@ export class VisualBlockEditor {
   private activeScriptIdx = 0;
   private activeCategory: BlockCategory = 'events';
   private activeStackIdx = 0;
+  private searchQuery = '';
   private dragOp: string | null = null;
   private armedSocket: { node: BlockNode; fieldName: string; boolOnly: boolean } | null = null;
 
@@ -217,7 +219,7 @@ export class VisualBlockEditor {
       btn.className = 'rb-blocks-cat-btn' + (this.activeCategory === cat.id ? ' active' : '');
       btn.style.setProperty('--cat-col', cat.color);
       btn.innerHTML = `<span class="rb-blocks-cat-dot" style="background:${cat.color}"></span><span>${cat.label}</span>`;
-      btn.onclick = () => { this.activeCategory = cat.id; this.render(); };
+      btn.onclick = () => { this.activeCategory = cat.id; this.searchQuery = ''; this.render(); };
       catList.appendChild(btn);
     }
     scriptCol.appendChild(catList);
@@ -225,40 +227,83 @@ export class VisualBlockEditor {
     // --- 2. Block Palette ---
     const paletteCol = document.createElement('div');
     paletteCol.className = 'rb-blocks-palette';
-    const activeCatMeta = BLOCK_CATEGORIES.find((c) => c.id === this.activeCategory)!;
+    const activeCatMeta = BLOCK_CATEGORIES.find((c) => c.id === this.activeCategory) || BLOCK_CATEGORIES[0];
+
+    const searchInput = document.createElement('input');
+    searchInput.id = 'be-block-search';
+    searchInput.type = 'search';
+    searchInput.className = 'rb-input';
+    searchInput.placeholder = 'Search blocks...';
+    searchInput.value = this.searchQuery;
+    searchInput.style.cssText = 'width:100%;font-size:11px;margin-bottom:6px;';
+    paletteCol.appendChild(searchInput);
+
     const palHdr = document.createElement('div');
     palHdr.className = 'rb-blocks-col-title';
-    palHdr.style.color = activeCatMeta.color;
-    palHdr.textContent = activeCatMeta.label;
     paletteCol.appendChild(palHdr);
 
     const palHint = document.createElement('div');
     palHint.className = 'text-rb-text-3';
     palHint.style.fontSize = '10px';
     palHint.style.marginBottom = '4px';
-    const hasExpr = this.activeCategory === 'sensing' || this.activeCategory === 'operators' || this.activeCategory === 'variables';
-    palHint.textContent = hasExpr
-      ? 'Drag Sensing/Operator pills onto any block socket (or click a socket + first)'
-      : 'Click or drag blocks into workspace';
     paletteCol.appendChild(palHint);
 
-    const specs = BLOCK_SPECS.filter((s) => s.category === this.activeCategory);
-    for (const spec of specs) {
-      const chip = document.createElement('div');
-      chip.className = `rb-block-pill rb-shape-${spec.shape}`;
-      chip.style.background = activeCatMeta.color;
-      chip.draggable = true;
-      chip.textContent = spec.label;
-      chip.title = (spec.shape === 'reporter' || spec.shape === 'boolean')
-        ? 'Drag onto any block socket (or click + in a socket to plug)'
-        : 'Click to add or drag into a script stack';
-      chip.ondragstart = (e) => {
-        this.dragOp = spec.op;
-        e.dataTransfer?.setData('text/plain', spec.op);
-      };
-      chip.onclick = () => this.addBlockToCurrent(spec.op);
-      paletteCol.appendChild(chip);
-    }
+    const paletteList = document.createElement('div');
+    paletteList.style.cssText = 'display:flex;flex-direction:column;gap:5px;';
+    paletteCol.appendChild(paletteList);
+
+    const renderPaletteItems = () => {
+      paletteList.innerHTML = '';
+      const q = this.searchQuery.trim().toLowerCase();
+      const specs = q
+        ? BLOCK_SPECS.filter((s) => s.label.toLowerCase().includes(q) || s.op.toLowerCase().includes(q))
+        : BLOCK_SPECS.filter((s) => s.category === this.activeCategory);
+
+      if (q) {
+        palHdr.style.color = '';
+        palHdr.textContent = `Matches (${specs.length})`;
+        palHint.textContent = 'Searching all categories';
+      } else {
+        palHdr.style.color = activeCatMeta.color;
+        palHdr.textContent = activeCatMeta.label;
+        const hasExpr = this.activeCategory === 'sensing' || this.activeCategory === 'operators' || this.activeCategory === 'variables' || this.activeCategory === 'datastore';
+        palHint.textContent = hasExpr
+          ? 'Drag reporter/boolean pills onto any block socket (or click + in a socket)'
+          : 'Click or drag blocks into workspace';
+      }
+
+      if (specs.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'text-rb-text-3';
+        empty.style.fontSize = '11px';
+        empty.textContent = 'No matching blocks.';
+        paletteList.appendChild(empty);
+        return;
+      }
+
+      for (const spec of specs) {
+        const chip = document.createElement('div');
+        chip.className = `rb-block-pill rb-shape-${spec.shape}`;
+        chip.style.background = CATEGORY_COLOR[spec.category] || activeCatMeta.color;
+        chip.draggable = true;
+        chip.textContent = spec.label;
+        chip.title = (spec.shape === 'reporter' || spec.shape === 'boolean')
+          ? 'Drag onto any block socket (or click + in a socket to plug)'
+          : 'Click to add or drag into a script stack';
+        chip.ondragstart = (e) => {
+          this.dragOp = spec.op;
+          e.dataTransfer?.setData('text/plain', spec.op);
+        };
+        chip.onclick = () => this.addBlockToCurrent(spec.op);
+        paletteList.appendChild(chip);
+      }
+    };
+
+    searchInput.oninput = () => {
+      this.searchQuery = searchInput.value;
+      renderPaletteItems();
+    };
+    renderPaletteItems();
 
     // --- 3. Center Script Workspace ---
     const wsCol = document.createElement('div');

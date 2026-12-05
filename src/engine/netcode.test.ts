@@ -743,7 +743,7 @@ test('Track C #22: replay reconciliation corrects missed ackSeq >0.5 studs and p
   assert.ok(world.pJumpBuf[0] > 0.05, `pJumpBuf must be preserved across replay (got ${world.pJumpBuf[0]})`);
 });
 
-test('Wave 2 #22: ReplayBuffer preserves predToolSlot and predSeatedBrick across replay', () => {
+test('Wave 2 #22: ReplayBuffer preserves predToolSlot and respects authoritative pSeatedBrick on mismatch', () => {
   const world = new WorldState();
   world.resetPools();
   world.addBrick(0, -1, 0, 120, 2, 120, 0.5, 0.5, 0.5, 0, BF_SOLID);
@@ -774,9 +774,9 @@ test('Wave 2 #22: ReplayBuffer preserves predToolSlot and predSeatedBrick across
   buf.predSeq[hi] = ack;
   buf.predX[hi] = 0; buf.predY[hi] = 2; buf.predZ[hi] = 0;
   buf.predToolSlot![hi] = 2;
-  buf.predSeatedBrick![hi] = 0;
+  buf.predSeatedBrick![hi] = 0; // Client predicted seated on brick 0
 
-  // Simulate snapshot clobbering toolSlot & seatedBrick before reconciliation
+  // Authoritative server says player is NOT seated (-1) even with identical position
   world.pToolSlot[0] = 0;
   world.pSeatedBrick[0] = -1;
 
@@ -785,13 +785,14 @@ test('Wave 2 #22: ReplayBuffer preserves predToolSlot and predSeatedBrick across
     0,
     ack,
     ack,
-    new Float32Array([1.5, 2.0, 0, 0, 0, 0, 1]),
+    new Float32Array([0, 2.0, 0, 0, 0, 0, 1]),
     buf,
     [0, 0, 0]
   );
 
   assert.equal(world.pToolSlot[0], 2, 'predToolSlot must be restored across replay');
-  assert.equal(world.pSeatedBrick[0], 0, 'predSeatedBrick must be restored across replay');
+  assert.equal(world.pSeatedBrick[0], -1, 'authoritative server pSeatedBrick must not be overwritten by stale prediction');
+  assert.equal(buf.predSeatedBrick![hi], -1, 'replay history at ackSeq must sync to authoritative pSeatedBrick');
 });
 
 test('Wave 2 #23: SnapshotInterpolator extrapolates smoothly up to 150ms during jitter and clamps past 150ms', () => {

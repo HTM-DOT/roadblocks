@@ -97,7 +97,7 @@ import type {
   PlayerDataMap,
   WorldStateDelta,
 } from './types';
-import { fitPlayerData, sanitizeDataStoreValue } from './datastore';
+import { fitGlobalData, fitPlayerData, sanitizeDataStoreKey, sanitizeDataStoreValue } from './datastore';
 import { userOwnsGamepass } from './economy';
 import { GUI_ALL, GUI_LIMITS, GuiState, sanitizeGui, type GuiElement } from '../src/engine/gui';
 import type { RoadblocksRepository } from './db';
@@ -336,6 +336,9 @@ export class ServerGameRoom {
   private readonly onNotifyUser: ServerGameRoomOptions['onNotifyUser'];
   private readonly persistentWorld: boolean;
   private readonly playerData = new Map<number, PlayerDataSlot>(); // slot -> cache
+  private readonly guestDsWarned = new Set<number>();
+  private globalDataCache: PlayerDataMap = {};
+  private readonly dirtyGlobalKeys = new Set<string>();
   private readonly leaderboardTop = new Map<string, LeaderboardEntry[]>(); // board -> top 10
   private readonly leaderboardRank = new Map<string, number>(); // JSON[board, userId] -> rank
   private readonly leaderboardBoards = new Set<string>();
@@ -512,18 +515,60 @@ export class ServerGameRoom {
         if (this.persistentWorld) this.markWorldTag(tag);
       },
       onDataStoreSave: (slot, key, val) => {
+        const cleanKey = sanitizeDataStoreKey(key);
         const rec = this.playerData.get(slot);
         const clean = sanitizeDataStoreValue(val);
-        if (!rec || clean === null) return;
-        if (rec.data[key] === clean) return;
-        rec.data[key] = clean;
+        if (!cleanKey || !rec || clean === null) return;
+        if (!rec.userId) this.warnGuestDataStoreOnce(slot);
+        if (Object.prototype.hasOwnProperty.call(rec.data, cleanKey) && rec.data[cleanKey] === clean) return;
+        Object.defineProperty(rec.data, cleanKey, { value: clean, enumerable: true, writable: true, configurable: true });
         rec.data = fitPlayerData(rec.data);
         rec.dirty = true;
       },
-      onDataStoreLoad: (slot, key) => this.playerData.get(slot)?.data[key],
+      onDataStoreLoad: (slot, key) => {
+        const cleanKey = sanitizeDataStoreKey(key);
+        if (!cleanKey) return undefined;
+        const data = this.playerData.get(slot)?.data;
+        return data && Object.prototype.hasOwnProperty.call(data, cleanKey) ? data[cleanKey] : undefined;
+      },
+      onDataStoreDelete: (slot, key) => {
+        const cleanKey = sanitizeDataStoreKey(key);
+        const rec = this.playerData.get(slot);
+        if (!cleanKey || !rec) return;
+        if (!rec.userId) this.warnGuestDataStoreOnce(slot);
+        if (!Object.prototype.hasOwnProperty.call(rec.data, cleanKey)) return;
+        delete rec.data[cleanKey];
+        rec.dirty = true;
+      },
+      onDataStoreHas: (slot, key) => {
+        const cleanKey = sanitizeDataStoreKey(key);
+        if (!cleanKey) return false;
+        const data = this.playerData.get(slot)?.data;
+        return Boolean(data && Object.prototype.hasOwnProperty.call(data, cleanKey));
+      },
+      onGlobalDataSave: (key, val) => {
+        const cleanKey = sanitizeDataStoreKey(key);
+        const clean = sanitizeDataStoreValue(val);
+        if (!cleanKey || clean === null) return;
+        if (Object.prototype.hasOwnProperty.call(this.globalDataCache, cleanKey) && this.globalDataCache[cleanKey] === clean) return;
+        Object.defineProperty(this.globalDataCache, cleanKey, { value: clean, enumerable: true, writable: true, configurable: true });
+        this.globalDataCache = fitGlobalData(this.globalDataCache);
+        this.dirtyGlobalKeys.add(cleanKey);
+      },
+      onGlobalDataLoad: (key) => {
+        const cleanKey = sanitizeDataStoreKey(key);
+        if (!cleanKey) return undefined;
+        return Object.prototype.hasOwnProperty.call(this.globalDataCache, cleanKey)
+          ? this.globalDataCache[cleanKey]
+          : undefined;
+      },
       onLeaderboardSet: (slot, board, score) => {
         const rec = this.playerData.get(slot);
-        if (!this.datastore || !rec?.userId || !board) return; // guests never write leaderboards
+        if (!rec?.userId) {
+          this.warnGuestDataStoreOnce(slot);
+          return;
+        }
+        if (!this.datastore || !board) return; // guests never write leaderboards
         this.leaderboardBoards.add(board);
         this.queueLeaderboardWrite(board, rec.userId, this.world.pNames[slot] ?? '', score);
       },
@@ -642,7 +687,7 @@ export class ServerGameRoom {
     if (this.datastore) {
       const timers: Array<[() => void, number]> = [
         [() => { for (const rec of this.playerData.values()) this.flushPlayer(rec); }, PLAYER_FLUSH_MS],
-        [() => { void this.track(this.flushWorld()); }, WORLD_FLUSH_MS],
+        [() => { void this.track(this.flushWorld()); void this.track(this.flushGlobalData()); }, WORLD_FLUSH_MS],
         [() => { for (const board of this.leaderboardBoards) void this.refreshLeaderboardBoard(board); }, LEADERBOARD_REFRESH_MS],
       ];
       for (const [fn, ms] of timers) {
@@ -671,7 +716,8 @@ export class ServerGameRoom {
         place.tools,
         place.killPlaneY ?? -28,
         place.joints,
-        place.customTools
+        place.customTools,
+        place.teams
       );
       this.allowedToolCount = Math.min(6, this.world.customTools ? this.world.customTools.length : 0);
       this.guiDefs = sanitizeGui(place.customGui);
@@ -892,6 +938,7 @@ export class ServerGameRoom {
     });
     this.slotToClient.set(slot, clientId);
 
+    this.guestDsWarned.delete(slot);
     this.world.pConnected[slot] = 1;
     this.world.pIsBot[slot] = 0;
     this.world.pNames[slot] = safeName;
@@ -899,6 +946,9 @@ export class ServerGameRoom {
     this.world.setPlayerAvatar(slot, safeAv);
     if (verifiedTShirt) {
       this.world.setPlayerCustomTShirt(slot, verifiedTShirt);
+    }
+    if (!restoredState && this.world.teamDefs.length > 0) {
+      this.assignBalancedTeam(slot);
     }
 
     if (restoredState) {
@@ -1176,9 +1226,25 @@ export class ServerGameRoom {
     }
   }
 
-  /** Restores persisted world state. No-op unless this place is a persistent world. */
+  /** Restores persisted global DataStore keys and (for persistent worlds) world state. */
   public async initPersistence(): Promise<void> {
-    if (!this.datastore || !this.persistentWorld) return;
+    if (!this.datastore) return;
+    if (this.datastore.loadGlobalData) {
+      const savedGlobals = await this.datastore.loadGlobalData(this.placeId).catch((err) => {
+        console.error(`[datastore] global load failed (${this.placeId}):`, err);
+        return null;
+      });
+      if (savedGlobals && !this.disposed) {
+        const merged: PlayerDataMap = { ...savedGlobals };
+        for (const k of this.dirtyGlobalKeys) {
+          if (Object.prototype.hasOwnProperty.call(this.globalDataCache, k)) {
+            merged[k] = this.globalDataCache[k];
+          }
+        }
+        this.globalDataCache = fitGlobalData(merged);
+      }
+    }
+    if (!this.persistentWorld) return;
     const saved = await this.datastore.loadWorldState(this.placeId).catch((err) => {
       console.error(`[datastore] world load failed (${this.placeId}):`, err);
       return null;
@@ -1289,9 +1355,120 @@ export class ServerGameRoom {
         this.flushLeaderboardWrite(w);
       }
       for (const rec of this.playerData.values()) this.flushPlayer(rec);
+      void this.track(this.flushGlobalData());
       void this.track(this.flushWorld());
     }
     await Promise.allSettled([...this.inflightWrites]);
+  }
+
+  private warnGuestDataStoreOnce(slot: number): void {
+    if (this.guestDsWarned.has(slot)) return;
+    this.guestDsWarned.add(slot);
+    const cid = this.slotToClient.get(slot);
+    if (cid) {
+      this.transport.sendBinaryToClient(
+        cid,
+        Buffer.from(encodeScriptHudPacket(2, 'Guest progress is not saved between sessions. Sign in to save DataStore progress.'))
+      );
+    }
+  }
+
+  private assignBalancedTeam(slot: number): void {
+    const autoTeams = this.world.teamDefs.filter((t) => t.autoAssign !== false);
+    if (autoTeams.length === 0) return;
+    autoTeams.sort((a, b) => a.id - b.id);
+    const counts = new Map<number, number>();
+    for (const t of autoTeams) counts.set(t.id, 0);
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      if (i === slot || !this.world.pConnected[i]) continue;
+      const tid = this.world.pTeam[i];
+      if (counts.has(tid)) counts.set(tid, (counts.get(tid) ?? 0) + 1);
+    }
+    let bestTeam = autoTeams[0].id;
+    let bestCount = counts.get(bestTeam) ?? 0;
+    for (let i = 1; i < autoTeams.length; i++) {
+      const tid = autoTeams[i].id;
+      const c = counts.get(tid) ?? 0;
+      if (c < bestCount) {
+        bestCount = c;
+        bestTeam = tid;
+      }
+    }
+    this.world.pTeam[slot] = bestTeam;
+  }
+
+  private async flushGlobalData(): Promise<void> {
+    if (!this.datastore?.saveGlobalKey || this.dirtyGlobalKeys.size === 0) return;
+    const keys = [...this.dirtyGlobalKeys];
+    this.dirtyGlobalKeys.clear();
+    for (const k of keys) {
+      const val = Object.prototype.hasOwnProperty.call(this.globalDataCache, k) ? this.globalDataCache[k] : null;
+      try {
+        await this.datastore.saveGlobalKey(this.placeId, k, val);
+      } catch (err) {
+        this.dirtyGlobalKeys.add(k);
+        console.error(`[datastore] global save failed (${this.placeId}/${k}):`, err);
+      }
+    }
+  }
+
+  public invalidateDataStore(opts: {
+    userId?: string;
+    key?: string;
+    val?: DataStorePrimitive | null;
+    clearBoard?: string;
+    globalKey?: string;
+    globalVal?: DataStorePrimitive | null;
+  }): void {
+    if (this.disposed) return;
+    if (opts.userId && opts.key) {
+      const cleanKey = sanitizeDataStoreKey(opts.key);
+      if (cleanKey) {
+        for (const rec of this.playerData.values()) {
+          if (rec.userId !== opts.userId) continue;
+          if (opts.val === null || opts.val === undefined) {
+            delete rec.data[cleanKey];
+          } else {
+            const cleanVal = sanitizeDataStoreValue(opts.val);
+            if (cleanVal !== null) {
+              Object.defineProperty(rec.data, cleanKey, { value: cleanVal, enumerable: true, writable: true, configurable: true });
+              rec.data = fitPlayerData(rec.data);
+            }
+          }
+        }
+      }
+    }
+    if (opts.clearBoard) {
+      const board = opts.clearBoard;
+      this.leaderboardTop.delete(board);
+      const prefix = `${board}\0`;
+      for (const k of [...this.leaderboardRank.keys()]) {
+        if (k.startsWith(prefix)) this.leaderboardRank.delete(k);
+      }
+      for (const [k, w] of [...this.leaderboardWrites.entries()]) {
+        if (w.board !== board) continue;
+        if (w.timer) {
+          clearTimeout(w.timer);
+          w.timer = undefined;
+        }
+        this.leaderboardWrites.delete(k);
+      }
+    }
+    if (opts.globalKey) {
+      const cleanKey = sanitizeDataStoreKey(opts.globalKey);
+      if (cleanKey) {
+        this.dirtyGlobalKeys.delete(cleanKey);
+        if (opts.globalVal === null || opts.globalVal === undefined) {
+          delete this.globalDataCache[cleanKey];
+        } else {
+          const cleanVal = sanitizeDataStoreValue(opts.globalVal);
+          if (cleanVal !== null) {
+            Object.defineProperty(this.globalDataCache, cleanKey, { value: cleanVal, enumerable: true, writable: true, configurable: true });
+            this.globalDataCache = fitGlobalData(this.globalDataCache);
+          }
+        }
+      }
+    }
   }
 
   public removePlayer(clientId: string): void {
@@ -1319,6 +1496,7 @@ export class ServerGameRoom {
       this.world.pAlive[p.slot] = 0;
       this.resetPlayerSlot(p.slot);
       this.gui.dropPlayer(p.slot);
+      this.guestDsWarned.delete(p.slot);
       const rec = this.playerData.get(p.slot);
       this.playerData.delete(p.slot);
       if (rec) this.flushPlayer(rec);

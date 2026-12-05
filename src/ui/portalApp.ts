@@ -1,4 +1,5 @@
 import { installUiSounds, uiSound } from './uiSounds';
+import { rbConfirm } from './rbDialog';
 // Roadblocks Platform Web Portal Shell.
 // Unmistakable Online Platform Mode (Cobalt Blue) vs. Offline Sandbox Mode (Charcoal + Amber),
 // Auth, Official Accounts (Roadblocks, Klautthe, Jemni), Catalog, 12k-Brick Studio + Visual Scripting.
@@ -1500,6 +1501,9 @@ export class BloxPortalApp {
                 <button id="gd-play" type="button" class="rbx-btn-play w-full py-3.5 rounded text-lg flex items-center justify-center gap-2">${uiIcon('play', 'w-5 h-5')}<span>${isOffline ? "Play Offline (Bots)" : "Play Online"}</span></button>
                 <button id="gd-host" type="button" class="rbx-btn-blue w-full py-2 rounded text-xs">Host Server (${!isOffline && platformApi.isOnline() ? 'Online WebSocket' : 'Local Tabs / LAN'})</button>
                 ${official ? `<button id="gd-fork-studio" type="button" class="rbx-btn-grey w-full py-2 rounded text-xs font-bold">Fork in Studio</button>` : ''}
+                ${community && (isOffline ? community.creatorId === 'offline-local' : (!!platformApi.currentUser && community.creatorId === platformApi.currentUser.id))
+                  ? `<button id="gd-manage-ds" type="button" class="rbx-btn-grey w-full py-2 rounded text-xs font-bold">Manage DataStore</button>`
+                  : ''}
               </div>
 
               <div class="rbx-subpanel p-3 space-y-2">
@@ -1524,6 +1528,17 @@ export class BloxPortalApp {
               <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Genre</div><div class="text-xs font-extrabold text-[#196ec7]">${genre}</div></div>
             </div>
           </div>
+        </section>
+
+        <section id="gd-ds-section" class="rbx-panel overflow-hidden hidden">
+          <div class="rbx-panel-header px-4 py-2 text-sm flex items-center justify-between">
+            <span>Place DataStore Manager</span>
+            <div class="flex items-center gap-1.5">
+              <button id="gd-ds-refresh" type="button" class="rbx-btn-blue px-2.5 py-0.5 rounded text-xs">Refresh</button>
+              <button id="gd-ds-close" type="button" class="rbx-btn-grey px-2.5 py-0.5 rounded text-xs">Close</button>
+            </div>
+          </div>
+          <div id="gd-ds-content" class="p-4 text-xs space-y-4"></div>
         </section>
 
         <section class="rbx-panel overflow-hidden">
@@ -1554,6 +1569,165 @@ export class BloxPortalApp {
         };
         this.navigate('studio', { studioPlace: remixDraft });
       });
+    }
+    if (community) {
+      const dsSec = this.mainEl.querySelector('#gd-ds-section') as HTMLElement | null;
+      const dsContent = this.mainEl.querySelector('#gd-ds-content') as HTMLElement | null;
+      const parseDsInputValue = (raw: string): string | number | boolean => {
+        const trimmed = raw.trim();
+        if (trimmed === 'true') return true;
+        if (trimmed === 'false') return false;
+        if (trimmed !== '' && !Number.isNaN(Number(trimmed)) && Number.isFinite(Number(trimmed))) return Number(trimmed);
+        return raw;
+      };
+      const loadDataStorePanel = async () => {
+        if (!dsContent) return;
+        dsContent.innerHTML = `<div class="text-[#556375]">Loading DataStore...</div>`;
+        try {
+          const snap = await platformApi.fetchPlaceDataStore(community.id);
+          const globalEntries = Object.entries(snap.globals || {});
+          const boardEntries = Object.entries(snap.leaderboards || {});
+          dsContent.innerHTML = `
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div class="space-y-2">
+                <h3 class="font-extrabold text-[#134a8a]">Player Data (${snap.players.length})</h3>
+                ${snap.players.length === 0
+                  ? `<div class="rbx-subpanel p-3 text-[#556375]">No saved player keys yet.</div>`
+                  : `<div class="space-y-2 max-h-72 overflow-y-auto">
+                      ${snap.players.map((pl) => `
+                        <div class="rbx-subpanel p-2.5 space-y-1.5">
+                          <div class="font-extrabold text-[#16202c]">${esc(pl.username || pl.userId)} <span class="font-normal text-[11px] text-[#556375]">(${esc(pl.userId)})</span></div>
+                          <div class="divide-y divide-[#e2e7ee]">
+                            ${Object.entries(pl.data).map(([k, v]) => `
+                              <div class="py-1 flex items-center justify-between gap-2">
+                                <span class="font-mono text-[11px] truncate"><strong>${esc(k)}</strong> = ${esc(String(v))}</span>
+                                <div class="flex items-center gap-1 shrink-0">
+                                  <button data-ds-edit-u="${esc(pl.userId)}" data-ds-edit-k="${esc(k)}" data-ds-edit-v="${esc(String(v))}" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[11px]">Edit</button>
+                                  <button data-ds-del-u="${esc(pl.userId)}" data-ds-del-k="${esc(k)}" type="button" class="rbx-btn-red px-2 py-0.5 rounded text-[11px]">Delete</button>
+                                </div>
+                              </div>
+                            `).join('')}
+                          </div>
+                        </div>
+                      `).join('')}
+                    </div>`}
+                <form id="gd-ds-set-form" class="rbx-subpanel p-2.5 space-y-2">
+                  <div class="font-bold text-[#354354]">Set / Update Player Key</div>
+                  <div class="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                    <input id="gd-ds-uid" type="text" required placeholder="User ID" class="rb-input px-2 py-1 text-xs" />
+                    <input id="gd-ds-key" type="text" required maxlength="64" placeholder="Key name" class="rb-input px-2 py-1 text-xs" />
+                    <input id="gd-ds-val" type="text" required maxlength="256" placeholder="Value (num/bool/str)" class="rb-input px-2 py-1 text-xs" />
+                  </div>
+                  <button type="submit" class="rbx-btn-blue px-3 py-1 rounded text-xs">Save Key</button>
+                </form>
+              </div>
+              <div class="space-y-4">
+                <div class="space-y-2">
+                  <h3 class="font-extrabold text-[#134a8a]">Global Keys (${globalEntries.length})</h3>
+                  ${globalEntries.length === 0
+                    ? `<div class="rbx-subpanel p-3 text-[#556375]">No global keys saved yet.</div>`
+                    : `<div class="rbx-subpanel p-2.5 divide-y divide-[#e2e7ee] max-h-40 overflow-y-auto">
+                        ${globalEntries.map(([k, v]) => `
+                          <div class="py-1 font-mono text-[11px] flex items-center justify-between gap-2">
+                            <span class="font-bold truncate">${esc(k)}</span>
+                            <span class="truncate text-[#354354]">${esc(String(v))}</span>
+                          </div>
+                        `).join('')}
+                      </div>`}
+                </div>
+                <div class="space-y-2">
+                  <h3 class="font-extrabold text-[#134a8a]">Leaderboards (${boardEntries.length})</h3>
+                  ${boardEntries.length === 0
+                    ? `<div class="rbx-subpanel p-3 text-[#556375]">No leaderboards recorded yet.</div>`
+                    : `<div class="space-y-2 max-h-56 overflow-y-auto">
+                        ${boardEntries.map(([boardKey, entries]) => `
+                          <div class="rbx-subpanel p-2.5 space-y-1">
+                            <div class="flex items-center justify-between gap-2">
+                              <span class="font-extrabold text-[#16202c]">${esc(boardKey)}</span>
+                              <button data-ds-clear-board="${esc(boardKey)}" type="button" class="rbx-btn-red px-2 py-0.5 rounded text-[11px]">Clear Board</button>
+                            </div>
+                            ${entries.length === 0
+                              ? `<div class="text-[#556375] text-[11px]">Empty</div>`
+                              : `<div class="divide-y divide-[#e2e7ee] text-[11px]">
+                                  ${entries.map((row) => `
+                                    <div class="py-0.5 flex items-center justify-between">
+                                      <span>#${row.rank} ${esc(row.username)}</span>
+                                      <span class="font-mono font-bold tabular-nums">${row.score}</span>
+                                    </div>
+                                  `).join('')}
+                                </div>`}
+                          </div>
+                        `).join('')}
+                      </div>`}
+                </div>
+              </div>
+            </div>
+          `;
+          dsContent.querySelectorAll<HTMLButtonElement>('[data-ds-edit-u]').forEach((btn) => {
+            btn.addEventListener('click', () => {
+              const uidIn = dsContent.querySelector('#gd-ds-uid') as HTMLInputElement | null;
+              const keyIn = dsContent.querySelector('#gd-ds-key') as HTMLInputElement | null;
+              const valIn = dsContent.querySelector('#gd-ds-val') as HTMLInputElement | null;
+              if (uidIn) uidIn.value = btn.dataset.dsEditU || '';
+              if (keyIn) keyIn.value = btn.dataset.dsEditK || '';
+              if (valIn) {
+                valIn.value = btn.dataset.dsEditV || '';
+                valIn.focus();
+              }
+            });
+          });
+          dsContent.querySelectorAll<HTMLButtonElement>('[data-ds-del-u]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              const uid = btn.dataset.dsDelU || '';
+              const key = btn.dataset.dsDelK || '';
+              if (!(await rbConfirm('Delete Key', `Delete key "${key}" for user "${uid}"?`, 'Delete', true))) return;
+              try {
+                await platformApi.deletePlacePlayerDataKey(community.id, uid, key);
+                this.showToast(`Deleted key "${key}".`);
+                void loadDataStorePanel();
+              } catch (err) {
+                this.showToast((err as Error).message);
+              }
+            });
+          });
+          dsContent.querySelectorAll<HTMLButtonElement>('[data-ds-clear-board]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              const bk = btn.dataset.dsClearBoard || '';
+              if (!(await rbConfirm('Clear Leaderboard', `Clear all scores on leaderboard "${bk}"?`, 'Clear', true))) return;
+              try {
+                await platformApi.clearPlaceLeaderboard(community.id, bk);
+                this.showToast(`Cleared leaderboard "${bk}".`);
+                void loadDataStorePanel();
+              } catch (err) {
+                this.showToast((err as Error).message);
+              }
+            });
+          });
+          dsContent.querySelector('#gd-ds-set-form')?.addEventListener('submit', async (ev) => {
+            ev.preventDefault();
+            const uid = (dsContent.querySelector('#gd-ds-uid') as HTMLInputElement).value.trim();
+            const key = (dsContent.querySelector('#gd-ds-key') as HTMLInputElement).value.trim();
+            const rawVal = (dsContent.querySelector('#gd-ds-val') as HTMLInputElement).value;
+            if (!uid || !key) return;
+            try {
+              await platformApi.setPlacePlayerDataKey(community.id, uid, key, parseDsInputValue(rawVal));
+              this.showToast(`Saved "${key}" for ${uid}.`);
+              void loadDataStorePanel();
+            } catch (err) {
+              this.showToast((err as Error).message);
+            }
+          });
+        } catch (err) {
+          dsContent.innerHTML = `<div class="text-[#b91c1c] font-bold">${esc((err as Error).message || 'Failed to load DataStore.')}</div>`;
+        }
+      };
+      this.mainEl.querySelector('#gd-manage-ds')?.addEventListener('click', () => {
+        if (!dsSec) return;
+        dsSec.classList.toggle('hidden');
+        if (!dsSec.classList.contains('hidden')) void loadDataStorePanel();
+      });
+      this.mainEl.querySelector('#gd-ds-refresh')?.addEventListener('click', () => void loadDataStorePanel());
+      this.mainEl.querySelector('#gd-ds-close')?.addEventListener('click', () => dsSec?.classList.add('hidden'));
     }
     const handleVote = async (dir: 'up' | 'down') => {
       if (platformApi.isOnlineMode()) {

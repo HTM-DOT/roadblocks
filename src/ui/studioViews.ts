@@ -19,6 +19,8 @@ import {
   BF_DYNAMIC,
   BF_WATER,
   BF_SEAT,
+  BF_TRUSS,
+  BF_TEAM_SPAWN,
   BF_CLICKABLE,
   BF_NPC_SPAWN,
   encodeNpcParam,
@@ -359,10 +361,18 @@ export function mountBloxStudioView(
         <!-- Left 2 Cols: Part Palette & BrickColor -->
         <aside id="st-left-pane" class="lg:col-span-2 rbx-panel p-2.5 space-y-3 text-xs lg:overflow-y-auto">
           <div>
-            <div class="font-extrabold text-[#16202c] mb-1.5">Part Palette</div>
+            <div class="font-extrabold text-[#16202c] mb-1">Part Palette</div>
+            <div class="st-part-cats" role="tablist" aria-label="Part Categories">
+              <button data-pcat="all" type="button" class="st-part-cat is-active">All</button>
+              <button data-pcat="basic" type="button" class="st-part-cat">Basic</button>
+              <button data-pcat="gameplay" type="button" class="st-part-cat">Gameplay</button>
+              <button data-pcat="interactive" type="button" class="st-part-cat">Interactive</button>
+              <button data-pcat="prefabs" type="button" class="st-part-cat">Prefabs</button>
+            </div>
+            <input id="st-part-search" type="search" autocomplete="off" placeholder="Search parts..." class="w-full rb-input-sm px-2 py-0.5 text-[11px] mb-1.5" />
             <div class="st-part-grid grid grid-cols-3 lg:grid-cols-2 gap-1">
               ${STUDIO_PARTS.map((p) => `
-                <button data-spart="${p.id}" type="button" title="${esc(p.label)}" class="aero-part ${p.id === 'brick' ? 'is-active' : ''}">${STUDIO_ICONS[p.id] || ''}<span class="truncate">${esc(p.label)}</span></button>
+                <button data-spart="${p.id}" data-spart-cat="${p.category}" data-spart-label="${esc(p.label.toLowerCase())}" type="button" title="${esc(p.label)}" class="aero-part ${p.id === 'brick' ? 'is-active' : ''}">${STUDIO_ICONS[p.id] || ''}<span>${esc(p.label)}</span></button>
               `).join('')}
             </div>
           </div>
@@ -523,6 +533,23 @@ export function mountBloxStudioView(
                     <span>${lbl}</span>
                   </label>
                 `).join('')}
+              </div>
+            </div>
+            <div id="st-teams-panel" class="rbx-subpanel p-2 space-y-1.5">
+              <div class="flex items-center justify-between">
+                <span class="font-extrabold text-[#134a8a]">Teams</span>
+                <span id="st-teams-count" class="text-[10px] text-[#556375] tabular-nums">0 / 16</span>
+              </div>
+              <div id="st-teams-list" class="space-y-1 text-[11px]"></div>
+              <div class="flex flex-wrap items-center gap-1 pt-1 border-t border-[#d8e0eb]">
+                <input id="st-team-name" type="text" maxlength="24" placeholder="Team name" class="flex-1 min-w-[80px] rb-input-sm px-1.5 py-0.5 text-[11px]" />
+                <select id="st-team-color" class="rb-input-sm px-1 py-0.5 text-[11px]" title="Team color">
+                  ${BRICK_PALETTE.map((sw) => `<option value="${sw.id}">${esc(sw.name)}</option>`).join('')}
+                </select>
+                <label class="flex items-center gap-0.5 text-[10px] font-bold text-[#354354] cursor-pointer" title="Auto-assign joining players to this team">
+                  <input id="st-team-auto" type="checkbox" checked /> Auto
+                </label>
+                <button id="st-team-add" type="button" class="rbx-btn-blue px-2 py-0.5 rounded text-[11px] font-bold">+ Add</button>
               </div>
             </div>
             <div class="space-y-1.5">
@@ -702,6 +729,20 @@ export function mountBloxStudioView(
         <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer" title="Driveable VehicleSeat (WASD)">
           <input id="st-prop-seat" type="checkbox" ${b.flags & BF_SEAT ? 'checked' : ''} /> Seat
         </label>
+        <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer" title="Climbable truss ladder">
+          <input id="st-prop-truss" type="checkbox" ${b.flags & BF_TRUSS ? 'checked' : ''} /> Climbable (Truss)
+        </label>
+      </div>
+      <div class="flex items-center justify-between gap-2 text-[11px]">
+        <label class="flex items-center gap-1 font-bold text-[#354354] cursor-pointer" title="Restrict spawn pad to a specific team">
+          <input id="st-prop-teamspawn" type="checkbox" ${b.flags & BF_TEAM_SPAWN ? 'checked' : ''} /> Team Spawn
+        </label>
+        ${b.flags & BF_TEAM_SPAWN ? `<select id="st-prop-teamid" class="flex-1 rb-input-sm px-1 py-0.5 text-[11px] font-bold">
+          ${(studio.teams.length > 0
+            ? studio.teams
+            : [{ id: 0, name: 'Team 1' }, { id: 1, name: 'Team 2' }, { id: 2, name: 'Team 3' }, { id: 3, name: 'Team 4' }]
+          ).map((t) => `<option value="${t.id}" ${(b.param ?? 0) === t.id ? 'selected' : ''}>${esc(t.name)} (#${t.id})</option>`).join('')}
+        </select>` : ''}
       </div>
       ${b.flags & BF_NPC_SPAWN ? (() => {
         const npc = decodeNpcParam(b.param ?? 0);
@@ -805,6 +846,20 @@ export function mountBloxStudioView(
       studio.setSelectedSeat((e.target as HTMLInputElement).checked);
       updateInspector();
     });
+    inspectorEl.querySelector('#st-prop-truss')?.addEventListener('change', (e) => {
+      studio.setSelectedTruss((e.target as HTMLInputElement).checked);
+      updateInspector();
+    });
+    const readTeamSpawn = () => {
+      const on = !!(inspectorEl.querySelector('#st-prop-teamspawn') as HTMLInputElement | null)?.checked;
+      const tidEl = inspectorEl.querySelector('#st-prop-teamid') as HTMLSelectElement | null;
+      const defaultTid = studio.teams.length > 0 ? studio.teams[0].id : 0;
+      const tid = tidEl ? (Number(tidEl.value) || 0) : (b.param ?? defaultTid);
+      studio.setSelectedTeamSpawn(on, tid);
+      updateInspector();
+    };
+    inspectorEl.querySelector('#st-prop-teamspawn')?.addEventListener('change', readTeamSpawn);
+    inspectorEl.querySelector('#st-prop-teamid')?.addEventListener('change', readTeamSpawn);
     inspectorEl.querySelector('#st-prop-shape')?.addEventListener('change', (e) => {
       studio.setSelectedShape(Number((e.target as HTMLSelectElement).value) || 0);
       updateInspector();
@@ -910,6 +965,89 @@ export function mountBloxStudioView(
   );
   if (typeof existingPlace?.killPlaneY === 'number') studio.killPlaneY = existingPlace.killPlaneY;
   if (Array.isArray(existingPlace?.joints)) studio.joints = existingPlace.joints.map((j) => ({ ...j }));
+  if (Array.isArray(existingPlace?.teams)) studio.teams = existingPlace.teams.map((t) => ({ ...t }));
+
+  const teamsListEl = container.querySelector('#st-teams-list') as HTMLElement | null;
+  const teamsCountEl = container.querySelector('#st-teams-count') as HTMLElement | null;
+  const renderTeamsList = () => {
+    if (!teamsListEl) return;
+    if (teamsCountEl) teamsCountEl.textContent = `${studio.teams.length} / 16`;
+    if (studio.teams.length === 0) {
+      teamsListEl.innerHTML = `<div class="text-[#556375]">No teams yet. Add teams to enable team balancing, team spawns, and grouped leaderboards.</div>`;
+      return;
+    }
+    teamsListEl.innerHTML = studio.teams.map((t) => {
+      const sw = BRICK_PALETTE[t.colorIdx] || BRICK_PALETTE[0];
+      const hex = t.hex || sw.hex;
+      return `<div class="flex items-center justify-between gap-1.5 bg-[#f4f7fb] border border-[#cbd5e1] rounded px-1.5 py-0.5">
+        <span class="flex items-center gap-1.5 min-w-0">
+          <span class="w-3 h-3 rounded-xs border border-black/30 shrink-0" style="background:${esc(hex)}"></span>
+          <span class="font-bold text-[#16202c] truncate">${esc(t.name)}</span>
+          <span class="text-[10px] text-[#556375]">#${t.id}${t.autoAssign === false ? ' · manual' : ''}</span>
+        </span>
+        <button data-rm-team="${t.id}" type="button" class="text-[10px] font-bold text-[#b91c1c] hover:underline cursor-pointer shrink-0">Remove</button>
+      </div>`;
+    }).join('');
+    teamsListEl.querySelectorAll<HTMLButtonElement>('[data-rm-team]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tid = Number(btn.dataset.rmTeam);
+        studio.teams = studio.teams.filter((x) => x.id !== tid);
+        renderTeamsList();
+        updateInspector();
+      });
+    });
+  };
+  container.querySelector('#st-team-add')?.addEventListener('click', () => {
+    if (studio.teams.length >= 16) {
+      cb.onToast('Maximum 16 teams per Place.');
+      return;
+    }
+    const nameIn = container.querySelector('#st-team-name') as HTMLInputElement | null;
+    const colSel = container.querySelector('#st-team-color') as HTMLSelectElement | null;
+    const autoIn = container.querySelector('#st-team-auto') as HTMLInputElement | null;
+    const usedIds = new Set(studio.teams.map((t) => t.id));
+    let nextId = 0;
+    while (usedIds.has(nextId) && nextId < 16) nextId++;
+    if (nextId >= 16) return;
+    const colorIdx = Math.max(0, Math.min(23, Number(colSel?.value) || 0));
+    const sw = BRICK_PALETTE[colorIdx] || BRICK_PALETTE[0];
+    const teamName = (nameIn?.value || '').trim().slice(0, 24) || `${sw.name} Team`;
+    studio.teams.push({
+      id: nextId,
+      name: teamName,
+      colorIdx,
+      hex: sw.hex,
+      autoAssign: autoIn ? autoIn.checked : true,
+    });
+    if (nameIn) nameIn.value = '';
+    renderTeamsList();
+    updateInspector();
+  });
+  renderTeamsList();
+
+  let activePartCat = 'all';
+  const partSearchEl = container.querySelector('#st-part-search') as HTMLInputElement | null;
+  const filterPartPalette = () => {
+    const q = (partSearchEl?.value || '').trim().toLowerCase();
+    container.querySelectorAll<HTMLButtonElement>('[data-spart]').forEach((btn) => {
+      const cat = btn.dataset.spartCat || 'basic';
+      const lbl = btn.dataset.spartLabel || '';
+      const catOk = activePartCat === 'all' || cat === activePartCat;
+      const qOk = !q || lbl.includes(q);
+      btn.classList.toggle('hidden', !(catOk && qOk));
+    });
+  };
+  container.querySelectorAll<HTMLButtonElement>('[data-pcat]').forEach((tab) => {
+    tab.addEventListener('click', () => {
+      activePartCat = tab.dataset.pcat || 'all';
+      container.querySelectorAll<HTMLButtonElement>('[data-pcat]').forEach((x) => {
+        x.classList.toggle('is-active', x.dataset.pcat === activePartCat);
+      });
+      filterPartPalette();
+    });
+  });
+  partSearchEl?.addEventListener('input', filterPartPalette);
+
   updateInspector();
 
   blockEditor = new VisualBlockEditor(blocksHost, {
@@ -1066,6 +1204,7 @@ export function mountBloxStudioView(
       customGui: guiEditor.getElements(),
       customAnimations: animEditor.getAnimations(),
       joints: studio.joints.map((j) => ({ ...j })),
+      teams: studio.teams.map((t) => ({ ...t })),
       killPlaneY: studio.killPlaneY,
       persistentWorld,
       thumbCamera: studio.thumbCamera,
@@ -1352,6 +1491,7 @@ export function mountBloxStudioView(
         customGui: draft.customGui,
         customAnimations: draft.customAnimations,
         joints: draft.joints,
+        teams: draft.teams,
         killPlaneY: draft.killPlaneY,
         persistentWorld: draft.persistentWorld,
         thumbCamera: draft.thumbCamera,

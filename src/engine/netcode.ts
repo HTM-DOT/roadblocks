@@ -480,6 +480,42 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
         nSent++;
       }
       v.setUint8(npcCountOffset, nSent);
+
+      // Optional teams trailer (teamScores + extended player team IDs when > 4 teams or pTeam >= 4)
+      let teamCount = Math.min(16, world.teamDefs.length);
+      for (let d = 0; d < world.teamDefs.length; d++) {
+        const tid = world.teamDefs[d].id;
+        if (tid >= 0 && tid < 16 && tid + 1 > teamCount) teamCount = tid + 1;
+      }
+      for (let t = 15; t >= teamCount; t--) {
+        if (world.teamScores[t] !== 0) { teamCount = t + 1; break; }
+      }
+      let needExtTeams = teamCount > 4;
+      let connectedCount = 0;
+      for (let i = 0; i < MAX_PLAYERS; i++) {
+        if (!world.pConnected[i]) continue;
+        connectedCount++;
+        if (world.pTeam[i] >= 4) needExtTeams = true;
+      }
+      const extCount = needExtTeams ? connectedCount : 0;
+      if (teamCount > 0 || extCount > 0) {
+        const neededBytes = 1 + teamCount * 4 + 1 + extCount * 2;
+        if (o + neededBytes <= TX_SNAP_BUF.byteLength) {
+          v.setUint8(o++, teamCount);
+          for (let t = 0; t < teamCount; t++) {
+            v.setInt32(o, world.teamScores[t], true);
+            o += 4;
+          }
+          v.setUint8(o++, extCount);
+          if (extCount > 0) {
+            for (let i = 0; i < MAX_PLAYERS; i++) {
+              if (!world.pConnected[i]) continue;
+              v.setUint8(o++, i);
+              v.setUint8(o++, world.pTeam[i] & 0xff);
+            }
+          }
+        }
+      }
     }
   }
 
@@ -1179,10 +1215,11 @@ export class DynamicBodyInterpolator {
   private readonly spanMs = new Float32Array(MAX_INTERP_DYN);
   public count = 0;
   private applied = false;
-  private seatedSlot = -1;
-  private savedSeatX = 0;
-  private savedSeatY = 0;
-  private savedSeatZ = 0;
+  private readonly seatedSlots = new Int8Array(MAX_PLAYERS);
+  private readonly savedSeatX = new Float32Array(MAX_PLAYERS);
+  private readonly savedSeatY = new Float32Array(MAX_PLAYERS);
+  private readonly savedSeatZ = new Float32Array(MAX_PLAYERS);
+  private seatedCount = 0;
   private lastRenderMs = 0;
 
   private evictSlot(slot: number): void {
@@ -1228,7 +1265,7 @@ export class DynamicBodyInterpolator {
     }
     this.count = 0;
     this.applied = false;
-    this.seatedSlot = -1;
+    this.seatedCount = 0;
   }
 
   public pushDynamicBody(
@@ -1320,12 +1357,11 @@ export class DynamicBodyInterpolator {
     this.spanMs[slot] = this.spanMs[slot] > 0 ? this.spanMs[slot] * 0.7 + clampedDt * 0.3 : clampedDt;
   }
 
-  public applyForRender(nowMs: number, world: WorldState, localSlot = -1): boolean {
+  public applyForRender(nowMs: number, world: WorldState, _localSlot = -1): boolean {
     this.lastRenderMs = nowMs;
     if (this.count === 0) return false;
     this.applied = true;
-    this.seatedSlot = -1;
-    const seatBrick = (localSlot >= 0 && localSlot < MAX_PLAYERS) ? world.pSeatedBrick[localSlot] : -1;
+    this.seatedCount = 0;
 
     for (let k = 0; k < this.count; k++) {
       const idx = this.brickIdx[k];
@@ -1389,22 +1425,36 @@ export class DynamicBodyInterpolator {
       const rw = aw + (bw - aw) * alpha;
       const invLen = 1 / (Math.hypot(rx, ry, rz, rw) || 1);
 
+      const nqx = rx * invLen;
+      const nqy = ry * invLen;
+      const nqz = rz * invLen;
+      const nqw = rw * invLen;
       world.bPosX[idx] = ix;
       world.bPosY[idx] = iy;
       world.bPosZ[idx] = iz;
-      world.bQuat[qo] = rx * invLen;
-      world.bQuat[qo + 1] = ry * invLen;
-      world.bQuat[qo + 2] = rz * invLen;
-      world.bQuat[qo + 3] = rw * invLen;
+      world.bQuat[qo] = nqx;
+      world.bQuat[qo + 1] = nqy;
+      world.bQuat[qo + 2] = nqz;
+      world.bQuat[qo + 3] = nqw;
 
-      if (idx === seatBrick && localSlot >= 0) {
-        this.seatedSlot = localSlot;
-        this.savedSeatX = world.pPosX[localSlot];
-        this.savedSeatY = world.pPosY[localSlot];
-        this.savedSeatZ = world.pPosZ[localSlot];
-        world.pPosX[localSlot] += ix - authX;
-        world.pPosY[localSlot] += iy - authY;
-        world.pPosZ[localSlot] += iz - authZ;
+      // Position every connected player seated on this interpolated brick directly on rotated up offset
+      for (let p = 0; p < MAX_PLAYERS; p++) {
+        if (!world.pConnected[p] || world.pSeatedBrick[p] !== idx) continue;
+        const sc = this.seatedCount;
+        if (sc < MAX_PLAYERS) {
+          this.seatedSlots[sc] = p;
+          this.savedSeatX[sc] = world.pPosX[p];
+          this.savedSeatY[sc] = world.pPosY[p];
+          this.savedSeatZ[sc] = world.pPosZ[p];
+          this.seatedCount = sc + 1;
+        }
+        const upX = 2 * (nqx * nqy - nqw * nqz);
+        const upY = 1 - 2 * (nqx * nqx + nqz * nqz);
+        const upZ = 2 * (nqy * nqz + nqw * nqx);
+        const upOff = world.bHalfY[idx] + 0.05;
+        world.pPosX[p] = ix + upX * upOff;
+        world.pPosY[p] = iy + upY * upOff;
+        world.pPosZ[p] = iz + upZ * upOff;
       }
     }
     return true;
@@ -1427,12 +1477,13 @@ export class DynamicBodyInterpolator {
       world.bQuat[qo + 2] = this.savedQuat[q4 + 2];
       world.bQuat[qo + 3] = this.savedQuat[q4 + 3];
     }
-    if (this.seatedSlot >= 0) {
-      world.pPosX[this.seatedSlot] = this.savedSeatX;
-      world.pPosY[this.seatedSlot] = this.savedSeatY;
-      world.pPosZ[this.seatedSlot] = this.savedSeatZ;
-      this.seatedSlot = -1;
+    for (let k = 0; k < this.seatedCount; k++) {
+      const p = this.seatedSlots[k];
+      world.pPosX[p] = this.savedSeatX[k];
+      world.pPosY[p] = this.savedSeatY[k];
+      world.pPosZ[p] = this.savedSeatZ[k];
     }
+    this.seatedCount = 0;
     // Evict inactive/destroyed or stale (>2s without snapshot update) bodies
     for (let k = this.count - 1; k >= 0; k--) {
       const idx = this.brickIdx[k];
@@ -2251,6 +2302,27 @@ export function applySnapshotPacket(
         world.nSwing[n] = swing;
         world.nHitFlash[n] = flash;
       }
+
+      // Optional teams trailer (teamScores + extended player team IDs)
+      if (o + 1 <= view.byteLength) {
+        const teamCount = view.getUint8(o++);
+        const clampedTeams = Math.min(16, teamCount);
+        if (o + teamCount * 4 <= view.byteLength) {
+          for (let t = 0; t < teamCount; t++) {
+            const sc = view.getInt32(o, true);
+            o += 4;
+            if (t < clampedTeams) world.teamScores[t] = sc;
+          }
+          if (o + 1 <= view.byteLength) {
+            const extCount = view.getUint8(o++);
+            for (let k = 0; k < extCount && o + 2 <= view.byteLength; k++) {
+              const slot = view.getUint8(o++);
+              const tm = view.getUint8(o++);
+              if (slot < MAX_PLAYERS) world.pTeam[slot] = tm;
+            }
+          }
+        }
+      }
     }
   }
 
@@ -2396,7 +2468,8 @@ export function reconcileLocalPlayerWithReplay(
 
   const errXZ = Math.hypot(srvPx - buf.predX[hi], srvPz - buf.predZ[hi]);
   const errY = Math.abs(srvPy - buf.predY[hi]);
-  if (errXZ <= 0.25 && errY <= 0.30) {
+  const seatMismatch = buf.predSeatedBrick !== undefined && world.pSeatedBrick[s] !== buf.predSeatedBrick[hi];
+  if (!seatMismatch && errXZ <= 0.25 && errY <= 0.30) {
     return false; // Exact match with prediction history: zero replay needed
   }
 
@@ -2423,7 +2496,8 @@ export function reconcileLocalPlayerWithReplay(
   world.pCoyote[s] = srvGrounded ? 0.11 : (buf.predCoyote ? Math.max(0, Math.min(0.11, buf.predCoyote[hi])) : Math.max(0, Math.min(0.11, prevCoyote)));
   world.pJumpBuf[s] = buf.predJumpBuf ? Math.max(0, Math.min(0.15, buf.predJumpBuf[hi])) : Math.max(0, Math.min(0.15, prevJumpBuf));
   if (buf.predToolSlot) world.pToolSlot[s] = buf.predToolSlot[hi];
-  if (buf.predSeatedBrick) world.pSeatedBrick[s] = buf.predSeatedBrick[hi];
+  // Keep authoritative server world.pSeatedBrick[s] as replay starting state and sync history at hi
+  if (buf.predSeatedBrick) buf.predSeatedBrick[hi] = world.pSeatedBrick[s];
   buf.predX[hi] = srvPx;
   buf.predY[hi] = srvPy;
   buf.predZ[hi] = srvPz;
