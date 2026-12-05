@@ -1236,11 +1236,10 @@ void main() {
   float hemi = N.y * 0.5 + 0.5;
   float ambTint = uSkyZenith.w;
   float flash = uFogColor.w;
-  // Atmosphere-coupled hemispheric lighting + warm ground bounce
-  vec3 skyAmb = mix(uSkyHorizon.xyz, uSkyZenith.xyz, 0.45) * 0.58 + vec3(0.10, 0.12, 0.16);
-  vec3 gndAmb = mix(uSkyHorizon.xyz * 0.34, vec3(0.22, 0.20, 0.18), 0.50);
+  // Calibrated atmosphere-coupled hemispheric lighting (preserves crisp classic contrast & thumbnails)
+  vec3 skyAmb = mix(vec3(0.34, 0.43, 0.56), mix(uSkyHorizon.xyz, uSkyZenith.xyz, 0.50) * 0.54, 0.35);
+  vec3 gndAmb = mix(vec3(0.18, 0.22, 0.30), uSkyHorizon.xyz * 0.24, 0.30);
   vec3 ambient = mix(gndAmb, skyAmb, hemi) * ambTint + vec3(flash * 0.45);
-  // Distance LOD: skip 9-tap PCF beyond shadow frustum (95 studs)
   float shadow = (matType == 2 || ndotl <= 0.0 || dist > 170.0) ? 1.0 : sampleShadowCSM(vLightPos, vLightPosFar, uSunDir.w, dist);
   vec3 sunCol = uSunColor.xyz;
   float spec = pow(max(dot(N, H), 0.0), specPow) * specStr * shadow * step(0.01, ndotl);
@@ -1249,8 +1248,6 @@ void main() {
   vec3 lit = baseCol * (ambient + sunCol * ndotl * shadow * 0.88) + sunCol * spec;
   if (matType == 11) {
     lit = mix(lit, uSkyHorizon.xyz * 0.95 + sunCol * 0.15, fresnel * 0.52);
-  } else if (matType != 2) {
-    lit += uSkyHorizon.xyz * fresnel * 0.09 * ambTint;
   }
 
   // Distance LOD: skip point light loop beyond 220 studs
@@ -1287,9 +1284,9 @@ void main() {
   vec3 fogCol = clamp(uFogColor.xyz + sunCol * sunScatter + vec3(flash * 0.35), 0.0, 1.0);
   lit = mix(lit, fogCol, fogAmt);
 
-  // Smooth ACES filmic tone mapping preserving vibrant classic BrickColors
-  vec3 x = max(lit, vec3(0.0)) * 1.06;
-  vec3 finalRgb = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+  // Crisp BrickColor response with gentle HDR highlight rolloff only above 1.0
+  vec3 softLit = lit / (vec3(1.0) + max(lit - vec3(1.0), vec3(0.0)) * 0.45);
+  vec3 finalRgb = clamp(pow(clamp(softLit, 0.0, 1.35), vec3(0.96)), 0.0, 1.0);
   float outAlpha = (matType == 11) ? clamp(vColor.a + fresnel * 0.26, 0.35, 0.94) : vColor.a;
   fragColor = vec4(finalRgb, outAlpha);
 }

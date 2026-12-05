@@ -1303,12 +1303,12 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
     shadow = sampleShadowCSM(in.lightPos, in.lightPosFar, frame.sunDir.w, dist);
   }
 
-  // Atmosphere-coupled hemisphere ambient + warm ground bounce + directional sun key
+  // Calibrated atmosphere-coupled hemisphere ambient (preserves crisp classic contrast & thumbnails)
   let hemi = N.y * 0.5 + 0.5;
   let ambTint = frame.skyZenith.w;
   let flash = frame.fogColor.w;
-  let skyAmb = mix(frame.skyHorizon.xyz, frame.skyZenith.xyz, 0.45) * 0.58 + vec3<f32>(0.10, 0.12, 0.16);
-  let gndAmb = mix(frame.skyHorizon.xyz * 0.34, vec3<f32>(0.22, 0.20, 0.18), 0.50);
+  let skyAmb = mix(vec3<f32>(0.34, 0.43, 0.56), mix(frame.skyHorizon.xyz, frame.skyZenith.xyz, 0.50) * 0.54, 0.35);
+  let gndAmb = mix(vec3<f32>(0.18, 0.22, 0.30), frame.skyHorizon.xyz * 0.24, 0.30);
   let ambient = mix(gndAmb, skyAmb, hemi) * ambTint + vec3<f32>(flash * 0.45);
   let sunCol = frame.sunColor.xyz;
   let spec = pow(max(dot(N, H), 0.0), specPower) * specStrength * shadow * step(0.01, ndotl);
@@ -1317,8 +1317,6 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   var lit = baseCol * (ambient + sunCol * ndotl * shadow * 0.88) + sunCol * spec;
   if (matType == 11) {
     lit = mix(lit, frame.skyHorizon.xyz * 0.95 + sunCol * 0.15, fresnel * 0.52);
-  } else if (matType != 2) {
-    lit = lit + frame.skyHorizon.xyz * fresnel * 0.09 * ambTint;
   }
 
   // Distance LOD: skip point light loop beyond 220 studs
@@ -1356,9 +1354,9 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   let fogCol = clamp(frame.fogColor.xyz + sunCol * sunScatter + vec3<f32>(flash * 0.35), vec3<f32>(0.0), vec3<f32>(1.0));
   lit = mix(lit, fogCol, fogAmt);
 
-  // Smooth ACES filmic tone mapping preserving vibrant classic BrickColors
-  let x = max(lit, vec3<f32>(0.0)) * 1.06;
-  let finalRgb = clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+  // Crisp BrickColor response with gentle HDR highlight rolloff only above 1.0
+  let softLit = lit / (vec3<f32>(1.0) + max(lit - vec3<f32>(1.0), vec3<f32>(0.0)) * 0.45);
+  let finalRgb = clamp(pow(clamp(softLit, vec3<f32>(0.0), vec3<f32>(1.35)), vec3<f32>(0.96)), vec3<f32>(0.0), vec3<f32>(1.0));
   let outAlpha = select(in.color.a, clamp(in.color.a + fresnel * 0.26, 0.35, 0.94), matType == 11);
   return vec4<f32>(finalRgb, outAlpha);
 }
@@ -1845,9 +1843,36 @@ export class WebGPURenderer implements IRenderer {
     };
 
     device.pushErrorScope?.('validation');
+    const hasExplicitLayout =
+      typeof device.createBindGroupLayout === 'function' &&
+      typeof device.createPipelineLayout === 'function';
+    const shadowLayout: GPUPipelineLayout | 'auto' = hasExplicitLayout
+      ? device.createPipelineLayout({
+          bindGroupLayouts: [
+            device.createBindGroupLayout({
+              entries: [
+                { binding: 0, visibility: 1 /* GPUShaderStage.VERTEX */, buffer: { type: 'uniform' } },
+                { binding: 1, visibility: 1 /* GPUShaderStage.VERTEX */, buffer: { type: 'read-only-storage' } },
+              ],
+            }),
+          ],
+        })
+      : 'auto';
     const shadowPipe = device.createRenderPipeline({
-      layout: 'auto',
+      layout: shadowLayout,
       vertex: { module: shadowMod, entryPoint: 'vs_shadow', buffers: [vLayout] },
+      primitive: { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'back' },
+      depthStencil: {
+        format: 'depth32float',
+        depthWriteEnabled: true,
+        depthCompare: 'less',
+        depthBias: 4,
+        depthBiasSlopeScale: 2.0,
+      },
+    });
+    const shadowPipeFar = device.createRenderPipeline({
+      layout: shadowLayout,
+      vertex: { module: shadowMod, entryPoint: 'vs_shadow_far', buffers: [vLayout] },
       primitive: { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'back' },
       depthStencil: {
         format: 'depth32float',
@@ -1897,23 +1922,6 @@ export class WebGPURenderer implements IRenderer {
       console.warn(`[Roadblocks WebGPU] Pipeline validation failed (${sampleCount}x MSAA):`, err.message);
       return null;
     }
-    const shadowPipeFar = device.createRenderPipeline({
-      layout: typeof device.createPipelineLayout === 'function' ? device.createPipelineLayout({ bindGroupLayouts: [shadowPipe.getBindGroupLayout(0)] }) : 'auto',
-      vertex: {
-        module: shadowMod,
-        entryPoint: 'vs_shadow_far',
-        buffers: [{
-          arrayStride: 32,
-          attributes: [
-            { shaderLocation: 0, offset: 0, format: 'float32x3' },
-            { shaderLocation: 1, offset: 12, format: 'float32x3' },
-            { shaderLocation: 2, offset: 24, format: 'float32x2' },
-          ],
-        }],
-      },
-      primitive: { topology: 'triangle-list', cullMode: 'back', frontFace: 'ccw' },
-      depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2.0 },
-    });
     return { shadowPipe, shadowPipeFar, opaquePipe, transpPipe, skyPipe };
   }
 
