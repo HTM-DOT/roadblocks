@@ -13,6 +13,7 @@ import { bootstrapLimitedCatalog, promoteItemToLimited } from './economy';
 import {
   HAT_DEFS,
   LIVE_HAT_MIN_ID,
+  LIVE_HAT_MAX_ID,
   registerLiveItems,
   sanitizeLiveItem,
   type LiveItemDef,
@@ -377,6 +378,14 @@ export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hu
     if (typeof def === 'string') { res.status(400).json({ error: def }); return; }
     const kind = liveItemKind(def);
     const list: LiveItemDef[] = (repo.state.liveItems ||= []);
+    const taken = (id: number) => list.some((d) => liveItemKind(d) === kind && d.id === id);
+    if (req.query.replace !== '1' && taken(def.id)) {
+      // Without "Substituir" a clash never overwrites: move to the nearest free id above.
+      let free = def.id + 1;
+      while (free <= LIVE_HAT_MAX_ID && taken(free)) free++;
+      if (free > LIVE_HAT_MAX_ID) { res.status(409).json({ error: `No free ${kind} id above ${def.id}.` }); return; }
+      def.id = free;
+    }
     const i = list.findIndex((d) => liveItemKind(d) === kind && d.id === def.id);
     if (i >= 0 && isLimitedItem(repo, kind, def.id) && (def.price !== list[i].price || def.currency !== list[i].currency)) {
       res.status(400).json({ error: 'Item is already Limited: price and currency are locked.' });

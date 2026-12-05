@@ -73,6 +73,14 @@ test('HTTP admin portal: guard, live item launch, banners, theme, limited conver
     assert.equal(sanitizeAvatar({ hat: 200 }).hat, 200);
     assert.equal((await admin('/items', 'PUT', { ...HAT, parts: 'x' })).status, 400);
 
+    // Same id without "Substituir" moves to the next free id; with it, overwrites in place.
+    const moved = await (await admin('/items', 'PUT', { ...HAT, name: 'Copy Halo' })).json() as any;
+    assert.equal(moved.item.id, 201);
+    await admin('/items?replace=1', 'PUT', { ...HAT, id: 201, name: 'Renamed Halo' });
+    const after = ((await (await fetch(`${base}/api/live`)).json()) as any).items;
+    assert.deepEqual(after.map((i: any) => `${i.id}:${i.name}`), ['200:Test Halo', '201:Renamed Halo']);
+    assert.equal((await admin('/items/201', 'DELETE')).status, 200);
+
     // Banners: scheduled ones stay hidden until they start.
     const now = await (await admin('/notices', 'POST', { title: 'Double Tix weekend', endsAt: Date.now() + 3_600_000 })).json() as any;
     const later = await (await admin('/notices', 'POST', { title: 'Maintenance at 22h', startsAt: Date.now() + 3_600_000 })).json() as any;
