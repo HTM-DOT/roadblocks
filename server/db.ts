@@ -306,6 +306,7 @@ export class RoadblocksRepository {
   public state: DbStateSnapshot;
   private backend: PersistenceBackend;
   private saveTimer: NodeJS.Timeout | null = null;
+  private dirtyState = false;
   private economyQueue: Promise<unknown> = Promise.resolve();
   private dirtyPlaceRev = new Map<string, number>();
   private deletedPlaceRev = new Map<string, number>();
@@ -322,7 +323,7 @@ export class RoadblocksRepository {
    */
   public async withEconomyLock<T>(fn: () => Promise<T> | T): Promise<T> {
     const run = this.economyQueue.then(async () => {
-      if (this.dirtyPlaceRev.size > 0 || this.deletedPlaceRev.size > 0) {
+      if (this.dirtyState || this.saveTimer !== null || this.dirtyPlaceRev.size > 0 || this.deletedPlaceRev.size > 0) {
         await this.flushNow();
       }
       await this.reloadFromBackend();
@@ -402,6 +403,7 @@ export class RoadblocksRepository {
   }
 
   public scheduleSave(): void {
+    this.dirtyState = true;
     if (this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
@@ -416,10 +418,16 @@ export class RoadblocksRepository {
     }
     const dirtySnapshot = new Map(this.dirtyPlaceRev);
     const deletedSnapshot = new Map(this.deletedPlaceRev);
-    await this.backend.save(this.state, {
-      dirtyIds: new Set(dirtySnapshot.keys()),
-      deletedIds: new Set(deletedSnapshot.keys()),
-    });
+    this.dirtyState = false;
+    try {
+      await this.backend.save(this.state, {
+        dirtyIds: new Set(dirtySnapshot.keys()),
+        deletedIds: new Set(deletedSnapshot.keys()),
+      });
+    } catch (err) {
+      this.dirtyState = true;
+      throw err;
+    }
     for (const [id, rev] of dirtySnapshot) {
       if (this.dirtyPlaceRev.get(id) === rev) this.dirtyPlaceRev.delete(id);
     }
@@ -435,6 +443,7 @@ export class RoadblocksRepository {
       if (loaded) {
         this.dirtyPlaceRev.clear();
         this.deletedPlaceRev.clear();
+        this.dirtyState = false;
         const initial = createInitialState();
         this.state = {
           ...initial,
@@ -580,7 +589,9 @@ export class RoadblocksRepository {
       return null;
     }
     const u = this.state.users[sess.userId] || null;
-    return u && !u.isOfficial && !isUserBanned(u) ? u : null;
+    if (!u || isUserBanned(u)) return null;
+    if (u.isOfficial && !process.env.OFFICIAL_ADMIN_PASSWORD) return null;
+    return u;
   }
 
   public deleteSession(token: string): void {

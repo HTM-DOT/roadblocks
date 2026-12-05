@@ -28,10 +28,13 @@ import {
   PKT_REMOTE_EVENT,
   PKT_WELCOME,
   PKT_CUSTOM_TSHIRT,
+  PKT_JOIN,
+  PKT_CLICK_BRICK,
 } from '../src/engine/netcode';
-import { WorldState, stepWorld, stepSinglePlayer, BF_SOLID, BF_DYNAMIC, BF_SEAT, BTN_JUMP, BTN_SHIFTLOCK } from '../src/engine/physics';
+import { WorldState, stepWorld, stepSinglePlayer, BF_SOLID, BF_DYNAMIC, BF_SEAT, BF_CLICKABLE, BTN_JUMP, BTN_SHIFTLOCK, MOVE_SPEED, JUMP_VEL } from '../src/engine/physics';
 import { loadCustomPlace, loadMap } from '../src/engine/maps';
 import { getOfficialPlaceRecord } from '../src/platform/officialPlaces';
+import { ALL_BADGES } from '../src/platform/places';
 import { BlockScriptRuntime } from '../src/engine/scriptRuntime';
 import { defaultAvatar } from '../src/engine/avatar';
 import { BLOCK_SPEC_MAP } from '../src/studio/blockScript';
@@ -1468,6 +1471,233 @@ test('Economy rebalance: ServerGameRoom onAwardTix anti-AFK guards, ShiftLock/he
     await room.dispose();
   } finally {
     userHourlyScriptTix.clear();
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});
+
+test('Track A #1, #2, #3-join, #5-badge, #19: ServerGameRoom tick catch, slot reuse reset, PKT_JOIN cooldown, badge economy lock, and dead PKT_CLICK_BRICK block', async () => {
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  const tmpDb = path.join(os.tmpdir(), `rblk-tracka-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  try {
+    const repo = await RoadblocksRepository.init();
+    const userId = 'usr-tracka-badge';
+    repo.state.users[userId] = {
+      id: userId,
+      username: 'TrackAUser',
+      usernameLower: 'trackauser',
+      passwordHash: 'x',
+      salt: 'y',
+      createdAt: Date.now(),
+      lastLoginDate: '2026-12-05',
+      bio: '',
+      statusBlurb: '',
+      tix: 50,
+      roadbux: 5,
+      avatar: { bodyPreset: 0, hatId: 0, faceId: 0, tShirtId: 0, shirtColor: 0, pantsColor: 0, skinColor: 0 } as unknown as RoadblocksRepository['state']['users'][string]['avatar'],
+      customTShirtId: null,
+      ownedHats: [0],
+      ownedFaces: [0],
+      ownedTShirts: [0],
+      ownedCustomTShirts: [],
+      badges: {},
+      favorites: [],
+      votes: {},
+      stats: { totalWins: 0, totalKos: 0, roundsPlayed: 0, obbyBestSec: null, visitsByPlace: {}, recentlyPlayed: [] },
+    };
+
+    const unicast: Array<{ cid: string; buf: Buffer }> = [];
+    const room = new ServerGameRoom(
+      'srv-tracka',
+      'obby',
+      repo,
+      {
+        sendBinaryToClient: (cid, buf) => unicast.push({ cid, buf: Buffer.from(buf) }),
+        broadcastBinaryToRoom: () => {},
+      }
+    );
+
+    // #1: Uncaught error in scriptRuntime.tick must NOT crash stepServerTick
+    const origTick = room.scriptRuntime.tick.bind(room.scriptRuntime);
+    room.scriptRuntime.tick = () => { throw new Error('simulated script crash'); };
+    assert.doesNotThrow(() => room.stepServerTick());
+    room.scriptRuntime.tick = origTick;
+
+    // #2: Cross-player state leakage on slot reuse
+    const av = { bodyPreset: 0, hatId: 0, faceId: 0, tShirtId: 0, shirtColor: 0, pantsColor: 0, skinColor: 0 } as unknown as Parameters<ServerGameRoom['addPlayer']>[4];
+    room.addPlayer('c-old', 0, userId, 'OldPlayer', av);
+    room.world.pCustomScore[0] = 999;
+    room.world.pMaxHp[0] = 250;
+    room.world.pWalkSpeed[0] = 40;
+    room.world.pJumpPower[0] = 55;
+    (room.scriptRuntime as unknown as { playerVars: Array<Map<string, number | string>> }).playerVars[0].set('secret', 'leaked');
+    room.removePlayer('c-old');
+    assert.equal(room.world.pCustomScore[0], 0);
+    assert.equal(room.world.pMaxHp[0], 100);
+    assert.equal(room.world.pWalkSpeed[0], MOVE_SPEED);
+    assert.equal(room.world.pJumpPower[0], JUMP_VEL);
+    assert.equal((room.scriptRuntime as unknown as { playerVars: Array<Map<string, number | string>> }).playerVars[0].size, 0);
+
+    // Reassign slot 0 to a new player and verify clean defaults
+    room.addPlayer('c-new', 0, userId, 'NewPlayer', av);
+    assert.equal(room.world.pCustomScore[0], 0);
+    assert.equal(room.world.pMaxHp[0], 100);
+    assert.equal(room.world.pWalkSpeed[0], MOVE_SPEED);
+    assert.equal(room.world.pJumpPower[0], JUMP_VEL);
+
+    // #3-join: PKT_JOIN resend throttled to max 1 per 1000ms while lastSeq === 0
+    unicast.length = 0;
+    const joinBuf = Buffer.from([PKT_JOIN, 0, 3, 65, 66, 67]);
+    room.handleClientBinary('c-new', joinBuf);
+    const firstWelcomes = unicast.filter((u) => u.buf[0] === PKT_WELCOME).length;
+    assert.equal(firstWelcomes, 1, 'first PKT_JOIN retry should send welcome');
+    for (let i = 0; i < 5; i++) {
+      room.handleClientBinary('c-new', joinBuf);
+    }
+    const afterBurstWelcomes = unicast.filter((u) => u.buf[0] === PKT_WELCOME).length;
+    assert.equal(afterBurstWelcomes, 1, 'rapid PKT_JOIN retries within 1000ms must be throttled');
+
+    // #19: Dead player cannot trigger PKT_CLICK_BRICK
+    const bIdx = room.world.addBrick(
+      room.world.pPosX[0],
+      room.world.pPosY[0] + 2,
+      room.world.pPosZ[0],
+      2, 2, 2, 1, 0, 0, 0, BF_SOLID | BF_CLICKABLE
+    );
+    let clickedCount = 0;
+    const origTriggerClick = room.scriptRuntime.triggerBrickClicked.bind(room.scriptRuntime);
+    room.scriptRuntime.triggerBrickClicked = (...args) => {
+      clickedCount++;
+      return origTriggerClick(...args);
+    };
+    const clickPkt = Buffer.alloc(3);
+    clickPkt[0] = PKT_CLICK_BRICK;
+    clickPkt.writeUInt16LE(bIdx, 1);
+
+    room.world.pAlive[0] = 0;
+    room.handleClientBinary('c-new', clickPkt);
+    assert.equal(clickedCount, 0, 'dead player must not trigger PKT_CLICK_BRICK');
+
+    room.world.pAlive[0] = 1;
+    room.handleClientBinary('c-new', clickPkt);
+    assert.equal(clickedCount, 1, 'alive player should trigger PKT_CLICK_BRICK');
+
+    // #5-badge: onAwardBadge uses repo.withEconomyLock (both local-file and postgres storageKind)
+    let lockCalls = 0;
+    const origLock = repo.withEconomyLock.bind(repo);
+    repo.withEconomyLock = (<T>(fn: () => Promise<T> | T) => {
+      lockCalls++;
+      return origLock(fn);
+    }) as typeof repo.withEconomyLock;
+
+    // Simulate postgres storageKind to verify async locked path awards badge cleanly once
+    Object.defineProperty(repo, 'storageKind', { value: 'postgres', configurable: true });
+    const obbyBadge = ALL_BADGES.find((b) => b.id === 'obby_nodeath')!;
+    assert.ok(obbyBadge);
+    const hooks = (room.scriptRuntime as unknown as { hooks: { onAwardBadge?: (slot: number, id: string) => void } }).hooks;
+    hooks.onAwardBadge?.(0, 'obby_nodeath');
+    hooks.onAwardBadge?.(0, 'obby_nodeath'); // duplicate before lock settles must not double-grant
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(lockCalls >= 1, 'onAwardBadge must execute inside repo.withEconomyLock');
+    assert.equal(repo.state.users[userId].badges['obby_nodeath'], true);
+    assert.equal(repo.state.users[userId].tix, 50 + obbyBadge.rewardTix);
+    assert.equal(repo.state.users[userId].roadbux, 5 + obbyBadge.rewardBux);
+
+    await room.dispose();
+  } finally {
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});
+
+test('Track A #3-rooms & #13: WsRoomHub binary rate limit, MAX_BUS_QUEUE cap, and guest-created private room access guard', async () => {
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  const tmpDb = path.join(os.tmpdir(), `rblk-rooms-tracka-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  try {
+    const repo = await RoadblocksRepository.init();
+    let releaseBus!: () => void;
+    const blockingBus: BusAdapter = {
+      publish: () => new Promise<void>((res) => { releaseBus = res; }),
+      subscribe: async () => {},
+    };
+    const hub = new WsRoomHub(null, repo, { busAdapter: blockingBus });
+
+    // #3-rooms: busQueue capped at <= 512 even under flood while drain is blocked
+    const enqueueBus = (hub as unknown as {
+      enqueueBus: (msg: unknown, coalesceKey?: string | null) => void;
+      busQueue: unknown[];
+    });
+    for (let i = 0; i < 700; i++) {
+      enqueueBus.enqueueBus({ kind: 'bin', from: 'iso-a', roomId: 'r1', b64: 'AA==' }, null);
+    }
+    assert.ok(enqueueBus.busQueue.length <= 512, `busQueue must be capped at <= 512, got ${enqueueBus.busQueue.length}`);
+    releaseBus?.();
+
+    // Helper fake WS client
+    const makeFakeWs = () => {
+      const sent: Array<Record<string, unknown>> = [];
+      return {
+        sent,
+        ws: {
+          readyState: 1,
+          send: (d: unknown) => {
+            if (typeof d === 'string') sent.push(JSON.parse(d));
+          },
+          close: () => {},
+        },
+      };
+    };
+
+    const g1Ws = makeFakeWs();
+    const g2Ws = makeFakeWs();
+    const u1Ws = makeFakeWs();
+    const g1 = { id: 'guest-1', ws: g1Ws.ws, userId: null, username: 'Guest1', avatar: {}, customTShirtPixels: null, roomId: null, slot: 0, lastPingMs: Date.now() };
+    const g2 = { id: 'guest-2', ws: g2Ws.ws, userId: null, username: 'Guest2', avatar: {}, customTShirtPixels: null, roomId: null, slot: 0, lastPingMs: Date.now() };
+    const u1 = { id: 'auth-1', ws: u1Ws.ws, userId: 'usr-other', username: 'OtherUser', avatar: {}, customTShirtPixels: null, roomId: null, slot: 0, lastPingMs: Date.now() };
+
+    const handleControl = (hub as unknown as { handleControlMessage: (c: unknown, raw: string) => Promise<void> }).handleControlMessage.bind(hub);
+
+    // #13: Guest creates a private room
+    await handleControl(g1, JSON.stringify({ type: 'create_room', placeId: 'crossroads', isPrivate: true }));
+    const joinedMsg = g1Ws.sent.find((m) => m.type === 'room_joined');
+    assert.ok(joinedMsg && typeof joinedMsg.serverId === 'string');
+    const serverId = joinedMsg.serverId as string;
+
+    // Another guest attempting join_room must be rejected
+    await handleControl(g2, JSON.stringify({ type: 'join_room', serverId }));
+    assert.ok(g2Ws.sent.some((m) => m.type === 'room_error' && m.error === 'This server is private.'), 'other guest must be blocked from guest-created private room');
+
+    // Another authenticated user attempting join_room must also be rejected
+    await handleControl(u1, JSON.stringify({ type: 'join_room', serverId }));
+    assert.ok(u1Ws.sent.some((m) => m.type === 'room_error' && m.error === 'This server is private.'), 'other authenticated user must be blocked from guest-created private room');
+
+    // #3-rooms: handleBinaryFrame drops excess frames > 120/sec without disconnecting
+    const gameRooms = (hub as unknown as { gameRooms: Map<string, ServerGameRoom> }).gameRooms;
+    const gr = gameRooms.get(serverId)!;
+    assert.ok(gr);
+    let forwarded = 0;
+    const origHandleBin = gr.handleClientBinary.bind(gr);
+    gr.handleClientBinary = (cid, buf) => {
+      forwarded++;
+      return origHandleBin(cid, buf);
+    };
+    const handleBin = (hub as unknown as { handleBinaryFrame: (c: unknown, raw: Buffer) => void }).handleBinaryFrame.bind(hub);
+    const dummyBin = Buffer.from([255]); // ignored unknown packet kind
+    for (let i = 0; i < 160; i++) {
+      handleBin(g1, dummyBin);
+    }
+    assert.equal(forwarded, 120, 'handleBinaryFrame must cap at 120 frames/sec per client');
+
+    await hub.dispose();
+  } finally {
     if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
     if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
     try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }

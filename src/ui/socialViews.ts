@@ -43,7 +43,7 @@ export async function renderPeopleDirectoryView(
   if (!platformApi.isOnline()) {
     container.innerHTML = `
       <div class="rbx-panel p-8 text-center space-y-2">
-        <h1 class="text-lg font-extrabold text-[#16202c]">People &amp; Friends Directory</h1>
+        <h1 class="text-lg font-bold text-[#16202c]">People &amp; Friends Directory</h1>
         <p class="text-xs text-[#556375]">Switch to Roadblocks Online to search players, manage Friend Requests, and join friends in-game.</p>
       </div>
     `;
@@ -79,7 +79,7 @@ export async function renderPeopleDirectoryView(
       <div class="space-y-4">
         <div class="rbx-panel p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <h1 class="text-xl font-extrabold text-[#16202c]">People &amp; Friends</h1>
+            <h1 class="text-xl font-bold text-[#16202c]">People &amp; Friends</h1>
             <p class="text-xs text-[#556375]">Find Roadblocks players, manage Friend Requests, and join friends in live servers.</p>
           </div>
           <form id="ppl-search-form" class="flex gap-2">
@@ -307,7 +307,7 @@ export async function renderUserProfileView(
           <div class="space-y-3">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <div class="flex items-center gap-2">
-                <h1 class="text-2xl font-extrabold text-[#16202c]">${esc(user.username)}</h1>
+                <h1 class="text-2xl font-bold text-[#16202c]">${esc(user.username)}</h1>
                 ${user.isOfficial ? '<span class="rb-official-pill">OFFICIAL</span>' : ''}
               </div>
               <div class="flex flex-wrap items-center gap-2">

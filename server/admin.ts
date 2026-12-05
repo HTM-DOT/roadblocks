@@ -366,8 +366,9 @@ export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hu
     res.json({
       items: (repo.state.liveItems || []).map((d) => {
         const kind = liveItemKind(d);
-        const key = `${kind}:${d.id}`;
-        return { ...d, kind, owners: owners(kind, d.id), sales: repo.state.catalogSales[key] || 0, limited: repo.state.limitedMeta?.[key] || null };
+        const metaKey = `${kind}:${d.id}`;
+        const salesKey = `${kind}-${d.id}`;
+        return { ...d, kind, owners: owners(kind, d.id), sales: repo.state.catalogSales[salesKey] || 0, limited: repo.state.limitedMeta?.[metaKey] || null };
       }),
       builtIn: HAT_DEFS.filter((h) => h.id > 0 && h.id < LIVE_HAT_MIN_ID).map((h) => ({ id: h.id, name: h.name, currency: h.currency, price: h.price, limited: repo.state.limitedMeta?.[`hat:${h.id}`] || null })),
     });

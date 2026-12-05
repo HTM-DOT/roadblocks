@@ -109,3 +109,155 @@ test('src/index.css satisfies Task 1 design system, cascade, contrast, and acces
   assert.ok(!css.includes('.rb-muted'), 'dead .rb-muted selector must be removed');
   assert.ok(!css.includes('.classic-btn-blue'), 'dead .classic-btn-blue selector must be removed');
 });
+
+function relativeLuminance(hex: string): number {
+  const clean = hex.replace(/^#/, '');
+  const [r, g, b] = [0, 2, 4].map((i) => {
+    const c = parseInt(clean.slice(i, i + 2), 16) / 255;
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrastRatio(hexA: string, hexB: string): number {
+  const l1 = relativeLuminance(hexA);
+  const l2 = relativeLuminance(hexB);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+test('Track C #8: Log Out button is accessible at xl (1280px-1535px) viewport', () => {
+  const portalSrc = readFileSync(resolve(__dirname, 'portalApp.ts'), 'utf8');
+  assert.match(
+    portalSrc,
+    /id="nav-logout"[^>]*class="[^"]*\bhidden\s+xl:inline-block\b/,
+    '#nav-logout must be visible at xl: (hidden xl:inline-block)'
+  );
+  assert.doesNotMatch(
+    portalSrc,
+    /id="nav-logout"[^>]*2xl:inline-block/,
+    '#nav-logout must not be hidden until 2xl:'
+  );
+  assert.match(
+    portalSrc,
+    /class="js-logout\s+xl:hidden\b/,
+    'mobile drawer Log Out button must use xl:hidden to match #nav-mobile-toggle'
+  );
+});
+
+test('Track C #9: desktop search focus guard and outside-click listener cleanup', () => {
+  const portalSrc = readFileSync(resolve(__dirname, 'portalApp.ts'), 'utf8');
+  assert.match(
+    portalSrc,
+    /activeEl\.id\s*===\s*'nav-desktop-search'/,
+    'renderTopbar focus guard must protect #nav-desktop-search'
+  );
+  assert.match(portalSrc, /private\s+desktopSearchOutsideHandler\b/, 'missing desktopSearchOutsideHandler field');
+  assert.match(portalSrc, /private\s+desktopSearchTimer\b/, 'missing desktopSearchTimer field');
+  assert.match(portalSrc, /private\s+cleanupDesktopSearchListeners\(\):\s*void/, 'missing cleanupDesktopSearchListeners helper');
+  const cleanupCalls = portalSrc.match(/this\.cleanupDesktopSearchListeners\(\)/g) || [];
+  assert.ok(
+    cleanupCalls.length >= 4,
+    `expected cleanupDesktopSearchListeners() to be called in renderTopbar, Escape/toggle, outside click, and teardown (found ${cleanupCalls.length})`
+  );
+  assert.match(
+    portalSrc,
+    /if\s*\(e\.key\s*===\s*'Escape'\s*&&\s*this\.desktopSearchOpen\)\s*\{[\s\S]*?deskInput\.blur\(\);\s*this\.renderTopbar\(\);/,
+    'Escape handler in #nav-desktop-search must call deskInput.blur() before this.renderTopbar()'
+  );
+});
+
+test('Track C #15: Studio sanitizes teams[].hex against inline CSS injection', () => {
+  const studioSrc = readFileSync(resolve(__dirname, 'studioViews.ts'), 'utf8');
+  assert.match(
+    studioSrc,
+    /function\s+sanitizeHexColor\s*\(\s*raw:\s*unknown\s*,\s*fallback\s*=\s*'#4b5563'\s*\):\s*string/,
+    'studioViews.ts must define sanitizeHexColor(raw: unknown, fallback = \'#4b5563\'): string'
+  );
+  assert.match(
+    studioSrc,
+    /\/\^#\[0-9a-fA-F\]\{6\}\$\//,
+    'sanitizeHexColor must validate /^#[0-9a-fA-F]{6}$/'
+  );
+  const uses = studioSrc.match(/sanitizeHexColor\(/g) || [];
+  assert.ok(uses.length >= 4, `expected sanitizeHexColor to be defined and applied at load, render, and import (found ${uses.length})`);
+  assert.doesNotMatch(
+    studioSrc,
+    /style="background:\$\{esc\(hex\)\}"/,
+    'team swatch style must interpolate sanitized hex rather than raw esc(hex)'
+  );
+});
+
+test('Track C #16: seasonal themes easter and halloween meet WCAG AA (>= 4.5:1) against #ffffff and #e6f0ff', () => {
+  const css = readFileSync(cssPath, 'utf8');
+  for (const theme of ['christmas', 'halloween', 'easter', 'newyear']) {
+    const m = css.match(new RegExp(`html\\[data-theme="${theme}"\\]\\s*\\{([^}]+)\\}`));
+    assert.ok(m, `missing seasonal theme rule for ${theme}`);
+    const body = m[1];
+    const th1 = body.match(/--th-1:\s*(#[0-9a-fA-F]{6})/)?.[1];
+    const th2 = body.match(/--th-2:\s*(#[0-9a-fA-F]{6})/)?.[1];
+    assert.ok(th1 && th2, `missing --th-1 or --th-2 for ${theme}`);
+    for (const [stopName, bg] of [['--th-1', th1], ['--th-2', th2]] as const) {
+      for (const fg of ['#ffffff', '#e6f0ff']) {
+        const ratio = contrastRatio(fg, bg);
+        assert.ok(
+          ratio >= 4.5,
+          `${theme} ${stopName} (${bg}) vs ${fg} contrast ${ratio.toFixed(2)}:1 is below 4.5:1 WCAG AA`
+        );
+      }
+    }
+  }
+});
+
+test('Track C #17: Studio Anim pane (#st-anims-pane / #st-anims-host) included in desktop 100vh rules', () => {
+  const css = readFileSync(cssPath, 'utf8');
+  assert.match(
+    css,
+    /@media\s*\(min-width:\s*1024px\)\s*\{[\s\S]*?#portal-shell\[data-page="studio"\]\s+#st-anims-pane:not\(\.hidden\)/,
+    'missing #st-anims-pane:not(.hidden) in desktop 1024px studio rules'
+  );
+  assert.match(
+    css,
+    /@media\s*\(min-width:\s*1024px\)\s*\{[\s\S]*?#portal-shell\[data-page="studio"\]\s+#st-anims-host/,
+    'missing #st-anims-host in desktop 1024px studio rules'
+  );
+});
+
+test('Track C #18: zero OS emojis in portalApp.ts, no generic Home greeting, and zero font-extrabold on h1-h3 headings', () => {
+  const portalSrc = readFileSync(resolve(__dirname, 'portalApp.ts'), 'utf8');
+  const emojiMatches = portalSrc.match(/[\u2600-\u27BF\u{1F300}-\u{1FAFF}]/gu);
+  assert.equal(emojiMatches, null, `portalApp.ts must contain zero OS emojis/pictographs (found: ${emojiMatches?.join(', ')})`);
+  assert.ok(!portalSrc.includes('Hello, ${esc(uname)}!'), 'Home hero must not use generic "Hello, ${esc(uname)}!" greeting');
+
+  const uiFiles = [
+    'portalApp.ts',
+    'catalogViews.ts',
+    'platformViews.ts',
+    'socialViews.ts',
+    'studioViews.ts',
+    'tradeViews.ts',
+  ];
+  for (const file of uiFiles) {
+    const src = readFileSync(resolve(__dirname, file), 'utf8');
+    const badHeadings = src.match(/<h[1-3][^>]*\bfont-extrabold\b[^>]*>/g);
+    assert.equal(badHeadings, null, `${file} has font-extrabold on heading(s): ${badHeadings?.join(' | ')}`);
+  }
+});
+
+test('Track C #22: Studio constraint delete button has aria-label and renderLiveNotices guards JSON.parse', () => {
+  const studioSrc = readFileSync(resolve(__dirname, 'studioViews.ts'), 'utf8');
+  assert.match(
+    studioSrc,
+    /data-deljoint="\$\{ji\}"[^>]*aria-label="Remove constraint"/,
+    'data-deljoint button must include aria-label="Remove constraint"'
+  );
+  const portalSrc = readFileSync(resolve(__dirname, 'portalApp.ts'), 'utf8');
+  const noticesBlock = portalSrc.slice(
+    portalSrc.indexOf('private renderLiveNotices()'),
+    portalSrc.indexOf('private decoTheme')
+  );
+  assert.match(
+    noticesBlock,
+    /try\s*\{[\s\S]*?JSON\.parse\(localStorage\.getItem\('rb-dismissed-notices'\)[\s\S]*?\}\s*catch/,
+    'renderLiveNotices() must wrap JSON.parse(localStorage.getItem(\'rb-dismissed-notices\')) in try/catch'
+  );
+});

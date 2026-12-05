@@ -1887,3 +1887,78 @@ test('skyboxId reflects WorldState.skyboxPreset and R6 swimming animates limbs',
   assert.ok(batches.brickOpaqueCount >= 5, 'Swimming R6 player emits limbs');
   assert.equal(batches.headCount, 1);
 });
+
+test('Track A #10 & #11: WebGL2 onContextRestored resets liveDecalVer, static spheres skip shadow pass, and shadow caster helpers are hoisted', async () => {
+  // Verify shadow caster helpers are hoisted prototype methods (zero per-frame closures)
+  assert.equal(typeof (WebGL2FallbackRenderer.prototype as unknown as { drawShadowCasters?: unknown }).drawShadowCasters, 'function');
+  assert.equal(typeof (WebGPURenderer.prototype as unknown as { drawGpuShadowCasters?: unknown }).drawGpuShadowCasters, 'function');
+
+  // Test WebGL2 onContextRestored liveDecalVer reset + static-sphere shadow dirty skip
+  const glShadowFboBinds: number[] = [];
+  const fakeFbo = { __fbo: 1 };
+  const fakeTex = { __tex: 1 };
+  const listeners = new Map<string, (...args: unknown[]) => void>();
+  const mockGl: Record<string, unknown> = {
+    VERTEX_SHADER: 0x8b31, FRAGMENT_SHADER: 0x8b30, COMPILE_STATUS: 0x8b81, LINK_STATUS: 0x8b82,
+    ARRAY_BUFFER: 0x8892, ELEMENT_ARRAY_BUFFER: 0x8893, STATIC_DRAW: 0x88e4, DYNAMIC_DRAW: 0x88e8,
+    FLOAT: 0x1406, UNSIGNED_SHORT: 0x1403, UNSIGNED_BYTE: 0x1401, TRIANGLES: 0x0004,
+    DEPTH_TEST: 0x0b71, CULL_FACE: 0x0b44, BACK: 0x0405, LEQUAL: 0x0203, BLEND: 0x0be2,
+    SRC_ALPHA: 0x0302, ONE_MINUS_SRC_ALPHA: 0x0303, POLYGON_OFFSET_FILL: 0x8037,
+    COLOR_BUFFER_BIT: 0x4000, DEPTH_BUFFER_BIT: 0x0100, TEXTURE_2D: 0x0de1, TEXTURE0: 0x84c0,
+    TEXTURE1: 0x84c1, TEXTURE_MIN_FILTER: 0x2801, TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_WRAP_S: 0x2802, TEXTURE_WRAP_T: 0x2803, CLAMP_TO_EDGE: 0x812f, NEAREST: 0x2600,
+    LINEAR: 0x2601, DEPTH_COMPONENT24: 0x81a6, DEPTH_COMPONENT: 0x1902, UNSIGNED_INT: 0x1405,
+    FRAMEBUFFER: 0x8d40, DEPTH_ATTACHMENT: 0x8d00, NONE: 0, RGBA: 0x1908,
+    TEXTURE_COMPARE_MODE: 0x884c, COMPARE_REF_TO_TEXTURE: 0x884e, TEXTURE_COMPARE_FUNC: 0x884d,
+    FRAMEBUFFER_COMPLETE: 0x8cd5, checkFramebufferStatus: () => 0x8cd5,
+    drawingBufferWidth: 800, drawingBufferHeight: 600,
+    createShader: () => ({}), shaderSource: () => {}, compileShader: () => {},
+    getShaderParameter: () => true, getShaderInfoLog: () => '',
+    createProgram: () => ({}), attachShader: () => {}, linkProgram: () => {},
+    getProgramParameter: () => true, getProgramInfoLog: () => '', deleteShader: () => {},
+    getUniformLocation: () => ({}), createVertexArray: () => ({}), bindVertexArray: () => {},
+    createBuffer: () => ({}), bindBuffer: () => {}, bufferData: () => {}, bufferSubData: () => {},
+    enableVertexAttribArray: () => {}, vertexAttribPointer: () => {}, vertexAttribDivisor: () => {},
+    createTexture: () => fakeTex, bindTexture: () => {}, texImage2D: () => {}, texParameteri: () => {},
+    createFramebuffer: () => fakeFbo,
+    bindFramebuffer: (_t: number, fb: unknown) => { if (fb === fakeFbo) glShadowFboBinds.push(1); },
+    framebufferTexture2D: () => {}, drawBuffers: () => {}, readBuffer: () => {},
+    enable: () => {}, disable: () => {}, depthFunc: () => {}, cullFace: () => {},
+    blendFunc: () => {}, viewport: () => {}, colorMask: () => {}, depthMask: () => {},
+    clear: () => {}, clearColor: () => {}, polygonOffset: () => {}, useProgram: () => {},
+    uniformMatrix4fv: () => {}, uniform4f: () => {}, uniform4fv: () => {}, uniform1f: () => {},
+    uniform1i: () => {}, activeTexture: () => {}, drawElementsInstanced: () => {}, drawArrays: () => {}, getExtension: () => null,
+    deleteProgram: () => {}, deleteBuffer: () => {}, deleteVertexArray: () => {},
+    deleteTexture: () => {}, deleteFramebuffer: () => {},
+  };
+  const mockCanvas = {
+    width: 800, height: 600,
+    getContext: () => mockGl,
+    addEventListener: (ev: string, fn: (...args: unknown[]) => void) => listeners.set(ev, fn),
+    removeEventListener: () => {},
+  } as unknown as HTMLCanvasElement;
+
+  const glRenderer = WebGL2FallbackRenderer.create(mockCanvas);
+  assert.ok(glRenderer);
+
+  // #10: simulate liveDecalVer set, then context restored -> liveDecalVer must reset to -1
+  (glRenderer as unknown as { liveDecalVer: number }).liveDecalVer = 42;
+  listeners.get('webglcontextrestored')?.();
+  assert.equal((glRenderer as unknown as { liveDecalVer: number }).liveDecalVer, -1, 'onContextRestored must reset liveDecalVer to -1');
+
+  // #11: scene with ONLY static spheres (0 dynamic instances) -> frame 2 must skip shadow pass
+  const w = new WorldState();
+  const sp = w.addBrick(0, 2, 0, 2, 2, 2, 1, 0, 0, MAT_SMOOTH, BF_SOLID);
+  w.bShape[sp] = SHAPE_SPHERE;
+  const batches = new RenderBatches();
+  const cam = makeCamera(0, 10, 20, 0, 2, 0);
+  batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(batches.sphereCount, 1);
+  assert.equal(batches.spheresStaticCount, 1);
+
+  glShadowFboBinds.length = 0;
+  glRenderer.render(cam.vp, cam.vp, cam.lvp, cam.camX, cam.camY, cam.camZ, 0, batches);
+  assert.equal(glShadowFboBinds.length, 1, 'frame 1 should render shadow map once');
+  glRenderer.render(cam.vp, cam.vp, cam.lvp, cam.camX, cam.camY, cam.camZ, 0.016, batches);
+  assert.equal(glShadowFboBinds.length, 1, 'frame 2 with only static spheres must skip shadow pass');
+});

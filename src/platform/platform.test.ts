@@ -680,3 +680,189 @@ test('Offline Sandbox Parity: starter balance, zero passive daily bonus, idle se
   store.get().loginStreak = 0;
   assert.equal(client.getActiveLoginStreak(), 0);
 });
+
+test('Offline publishPlace preserves visits, likes, dislikes, favorites, createdAt, and persistentWorld on republish', async () => {
+  const { PlatformClient } = await import('./api');
+  const mem = new Map<string, string>();
+  const fakeStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, v); },
+    removeItem: (k: string) => { mem.delete(k); },
+    clear: () => { mem.clear(); },
+    key: (i: number) => Array.from(mem.keys())[i] ?? null,
+    get length() { return mem.size; },
+  };
+  (globalThis as unknown as { localStorage: Storage }).localStorage = fakeStorage as unknown as Storage;
+
+  const client = new PlatformClient();
+  client.appMode = 'offline';
+  client.mode = 'offline';
+
+  const created = await client.publishPlace({
+    title: 'Original Place',
+    description: 'v1',
+    genre: 'Obby',
+    maxPlayers: 8,
+    tools: [],
+    bricks: [{ x: 0, y: 0, z: 0, sx: 8, sy: 1, sz: 8, colorIdx: 1, mat: 0, flags: 1 }],
+    persistentWorld: true,
+    thumbCamera: { eye: [10, 10, 10], target: [0, 0, 0] },
+    thumbDataUrl: '',
+  });
+
+  // Simulate accumulated engagement stats
+  const stored = client.offlinePlaces.find((p) => p.id === created.id)!;
+  stored.visits = 42;
+  stored.likes = 17;
+  stored.dislikes = 3;
+  stored.favorites = 9;
+  const origCreatedAt = stored.createdAt;
+
+  // Republish without specifying persistentWorld
+  const updated = await client.publishPlace({
+    id: created.id,
+    title: 'Updated Place v2',
+    description: 'v2',
+    genre: 'Obby',
+    maxPlayers: 8,
+    tools: [],
+    bricks: [{ x: 0, y: 0, z: 0, sx: 10, sy: 1, sz: 10, colorIdx: 2, mat: 0, flags: 1 }],
+    thumbCamera: { eye: [10, 10, 10], target: [0, 0, 0] },
+    thumbDataUrl: '',
+  });
+
+  assert.equal(updated.visits, 42);
+  assert.equal(updated.likes, 17);
+  assert.equal(updated.dislikes, 3);
+  assert.equal(updated.favorites, 9);
+  assert.equal(updated.createdAt, origCreatedAt);
+  assert.equal(updated.persistentWorld, true);
+
+  // Explicit persistentWorld: false still overrides
+  const toggled = await client.publishPlace({
+    id: created.id,
+    title: 'Updated Place v3',
+    description: 'v3',
+    genre: 'Obby',
+    maxPlayers: 8,
+    tools: [],
+    bricks: [{ x: 0, y: 0, z: 0, sx: 10, sy: 1, sz: 10, colorIdx: 2, mat: 0, flags: 1 }],
+    persistentWorld: false,
+    thumbCamera: { eye: [10, 10, 10], target: [0, 0, 0] },
+    thumbDataUrl: '',
+  });
+  assert.equal(toggled.persistentWorld, false);
+  assert.equal(toggled.visits, 42);
+});
+
+test('Online PlatformClient.ownsGamepass supports case-insensitive name lookup, cross-place isolation, and creator auto-ownership', async () => {
+  const { PlatformClient } = await import('./api');
+  const { store } = await import('./store');
+  const prevFetch = globalThis.fetch;
+  const client = new PlatformClient();
+  client.appMode = 'online';
+  client.mode = 'online';
+  client.serverUrl = 'http://localhost:9999';
+  client.communityPlaces = [
+    {
+      id: 'place-a',
+      creatorId: 'creator-1',
+      creatorName: 'BuilderOne',
+      title: 'Place A',
+      description: '',
+      genre: 'Obby',
+      maxPlayers: 8,
+      tools: [],
+      brickCount: 1,
+      scriptCount: 0,
+      thumbDataUrl: '',
+      visits: 0,
+      likes: 0,
+      dislikes: 0,
+      favorites: 0,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  ];
+  client.currentUser = {
+    id: 'buyer-1',
+    username: 'BuyerOne',
+    createdAt: 1,
+    tix: 100,
+    roadbux: 100,
+    bio: '',
+    statusBlurb: '',
+    avatar: store.get().avatar,
+    customTShirtId: null,
+    customTShirtPixels: null,
+    ownedHats: [],
+    ownedFaces: [],
+    ownedTShirts: [],
+    ownedCustomTShirts: [],
+    ownedGamepasses: ['gp-vip-1'],
+    badges: {},
+    favorites: [],
+    votes: {},
+    stats: { totalWins: 0, totalKos: 0, roundsPlayed: 0, obbyBestSec: null, visitsByPlace: {}, recentlyPlayed: [] },
+  };
+
+  try {
+    (globalThis as any).fetch = async () => ({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({
+        gamepasses: [
+          {
+            id: 'gp-vip-1',
+            placeId: 'place-a',
+            creatorId: 'creator-1',
+            creatorName: 'BuilderOne',
+            name: 'VIP Gravity Coil',
+            description: '',
+            priceBux: 25,
+            iconColorIdx: 1,
+            active: true,
+            sales: 1,
+            createdAt: 1,
+            updatedAt: 1,
+            owned: true,
+          },
+          {
+            id: 'gp-speed-2',
+            placeId: 'place-a',
+            creatorId: 'creator-1',
+            creatorName: 'BuilderOne',
+            name: 'Speed Coil',
+            description: '',
+            priceBux: 15,
+            iconColorIdx: 2,
+            active: true,
+            sales: 0,
+            createdAt: 2,
+            updatedAt: 2,
+            owned: false,
+          },
+        ],
+      }),
+    });
+
+    await client.listPlaceGamepasses('place-a');
+
+    // Buyer owns gp-vip-1 by ID and case-insensitive name, but not Speed Coil
+    assert.equal(client.ownsGamepass('gp-vip-1'), true);
+    assert.equal(client.ownsGamepass('gp-vip-1', 'place-a'), true);
+    assert.equal(client.ownsGamepass('vip gravity coil', 'place-a'), true);
+    assert.equal(client.ownsGamepass('VIP GRAVITY COIL', 'place-a'), true);
+    assert.equal(client.ownsGamepass('Speed Coil', 'place-a'), false);
+    assert.equal(client.ownsGamepass('Nonexistent', 'place-a'), false);
+
+    // Creator auto-ownership for all passes on their own place
+    client.currentUser.id = 'creator-1';
+    client.currentUser.ownedGamepasses = [];
+    assert.equal(client.ownsGamepass('Speed Coil', 'place-a'), true);
+    assert.equal(client.ownsGamepass('gp-vip-1', 'place-a'), true);
+    assert.equal(client.ownsGamepass('Nonexistent', 'place-a'), false);
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+});

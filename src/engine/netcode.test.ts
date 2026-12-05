@@ -19,6 +19,11 @@ import {
   TAG_OP_POS,
   TAG_OP_ANCHORED,
   TAG_OP_KILL,
+  PKT_JOIN,
+  PKT_CHAT,
+  PKT_LEAVE,
+  PKT_REMOTE_EVENT,
+  PKT_CLICK_BRICK,
   PKT_GUI_OP,
   PKT_GUI_CLICK,
   encodeGuiOpPacket,
@@ -1179,4 +1184,81 @@ test('Track 5 Netcode #2: SnapshotInterpolator adapts delay below 100ms under lo
   // clear() must reset adaptive state back to default INTERP_DELAY_MS
   interp.clear();
   assert.equal(interp.getInterpDelayMs(), INTERP_DELAY_MS);
+});
+
+test('Track A #4: P2P handleHostPacket rejects unjoined peer spoofing, bounds-checks packets, and forwards PKT_CLICK_BRICK & PKT_GUI_CLICK', () => {
+  const w = new WorldState();
+  const chats: Array<{ slot: number; text: string }> = [];
+  const remotes: Array<{ slot: number; name: string; payload: string }> = [];
+  const clicks: Array<{ slot: number; brickIdx: number }> = [];
+  const guiClicks: Array<{ slot: number; name: string; itemId?: string }> = [];
+
+  const nm = new NetworkManager(w, {
+    onChat: (slot, text) => chats.push({ slot, text }),
+    onRoundSync: () => {},
+    onStatusChange: () => {},
+    onPeerCountChange: () => {},
+    onRemoteEvent: (slot, name, payload) => remotes.push({ slot, name, payload }),
+    onClickBrick: (slot, brickIdx) => clicks.push({ slot, brickIdx }),
+    onGuiClick: (slot, name, itemId) => guiClicks.push({ slot, name, itemId }),
+  });
+  const handleHostPacket = (nm as unknown as {
+    handleHostPacket: (peerId: string, u8: Uint8Array, reply: (pkt: Uint8Array) => void) => void;
+  }).handleHostPacket.bind(nm);
+  const noopReply = () => {};
+
+  // Unjoined peer attempting slot-0 spoofing on PKT_CHAT, PKT_REMOTE_EVENT, PKT_CLICK_BRICK, PKT_GUI_CLICK, PKT_AVATAR, PKT_CUSTOM_TSHIRT, PKT_LEAVE
+  const spoofChat = new Uint8Array([PKT_CHAT, 0, 2, 104, 105]);
+  const spoofClick = new Uint8Array([PKT_CLICK_BRICK, 42, 0]);
+  const spoofGui = encodeGuiClickPacket('btn_shop', 'sword');
+  const spoofRemote = new Uint8Array([PKT_REMOTE_EVENT, 0, 2, 101, 118, 0]);
+  handleHostPacket('unjoined-peer', spoofChat, noopReply);
+  handleHostPacket('unjoined-peer', spoofClick, noopReply);
+  handleHostPacket('unjoined-peer', spoofGui, noopReply);
+  handleHostPacket('unjoined-peer', spoofRemote, noopReply);
+  handleHostPacket('unjoined-peer', new Uint8Array([PKT_LEAVE, 0]), noopReply);
+  assert.equal(chats.length, 0, 'unjoined peer PKT_CHAT must be rejected');
+  assert.equal(remotes.length, 0, 'unjoined peer PKT_REMOTE_EVENT must be rejected');
+  assert.equal(clicks.length, 0, 'unjoined peer PKT_CLICK_BRICK must be rejected');
+  assert.equal(guiClicks.length, 0, 'unjoined peer PKT_GUI_CLICK must be rejected');
+
+  // Truncated / malformed packets must not throw
+  handleHostPacket('p-bad', new Uint8Array(0), noopReply);
+  handleHostPacket('p-bad', new Uint8Array([PKT_JOIN]), noopReply);
+  handleHostPacket('p-bad', new Uint8Array([PKT_JOIN, 0, 50, 65]), noopReply);
+
+  // Join peer legitimately -> gets slot 1
+  const joinPkt = new Uint8Array([PKT_JOIN, 0, 3, 66, 111, 98]);
+  handleHostPacket('peer-1', joinPkt, noopReply);
+  chats.length = 0;
+
+  // Joined peer sending truncated PKT_CHAT / PKT_CLICK_BRICK must be ignored safely
+  handleHostPacket('peer-1', new Uint8Array([PKT_CHAT, 0, 99, 65]), noopReply);
+  handleHostPacket('peer-1', new Uint8Array([PKT_CLICK_BRICK, 1]), noopReply);
+  assert.equal(chats.length, 0);
+  assert.equal(clicks.length, 0);
+
+  // Joined peer sending valid PKT_CLICK_BRICK & PKT_GUI_CLICK must forward with authoritative peer.slot (1)
+  handleHostPacket('peer-1', new Uint8Array([PKT_CLICK_BRICK, 0x34, 0x01]), noopReply);
+  handleHostPacket('peer-1', encodeGuiClickPacket('btn_buy', 'item_7'), noopReply);
+  assert.deepEqual(clicks, [{ slot: 1, brickIdx: 308 }]);
+  assert.deepEqual(guiClicks, [{ slot: 1, name: 'btn_buy', itemId: 'item_7' }]);
+});
+
+test('src/engine/game.ts wires onClickBrick and onGuiClick callbacks on NetworkManager', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { resolve, dirname } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const gameSrc = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), 'game.ts'), 'utf8');
+  const nmStart = gameSrc.indexOf('this.net = new NetworkManager(this.world, {');
+  assert.ok(nmStart >= 0, 'expected new NetworkManager(this.world, { ... }) in src/engine/game.ts');
+  const nmBlock = gameSrc.slice(nmStart, nmStart + 6500);
+  assert.match(nmBlock, /onClickBrick:\s*\(\s*slot\s*,\s*brickIdx\s*\)\s*=>\s*\{/, 'NetworkManager must wire onClickBrick');
+  assert.match(nmBlock, /this\.net\.role\s*!==\s*'host'/, 'onClickBrick must verify host role');
+  assert.match(nmBlock, /BF_CLICKABLE/, 'onClickBrick must verify BF_CLICKABLE');
+  assert.match(nmBlock, /triggerBrickClicked\(this\.world,\s*slot,\s*brickIdx\)/, 'onClickBrick must triggerBrickClicked');
+  assert.match(nmBlock, /SFX_INTERACT/, 'onClickBrick must emit SFX_INTERACT');
+  assert.match(nmBlock, /onGuiClick:\s*\(\s*slot\s*,\s*name\s*,\s*itemId\s*\)\s*=>\s*\{/, 'NetworkManager must wire onGuiClick');
+  assert.match(nmBlock, /this\.gui\.isClickable\(slot,\s*name\)/, 'onGuiClick must check this.gui.isClickable');
+  assert.match(nmBlock, /triggerGuiClick\(slot,\s*name,\s*itemId\)/, 'onGuiClick must triggerGuiClick');
 });

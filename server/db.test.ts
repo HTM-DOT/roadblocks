@@ -582,3 +582,108 @@ test('claimDailyStipend migrates pre-deploy Online users without locking out Act
   assert.equal(resB1.streakBonus?.awarded, true);
   assert.equal(resB1.streakBonus?.streak, 3);
 });
+
+test('withEconomyLock flushes pending scheduleSave mutations before reloadFromBackend in Postgres mode', async () => {
+  const pool = new FakePgPool();
+  const repo = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', pool));
+
+  // createUser triggers scheduleSave() (150ms debounced timer), NOT flushNow()
+  const newcomer = repo.createUser('PendingSaveUser', 'secret123');
+  newcomer.bio = 'Saved before economy lock';
+  repo.scheduleSave();
+
+  // Immediately run withEconomyLock before the 150ms timer fires
+  const seen = await repo.withEconomyLock(() => {
+    const u = repo.findUserById(newcomer.id);
+    return u ? { username: u.username, bio: u.bio } : null;
+  });
+
+  assert.deepEqual(seen, { username: 'PendingSaveUser', bio: 'Saved before economy lock' });
+  assert.equal(repo.findUserById(newcomer.id)?.bio, 'Saved before economy lock');
+
+  // Verify persisted in Postgres state row
+  const repo2 = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', pool));
+  assert.equal(repo2.findUserById(newcomer.id)?.bio, 'Saved before economy lock');
+});
+
+test('flushPersistence flushes pending repo.scheduleSave mutations to disk immediately', async () => {
+  const { startServer } = await import('./index');
+  const tmpDb = path.join(os.tmpdir(), `rb-flush-persist-${Date.now()}.json`);
+  const tmpDs = path.join(os.tmpdir(), `rb-flush-persist-ds-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevDs = process.env.ROADBLOCKS_DATASTORE_PATH;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  process.env.ROADBLOCKS_DATASTORE_PATH = tmpDs;
+  const srv = await startServer(0, { host: '127.0.0.1', attachWs: false, disableRateLimit: true });
+
+  try {
+    const u = srv.repo.createUser('ShutdownFlushU', 'secret123');
+    u.bio = 'Must survive shutdown';
+    srv.repo.scheduleSave();
+
+    // Flush before the 150ms scheduleSave timer fires
+    await srv.flushPersistence();
+
+    const disk = JSON.parse(fs.readFileSync(tmpDb, 'utf8'));
+    assert.equal(disk.users[u.id]?.bio, 'Must survive shutdown');
+  } finally {
+    srv.httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.httpServer.close(() => resolve()));
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+    try { fs.unlinkSync(tmpDs); } catch { /* ignore */ }
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevDs === undefined) delete process.env.ROADBLOCKS_DATASTORE_PATH; else process.env.ROADBLOCKS_DATASTORE_PATH = prevDs;
+  }
+});
+
+test('Official account login with OFFICIAL_ADMIN_PASSWORD produces a working session, rejected when unset', async () => {
+  const { startServer } = await import('./index');
+  const tmpDb = path.join(os.tmpdir(), `rb-official-auth-${Date.now()}.json`);
+  const tmpDs = path.join(os.tmpdir(), `rb-official-auth-ds-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevDs = process.env.ROADBLOCKS_DATASTORE_PATH;
+  const prevAdminPw = process.env.OFFICIAL_ADMIN_PASSWORD;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  process.env.ROADBLOCKS_DATASTORE_PATH = tmpDs;
+  process.env.OFFICIAL_ADMIN_PASSWORD = 'super-secret-official-pw';
+  const srv = await startServer(0, { host: '127.0.0.1', attachWs: false, disableRateLimit: true });
+  const base = `http://127.0.0.1:${srv.port}`;
+
+  try {
+    const loginRes = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'Roadblocks', password: 'super-secret-official-pw' }),
+    });
+    assert.equal(loginRes.status, 200);
+    const loginData = (await loginRes.json()) as any;
+    const token = loginData.token as string;
+    const cookie = (loginRes.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(token);
+    assert.equal(loginData.user.username, 'Roadblocks');
+    assert.equal(loginData.user.isOfficial, true);
+
+    // Token works with getUserByToken() and /api/auth/me while OFFICIAL_ADMIN_PASSWORD is set
+    assert.equal(srv.repo.getUserByToken(token)?.username, 'Roadblocks');
+    const meRes = await fetch(`${base}/api/auth/me`, { headers: { Cookie: cookie } });
+    assert.equal(meRes.status, 200);
+    const meData = (await meRes.json()) as any;
+    assert.equal(meData.user?.username, 'Roadblocks');
+    assert.equal(meData.user?.isOfficial, true);
+
+    // Without OFFICIAL_ADMIN_PASSWORD, official sessions are rejected
+    delete process.env.OFFICIAL_ADMIN_PASSWORD;
+    assert.equal(srv.repo.getUserByToken(token), null);
+    const meRejected = await fetch(`${base}/api/auth/me`, { headers: { Cookie: cookie } });
+    assert.equal(meRejected.status, 200);
+    assert.equal(((await meRejected.json()) as any).user, null);
+  } finally {
+    srv.httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.httpServer.close(() => resolve()));
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+    try { fs.unlinkSync(tmpDs); } catch { /* ignore */ }
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevDs === undefined) delete process.env.ROADBLOCKS_DATASTORE_PATH; else process.env.ROADBLOCKS_DATASTORE_PATH = prevDs;
+    if (prevAdminPw === undefined) delete process.env.OFFICIAL_ADMIN_PASSWORD; else process.env.OFFICIAL_ADMIN_PASSWORD = prevAdminPw;
+  }
+});

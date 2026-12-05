@@ -1498,6 +1498,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
   private lastShadowLvp = new Float32Array(16);
   private lastShadowBrickVer = -1;
   private lastShadowWedgeVer = -1;
+  private lastShadowSphereVer = -1;
   private shadowValid = false;
   private lastShadowDynCount = -1;
   private lastShadowCsm = false;
@@ -1541,6 +1542,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
       this.lastSphereTranspVer = -1;
       this.lastCylTranspVer = -1;
       this.lastCwTranspVer = -1;
+      this.liveDecalVer = -1;
       this.contextLost = false;
     } catch {
       this.contextLost = true;
@@ -1810,6 +1812,16 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.lastDrawCalls++;
   }
 
+  private drawShadowCasters(batches: RenderBatches): void {
+    this.drawUploadedMeshRange(this.meshBrickOpaque, batches.staticBrickShadowStart, batches.brickOpaqueCount - batches.staticBrickShadowStart);
+    this.drawUploadedMeshRange(this.meshWedgeOpaque, batches.staticWedgeShadowStart, batches.wedgeOpaqueCount - batches.staticWedgeShadowStart);
+    this.drawUploadedMesh(this.meshHead, batches.headCount);
+    this.drawUploadedMesh(this.meshSphere, batches.sphereCount);
+    for (let k = 0; k < this.meshProps.length; k++) {
+      this.drawUploadedMesh(this.meshProps[k], batches.propCount[k]);
+    }
+  }
+
   public render(
     viewProj: Float32Array,
     invViewProj: Float32Array,
@@ -1874,7 +1886,8 @@ export class WebGL2FallbackRenderer implements IRenderer {
 
     // 1. Directional Sun Shadow Map Pass (2048x2048 depth-only, Segment A culled + static dirty skip)
     if (this.shadowFbo && this.shadowTex) {
-      let currDynCount = batches.headCount + batches.sphereCount +
+      let currDynCount = batches.headCount +
+        Math.max(0, batches.sphereCount - batches.spheresStaticCount) +
         (batches.brickOpaqueCount - batches.staticBrickOpaqueCount) +
         (batches.wedgeOpaqueCount - batches.staticWedgeOpaqueCount);
       for (let k = 0; k < this.meshProps.length; k++) {
@@ -1884,7 +1897,8 @@ export class WebGL2FallbackRenderer implements IRenderer {
       let lvpChanged = !this.shadowValid || !sameBatches || csmNow !== this.lastShadowCsm ||
         currDynCount > 0 || currDynCount !== this.lastShadowDynCount ||
         batches.staticBrickOpaqueVersion !== this.lastShadowBrickVer ||
-        batches.staticWedgeOpaqueVersion !== this.lastShadowWedgeVer;
+        batches.staticWedgeOpaqueVersion !== this.lastShadowWedgeVer ||
+        batches.spheresStaticVersion !== this.lastShadowSphereVer;
       if (!lvpChanged) {
         for (let i = 0; i < 16; i++) {
           if (Math.abs(lightViewProj[i] - this.lastShadowLvp[i]) > 1e-5) { lvpChanged = true; break; }
@@ -1897,6 +1911,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
         this.lastShadowCsm = csmNow;
         this.lastShadowBrickVer = batches.staticBrickOpaqueVersion;
         this.lastShadowWedgeVer = batches.staticWedgeOpaqueVersion;
+        this.lastShadowSphereVer = batches.spheresStaticVersion;
         this.lastShadowDynCount = currDynCount;
         this.shadowValid = true;
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
@@ -1908,26 +1923,17 @@ export class WebGL2FallbackRenderer implements IRenderer {
         gl.enable(gl.POLYGON_OFFSET_FILL);
         gl.polygonOffset?.(2.0, 4.0);
         gl.useProgram(this.shadowProg);
-        const drawShadowCasters = () => {
-          this.drawUploadedMeshRange(this.meshBrickOpaque, batches.staticBrickShadowStart, batches.brickOpaqueCount - batches.staticBrickShadowStart);
-          this.drawUploadedMeshRange(this.meshWedgeOpaque, batches.staticWedgeShadowStart, batches.wedgeOpaqueCount - batches.staticWedgeShadowStart);
-          this.drawUploadedMesh(this.meshHead, batches.headCount);
-          this.drawUploadedMesh(this.meshSphere, batches.sphereCount);
-          for (let k = 0; k < this.meshProps.length; k++) {
-            this.drawUploadedMesh(this.meshProps[k], batches.propCount[k]);
-          }
-        };
         if (lightViewProjFar) {
           const half = SHADOW_RES >> 1;
           gl.viewport(0, 0, half, half);
           gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProj);
-          drawShadowCasters();
+          this.drawShadowCasters(batches);
           gl.viewport(half, 0, half, half);
           gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProjFar);
-          drawShadowCasters();
+          this.drawShadowCasters(batches);
         } else {
           gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProj);
-          drawShadowCasters();
+          this.drawShadowCasters(batches);
         }
         gl.disable(gl.POLYGON_OFFSET_FILL);
         gl.colorMask?.(true, true, true, true);

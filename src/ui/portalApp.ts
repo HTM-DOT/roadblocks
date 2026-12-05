@@ -104,6 +104,8 @@ export class BloxPortalApp {
   private messageComposeTo = '';
   private mobileMenuOpen = false;
   private desktopSearchOpen = false;
+  private desktopSearchOutsideHandler: ((ev: MouseEvent) => void) | null = null;
+  private desktopSearchTimer = 0;
   private globalSearchTimer = 0;
   private editingStudioPlace: PublishedPlaceRecord | undefined = undefined;
   private detailTab: DetailTab = 'about';
@@ -425,7 +427,13 @@ export class BloxPortalApp {
 
   /** Site banners and the seasonal theme decoration, published from the local admin portal. */
   private renderLiveNotices(): void {
-    const dismissed = new Set<string>(JSON.parse(localStorage.getItem('rb-dismissed-notices') || '[]'));
+    let dismissed = new Set<string>();
+    try {
+      const parsed = JSON.parse(localStorage.getItem('rb-dismissed-notices') || '[]');
+      if (Array.isArray(parsed)) dismissed = new Set<string>(parsed.filter((x): x is string => typeof x === 'string'));
+    } catch {
+      dismissed = new Set<string>();
+    }
     const now = Date.now();
     const list = platformApi.isOnlineMode()
       ? platformApi.liveNotices.filter((n) => !dismissed.has(n.id) && (n.endsAt === null || n.endsAt > now))
@@ -458,8 +466,12 @@ export class BloxPortalApp {
     if (theme === this.decoTheme) return;
     this.decoTheme = theme;
     this.root.querySelector('#portal-theme-deco')?.remove();
-    const glyphs: Record<string, string[]> = { christmas: ['❄'], halloween: ['🦇', '🎃'], easter: ['🥚'], newyear: ['', ''] };
-    const set = glyphs[theme];
+    const snowflakeSvg = '<svg viewBox="0 0 16 16" width="100%" height="100%" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M8 1.5v13M2.4 4.75l11.2 6.5M13.6 4.75l-11.2 6.5"/><circle cx="8" cy="8" r="1.5" fill="currentColor" stroke="none"/></svg>';
+    const batSvg = '<svg viewBox="0 0 16 16" width="100%" height="100%" aria-hidden="true" focusable="false"><path d="M1 8.5L4.5 5l2 2.2L8 5.5l1.5 1.7L11.5 5 15 8.5l-2.8 1.2-1.4-1.2-1.3 2-1.5-.9-1.5.9-1.3-2-1.4 1.2z" fill="#2b192e"/></svg>';
+    const pumpkinSvg = '<svg viewBox="0 0 16 16" width="100%" height="100%" aria-hidden="true" focusable="false"><rect x="7" y="1.5" width="2" height="3" rx="0.6" fill="#3f6212"/><ellipse cx="8" cy="9.5" rx="6" ry="5" fill="#d95d08"/><polygon points="5.2,8.5 6.8,7 6.8,9" fill="#2b1202"/><polygon points="10.8,8.5 9.2,7 9.2,9" fill="#2b1202"/><path d="M5.2 11.2l1.4 1 1.4-1 1.4 1 1.4-1" fill="none" stroke="#2b1202" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+    const eggSvg = '<svg viewBox="0 0 16 16" width="100%" height="100%" aria-hidden="true" focusable="false"><path d="M8 1.5C5.2 1.5 3.5 6 3.5 9.8 3.5 12.8 5.5 14.5 8 14.5s4.5-1.7 4.5-4.7C12.5 6 10.8 1.5 8 1.5z" fill="#f472b6" stroke="#9e2260" stroke-width="1"/><path d="M4.1 8.5h7.8M4.6 11h6.8" stroke="#fef08a" stroke-width="1.4"/></svg>';
+    const shapes: Record<string, string[]> = { christmas: [snowflakeSvg], halloween: [batSvg, pumpkinSvg], easter: [eggSvg], newyear: ['', ''] };
+    const set = shapes[theme];
     if (!set) return;
     const deco = document.createElement('div');
     deco.id = 'portal-theme-deco';
@@ -467,12 +479,17 @@ export class BloxPortalApp {
     for (let i = 0; i < 18; i++) {
       const p = document.createElement('span');
       p.className = 'rb-theme-particle';
-      p.textContent = set[i % set.length];
+      const size = 12 + (i % 4) * 4;
+      const svg = set[i % set.length];
+      if (svg) {
+        p.innerHTML = svg;
+        p.style.width = size + 'px';
+        p.style.height = size + 'px';
+      }
       // Spread deterministically so the page does not reshuffle on every theme poll.
       p.style.left = ((i * 37) % 100) + '%';
       p.style.animationDelay = -((i * 1.7) % 14) + 's';
       p.style.animationDuration = (11 + (i % 5) * 2) + 's';
-      p.style.fontSize = (12 + (i % 4) * 4) + 'px';
       if (theme === 'newyear') p.style.background = ['#ffd54a', '#e0e7ff', '#f472b6', '#60a5fa'][i % 4];
       deco.appendChild(p);
     }
@@ -513,15 +530,32 @@ export class BloxPortalApp {
     }
   }
 
+  private cleanupDesktopSearchListeners(): void {
+    if (this.desktopSearchTimer) {
+      window.clearTimeout(this.desktopSearchTimer);
+      this.desktopSearchTimer = 0;
+    }
+    if (this.desktopSearchOutsideHandler) {
+      document.removeEventListener('click', this.desktopSearchOutsideHandler);
+      this.desktopSearchOutsideHandler = null;
+    }
+  }
+
   private renderTopbar(): void {
     const activeEl = document.activeElement as HTMLInputElement | null;
-    if (activeEl && (activeEl.id === 'nav-global-search' || activeEl.id === 'nav-mobile-search')) {
+    if (
+      activeEl &&
+      (activeEl.id === 'nav-global-search' ||
+        activeEl.id === 'nav-mobile-search' ||
+        activeEl.id === 'nav-desktop-search')
+    ) {
       const tixEl = this.topbarEl.querySelector('#nav-tix');
       const buxEl = this.topbarEl.querySelector('#nav-bux');
       if (tixEl) tixEl.textContent = `Tix: ${fmtNum(platformApi.getActiveTix())}`;
       if (buxEl) buxEl.textContent = `R$: ${fmtNum(platformApi.getActiveRoadbux())}`;
       return;
     }
+    this.cleanupDesktopSearchListeners();
     const user = platformApi.currentUser;
     const uname = platformApi.getActiveUsername();
     const selfAv = platformApi.getActiveAvatar();
@@ -625,8 +659,8 @@ export class BloxPortalApp {
             : user
               ? `<div class="flex items-center gap-1.5 ${pillBg} border border-white/20 rounded pl-1 pr-2 py-0.5">
                    <img id="nav-headshot" ${cachedHeadshot ? '' : 'data-avatar-key="nav-self"'} src="${headshot}" alt="Avatar" role="button" tabindex="0" class="w-7 h-7 rounded-xs bg-[#8ec2f0] border border-white/30 object-cover cursor-pointer" />
-                   <button id="nav-user-link" type="button" class="hidden sm:inline-block text-xs font-bold text-white hover:underline cursor-pointer max-w-[96px] truncate">${esc(user.username)}</button>
-                   <button id="nav-logout" type="button" class="js-logout hidden 2xl:inline-block text-rb-sm font-bold text-white bg-white/15 hover:bg-white/25 px-1.5 py-0.5 rounded-xs ml-1 cursor-pointer">Log Out</button>
+                   <button id="nav-user-link" type="button" class="hidden sm:inline-block text-xs font-bold text-white hover:underline cursor-pointer max-w-[84px] 2xl:max-w-[96px] truncate">${esc(user.username)}</button>
+                   <button id="nav-logout" type="button" class="js-logout hidden xl:inline-block shrink-0 whitespace-nowrap text-rb-sm font-bold text-white bg-white/15 hover:bg-white/25 px-1.5 py-0.5 rounded-xs ml-1 cursor-pointer">Log Out</button>
                  </div>`
               : `<div class="flex items-center gap-1.5">
                    <span class="hidden sm:inline text-[11px] text-blue-100 font-bold">${esc(uname)}</span>
@@ -647,7 +681,7 @@ export class BloxPortalApp {
               ? `<button type="button" class="js-go-online sm:hidden rbx-btn-blue px-2.5 py-1 rounded text-[11px]">Go Online</button>`
               : `<button type="button" class="js-switch-mode rbx-nav-tab">Switch Mode</button>`}
             ${!isOffline && user ? `<button type="button" class="js-ntf sm:hidden rbx-nav-tab">Notifications${unreadNtf > 0 ? ` (${unreadNtf})` : ''}</button>
-            <button type="button" class="js-logout 2xl:hidden rbx-nav-tab">Log Out</button>` : ''}
+            <button type="button" class="js-logout xl:hidden rbx-nav-tab">Log Out</button>` : ''}
           </div>
           <div class="flex flex-wrap gap-1.5 xl:hidden">
             ${navBtn('home', 'Home')}
@@ -676,6 +710,7 @@ export class BloxPortalApp {
       e.stopPropagation();
       this.desktopSearchOpen = !this.desktopSearchOpen;
       this.mobileMenuOpen = false;
+      if (!this.desktopSearchOpen) this.cleanupDesktopSearchListeners();
       this.renderTopbar();
       if (this.desktopSearchOpen) (this.topbarEl.querySelector('#nav-desktop-search') as HTMLInputElement | null)?.focus();
     });
@@ -740,6 +775,8 @@ export class BloxPortalApp {
     deskInput?.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && this.desktopSearchOpen) {
         this.desktopSearchOpen = false;
+        this.cleanupDesktopSearchListeners();
+        deskInput.blur();
         this.renderTopbar();
       }
     });
@@ -749,13 +786,19 @@ export class BloxPortalApp {
         const btn = this.topbarEl.querySelector('#nav-search-toggle');
         const t = ev.target as Node | null;
         if (t && (pop?.contains(t) || btn?.contains(t))) return;
-        document.removeEventListener('click', onOutside);
+        this.cleanupDesktopSearchListeners();
         if (this.desktopSearchOpen) {
           this.desktopSearchOpen = false;
           this.renderTopbar();
         }
       };
-      window.setTimeout(() => document.addEventListener('click', onOutside), 0);
+      this.desktopSearchOutsideHandler = onOutside;
+      this.desktopSearchTimer = window.setTimeout(() => {
+        this.desktopSearchTimer = 0;
+        if (this.desktopSearchOutsideHandler === onOutside) {
+          document.addEventListener('click', onOutside);
+        }
+      }, 0);
     }
     this.topbarEl.querySelector('#nav-conn-pill')?.addEventListener('click', () => this.openConnectionModal());
     this.topbarEl.querySelectorAll('.js-switch-mode').forEach((b) => b.addEventListener('click', () => platformApi.openModeChooser()));
@@ -821,6 +864,7 @@ export class BloxPortalApp {
   private teardownActiveView(): void {
     this.renderSeq++;
     this.thumbHydrateSeq++;
+    this.cleanupDesktopSearchListeners();
     window.clearTimeout(this.gamesSearchTimer);
     if (this.cancelPageAvatars) {
       this.cancelPageAvatars();
@@ -1098,8 +1142,8 @@ export class BloxPortalApp {
               <img ${cachedHomePortrait ? '' : 'data-avatar-key="home-self"'} src="${portrait}" alt="${esc(uname)}" class="w-full h-full object-cover" />
             </div>
             <div class="flex-1 min-w-0 text-center sm:text-left">
-              <div class="text-[11px] font-bold uppercase ${isOffline ? 'text-[#b45309]' : 'text-[#196ec7]'}">${isOffline ? '<span class="hidden sm:inline">Roadblocks </span>Offline Sandbox<span class="hidden sm:inline"> · Local Mode</span>' : 'Roadblocks Online Platform'}</div>
-              <h1 class="text-2xl font-extrabold text-[#16202c]">Hello, ${esc(uname)}!</h1>
+              <h1 class="text-2xl font-bold text-[#16202c]">${esc(uname)}</h1>
+              <div class="text-xs text-[#4b5a6b] mt-0.5">${isOffline ? 'Offline Sandbox · Local Mode' : 'Roadblocks Home'}</div>
               <div class="mt-2 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:justify-start">
                 <button id="home-play-xr" type="button" class="rbx-btn-play px-4 py-1.5 rounded text-xs inline-flex items-center justify-center gap-1.5 whitespace-nowrap col-span-2">${uiIcon('play', 'w-3.5 h-3.5 shrink-0')}<span>${isOffline ? 'Play Offline (Bots)' : 'Play Online'}</span></button>
                 <button id="home-open-studio" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs">Open Studio 3D</button>
@@ -1302,7 +1346,7 @@ export class BloxPortalApp {
       <div class="space-y-4">
         <div class="rbx-panel p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div>
-            <h1 class="text-xl font-extrabold text-[#16202c]">Games Catalog</h1>
+            <h1 class="text-xl font-bold text-[#16202c]">Games Catalog</h1>
             <p class="text-xs text-[#556375]">Explore official Places by Roadblocks and user-built Studio Places.</p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
@@ -1449,7 +1493,7 @@ export class BloxPortalApp {
         </div>
         <div class="p-3 flex-1 flex flex-col justify-between gap-1.5">
           <div>
-            <h3 class="font-extrabold text-sm text-[#143d70] group-hover:underline truncate">${esc(p.title)}</h3>
+            <h3 class="font-bold text-sm text-[#143d70] group-hover:underline truncate">${esc(p.title)}</h3>
             <div class="text-[11px] text-[#5d6b7d] flex items-center gap-1">
               <span>By <button data-creator-link="${esc(p.creator)}" type="button" class="text-[#196ec7] font-bold hover:underline cursor-pointer">${esc(p.creator)}</button></span>
               <span class="rb-official-pill">OFFICIAL</span>
@@ -1487,7 +1531,7 @@ export class BloxPortalApp {
         </div>
         <div class="p-3 flex-1 flex flex-col justify-between gap-1.5">
           <div>
-            <h3 class="font-extrabold text-sm text-[#143d70] group-hover:underline truncate">${esc(p.title)}</h3>
+            <h3 class="font-bold text-sm text-[#143d70] group-hover:underline truncate">${esc(p.title)}</h3>
             <div class="text-[11px] text-[#5d6b7d]">By <button data-creator-link="${esc(p.creatorName)}" type="button" class="text-[#196ec7] font-bold hover:underline cursor-pointer">${esc(p.creatorName)}</button></div>
             ${compact ? '' : `<p class="text-[11px] text-[#4b5869] mt-1 line-clamp-2">${esc(p.description)}</p>`}
           </div>
@@ -1605,7 +1649,7 @@ export class BloxPortalApp {
           <div class="lg:col-span-5 flex flex-col gap-4 self-start">
             <div class="space-y-3">
               <div>
-                <h1 class="text-2xl font-extrabold text-[#16202c]">${esc(title)}</h1>
+                <h1 class="text-2xl font-bold text-[#16202c]">${esc(title)}</h1>
                 <div class="text-xs text-[#556375] mt-1">
                   By <button id="gd-creator" type="button" class="text-[#196ec7] font-bold hover:underline cursor-pointer">${esc(creator)}</button>
                   ${official ? `<span class="rb-official-pill ml-1">OFFICIAL</span>` : `<span class="ml-1.5 px-1.5 py-0.5 rounded bg-rb-navy text-white text-rb-sm font-bold">Studio Place</span>`}
@@ -1705,7 +1749,7 @@ export class BloxPortalApp {
           dsContent.innerHTML = `
             <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
               <div class="space-y-2">
-                <h3 class="font-extrabold text-[#134a8a]">Player Data (${snap.players.length})</h3>
+                <h3 class="font-bold text-[#134a8a]">Player Data (${snap.players.length})</h3>
                 ${snap.players.length === 0
                   ? `<div class="rbx-subpanel p-3 text-[#556375]">No saved player keys yet.</div>`
                   : `<div class="space-y-2 max-h-72 overflow-y-auto">
@@ -1738,7 +1782,7 @@ export class BloxPortalApp {
               </div>
               <div class="space-y-4">
                 <div class="space-y-2">
-                  <h3 class="font-extrabold text-[#134a8a]">Global Keys (${globalEntries.length})</h3>
+                  <h3 class="font-bold text-[#134a8a]">Global Keys (${globalEntries.length})</h3>
                   ${globalEntries.length === 0
                     ? `<div class="rbx-subpanel p-3 text-[#556375]">No global keys saved yet.</div>`
                     : `<div class="rbx-subpanel p-2.5 divide-y divide-[#e2e7ee] max-h-40 overflow-y-auto">
@@ -1751,7 +1795,7 @@ export class BloxPortalApp {
                       </div>`}
                 </div>
                 <div class="space-y-2">
-                  <h3 class="font-extrabold text-[#134a8a]">Leaderboards (${boardEntries.length})</h3>
+                  <h3 class="font-bold text-[#134a8a]">Leaderboards (${boardEntries.length})</h3>
                   ${boardEntries.length === 0
                     ? `<div class="rbx-subpanel p-3 text-[#556375]">No leaderboards recorded yet.</div>`
                     : `<div class="space-y-2 max-h-56 overflow-y-auto">
@@ -1919,17 +1963,17 @@ export class BloxPortalApp {
       body.innerHTML = `
         <div class="grid grid-cols-1 lg:grid-cols-3 gap-5 text-xs">
           <div class="lg:col-span-2 space-y-3">
-            <h2 class="text-sm font-extrabold text-[#16202c]">Description</h2>
+            <h2 class="text-sm font-bold text-[#16202c]">Description</h2>
             <p class="text-[#354354] leading-relaxed">${esc(desc)}</p>
             ${official ? `
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                <div class="rbx-subpanel p-3"><h3 class="font-extrabold text-[#134a8a] mb-1">Rules</h3><ul class="list-disc pl-4 space-y-1">${official.rules.map((r) => `<li>${esc(r)}</li>`).join('')}</ul></div>
-                <div class="rbx-subpanel p-3"><h3 class="font-extrabold text-[#134a8a] mb-1">Controls</h3><ul class="list-disc pl-4 space-y-1">${official.controls.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></div>
+                <div class="rbx-subpanel p-3"><h3 class="font-bold text-[#134a8a] mb-1">Rules</h3><ul class="list-disc pl-4 space-y-1">${official.rules.map((r) => `<li>${esc(r)}</li>`).join('')}</ul></div>
+                <div class="rbx-subpanel p-3"><h3 class="font-bold text-[#134a8a] mb-1">Controls</h3><ul class="list-disc pl-4 space-y-1">${official.controls.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></div>
               </div>
             ` : `<div class="rbx-subpanel p-3">Built with <strong>${community!.brickCount.toLocaleString()} bricks</strong> and <strong>${community!.scriptCount} script(s)</strong> in Roadblocks Studio.</div>`}
           </div>
           <div class="space-y-2">
-            <h2 class="text-sm font-extrabold text-[#16202c]">Badges</h2>
+            <h2 class="text-sm font-bold text-[#16202c]">Badges</h2>
             ${badges.length === 0 ? `<div class="text-[#556375]">Community Place — earn Tix & KOs by playing rounds!</div>` : badges.map((b) => {
               const unlocked = !!userBadges[b.id];
               return `
@@ -1950,7 +1994,7 @@ export class BloxPortalApp {
       body.innerHTML = `
         <div class="space-y-4">
           <div class="flex items-center justify-between">
-            <h2 class="text-sm font-extrabold text-[#16202c]">Running Servers (${servers.length})</h2>
+            <h2 class="text-sm font-bold text-[#16202c]">Running Servers (${servers.length})</h2>
             <button id="srv-host-btn" type="button" class="rbx-btn-blue px-3 py-1 rounded text-xs">+ Host New Server</button>
           </div>
           ${servers.length === 0
@@ -2003,7 +2047,7 @@ export class BloxPortalApp {
         body.innerHTML = `
           <div class="grid grid-cols-1 md:grid-cols-2 gap-5 text-xs">
             <div>
-              <h2 class="text-sm font-extrabold text-[#16202c] mb-2">All-Time High Scores</h2>
+              <h2 class="text-sm font-bold text-[#16202c] mb-2">All-Time High Scores</h2>
               <table class="w-full border border-[#c3cbd6]">
                 <thead class="bg-[#e8edf3]"><tr><th class="text-left px-2 py-1">#</th><th class="text-left px-2 py-1">Player</th><th class="text-right px-2 py-1">Record</th></tr></thead>
                 <tbody class="divide-y divide-[#e2e7ee] bg-white">
@@ -2014,7 +2058,7 @@ export class BloxPortalApp {
               </table>
             </div>
             <div class="space-y-2.5">
-              <h2 class="text-sm font-extrabold text-[#16202c]">Guestbook Comments</h2>
+              <h2 class="text-sm font-bold text-[#16202c]">Guestbook Comments</h2>
               <form id="gb-form" class="flex gap-2">
                 <input id="gb-input" type="text" maxlength="200" placeholder="Leave a comment..." class="flex-1 rb-input px-2 py-1" />
                 <button type="submit" class="rbx-btn-blue px-3 py-1 rounded">Post</button>
@@ -2415,7 +2459,7 @@ export class BloxPortalApp {
       <div class="space-y-4">
         <div class="rbx-panel p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
-            <h1 class="text-xl font-extrabold text-[#16202c]">Live Servers Browser</h1>
+            <h1 class="text-xl font-bold text-[#16202c]">Live Servers Browser</h1>
             <p class="text-xs text-[#556375]">Shows live Online WebSocket servers, Local Tabs (BroadcastChannel), and LAN Directory rooms.</p>
           </div>
           <div class="flex gap-2">

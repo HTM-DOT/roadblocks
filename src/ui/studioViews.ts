@@ -57,6 +57,10 @@ function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+export function sanitizeHexColor(raw: unknown, fallback = '#4b5563'): string {
+  return typeof raw === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw) ? raw : fallback;
+}
+
 export interface StudioHostCallbacks {
   onOpenStudio: (place?: PublishedPlaceRecord) => void;
   onOpenTShirtMaker: () => void;
@@ -80,7 +84,7 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
     <div class="space-y-5">
       <section class="rbx-panel p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 class="text-xl font-extrabold text-[#16202c]">Create on Roadblocks ${isOffline ? '<span class="text-xs font-bold px-2 py-0.5 rounded bg-[#fef3c7] text-[#92400e] border border-[#f59e0b] ml-1">Offline Sandbox</span>' : ''}</h1>
+          <h1 class="text-xl font-bold text-[#16202c]">Create on Roadblocks ${isOffline ? '<span class="text-xs font-bold px-2 py-0.5 rounded bg-[#fef3c7] text-[#92400e] border border-[#f59e0b] ml-1">Offline Sandbox</span>' : ''}</h1>
           <p class="text-xs text-[#556375]">Build up to 60,000-brick 3D Places with visual block scripting in Roadblocks Studio, or design 16×16 pixel-art T-Shirts.</p>
         </div>
         <div class="flex flex-col gap-2 sm:w-60 shrink-0">
@@ -657,7 +661,7 @@ export function mountBloxStudioView(
       <details class="border border-[#d0d7e0] rounded bg-white/70 px-1.5 py-1">
         <summary class="font-bold text-[#b45309] cursor-pointer select-none">Constraints (${studio.joints.length})</summary>
         <div class="space-y-0.5 pt-1">
-          ${studio.joints.slice(0, 32).map((j, ji) => `<div class="flex items-center justify-between gap-1 bg-[#fffbeb] border border-[#fde68a] rounded px-1.5 py-0.5"><button data-seljoint="${ji}" type="button" class="text-left font-bold text-[#92400e] hover:underline cursor-pointer truncate">${esc(j.type.toUpperCase())} #${j.brickA + 1} ↔ #${j.brickB + 1}</button><button data-deljoint="${ji}" type="button" class="text-[#b91c1c] font-bold px-1 cursor-pointer" title="Remove constraint">×</button></div>`).join('')}
+          ${studio.joints.slice(0, 32).map((j, ji) => `<div class="flex items-center justify-between gap-1 bg-[#fffbeb] border border-[#fde68a] rounded px-1.5 py-0.5"><button data-seljoint="${ji}" type="button" class="text-left font-bold text-[#92400e] hover:underline cursor-pointer truncate">${esc(j.type.toUpperCase())} #${j.brickA + 1} ↔ #${j.brickB + 1}</button><button data-deljoint="${ji}" type="button" class="text-[#b91c1c] font-bold px-1 cursor-pointer" title="Remove constraint" aria-label="Remove constraint">×</button></div>`).join('')}
         </div>
       </details>` : ''}
     `;
@@ -1091,7 +1095,12 @@ export function mountBloxStudioView(
   );
   if (typeof existingPlace?.killPlaneY === 'number') studio.killPlaneY = existingPlace.killPlaneY;
   if (Array.isArray(existingPlace?.joints)) studio.joints = existingPlace.joints.map((j) => ({ ...j }));
-  if (Array.isArray(existingPlace?.teams)) studio.teams = existingPlace.teams.map((t) => ({ ...t }));
+  if (Array.isArray(existingPlace?.teams)) {
+    studio.teams = existingPlace.teams.map((t) => {
+      const sw = BRICK_PALETTE[t.colorIdx] || BRICK_PALETTE[0];
+      return { ...t, hex: sanitizeHexColor(t.hex, sw.hex) };
+    });
+  }
   studio.setSkybox(existingPlace?.skybox || 'classic');
   container.querySelector('#st-skybox')?.addEventListener('change', (e) => {
     studio.setSkybox((e.target as HTMLSelectElement).value as SkyboxPresetName);
@@ -1108,10 +1117,10 @@ export function mountBloxStudioView(
     }
     teamsListEl.innerHTML = studio.teams.map((t) => {
       const sw = BRICK_PALETTE[t.colorIdx] || BRICK_PALETTE[0];
-      const hex = t.hex || sw.hex;
+      const hex = sanitizeHexColor(t.hex, sanitizeHexColor(sw.hex));
       return `<div class="flex items-center justify-between gap-1.5 bg-[#f4f7fb] border border-[#cbd5e1] rounded px-1.5 py-0.5">
         <span class="flex items-center gap-1.5 min-w-0">
-          <span class="w-3 h-3 rounded-xs border border-black/30 shrink-0" style="background:${esc(hex)}"></span>
+          <span class="w-3 h-3 rounded-xs border border-black/30 shrink-0" style="background:${hex}"></span>
           <span class="font-bold text-[#16202c] truncate">${esc(t.name)}</span>
           <span class="text-[11px] text-[#556375]">#${t.id}${t.autoAssign === false ? ' · manual' : ''}</span>
         </span>
@@ -1542,7 +1551,10 @@ export function mountBloxStudioView(
       if (Array.isArray(parsed.customGui)) guiEditor.setElements(parsed.customGui);
       if (Array.isArray(parsed.customAnimations)) animEditor.setAnimations(sanitizeAnimations(parsed.customAnimations));
       if (Array.isArray(parsed.teams)) {
-        studio.teams = parsed.teams.slice(0, 16).map((t: any) => ({ ...t }));
+        studio.teams = parsed.teams.slice(0, 16).map((t: any) => {
+          const sw = BRICK_PALETTE[Number(t?.colorIdx)] || BRICK_PALETTE[0];
+          return { ...t, hex: sanitizeHexColor(t?.hex, sw.hex) };
+        });
         renderTeamsList();
       }
       if (typeof parsed.persistentWorld === 'boolean') {
@@ -1713,7 +1725,7 @@ export function mountTShirtMakerView(
       <section class="lg:col-span-7 rbx-panel p-4 space-y-3 self-start">
         <div class="flex items-center justify-between">
           <div>
-            <h1 class="text-lg font-extrabold text-[#16202c]">16×16 T-Shirt Designer</h1>
+            <h1 class="text-lg font-bold text-[#16202c]">16×16 T-Shirt Designer</h1>
             <p class="text-xs text-[#556375]">Paint your own pixel-art chest decal and ${isOffline ? 'save it to your Offline Sandbox wardrobe.' : 'publish it to the Roadblocks Catalog (70% Tix creator share).'}</p>
           </div>
           <button id="tm-clear" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs">Clear</button>

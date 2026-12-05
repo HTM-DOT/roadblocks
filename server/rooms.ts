@@ -12,7 +12,7 @@ import type { DataStoreBackend, DataStorePrimitive, LiveWsServerInfo, WorldState
 import { defaultAvatar, type AvatarConfig } from '../src/engine/avatar';
 import { MAX_PLAYERS } from '../src/engine/physics';
 import { PLACE_BY_ID, type PlaceId } from '../src/platform/places';
-import { ServerGameRoom, enforceOwnedAvatar, resolveOwnedCustomTShirt } from './gameRoom';
+import { ServerGameRoom, enforceOwnedAvatar, resolveOwnedCustomTShirt, type PlayerRoomSessionSummary } from './gameRoom';
 
 interface WsClient {
   id: string;
@@ -27,7 +27,12 @@ interface WsClient {
   lastCreateRoomMs?: number;
   ctrlWindowStart?: number;
   ctrlCount?: number;
+  binWindowStart?: number;
+  binCount?: number;
 }
+
+const MAX_BUS_QUEUE = 512;
+const BIN_MAX_FRAMES_PER_SEC = 120;
 
 interface SharedMember {
   id: string;
@@ -127,6 +132,7 @@ export class WsRoomHub {
   private clients = new Map<string, WsClient>();
   private rooms = new Map<string, SharedRoom>();
   private gameRooms = new Map<string, ServerGameRoom>();
+  private recentEndedSessions = new Map<string, PlayerRoomSessionSummary & { endedAt: number }>();
   private sessionTokens = new Map<string, { serverId: string; slot: number; clientId: string; userId: string | null; username: string; avatar: AvatarConfig; customTShirtPixels: number[] | null; expiresAt: number }>();
   private isolateId = 'iso-' + crypto.randomBytes(4).toString('hex');
 
@@ -192,6 +198,9 @@ export class WsRoomHub {
       for (const [ck, c] of this.rxChunks.entries()) {
         if (now - c.createdAt > 15_000) this.rxChunks.delete(ck);
       }
+      for (const [sk, sess] of this.recentEndedSessions.entries()) {
+        if (now - sess.endedAt > 60_000) this.recentEndedSessions.delete(sk);
+      }
       if (!this.pgPool || !this.pgReady) return;
       const hostedIds = new Set<string>();
       for (const sid of this.gameRooms.keys()) hostedIds.add(sid);
@@ -255,6 +264,7 @@ export class WsRoomHub {
     this.busQueue.length = 0;
     this.rxChunks.clear();
     this.lastRxBinSeq.clear();
+    this.recentEndedSessions.clear();
     for (const gr of this.gameRooms.values()) {
       void gr.dispose();
     }
@@ -317,6 +327,16 @@ export class WsRoomHub {
           void this.drainBusQueue();
           return;
         }
+      }
+    }
+    if (this.busQueue.length >= MAX_BUS_QUEUE) {
+      const dropIdx = this.busQueue.findIndex(
+        (e) => e.coalesceKey !== null || e.msg.kind === 'bin' || e.msg.kind === 'bin_to_room'
+      );
+      if (dropIdx >= 0) {
+        this.busQueue.splice(dropIdx, 1);
+      } else {
+        return;
       }
     }
     this.busQueue.push({ coalesceKey, msg });
@@ -506,6 +526,7 @@ export class WsRoomHub {
         this.publishBus({ kind: 'world_delta', from: this.isolateId, placeId: pid, originRoomId, delta });
       },
       onNotifyUser: (userId, payload) => this.notifyUser(userId, payload),
+      onPlayerSessionEnd: (userId, summary) => this.recordEndedSession(userId, summary),
     });
     this.gameRooms.set(serverId, gameRoom);
     void gameRoom.initPersistence().catch((e) => console.error('[world] initPersistence failed', placeId, e));
@@ -1255,9 +1276,13 @@ export class WsRoomHub {
         | { ok: false; error: string }
       >(serverId, (room) => {
         if (!room) return { action: 'noop', result: { ok: false, error: 'Server is no longer active.' } };
-        if (room.isPrivate && room.creatorUserId) {
-          const isCreator = client.userId !== null && client.userId === room.creatorUserId;
-          const isExistingMember = Boolean(room.members[client.id]) || Object.values(room.members).some((m) => m.userId !== null && m.userId === client.userId);
+        if (room.isPrivate) {
+          const isCreator =
+            (room.creatorUserId !== null && room.creatorUserId !== undefined && client.userId === room.creatorUserId) ||
+            ((room.creatorUserId === null || room.creatorUserId === undefined) && Boolean(room.creatorClientId) && client.id === room.creatorClientId);
+          const isExistingMember =
+            Boolean(room.members[client.id]) ||
+            (client.userId !== null && Object.values(room.members).some((m) => m.userId !== null && m.userId === client.userId));
           if (!isCreator && !isExistingMember) {
             return { action: 'noop', result: { ok: false, error: 'This server is private.' } };
           }
@@ -1451,7 +1476,14 @@ export class WsRoomHub {
 
   private handleBinaryFrame(sender: WsClient, raw: RawData): void {
     if (!sender.roomId) return;
-    sender.lastPingMs = Date.now();
+    const now = Date.now();
+    sender.lastPingMs = now;
+    if (now - (sender.binWindowStart ?? 0) >= 1000) {
+      sender.binWindowStart = now;
+      sender.binCount = 0;
+    }
+    sender.binCount = (sender.binCount ?? 0) + 1;
+    if (sender.binCount > BIN_MAX_FRAMES_PER_SEC) return;
     const room = this.rooms.get(sender.roomId);
     if (!room) return;
     const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
@@ -1646,6 +1678,76 @@ export class WsRoomHub {
       });
     }
     return list;
+  }
+
+  private recordEndedSession(userId: string, summary: PlayerRoomSessionSummary): void {
+    const now = Date.now();
+    const key = `${userId}:${summary.placeId}`;
+    const existing = this.recentEndedSessions.get(key);
+    if (existing && now - existing.endedAt <= 60_000) {
+      existing.kos += summary.kos;
+      existing.wins += summary.wins;
+      existing.rounds += summary.rounds;
+      existing.sentChat = existing.sentChat || summary.sentChat;
+      if (summary.obbyBestSec !== null) {
+        existing.obbyBestSec = existing.obbyBestSec === null
+          ? summary.obbyBestSec
+          : Math.min(existing.obbyBestSec, summary.obbyBestSec);
+      }
+      existing.endedAt = now;
+      return;
+    }
+    if (this.recentEndedSessions.size >= 512) {
+      for (const [k, v] of this.recentEndedSessions.entries()) {
+        if (now - v.endedAt > 60_000) this.recentEndedSessions.delete(k);
+      }
+      while (this.recentEndedSessions.size >= 512) {
+        const oldest = this.recentEndedSessions.keys().next().value;
+        if (oldest === undefined) break;
+        this.recentEndedSessions.delete(oldest);
+      }
+    }
+    this.recentEndedSessions.set(key, { ...summary, endedAt: now });
+  }
+
+  public consumeVerifiedSession(userId: string, placeId: string): PlayerRoomSessionSummary | null {
+    if (!userId || !placeId) return null;
+    const now = Date.now();
+    const key = `${userId}:${placeId}`;
+    const recentRaw = this.recentEndedSessions.get(key);
+    const recent = recentRaw && now - recentRaw.endedAt <= 60_000 ? recentRaw : null;
+    if (recentRaw) this.recentEndedSessions.delete(key);
+
+    for (const gr of this.gameRooms.values()) {
+      if (gr.placeId !== placeId) continue;
+      const active = gr.consumePlayerSessionSummary(userId);
+      if (active) {
+        if (recent) {
+          active.kos += recent.kos;
+          active.wins += recent.wins;
+          active.rounds += recent.rounds;
+          active.sentChat = active.sentChat || recent.sentChat;
+          if (recent.obbyBestSec !== null) {
+            active.obbyBestSec = active.obbyBestSec === null
+              ? recent.obbyBestSec
+              : Math.min(active.obbyBestSec, recent.obbyBestSec);
+          }
+        }
+        return active;
+      }
+    }
+
+    if (recent) {
+      return {
+        placeId: recent.placeId,
+        kos: recent.kos,
+        wins: recent.wins,
+        rounds: recent.rounds,
+        sentChat: recent.sentChat,
+        obbyBestSec: recent.obbyBestSec,
+      };
+    }
+    return null;
   }
 
   public getUserPresence(userId: string): { status: 'offline' | 'online' | 'playing'; placeId?: string; placeTitle?: string; roomId?: string } {

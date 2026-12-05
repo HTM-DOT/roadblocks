@@ -1143,10 +1143,12 @@ body[data-app-mode="offline"] .rbx-modal-header {
   #portal-shell[data-page="studio"] #st-scripts-pane:not(.hidden),
   #portal-shell[data-page="studio"] #st-tools-pane:not(.hidden),
   #portal-shell[data-page="studio"] #st-gui-pane:not(.hidden),
+  #portal-shell[data-page="studio"] #st-anims-pane:not(.hidden),
   #portal-shell[data-page="studio"] #st-sfx-pane:not(.hidden) { display: flex; flex-direction: column; }
   #portal-shell[data-page="studio"] #st-blocks-host,
   #portal-shell[data-page="studio"] #st-tools-host,
   #portal-shell[data-page="studio"] #st-gui-host,
+  #portal-shell[data-page="studio"] #st-anims-host,
   #portal-shell[data-page="studio"] #st-sfx-host { flex: 1; min-height: 0; }
   #portal-shell[data-page="studio"] #st-blocks-host > .rb-blocks-ide { height: 100%; min-height: 0; }
   #portal-shell[data-page="studio"] .rb-blocks-palette { max-height: none; }
@@ -1238,8 +1240,8 @@ body[data-app-mode="offline"] :focus-visible {
 /* --- Seasonal site themes: html[data-theme] set from GET /api/live (admin portal) --- */
 /* Each theme defines a 3-stop chrome gradient (--th-1..3), an edge and a page background. */
 html[data-theme="christmas"] { --th-1: #b3261e; --th-2: #8a1a14; --th-3: #5e0f0b; --th-edge: #3d0906; --th-bg: #ebe3de; }
-html[data-theme="halloween"] { --th-1: #e8761c; --th-2: #bf560c; --th-3: #8c3d06; --th-edge: #4a1f02; --th-bg: #e4ddd4; }
-html[data-theme="easter"]    { --th-1: #ec74ad; --th-2: #cf4f8e; --th-3: #a8376f; --th-edge: #6e1f47; --th-bg: #f4e9ef; }
+html[data-theme="halloween"] { --th-1: #9a3800; --th-2: #7c2b00; --th-3: #5a1e00; --th-edge: #381200; --th-bg: #e4ddd4; }
+html[data-theme="easter"]    { --th-1: #9e2260; --th-2: #7e194b; --th-3: #5e1137; --th-edge: #3d0923; --th-bg: #f4e9ef; }
 html[data-theme="newyear"]   { --th-1: #22357a; --th-2: #162563; --th-3: #0c1846; --th-edge: #050b24; --th-bg: #dde1ec; }
 
 /* Site: re-point the shared tokens, then the chrome that hardcodes the cobalt gradient. */

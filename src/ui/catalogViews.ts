@@ -377,7 +377,7 @@ export function renderCatalogBrowseView(
     <div class="space-y-4">
       <div class="rbx-panel p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div>
-          <h1 class="text-xl font-extrabold text-[#16202c]">Roadblocks Catalog ${isOffline ? '<span class="text-xs font-bold px-2 py-0.5 rounded bg-[#fef3c7] text-[#92400e] border border-[#f59e0b] ml-1">Local</span>' : ''}</h1>
+          <h1 class="text-xl font-bold text-[#16202c]">Roadblocks Catalog ${isOffline ? '<span class="text-xs font-bold px-2 py-0.5 rounded bg-[#fef3c7] text-[#92400e] border border-[#f59e0b] ml-1">Local</span>' : ''}</h1>
           <p class="text-xs text-[#556375]">Single-currency economy · Limited &amp; Limited-U collectibles · Hats/T-Shirts/Bundles by <strong>Klautthe</strong> · Faces by <strong>Jemni</strong>.</p>
         </div>
         <div class="flex flex-wrap lg:flex-nowrap items-center gap-1.5 shrink-0">
@@ -630,7 +630,7 @@ export function mountCatalogItemDetailView(
                 <span class="px-2 py-0.5 rounded-xs text-rb-sm font-bold uppercase bg-[#e2e8f0] text-[#334155]">${esc(item.kind.replace('-', ' '))}</span>
                 ${statusPillHtml}
               </div>
-              <h1 class="text-2xl font-extrabold text-[#16202c] mt-1">${esc(item.name)}</h1>
+              <h1 class="text-2xl font-bold text-[#16202c] mt-1">${esc(item.name)}</h1>
               <div class="text-xs text-[#556375] mt-0.5 flex items-center gap-1.5 flex-wrap">
                 <span>By <button id="cid-creator" type="button" class="text-[#196ec7] font-bold hover:underline cursor-pointer">${esc(item.creator)}</button></span>
                 ${item.isOfficialCreator ? '<span class="rb-official-pill">OFFICIAL</span>' : ''}
@@ -662,7 +662,7 @@ export function mountCatalogItemDetailView(
           ${isLimitedActive && !isOffline ? `
             <div class="pt-3 border-t border-[#d0d7e0] space-y-3">
               <div class="flex items-center justify-between">
-                <h2 class="text-sm font-extrabold text-[#16202c]">Resellers (${itemListings.length})</h2>
+                <h2 class="text-sm font-bold text-[#16202c]">Resellers (${itemListings.length})</h2>
                 <span class="text-[11px] text-[#556375]">30% marketplace fee · R$ only</span>
               </div>
               ${itemListings.length === 0
@@ -690,7 +690,7 @@ export function mountCatalogItemDetailView(
 
               ${myInstances.length > 0 ? `
                 <div class="space-y-2 pt-2 border-t border-[#e2e8f0]">
-                  <h3 class="text-xs font-extrabold uppercase text-[#334155]">My Copies (${myInstances.length})</h3>
+                  <h3 class="text-xs font-bold uppercase text-[#334155]">My Copies (${myInstances.length})</h3>
                   <div class="space-y-2">
                     ${myInstances.map((inst) => {
                       const curVal = inst.resalePriceBux ?? Math.max(MIN_RESALE_PRICE_BUX, item.rapBux ?? item.price);
@@ -718,7 +718,7 @@ export function mountCatalogItemDetailView(
 
           ${!isOffline ? `
             <div class="pt-3 border-t border-[#d0d7e0] space-y-2.5">
-              <h2 class="text-sm font-extrabold text-[#16202c]">Item Comments</h2>
+              <h2 class="text-sm font-bold text-[#16202c]">Item Comments</h2>
               <form id="cid-comment-form" class="flex gap-2">
                 <input id="cid-comment-in" type="text" maxlength="200" placeholder="Leave a comment about this item..."
                   class="flex-1 rb-input px-2.5 py-1.5 text-xs" />

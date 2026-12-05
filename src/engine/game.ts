@@ -527,6 +527,46 @@ export class BloxGameEngine {
           this.scriptRuntime.triggerServerEvent(senderSlot, name, payload);
         }
       },
+      onClickBrick: (slot, brickIdx) => {
+        if (
+          this.net.role !== 'host' ||
+          slot < 0 ||
+          slot >= MAX_PLAYERS ||
+          this.world.pAlive[slot] !== 1 ||
+          brickIdx < 0 ||
+          brickIdx >= this.world.brickCount ||
+          this.world.bActive[brickIdx] !== 1 ||
+          (this.world.bFlags[brickIdx] & BF_CLICKABLE) === 0
+        ) {
+          return;
+        }
+        const px = this.world.pPosX[slot];
+        const py = this.world.pPosY[slot] + 2.5;
+        const pz = this.world.pPosZ[slot];
+        const whx = this.world.brickWorldHalfX(brickIdx);
+        const hy = this.world.bHalfY[brickIdx];
+        const whz = this.world.brickWorldHalfZ(brickIdx);
+        const cx = Math.max(this.world.bPosX[brickIdx] - whx, Math.min(this.world.bPosX[brickIdx] + whx, px));
+        const cy = Math.max(this.world.bPosY[brickIdx] - hy, Math.min(this.world.bPosY[brickIdx] + hy, py));
+        const cz = Math.max(this.world.bPosZ[brickIdx] - whz, Math.min(this.world.bPosZ[brickIdx] + whz, pz));
+        const maxD = Math.max(4, this.world.bClickDist[brickIdx] || 32) + 4;
+        const dx = cx - px;
+        const dy = cy - py;
+        const dz = cz - pz;
+        if (dx * dx + dy * dy + dz * dz > maxD * maxD) return;
+        this.scriptRuntime.triggerBrickClicked(this.world, slot, brickIdx);
+        this.simCallbacks.onSfx?.(
+          SFX_INTERACT,
+          this.world.bPosX[brickIdx],
+          this.world.bPosY[brickIdx],
+          this.world.bPosZ[brickIdx]
+        );
+      },
+      onGuiClick: (slot, name, itemId) => {
+        if (this.net.role !== 'host' || slot < 0 || slot >= MAX_PLAYERS) return;
+        if (!this.gui.isClickable(slot, name)) return;
+        this.scriptRuntime.triggerGuiClick(slot, name, itemId);
+      },
       onScriptFx: (fxKind, a, b, c, d, text) => {
         if (fxKind === 1) {
           this.simCallbacks.onSfx?.(Math.round(a), b, c, d);

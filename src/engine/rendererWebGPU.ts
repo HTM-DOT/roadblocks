@@ -1615,6 +1615,7 @@ export class WebGPURenderer implements IRenderer {
   private lastShadowLvp = new Float32Array(16);
   private lastShadowBrickVer = -1;
   private lastShadowWedgeVer = -1;
+  private lastShadowSphereVer = -1;
   private shadowValid = false;
   private lastShadowDynCount = -1;
   private lastShadowCsm = false;
@@ -2164,6 +2165,50 @@ export class WebGPURenderer implements IRenderer {
     this.liveDecalVer = ver;
   }
 
+  private drawGpuShadowCasters(sp: GPURenderPassEncoderExt, batches: RenderBatches): number {
+    let draws = 0;
+    const shadowBrickCount = batches.brickOpaqueCount - batches.staticBrickShadowStart;
+    if (shadowBrickCount > 0) {
+      sp.setBindGroup(0, this.shadowBG_Brick);
+      sp.setVertexBuffer(0, this.meshBrick.vb);
+      sp.setIndexBuffer(this.meshBrick.ib, 'uint16');
+      sp.drawIndexed(this.meshBrick.indexCount, shadowBrickCount, 0, 0, batches.staticBrickShadowStart);
+      draws++;
+    }
+    const shadowWedgeCount = batches.wedgeOpaqueCount - batches.staticWedgeShadowStart;
+    if (shadowWedgeCount > 0) {
+      sp.setBindGroup(0, this.shadowBG_Wedge);
+      sp.setVertexBuffer(0, this.meshWedge.vb);
+      sp.setIndexBuffer(this.meshWedge.ib, 'uint16');
+      sp.drawIndexed(this.meshWedge.indexCount, shadowWedgeCount, 0, 0, batches.staticWedgeShadowStart);
+      draws++;
+    }
+    if (batches.headCount > 0) {
+      sp.setBindGroup(0, this.shadowBG_Head);
+      sp.setVertexBuffer(0, this.meshHead.vb);
+      sp.setIndexBuffer(this.meshHead.ib, 'uint16');
+      sp.drawIndexed(this.meshHead.indexCount, batches.headCount);
+      draws++;
+    }
+    if (batches.sphereCount > 0) {
+      sp.setBindGroup(0, this.shadowBG_Sphere);
+      sp.setVertexBuffer(0, this.meshSphere.vb);
+      sp.setIndexBuffer(this.meshSphere.ib, 'uint16');
+      sp.drawIndexed(this.meshSphere.indexCount, batches.sphereCount);
+      draws++;
+    }
+    for (let k = 0; k < this.meshProps.length; k++) {
+      const n = batches.propCount[k];
+      if (n <= 0) continue;
+      sp.setBindGroup(0, this.shadowBG_Props[k]);
+      sp.setVertexBuffer(0, this.meshProps[k].vb);
+      sp.setIndexBuffer(this.meshProps[k].ib, 'uint16');
+      sp.drawIndexed(this.meshProps[k].indexCount, n);
+      draws++;
+    }
+    return draws;
+  }
+
   public render(
     viewProj: Float32Array,
     invViewProj: Float32Array,
@@ -2361,7 +2406,8 @@ export class WebGPURenderer implements IRenderer {
     let draws = 0;
 
     // 1. Directional Sun Shadow Pass (with static dirty skip when scene/sun is idle)
-    let currDynCount = batches.headCount + batches.sphereCount +
+    let currDynCount = batches.headCount +
+      Math.max(0, batches.sphereCount - batches.spheresStaticCount) +
       (batches.brickOpaqueCount - batches.staticBrickOpaqueCount) +
       (batches.wedgeOpaqueCount - batches.staticWedgeOpaqueCount);
     for (let k = 0; k < this.meshProps.length; k++) {
@@ -2371,7 +2417,8 @@ export class WebGPURenderer implements IRenderer {
     let shadowDirty = !this.shadowValid || !sameBatches || csmNow !== this.lastShadowCsm ||
       currDynCount > 0 || currDynCount !== this.lastShadowDynCount ||
       batches.staticBrickOpaqueVersion !== this.lastShadowBrickVer ||
-      batches.staticWedgeOpaqueVersion !== this.lastShadowWedgeVer;
+      batches.staticWedgeOpaqueVersion !== this.lastShadowWedgeVer ||
+      batches.spheresStaticVersion !== this.lastShadowSphereVer;
     if (!shadowDirty) {
       for (let i = 0; i < 16; i++) {
         if (Math.abs(lightViewProj[i] - this.lastShadowLvp[i]) > 1e-5) { shadowDirty = true; break; }
@@ -2384,61 +2431,21 @@ export class WebGPURenderer implements IRenderer {
       this.lastShadowCsm = csmNow;
       this.lastShadowBrickVer = batches.staticBrickOpaqueVersion;
       this.lastShadowWedgeVer = batches.staticWedgeOpaqueVersion;
+      this.lastShadowSphereVer = batches.spheresStaticVersion;
       this.lastShadowDynCount = currDynCount;
       this.shadowValid = true;
     const sp = enc.beginRenderPass(this.shadowPassDesc) as GPURenderPassEncoderExt;
-    const drawGpuShadowCasters = () => {
-      const shadowBrickCount = batches.brickOpaqueCount - batches.staticBrickShadowStart;
-      if (shadowBrickCount > 0) {
-        sp.setBindGroup(0, this.shadowBG_Brick);
-        sp.setVertexBuffer(0, this.meshBrick.vb);
-        sp.setIndexBuffer(this.meshBrick.ib, 'uint16');
-        sp.drawIndexed(this.meshBrick.indexCount, shadowBrickCount, 0, 0, batches.staticBrickShadowStart);
-        draws++;
-      }
-      const shadowWedgeCount = batches.wedgeOpaqueCount - batches.staticWedgeShadowStart;
-      if (shadowWedgeCount > 0) {
-        sp.setBindGroup(0, this.shadowBG_Wedge);
-        sp.setVertexBuffer(0, this.meshWedge.vb);
-        sp.setIndexBuffer(this.meshWedge.ib, 'uint16');
-        sp.drawIndexed(this.meshWedge.indexCount, shadowWedgeCount, 0, 0, batches.staticWedgeShadowStart);
-        draws++;
-      }
-      if (batches.headCount > 0) {
-        sp.setBindGroup(0, this.shadowBG_Head);
-        sp.setVertexBuffer(0, this.meshHead.vb);
-        sp.setIndexBuffer(this.meshHead.ib, 'uint16');
-        sp.drawIndexed(this.meshHead.indexCount, batches.headCount);
-        draws++;
-      }
-      if (batches.sphereCount > 0) {
-        sp.setBindGroup(0, this.shadowBG_Sphere);
-        sp.setVertexBuffer(0, this.meshSphere.vb);
-        sp.setIndexBuffer(this.meshSphere.ib, 'uint16');
-        sp.drawIndexed(this.meshSphere.indexCount, batches.sphereCount);
-        draws++;
-      }
-      for (let k = 0; k < this.meshProps.length; k++) {
-        const n = batches.propCount[k];
-        if (n <= 0) continue;
-        sp.setBindGroup(0, this.shadowBG_Props[k]);
-        sp.setVertexBuffer(0, this.meshProps[k].vb);
-        sp.setIndexBuffer(this.meshProps[k].ib, 'uint16');
-        sp.drawIndexed(this.meshProps[k].indexCount, n);
-        draws++;
-      }
-    };
     if (lightViewProjFar) {
       const half = this.shadowRes >> 1;
       sp.setViewport(0, 0, half, half, 0, 1);
       sp.setPipeline(this.shadowPipe);
-      drawGpuShadowCasters();
+      draws += this.drawGpuShadowCasters(sp, batches);
       sp.setViewport(half, 0, half, half, 0, 1);
       sp.setPipeline(this.shadowPipeFar);
-      drawGpuShadowCasters();
+      draws += this.drawGpuShadowCasters(sp, batches);
     } else {
       sp.setPipeline(this.shadowPipe);
-      drawGpuShadowCasters();
+      draws += this.drawGpuShadowCasters(sp, batches);
     }
     sp.end();
     }

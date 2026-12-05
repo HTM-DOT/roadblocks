@@ -75,7 +75,7 @@ export async function renderTradesPageView(
   if (!platformApi.isOnline() || !platformApi.currentUser) {
     container.innerHTML = `
       <div class="rbx-panel p-8 text-center space-y-2">
-        <h1 class="text-lg font-extrabold text-[#16202c]">Limited Trades</h1>
+        <h1 class="text-lg font-bold text-[#16202c]">Limited Trades</h1>
         <p class="text-xs text-[#556375]">Sign in to Roadblocks Online to trade Limited &amp; Limited-U items with other players.</p>
       </div>
     `;
@@ -121,7 +121,7 @@ export async function renderTradesPageView(
       <div class="space-y-4">
         <div class="rbx-panel p-4 flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h1 class="text-xl font-extrabold text-[#16202c]">Limited Trades</h1>
+            <h1 class="text-xl font-bold text-[#16202c]">Limited Trades</h1>
             <p class="text-xs text-[#556375]">Swap up to ${MAX_TRADE_ITEMS_PER_SIDE} Limited items per side + optional R$ sweetener (30% fee on R$). Visit any player's profile to start a new trade.</p>
           </div>
         </div>
@@ -294,7 +294,7 @@ export async function openTradeComposerModal(
       <div class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4" id="trc-backdrop" role="dialog" aria-modal="true" aria-label="Trade with ${esc(targetUsername)}">
         <div class="rbx-panel w-full max-w-3xl max-h-[90vh] overflow-hidden flex flex-col">
           <div class="rbx-modal-header px-4 py-2.5 flex items-center justify-between shrink-0">
-            <h2 class="text-sm font-extrabold">Trade with ${esc(targetUsername)}</h2>
+            <h2 class="text-sm font-bold">Trade with ${esc(targetUsername)}</h2>
             <button id="trc-close" type="button" class="text-xs font-bold text-blue-100 hover:text-white cursor-pointer">Close</button>
           </div>
           <div class="p-5 space-y-4 overflow-y-auto">

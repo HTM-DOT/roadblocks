@@ -83,6 +83,15 @@ const MAX_THREADS_PER_SCRIPT = 24;
 const MAX_BROADCASTS_PER_SCRIPT_TICK = 16;
 const MAX_EVAL_DEPTH = 32;
 const MAX_REMOTE_EVENTS_PER_TICK = 16;
+const MAX_SCRIPT_STR_LEN = 1024;
+const MAX_GLOBAL_VARS = 256;
+const MAX_PLAYER_VARS = 128;
+
+function clampScriptValue(v: number | string | boolean): number | string {
+  if (typeof v === 'boolean') return v ? 1 : 0;
+  if (typeof v === 'string') return v.length > MAX_SCRIPT_STR_LEN ? v.slice(0, MAX_SCRIPT_STR_LEN) : v;
+  return v;
+}
 
 interface ExecFrame {
   nodes: BlockNode[];
@@ -357,6 +366,12 @@ export class BlockScriptRuntime {
     this.throttledLoopCount = 0;
     this.dsWarned = false;
     this.debugLogs.length = 0;
+  }
+
+  public clearPlayerVars(slot: number): void {
+    if (slot >= 0 && slot < this.playerVars.length) {
+      this.playerVars[slot].clear();
+    }
   }
 
   public reset(): void {
@@ -1074,7 +1089,10 @@ export class BlockScriptRuntime {
         return node.fields.fn === 'or' ? (a || b) : (a && b);
       }
       case 'op_not': return !this.evalBool(node, 'a', world, th, nextDepth);
-      case 'op_join': return this.evalStr(node, 'a', world, th, nextDepth) + this.evalStr(node, 'b', world, th, nextDepth);
+      case 'op_join': {
+        const joined = this.evalStr(node, 'a', world, th, nextDepth) + this.evalStr(node, 'b', world, th, nextDepth);
+        return joined.length > MAX_SCRIPT_STR_LEN ? joined.slice(0, MAX_SCRIPT_STR_LEN) : joined;
+      }
       case 'op_round': {
         const a = this.evalNum(node, 'a', world, th, nextDepth);
         const fn = String(node.fields.fn || 'round');
@@ -1780,15 +1798,17 @@ export class BlockScriptRuntime {
 
       // Variables
       case 'var_set': {
-        const k = String(node.fields.name || 'x');
+        const k = String(node.fields.name || 'x').slice(0, 64);
+        if (!this.globals.has(k) && this.globals.size >= MAX_GLOBAL_VARS) return;
         const v = this.evalValue(node, 'val', world, th);
-        const stored = typeof v === 'boolean' ? (v ? 1 : 0) : v;
+        const stored = clampScriptValue(v);
         this.globals.set(k, stored);
         this.hooks.onGlobalVarChange?.(k, stored);
         return;
       }
       case 'var_change': {
-        const k = String(node.fields.name || 'x');
+        const k = String(node.fields.name || 'x').slice(0, 64);
+        if (!this.globals.has(k) && this.globals.size >= MAX_GLOBAL_VARS) return;
         const cur = Number(this.globals.get(k) ?? 0) || 0;
         const next = cur + this.evalNum(node, 'by', world, th);
         this.globals.set(k, next);
@@ -1796,9 +1816,12 @@ export class BlockScriptRuntime {
         return;
       }
       case 'pvar_set': {
-        const k = String(node.fields.name || 'x');
+        const k = String(node.fields.name || 'x').slice(0, 64);
+        const map = this.playerVars[s];
+        if (!map) return;
+        if (!map.has(k) && map.size >= MAX_PLAYER_VARS) return;
         const v = this.evalValue(node, 'val', world, th);
-        this.playerVars[s].set(k, typeof v === 'boolean' ? (v ? 1 : 0) : v);
+        map.set(k, clampScriptValue(v));
         return;
       }
 

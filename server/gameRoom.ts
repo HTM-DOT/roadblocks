@@ -181,10 +181,20 @@ interface PlayerDataSlot {
   persistable: boolean;
 }
 
+export interface PlayerRoomSessionSummary {
+  placeId: string;
+  kos: number;
+  wins: number;
+  rounds: number;
+  sentChat: boolean;
+  obbyBestSec: number | null;
+}
+
 export interface ServerGameRoomOptions {
   datastore?: DataStoreBackend;
   onWorldDelta?: (placeId: string, roomId: string, delta: WorldStateDelta) => void;
   onNotifyUser?: (userId: string, payload: unknown) => void;
+  onPlayerSessionEnd?: (userId: string, summary: PlayerRoomSessionSummary) => void;
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -225,6 +235,7 @@ interface RoomPlayerState {
   inputWindowStart: number;
   inputCount: number;
   lastChatMs: number;
+  lastJoinResendMs: number;
   remoteWindowStart: number;
   remoteCount: number;
   pingWindowStart: number;
@@ -240,6 +251,12 @@ interface RoomPlayerState {
   jitterSkipWindowStart: number;
   jitterSkipCount: number;
   rttMs: number;
+  reportedKos: number;
+  reportedWins: number;
+  sessionRounds: number;
+  sessionSentChat: boolean;
+  sessionObbyBestSec: number | null;
+  obbyRunStartMs: number;
 }
 
 const REJOIN_GRACE_MS = 60_000;
@@ -347,6 +364,7 @@ export class ServerGameRoom {
   private readonly datastore: DataStoreBackend | undefined;
   private readonly onWorldDelta: ServerGameRoomOptions['onWorldDelta'];
   private readonly onNotifyUser: ServerGameRoomOptions['onNotifyUser'];
+  private readonly onPlayerSessionEnd: ServerGameRoomOptions['onPlayerSessionEnd'];
   private readonly persistentWorld: boolean;
   private readonly playerData = new Map<number, PlayerDataSlot>(); // slot -> cache
   private readonly guestDsWarned = new Set<number>();
@@ -398,6 +416,7 @@ export class ServerGameRoom {
     this.datastore = options.datastore;
     this.onWorldDelta = options.onWorldDelta;
     this.onNotifyUser = options.onNotifyUser;
+    this.onPlayerSessionEnd = options.onPlayerSessionEnd;
     this.persistentWorld = Boolean(this.repo.state.places[placeId]?.persistentWorld);
     this.world = new WorldState();
     this.world.botCount = 0;
@@ -632,25 +651,41 @@ export class ServerGameRoom {
         if (!cid) return;
         const p = this.players.get(cid);
         if (!p || !p.userId) return;
-        const user = this.repo.state.users[p.userId];
-        if (!user || user.isOfficial) return;
-        if (user.badges[def.id]) return;
-        user.badges[def.id] = true;
-        user.tix += def.rewardTix;
-        user.roadbux += def.rewardBux;
-        const n = this.repo.addNotification(
-          user.id,
-          'badge',
-          `Badge Unlocked: ${def.name} (+${def.rewardTix} Tix, +${def.rewardBux} R$)`
-        );
-        this.repo.scheduleSave();
-        if (this.onNotifyUser) {
-          this.onNotifyUser(user.id, n);
-        } else {
-          this.transport.sendBinaryToClient(
-            cid,
-            Buffer.from(encodeScriptHudPacket(2, `Badge Unlocked: ${def.name} (+${def.rewardTix} Tix, +${def.rewardBux} R$)`))
+        const userId = p.userId;
+        const applyBadge = (): boolean => {
+          const user = this.repo.state.users[userId];
+          if (!user || user.isOfficial) return false;
+          if (user.badges[def.id]) return false;
+          user.badges[def.id] = true;
+          user.tix += def.rewardTix;
+          user.roadbux += def.rewardBux;
+          const n = this.repo.addNotification(
+            user.id,
+            'badge',
+            `Badge Unlocked: ${def.name} (+${def.rewardTix} Tix, +${def.rewardBux} R$)`
           );
+          if (this.onNotifyUser) {
+            this.onNotifyUser(user.id, n);
+          } else {
+            this.transport.sendBinaryToClient(
+              cid,
+              Buffer.from(encodeScriptHudPacket(2, `Badge Unlocked: ${def.name} (+${def.rewardTix} Tix, +${def.rewardBux} R$)`))
+            );
+          }
+          return true;
+        };
+        if (this.repo.storageKind === 'postgres') {
+          void this.repo.withEconomyLock(() => {
+            applyBadge();
+          }).catch((err) => {
+            console.error('[GameRoom] onAwardBadge economy lock failed:', err);
+          });
+        } else if (applyBadge()) {
+          void this.repo.withEconomyLock(() => {
+            // Serialized flush under economy lock
+          }).catch((err) => {
+            console.error('[GameRoom] onAwardBadge economy lock failed:', err);
+          });
         }
       },
     });
@@ -677,6 +712,16 @@ export class ServerGameRoom {
         this.transport.broadcastBinaryToRoom(Buffer.from(encodeChatPacket(killer, `${kn} bloxxed ${vn}!`)));
       },
       onRoundEnd: (winnerName, mode) => {
+        const now = Date.now();
+        for (const p of this.players.values()) {
+          p.sessionRounds++;
+          if (this.placeId === 'obby' && this.world.winnerSlot === p.slot) {
+            const sec = Math.max(8, (now - p.obbyRunStartMs) / 1000);
+            if (p.sessionObbyBestSec === null || sec < p.sessionObbyBestSec) {
+              p.sessionObbyBestSec = sec;
+            }
+          }
+        }
         this.transport.broadcastBinaryToRoom(
           Buffer.from(
             encodeRoundPacket(
@@ -778,7 +823,10 @@ export class ServerGameRoom {
     this.world.physicsBackend = null;
     this.loadPlaceWorld(nextRoundId);
     this.world.roundId = nextRoundId;
+    const roundResetMs = Date.now();
     for (const p of this.players.values()) {
+      p.sessionRounds++;
+      p.obbyRunStartMs = roundResetMs;
       this.world.pConnected[p.slot] = 1;
       this.world.pEliminated[p.slot] = 0;
       this.world.pRoundKos[p.slot] = 0;
@@ -825,6 +873,8 @@ export class ServerGameRoom {
     this.world.pSeatedBrick[slot] = -1;
     this.world.pHasCustomTShirt[slot] = 0;
     this.world.pToolSlot[slot] = 0;
+    this.world.resetPlayerSlotDefaults(slot);
+    this.scriptRuntime.clearPlayerVars(slot);
   }
 
   private enforceOwnedAvatar(userId: string | null, raw: AvatarConfig): AvatarConfig {
@@ -954,6 +1004,7 @@ export class ServerGameRoom {
       inputWindowStart: now,
       inputCount: 0,
       lastChatMs: 0,
+      lastJoinResendMs: 0,
       remoteWindowStart: now,
       remoteCount: 0,
       pingWindowStart: now,
@@ -969,6 +1020,12 @@ export class ServerGameRoom {
       jitterSkipWindowStart: now,
       jitterSkipCount: 0,
       rttMs: 0,
+      reportedKos: restoredState ? restoredState.kos : 0,
+      reportedWins: restoredState ? restoredState.wins : 0,
+      sessionRounds: 0,
+      sessionSentChat: false,
+      sessionObbyBestSec: null,
+      obbyRunStartMs: now,
     });
     this.slotToClient.set(slot, clientId);
 
@@ -1505,10 +1562,47 @@ export class ServerGameRoom {
     }
   }
 
+  private extractSessionSummary(p: RoomPlayerState): PlayerRoomSessionSummary {
+    const s = p.slot;
+    const curKos = this.world.pKos[s] || 0;
+    const curWins = this.world.pWins[s] || 0;
+    const kos = Math.max(0, curKos - p.reportedKos);
+    const wins = Math.max(0, curWins - p.reportedWins);
+    p.reportedKos = curKos;
+    p.reportedWins = curWins;
+    const rounds = p.sessionRounds;
+    const sentChat = p.sessionSentChat;
+    const obbyBestSec = p.sessionObbyBestSec;
+    p.sessionRounds = 0;
+    p.sessionSentChat = false;
+    p.sessionObbyBestSec = null;
+    return {
+      placeId: this.placeId,
+      kos,
+      wins,
+      rounds,
+      sentChat,
+      obbyBestSec,
+    };
+  }
+
+  public consumePlayerSessionSummary(userId: string): PlayerRoomSessionSummary | null {
+    if (!userId) return null;
+    for (const p of this.players.values()) {
+      if (p.userId === userId) {
+        return this.extractSessionSummary(p);
+      }
+    }
+    return null;
+  }
+
   public removePlayer(clientId: string): void {
     this.pendingJoins.delete(clientId);
     const p = this.players.get(clientId);
     if (!p) return;
+    if (p.userId && this.onPlayerSessionEnd) {
+      this.onPlayerSessionEnd(p.userId, this.extractSessionSummary(p));
+    }
     this.players.delete(clientId);
     if (this.slotToClient.get(p.slot) === clientId) {
       this.slotToClient.delete(p.slot);
@@ -1647,8 +1741,9 @@ export class ServerGameRoom {
     const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
 
     if (kind === PKT_JOIN) {
-      // Re-send welcome on join retry / reconnect (only if client hasn't simulated inputs yet)
-      if (p.lastSeq === 0) {
+      // Re-send welcome on join retry / reconnect (only if client hasn't simulated inputs yet, max 1/sec)
+      if (p.lastSeq === 0 && now - p.lastJoinResendMs >= 1000) {
+        p.lastJoinResendMs = now;
         this.sendWelcomeToClient(clientId, s);
         this.sendGuiSnapshot(clientId, s);
       }
@@ -1663,6 +1758,7 @@ export class ServerGameRoom {
       if (3 + len > buf.byteLength) return;
       const txt = TEXT_DEC.decode(buf.subarray(3, 3 + len)).replace(/[\r\n\t\x00-\x1f]/g, ' ').trim().slice(0, 120);
       if (!txt) return;
+      p.sessionSentChat = true;
       this.world.pSpeech[s] = txt;
       this.world.pSpeechTimer[s] = 5.0;
       this.scriptRuntime.triggerChat(s, txt);
@@ -1713,6 +1809,7 @@ export class ServerGameRoom {
     }
 
     if (kind === PKT_CLICK_BRICK && buf.byteLength >= 3) {
+      if (!this.world.pAlive[s]) return;
       if (now - p.remoteWindowStart >= 1000) {
         p.remoteWindowStart = now;
         p.remoteCount = 0;
@@ -1866,19 +1963,17 @@ export class ServerGameRoom {
           p.jitterSkipCount++;
           this.world.pSkipStep[s] = 1;
         } else {
-          // Airborne/consecutive empty ticks or idle: ALWAYS step gravity & hazards normally.
-          // On the first airborne jitter tick (<100ms since last input), preserve horizontal air momentum
-          // and track airborneEmptySteps so the delayed packet doesn't double-step gravity.
-          const firstAirJitter = p.lastSeq > 0 && this.world.pGrounded[s] === 0 && p.consecutiveEmptyTicks === 0 && now - p.lastInputMs < 100;
+          // Late input: pause this player's physics for up to 2 consecutive empty ticks, so each input maps to one
+          // physics step (what the client's replay predicts). Longer gaps step normally so the player still falls.
+          // shortcut: gaps over 2 ticks step gravity without input, which the client replay cannot predict; upgrade = input-timed sim.
+          const pause = p.consecutiveEmptyTicks < 2;
           p.consecutiveEmptyTicks++;
-          if (firstAirJitter) {
-            p.airborneEmptySteps = Math.min(2, p.airborneEmptySteps + 1);
-          } else {
+          this.world.inButtons[s] = 0;
+          if (!pause) {
             this.world.inMoveX[s] = 0;
             this.world.inMoveZ[s] = 0;
           }
-          this.world.inButtons[s] = 0;
-          this.world.pSkipStep[s] = 0;
+          this.world.pSkipStep[s] = pause ? 1 : 0;
           p.stepCredit = Math.max(0, p.stepCredit - 1);
         }
       }
@@ -1937,7 +2032,11 @@ export class ServerGameRoom {
       }
     }
 
-    this.scriptRuntime.tick(this.world, FIXED_DT, this.simCallbacks);
+    try {
+      this.scriptRuntime.tick(this.world, FIXED_DT, this.simCallbacks);
+    } catch (err) {
+      console.error(`[GameRoom:${this.serverId}] scriptRuntime.tick error:`, err);
+    }
     if (this.pendingTagOps.length > 0) {
       const chunks = encodeTagOpsPackets(this.pendingTagOps);
       this.pendingTagOps.length = 0;
@@ -1950,6 +2049,10 @@ export class ServerGameRoom {
     if (!this.world.standalonePlace) {
       const next = stepRoundLogic(this.world, FIXED_DT, this.simCallbacks);
       if (next >= 0) {
+        const nextRoundMs = Date.now();
+        for (const p of this.players.values()) {
+          p.obbyRunStartMs = nextRoundMs;
+        }
         loadMap(this.world, next);
         this.transport.broadcastBinaryToRoom(
           Buffer.from(

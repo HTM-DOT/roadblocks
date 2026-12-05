@@ -225,7 +225,7 @@ test('Real Multiplayer E2E (Single-Isolate, 3 WebSocket Clients): zero duplicate
     const c1 = await createWsGameClient(url, 'Alice');
     clients.push(c1);
     const r1 = await c1.reqRoom('create_room', {
-      placeId: 'doomspire', placeTitle: 'Doomspire', serverName: 'MP3', maxPlayers: 8, isPrivate: true,
+      placeId: 'doomspire', placeTitle: 'Doomspire', serverName: 'MP3', maxPlayers: 8, isPrivate: false,
     });
     c1.attach(r1);
 
@@ -332,7 +332,7 @@ test('Real Multiplayer E2E (Multi-Isolate, P1 on Isolate A + P2 on Isolate B): p
     const c1 = await createWsGameClient(`ws://127.0.0.1:${portA}/ws`, 'IsoP1');
     clients.push(c1);
     const r1 = await c1.reqRoom('create_room', {
-      placeId: 'doomspire', placeTitle: 'Doomspire', serverName: 'IsoTest', maxPlayers: 8, isPrivate: true,
+      placeId: 'doomspire', placeTitle: 'Doomspire', serverName: 'IsoTest', maxPlayers: 8, isPrivate: false,
     });
     c1.attach(r1);
 
@@ -596,7 +596,7 @@ test('High-FPS 3,240-brick 9-frame Jumbotron animation (Cutie Mew Mew benchmark)
     clients.push(c1);
     const { loadCustomPlace } = await import('../src/engine/maps');
     loadCustomPlace(c1.world, bricks, [], -28);
-    const r1 = await c1.reqRoom('create_room', { placeId: place.id, placeTitle: place.title, serverName: 'Stage', maxPlayers: 8, isPrivate: true });
+    const r1 = await c1.reqRoom('create_room', { placeId: place.id, placeTitle: place.title, serverName: 'Stage', maxPlayers: 8, isPrivate: false });
     c1.attach(r1);
 
     let lastFullFrame = -1;
@@ -663,7 +663,7 @@ test('Real Multiplayer E2E (SFX Self-Echo Exclusion & Remote Walk Animation): P1
     clients.push(c1, c2);
 
     const r1 = await c1.reqRoom('create_room', {
-      placeId: 'doomspire', placeTitle: 'Doomspire', serverName: 'SfxAnimTest', maxPlayers: 8, isPrivate: true,
+      placeId: 'doomspire', placeTitle: 'Doomspire', serverName: 'SfxAnimTest', maxPlayers: 8, isPrivate: false,
     });
     c1.attach(r1);
     const r2 = await c2.reqRoom('join_room', { serverId: r1.serverId });

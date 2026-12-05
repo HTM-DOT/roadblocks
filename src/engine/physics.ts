@@ -919,6 +919,7 @@ export class WorldState {
     this.hazardFluidActive = false;
     this.customHudLabel = '';
     this.customHudValue = '';
+    this.pMaxHp.fill(100);
     this.pWalkSpeed.fill(MOVE_SPEED);
     this.pJumpPower.fill(JUMP_VEL);
     this.pCustomScore.fill(0);
@@ -2192,6 +2193,14 @@ export class WorldState {
     const jmp = active && this.disasterEvent === EVENT_TURBO_SPEED ? 31.0 : JUMP_VEL;
     this.pWalkSpeed.fill(spd);
     this.pJumpPower.fill(jmp);
+  }
+
+  public resetPlayerSlotDefaults(slot: number): void {
+    if (slot < 0 || slot >= MAX_PLAYERS) return;
+    this.pCustomScore[slot] = 0;
+    this.pMaxHp[slot] = 100;
+    this.pWalkSpeed[slot] = MOVE_SPEED;
+    this.pJumpPower[slot] = JUMP_VEL;
   }
 
   public spawnPlayerAtLobby(slot: number, cb?: SimCallbacks): void {

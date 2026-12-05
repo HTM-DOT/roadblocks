@@ -49,6 +49,7 @@ import {
   buyResaleInstance,
   createTradeOffer,
   respondToTrade,
+  expireTrades,
   promoteItemToLimited,
   listPlaceGamepasses,
   createPlaceGamepass,
@@ -373,6 +374,7 @@ export async function startServer(
   });
 
   const lastSessionSubmit = new Map<string, number>();
+
   app.post('/api/me/session-result', rateLimit('session', 4, 60_000), async (req, res) => {
     const auth = authUser(req);
     if (!auth) { res.status(401).json({ error: 'Sign in required.' }); return; }
@@ -387,19 +389,46 @@ export async function startServer(
         if (nowMs - ts > 60_000) lastSessionSubmit.delete(uid);
       }
     }
-    lastSessionSubmit.set(auth.id, nowMs);
     const { placeId, deltaKos = 0, deltaWins = 0, roundsPlayed = 0, sentChat = false, obbySec } = req.body || {};
-    const pid = String(placeId || '');
-    // Anti-exploit: cap unverified client-submitted session deltas conservatively
-    const kos = Math.max(0, Math.min(12, Math.floor(Number(deltaKos) || 0)));
-    const wins = Math.max(0, Math.min(2, Math.floor(Number(deltaWins) || 0)));
-    const rounds = Math.max(0, Math.min(2, Math.floor(Number(roundsPlayed) || 0)));
+    const pid = String(placeId || '').trim();
+    const isOfficialPlace = Boolean(PLACE_BY_ID[pid as PlaceId]);
+    if (!pid || (!isOfficialPlace && !repo.state.places[pid])) {
+      res.status(404).json({ error: 'Place not found.' });
+      return;
+    }
+
+    const wsAttached = options?.attachWs !== false;
+    let kos: number;
+    let wins: number;
+    let rounds: number;
+    let effectiveObbySec: number | undefined;
+    let effectiveSentChat: boolean;
+
+    if (wsAttached) {
+      const verified = hub.consumeVerifiedSession(auth.id, pid);
+      if (!verified) {
+        res.status(403).json({ error: 'No verified game session found for this place.' });
+        return;
+      }
+      kos = Math.max(0, Math.min(12, Math.floor(verified.kos)));
+      wins = Math.max(0, Math.min(2, Math.floor(verified.wins)));
+      rounds = Math.max(0, Math.min(2, Math.floor(verified.rounds)));
+      effectiveSentChat = verified.sentChat;
+      effectiveObbySec = verified.obbyBestSec ?? undefined;
+    } else {
+      kos = Math.max(0, Math.min(12, Math.floor(Number(deltaKos) || 0)));
+      wins = Math.max(0, Math.min(2, Math.floor(Number(deltaWins) || 0)));
+      rounds = Math.max(0, Math.min(2, Math.floor(Number(roundsPlayed) || 0)));
+      effectiveSentChat = sentChat === true;
+      effectiveObbySec = typeof obbySec === 'number' ? obbySec : undefined;
+    }
+    lastSessionSubmit.set(auth.id, nowMs);
 
     const out = await repo.withEconomyLock(() => {
       const user = repo.findUserById(auth.id);
       if (!user) return { ok: false as const, status: 401, error: 'Sign in required.' };
 
-      const reward = applySessionRewards(user, { placeId: pid, kos, wins, obbySec }, nowMs);
+      const reward = applySessionRewards(user, { placeId: pid, kos, wins, obbySec: effectiveObbySec }, nowMs);
       if (!reward.ok) return { ok: false as const, status: reward.status, error: reward.error };
 
       const isObby = pid === 'obby';
@@ -428,7 +457,7 @@ export async function startServer(
 
       if (pid === 'crossroads') unlock('crossroads_welcome');
       if (user.stats.totalKos >= 10) unlock('crossroads_bloxxer');
-      if (sentChat) unlock('crossroads_social');
+      if (effectiveSentChat) unlock('crossroads_social');
       if (pid === 'sfoth' && effectiveKos >= 1) unlock('sfoth_firstko');
       if (pid === 'sfoth' && effectiveKos >= 5) unlock('sfoth_streak');
       if (pid === 'sfoth' && effectiveWins >= 1) unlock('sfoth_champion');
@@ -437,13 +466,13 @@ export async function startServer(
       if (pid === 'disaster' && effectiveWins >= 1) unlock('dis_survivor');
       if (pid === 'spleef' && effectiveWins >= 1) unlock('spleef_win');
       if (user.stats.totalWins >= 3) unlock('spleef_champ');
-      if (reward.obbyFinished && typeof obbySec === 'number') {
+      if (reward.obbyFinished && typeof effectiveObbySec === 'number') {
         unlock('obby_finisher');
-        if (obbySec < 45) unlock('obby_speed');
-        if (user.stats.obbyBestSec === null || obbySec < user.stats.obbyBestSec) {
-          user.stats.obbyBestSec = +obbySec.toFixed(1);
+        if (effectiveObbySec < 45) unlock('obby_speed');
+        if (user.stats.obbyBestSec === null || effectiveObbySec < user.stats.obbyBestSec) {
+          user.stats.obbyBestSec = +effectiveObbySec.toFixed(1);
         }
-        repo.addHighScore('obby', user.username, `${obbySec.toFixed(1)}s`, obbySec, true);
+        repo.addHighScore('obby', user.username, `${effectiveObbySec.toFixed(1)}s`, effectiveObbySec, true);
       }
       if (effectiveKos > 0 && (pid === 'crossroads' || pid === 'sfoth')) {
         repo.addHighScore(pid, user.username, `${effectiveKos} KOs`, effectiveKos, false);
@@ -1310,18 +1339,11 @@ export async function startServer(
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
     const now = Date.now();
+    const expiredCount = expireTrades(repo.state, now);
+    if (expiredCount > 0) repo.scheduleSave();
     const allTrades = Object.values(repo.state.trades || {})
       .filter((t) => t.fromUserId === user.id || t.toUserId === user.id)
       .sort((a, b) => b.createdAt - a.createdAt);
-    let dirty = false;
-    for (const tr of allTrades) {
-      if (tr.status === 'pending' && now >= tr.expiresAt) {
-        tr.status = 'expired';
-        tr.updatedAt = now;
-        dirty = true;
-      }
-    }
-    if (dirty) repo.scheduleSave();
     const usersById: Record<string, { id: string; username: string; avatar: UserRecord['avatar'] }> = {};
     const instancesById: Record<string, NonNullable<typeof repo.state.limitedInstances>[string]> = {};
     for (const tr of allTrades) {
@@ -1746,10 +1768,11 @@ export async function startServer(
   const addr = httpServer.address();
   const boundPort = typeof addr === 'object' && addr ? addr.port : port;
   console.log(`[Roadblocks Server] Listening on http://${host}:${boundPort} (storage=${repo.storageKind})`);
-  // Rooms first (their dirty caches flow into the datastore), then the datastore's file snapshot.
+  // Rooms first (their dirty caches flow into the datastore), then the datastore's file snapshot, then the repo.
   const flushPersistence = async (): Promise<void> => {
     await hub.flushPersistence();
     if (datastore instanceof InMemoryDataStore) await datastore.flush();
+    await repo.flushNow();
   };
   return { httpServer, hub, repo, port: boundPort, flushPersistence };
 }

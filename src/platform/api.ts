@@ -207,6 +207,8 @@ export class PlatformClient {
   private fullPlaceCache = new Map<string, PublishedPlaceRecord>();
   // Cache of known online gamepass IDs per placeId (used for cleanup on deletePlace)
   private placeGamepassIdsCache = new Map<string, string[]>();
+  // Cache of known online gamepass records per placeId (used for name/creator lookup in ownsGamepass)
+  private placeGamepassesCache = new Map<string, PlaceGamepassRecord[]>();
 
   private ws: WebSocket | null = null;
   private reconnectTimer = 0;
@@ -1064,16 +1066,16 @@ export class PlatformClient {
       customAnimations: cleanAnims !== undefined ? cleanAnims : (existing?.customAnimations ?? []),
       joints: cleanJoints,
       teams: cleanTeams !== undefined ? cleanTeams : existing?.teams,
-      killPlaneY: payload.killPlaneY ?? -28,
-      persistentWorld: payload.persistentWorld ?? false,
+      killPlaneY: payload.killPlaneY ?? existing?.killPlaneY ?? -28,
+      persistentWorld: payload.persistentWorld !== undefined ? payload.persistentWorld : (existing?.persistentWorld ?? false),
       skybox: payload.skybox ?? existing?.skybox ?? 'classic',
       thumbCamera: payload.thumbCamera,
       thumbDataUrl: payload.thumbDataUrl,
-      visits: 0,
-      likes: 0,
-      dislikes: 0,
-      favorites: 0,
-      createdAt: now,
+      visits: existing?.visits ?? 0,
+      likes: existing?.likes ?? 0,
+      dislikes: existing?.dislikes ?? 0,
+      favorites: existing?.favorites ?? 0,
+      createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
     const prevOffline = this.offlinePlaces.slice();
@@ -1378,6 +1380,19 @@ export class PlatformClient {
     }
   }
 
+  private cacheOnlinePlaceGamepass(gamepass: PlaceGamepassRecord): void {
+    this.cacheOnlinePlaceGamepassId(gamepass.placeId, gamepass.id);
+    const cur = this.placeGamepassesCache.get(gamepass.placeId) ?? [];
+    const idx = cur.findIndex((gp) => gp.id === gamepass.id);
+    if (idx >= 0) {
+      const next = cur.slice();
+      next[idx] = gamepass;
+      this.placeGamepassesCache.set(gamepass.placeId, next);
+    } else {
+      this.placeGamepassesCache.set(gamepass.placeId, [...cur, gamepass]);
+    }
+  }
+
   public async listPlaceGamepasses(placeId: string): Promise<PlaceGamepassView[]> {
     if (this.isOfflineMode()) {
       const ownedSet = new Set(this.readOfflineOwnedGamepasses());
@@ -1402,6 +1417,7 @@ export class PlatformClient {
     }
     const list = Array.isArray(json.gamepasses) ? (json.gamepasses as PlaceGamepassView[]) : [];
     this.placeGamepassIdsCache.set(placeId, list.map((gp) => gp.id));
+    this.placeGamepassesCache.set(placeId, list);
     return list;
   }
 
@@ -1456,7 +1472,7 @@ export class PlatformClient {
       `/api/places/${encodeURIComponent(placeId)}/gamepasses`,
       { method: 'POST', body: JSON.stringify(input) }
     );
-    this.cacheOnlinePlaceGamepassId(placeId, res.gamepass.id);
+    this.cacheOnlinePlaceGamepass(res.gamepass);
     this.emit();
     return res.gamepass;
   }
@@ -1508,7 +1524,7 @@ export class PlatformClient {
       `/api/gamepasses/${encodeURIComponent(passId)}`,
       { method: 'PATCH', body: JSON.stringify(patch) }
     );
-    this.cacheOnlinePlaceGamepassId(res.gamepass.placeId, res.gamepass.id);
+    this.cacheOnlinePlaceGamepass(res.gamepass);
     this.emit();
     return res.gamepass;
   }
@@ -1542,7 +1558,7 @@ export class PlatformClient {
       user: OnlineUserSelf;
     }>(`/api/gamepasses/${encodeURIComponent(passId)}/buy`, { method: 'POST', body: JSON.stringify({}) });
     this.currentUser = res.user;
-    this.cacheOnlinePlaceGamepassId(res.gamepass.placeId, res.gamepass.id);
+    this.cacheOnlinePlaceGamepass(res.gamepass);
     this.emit();
     return { gamepass: res.gamepass, payout: res.payout };
   }
@@ -1561,7 +1577,22 @@ export class PlatformClient {
       }
       return owned.includes(ref);
     }
-    return Boolean(this.currentUser?.ownedGamepasses?.includes(ref));
+    const user = this.currentUser;
+    if (!user) return false;
+    const owned = user.ownedGamepasses ?? [];
+    if (placeId) {
+      const place = this.communityPlaces.find((p) => p.id === placeId) ?? this.fullPlaceCache.get(placeId);
+      const cachedPasses = this.placeGamepassesCache.get(placeId);
+      if (cachedPasses) {
+        const refLower = ref.toLowerCase();
+        const match = cachedPasses.find((gp) => gp && (gp.id === ref || gp.name.toLowerCase() === refLower));
+        if (!match) return false;
+        if ((place && place.creatorId === user.id) || match.creatorId === user.id) return true;
+        return owned.includes(match.id);
+      }
+      if (place && place.creatorId === user.id) return true;
+    }
+    return owned.includes(ref);
   }
 
   // --- Marketplace / Catalog ---
@@ -1891,6 +1922,7 @@ export class PlatformClient {
     this.fullPlaceCache.delete(placeId);
     const cachedPassIds = this.placeGamepassIdsCache.get(placeId);
     this.placeGamepassIdsCache.delete(placeId);
+    this.placeGamepassesCache.delete(placeId);
     if (this.currentUser) {
       this.currentUser.favorites = this.currentUser.favorites.filter((x) => x !== placeId);
       delete this.currentUser.votes[placeId];

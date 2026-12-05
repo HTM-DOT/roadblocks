@@ -694,3 +694,70 @@ test('Wave 4 #49 regression: w_move_bricks with @this does not pollute onBrickMo
   assert.equal(world.bPosY[b0], 7);
   assert.deepEqual(movedTags, []);
 });
+
+test('Track A #1 & #2: op_join/var_set/pvar_set cap string length and key counts; clearPlayerVars isolates slots', () => {
+  const world = new WorldState();
+  world.pConnected[0] = 1;
+  world.pAlive[0] = 1;
+  world.pConnected[1] = 1;
+  world.pAlive[1] = 1;
+
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: () => {},
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: () => {},
+  });
+
+  const manyGlobalBlocks = [makeBlock('ev_game_start', {})];
+  // Exponential op_join doubling loop: 6 doublings of 200 chars = 12800 chars without cap
+  manyGlobalBlocks.push(makeBlock('var_set', { name: 's', val: 'A'.repeat(200) }));
+  for (let i = 0; i < 6; i++) {
+    manyGlobalBlocks.push(makeBlock('var_set', { name: 's' }, {
+      val: makeBlock('op_join', {}, {
+        a: makeBlock('var_get', { name: 's' }),
+        b: makeBlock('var_get', { name: 's' }),
+      }),
+    }));
+  }
+  for (let i = 0; i < 300; i++) {
+    manyGlobalBlocks.push(makeBlock('var_set', { name: `g_${i}`, val: i }));
+  }
+
+  const pvarBlocks = [makeBlock('ev_player_chat', { text: 'fill' })];
+  pvarBlocks.push(makeBlock('pvar_set', { name: 'big', val: 'B'.repeat(2000) }));
+  for (let i = 0; i < 160; i++) {
+    pvarBlocks.push(makeBlock('pvar_set', { name: `p_${i}`, val: i }));
+  }
+
+  rt.loadScripts([{
+    id: 'sc-caps',
+    name: 'Caps',
+    enabled: true,
+    runContext: 'server',
+    stacks: [manyGlobalBlocks, pvarBlocks],
+  }], 'server');
+
+  rt.triggerGameStart();
+  rt.tick(world, 1 / 30);
+
+  const sVal = rt.getGlobalVar('s');
+  const globalsMap = (rt as unknown as { globals: Map<string, number | string> }).globals;
+  assert.equal(typeof sVal, 'string');
+  assert.equal((sVal as string).length, 1024, 'op_join & var_set must cap strings at 1024 chars');
+  assert.ok(globalsMap.size <= 256, `globals key count must be <= 256, got ${globalsMap.size}`);
+
+  rt.triggerChat(0, 'fill');
+  rt.triggerChat(1, 'fill');
+  rt.tick(world, 1 / 30);
+
+  const pvars = (rt as unknown as { playerVars: Array<Map<string, number | string>> }).playerVars;
+  assert.equal((pvars[0].get('big') as string).length, 1024, 'pvar_set must cap strings at 1024 chars');
+  assert.ok(pvars[0].size <= 128, `playerVars[0] key count must be <= 128, got ${pvars[0].size}`);
+  assert.ok(pvars[1].size > 0);
+
+  // clearPlayerVars(0) clears slot 0 without touching slot 1
+  rt.clearPlayerVars(0);
+  assert.equal(pvars[0].size, 0, 'clearPlayerVars(0) must clear slot 0 vars');
+  assert.ok(pvars[1].size > 0, 'clearPlayerVars(0) must not touch slot 1 vars');
+});

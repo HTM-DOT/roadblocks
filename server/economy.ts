@@ -270,16 +270,48 @@ export function isBundleOffSale(state: DbStateSnapshot, bundleId: string): boole
   });
 }
 
+export const MAX_TERMINAL_TRADES = 200;
+
+export function pruneTerminalTrades(state: DbStateSnapshot, maxTerminal = MAX_TERMINAL_TRADES): number {
+  const { trades } = ensureMaps(state);
+  const limit = Math.max(0, Math.floor(maxTerminal));
+  const terminal = Object.values(trades).filter((tr) => tr && tr.status !== 'pending');
+  if (terminal.length <= limit) return 0;
+  terminal.sort((a, b) => (a.updatedAt ?? a.createdAt) - (b.updatedAt ?? b.createdAt));
+  const removeCount = terminal.length - limit;
+  for (let i = 0; i < removeCount; i++) {
+    delete trades[terminal[i].id];
+  }
+  return removeCount;
+}
+
+export function expireTrades(state: DbStateSnapshot, nowMs = Date.now(), maxTerminal = MAX_TERMINAL_TRADES): number {
+  const { trades } = ensureMaps(state);
+  let expired = 0;
+  for (const tr of Object.values(trades)) {
+    if (tr && tr.status === 'pending' && nowMs >= tr.expiresAt) {
+      tr.status = 'expired';
+      tr.updatedAt = nowMs;
+      expired++;
+    }
+  }
+  pruneTerminalTrades(state, maxTerminal);
+  return expired;
+}
+
 function cancelTradesReferencing(state: DbStateSnapshot, instanceIds: ReadonlySet<string>, exceptTradeId?: string, nowMs = Date.now()): void {
   const { trades } = ensureMaps(state);
+  let changed = false;
   for (const tr of Object.values(trades)) {
     if (tr.status !== 'pending' || tr.id === exceptTradeId) continue;
     const hit = tr.offerInstanceIds.some((id) => instanceIds.has(id)) || tr.requestInstanceIds.some((id) => instanceIds.has(id));
     if (hit) {
       tr.status = 'cancelled';
       tr.updatedAt = nowMs;
+      changed = true;
     }
   }
+  if (changed) pruneTerminalTrades(state);
 }
 
 export function buyOfficialCatalogItem(
@@ -600,6 +632,7 @@ export function createTradeOffer(
     expiresAt: nowMs + TRADE_EXPIRY_MS,
   };
   trades[trade.id] = trade;
+  pruneTerminalTrades(state);
   return { ok: true, trade };
 }
 
@@ -618,6 +651,7 @@ export function respondToTrade(
   if (nowMs >= trade.expiresAt) {
     trade.status = 'expired';
     trade.updatedAt = nowMs;
+    pruneTerminalTrades(state);
     return { ok: false, status: 400, error: 'This trade offer has expired.' };
   }
 
@@ -625,6 +659,7 @@ export function respondToTrade(
     if (actor.id !== trade.fromUserId) return { ok: false, status: 403, error: 'Only the sender can cancel this trade.' };
     trade.status = 'cancelled';
     trade.updatedAt = nowMs;
+    pruneTerminalTrades(state);
     return { ok: true, trade };
   }
 
@@ -635,6 +670,7 @@ export function respondToTrade(
   if (action === 'decline') {
     trade.status = 'declined';
     trade.updatedAt = nowMs;
+    pruneTerminalTrades(state);
     return { ok: true, trade };
   }
 
@@ -643,6 +679,7 @@ export function respondToTrade(
   if (!fromUser || !toUser) {
     trade.status = 'cancelled';
     trade.updatedAt = nowMs;
+    pruneTerminalTrades(state);
     return { ok: false, status: 400, error: 'Trade participant no longer exists.' };
   }
 
@@ -699,6 +736,7 @@ export function respondToTrade(
   trade.status = 'accepted';
   trade.updatedAt = nowMs;
   cancelTradesReferencing(state, movedIds, trade.id, nowMs);
+  pruneTerminalTrades(state);
   return { ok: true, trade };
 }
 

@@ -15,6 +15,8 @@ import {
   buyResaleInstance,
   createTradeOffer,
   respondToTrade,
+  pruneTerminalTrades,
+  expireTrades,
   promoteItemToLimited,
   ensureGamepasses,
   ensureOwnedGamepasses,
@@ -1971,6 +1973,228 @@ test('HTTP E2E Economy Rebalance: auth guards, session-result caps/exclusivity/s
     assert.equal(pubUserData.user.tix, undefined);
     assert.equal(pubUserData.user.roadbux, undefined);
   } finally {
+    srv.httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.httpServer.close(() => resolve()));
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+    try { fs.unlinkSync(tmpDs); } catch { /* ignore */ }
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevDs === undefined) delete process.env.ROADBLOCKS_DATASTORE_PATH; else process.env.ROADBLOCKS_DATASTORE_PATH = prevDs;
+  }
+});
+
+test('pruneTerminalTrades and expireTrades keep pending trades and bound terminal history', () => {
+  const t0 = 1_700_000_000_000;
+  const alice = makeUser('u1', 'Alice', { roadbux: 500 });
+  const bob = makeUser('u2', 'Bob', { roadbux: 500 });
+  const state = makeState([alice, bob]);
+
+  const trades: NonNullable<DbStateSnapshot['trades']> = (state.trades = {});
+  // Seed 210 terminal trades (mix of accepted/declined/cancelled/expired) and 5 pending trades
+  for (let i = 0; i < 210; i++) {
+    const statuses: Array<'accepted' | 'declined' | 'cancelled' | 'expired'> = ['accepted', 'declined', 'cancelled', 'expired'];
+    const id = `tr-term-${i}`;
+    trades[id] = {
+      id,
+      fromUserId: alice.id,
+      toUserId: bob.id,
+      offerInstanceIds: [],
+      offerBux: 0,
+      requestInstanceIds: [],
+      requestBux: 0,
+      status: statuses[i % statuses.length],
+      createdAt: t0 + i * 1000,
+      updatedAt: t0 + i * 1000,
+      expiresAt: t0 + 86_400_000,
+    };
+  }
+  for (let i = 0; i < 5; i++) {
+    const id = `tr-pend-${i}`;
+    trades[id] = {
+      id,
+      fromUserId: alice.id,
+      toUserId: bob.id,
+      offerInstanceIds: [],
+      offerBux: 0,
+      requestInstanceIds: [],
+      requestBux: 0,
+      status: 'pending',
+      createdAt: t0 + i,
+      updatedAt: t0 + i,
+      expiresAt: i < 2 ? t0 + 500 : t0 + 999_999_999,
+    };
+  }
+
+  // expireTrades at t0 + 300_000 expires the 2 due pending trades (making 212 terminal) and prunes oldest 12 (0..11)
+  const expired = expireTrades(state, t0 + 300_000, 200);
+  assert.equal(expired, 2);
+
+  const remaining = Object.values(trades);
+  const pendingLeft = remaining.filter((tr) => tr.status === 'pending');
+  const terminalLeft = remaining.filter((tr) => tr.status !== 'pending');
+  assert.equal(pendingLeft.length, 3, 'All non-expired pending trades must remain untouched');
+  assert.equal(terminalLeft.length, 200, 'Terminal trades must be capped at maxTerminal=200');
+  // Oldest terminal trades (0..11) were pruned; newest (including tr-term-209) were kept
+  assert.equal(trades['tr-term-0'], undefined);
+  assert.equal(trades['tr-term-11'], undefined);
+  assert.ok(trades['tr-term-209']);
+
+  // Direct pruneTerminalTrades with smaller cap
+  const removed = pruneTerminalTrades(state, 50);
+  assert.equal(removed, 150);
+  assert.equal(Object.values(trades).filter((tr) => tr.status !== 'pending').length, 50);
+  assert.equal(Object.values(trades).filter((tr) => tr.status === 'pending').length, 3);
+});
+
+test('POST /api/me/session-result with WS enabled rejects unknown places and unverified direct farming', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { startServer } = await import('./index');
+  const tmpDb = path.join(os.tmpdir(), `rb-sess-guard-${Date.now()}.json`);
+  const tmpDs = path.join(os.tmpdir(), `rb-sess-guard-ds-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevDs = process.env.ROADBLOCKS_DATASTORE_PATH;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  process.env.ROADBLOCKS_DATASTORE_PATH = tmpDs;
+  const srv = await startServer(0, { host: '127.0.0.1', attachWs: true, disableRateLimit: true });
+  const base = `http://127.0.0.1:${srv.port}`;
+
+  try {
+    const signRes = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'FarmAttempt1', password: 'password123' }),
+    });
+    assert.equal(signRes.status, 201);
+    const cookie = (signRes.headers.get('set-cookie') || '').split(';')[0];
+    const uid = ((await signRes.json()) as any).user.id as string;
+
+    // 1. Unknown placeId is rejected with 404
+    const badPlace = await fetch(`${base}/api/me/session-result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ placeId: 'does-not-exist', deltaKos: 5, deltaWins: 1, roundsPlayed: 1 }),
+    });
+    assert.equal(badPlace.status, 404);
+
+    // 2. Direct POST without active GameRoom or visit is rejected with 403
+    const directFarm = await fetch(`${base}/api/me/session-result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ placeId: 'obby', deltaKos: 10, deltaWins: 2, roundsPlayed: 2, sentChat: true, obbySec: 12.0 }),
+    });
+    assert.equal(directFarm.status, 403);
+    assert.equal(srv.repo.state.users[uid].stats.obbyBestSec, null);
+    assert.equal(Object.keys(srv.repo.state.users[uid].badges).length, 0);
+    assert.equal((srv.repo.state.highScores['obby'] || []).length, 0);
+
+    // 3. /api/places/:id/visit without a ServerGameRoom session is always rejected with 403
+    const visitRes = await fetch(`${base}/api/places/obby/visit`, {
+      method: 'POST',
+      headers: { Cookie: cookie },
+    });
+    assert.equal(visitRes.status, 200);
+    const visitOnly = await fetch(`${base}/api/me/session-result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ placeId: 'obby', deltaKos: 0, deltaWins: 1, roundsPlayed: 1, obbySec: 15.0 }),
+    });
+    assert.equal(visitOnly.status, 403);
+    assert.equal(srv.repo.state.users[uid].stats.obbyBestSec, null);
+    assert.equal(srv.repo.state.users[uid].badges['obby_finisher'], undefined);
+
+    // Helper: connect an authenticated WS client, create a room, and optionally leave
+    const { WebSocket } = await import('ws');
+    const { encodeChatPacket } = await import('../src/engine/netcode');
+    const token = cookie.split('=')[1];
+    const openWsAndCreateRoom = async (placeId: string) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve());
+        ws.once('error', reject);
+      });
+      const waitMsg = (type: string) =>
+        new Promise<Record<string, unknown>>((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error(`timeout waiting for ${type}`)), 4000);
+          const onMsg = (raw: Buffer | string, isBinary: boolean) => {
+            if (isBinary) return;
+            const parsed = JSON.parse(raw.toString()) as Record<string, unknown>;
+            if (parsed.type === type) {
+              clearTimeout(timer);
+              ws.off('message', onMsg);
+              resolve(parsed);
+            }
+          };
+          ws.on('message', onMsg);
+        });
+      const authOk = waitMsg('auth_ok');
+      ws.send(JSON.stringify({ type: 'auth', token }));
+      await authOk;
+      const joined = waitMsg('room_joined');
+      ws.send(JSON.stringify({
+        type: 'create_room',
+        placeId,
+        placeTitle: placeId,
+        serverName: `Test ${placeId}`,
+        maxPlayers: 8,
+        isPrivate: false,
+      }));
+      const joinData = await joined;
+      // Wait briefly for addPlayerAsync to settle on the ServerGameRoom
+      await new Promise((r) => setTimeout(r, 30));
+      return { ws, serverId: String(joinData.serverId), slot: Number(joinData.slot) };
+    };
+
+    // 4. Idle WS room player sending forged stats gets 0 KOs, 0 wins, 0 badges, 0 leaderboard entries
+    const idleRoom = await openWsAndCreateRoom('sfoth');
+    const forgedRes = await fetch(`${base}/api/me/session-result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ placeId: 'sfoth', deltaKos: 12, deltaWins: 2, roundsPlayed: 2, sentChat: true, obbySec: 8.0 }),
+    });
+    assert.equal(forgedRes.status, 200);
+    const forgedData = (await forgedRes.json()) as any;
+    assert.equal(forgedData.earnedTix, 0);
+    assert.equal(forgedData.earnedBux, 0);
+    assert.equal(forgedData.user.stats.totalKos, 0);
+    assert.equal(forgedData.user.stats.totalWins, 0);
+    assert.equal(forgedData.user.stats.roundsPlayed, 0);
+    assert.equal(Object.keys(forgedData.user.badges).length, 0);
+    assert.equal((srv.repo.state.highScores['sfoth'] || []).length, 0);
+
+    // 5. Legitimate player earns KOs + chat in ServerGameRoom, leaves via leave_room, THEN POSTs /api/me/session-result
+    const gameRoom = (srv.hub as unknown as { gameRooms: Map<string, { world: { pKos: Int32Array } }> }).gameRooms.get(idleRoom.serverId);
+    assert.ok(gameRoom, 'expected active ServerGameRoom in hub');
+    gameRoom!.world.pKos[idleRoom.slot] = 3;
+    idleRoom.ws.send(Buffer.from(encodeChatPacket(idleRoom.slot, 'gg!')));
+    await new Promise((r) => setTimeout(r, 30));
+    // Leave room BEFORE submitting session-result (reproduces gameClient.ts leave_room race)
+    idleRoom.ws.send(JSON.stringify({ type: 'leave_room' }));
+    await new Promise((r) => setTimeout(r, 40));
+    assert.notEqual(srv.hub.getUserPresence(uid).status, 'playing', 'player should have already left room');
+
+    const legitRes = await fetch(`${base}/api/me/session-result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ placeId: 'sfoth', deltaKos: 0, deltaWins: 0, roundsPlayed: 0, sentChat: false }),
+    });
+    assert.equal(legitRes.status, 200);
+    const legitData = (await legitRes.json()) as any;
+    assert.equal(legitData.user.stats.totalKos, 3, 'server-observed KOs must survive leave_room race');
+    assert.equal(legitData.user.badges['sfoth_firstko'], true, 'sfoth_firstko badge must unlock from server-observed KOs');
+    assert.equal(legitData.user.badges['crossroads_social'], true, 'chat badge must unlock from server-observed PKT_CHAT');
+    assert.ok(legitData.earnedTix > 0, 'legitimate server-observed KOs must earn Tix');
+
+    // Second POST after consuming the ended session must be rejected with 403
+    const replayRes = await fetch(`${base}/api/me/session-result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ placeId: 'sfoth', deltaKos: 10 }),
+    });
+    assert.equal(replayRes.status, 403);
+    idleRoom.ws.close();
+  } finally {
+    srv.hub.dispose();
     srv.httpServer.closeAllConnections?.();
     await new Promise<void>((resolve) => srv.httpServer.close(() => resolve()));
     try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }

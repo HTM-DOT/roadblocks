@@ -188,3 +188,62 @@ test('Live JSON items: hat, face and tshirt share ID 200 without collision, pres
     registerLiveItems([]);
   }
 });
+
+test('Admin portal /api/admin/portal/items reports non-zero sales for purchased live items', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { startServer } = await import('./index');
+  const tmpDb = path.join(os.tmpdir(), `rb-admin-sales-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevKey = process.env.ROADBLOCKS_ADMIN_KEY;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  process.env.ROADBLOCKS_ADMIN_KEY = 'sales-test-admin-key-123456';
+  const srv = await startServer(0, { host: '127.0.0.1', attachWs: false, disableRateLimit: true });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const admin = (p: string, method = 'GET', body?: unknown) =>
+    fetch(`${base}/api/admin/portal${p}`, {
+      method,
+      headers: { Authorization: 'Bearer sales-test-admin-key-123456', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+
+  try {
+    assert.equal((await admin('/arm', 'POST')).status, 200);
+    // Launch a live hat (id 205, 10 Tix)
+    const put = await admin('/items', 'PUT', {
+      ...HAT, id: 205, name: 'Sales Test Cap', desc: 'Tracks sales.', currency: 'tix', price: 10,
+    });
+    assert.equal(put.status, 200);
+
+    // Sign up a player and buy the live hat
+    const sign = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'LiveBuyer1', password: 'password123' }),
+    });
+    assert.equal(sign.status, 201);
+    const cookie = sign.headers.get('set-cookie')!.split(';')[0];
+
+    const buy = await fetch(`${base}/api/catalog/buy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ kind: 'hat', itemId: 205 }),
+    });
+    assert.equal(buy.status, 200);
+
+    // Admin portal /items must report sales === 1 and owners === 1
+    const itemsRes = await admin('/items');
+    assert.equal(itemsRes.status, 200);
+    const itemsData = (await itemsRes.json()) as any;
+    const cap = itemsData.items.find((x: any) => x.kind === 'hat' && x.id === 205);
+    assert.ok(cap, 'Expected live hat 205 in admin /items');
+    assert.equal(cap.owners, 1);
+    assert.equal(cap.sales, 1);
+  } finally {
+    srv.httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.httpServer.close(() => resolve()));
+    for (const f of [tmpDb, `${tmpDb}.admin-key`]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevKey === undefined) delete process.env.ROADBLOCKS_ADMIN_KEY; else process.env.ROADBLOCKS_ADMIN_KEY = prevKey;
+  }
+});

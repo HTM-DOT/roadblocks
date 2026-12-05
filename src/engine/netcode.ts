@@ -2610,6 +2610,8 @@ export interface NetCallbacks {
   onScriptHud?: (kind: number, textA: string, textB: string) => void;
   onPortalPlace?: (placeId: string) => void;
   onRemoteEvent?: (senderSlot: number, name: string, payload: string) => void;
+  onClickBrick?: (senderSlot: number, brickIdx: number) => void;
+  onGuiClick?: (senderSlot: number, name: string, itemId?: string) => void;
   onScriptFx?: (fxKind: number, a: number, b: number, c: number, d: number, text: string) => void;
   onGuiOp?: (msg: GuiWireMsg) => void;
   onWelcome?: () => void;
@@ -3414,11 +3416,14 @@ export class NetworkManager {
     pc?: RTCPeerConnection,
     dc?: RTCDataChannel
   ): void {
+    if (u8.length < 1) return;
     const view = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
     const kind = view.getUint8(0);
     if (kind === PKT_JOIN) {
+      if (u8.length < 3) return;
       const preset = view.getUint8(1);
       const len = view.getUint8(2);
+      if (3 + len > u8.length) return;
       const name = TEXT_DEC.decode(u8.subarray(3, 3 + len));
       const avOff = 3 + len;
       const hasAv = avOff < u8.length && u8[avOff] === 1 && avOff + 1 + AVATAR_BYTES <= u8.length;
@@ -3450,7 +3455,8 @@ export class NetworkManager {
       }
     } else if (kind === PKT_AVATAR) {
       const peer = this.peers.find((p) => p.id === peerId);
-      const slot = peer ? peer.slot : view.getUint8(1);
+      if (!peer) return;
+      const slot = peer.slot;
       if (slot >= 0 && slot < MAX_PLAYERS && u8.length >= 2 + AVATAR_BYTES) {
         const av = unpackAvatarBytes(u8, 2);
         this.world.setPlayerAvatar(slot, av);
@@ -3458,13 +3464,16 @@ export class NetworkManager {
       }
     } else if (kind === PKT_CUSTOM_TSHIRT) {
       const peer = this.peers.find((p) => p.id === peerId);
-      const slot = peer ? peer.slot : view.getUint8(1);
+      if (!peer) return;
+      const slot = peer.slot;
       if (slot >= 0 && slot < MAX_PLAYERS && u8.length >= 258) {
         const px = u8.subarray(2, 258);
         this.world.setPlayerCustomTShirt(slot, px);
         this.broadcastRaw(encodeCustomTShirtPacket(slot, px));
       }
     } else if (kind === PKT_LEAVE) {
+      const peer = this.peers.find((p) => p.id === peerId);
+      if (!peer) return;
       this.removePeer(peerId);
     } else if (kind === PKT_INPUT && u8.length >= 24) {
       const peer = this.peers.find((p) => p.id === peerId);
@@ -3488,20 +3497,37 @@ export class NetworkManager {
       this.world.pToolSlot[s] = Math.max(0, Math.min(15, inp.toolSlot | 0));
     } else if (kind === PKT_CHAT) {
       const peer = this.peers.find((p) => p.id === peerId);
-      const slot = peer ? peer.slot : view.getUint8(1);
-      const len = view.getUint8(2);
+      if (!peer || u8.length < 3) return;
+      const slot = peer.slot;
+      const len = Math.min(120, view.getUint8(2));
+      if (3 + len > u8.length) return;
       const txt = TEXT_DEC.decode(u8.subarray(3, 3 + len));
       this.cb.onChat(slot, txt);
       this.broadcastRaw(encodeChatPacket(slot, txt));
     } else if (kind === PKT_REMOTE_EVENT) {
       const peer = this.peers.find((p) => p.id === peerId);
-      const slot = peer ? peer.slot : view.getUint8(1);
+      if (!peer || u8.length < 4) return;
+      const slot = peer.slot;
       let o = 2;
-      const nLen = o < u8.length ? view.getUint8(o++) : 0;
-      const evName = nLen > 0 ? TEXT_DEC.decode(u8.subarray(o, o + nLen)) : ''; o += nLen;
-      const pLen = o < u8.length ? view.getUint8(o++) : 0;
+      const nLen = Math.min(48, view.getUint8(o++));
+      if (o + nLen > u8.length) return;
+      const evName = nLen > 0 ? TEXT_DEC.decode(u8.subarray(o, o + nLen)) : '';
+      o += nLen;
+      const pLen = o < u8.length ? Math.min(160, view.getUint8(o++)) : 0;
+      if (o + pLen > u8.length) return;
       const payload = pLen > 0 ? TEXT_DEC.decode(u8.subarray(o, o + pLen)) : '';
       if (evName) this.cb.onRemoteEvent?.(slot, evName, payload);
+    } else if (kind === PKT_CLICK_BRICK) {
+      const peer = this.peers.find((p) => p.id === peerId);
+      if (!peer || u8.length < 3) return;
+      const bIdx = view.getUint16(1, true);
+      this.cb.onClickBrick?.(peer.slot, bIdx);
+    } else if (kind === PKT_GUI_CLICK) {
+      const peer = this.peers.find((p) => p.id === peerId);
+      if (!peer) return;
+      const click = decodeGuiClickPacket(u8);
+      if (!click) return;
+      this.cb.onGuiClick?.(peer.slot, click.name, click.itemId);
     } else if (kind === PKT_PING && u8.length >= 9) {
       reply(encodePongPacket(view.getFloat64(1, true)));
     }

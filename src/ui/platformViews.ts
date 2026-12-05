@@ -266,7 +266,7 @@ export async function renderMessagesView(
   if (!platformApi.isOnline()) {
     container.innerHTML = `
       <div class="rbx-panel p-8 text-center space-y-2">
-        <h1 class="text-lg font-extrabold text-[#16202c]">Private Messages</h1>
+        <h1 class="text-lg font-bold text-[#16202c]">Private Messages</h1>
         <p class="text-xs text-[#556375]">Switch to Roadblocks Online and sign in to send and read Private Messages.</p>
       </div>
     `;
@@ -275,7 +275,7 @@ export async function renderMessagesView(
   if (!platformApi.currentUser) {
     container.innerHTML = `
       <div class="rbx-panel p-8 text-center space-y-3">
-        <h1 class="text-lg font-extrabold text-[#16202c]">Private Messages</h1>
+        <h1 class="text-lg font-bold text-[#16202c]">Private Messages</h1>
         <p class="text-xs text-[#556375]">Sign in to access your Inbox and message other Roadblocks players.</p>
         <button id="msg-signin-btn" type="button" class="rbx-btn-play px-5 py-2 rounded text-xs">Sign In</button>
       </div>
@@ -311,7 +311,7 @@ export async function renderMessagesView(
       <div class="space-y-4">
         <div class="rbx-panel p-4 flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h1 class="text-xl font-extrabold text-[#16202c]">Messages</h1>
+            <h1 class="text-xl font-bold text-[#16202c]">Messages</h1>
             <p class="text-xs text-[#556375]">Private player-to-player Inbox on Roadblocks Online.</p>
           </div>
           <div class="flex gap-1.5 text-xs">
@@ -480,7 +480,7 @@ export async function renderLeaderboardsView(
   container.innerHTML = `
     <div class="space-y-4">
       <div class="rbx-panel p-4">
-        <h1 class="text-xl font-extrabold text-[#16202c]">Global Leaderboards</h1>
+        <h1 class="text-xl font-bold text-[#16202c]">Global Leaderboards</h1>
         <p class="text-xs text-[#556375]">Live rankings computed directly from real player matches and Place visits.</p>
       </div>
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
