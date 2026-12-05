@@ -800,6 +800,7 @@ export async function startServer(
       copyLocked: body.copyLocked === false ? false : true,
       // A republish that omits the flag must not silently turn persistence off.
       persistentWorld: typeof body.persistentWorld === 'boolean' ? body.persistentWorld : (existing?.persistentWorld ?? false),
+      skybox: typeof body.skybox === 'string' && body.skybox.trim() ? body.skybox.trim().slice(0, 32) : (existing?.skybox ?? 'classic'),
       thumbCamera: body.thumbCamera &&
         Array.isArray(body.thumbCamera.eye) && body.thumbCamera.eye.length === 3 && body.thumbCamera.eye.every((v: unknown) => typeof v === 'number' && Number.isFinite(v)) &&
         Array.isArray(body.thumbCamera.target) && body.thumbCamera.target.length === 3 && body.thumbCamera.target.every((v: unknown) => typeof v === 'number' && Number.isFinite(v))

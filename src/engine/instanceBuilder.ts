@@ -733,7 +733,8 @@ export class RenderBatches {
     sx: number, sy: number, sz: number,
     r: number, g: number, b: number, a: number,
     mat: number,
-    opaque = true
+    opaque = true,
+    paramX?: number
   ): void {
     const buf = opaque ? this.brickOpaque : this.brickTransp;
     const max = opaque ? MAX_BRICK_INST : MAX_TRANSP_INST;
@@ -746,7 +747,7 @@ export class RenderBatches {
     buf[o + 18] = b;
     buf[o + 19] = a;
     buf[o + 20] = mat;
-    buf[o + 21] = sx;
+    buf[o + 21] = paramX !== undefined ? paramX : sx;
     buf[o + 22] = sy;
     buf[o + 23] = sz;
     if (opaque) this.brickOpaqueCount = count + 1;
@@ -3299,13 +3300,33 @@ export class RenderBatches {
         }
       }
       const qo = i * 4;
-      this.pushBrickQuat(
-        world.dPosX[i], world.dPosY[i], world.dPosZ[i],
-        world.dQuat[qo], world.dQuat[qo + 1], world.dQuat[qo + 2], world.dQuat[qo + 3],
-        world.dHalfX[i] * 2, world.dHalfY[i] * 2, world.dHalfZ[i] * 2,
-        world.dColR[i], world.dColG[i], world.dColB[i], 1.0,
-        world.dMat[i]
-      );
+      const dMat = world.dMat[i];
+      if (dMat === MAT_HEAD && this.headCount < MAX_HEAD_INST) {
+        const ho = this.headCount * INSTANCE_FLOATS;
+        mat4FromPosQuatScale(
+          this.heads, ho,
+          world.dPosX[i], world.dPosY[i], world.dPosZ[i],
+          world.dQuat[qo], world.dQuat[qo + 1], world.dQuat[qo + 2], world.dQuat[qo + 3],
+          world.dHalfX[i] * 2, world.dHalfY[i] * 2, world.dHalfZ[i] * 2
+        );
+        this.heads[ho + 16] = world.dColR[i];
+        this.heads[ho + 17] = world.dColG[i];
+        this.heads[ho + 18] = world.dColB[i];
+        this.heads[ho + 19] = 1.0;
+        this.heads[ho + 20] = MAT_HEAD;
+        this.heads[ho + 21] = world.dParam[i];
+        this.heads[ho + 22] = 0.0;
+        this.heads[ho + 23] = 0.0;
+        this.headCount++;
+      } else {
+        this.pushBrickQuat(
+          world.dPosX[i], world.dPosY[i], world.dPosZ[i],
+          world.dQuat[qo], world.dQuat[qo + 1], world.dQuat[qo + 2], world.dQuat[qo + 3],
+          world.dHalfX[i] * 2, world.dHalfY[i] * 2, world.dHalfZ[i] * 2,
+          world.dColR[i], world.dColG[i], world.dColB[i], 1.0,
+          dMat, true, dMat === MAT_TSHIRT ? world.dParam[i] : undefined
+        );
+      }
     }
 
     // 5. Active Projectiles

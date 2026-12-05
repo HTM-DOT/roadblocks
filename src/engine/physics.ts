@@ -604,6 +604,7 @@ export class WorldState {
   public dColG = new Float32Array(MAX_DEBRIS);
   public dColB = new Float32Array(MAX_DEBRIS);
   public dMat = new Uint8Array(MAX_DEBRIS);
+  public dParam = new Uint8Array(MAX_DEBRIS);
   public dLife = new Float32Array(MAX_DEBRIS);
 
   // Projectiles pool
@@ -925,6 +926,7 @@ export class WorldState {
     this.debrisCursor = 0;
     this.debrisActiveCount = 0;
     this.dActive.fill(0);
+    this.dParam.fill(0);
     this.dSleeping.fill(0);
     this.dRagdollMask.fill(0);
 
@@ -2114,7 +2116,8 @@ export class WorldState {
     hx: number, hy: number, hz: number,
     r: number, g: number, b: number,
     mat: number = MAT_STUDDED,
-    life = 7.5
+    life = 7.5,
+    param = 0
   ): number {
     let i = this.debrisCursor;
     for (let tries = 0; tries < MAX_DEBRIS; tries++) {
@@ -2150,6 +2153,7 @@ export class WorldState {
     this.dColG[i] = g;
     this.dColB[i] = b;
     this.dMat[i] = mat;
+    this.dParam[i] = param;
     this.dLife[i] = life;
     return i;
   }
@@ -2415,17 +2419,34 @@ export class WorldState {
         [-0.48, 0.95, 0, 0.45, 0.95, 0.45], // L leg
         [0.48, 0.95, 0, 0.45, 0.95, 0.45], // R leg
       ];
+      const avOff = slot * AVATAR_BYTES;
+      const limbCols = [
+        getBrickRGB(this.pAvatar[avOff + 0]),
+        getBrickRGB(this.pAvatar[avOff + 1]),
+        getBrickRGB(this.pAvatar[avOff + 2]),
+        getBrickRGB(this.pAvatar[avOff + 3]),
+        getBrickRGB(this.pAvatar[avOff + 4]),
+        getBrickRGB(this.pAvatar[avOff + 5]),
+      ];
+      const faceId = this.pAvatar[avOff + 6] || 0;
+      const tshirtId = this.pAvatar[avOff + 8] || 0;
+      const yaw = this.pYaw[slot] || 0;
+      const cy = Math.cos(yaw), sy = Math.sin(yaw);
       for (let k = 0; k < 6; k++) {
         const p = parts[k];
         const ang = this.rand() * Math.PI * 2;
         const spd = 6 + this.rand() * 10;
-        const col = k === 0 || k === 2 || k === 3 ? BRICK_COLOR.BRIGHT_YELLOW : k === 1 ? BRICK_COLOR.BRIGHT_BLUE : BRICK_COLOR.BRIGHT_GREEN;
+        const col = limbCols[k];
+        const rx = p[0] * cy + p[2] * sy;
+        const rz = -p[0] * sy + p[2] * cy;
+        const mat = k === 0 ? MAT_HEAD : (k === 1 && tshirtId > 0 ? MAT_TSHIRT : MAT_SMOOTH);
+        const prm = k === 0 ? faceId : (k === 1 ? tshirtId : 0);
         this.spawnDebris(
-          px + p[0], py + p[1], pz + p[2],
+          px + rx, py + p[1], pz + rz,
           Math.cos(ang) * spd, 8 + this.rand() * 10, Math.sin(ang) * spd,
           p[3], p[4], p[5],
           col[0], col[1], col[2],
-          MAT_SMOOTH, 5.5
+          mat, 5.5, prm
         );
       }
     }

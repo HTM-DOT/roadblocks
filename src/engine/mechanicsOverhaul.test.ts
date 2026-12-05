@@ -1,3 +1,5 @@
+import { makeCarDemoTemplate } from '../studio/studio';
+import { getBrickRGB } from './avatar';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
@@ -6,6 +8,7 @@ import fs from 'node:fs';
 import {
   WorldState,
   stepWorld,
+  trySeatPlayerOnBrick,
   stepSinglePlayer,
   BF_SOLID,
   BF_KILL,
@@ -22,6 +25,8 @@ import {
   MAT_SPAWN,
   MAT_TRUSS,
   MAT_WATER,
+  MAT_HEAD,
+  MAT_TSHIRT,
   MAT_MAX,
   SHAPE_CYLINDER,
   SHAPE_SPHERE,
@@ -1160,4 +1165,66 @@ test('Core Overhaul (Rapier3D): 4-wheel car (BF_DYNAMIC chassis + welded Vehicle
   assert.ok(deltaYaw > 0.12, `VehicleSeat steering must rotate welded 4-wheel car (deltaYaw=${deltaYaw.toFixed(3)} rad)`);
 
   backend.dispose();
+});
+
+test('Ragdoll replicates dead player avatar colors, MAT_HEAD faceId, MAT_TSHIRT tshirtId and yaw', async () => {
+  await initRapierPhysics();
+  const w = new WorldState();
+  const rb = new RapierPhysicsBackend();
+  w.physicsBackend = rb;
+  w.addBrick(0, -1, 0, 100, 2, 100, 0.3, 0.6, 0.3, MAT_STUDDED, BF_SOLID, 1, 0);
+  w.rebuildSpatialGrid();
+  w.pConnected[0] = 1;
+  w.pAlive[0] = 1;
+  w.pHp[0] = 100;
+  w.pPosX[0] = 0; w.pPosY[0] = 2; w.pPosZ[0] = 0;
+  w.pYaw[0] = Math.PI * 0.5;
+  const av = defaultAvatar();
+  av.head = 0;
+  av.torso = 4;
+  av.leftLeg = 8;
+  av.face = 3;
+  av.tshirt = 2;
+  w.setPlayerAvatar(0, av);
+  w.killPlayer(0, -1);
+
+  const ragIndices: number[] = [];
+  for (let i = 0; i < 512; i++) {
+    if (w.dActive[i] && w.dRagdollMask[i]) ragIndices.push(i);
+  }
+  assert.equal(ragIndices.length, 6);
+  const torsoRgb = getBrickRGB(av.torso);
+  const headRgb = getBrickRGB(av.head);
+  const tIdx = ragIndices[0];
+  const hIdx = ragIndices[1];
+  assert.ok(Math.hypot(w.dColR[tIdx] - torsoRgb[0], w.dColG[tIdx] - torsoRgb[1], w.dColB[tIdx] - torsoRgb[2]) < 0.05);
+  assert.ok(Math.hypot(w.dColR[hIdx] - headRgb[0], w.dColG[hIdx] - headRgb[1], w.dColB[hIdx] - headRgb[2]) < 0.05);
+  assert.equal(w.dMat[tIdx], MAT_TSHIRT);
+  assert.equal(w.dParam[tIdx], av.tshirt);
+  assert.equal(w.dMat[hIdx], MAT_HEAD);
+  assert.equal(w.dParam[hIdx], av.face);
+});
+
+test('Studio makeCarDemoTemplate drives forward and turns via revoluteWithAxes & differential steering', async () => {
+  await initRapierPhysics();
+  const tpl = makeCarDemoTemplate();
+  const w = new WorldState();
+  const rb = new RapierPhysicsBackend();
+  w.physicsBackend = rb;
+  loadCustomPlace(w, tpl.bricks, undefined, -28, tpl.joints, undefined, undefined, tpl.skybox);
+  stepWorld(w, 1 / 60);
+  let seatIdx = -1;
+  for (let i = 0; i < w.brickCount; i++) if (w.bFlags[i] & BF_SEAT) { seatIdx = i; break; }
+  assert.ok(seatIdx >= 0);
+  w.pConnected[0] = 1; w.pAlive[0] = 1;
+  w.pPosX[0] = w.bPosX[seatIdx]; w.pPosY[0] = w.bPosY[seatIdx] + 1; w.pPosZ[0] = w.bPosZ[seatIdx];
+  assert.ok(trySeatPlayerOnBrick(w, 0, seatIdx));
+  const sx = w.bPosX[seatIdx], sz = w.bPosZ[seatIdx];
+  w.inMoveZ[0] = -1; w.inMoveX[0] = 0;
+  for (let f = 0; f < 90; f++) stepWorld(w, 1 / 60);
+  assert.ok(Math.hypot(w.bPosX[seatIdx] - sx, w.bPosZ[seatIdx] - sz) > 3.0);
+  const preX = w.bPosX[seatIdx];
+  w.inMoveX[0] = -1;
+  for (let f = 0; f < 60; f++) stepWorld(w, 1 / 60);
+  assert.ok(Math.abs(w.bPosX[seatIdx] - preX) > 0.5);
 });

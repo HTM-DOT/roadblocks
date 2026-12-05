@@ -2488,7 +2488,7 @@ export class RoadblocksStudioEngine {
     if (e.code === 'Delete' || e.code === 'Backspace') { this.deleteSelected(); return; }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyD') { e.preventDefault(); this.duplicateSelected(); return; }
     if (e.code === 'Escape') { this.selectedIndices.clear(); this.onChange(); return; }
-    if (!e.ctrlKey && !e.metaKey && /^Digit[1-7]$/.test(e.code)) {
+    if (!e.ctrlKey && !e.metaKey && /^Digit[1-8]$/.test(e.code)) {
       this.tool = STUDIO_TOOL_KEYS[Number(e.code.slice(5)) - 1];
       this.hoverHandle = null;
       this.onChange();

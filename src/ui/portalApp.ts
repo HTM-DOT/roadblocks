@@ -732,10 +732,31 @@ export class BloxPortalApp {
       this.topbarEl.querySelector('#nav-mobile-search') as HTMLInputElement | null,
       this.topbarEl.querySelector('#nav-mobile-search-results') as HTMLElement | null
     );
+    const deskInput = this.topbarEl.querySelector('#nav-desktop-search') as HTMLInputElement | null;
     bindSearchBox(
-      this.topbarEl.querySelector('#nav-desktop-search') as HTMLInputElement | null,
+      deskInput,
       this.topbarEl.querySelector('#nav-desktop-search-results') as HTMLElement | null
     );
+    deskInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.desktopSearchOpen) {
+        this.desktopSearchOpen = false;
+        this.renderTopbar();
+      }
+    });
+    if (this.desktopSearchOpen) {
+      const onOutside = (ev: MouseEvent) => {
+        const pop = this.topbarEl.querySelector('#nav-search-popover');
+        const btn = this.topbarEl.querySelector('#nav-search-toggle');
+        const t = ev.target as Node | null;
+        if (t && (pop?.contains(t) || btn?.contains(t))) return;
+        document.removeEventListener('click', onOutside);
+        if (this.desktopSearchOpen) {
+          this.desktopSearchOpen = false;
+          this.renderTopbar();
+        }
+      };
+      window.setTimeout(() => document.addEventListener('click', onOutside), 0);
+    }
     this.topbarEl.querySelector('#nav-conn-pill')?.addEventListener('click', () => this.openConnectionModal());
     this.topbarEl.querySelectorAll('.js-switch-mode').forEach((b) => b.addEventListener('click', () => platformApi.openModeChooser()));
     this.topbarEl.querySelectorAll('.js-go-online').forEach((b) => b.addEventListener('click', async () => {

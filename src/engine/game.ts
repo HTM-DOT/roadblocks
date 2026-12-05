@@ -110,7 +110,7 @@ export interface EngineOptions {
   localName?: string;
   localAvatar?: AvatarConfig;
   localCustomTShirt?: number[] | null;
-  customPlace?: { title: string; corridor?: boolean; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; customSfx?: CustomSfxAsset[]; customTools?: CustomToolDef[]; customGui?: import('./gui').GuiElement[]; customAnimations?: CustomAnimation[]; joints?: import('../../server/types').JointDef[]; teams?: import('../../server/types').PlaceTeamDef[]; killPlaneY?: number };
+  customPlace?: { title: string; corridor?: boolean; bricks: SerializedBrick[]; tools: number[]; scripts?: BlockScriptDoc[]; customSfx?: CustomSfxAsset[]; customTools?: CustomToolDef[]; customGui?: import('./gui').GuiElement[]; customAnimations?: CustomAnimation[]; joints?: import('../../server/types').JointDef[]; teams?: import('../../server/types').PlaceTeamDef[]; killPlaneY?: number; skybox?: string };
   onScriptLog?: (line: string) => void;
   onAwardTix?: (amount: number) => void;
   onHasGamepass?: (passRef: string) => boolean;
@@ -226,6 +226,7 @@ export class BloxGameEngine {
   private hoverHitScratch: RaycastHit = { brickIdx: -1, dist: 0, hx: 0, hy: 0, hz: 0, nx: 0, ny: 0, nz: 0 };
   private lastHoverCheckMs = 0;
   private prevLocalSwimming = 0;
+  private rapierRequested = false;
   public hoveredClickScreenX = 0;
   public hoveredClickScreenY = 0;
   private currentFovDeg = 65;
@@ -435,7 +436,8 @@ export class BloxGameEngine {
           this.opts.customPlace.killPlaneY ?? -28,
           this.opts.customPlace.joints,
           this.opts.customPlace.customTools,
-          this.opts.customPlace.teams
+          this.opts.customPlace.teams,
+          this.opts.customPlace.skybox
         );
         this.world.physicsDirty = true;
         this.gui = new GuiState(this.opts.customPlace.customGui ?? []);
@@ -554,7 +556,8 @@ export class BloxGameEngine {
               this.opts.customPlace.killPlaneY ?? -28,
               this.opts.customPlace.joints,
               this.opts.customPlace.customTools,
-              this.opts.customPlace.teams
+              this.opts.customPlace.teams,
+              this.opts.customPlace.skybox
             );
             this.world.physicsDirty = true;
             this.guiLayer?.reset();
@@ -573,6 +576,7 @@ export class BloxGameEngine {
            (roundId !== undefined && roundId !== this.world.roundId));
         if (mode !== this.world.mode || sameDisasterNewMap) {
           loadMap(this.world, mode, mode === MODE_DISASTER ? undefined : disaster, mapId);
+          this.ensureRapierIfNeeded();
           if (roundId !== undefined) this.world.roundId = roundId;
           if (disaster2 !== undefined) this.world.disasterType2 = disaster2;
           if (event !== undefined) this.world.disasterEvent = event;
@@ -592,6 +596,13 @@ export class BloxGameEngine {
     this.initPlayersAndHub();
     const rapierBackend = new RapierPhysicsBackend();
     this.world.physicsBackend = rapierBackend;
+    this.ensureRapierIfNeeded();
+    this.bindEvents();
+    this.exposeAutomationAPI();
+  }
+
+  private ensureRapierIfNeeded(): void {
+    if (this.rapierRequested || this.disposed) return;
     let needsRapier = this.world.joints.length > 0;
     if (!needsRapier) {
       const n = this.world.brickCount;
@@ -603,12 +614,11 @@ export class BloxGameEngine {
       }
     }
     if (needsRapier) {
+      this.rapierRequested = true;
       void initRapierPhysics().then((ok) => {
         if (ok && !this.disposed) this.world.physicsDirty = true;
       });
     }
-    this.bindEvents();
-    this.exposeAutomationAPI();
   }
 
   private initPlayersAndHub(): void {
@@ -630,7 +640,8 @@ export class BloxGameEngine {
         this.opts.customPlace.killPlaneY ?? -28,
         this.opts.customPlace.joints,
         this.opts.customPlace.customTools,
-        this.opts.customPlace.teams
+        this.opts.customPlace.teams,
+        this.opts.customPlace.skybox
       );
       this.scriptRuntime.loadScripts(this.opts.customPlace.scripts || []);
       this.scriptRuntime.triggerGameStart();
@@ -793,6 +804,7 @@ export class BloxGameEngine {
   public selectMinigame(mode: number, disasterOverride?: number, mapOverride?: number): void {
     if (this.net.role === 'client') return;
     loadMap(this.world, mode, disasterOverride, mapOverride);
+    this.ensureRapierIfNeeded();
     this.roundStartMs = performance.now();
     this.sound.playRoundChime();
     if (mode === MODE_DISASTER) {

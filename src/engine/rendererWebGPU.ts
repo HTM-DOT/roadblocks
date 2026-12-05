@@ -1586,6 +1586,8 @@ export class WebGPURenderer implements IRenderer {
   private lastShadowWedgeVer = -1;
   private shadowValid = false;
   private lastShadowDynCount = -1;
+  private lastShadowCsm = false;
+  private lastShadowLvpFar = new Float32Array(16);
   private lastStaticBrickVer = -1;
   private lastStaticWedgeVer = -1;
   private uploadedSpheresStaticVersion = -1;
@@ -2272,17 +2274,21 @@ export class WebGPURenderer implements IRenderer {
     for (let k = 0; k < this.meshProps.length; k++) {
       currDynCount += Math.max(0, batches.propCount[k] - batches.propsStaticCount[k]);
     }
-    let shadowDirty = !this.shadowValid || !sameBatches ||
+    const csmNow = !!lightViewProjFar;
+    let shadowDirty = !this.shadowValid || !sameBatches || csmNow !== this.lastShadowCsm ||
       currDynCount > 0 || currDynCount !== this.lastShadowDynCount ||
       batches.staticBrickOpaqueVersion !== this.lastShadowBrickVer ||
       batches.staticWedgeOpaqueVersion !== this.lastShadowWedgeVer;
     if (!shadowDirty) {
       for (let i = 0; i < 16; i++) {
         if (Math.abs(lightViewProj[i] - this.lastShadowLvp[i]) > 1e-5) { shadowDirty = true; break; }
+        if (lightViewProjFar && Math.abs(lightViewProjFar[i] - this.lastShadowLvpFar[i]) > 1e-5) { shadowDirty = true; break; }
       }
     }
     if (shadowDirty) {
       this.lastShadowLvp.set(lightViewProj);
+      if (lightViewProjFar) this.lastShadowLvpFar.set(lightViewProjFar);
+      this.lastShadowCsm = csmNow;
       this.lastShadowBrickVer = batches.staticBrickOpaqueVersion;
       this.lastShadowWedgeVer = batches.staticWedgeOpaqueVersion;
       this.lastShadowDynCount = currDynCount;

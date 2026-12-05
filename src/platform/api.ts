@@ -940,6 +940,7 @@ export class PlatformClient {
     scripts?: BlockScriptDoc[];
     killPlaneY?: number;
     persistentWorld?: boolean;
+    skybox?: string;
     customSfx?: CustomSfxAsset[];
     customTools?: CustomToolDef[];
     customGui?: GuiElement[];
@@ -984,6 +985,7 @@ export class PlatformClient {
           teams: cleanTeams,
           killPlaneY: payload.killPlaneY ?? -28,
           persistentWorld: payload.persistentWorld,
+          skybox: payload.skybox,
           thumbCamera: payload.thumbCamera,
           thumbDataUrl: payload.thumbDataUrl,
         }),
@@ -1039,6 +1041,7 @@ export class PlatformClient {
       teams: cleanTeams !== undefined ? cleanTeams : existing?.teams,
       killPlaneY: payload.killPlaneY ?? -28,
       persistentWorld: payload.persistentWorld ?? false,
+      skybox: payload.skybox ?? existing?.skybox ?? 'classic',
       thumbCamera: payload.thumbCamera,
       thumbDataUrl: payload.thumbDataUrl,
       visits: 0,
@@ -1088,6 +1091,7 @@ export class PlatformClient {
       teams: draft.teams,
       killPlaneY: draft.killPlaneY ?? -28,
       persistentWorld: draft.persistentWorld,
+      skybox: draft.skybox,
       thumbCamera: draft.thumbCamera,
       thumbDataUrl: draft.thumbDataUrl,
     });

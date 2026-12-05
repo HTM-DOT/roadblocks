@@ -10,8 +10,12 @@
 //  - Controlled Player <-> Dynamic Body impulses + Impact Foley telemetry (onBrickImpact)
 
 import type RAPIER_NS from '@dimforge/rapier3d-compat';
+import { AVATAR_BYTES, getBrickRGB } from './avatar';
 import {
   WorldState,
+  MAT_SMOOTH,
+  MAT_HEAD,
+  MAT_TSHIRT,
   MAX_BRICKS,
   MAX_PLAYERS,
   PLAYER_HALF_W,
@@ -174,36 +178,58 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
   /** Spawns a 6-limb R6 Ragdoll connected with Rapier SphericalJoints, rendered via the debris pool. */
   public spawnPlayerRagdoll(world: WorldState, slot: number): boolean {
     const R = RAPIER;
-    if (!R || !this.rWorld || slot < 0 || slot >= MAX_PLAYERS) return false;
+    if (!R || slot < 0 || slot >= MAX_PLAYERS) return false;
+    if (!this.rWorld) {
+      this.rWorld = new R.World({ x: 0, y: -Math.abs(world.gravity || 38), z: 0 });
+    }
     const px = world.pPosX[slot];
     const py = world.pPosY[slot];
     const pz = world.pPosZ[slot];
     const vx = world.pVelX[slot];
     const vy = world.pVelY[slot];
     const vz = world.pVelZ[slot];
+    const yaw = world.pYaw[slot] || 0;
+    const cy = Math.cos(yaw), sy = Math.sin(yaw);
+    const qy = Math.sin(yaw * 0.5), qw = Math.cos(yaw * 0.5);
 
-    // Lazily ensure nearby static colliders are present for ragdoll landing
     this.streamStaticCollidersInAABB(
       world,
       px - STATIC_STREAM_PAD, py - STATIC_STREAM_PAD, pz - STATIC_STREAM_PAD,
       px + STATIC_STREAM_PAD, py + STATIC_STREAM_PAD, pz + STATIC_STREAM_PAD
     );
 
-    const specs: Array<{ ox: number; oy: number; hx: number; hy: number; hz: number; joint?: [number, number, number, number, number, number] }> = [
-      { ox: 0, oy: 3.0, hx: 1.0, hy: 1.0, hz: 0.5 }, // 0: Torso
-      { ox: 0, oy: 4.55, hx: 0.55, hy: 0.55, hz: 0.55, joint: [0, 1.0, 0, 0, -0.55, 0] }, // 1: Head
-      { ox: -1.5, oy: 3.0, hx: 0.48, hy: 0.98, hz: 0.48, joint: [-1.0, 0.85, 0, 0.48, 0.85, 0] }, // 2: LArm
-      { ox: 1.5, oy: 3.0, hx: 0.48, hy: 0.98, hz: 0.48, joint: [1.0, 0.85, 0, -0.48, 0.85, 0] }, // 3: RArm
-      { ox: -0.52, oy: 1.0, hx: 0.48, hy: 0.98, hz: 0.48, joint: [-0.52, -1.0, 0, 0, 0.98, 0] }, // 4: LLeg
-      { ox: 0.52, oy: 1.0, hx: 0.48, hy: 0.98, hz: 0.48, joint: [0.52, -1.0, 0, 0, 0.98, 0] }, // 5: RLeg
+    const avOff = slot * AVATAR_BYTES;
+    const headCol = getBrickRGB(world.pAvatar[avOff + 0]);
+    const torsoCol = getBrickRGB(world.pAvatar[avOff + 1]);
+    const lArmCol = getBrickRGB(world.pAvatar[avOff + 2]);
+    const rArmCol = getBrickRGB(world.pAvatar[avOff + 3]);
+    const lLegCol = getBrickRGB(world.pAvatar[avOff + 4]);
+    const rLegCol = getBrickRGB(world.pAvatar[avOff + 5]);
+    const faceId = world.pAvatar[avOff + 6] || 0;
+    const tshirtId = world.pAvatar[avOff + 8] || 0;
+
+    const specs: Array<{
+      ox: number; oy: number; hx: number; hy: number; hz: number;
+      col: readonly [number, number, number]; mat: number; param: number;
+      joint?: [number, number, number, number, number, number];
+    }> = [
+      { ox: 0, oy: 3.0, hx: 1.0, hy: 1.0, hz: 0.5, col: torsoCol, mat: tshirtId > 0 ? MAT_TSHIRT : MAT_SMOOTH, param: tshirtId },
+      { ox: 0, oy: 4.55, hx: 0.62, hy: 0.62, hz: 0.62, col: headCol, mat: MAT_HEAD, param: faceId, joint: [0, 1.0, 0, 0, -0.62, 0] },
+      { ox: -1.5, oy: 3.0, hx: 0.48, hy: 0.98, hz: 0.48, col: lArmCol, mat: MAT_SMOOTH, param: 0, joint: [-1.0, 0.85, 0, 0.48, 0.85, 0] },
+      { ox: 1.5, oy: 3.0, hx: 0.48, hy: 0.98, hz: 0.48, col: rArmCol, mat: MAT_SMOOTH, param: 0, joint: [1.0, 0.85, 0, -0.48, 0.85, 0] },
+      { ox: -0.52, oy: 1.0, hx: 0.48, hy: 0.98, hz: 0.48, col: lLegCol, mat: MAT_SMOOTH, param: 0, joint: [-0.52, -1.0, 0, 0, 0.98, 0] },
+      { ox: 0.52, oy: 1.0, hx: 0.48, hy: 0.98, hz: 0.48, col: rLegCol, mat: MAT_SMOOTH, param: 0, joint: [0.52, -1.0, 0, 0, 0.98, 0] },
     ];
 
     const bodies: RAPIER_NS.RigidBody[] = [];
     const debrisSlots: number[] = [];
     for (let k = 0; k < specs.length; k++) {
       const sp = specs[k];
+      const wx = px + sp.ox * cy;
+      const wz = pz - sp.ox * sy;
       const rbDesc = R.RigidBodyDesc.dynamic()
-        .setTranslation(px + sp.ox, py + sp.oy, pz)
+        .setTranslation(wx, py + sp.oy, wz)
+        .setRotation({ x: 0, y: qy, z: 0, w: qw })
         .setLinearDamping(0.25)
         .setAngularDamping(0.35);
       const rb = this.rWorld.createRigidBody(rbDesc);
@@ -227,7 +253,9 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
         h.setContactsEnabled(false);
       }
 
-      const dIdx = world.spawnDebris(px + sp.ox, py + sp.oy, pz, vx, vy, vz, sp.hx, sp.hy, sp.hz, 0.85, 0.72, 0.25, 0, 3.0);
+      const dIdx = world.spawnDebris(wx, py + sp.oy, wz, vx, vy, vz, sp.hx, sp.hy, sp.hz, sp.col[0], sp.col[1], sp.col[2], sp.mat, 3.0, sp.param);
+      const qo = dIdx * 4;
+      world.dQuat[qo] = 0; world.dQuat[qo + 1] = qy; world.dQuat[qo + 2] = 0; world.dQuat[qo + 3] = qw;
       world.dRagdollMask[dIdx] = 1;
       debrisSlots.push(dIdx);
     }
@@ -550,7 +578,22 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
     if (isRevolute) {
       const ax = rec.axis || [0, 1, 0];
       const axLen = Math.hypot(ax[0], ax[1], ax[2]) || 1;
-      jData = R.JointData.revolute(aA, aB, { x: ax[0] / axLen, y: ax[1] / axLen, z: ax[2] / axLen });
+      const ax1 = { x: ax[0] / axLen, y: ax[1] / axLen, z: ax[2] / axLen };
+      const rotByQuat = (v: { x: number; y: number; z: number }, q: { x: number; y: number; z: number; w: number }) => {
+        const tx = 2 * (q.y * v.z - q.z * v.y);
+        const ty = 2 * (q.z * v.x - q.x * v.z);
+        const tz = 2 * (q.x * v.y - q.y * v.x);
+        return {
+          x: v.x + q.w * tx + (q.y * tz - q.z * ty),
+          y: v.y + q.w * ty + (q.z * tx - q.x * tz),
+          z: v.z + q.w * tz + (q.x * ty - q.y * tx),
+        };
+      };
+      const axWorld = rotByQuat(ax1, rA);
+      const ax2 = rotByQuat(axWorld, { x: -rB.x, y: -rB.y, z: -rB.z, w: rB.w });
+      jData = typeof (R.JointData as any).revoluteWithAxes === 'function'
+        ? (R.JointData as any).revoluteWithAxes(aA, aB, ax1, ax2)
+        : R.JointData.revolute(aA, aB, ax1);
     } else if (rec.type === 'spring') {
       const rest = rec.restLength ?? Math.max(0.5, Math.hypot(tB.x - tA.x, tB.y - tA.y, tB.z - tA.z));
       jData = R.JointData.spring(rest, rec.stiffness ?? 60, rec.damping ?? 6, aA, aB);
@@ -1211,7 +1254,20 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       const steer = -world.inMoveX[p];    // A = left (+1), D = right (-1)
       const hasInput = Math.abs(throttle) > 0.05 || Math.abs(steer) > 0.05;
 
-      // Drive all hinge/motor joints coupled to any brick in the welded chassis
+      const qo = seatB * 4;
+      const qx = world.bQuat[qo];
+      const qy = world.bQuat[qo + 1];
+      const qz = world.bQuat[qo + 2];
+      const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
+      // Forward (0, 0, -1) & Right (1, 0, 0) axes rotated by seat quaternion
+      const fx = -2 * (qx * qz + qw * qy);
+      const fz = -(1 - 2 * (qx * qx + qy * qy));
+      const rx = 1 - 2 * (qy * qy + qz * qz);
+      const rz = 2 * (qx * qz - qw * qy);
+      const seatPosX = world.bPosX[seatB];
+      const seatPosZ = world.bPosZ[seatB];
+
+      // Drive all hinge/motor joints coupled to any brick in the welded chassis (with differential steering!)
       let hasDriveMotor = false;
       for (let j = 0; j < this.jointEntries.length; j++) {
         const je = this.jointEntries[j];
@@ -1223,12 +1279,16 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
           this.bodyByBrick.get(rec.brickB)?.wakeUp();
         }
         if (rec.driveRole !== 'steer') {
+          const wheelIdx = chassisSet.has(rec.brickA) ? rec.brickB : rec.brickA;
+          const sideDot = (world.bPosX[wheelIdx] - seatPosX) * rx + (world.bPosZ[wheelIdx] - seatPosZ) * rz;
+          const sideSign = sideDot >= 0 ? 1 : -1; // +1 right wheel, -1 left wheel
           const dir = rec.invertDrive ? -1 : 1;
           const maxSpeed = (typeof rec.motorSpeed === 'number' && Math.abs(rec.motorSpeed) > 0.001)
             ? Math.abs(rec.motorSpeed)
             : 18.0;
           const maxTorque = rec.motorMaxTorque ?? 24.0;
-          (je.handle as RAPIER_NS.RevoluteImpulseJoint).configureMotorVelocity(throttle * maxSpeed * dir, maxTorque);
+          const diffDrive = throttle + steer * sideSign * 0.65;
+          (je.handle as RAPIER_NS.RevoluteImpulseJoint).configureMotorVelocity(-diffDrive * maxSpeed * dir, maxTorque);
           hasDriveMotor = true;
         }
       }
@@ -1237,14 +1297,6 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
         for (let q = 0; q < queue.length; q++) {
           this.bodyByBrick.get(queue[q])?.wakeUp();
         }
-        const qo = seatB * 4;
-        const qx = world.bQuat[qo];
-        const qy = world.bQuat[qo + 1];
-        const qz = world.bQuat[qo + 2];
-        const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
-        // Forward axis (0, 0, -1) rotated by seat quaternion
-        const fx = -2 * (qx * qz + qw * qy);
-        const fz = -(1 - 2 * (qx * qx + qy * qy));
         const mass = Math.max(1, totalMass);
         if (!hasDriveMotor) {
           const driveImp = throttle * mass * 26.0 * dt;
@@ -1255,7 +1307,7 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
         }
         if (Math.abs(steer) > 0.05) {
           this.scratchVec.x = 0;
-          this.scratchVec.y = steer * mass * 12.0 * dt;
+          this.scratchVec.y = steer * mass * 48.0 * dt;
           this.scratchVec.z = 0;
           chassisRb.applyTorqueImpulse(this.scratchVec, true);
         }

@@ -721,7 +721,8 @@ export class ServerGameRoom {
         place.killPlaneY ?? -28,
         place.joints,
         place.customTools,
-        place.teams
+        place.teams,
+        place.skybox
       );
       this.allowedToolCount = Math.min(6, this.world.customTools ? this.world.customTools.length : 0);
       this.guiDefs = sanitizeGui(place.customGui);
