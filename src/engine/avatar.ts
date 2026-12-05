@@ -105,6 +105,8 @@ export interface HatDef extends PricedItemDef {
   previewHex: string;
   featured?: boolean;
   portraitMode?: 'bust' | 'full';
+  /** Live (admin-launched JSON) items only: primitive parts drawn by pushHat. */
+  parts?: LiveHatPart[];
 }
 
 export const HAT_DEFS: readonly HatDef[] = [
@@ -139,6 +141,120 @@ export const HAT_DEFS: readonly HatDef[] = [
   { id: 28, name: 'G. Glasses',                currency: 'tix', price: 45,   creator: 'Klautthe', desc: 'Sleek matte-black designer shades with dark angular lenses, silver nose bridge, and wraparound temple arms.', previewHex: '#111114', featured: true },
   { id: 29, name: 'Realistic Sculpted Ears',   currency: 'tix', price: 40,   creator: 'Klautthe', desc: "Anatomically sculpted 3D ears with helix rim, shaded concha, and earlobe that match your avatar's head color.", previewHex: '#eab892' },
 ];
+
+// --- Live JSON hats (launched from the local admin portal, no deploy) ---
+// Avatar hats travel as one byte (packAvatarBytes), so live ids live in 200..255, clear of built-in ids.
+export const LIVE_HAT_MIN_ID = 200;
+export const LIVE_HAT_MAX_ID = 255;
+export const LIVE_HAT_MAX_PARTS = 48;
+// Index = PROP_* kind in instanceBuilder.ts (cyl 0, cone 1, frustum 2, torus 3, corner wedge 4, sphere 5).
+const LIVE_SHAPES = ['cyl', 'cone', 'frustum', 'torus', 'wedge', 'sphere'] as const;
+type Vec3 = [number, number, number];
+
+export interface LiveHatPart {
+  s: (typeof LIVE_SHAPES)[number];
+  /** Position relative to the head top, in head units. */
+  p: Vec3;
+  /** Size (w, h, d). */
+  d: Vec3;
+  c: string;
+  m?: 'smooth' | 'neon';
+  /** Rotation in radians (x, y, z). */
+  r?: Vec3;
+}
+
+export interface LiveHatCompiledPart {
+  k: number; x: number; y: number; z: number; w: number; h: number; d: number;
+  c: RGB; mat: number; rx: number; ry: number; rz: number;
+}
+
+/** Compiled parts by hat id, read by pushHat every frame (no per-frame parsing). */
+export const LIVE_HAT_PARTS = new Map<number, LiveHatCompiledPart[]>();
+const LIVE_HAT_TOP = new Map<number, number>();
+export const liveHatTop = (id: number): number => LIVE_HAT_TOP.get(id) ?? 0;
+
+const HEX_RE = /^#[0-9a-f]{6}$/i;
+const hexRgb = (hex: string): RGB => [
+  parseInt(hex.slice(1, 3), 16) / 255,
+  parseInt(hex.slice(3, 5), 16) / 255,
+  parseInt(hex.slice(5, 7), 16) / 255,
+];
+const vec3 = (v: unknown, lo: number, hi: number): Vec3 | null =>
+  Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === 'number' && Number.isFinite(n) && n >= lo && n <= hi)
+    ? [v[0], v[1], v[2]]
+    : null;
+
+/** Validates an admin-supplied JSON hat. Returns the clean def or an error message. */
+export function sanitizeLiveHat(raw: unknown): HatDef | string {
+  if (!raw || typeof raw !== 'object') return 'Item must be a JSON object.';
+  const o = raw as Record<string, unknown>;
+  const id = o.id;
+  if (typeof id !== 'number' || !Number.isInteger(id) || id < LIVE_HAT_MIN_ID || id > LIVE_HAT_MAX_ID) {
+    return `id must be an integer from ${LIVE_HAT_MIN_ID} to ${LIVE_HAT_MAX_ID}.`;
+  }
+  const name = typeof o.name === 'string' ? o.name.trim() : '';
+  if (!name || name.length > 40) return 'name is required (max 40 chars).';
+  const desc = typeof o.desc === 'string' ? o.desc.trim().slice(0, 200) : '';
+  const currency = o.currency ?? 'tix';
+  if (currency !== 'free' && currency !== 'tix' && currency !== 'bux') return 'currency must be free, tix or bux.';
+  const price = currency === 'free' ? 0 : o.price;
+  if (typeof price !== 'number' || !Number.isInteger(price) || price < 0 || price > 1_000_000) return 'price must be an integer 0..1000000.';
+  if (!Array.isArray(o.parts) || o.parts.length < 1 || o.parts.length > LIVE_HAT_MAX_PARTS) {
+    return `parts must be an array of 1..${LIVE_HAT_MAX_PARTS} shapes.`;
+  }
+  const parts: LiveHatPart[] = [];
+  for (let i = 0; i < o.parts.length; i++) {
+    const q = o.parts[i] as Record<string, unknown> | null;
+    if (!q || typeof q !== 'object') return `parts[${i}] must be an object.`;
+    if (!LIVE_SHAPES.includes(q.s as LiveHatPart['s'])) return `parts[${i}].s must be one of ${LIVE_SHAPES.join(', ')}.`;
+    const p = vec3(q.p, -4, 4);
+    if (!p) return `parts[${i}].p must be [x,y,z] within -4..4.`;
+    const d = vec3(q.d, 0.001, 5);
+    if (!d) return `parts[${i}].d must be [w,h,d] within 0.001..5.`;
+    if (typeof q.c !== 'string' || !HEX_RE.test(q.c)) return `parts[${i}].c must be a #rrggbb color.`;
+    if (q.m !== undefined && q.m !== 'smooth' && q.m !== 'neon') return `parts[${i}].m must be smooth or neon.`;
+    const r = q.r === undefined ? undefined : vec3(q.r, -7, 7);
+    if (r === null) return `parts[${i}].r must be [rx,ry,rz] radians within -7..7.`;
+    const part: LiveHatPart = { s: q.s as LiveHatPart['s'], p, d, c: q.c.toLowerCase() };
+    if (q.m) part.m = q.m;
+    if (r) part.r = r;
+    parts.push(part);
+  }
+  const previewHex = typeof o.previewHex === 'string' && HEX_RE.test(o.previewHex) ? o.previewHex : parts[0].c;
+  const def: HatDef = { id, name, desc, currency, price, creator: 'Klautthe', previewHex, parts };
+  if (o.featured === true) def.featured = true;
+  if (o.limitedUStock !== undefined) {
+    const s = o.limitedUStock;
+    if (typeof s !== 'number' || !Number.isInteger(s) || s < 1 || s > 100_000) return 'limitedUStock must be an integer 1..100000.';
+    def.limitedUStock = s;
+  }
+  return def;
+}
+
+/** Replaces every live hat in HAT_DEFS (and the render tables) with `defs`. */
+export function registerLiveHats(defs: readonly HatDef[]): void {
+  // HAT_DEFS is readonly for callers; live items are the one sanctioned runtime mutation.
+  const all = HAT_DEFS as HatDef[];
+  for (let i = all.length - 1; i >= 0; i--) if (all[i].id >= LIVE_HAT_MIN_ID) all.splice(i, 1);
+  LIVE_HAT_PARTS.clear();
+  LIVE_HAT_TOP.clear();
+  for (const def of defs) {
+    if (!def.parts || def.id < LIVE_HAT_MIN_ID || def.id > LIVE_HAT_MAX_ID) continue;
+    all.push(def);
+    let top = 0;
+    LIVE_HAT_PARTS.set(def.id, def.parts.map((q) => {
+      top = Math.max(top, q.p[1] + q.d[1] * 0.5);
+      return {
+        k: LIVE_SHAPES.indexOf(q.s),
+        x: q.p[0], y: q.p[1], z: q.p[2], w: q.d[0], h: q.d[1], d: q.d[2],
+        c: hexRgb(q.c),
+        mat: q.m === 'neon' ? 2 : 1, // MAT_NEON / MAT_SMOOTH (physics.ts)
+        rx: q.r?.[0] ?? 0, ry: q.r?.[1] ?? 0, rz: q.r?.[2] ?? 0,
+      };
+    }));
+    LIVE_HAT_TOP.set(def.id, top);
+  }
+}
 
 /** Shop label for a hat: Free, Tix, or R$. */
 export const hatPriceLabel = (h: HatDef): string => formatItemPrice(h);
@@ -365,7 +481,9 @@ export function sanitizeAvatar(raw: Partial<AvatarConfig> | null | undefined): A
     leftLeg: clampIdx(raw.leftLeg, maxC, def.leftLeg),
     rightLeg: clampIdx(raw.rightLeg, maxC, def.rightLeg),
     face: clampIdx(raw.face, FACE_DEFS.length, def.face),
-    hat: clampIdx(raw.hat, HAT_DEFS.length, def.hat),
+    hat: typeof raw.hat === 'number' && raw.hat >= LIVE_HAT_MIN_ID && LIVE_HAT_PARTS.has(raw.hat)
+      ? raw.hat
+      : clampIdx(raw.hat, HAT_DEFS.length, def.hat),
     tshirt: clampIdx(raw.tshirt, TSHIRT_DEFS.length, def.tshirt),
   };
 }

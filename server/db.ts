@@ -22,6 +22,7 @@ import type {
   HighScoreRecord,
   PrivateMessageRecord,
 } from './types';
+import { isUserBanned } from './types';
 import {
   createDailyQuestState,
   ensureDailyQuestState,
@@ -36,6 +37,7 @@ import {
   isItemFree,
   defaultAvatar,
   sanitizeAvatar,
+  registerLiveHats,
   type AvatarConfig,
   type OfficialAccountSpec,
 } from '../src/engine/avatar';
@@ -366,6 +368,7 @@ export class RoadblocksRepository {
       : initial;
 
     const repo = new RoadblocksRepository(backend, merged);
+    registerLiveHats(repo.state.liveItems || []);
     bootstrapLimitedCatalog(repo.state);
     finalizeDueLimiteds(repo.state);
     repo.pruneExpiredSessions();
@@ -448,6 +451,7 @@ export class RoadblocksRepository {
           trades: loaded.trades || {},
           gamepasses: loaded.gamepasses && typeof loaded.gamepasses === 'object' && !Array.isArray(loaded.gamepasses) ? loaded.gamepasses : {},
         };
+        registerLiveHats(this.state.liveItems || []);
         bootstrapLimitedCatalog(this.state);
         finalizeDueLimiteds(this.state);
       }
@@ -563,7 +567,7 @@ export class RoadblocksRepository {
       return null;
     }
     const u = this.state.users[sess.userId] || null;
-    return u && !u.isOfficial ? u : null;
+    return u && !u.isOfficial && !isUserBanned(u) ? u : null;
   }
 
   public deleteSession(token: string): void {

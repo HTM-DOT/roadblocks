@@ -1,0 +1,370 @@
+// Local-only Admin Portal API + public live feed (site banners, seasonal theme, live JSON hats).
+// Admin routes answer only to requests made on this PC (not through the Cloudflare/Tailscale tunnel)
+// AND carrying the per-process admin key, which the /admin page receives when served locally.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import express, { type Express, type Request, type Response, type NextFunction } from 'express';
+import type { RoadblocksRepository } from './db';
+import type { WsRoomHub } from './rooms';
+import { activeSiteTheme, isUserBanned, SITE_THEMES, type SiteNotice, type UserRecord } from './types';
+import { bootstrapLimitedCatalog, promoteItemToLimited } from './economy';
+import { HAT_DEFS, LIVE_HAT_MIN_ID, registerLiveHats, sanitizeLiveHat, type HatDef } from '../src/engine/avatar';
+
+const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
+const PROXY_HEADERS = ['cf-connecting-ip', 'cf-ray', 'x-forwarded-for', 'x-real-ip', 'forwarded', 'tailscale-user-login'];
+const MAX_LOG = 500;
+const HEX_RE = /^#[0-9a-f]{6}$/i;
+
+/** True only for a direct loopback connection (tunnels connect from loopback but always add proxy headers). */
+export function isDirectLocalRequest(req: Pick<Request, 'socket' | 'headers'>): boolean {
+  if (!LOOPBACK.has(req.socket.remoteAddress || '')) return false;
+  return !PROXY_HEADERS.some((h) => req.headers[h] !== undefined);
+}
+
+export function activeNotices(notices: readonly SiteNotice[] | undefined, nowMs = Date.now()): SiteNotice[] {
+  return (notices || []).filter((n) => n.startsAt <= nowMs && (n.endsAt === null || n.endsAt > nowMs));
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const x = Buffer.from(a);
+  const y = Buffer.from(b);
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+}
+
+const str = (v: unknown, max: number): string => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const isLimitedHat = (repo: RoadblocksRepository, hatId: number): boolean => {
+  const st = repo.state.limitedMeta?.[`hat:${hatId}`]?.status;
+  return st === 'limited' || st === 'limited-u';
+};
+
+function publicUserView(u: UserRecord) {
+  const { passwordHash: _ph, salt: _s, ...rest } = u;
+  return { ...rest, banned: isUserBanned(u) };
+}
+
+export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hub: WsRoomHub): void {
+  const adminKey = process.env.ROADBLOCKS_ADMIN_KEY?.trim() || crypto.randomBytes(24).toString('hex');
+
+  const log = (action: string, target: string, detail?: string): void => {
+    const list = (repo.state.adminLog ||= []);
+    list.push({ at: Date.now(), action, target, detail });
+    if (list.length > MAX_LOG) list.splice(0, list.length - MAX_LOG);
+    repo.scheduleSave();
+  };
+
+  // --- Public live feed (polled by the site) ---
+  app.get('/api/live', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      notices: activeNotices(repo.state.siteNotices),
+      theme: activeSiteTheme(repo.state.siteTheme),
+      items: repo.state.liveItems || [],
+    });
+  });
+
+  // --- The portal page itself (local/admin-portal.html, git-ignored) ---
+  app.get('/admin', (req, res) => {
+    if (!isDirectLocalRequest(req)) { res.status(404).send('Not found.'); return; }
+    const file = path.resolve(process.cwd(), 'local', 'admin-portal.html');
+    if (!fs.existsSync(file)) { res.status(404).send('local/admin-portal.html not found on this machine.'); return; }
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.send(fs.readFileSync(file, 'utf8').split('__ADMIN_KEY__').join(adminKey));
+  });
+
+  // --- Admin API ---
+  const r = express.Router();
+  r.use((req: Request, res: Response, next: NextFunction) => {
+    const supplied = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    if (!isDirectLocalRequest(req) || !safeEqual(supplied, adminKey)) { res.status(404).json({ error: 'Not found.' }); return; }
+    next();
+  });
+
+  const findUser = (req: Request, res: Response): UserRecord | null => {
+    const u = repo.findUserById(req.params.id);
+    if (!u || u.isOfficial) { res.status(404).json({ error: 'User not found.' }); return null; }
+    return u;
+  };
+
+  r.get('/overview', (_req, res) => {
+    const users = Object.values(repo.state.users).filter((u) => !u.isOfficial);
+    const day = Date.now() - 86_400_000;
+    const rooms = hub.adminListRooms();
+    res.json({
+      storage: repo.storageKind,
+      users: users.length,
+      signups24h: users.filter((u) => u.createdAt > day).length,
+      banned: users.filter((u) => isUserBanned(u)).length,
+      tixSupply: users.reduce((s, u) => s + u.tix, 0),
+      roadbuxSupply: users.reduce((s, u) => s + u.roadbux, 0),
+      places: Object.keys(repo.state.places).length,
+      rooms: rooms.length,
+      playersInGame: rooms.reduce((s, x) => s + x.members.length, 0),
+      liveItems: (repo.state.liveItems || []).length,
+      activeNotices: activeNotices(repo.state.siteNotices).length,
+      limiteds: Object.values(repo.state.limitedMeta || {}).filter((m) => m.status === 'limited' || m.status === 'limited-u').length,
+      ...hub.getTransportStats(),
+    });
+  });
+
+  r.get('/users', (req, res) => {
+    const q = str(req.query.q, 40).toLowerCase();
+    const list = Object.values(repo.state.users)
+      .filter((u) => !u.isOfficial && (!q || u.usernameLower.includes(q) || u.id === q))
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, 100)
+      .map((u) => ({ id: u.id, username: u.username, createdAt: u.createdAt, lastLoginDate: u.lastLoginDate, tix: u.tix, roadbux: u.roadbux, banned: isUserBanned(u), presence: hub.getUserPresence(u.id).status }));
+    res.json({ users: list });
+  });
+
+  r.get('/users/:id', (req, res) => {
+    const u = findUser(req, res);
+    if (!u) return;
+    const sessions = Object.values(repo.state.sessions).filter((s) => s.userId === u.id);
+    const st = repo.state;
+    res.json({
+      user: publicUserView(u),
+      presence: hub.getUserPresence(u.id),
+      sessions: { count: sessions.length, lastCreatedAt: Math.max(0, ...sessions.map((s) => s.createdAt)) },
+      limiteds: Object.values(st.limitedInstances || {}).filter((i) => i.ownerId === u.id),
+      places: Object.values(st.places).filter((p) => p.creatorId === u.id).map((p) => ({ id: p.id, title: p.title, visits: p.visits, brickCount: p.brickCount, updatedAt: p.updatedAt })),
+      trades: Object.values(st.trades || {}).filter((t) => t.fromUserId === u.id || t.toUserId === u.id).length,
+      friends: st.friendships.filter((f) => f.status === 'accepted' && (f.fromUserId === u.id || f.toUserId === u.id)).length,
+      messagesSent: (st.messages || []).filter((m) => m.fromUserId === u.id).length,
+      feedPosts: st.feed.filter((p) => p.userId === u.id).slice(-20),
+      customItems: Object.values(st.customCatalog).filter((i) => i.creatorId === u.id).map((i) => ({ id: i.id, name: i.name, createdAt: i.createdAt })),
+      adminLog: (st.adminLog || []).filter((e) => e.target === u.id).slice(-50),
+    });
+  });
+
+  r.post('/users/:id/ban', (req, res) => {
+    const u = findUser(req, res);
+    if (!u) return;
+    const reason = str(req.body?.reason, 200) || 'Violation of the Roadblocks rules.';
+    const hours = num(req.body?.hours);
+    u.ban = { reason, until: hours && hours > 0 ? Date.now() + hours * 3_600_000 : null, at: Date.now() };
+    for (const [tok, s] of Object.entries(repo.state.sessions)) if (s.userId === u.id) delete repo.state.sessions[tok];
+    const kicked = hub.disconnectUser(u.id, `Your account was banned: ${reason}`);
+    log('ban', u.id, `${u.username}: ${reason} (${hours && hours > 0 ? `${hours}h` : 'permanent'})`);
+    res.json({ ok: true, ban: u.ban, kicked });
+  });
+
+  r.post('/users/:id/unban', (req, res) => {
+    const u = findUser(req, res);
+    if (!u) return;
+    delete u.ban;
+    log('unban', u.id, u.username);
+    res.json({ ok: true });
+  });
+
+  r.post('/users/:id/kick', (req, res) => {
+    const u = findUser(req, res);
+    if (!u) return;
+    const kicked = hub.disconnectUser(u.id, str(req.body?.reason, 200) || 'You were disconnected by an admin.');
+    log('kick', u.id, u.username);
+    res.json({ ok: true, kicked });
+  });
+
+  r.post('/users/:id/logout', (req, res) => {
+    const u = findUser(req, res);
+    if (!u) return;
+    let n = 0;
+    for (const [tok, s] of Object.entries(repo.state.sessions)) if (s.userId === u.id) { delete repo.state.sessions[tok]; n++; }
+    log('logout-all', u.id, `${u.username}: ${n} sessions`);
+    res.json({ ok: true, sessions: n });
+  });
+
+  r.post('/users/:id/currency', async (req, res) => {
+    const dTix = Math.trunc(num(req.body?.tix) ?? 0);
+    const dBux = Math.trunc(num(req.body?.roadbux) ?? 0);
+    const out = await repo.withEconomyLock(() => {
+      const u = repo.findUserById(req.params.id);
+      if (!u || u.isOfficial) return null;
+      u.tix = Math.max(0, u.tix + dTix);
+      u.roadbux = Math.max(0, u.roadbux + dBux);
+      log('currency', u.id, `${u.username}: tix ${dTix >= 0 ? '+' : ''}${dTix}, R$ ${dBux >= 0 ? '+' : ''}${dBux}`);
+      return { tix: u.tix, roadbux: u.roadbux };
+    });
+    if (!out) { res.status(404).json({ error: 'User not found.' }); return; }
+    res.json({ ok: true, ...out });
+  });
+
+  r.post('/users/:id/hats', async (req, res) => {
+    const hatId = Math.trunc(num(req.body?.hatId) ?? -1);
+    const revoke = req.body?.action === 'revoke';
+    const out = await repo.withEconomyLock(() => {
+      const u = repo.findUserById(req.params.id);
+      if (!u || u.isOfficial) return { status: 404, error: 'User not found.' };
+      if (hatId <= 0 || !HAT_DEFS.some((h) => h.id === hatId)) return { status: 404, error: 'Hat not found.' };
+      if (isLimitedHat(repo, hatId)) return { status: 400, error: 'Limited items are serial instances; grant/revoke is disabled for them.' };
+      if (revoke) {
+        u.ownedHats = u.ownedHats.filter((h) => h !== hatId);
+        if (u.avatar.hat === hatId) u.avatar.hat = 0;
+      } else if (!u.ownedHats.includes(hatId)) {
+        u.ownedHats.push(hatId);
+      }
+      log(revoke ? 'revoke-hat' : 'grant-hat', u.id, `${u.username}: hat ${hatId}`);
+      return { status: 200, ownedHats: u.ownedHats };
+    });
+    if (out.status !== 200) { res.status(out.status).json({ error: out.error }); return; }
+    res.json({ ok: true, ownedHats: out.ownedHats });
+  });
+
+  r.post('/users/:id/moderate', (req, res) => {
+    const u = findUser(req, res);
+    if (!u) return;
+    if (req.body?.clearBio) u.bio = '';
+    if (req.body?.clearStatus) u.statusBlurb = '';
+    log('moderate-profile', u.id, `${u.username}: ${req.body?.clearBio ? 'bio ' : ''}${req.body?.clearStatus ? 'status' : ''}`);
+    res.json({ ok: true });
+  });
+
+  r.get('/places', (req, res) => {
+    const q = str(req.query.q, 60).toLowerCase();
+    const list = Object.values(repo.state.places)
+      .filter((p) => !q || p.title.toLowerCase().includes(q) || p.id === q || p.creatorName.toLowerCase().includes(q))
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, 100)
+      .map((p) => ({ id: p.id, title: p.title, creatorName: p.creatorName, genre: p.genre, visits: p.visits, likes: p.likes, brickCount: p.brickCount, updatedAt: p.updatedAt }));
+    res.json({ places: list });
+  });
+
+  r.get('/places/:id', (req, res) => {
+    const p = repo.state.places[req.params.id];
+    if (!p) { res.status(404).json({ error: 'Place not found.' }); return; }
+    const { packedBricks: _pb, bricks: _b, scripts, customSfx, customTools, customGui, customAnimations, joints, teams, ...meta } = p;
+    res.json({
+      place: meta,
+      counts: {
+        scripts: scripts?.length ?? 0,
+        customSfx: customSfx?.length ?? 0,
+        customTools: customTools?.length ?? 0,
+        guiElements: customGui?.length ?? 0,
+        animations: customAnimations?.length ?? 0,
+        joints: joints?.length ?? 0,
+        teams: teams?.length ?? 0,
+      },
+      scripts: (scripts || []).map((s) => ({ name: (s as { name?: string }).name ?? '', size: JSON.stringify(s).length })),
+      gamepasses: Object.values(repo.state.gamepasses || {}).filter((g) => g.placeId === p.id),
+      rooms: hub.adminListRooms().filter((x) => x.placeId === p.id),
+      guestbook: (repo.state.guestbook[p.id] || []).slice(-20),
+      highScores: (repo.state.highScores[p.id] || []).slice(0, 20),
+    });
+  });
+
+  r.delete('/places/:id', (req, res) => {
+    const p = repo.state.places[req.params.id];
+    if (!p) { res.status(404).json({ error: 'Place not found.' }); return; }
+    repo.deletePlace(p.id, p.creatorId);
+    log('delete-place', p.creatorId, `${p.title} (${p.id}) by ${p.creatorName}`);
+    res.json({ ok: true });
+  });
+
+  r.get('/rooms', (_req, res) => res.json({ rooms: hub.adminListRooms() }));
+
+  r.get('/notices', (_req, res) => res.json({
+    notices: repo.state.siteNotices || [],
+    theme: repo.state.siteTheme || null,
+    activeTheme: activeSiteTheme(repo.state.siteTheme),
+    now: Date.now(),
+  }));
+
+  r.put('/theme', (req, res) => {
+    const name = req.body?.name;
+    if (!SITE_THEMES.includes(name)) { res.status(400).json({ error: `name must be one of ${SITE_THEMES.join(', ')}.` }); return; }
+    const endsAt = num(req.body?.endsAt);
+    if (endsAt !== null && endsAt <= Date.now()) { res.status(400).json({ error: 'endsAt must be in the future.' }); return; }
+    if (name === 'none') delete repo.state.siteTheme;
+    else repo.state.siteTheme = { name, endsAt, setAt: Date.now() };
+    log('set-theme', name, endsAt ? `until ${new Date(endsAt).toISOString()}` : 'no end');
+    res.json({ ok: true, theme: repo.state.siteTheme || null });
+  });
+
+  r.post('/notices', (req, res) => {
+    const b = req.body || {};
+    const title = str(b.title, 80);
+    if (!title) { res.status(400).json({ error: 'title is required.' }); return; }
+    const startsAt = num(b.startsAt) ?? Date.now();
+    const endsAt = num(b.endsAt);
+    if (endsAt !== null && endsAt <= startsAt) { res.status(400).json({ error: 'endsAt must be after startsAt.' }); return; }
+    const notice: SiteNotice = {
+      id: crypto.randomBytes(6).toString('hex'),
+      title,
+      body: str(b.body, 400),
+      color: typeof b.color === 'string' && HEX_RE.test(b.color) ? b.color : '#c4281c',
+      startsAt,
+      endsAt,
+      createdAt: Date.now(),
+    };
+    (repo.state.siteNotices ||= []).push(notice);
+    log('create-banner', notice.id, title);
+    res.json({ ok: true, notice });
+  });
+
+  r.delete('/notices/:id', (req, res) => {
+    const list = repo.state.siteNotices || [];
+    const i = list.findIndex((n) => n.id === req.params.id);
+    if (i < 0) { res.status(404).json({ error: 'Notice not found.' }); return; }
+    const [gone] = list.splice(i, 1);
+    log('delete-banner', gone.id, gone.title);
+    res.json({ ok: true });
+  });
+
+  r.get('/items', (_req, res) => {
+    const owners = (id: number) => Object.values(repo.state.users).filter((u) => u.ownedHats.includes(id)).length;
+    res.json({
+      items: (repo.state.liveItems || []).map((d) => ({ ...d, owners: owners(d.id), sales: repo.state.catalogSales[`hat:${d.id}`] || 0, limited: repo.state.limitedMeta?.[`hat:${d.id}`] || null })),
+      builtIn: HAT_DEFS.filter((h) => h.id > 0 && h.id < LIVE_HAT_MIN_ID).map((h) => ({ id: h.id, name: h.name, currency: h.currency, price: h.price, limited: repo.state.limitedMeta?.[`hat:${h.id}`] || null })),
+    });
+  });
+
+  r.put('/items', (req, res) => {
+    const def = sanitizeLiveHat(req.body);
+    if (typeof def === 'string') { res.status(400).json({ error: def }); return; }
+    const list: HatDef[] = (repo.state.liveItems ||= []);
+    const i = list.findIndex((d) => d.id === def.id);
+    if (i >= 0 && isLimitedHat(repo, def.id) && (def.price !== list[i].price || def.currency !== list[i].currency)) {
+      res.status(400).json({ error: 'Item is already Limited: price and currency are locked.' });
+      return;
+    }
+    if (i >= 0) list[i] = def; else list.push(def);
+    registerLiveHats(list);
+    bootstrapLimitedCatalog(repo.state); // mints Limited-U meta for limitedUStock items
+    log(i >= 0 ? 'update-item' : 'launch-item', `hat:${def.id}`, def.name);
+    res.json({ ok: true, item: def });
+  });
+
+  r.delete('/items/:id', (req, res) => {
+    const id = Number(req.params.id);
+    const list = repo.state.liveItems || [];
+    const i = list.findIndex((d) => d.id === id);
+    if (i < 0) { res.status(404).json({ error: 'Live item not found.' }); return; }
+    const owned = Object.values(repo.state.users).some((u) => u.ownedHats.includes(id)) ||
+      Object.values(repo.state.limitedInstances || {}).some((x) => x.itemKey === `hat:${id}`);
+    if (owned) { res.status(409).json({ error: 'Players own this item; it cannot be deleted.' }); return; }
+    const [gone] = list.splice(i, 1);
+    registerLiveHats(list);
+    log('delete-item', `hat:${id}`, gone.name);
+    res.json({ ok: true });
+  });
+
+  r.post('/items/:key/limited', async (req, res) => {
+    const key = req.params.key;
+    const out = await repo.withEconomyLock(() => promoteItemToLimited(repo.state, key));
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    repo.scheduleSave();
+    log('make-limited', key, `${out.mintedOwners} serials minted`);
+    res.json({ ok: true, meta: out.meta, mintedOwners: out.mintedOwners });
+  });
+
+  r.get('/log', (_req, res) => res.json({ log: (repo.state.adminLog || []).slice(-200).reverse() }));
+
+  // Every successful admin mutation persists.
+  app.use('/api/admin/portal', (req, res, next) => {
+    if (req.method !== 'GET') res.on('finish', () => { if (res.statusCode < 400) repo.scheduleSave(); });
+    next();
+  }, r);
+}

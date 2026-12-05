@@ -7,7 +7,7 @@
 
 import { mat4FromPosEulerScale, mat4FromPosQuatScale, clamp } from './math';
 import { BRICK_COLOR } from './colors';
-import { AVATAR_BYTES, getBrickRGB } from './avatar';
+import { AVATAR_BYTES, getBrickRGB, LIVE_HAT_MIN_ID, LIVE_HAT_PARTS } from './avatar';
 import { ANIM_CH_COUNT, MAX_ACCESSORY_BRICKS, findAnimation, sampleAnimation, type CharAccessory, type CharPart, type CharLook, type CustomAnimation } from './charLook';
 import type { CustomToolDef } from '../../server/types';
 import {
@@ -1267,6 +1267,17 @@ export class RenderBatches {
     this.hatSy = sy;
     const HP = Math.PI * 0.5;
     const E = PROP_SPHERE, C = PROP_CYL, K = PROP_CONE, F = PROP_FRUSTUM, T = PROP_TORUS;
+
+    if (hatId >= LIVE_HAT_MIN_ID) {
+      const parts = LIVE_HAT_PARTS.get(hatId);
+      if (parts) {
+        for (let i = 0; i < parts.length; i++) {
+          const q = parts[i];
+          this.hatQ(q.k, q.x, q.y, q.z, q.w, q.h, q.d, q.c, q.mat, q.rx, q.rz, q.ry);
+        }
+      }
+      return;
+    }
 
     if (hatId === 1) {
       // Red Cap: tall rounded crown, deep sweatband hiding the seam, thick curved bill, crest, back adjuster

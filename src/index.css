@@ -1212,3 +1212,61 @@
     transform: none;
   }
 }
+
+/* --- Seasonal site themes: html[data-theme] set from GET /api/live (admin portal) --- */
+/* Each theme defines a 3-stop chrome gradient (--th-1..3), an edge and a page background. */
+html[data-theme="christmas"] { --th-1: #b3261e; --th-2: #8a1a14; --th-3: #5e0f0b; --th-edge: #3d0906; --th-bg: #ebe3de; }
+html[data-theme="halloween"] { --th-1: #e8761c; --th-2: #bf560c; --th-3: #8c3d06; --th-edge: #4a1f02; --th-bg: #e4ddd4; }
+html[data-theme="easter"]    { --th-1: #ec74ad; --th-2: #cf4f8e; --th-3: #a8376f; --th-edge: #6e1f47; --th-bg: #f4e9ef; }
+html[data-theme="newyear"]   { --th-1: #22357a; --th-2: #162563; --th-3: #0c1846; --th-edge: #050b24; --th-bg: #dde1ec; }
+
+/* Site: re-point the shared tokens, then the chrome that hardcodes the cobalt gradient. */
+html[data-theme]:not([data-theme=""]) {
+  --color-rb-blue: var(--th-2);
+  --color-rb-blue-dark: var(--th-3);
+  --color-rb-navy: var(--th-3);
+  --color-rb-bg: var(--th-bg);
+}
+html[data-theme]:not([data-theme=""]) .rbx-topbar {
+  background: linear-gradient(180deg, var(--th-1) 0%, var(--th-2) 52%, var(--th-3) 100%);
+  border-bottom-color: var(--th-edge);
+}
+html[data-theme]:not([data-theme=""]) .rbx-footer {
+  background: linear-gradient(180deg, var(--th-2) 0%, var(--th-3) 100%);
+  border-top-color: var(--th-edge);
+}
+html[data-theme]:not([data-theme=""]) .rbx-btn-blue {
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 50%, rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, var(--th-1) 0%, var(--th-2) 55%, var(--th-3) 100%);
+  border-color: var(--th-edge);
+}
+html[data-theme]:not([data-theme=""]) .rbx-panel-header { box-shadow: inset 0 3px 0 var(--th-1); }
+
+/* In-game: only the basic HUD chrome changes color. */
+html[data-theme]:not([data-theme=""]) .hud-panel,
+html[data-theme]:not([data-theme=""]) .hud-topbar {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--th-1) 94%, transparent) 0%, color-mix(in srgb, var(--th-2) 94%, transparent) 52%, color-mix(in srgb, var(--th-3) 96%, transparent) 100%);
+  border-color: var(--th-edge);
+}
+html[data-theme]:not([data-theme=""]) .hud-panel-cap { border-bottom-color: var(--th-edge); }
+html[data-theme]:not([data-theme=""]) .hud-hp-track { border-color: var(--th-edge); }
+
+/* Light falling decoration (portal only; built in PortalApp.renderThemeDeco). */
+#portal-theme-deco { position: fixed; inset: 0; z-index: 40; pointer-events: none; overflow: hidden; }
+body[data-mode="game"] #portal-theme-deco { display: none; }
+.rb-theme-particle {
+  position: absolute;
+  top: -40px;
+  opacity: 0.55;
+  line-height: 1;
+  animation: rb-theme-fall linear infinite;
+  will-change: transform;
+}
+html[data-theme="christmas"] .rb-theme-particle { color: #ffffff; text-shadow: 0 0 3px rgba(80, 110, 150, 0.9); opacity: 0.8; }
+html[data-theme="newyear"] .rb-theme-particle { width: 7px; height: 12px; border-radius: 2px; opacity: 0.7; }
+@keyframes rb-theme-fall {
+  from { transform: translate3d(0, -5vh, 0) rotate(0deg); }
+  to { transform: translate3d(4vw, 110vh, 0) rotate(320deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  #portal-theme-deco { display: none; }
+}

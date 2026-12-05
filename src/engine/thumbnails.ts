@@ -20,6 +20,7 @@ import {
   type AvatarConfig,
   CLASSIC_AVATAR_PRESETS,
   avatarKey,
+  liveHatTop,
 } from './avatar';
 import { PLACE_BY_ID, type PlaceId, type BadgeDef } from '../platform/places';
 import { loadOfficialPlaceJson, loadOfficialPlaceRecord } from '../platform/officialPlaces/lazy';
@@ -482,7 +483,7 @@ export function renderAvatarPortrait(
   const roomTop = bust ? 1.45 : 1.15;
   const halfH = bust ? 1.6 : 3.0;
   // capped so a future very tall hat can't shrink the face in every headshot on the site
-  const extra = Math.min(0.8, Math.max(0, (HAT_TOP[cfg.hat] ?? 0) - roomTop));
+  const extra = Math.min(0.8, Math.max(0, (HAT_TOP[cfg.hat] ?? liveHatTop(cfg.hat)) - roomTop));
   const k = 1 + (extra * 0.5) / halfH;
   const target: [number, number, number] = bust ? [0, 4.72 + extra * 0.5, 0] : [0, 2.75 + extra * 0.5, 0];
   const base: readonly [number, number, number] = bust ? [1.3, 5.0, 4.5] : [2.2, 3.6, 8.2];

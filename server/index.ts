@@ -8,12 +8,14 @@ import crypto from 'node:crypto';
 import express, { type Request, type Response } from 'express';
 import { RoadblocksRepository, verifyPassword } from './db';
 import { WsRoomHub } from './rooms';
+import { registerAdminRoutes } from './admin';
 import { InMemoryDataStore, PostgresDataStore, sanitizeDataStoreKey, sanitizeDataStoreValue } from './datastore';
 import {
   MAX_STUDIO_BRICKS,
   packBricks,
   sanitizePlaceForPublicSummary,
   sanitizePlaceForPlay,
+  isUserBanned,
   type UserRecord,
   type UserPublicSummary,
   type PlaceTeamDef,
@@ -290,6 +292,11 @@ export async function startServer(
       }
     } else if (!verifyPassword(pw, user.salt, user.passwordHash)) {
       res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
+    if (isUserBanned(user)) {
+      const until = user.ban!.until ? ` until ${new Date(user.ban!.until).toUTCString()}` : ' permanently';
+      res.status(403).json({ error: `This account is banned${until}. Reason: ${user.ban!.reason}`, ban: user.ban });
       return;
     }
     const dailyStipendAwarded = repo.claimDailyStipend(user);
@@ -1556,6 +1563,8 @@ export async function startServer(
   });
 
   app.get('/api/servers', async (_req, res) => res.json({ servers: await hub.getPublicServersAsync() }));
+
+  registerAdminRoutes(app, repo, hub);
 
   // --- Static Built Frontend (dist/) ---
   if (options?.inlineHtml) {

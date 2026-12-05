@@ -36,6 +36,8 @@ import {
   type DataStorePrimitive,
   type PlayerDataMap,
   type LeaderboardEntry,
+  type SiteNotice,
+  type SiteThemeName,
 } from '../../server/types';
 import { computeSellerPayout } from './economy';
 import { createDailyQuestState, type DailyQuestState } from './quests';
@@ -49,6 +51,8 @@ import {
   BUNDLE_DEFS,
   formatItemPrice,
   isItemFree,
+  registerLiveHats,
+  type HatDef,
 } from '../engine/avatar';
 import { store, getOrCreateDefaultPlayerName } from './store';
 import { sanitizeGui, type GuiElement } from '../engine/gui';
@@ -166,6 +170,10 @@ export class PlatformClient {
   public currentUser: OnlineUserSelf | null = null;
   public guestName: string;
   public dailyStipendBanner = false;
+  /** Active site banners / live events from the admin portal (GET /api/live). */
+  public liveNotices: SiteNotice[] = [];
+  private liveSig = '';
+  private liveTimer = 0;
   public lastConnectError = '';
 
   // Online-only synced state
@@ -460,6 +468,8 @@ export class PlatformClient {
       this.mode = 'online';
       await this.hydrateOnlineState();
       this.openWebSocket();
+      // shortcut: 60 s polling for banners/live items; push over the WebSocket if it must be instant.
+      if (!this.liveTimer) this.liveTimer = window.setInterval(() => { if (this.mode === 'online') void this.refreshLive(); }, 60_000);
       this.emit();
       return true;
     }
@@ -492,6 +502,21 @@ export class PlatformClient {
     return json as T;
   }
 
+  /** Pulls banners, the seasonal theme and live JSON hats; re-registers hats only when the payload changed. */
+  public async refreshLive(emit = true): Promise<void> {
+    try {
+      const res = await this.apiFetch<{ notices: SiteNotice[]; theme?: SiteThemeName; items: HatDef[] }>('/api/live');
+      const sig = JSON.stringify(res);
+      if (sig === this.liveSig) return;
+      this.liveSig = sig;
+      registerLiveHats(res.items || []);
+      this.liveNotices = res.notices || [];
+      // On <html> so both the portal and the in-game HUD (index.css) follow it, even mid-game.
+      document.documentElement.dataset.theme = res.theme && res.theme !== 'none' ? res.theme : '';
+      if (emit) this.emit();
+    } catch { /* older server without /api/live: keep built-in catalog */ }
+  }
+
   public async hydrateOnlineState(): Promise<void> {
     if (!this.isOnline()) return;
     try {
@@ -508,6 +533,7 @@ export class PlatformClient {
         this.apiFetch<{ feed: FeedPostRecord[] }>('/api/feed'),
         this.apiFetch<{ servers: LiveWsServerInfo[] }>('/api/servers'),
       ]);
+      await this.refreshLive(false);
 
       this.currentUser = meRes.user;
       if (meRes.dailyStipendAwarded) this.dailyStipendBanner = true;

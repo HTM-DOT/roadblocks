@@ -154,6 +154,7 @@ export class BloxPortalApp {
   // DOM containers
   private topbarEl!: HTMLElement;
   private coldBannerEl!: HTMLElement;
+  private liveNoticesEl!: HTMLElement;
   private mainEl!: HTMLElement;
   private modalHostEl!: HTMLElement;
   private toastEl!: HTMLElement;
@@ -225,7 +226,7 @@ export class BloxPortalApp {
       this.pendingSync.page = false;
       if (todo.modeChooser) this.renderModeChooserIfNeeded();
       if (todo.topbar) this.renderTopbar();
-      if (todo.coldBanner) this.renderColdBanner();
+      if (todo.coldBanner) { this.renderColdBanner(); this.renderLiveNotices(); }
       if (todo.page && !this.isSearchInputFocused()) this.renderPage();
     };
     this.syncFrameId = typeof requestAnimationFrame === 'function'
@@ -267,6 +268,7 @@ export class BloxPortalApp {
       <div id="portal-shell" class="min-h-screen flex flex-col bg-[#e3e6ea]">
         <header id="portal-topbar" class="rbx-topbar sticky top-0 z-[45]"></header>
         <div id="portal-cold-banner" class="hidden bg-[#1e5ba8] text-white text-xs border-b border-[#0d3466] px-4 py-1.5"></div>
+        <div id="portal-live-notices"></div>
         <main id="portal-main" class="flex-1 w-full max-w-[1180px] mx-auto px-4 py-5"></main>
         <footer id="portal-footer" class="rbx-footer mt-8">
           <nav class="rbx-footer-links" aria-label="Footer">
@@ -282,6 +284,7 @@ export class BloxPortalApp {
     `;
     this.topbarEl = this.root.querySelector('#portal-topbar') as HTMLElement;
     this.coldBannerEl = this.root.querySelector('#portal-cold-banner') as HTMLElement;
+    this.liveNoticesEl = this.root.querySelector('#portal-live-notices') as HTMLElement;
     this.mainEl = this.root.querySelector('#portal-main') as HTMLElement;
     this.modalHostEl = this.root.querySelector('#portal-modal-host') as HTMLElement;
     this.toastEl = this.root.querySelector('#portal-toast') as HTMLElement;
@@ -402,6 +405,62 @@ export class BloxPortalApp {
       this.renderTopbar();
       this.renderPage();
     });
+  }
+
+  /** Site banners and the seasonal theme decoration, published from the local admin portal. */
+  private renderLiveNotices(): void {
+    const dismissed = new Set<string>(JSON.parse(localStorage.getItem('rb-dismissed-notices') || '[]'));
+    const now = Date.now();
+    const list = platformApi.isOnlineMode()
+      ? platformApi.liveNotices.filter((n) => !dismissed.has(n.id) && (n.endsAt === null || n.endsAt > now))
+      : [];
+    this.liveNoticesEl.innerHTML = list.map((n) => {
+      const bg = /^#[0-9a-f]{6}$/i.test(n.color) ? n.color : '#c4281c';
+      const left = n.endsAt ? Math.max(0, n.endsAt - now) : 0;
+      const ends = n.endsAt ? (left > 86_400_000 ? Math.ceil(left / 86_400_000) + 'd left' : Math.ceil(left / 3_600_000) + 'h left') : '';
+      return '<div class="text-white text-xs border-b border-black/20 px-4 py-2" style="background:' + bg + '">'
+        + '<div class="max-w-[1180px] mx-auto flex flex-wrap items-center gap-x-3 gap-y-1">'
+        + '<strong class="font-extrabold">' + esc(n.title) + '</strong>'
+        + (n.body ? '<span class="opacity-95">' + esc(n.body) + '</span>' : '')
+        + (ends ? '<span class="opacity-80 font-bold">' + ends + '</span>' : '')
+        + '<span class="ml-auto flex items-center gap-2">'
+        + '<button type="button" data-live-dismiss="' + esc(n.id) + '" aria-label="Dismiss" class="opacity-80 hover:opacity-100 font-extrabold cursor-pointer px-1">&times;</button></span>'
+        + '</div></div>';
+    }).join('');
+    this.liveNoticesEl.querySelectorAll<HTMLButtonElement>('[data-live-dismiss]').forEach((b) => b.addEventListener('click', () => {
+      dismissed.add(b.dataset.liveDismiss!);
+      localStorage.setItem('rb-dismissed-notices', JSON.stringify([...dismissed].slice(-50)));
+      this.renderLiveNotices();
+    }));
+    this.renderThemeDeco();
+  }
+
+  private decoTheme = '';
+  /** Light falling decoration for the active seasonal theme (theme colors live in index.css). */
+  private renderThemeDeco(): void {
+    const theme = document.documentElement.dataset.theme || '';
+    if (theme === this.decoTheme) return;
+    this.decoTheme = theme;
+    this.root.querySelector('#portal-theme-deco')?.remove();
+    const glyphs: Record<string, string[]> = { christmas: ['❄'], halloween: ['🦇', '🎃'], easter: ['🥚'], newyear: ['', ''] };
+    const set = glyphs[theme];
+    if (!set) return;
+    const deco = document.createElement('div');
+    deco.id = 'portal-theme-deco';
+    deco.setAttribute('aria-hidden', 'true');
+    for (let i = 0; i < 18; i++) {
+      const p = document.createElement('span');
+      p.className = 'rb-theme-particle';
+      p.textContent = set[i % set.length];
+      // Spread deterministically so the page does not reshuffle on every theme poll.
+      p.style.left = ((i * 37) % 100) + '%';
+      p.style.animationDelay = -((i * 1.7) % 14) + 's';
+      p.style.animationDuration = (11 + (i % 5) * 2) + 's';
+      p.style.fontSize = (12 + (i % 4) * 4) + 'px';
+      if (theme === 'newyear') p.style.background = ['#ffd54a', '#e0e7ff', '#f472b6', '#60a5fa'][i % 4];
+      deco.appendChild(p);
+    }
+    this.root.querySelector('#portal-shell')?.appendChild(deco);
   }
 
   private renderColdBanner(): void {

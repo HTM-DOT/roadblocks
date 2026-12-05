@@ -1618,6 +1618,33 @@ export class WsRoomHub {
     }
   }
 
+  /** Admin portal: every room on this isolate, private ones included. */
+  public adminListRooms(): Array<{ serverId: string; placeId: string; placeTitle: string; serverName: string; isPrivate: boolean; maxPlayers: number; createdAt: number; members: Array<{ userId: string | null; username: string }> }> {
+    return [...this.rooms.values()].map((r) => ({
+      serverId: r.serverId,
+      placeId: r.placeId,
+      placeTitle: r.placeTitle,
+      serverName: r.serverName,
+      isPrivate: r.isPrivate,
+      maxPlayers: r.maxPlayers,
+      createdAt: r.createdAt,
+      members: Object.values(r.members).map((m) => ({ userId: m.userId, username: m.username })),
+    }));
+  }
+
+  /** Admin portal: closes every socket of a user (the close handler removes them from rooms). */
+  public disconnectUser(userId: string, reason: string): number {
+    let n = 0;
+    for (const c of this.clients.values()) {
+      if (c.userId === userId) {
+        this.sendJson(c.ws, { type: 'notification', data: { kind: 'system', text: reason } });
+        c.ws.close(4003, reason.slice(0, 100));
+        n++;
+      }
+    }
+    return n;
+  }
+
   public notifyGamepassGrant(userId: string, passId: string): void {
     this.publishBus({ kind: 'gamepass_grant', from: this.isolateId, userId, passId });
   }

@@ -2,7 +2,7 @@
 // Supports 60,000-brick compact packed serialization, Scratch-style visual block scripts,
 // official accounts (Roadblocks, Klautthe, Jemni), and zero fake seeded data.
 
-import type { AvatarConfig } from '../src/engine/avatar';
+import type { AvatarConfig, HatDef } from '../src/engine/avatar';
 import type { GuiElement } from '../src/engine/gui';
 import type { CustomAnimation } from '../src/engine/charLook';
 import type { SoundPatch } from '../src/engine/audio/patch';
@@ -379,7 +379,34 @@ export interface UserRecord {
   favorites: string[];
   votes: Record<string, 'up' | 'down'>;
   stats: UserStats;
+  /** Set by the admin portal. until=null means permanent. */
+  ban?: { reason: string; until: number | null; at: number };
 }
+
+export function isUserBanned(u: Pick<UserRecord, 'ban'>, nowMs = Date.now()): boolean {
+  return !!u.ban && (u.ban.until === null || u.ban.until > nowMs);
+}
+
+/** Site-wide banner shown on the portal (admin portal). */
+export interface SiteNotice {
+  id: string;
+  title: string;
+  body: string;
+  color: string;
+  startsAt: number;
+  endsAt: number | null;
+  createdAt: number;
+}
+
+/** Seasonal look of the site (and in-game HUD colors), set from the admin portal. */
+export const SITE_THEMES = ['none', 'christmas', 'easter', 'halloween', 'newyear'] as const;
+export type SiteThemeName = (typeof SITE_THEMES)[number];
+
+export function activeSiteTheme(t: DbStateSnapshot['siteTheme'], nowMs = Date.now()): SiteThemeName {
+  return t && (t.endsAt === null || t.endsAt > nowMs) ? t.name : 'none';
+}
+
+export interface AdminLogEntry { at: number; action: string; target: string; detail?: string }
 
 export interface UserPublicSummary {
   id: string;
@@ -520,6 +547,10 @@ export interface DbStateSnapshot {
   limitedInstances?: Record<string, LimitedInstanceRecord>;
   trades?: Record<string, TradeRecord>;
   gamepasses?: Record<string, PlaceGamepassRecord>;
+  siteNotices?: SiteNotice[];
+  siteTheme?: { name: SiteThemeName; endsAt: number | null; setAt: number };
+  liveItems?: HatDef[];
+  adminLog?: AdminLogEntry[];
 }
 
 function round2(v: number): number {
