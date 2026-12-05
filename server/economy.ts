@@ -271,6 +271,8 @@ export function isBundleOffSale(state: DbStateSnapshot, bundleId: string): boole
 }
 
 export const MAX_TERMINAL_TRADES = 200;
+export const MAX_PENDING_TRADES_PER_USER = 25;
+export const MAX_PENDING_TRADES_GLOBAL = 2000;
 
 export function pruneTerminalTrades(state: DbStateSnapshot, maxTerminal = MAX_TERMINAL_TRADES): number {
   const { trades } = ensureMaps(state);
@@ -494,9 +496,11 @@ export function buyOfficialCatalogItem(
       item.sales++;
       const creator = state.users[item.creatorId];
       if (creator && creator.id !== user.id && item.priceTix > 0) {
-        const payout = Math.max(1, Math.floor(item.priceTix * 0.7));
-        creator.tix += payout;
-        creatorPayout = { creatorId: creator.id, payoutTix: payout, itemName: item.name };
+        const { net: payout } = computeSellerPayout(item.priceTix);
+        if (payout > 0) {
+          creator.tix += payout;
+          creatorPayout = { creatorId: creator.id, payoutTix: payout, itemName: item.name };
+        }
       }
     }
     user.customTShirtId = item.id;
@@ -587,6 +591,22 @@ export function createTradeOffer(
   const { limitedInstances, trades } = ensureMaps(state);
   if (fromUser.id === toUser.id) return { ok: false, status: 400, error: 'Cannot trade with yourself.' };
   if (fromUser.isOfficial || toUser.isOfficial) return { ok: false, status: 400, error: 'Official accounts cannot trade.' };
+
+  expireTrades(state, nowMs);
+  let userPendingOutgoing = 0;
+  let totalPending = 0;
+  for (const tr of Object.values(trades)) {
+    if (tr && tr.status === 'pending') {
+      totalPending++;
+      if (tr.fromUserId === fromUser.id) userPendingOutgoing++;
+    }
+  }
+  if (userPendingOutgoing >= MAX_PENDING_TRADES_PER_USER) {
+    return { ok: false, status: 429, error: `You already have ${MAX_PENDING_TRADES_PER_USER} pending outgoing trades. Cancel or wait for existing offers to resolve.` };
+  }
+  if (totalPending >= MAX_PENDING_TRADES_GLOBAL) {
+    return { ok: false, status: 503, error: 'Too many active trade offers right now. Please try again shortly.' };
+  }
 
   const offerIds = Array.from(new Set((input.offerInstanceIds || []).map(String)));
   const requestIds = Array.from(new Set((input.requestInstanceIds || []).map(String)));

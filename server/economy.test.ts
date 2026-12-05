@@ -2203,3 +2203,177 @@ test('POST /api/me/session-result with WS enabled rejects unknown places and unv
     if (prevDs === undefined) delete process.env.ROADBLOCKS_DATASTORE_PATH; else process.env.ROADBLOCKS_DATASTORE_PATH = prevDs;
   }
 });
+
+test('Track A regressions: Neon requireVerifiedSession (#1), IP-only auth rate limit (#2), route payload limits (#17), and T-Shirt min price/fee (#20)', async () => {
+  const os = await import('node:os');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { startServer } = await import('./index');
+  const tmpDb = path.join(os.tmpdir(), `rb-tracka-http-${Date.now()}.json`);
+  const tmpDs = path.join(os.tmpdir(), `rb-tracka-http-ds-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevDs = process.env.ROADBLOCKS_DATASTORE_PATH;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  process.env.ROADBLOCKS_DATASTORE_PATH = tmpDs;
+
+  // Server configured like Neon: attachWs: false + requireVerifiedSession: true + rate limit enabled
+  const srv = await startServer(0, {
+    host: '127.0.0.1',
+    attachWs: false,
+    requireVerifiedSession: true,
+    disableRateLimit: false,
+  });
+  const base = `http://127.0.0.1:${srv.port}`;
+
+  try {
+    // Sign up creator and buyer
+    const s1 = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'TrackACreator', password: 'password123' }),
+    });
+    assert.equal(s1.status, 201);
+    const d1 = (await s1.json()) as any;
+    const creatorToken = d1.token as string;
+
+    const s2 = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'TrackABuyer', password: 'password123' }),
+    });
+    assert.equal(s2.status, 201);
+    const d2 = (await s2.json()) as any;
+    const buyerToken = d2.token as string;
+
+    // #1: With attachWs: false + requireVerifiedSession: true, unverified session-result MUST return 403
+    const sessRes = await fetch(`${base}/api/me/session-result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${creatorToken}` },
+      body: JSON.stringify({ placeId: 'sfoth', deltaKos: 5, deltaWins: 1, roundsPlayed: 1 }),
+    });
+    assert.equal(sessRes.status, 403, 'Neon config must enforce verified sessions even when attachWs is false');
+
+    // #20: Custom T-Shirt with priceTix: 1 must be rejected with 400; priceTix: 2 succeeds and pays 70% (1 Tix)
+    const pixels = new Array(256).fill(1);
+    const badShirt = await fetch(`${base}/api/catalog/tshirt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${creatorToken}` },
+      body: JSON.stringify({ name: 'One Tix Shirt', priceTix: 1, pixels16: pixels }),
+    });
+    assert.equal(badShirt.status, 400);
+
+    const goodShirt = await fetch(`${base}/api/catalog/tshirt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${creatorToken}` },
+      body: JSON.stringify({ name: 'Two Tix Shirt', priceTix: 2, pixels16: pixels }),
+    });
+    assert.equal(goodShirt.status, 201);
+    const shirtId = ((await goodShirt.json()) as any).item.id as string;
+
+    const creatorBefore = srv.repo.findUserById(d1.user.id)!.tix;
+    const buyShirt = await fetch(`${base}/api/catalog/buy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${buyerToken}` },
+      body: JSON.stringify({ kind: 'custom-tshirt', itemId: shirtId }),
+    });
+    assert.equal(buyShirt.status, 200);
+    assert.equal(srv.repo.findUserById(d1.user.id)!.tix, creatorBefore + 1, '2 Tix custom T-Shirt should pay creator 1 Tix (30% fee)');
+
+    // #17: Per-route JSON payload limit: /api/auth/login rejects >512KB with 413, /api/places accepts >512KB
+    const bigPayload = JSON.stringify({ username: 'TrackACreator', password: 'x'.repeat(600_000) });
+    const bigLogin = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: bigPayload,
+    });
+    assert.equal(bigLogin.status, 413, 'Normal routes like /api/auth/login must reject >512KB payloads with 413');
+
+    const bigPlace = await fetch(`${base}/api/places`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Big', data: 'a'.repeat(600_000) }),
+    });
+    assert.equal(bigPlace.status, 401, '/api/places must allow >512KB JSON bodies (reaching auth check 401, not 413)');
+
+    // #2: Rotating Bearer tokens on /api/auth/signup must NOT bypass IP-based auth rate limit (15/min)
+    // We already did 2 signups above; 13 more should succeed/process, and the 16th MUST return 429 even with fresh Bearer tokens!
+    const tokens = [creatorToken, buyerToken];
+    let hit429 = false;
+    for (let i = 0; i < 16; i++) {
+      const tok = tokens[i % tokens.length];
+      const r = await fetch(`${base}/api/auth/signup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
+        body: JSON.stringify({ username: `AuthRateU${i}`, password: 'password123' }),
+      });
+      if (r.status === 201) {
+        const j = (await r.json()) as any;
+        if (j.token) tokens.push(j.token);
+      } else if (r.status === 429) {
+        hit429 = true;
+        break;
+      }
+    }
+    assert.equal(hit429, true, 'Rotating Bearer tokens must not bypass /api/auth/signup IP rate limit');
+  } finally {
+    srv.httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.httpServer.close(() => resolve()));
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+    try { fs.unlinkSync(tmpDs); } catch { /* ignore */ }
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevDs === undefined) delete process.env.ROADBLOCKS_DATASTORE_PATH; else process.env.ROADBLOCKS_DATASTORE_PATH = prevDs;
+  }
+});
+
+test('createTradeOffer enforces MAX_PENDING_TRADES_PER_USER (25), prunes expired trades, and enforces global cap (#17)', async () => {
+  const { MAX_PENDING_TRADES_PER_USER, MAX_PENDING_TRADES_GLOBAL } = await import('./economy');
+  assert.equal(MAX_PENDING_TRADES_PER_USER, 25);
+  assert.equal(MAX_PENDING_TRADES_GLOBAL, 2000);
+
+  const alice = makeUser('u-alice', 'Alice', { tix: 0, roadbux: 5000 });
+  const bob = makeUser('u-bob', 'Bob', { tix: 0, roadbux: 5000 });
+  const state = makeState([alice, bob]);
+  bootstrapLimitedCatalog(state, 1000);
+
+  const buyA = buyOfficialCatalogItem(state, alice, 'hat', 15, 1000);
+  assert.equal(buyA.ok, true);
+  const instA = (buyA as any).instance.id as string;
+
+  const now = 2000;
+  for (let i = 0; i < MAX_PENDING_TRADES_PER_USER; i++) {
+    const r = createTradeOffer(state, alice, bob, { offerInstanceIds: [instA], offerBux: 0, requestInstanceIds: [], requestBux: 0 }, now + i);
+    assert.equal(r.ok, true, `trade ${i + 1} should succeed`);
+  }
+
+  // 26th pending trade for Alice must be rejected with 429
+  const overflow = createTradeOffer(state, alice, bob, { offerInstanceIds: [instA], offerBux: 0, requestInstanceIds: [], requestBux: 0 }, now + 100);
+  assert.equal(overflow.ok, false);
+  if (!overflow.ok) assert.equal(overflow.status, 429);
+
+  // After trades expire, createTradeOffer prunes them and allows a new trade
+  const afterExpiry = now + 8 * 86400_000;
+  const recovered = createTradeOffer(state, alice, bob, { offerInstanceIds: [instA], offerBux: 0, requestInstanceIds: [], requestBux: 0 }, afterExpiry);
+  assert.equal(recovered.ok, true, 'expired trades should be pruned before checking pending cap');
+});
+
+test('buyOfficialCatalogItem applies computeSellerPayout to legacy priceTix=1 custom T-Shirts (no 0% fee bypass) (#20)', () => {
+  const creator = makeUser('u-c1', 'LegacyCreator', { tix: 10, roadbux: 0 });
+  const buyer = makeUser('u-b1', 'LegacyBuyer', { tix: 10, roadbux: 0 });
+  const state = makeState([creator, buyer]);
+  state.customCatalog['ctsh-legacy1'] = {
+    id: 'ctsh-legacy1',
+    kind: 'tshirt',
+    creatorId: creator.id,
+    creatorName: creator.username,
+    name: 'Legacy 1 Tix',
+    description: 'Legacy',
+    priceTix: 1,
+    pixels16: new Array(256).fill(1),
+    sales: 0,
+    createdAt: 1000,
+  };
+  const res = buyOfficialCatalogItem(state, buyer, 'custom-tshirt', 'ctsh-legacy1', 2000);
+  assert.equal(res.ok, true);
+  assert.equal(buyer.tix, 9);
+  assert.equal(creator.tix, 10, 'Legacy 1-Tix T-Shirt must not pay 100% (0% fee) to creator');
+});

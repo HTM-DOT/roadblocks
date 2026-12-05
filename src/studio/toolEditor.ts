@@ -200,7 +200,7 @@ export class CustomToolEditor {
                           <div class="text-[10px] text-[#556375]">${t.kind} · ${t.shape} · ${t.damage} dmg${t.giveByDefault === false ? ' · Shop/Script Only' : ''}</div>
                         </div>
                       </div>
-                      <button data-ct-del="${idx}" type="button" class="text-[#b91c1c] font-bold px-1.5 hover:bg-[#fee2e2] rounded" title="Delete Tool">×</button>
+                      <button data-ct-del="${idx}" type="button" class="text-[#b91c1c] font-bold px-1.5 hover:bg-[#fee2e2] rounded" title="Delete Tool" aria-label="Delete tool">×</button>
                     </div>
                   `;
                 }).join('')

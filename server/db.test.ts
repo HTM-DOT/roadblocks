@@ -687,3 +687,156 @@ test('Official account login with OFFICIAL_ADMIN_PASSWORD produces a working ses
     if (prevAdminPw === undefined) delete process.env.OFFICIAL_ADMIN_PASSWORD; else process.env.OFFICIAL_ADMIN_PASSWORD = prevAdminPw;
   }
 });
+
+test('LocalFileBackend.load throws on corrupt JSON instead of wiping data file on startup (#4)', async () => {
+  const tmpFile = path.join(os.tmpdir(), `rb-corrupt-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
+  const corruptContent = '{"users": {BROKEN JSON';
+  fs.writeFileSync(tmpFile, corruptContent, 'utf8');
+  try {
+    const backend = new LocalFileBackend(tmpFile);
+    await assert.rejects(() => backend.load(), /Failed to load Roadblocks database file/);
+    await assert.rejects(() => RoadblocksRepository.initWithBackend(backend), /Failed to load Roadblocks database file/);
+    // File on disk must remain untouched (not overwritten with empty initial state)
+    assert.equal(fs.readFileSync(tmpFile, 'utf8'), corruptContent);
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch { /* ignore */ }
+  }
+});
+
+test('ROADBLOCKS_SINGLE_INSTANCE=1 skips reloadFromBackend inside withEconomyLock so in-memory state is never overwritten (#3)', async () => {
+  const prevSingle = process.env.ROADBLOCKS_SINGLE_INSTANCE;
+  process.env.ROADBLOCKS_SINGLE_INSTANCE = '1';
+  try {
+    const pool = new FakePgPool();
+    const repo = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', pool));
+    const user = repo.createUser('SingleInstUser', 'secret123');
+    await repo.flushNow();
+
+    // Mutate in-memory state AND inject a stale snapshot into Postgres directly
+    user.bio = 'Fresh In-Memory Bio';
+    if (pool.stateRow && pool.stateRow.users && typeof pool.stateRow.users === 'object') {
+      const staleUsers = JSON.parse(JSON.stringify(pool.stateRow.users));
+      staleUsers[user.id].bio = 'Stale DB Bio';
+      pool.stateRow = { ...pool.stateRow, users: staleUsers };
+    }
+
+    const seenBio = await repo.withEconomyLock(() => {
+      return repo.findUserById(user.id)?.bio;
+    });
+    assert.equal(seenBio, 'Fresh In-Memory Bio', 'single-instance withEconomyLock must not overwrite in-memory state via reloadFromBackend');
+  } finally {
+    if (prevSingle === undefined) delete process.env.ROADBLOCKS_SINGLE_INSTANCE;
+    else process.env.ROADBLOCKS_SINGLE_INSTANCE = prevSingle;
+  }
+});
+
+test('reloadFromBackend flushes dirty state before loading from Postgres so unsaved mutations are not wiped (#3)', async () => {
+  const pool = new FakePgPool();
+  const repo = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', pool));
+  const user = repo.createUser('DirtyReloadUser', 'secret123');
+  user.bio = 'Unsaved bio before reload';
+  repo.scheduleSave();
+  assert.equal(repo.isDirty(), true);
+
+  await repo.reloadFromBackend();
+  assert.equal(repo.findUserById(user.id)?.bio, 'Unsaved bio before reload');
+});
+
+test('Serverless Postgres mode awaits flushNow COMMIT before sending HTTP response and returns 500 on save failure (#15)', async () => {
+  const { startServer } = await import('./index');
+  const prevSingle = process.env.ROADBLOCKS_SINGLE_INSTANCE;
+  delete process.env.ROADBLOCKS_SINGLE_INSTANCE;
+
+  const pool = new FakePgPool();
+  let commitDelayMs = 60;
+  let failNextStateSave = false;
+  let committedBio: string | null = null;
+  const origQuery = pool.query.bind(pool);
+  pool.query = async (sql: string, params?: unknown[]) => {
+    const trimmed = sql.trim();
+    if (trimmed.startsWith('INSERT INTO roadblocks_state')) {
+      if (commitDelayMs > 0) await new Promise((r) => setTimeout(r, commitDelayMs));
+      if (failNextStateSave) {
+        failNextStateSave = false;
+        throw new Error('Simulated Postgres write error');
+      }
+      const parsed = JSON.parse(String(params?.[0] ?? '{}'));
+      const anyUser = Object.values(parsed.users || {}).find((u: any) => u.username === 'ServerlessPgUser') as any;
+      if (anyUser) committedBio = anyUser.bio;
+    }
+    return origQuery(sql, params);
+  };
+
+  const repo = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', pool));
+  const user = repo.createUser('ServerlessPgUser', 'secret123');
+  const token = repo.createSession(user.id);
+  await repo.flushNow();
+
+  const srv = await startServer(0, { host: '127.0.0.1', attachWs: false, disableRateLimit: true, repo });
+  const base = `http://127.0.0.1:${srv.port}`;
+
+  try {
+    // 1. Mutation must not return HTTP 200 until Postgres COMMIT has completed
+    const patchRes = await fetch(`${base}/api/me/profile`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ bio: 'Committed before response!' }),
+    });
+    assert.equal(patchRes.status, 200);
+    assert.equal(committedBio, 'Committed before response!', 'Postgres COMMIT must complete before HTTP response returns');
+
+    // 2. If Postgres flush fails, server must return HTTP 500 instead of false 200
+    commitDelayMs = 0;
+    failNextStateSave = true;
+    const failRes = await fetch(`${base}/api/me/profile`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ bio: 'Should fail with 500' }),
+    });
+    assert.equal(failRes.status, 500);
+  } finally {
+    srv.httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.httpServer.close(() => resolve()));
+    if (prevSingle === undefined) delete process.env.ROADBLOCKS_SINGLE_INSTANCE;
+    else process.env.ROADBLOCKS_SINGLE_INSTANCE = prevSingle;
+  }
+});
+
+test('neon-function readBoundedBody enforces 16MB proxy cap and source guards verified sessions & bootPromise reset (#1, #17, #21)', async () => {
+  const { readBoundedBody, MAX_PROXY_BODY_BYTES } = await import('./neon-function');
+  assert.equal(MAX_PROXY_BODY_BYTES, 16 * 1024 * 1024);
+
+  // Content-Length header exceeding cap is rejected immediately
+  const reqByHeader = new Request('http://localhost/api/test', {
+    method: 'POST',
+    headers: { 'content-length': String(MAX_PROXY_BODY_BYTES + 1) },
+    body: 'tiny',
+  });
+  assert.equal((await readBoundedBody(reqByHeader, MAX_PROXY_BODY_BYTES)).ok, false);
+
+  // Streamed body exceeding cap without content-length is rejected
+  const oversizedStream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new Uint8Array(64));
+      controller.enqueue(new Uint8Array(64));
+      controller.close();
+    },
+  });
+  const reqByStream = new Request('http://localhost/api/test', {
+    method: 'POST',
+    body: oversizedStream,
+    duplex: 'half',
+  } as RequestInit);
+  assert.equal((await readBoundedBody(reqByStream, 100)).ok, false);
+
+  // Valid body within cap succeeds
+  const okReq = new Request('http://localhost/api/test', { method: 'POST', body: 'hello' });
+  const okRes = await readBoundedBody(okReq, 100);
+  assert.equal(okRes.ok, true);
+  if (okRes.ok) assert.equal(Buffer.from(okRes.body).toString('utf8'), 'hello');
+
+  // Verify neon-function.ts enforces requireVerifiedSession: true and resets bootPromise on failure
+  const neonSrc = fs.readFileSync(path.resolve(process.cwd(), 'server/neon-function.ts'), 'utf8');
+  assert.match(neonSrc, /requireVerifiedSession:\s*true/);
+  assert.match(neonSrc, /bootPromise\s*=\s*null/);
+});

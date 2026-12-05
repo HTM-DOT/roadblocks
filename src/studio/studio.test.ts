@@ -964,3 +964,86 @@ test('rotateSelectedAxis rotates brick in 3D via quaternion with undo/redo and s
   const q2 = s.bricks[0].quat as [number, number, number, number] | undefined;
   assert.ok(q2 && q2.length === 4);
 });
+
+test('Track C #12: GuiEditor.startDrag() cleans up window pointermove/pointerup/pointercancel on pointercancel and destroy()', async () => {
+  const { GuiEditor } = await import('./guiEditor');
+
+  // Minimal DOM + window mock for GuiEditor.startDrag()
+  const winListeners = new Map<string, Set<(...args: any[]) => void>>();
+  const prevWindow = (globalThis as any).window;
+  const prevDocument = (globalThis as any).document;
+  const prevResizeObserver = (globalThis as any).ResizeObserver;
+
+  (globalThis as any).window = {
+    addEventListener: (type: string, fn: (...args: any[]) => void) => {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type)!.add(fn);
+    },
+    removeEventListener: (type: string, fn: (...args: any[]) => void) => {
+      winListeners.get(type)?.delete(fn);
+    },
+  };
+
+  const countListeners = (type: string) => winListeners.get(type)?.size ?? 0;
+
+  try {
+    // Construct a bare instance without running full DOM render, then exercise startDrag + pointercancel + destroy
+    const ed = Object.create(GuiEditor.prototype) as any;
+    const el = { id: 'b1', name: 'Box', kind: 'panel', parentId: null, anchor: 'tl', x: 10, y: 10, w: 20, h: 20, visible: true };
+    ed.els = [el];
+    ed.selId = 'b1';
+    ed.activeDragCleanup = null;
+    ed.resizeObs = null;
+    ed.layer = null;
+    ed.host = { innerHTML: '' };
+    ed.drawPreview = () => {};
+    ed.commit = () => {};
+    const parentEl = { getBoundingClientRect: () => ({ width: 1000, height: 500 }) };
+    const boxEl = { parentElement: parentEl, style: {} as Record<string, string> };
+    ed.boxes = new Map([['b1', boxEl]]);
+
+    // Case 1: pointercancel removes all 3 global listeners
+    ed.startDrag({ button: 0, clientX: 100, clientY: 100 } as PointerEvent, 'b1', 'move');
+    assert.equal(countListeners('pointermove'), 1);
+    assert.equal(countListeners('pointerup'), 1);
+    assert.equal(countListeners('pointercancel'), 1);
+
+    for (const fn of Array.from(winListeners.get('pointercancel') || [])) fn();
+    assert.equal(countListeners('pointermove'), 0, 'pointermove leaked after pointercancel');
+    assert.equal(countListeners('pointerup'), 0, 'pointerup leaked after pointercancel');
+    assert.equal(countListeners('pointercancel'), 0, 'pointercancel leaked after pointercancel');
+
+    // Case 2: destroy() mid-drag removes all 3 global listeners
+    ed.startDrag({ button: 0, clientX: 100, clientY: 100 } as PointerEvent, 'b1', 'resize');
+    assert.equal(countListeners('pointermove'), 1);
+    assert.equal(countListeners('pointerup'), 1);
+    assert.equal(countListeners('pointercancel'), 1);
+
+    ed.destroy();
+    assert.equal(countListeners('pointermove'), 0, 'pointermove leaked after destroy()');
+    assert.equal(countListeners('pointerup'), 0, 'pointerup leaked after destroy()');
+    assert.equal(countListeners('pointercancel'), 0, 'pointercancel leaked after destroy()');
+  } finally {
+    if (prevWindow === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = prevWindow;
+    if (prevDocument === undefined) delete (globalThis as any).document;
+    else (globalThis as any).document = prevDocument;
+    if (prevResizeObserver === undefined) delete (globalThis as any).ResizeObserver;
+    else (globalThis as any).ResizeObserver = prevResizeObserver;
+  }
+});
+
+test('Track C #19 (Studio): animEditor and toolEditor delete buttons include aria-label', () => {
+  const animSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/studio/animEditor.ts'), 'utf8');
+  const toolSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/studio/toolEditor.ts'), 'utf8');
+  assert.match(
+    animSrc,
+    /data-an-del="\$\{idx\}"[^>]*aria-label="Delete animation"/,
+    'animEditor delete button must include aria-label="Delete animation"'
+  );
+  assert.match(
+    toolSrc,
+    /data-ct-del="\$\{idx\}"[^>]*aria-label="Delete tool"/,
+    'toolEditor delete button must include aria-label="Delete tool"'
+  );
+});

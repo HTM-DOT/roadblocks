@@ -175,7 +175,7 @@ export class AnimationEditor {
                       <div class="font-bold text-[#16202c] truncate">${esc(x.name)}</div>
                       <div class="text-[10px] text-[#556375]">${x.duration.toFixed(2)}s · ${x.keys.length} keys${x.loop ? ' · loop' : ''}</div>
                     </div>
-                    <button data-an-del="${idx}" type="button" class="text-[#b91c1c] font-bold px-1.5 hover:bg-[#fee2e2] rounded" title="Delete animation">×</button>
+                    <button data-an-del="${idx}" type="button" class="text-[#b91c1c] font-bold px-1.5 hover:bg-[#fee2e2] rounded" title="Delete animation" aria-label="Delete animation">×</button>
                   </div>`).join('')}
           </div>
         </div>

@@ -954,7 +954,7 @@ export class BlockScriptRuntime {
       case 'ds_load_pvar': {
         const def = coerceNumericText(this.evalValue(node, 'def', world, th, nextDepth));
         const key = String(node.fields.key || '').trim();
-        if (this.mode === 'client' || !key) return def;
+        if (this.mode === 'client' || !key || th.noPlayer || th.playerSlot < 0) return def;
         if (!this.hooks.onDataStoreLoad) {
           this.warnMissingDataStore('ds_load_pvar');
           return def;
@@ -963,7 +963,7 @@ export class BlockScriptRuntime {
       }
       case 'ds_has_pvar': {
         const key = String(node.fields.key || '').trim();
-        if (this.mode === 'client' || !key) return false;
+        if (this.mode === 'client' || !key || th.noPlayer || th.playerSlot < 0) return false;
         if (!this.hooks.onDataStoreHas) {
           this.warnMissingDataStore('ds_has_pvar');
           return false;
@@ -1000,7 +1000,7 @@ export class BlockScriptRuntime {
         return Number.isFinite(n) ? n : 0;
       }
       case 'ds_lb_rank': {
-        if (this.mode === 'client') return 0;
+        if (this.mode === 'client' || th.noPlayer || th.playerSlot < 0) return 0;
         const board = String(node.fields.board || '').trim();
         if (!this.hooks.onLeaderboardRank) {
           this.warnMissingDataStore('ds_lb_rank');
@@ -1502,9 +1502,16 @@ export class BlockScriptRuntime {
         const y = this.evalNum(node, 'y', world, th);
         const z = this.evalNum(node, 'z', world, th);
         const rgb = getBrickRGB(Number(node.fields.colorIdx) || 0);
-        const life = Math.max(0.5, Number(node.fields.life) || 5);
+        const life = Math.min(120, Math.max(0.5, Number(node.fields.life) || 5));
+        const MAX_TEMP_BRICKS = 256;
         let idx = -1;
-        while (this.freeTempBrickSlots.length > 0) {
+        if (this.tempBricks.length >= MAX_TEMP_BRICKS) {
+          const oldest = this.tempBricks.shift()!;
+          if (oldest.idx >= 0 && oldest.idx < world.brickCount) {
+            idx = oldest.idx;
+          }
+        }
+        while (idx < 0 && this.freeTempBrickSlots.length > 0) {
           const candidate = this.freeTempBrickSlots.pop()!;
           if (candidate >= 0 && candidate < world.brickCount) {
             idx = candidate;
@@ -1827,6 +1834,7 @@ export class BlockScriptRuntime {
 
       // DataStore & leaderboards (server-only; playerSlot is the raw thread slot, -1 = no player)
       case 'ds_save_pvar': {
+        if (th.noPlayer || th.playerSlot < 0) return;
         const key = String(node.fields.key || '').trim();
         if (!key) return;
         if (!this.hooks.onDataStoreSave) {
@@ -1837,6 +1845,7 @@ export class BlockScriptRuntime {
         return;
       }
       case 'ds_add_pvar': {
+        if (th.noPlayer || th.playerSlot < 0) return;
         const key = String(node.fields.key || '').trim();
         const by = Number(this.evalValue(node, 'by', world, th));
         if (!key || !Number.isFinite(by)) return;
@@ -1850,6 +1859,7 @@ export class BlockScriptRuntime {
         return;
       }
       case 'ds_delete_pvar': {
+        if (th.noPlayer || th.playerSlot < 0) return;
         const key = String(node.fields.key || '').trim();
         if (!key) return;
         if (!this.hooks.onDataStoreDelete) {
@@ -1870,6 +1880,7 @@ export class BlockScriptRuntime {
         return;
       }
       case 'ds_lb_set': {
+        if (th.noPlayer || th.playerSlot < 0) return;
         const board = String(node.fields.board || '').trim();
         const score = Number(this.evalValue(node, 'score', world, th));
         if (!board || !Number.isFinite(score)) return;

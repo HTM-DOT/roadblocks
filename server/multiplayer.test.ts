@@ -731,3 +731,88 @@ test('Real Multiplayer E2E (SFX Self-Echo Exclusion & Remote Walk Animation): P1
     try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
   }
 });
+
+test('Track B #8: disconnecting mid create_room or join_room leaves zero ghost members and leaks zero ServerGameRooms', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-trackb-8-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+
+  const repo = await RoadblocksRepository.init();
+  const httpServer = http.createServer();
+  const hub = new WsRoomHub(httpServer, repo);
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const addr = httpServer.address() as { port: number };
+  const url = `ws://127.0.0.1:${addr.port}/ws`;
+
+  const openClients: ConnectedTestClient[] = [];
+  try {
+    // 1. Disconnect mid create_room while awaiting repo.reloadFromBackend() for an uncached placeId
+    const origReload = repo.reloadFromBackend.bind(repo);
+    let releaseReload!: () => void;
+    const reloadStarted = new Promise<void>((res) => {
+      repo.reloadFromBackend = async () => {
+        res();
+        await new Promise<void>((r) => { releaseReload = r; });
+        return origReload();
+      };
+    });
+
+    const cGhostCreate = await createWsGameClient(url, 'GhostCreator');
+    openClients.push(cGhostCreate);
+    cGhostCreate.sendJson({ type: 'create_room', placeId: 'uncached-place-race', placeTitle: 'RaceTest' });
+    await reloadStarted;
+    await cGhostCreate.close();
+    releaseReload();
+    await new Promise((r) => setTimeout(r, 80));
+    repo.reloadFromBackend = origReload;
+
+    const hubInternal = hub as unknown as {
+      rooms: Map<string, SharedRoom>;
+      gameRooms: Map<string, unknown>;
+      mutateRoomAtomically: (serverId: string, fn: (r: SharedRoom | undefined) => unknown) => Promise<unknown>;
+    };
+    assert.equal(hubInternal.rooms.size, 0, 'Disconnected create_room must not leave a room in hub.rooms');
+    assert.equal(hubInternal.gameRooms.size, 0, 'Disconnected create_room must not leak a ServerGameRoom');
+
+    // 2. Disconnect mid join_room while awaiting mutateRoomAtomically()
+    const cHost = await createWsGameClient(url, 'RealHost');
+    openClients.push(cHost);
+    const created = await cHost.reqRoom('create_room', { placeId: 'crossroads', placeTitle: 'Crossroads' });
+
+    const origMutate = hubInternal.mutateRoomAtomically.bind(hub);
+    let releaseJoinMutate!: () => void;
+    let interceptNextJoin = true;
+    const joinMutateStarted = new Promise<void>((res) => {
+      hubInternal.mutateRoomAtomically = async (serverId: string, fn: (r: SharedRoom | undefined) => unknown) => {
+        if (interceptNextJoin && serverId === created.serverId) {
+          interceptNextJoin = false;
+          res();
+          await new Promise<void>((r) => { releaseJoinMutate = r; });
+        }
+        return origMutate(serverId, fn);
+      };
+    });
+
+    const cGhostJoin = await createWsGameClient(url, 'GhostJoiner');
+    openClients.push(cGhostJoin);
+    cGhostJoin.sendJson({ type: 'join_room', serverId: created.serverId });
+    await joinMutateStarted;
+    await cGhostJoin.close();
+    releaseJoinMutate();
+    await new Promise((r) => setTimeout(r, 80));
+    hubInternal.mutateRoomAtomically = origMutate;
+
+    const roomAfter = hubInternal.rooms.get(created.serverId);
+    assert.ok(roomAfter, 'Host room should still exist');
+    assert.equal(Object.keys(roomAfter!.members).length, 1, 'Disconnected join_room must not insert a ghost member');
+  } finally {
+    await Promise.all(openClients.map((c) => c.close().catch(() => {})));
+    await hub.dispose();
+    await new Promise<void>((r) => httpServer.close(() => r()));
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});

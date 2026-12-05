@@ -136,10 +136,12 @@ export class BloxPortalApp {
   // Active 3D sub-viewports (strictly disposed on navigation -> zero WebGL leaks!)
   private activeCleanup: (() => void) | null = null;
   private activeModalCleanup: (() => void) | null = null;
+  private modalSeq = 0;
   private activeStudioHandle: StudioMountHandle | null = null;
   private activeClient: InPageGameClient | null = null;
   private joiningCancelled = false;
   private renderSeq = 0;
+  private detailTabSeq = 0;
   private thumbHydrateSeq = 0;
   private lastRouteKey = '';
   private cancelTopbarAvatars: (() => void) | null = null;
@@ -325,6 +327,7 @@ export class BloxPortalApp {
   }
 
   private clearModal(): void {
+    this.modalSeq++;
     if (this.activeModalCleanup) {
       const fn = this.activeModalCleanup;
       this.activeModalCleanup = null;
@@ -460,8 +463,25 @@ export class BloxPortalApp {
   }
 
   private decoTheme = '';
+  private suppressedOnlineTheme = '';
   /** Light falling decoration for the active seasonal theme (theme colors live in index.css). */
   private renderThemeDeco(): void {
+    if (!platformApi.isOnlineMode()) {
+      const current = document.documentElement.dataset.theme || '';
+      if (current) {
+        this.suppressedOnlineTheme = current;
+        document.documentElement.dataset.theme = '';
+      }
+      this.decoTheme = '';
+      this.root.querySelector('#portal-theme-deco')?.remove();
+      return;
+    }
+    if (this.suppressedOnlineTheme) {
+      if (!document.documentElement.dataset.theme) {
+        document.documentElement.dataset.theme = this.suppressedOnlineTheme;
+      }
+      this.suppressedOnlineTheme = '';
+    }
     const theme = document.documentElement.dataset.theme || '';
     if (theme === this.decoTheme) return;
     this.decoTheme = theme;
@@ -571,6 +591,7 @@ export class BloxPortalApp {
 
     this.topbarEl.className = isOffline ? 'rbx-topbar-offline sticky top-0 z-[45]' : 'rbx-topbar sticky top-0 z-[45]';
     document.body.dataset.appMode = isOffline ? 'offline' : 'online';
+    this.renderThemeDeco();
 
     const navBtn = (id: PortalPage, label: string, badge = 0) => {
       const active =
@@ -1029,11 +1050,20 @@ export class BloxPortalApp {
       },
       onOpenTrade: (toUsername: string) => {
         this.clearModal();
-        void import('./tradeViews').then(({ openTradeComposerModal }) => openTradeComposerModal(this.modalHostEl, toUsername, {
-          onCreated: () => this.navigate('trades'),
-          onToast: (m) => this.showToast(m),
-        })).then((cleanup) => {
-          if (cleanup) this.activeModalCleanup = cleanup;
+        const modalGen = ++this.modalSeq;
+        void import('./tradeViews').then(({ openTradeComposerModal }) => {
+          if (modalGen !== this.modalSeq) return;
+          return openTradeComposerModal(this.modalHostEl, toUsername, {
+            onCreated: () => this.navigate('trades'),
+            onToast: (m) => this.showToast(m),
+          }, () => modalGen !== this.modalSeq);
+        }).then((cleanup) => {
+          if (!cleanup) return;
+          if (modalGen !== this.modalSeq) {
+            cleanup();
+            return;
+          }
+          this.activeModalCleanup = cleanup;
         });
       },
       onOpenUser: (username: string) => this.navigate('user-profile', { username }),
@@ -1954,6 +1984,8 @@ export class BloxPortalApp {
   }
 
   private renderDetailTabBody(official: PlaceDef | undefined, community: PublishedPlaceSummary | undefined, desc: string): void {
+    const tabSeq = ++this.detailTabSeq;
+    const renderSeq = this.renderSeq;
     const body = this.mainEl.querySelector('#gd-tab-body') as HTMLElement;
     const pid = this.activePlaceId;
 
@@ -2039,8 +2071,10 @@ export class BloxPortalApp {
       this.wireUnifiedJoinButtons(body);
     } else {
       body.innerHTML = `<div class="text-xs text-[#556375]">Loading leaderboard & guestbook...</div>`;
+      const isStale = () => tabSeq !== this.detailTabSeq || renderSeq !== this.renderSeq || this.detailTab !== 'leaderboard' || !body.isConnected;
       const loadGb = async () => {
         const onlineData = platformApi.isOnline() ? await platformApi.fetchPlaceGuestbook(pid) : null;
+        if (isStale()) return;
         const scores = onlineData?.scores?.length ? onlineData.scores : (official ? store.get().highScores[official.id] || [] : []);
         const comments = onlineData?.comments?.length ? onlineData.comments : (official ? store.get().guestbook[official.id] || [] : []);
 
@@ -2082,6 +2116,7 @@ export class BloxPortalApp {
                   }).join('');
                   if (gbSpecs.size > 0) {
                     queueMicrotask(() => {
+                      if (isStale()) return;
                       if (this.cancelPageAvatars) this.cancelPageAvatars();
                       this.cancelPageAvatars = hydrateAvatarImages(body, gbSpecs);
                     });
@@ -2103,6 +2138,7 @@ export class BloxPortalApp {
             if (!platformApi.isOnline()) { this.showToast('Connect to Roadblocks Online to post comments.'); return; }
             if (!platformApi.currentUser) { this.showToast('Sign in to post comments.'); this.openAuthModal(); return; }
             await platformApi.postPlaceGuestbook(pid, inp.value);
+            if (isStale()) return;
           } else if (official) {
             store.addGuestbookComment(official.id, inp.value);
           } else {
@@ -2889,10 +2925,11 @@ export class BloxPortalApp {
       return;
     }
 
-    if (this.joiningCancelled) { client.dispose(); this.activeClient = null; this.renderPage(); return; }
+    if (this.joiningCancelled) { client.dispose(); if (this.activeClient === client) this.activeClient = null; this.renderPage(); return; }
     if (!keepModal) {
       setStatus('Loading 3D Brickworld...');
       await new Promise((r) => window.setTimeout(r, 110));
+      if (this.joiningCancelled) { client.dispose(); if (this.activeClient === client) this.activeClient = null; this.renderPage(); return; }
       this.clearModal();
     }
   }

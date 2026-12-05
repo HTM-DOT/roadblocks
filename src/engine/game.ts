@@ -2291,7 +2291,7 @@ export class BloxGameEngine {
     this.net.disconnectAll();
     this.renderer?.dispose();
     this.renderer = null;
-    this.sound.dispose();
+    this.sound.stopAll();
     this.customSfxPlayer.dispose();
     this.world.physicsBackend?.dispose();
     this.world.physicsBackend = null;

@@ -226,7 +226,8 @@ export async function renderTradesPageView(
 export async function openTradeComposerModal(
   host: HTMLElement,
   targetUsername: string,
-  cb: { onCreated: () => void; onToast: (msg: string) => void }
+  cb: { onCreated: () => void; onToast: (msg: string) => void },
+  isStale?: () => boolean
 ): Promise<(() => void) | void> {
   if (!platformApi.isOnline() || !platformApi.currentUser) {
     cb.onToast('Sign in to Roadblocks Online to trade.');
@@ -237,11 +238,14 @@ export async function openTradeComposerModal(
   let theirTradable: LimitedInstanceRecord[] = [];
   try {
     const res = await platformApi.fetchUserLimiteds(targetUsername);
+    if (isStale?.()) return;
     theirTradable = res.instances.filter((i) => i.resalePriceBux === null);
   } catch (err) {
+    if (isStale?.()) return;
     cb.onToast((err as Error).message);
     return;
   }
+  if (isStale?.() || !platformApi.currentUser) return;
 
   const selectedMine = new Set<string>();
   const selectedTheirs = new Set<string>();

@@ -374,46 +374,56 @@ export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hu
     });
   });
 
-  r.put('/items', (req, res) => {
+  r.put('/items', async (req, res) => {
     const def = sanitizeLiveItem(req.body);
     if (typeof def === 'string') { res.status(400).json({ error: def }); return; }
     const kind = liveItemKind(def);
-    const list: LiveItemDef[] = (repo.state.liveItems ||= []);
-    const taken = (id: number) => list.some((d) => liveItemKind(d) === kind && d.id === id);
-    if (req.query.replace !== '1' && taken(def.id)) {
-      // Without "Substituir" a clash never overwrites: move to the nearest free id above.
-      let free = def.id + 1;
-      while (free <= LIVE_HAT_MAX_ID && taken(free)) free++;
-      if (free > LIVE_HAT_MAX_ID) { res.status(409).json({ error: `No free ${kind} id above ${def.id}.` }); return; }
-      def.id = free;
-    }
-    const i = list.findIndex((d) => liveItemKind(d) === kind && d.id === def.id);
-    if (i >= 0 && isLimitedItem(repo, kind, def.id) && (def.price !== list[i].price || def.currency !== list[i].currency)) {
-      res.status(400).json({ error: 'Item is already Limited: price and currency are locked.' });
-      return;
-    }
-    if (i >= 0) list[i] = def; else list.push(def);
-    registerLiveItems(list);
-    bootstrapLimitedCatalog(repo.state); // mints Limited-U meta for limitedUStock items
-    log(i >= 0 ? 'update-item' : 'launch-item', `${kind}:${def.id}`, def.name);
-    res.json({ ok: true, item: def });
+    const out = await repo.withEconomyLock(() => {
+      const list: LiveItemDef[] = (repo.state.liveItems ||= []);
+      const taken = (id: number) => list.some((d) => liveItemKind(d) === kind && d.id === id);
+      if (req.query.replace !== '1' && taken(def.id)) {
+        // Without "Substituir" a clash never overwrites: move to the nearest free id above.
+        let free = def.id + 1;
+        while (free <= LIVE_HAT_MAX_ID && taken(free)) free++;
+        if (free > LIVE_HAT_MAX_ID) {
+          return { ok: false as const, status: 409, error: `No free ${kind} id above ${def.id}.` };
+        }
+        def.id = free;
+      }
+      const i = list.findIndex((d) => liveItemKind(d) === kind && d.id === def.id);
+      if (i >= 0 && isLimitedItem(repo, kind, def.id) && (def.price !== list[i].price || def.currency !== list[i].currency)) {
+        return { ok: false as const, status: 400, error: 'Item is already Limited: price and currency are locked.' };
+      }
+      if (i >= 0) list[i] = def; else list.push(def);
+      registerLiveItems(list);
+      bootstrapLimitedCatalog(repo.state); // mints Limited-U meta for limitedUStock items
+      log(i >= 0 ? 'update-item' : 'launch-item', `${kind}:${def.id}`, def.name);
+      return { ok: true as const, item: def };
+    });
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    res.json({ ok: true, item: out.item });
   });
 
-  r.delete('/items/:id', (req, res) => {
+  r.delete('/items/:id', async (req, res) => {
     const id = Number(req.params.id);
     const rawKind = req.query.kind;
     const kind: LiveItemKind = rawKind === 'face' || rawKind === 'tshirt' ? rawKind : 'hat';
-    const list = repo.state.liveItems || [];
-    const i = list.findIndex((d) => liveItemKind(d) === kind && d.id === id);
-    if (i < 0) { res.status(404).json({ error: 'Live item not found.' }); return; }
-    const key = `${kind}:${id}`;
-    const owned = Object.values(repo.state.users).some((u) =>
-      kind === 'face' ? u.ownedFaces.includes(id) : kind === 'tshirt' ? u.ownedTShirts.includes(id) : u.ownedHats.includes(id)
-    ) || Object.values(repo.state.limitedInstances || {}).some((x) => x.itemKey === key);
-    if (owned) { res.status(409).json({ error: 'Players own this item; it cannot be deleted.' }); return; }
-    const [gone] = list.splice(i, 1);
-    registerLiveItems(list);
-    log('delete-item', key, gone.name);
+    const out = await repo.withEconomyLock(() => {
+      const list = repo.state.liveItems || [];
+      const i = list.findIndex((d) => liveItemKind(d) === kind && d.id === id);
+      if (i < 0) return { ok: false as const, status: 404, error: 'Live item not found.' };
+      const key = `${kind}:${id}`;
+      const owned = Object.values(repo.state.users).some((u) =>
+        kind === 'face' ? u.ownedFaces.includes(id) : kind === 'tshirt' ? u.ownedTShirts.includes(id) : u.ownedHats.includes(id)
+      ) || Object.values(repo.state.limitedInstances || {}).some((x) => x.itemKey === key);
+      if (owned) return { ok: false as const, status: 409, error: 'Players own this item; it cannot be deleted.' };
+      const [gone] = list.splice(i, 1);
+      if (repo.state.limitedMeta) delete repo.state.limitedMeta[key];
+      registerLiveItems(list);
+      log('delete-item', key, gone.name);
+      return { ok: true as const };
+    });
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
     res.json({ ok: true });
   });
 

@@ -1245,38 +1245,39 @@ html[data-theme="easter"]    { --th-1: #9e2260; --th-2: #7e194b; --th-3: #5e1137
 html[data-theme="newyear"]   { --th-1: #22357a; --th-2: #162563; --th-3: #0c1846; --th-edge: #050b24; --th-bg: #dde1ec; }
 
 /* Site: re-point the shared tokens, then the chrome that hardcodes the cobalt gradient. */
-html[data-theme]:not([data-theme=""]) {
+html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) {
   --color-rb-blue: var(--th-2);
   --color-rb-blue-dark: var(--th-3);
   --color-rb-navy: var(--th-3);
   --color-rb-bg: var(--th-bg);
 }
-html[data-theme]:not([data-theme=""]) .rbx-topbar {
+html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .rbx-topbar {
   background: linear-gradient(180deg, var(--th-1) 0%, var(--th-2) 52%, var(--th-3) 100%);
   border-bottom-color: var(--th-edge);
 }
-html[data-theme]:not([data-theme=""]) .rbx-footer {
+html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .rbx-footer {
   background: linear-gradient(180deg, var(--th-2) 0%, var(--th-3) 100%);
   border-top-color: var(--th-edge);
 }
-html[data-theme]:not([data-theme=""]) .rbx-btn-blue {
+html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .rbx-btn-blue {
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 50%, rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, var(--th-1) 0%, var(--th-2) 55%, var(--th-3) 100%);
   border-color: var(--th-edge);
 }
-html[data-theme]:not([data-theme=""]) .rbx-panel-header { box-shadow: inset 0 3px 0 var(--th-1); }
+html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .rbx-panel-header { box-shadow: inset 0 3px 0 var(--th-1); }
 
 /* In-game: only the basic HUD chrome changes color. */
-html[data-theme]:not([data-theme=""]) .hud-panel,
-html[data-theme]:not([data-theme=""]) .hud-topbar {
+html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .hud-panel,
+html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .hud-topbar {
   background: linear-gradient(180deg, color-mix(in srgb, var(--th-1) 94%, transparent) 0%, color-mix(in srgb, var(--th-2) 94%, transparent) 52%, color-mix(in srgb, var(--th-3) 96%, transparent) 100%);
   border-color: var(--th-edge);
 }
-html[data-theme]:not([data-theme=""]) .hud-panel-cap { border-bottom-color: var(--th-edge); }
-html[data-theme]:not([data-theme=""]) .hud-hp-track { border-color: var(--th-edge); }
+html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .hud-panel-cap { border-bottom-color: var(--th-edge); }
+html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .hud-hp-track { border-color: var(--th-edge); }
 
 /* Light falling decoration (portal only; built in PortalApp.renderThemeDeco). */
 #portal-theme-deco { position: fixed; inset: 0; z-index: 40; pointer-events: none; overflow: hidden; }
-body[data-mode="game"] #portal-theme-deco { display: none; }
+body[data-mode="game"] #portal-theme-deco,
+body[data-app-mode="offline"] #portal-theme-deco { display: none; }
 .rb-theme-particle {
   position: absolute;
   top: -40px;

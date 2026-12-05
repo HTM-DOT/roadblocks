@@ -26,6 +26,10 @@ import {
   PKT_CLICK_BRICK,
   PKT_GUI_OP,
   PKT_GUI_CLICK,
+  encodeChatPacket,
+  encodeRoundPacket,
+  encodeScriptHudPacket,
+  encodeRemoteEventPacket,
   encodeGuiOpPacket,
   decodeGuiOpPacket,
   encodeGuiSnapshotPackets,
@@ -1261,4 +1265,73 @@ test('src/engine/game.ts wires onClickBrick and onGuiClick callbacks on NetworkM
   assert.match(nmBlock, /onGuiClick:\s*\(\s*slot\s*,\s*name\s*,\s*itemId\s*\)\s*=>\s*\{/, 'NetworkManager must wire onGuiClick');
   assert.match(nmBlock, /this\.gui\.isClickable\(slot,\s*name\)/, 'onGuiClick must check this.gui.isClickable');
   assert.match(nmBlock, /triggerGuiClick\(slot,\s*name,\s*itemId\)/, 'onGuiClick must triggerGuiClick');
+});
+
+test('Track B #6: multi-byte UTF-8 packets never wrap Uint8 length or corrupt subsequent fields', () => {
+  const dec = new TextDecoder('utf-8', { fatal: true });
+  // > 255 UTF-8 bytes in <= 180 chars: emojis (4B each), CJK (3B each), accented Latin (2B each)
+  const emojiStr = '🔥'.repeat(90); // 180 UTF-16 code units, 360 UTF-8 bytes
+  const cjkStr = '漢'.repeat(120); // 120 chars, 360 UTF-8 bytes
+  const accentStr = 'é'.repeat(180); // 180 chars, 360 UTF-8 bytes
+
+  for (const sample of [emojiStr, cjkStr, accentStr]) {
+    // PKT_CHAT
+    const chatPkt = new Uint8Array(encodeChatPacket(2, sample));
+    const chatLen = chatPkt[2];
+    assert.ok(chatLen <= 255 && chatLen > 0, `chatLen must be in 1..255 (got ${chatLen})`);
+    assert.equal(chatPkt.length, 3 + chatLen, 'PKT_CHAT total length must match header Uint8 length (no mod-256 wrap)');
+    assert.doesNotThrow(() => dec.decode(chatPkt.subarray(3, 3 + chatLen)), 'PKT_CHAT must truncate on valid UTF-8 boundary');
+
+    // PKT_ROUND
+    const roundPkt = new Uint8Array(encodeRoundPacket(1, 2, sample));
+    const roundLen = roundPkt[7];
+    assert.ok(roundLen <= 255 && roundLen > 0, `roundLen must be in 1..255 (got ${roundLen})`);
+    assert.equal(roundPkt.length, 8 + roundLen, 'PKT_ROUND total length must match header Uint8 length');
+    assert.doesNotThrow(() => dec.decode(roundPkt.subarray(8, 8 + roundLen)), 'PKT_ROUND must truncate on valid UTF-8 boundary');
+
+    // PKT_SCRIPT_HUD (textA > 255 bytes must NOT corrupt textB)
+    const hudPkt = new Uint8Array(encodeScriptHudPacket(1, sample, 'STAT_OK'));
+    const lenA = hudPkt[2];
+    assert.ok(lenA <= 255 && lenA > 0);
+    assert.doesNotThrow(() => dec.decode(hudPkt.subarray(3, 3 + lenA)));
+    const lenB = hudPkt[3 + lenA];
+    assert.equal(dec.decode(hudPkt.subarray(4 + lenA, 4 + lenA + lenB)), 'STAT_OK', 'PKT_SCRIPT_HUD textB must decode cleanly');
+    assert.equal(hudPkt.length, 4 + lenA + lenB);
+
+    // PKT_REMOTE_EVENT (payload > 255 bytes must NOT wrap or truncate)
+    const remPkt = new Uint8Array(encodeRemoteEventPacket(0xff, 'ev_unicode', sample));
+    const nLen = remPkt[2];
+    assert.equal(dec.decode(remPkt.subarray(3, 3 + nLen)), 'ev_unicode');
+    const pLen = remPkt[3 + nLen];
+    assert.ok(pLen <= 255 && pLen > 0);
+    assert.equal(remPkt.length, 4 + nLen + pLen, 'PKT_REMOTE_EVENT payload length must not wrap mod 256');
+    assert.doesNotThrow(() => dec.decode(remPkt.subarray(4 + nLen, 4 + nLen + pLen)));
+  }
+});
+
+test('Track B #18: snapshot round-trip preserves pHp > 255 and pMaxHp up to 500 via Uint16', () => {
+  const host = new WorldState();
+  host.pConnected[0] = 1;
+  host.pAlive[0] = 1;
+  host.pHp[0] = 420;
+  host.pMaxHp[0] = 500;
+
+  const snap = new Uint8Array(encodeSnapshotPacket(host, 1));
+  const client = new WorldState();
+  applySnapshotPacket(new DataView(snap.buffer, snap.byteOffset, snap.byteLength), client, 1);
+
+  assert.equal(client.pHp[0], 420, 'pHp=420 must not truncate to 255');
+  assert.equal(client.pMaxHp[0], 500, 'pMaxHp=500 must replicate cleanly');
+});
+
+test('Track B #11: BloxGameEngine.dispose() calls sound.stopAll() without disposing global AudioContext', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { resolve, dirname } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const gameSrc = readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), 'game.ts'), 'utf8');
+  const disposeIdx = gameSrc.indexOf('public dispose(): void');
+  assert.ok(disposeIdx >= 0, 'expected public dispose(): void in src/engine/game.ts');
+  const disposeBody = gameSrc.slice(disposeIdx);
+  assert.match(disposeBody, /this\.sound\.stopAll\(\)/, 'dispose() must call this.sound.stopAll()');
+  assert.doesNotMatch(disposeBody, /this\.sound\.dispose\(\)/, 'dispose() must NOT close the shared global SoundEngine singleton');
 });

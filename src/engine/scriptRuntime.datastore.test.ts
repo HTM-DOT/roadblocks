@@ -166,3 +166,91 @@ test('#49: coerceNumericText preserves leading-zero and hex/binary/octal string 
   assert.strictEqual(rt.getGlobalVar('defId'), '007');
   assert.strictEqual(rt.getGlobalVar('defNum'), -3.5);
 });
+
+test('Track B #9: player-scoped ds_*_pvar and ds_lb_set/rank ignore global noPlayer threads and never corrupt Slot 0', () => {
+  const slot0Store = new Map<string, number | string | boolean>([['coins', 500]]);
+  const globalStore = new Map<string, number | string | boolean>();
+  let saveCalls = 0;
+  let deleteCalls = 0;
+  let lbSetCalls = 0;
+  let lbRankCalls = 0;
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: () => {},
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: () => {},
+    onDataStoreSave: (slot, k, v) => { saveCalls++; if (slot === 0) slot0Store.set(k, v); },
+    onDataStoreLoad: (slot, k) => (slot === 0 ? slot0Store.get(k) : undefined),
+    onDataStoreHas: (slot, k) => (slot === 0 ? slot0Store.has(k) : false),
+    onDataStoreDelete: (slot, k) => { deleteCalls++; if (slot === 0) slot0Store.delete(k); },
+    onGlobalDataSave: (k, v) => { globalStore.set(k, v); },
+    onLeaderboardSet: () => { lbSetCalls++; },
+    onLeaderboardRank: () => { lbRankCalls++; return 1; },
+  });
+  const world = new WorldState();
+  rt.loadScripts([{
+    id: 's-global-ds', name: 'global-ds', enabled: true, runContext: 'server',
+    stacks: [[
+      makeBlock('ev_game_start'),
+      makeBlock('ds_save_pvar', { key: 'coins', val: 0 }),
+      makeBlock('ds_add_pvar', { key: 'coins', by: -999 }),
+      makeBlock('ds_delete_pvar', { key: 'coins' }),
+      makeBlock('ds_lb_set', { board: 'wins', score: 9999 }),
+      makeBlock('var_set', { name: 'loaded' }, { val: makeBlock('ds_load_pvar', { key: 'coins', def: -1 }) }),
+      makeBlock('var_set', { name: 'hasCoins' }, { val: makeBlock('ds_has_pvar', { key: 'coins' }) }),
+      makeBlock('var_set', { name: 'rank' }, { val: makeBlock('ds_lb_rank', { board: 'wins' }) }),
+      makeBlock('ds_save_global', { key: 'round', val: 7 }),
+    ]],
+  }], 'server');
+  rt.triggerGameStart();
+  rt.tick(world, 1 / 30);
+
+  assert.equal(slot0Store.get('coins'), 500, 'Slot 0 DataStore must remain untouched by noPlayer thread');
+  assert.equal(saveCalls, 0);
+  assert.equal(deleteCalls, 0);
+  assert.equal(lbSetCalls, 0);
+  assert.equal(lbRankCalls, 0);
+  assert.equal(rt.getGlobalVar('loaded'), -1, 'ds_load_pvar must return default on noPlayer thread');
+  assert.equal(rt.getGlobalVar('hasCoins'), 0, 'ds_has_pvar must return false/0 on noPlayer thread');
+  assert.equal(rt.getGlobalVar('rank'), 0, 'ds_lb_rank must return 0 on noPlayer thread');
+  assert.equal(globalStore.get('round'), 7, 'ds_save_global must still work on global threads');
+});
+
+test('Track B #10: w_spawn_brick caps active tempBricks at 256 and clamps life to 120s', () => {
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: () => {},
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: () => {},
+  });
+  const world = new WorldState();
+  const baseBricks = world.brickCount;
+  // Spawn 300 temp bricks across 2 repeat loops (200 + 100) with absurd life=999999
+  rt.loadScripts([{
+    id: 's-spawn-cap', name: 'spawn-cap', enabled: true, runContext: 'server',
+    stacks: [[
+      makeBlock('ev_game_start'),
+      makeBlock('ctrl_repeat', { times: 200 }, {}, [
+        makeBlock('w_spawn_brick', { x: 0, y: 10, z: 0, colorIdx: 1, life: 999999 }),
+      ]),
+      makeBlock('ctrl_repeat', { times: 100 }, {}, [
+        makeBlock('w_spawn_brick', { x: 4, y: 10, z: 0, colorIdx: 2, life: 999999 }),
+      ]),
+    ]],
+  }], 'server');
+  rt.triggerGameStart();
+  // Step enough ticks for both loops to finish under per-thread op budget
+  for (let i = 0; i < 10; i++) rt.tick(world, 1 / 30);
+
+  const addedBricks = world.brickCount - baseBricks;
+  assert.ok(addedBricks <= 256, `world.brickCount must grow by at most 256 temp bricks (grew by ${addedBricks})`);
+  const tempBricks = (rt as unknown as { tempBricks: Array<{ idx: number; life: number }> }).tempBricks;
+  assert.equal(tempBricks.length, 256, 'active tempBricks must be capped at 256');
+  for (const tb of tempBricks) {
+    assert.ok(tb.life <= 120, `temp brick life must be clamped <= 120s (got ${tb.life})`);
+  }
+
+  // Advancing 121s must expire all temp bricks
+  rt.tick(world, 121);
+  assert.equal(tempBricks.length, 0, 'all clamped temp bricks must expire after 121s');
+});

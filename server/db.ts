@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { Pool } from 'pg';
 import type {
   DbStateSnapshot,
@@ -148,12 +149,12 @@ export class LocalFileBackend implements PersistenceBackend {
   }
 
   public async load(): Promise<DbStateSnapshot | null> {
+    if (!fs.existsSync(this.filePath)) return null;
     try {
-      if (!fs.existsSync(this.filePath)) return null;
       const raw = fs.readFileSync(this.filePath, 'utf8');
       return JSON.parse(raw) as DbStateSnapshot;
-    } catch {
-      return null;
+    } catch (err) {
+      throw new Error(`Failed to load Roadblocks database file "${this.filePath}": ${(err as Error).message}`);
     }
   }
 
@@ -307,7 +308,8 @@ export class RoadblocksRepository {
   private backend: PersistenceBackend;
   private saveTimer: NodeJS.Timeout | null = null;
   private dirtyState = false;
-  private economyQueue: Promise<unknown> = Promise.resolve();
+  private mutationQueue: Promise<unknown> = Promise.resolve();
+  private mutationLockContext = new AsyncLocalStorage<'middleware' | 'economy'>();
   private dirtyPlaceRev = new Map<string, number>();
   private deletedPlaceRev = new Map<string, number>();
   private placeRevSeq = 0;
@@ -317,22 +319,55 @@ export class RoadblocksRepository {
     this.state = state;
   }
 
+  public isDirty(): boolean {
+    return this.dirtyState || this.saveTimer !== null || this.dirtyPlaceRev.size > 0 || this.deletedPlaceRev.size > 0;
+  }
+
+  public isSingleInstance(): boolean {
+    return process.env.ROADBLOCKS_SINGLE_INSTANCE === '1';
+  }
+
+  public async waitForMutationQueue(): Promise<void> {
+    await this.mutationQueue;
+  }
+
+  public async acquireMutationLock(): Promise<() => void> {
+    let release!: () => void;
+    const prev = this.mutationQueue;
+    this.mutationQueue = new Promise<void>((r) => { release = r; });
+    await prev;
+    return release;
+  }
+
+  public runWithMutationLockContext<T>(fn: () => T): T {
+    return this.mutationLockContext.run('middleware', fn);
+  }
+
   /**
    * Serializes economy mutations and flushes immediately.
    * shortcut: single-snapshot JSONB lock; migrate limitedInstances/trades to SQL rows if multi-instance Neon concurrency causes conflicts.
    */
   public async withEconomyLock<T>(fn: () => Promise<T> | T): Promise<T> {
-    const run = this.economyQueue.then(async () => {
-      if (this.dirtyState || this.saveTimer !== null || this.dirtyPlaceRev.size > 0 || this.deletedPlaceRev.size > 0) {
+    const ctx = this.mutationLockContext.getStore();
+    const execute = async () => {
+      if (this.isDirty()) {
         await this.flushNow();
       }
-      await this.reloadFromBackend();
+      // In single-instance mode, in-memory state is authoritative; reloading would race with concurrent mutations.
+      // When already inside the serverless /api middleware lock, reloadFromBackend() has already run for this request.
+      if (!this.isSingleInstance() && ctx !== 'middleware') {
+        await this.reloadFromBackend();
+      }
       finalizeDueLimiteds(this.state);
       const result = await fn();
       await this.flushNow();
       return result;
-    });
-    this.economyQueue = run.catch(() => {});
+    };
+    if (ctx) {
+      return execute();
+    }
+    const run = this.mutationQueue.then(() => this.mutationLockContext.run('economy', execute));
+    this.mutationQueue = run.catch(() => {});
     return run;
   }
 
@@ -438,6 +473,9 @@ export class RoadblocksRepository {
 
   public async reloadFromBackend(): Promise<void> {
     if (this.backend.kind !== 'postgres') return;
+    if (this.isDirty()) {
+      await this.flushNow();
+    }
     try {
       const loaded = await this.backend.load();
       if (loaded) {

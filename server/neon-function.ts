@@ -7,12 +7,61 @@ import { INDEX_HTML } from './inline-html';
 type Booted = Awaited<ReturnType<typeof startServer>>;
 let bootPromise: Promise<Booted> | null = null;
 
+export const MAX_PROXY_BODY_BYTES = 16 * 1024 * 1024;
+
+export async function readBoundedBody(
+  request: Request,
+  maxBytes = MAX_PROXY_BODY_BYTES
+): Promise<{ ok: true; body: Uint8Array<ArrayBuffer> } | { ok: false }> {
+  const contentLength = request.headers.get('content-length');
+  if (contentLength !== null) {
+    const parsed = Number(contentLength);
+    if (Number.isFinite(parsed) && parsed > maxBytes) {
+      return { ok: false };
+    }
+  }
+  if (!request.body) {
+    return { ok: true, body: new Uint8Array(new ArrayBuffer(0)) };
+  }
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch { /* ignore */ }
+          return { ok: false };
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return { ok: true, body: out };
+}
+
 function ensureBooted(): Promise<Booted> {
   if (!bootPromise) {
     bootPromise = startServer(0, {
       host: '127.0.0.1',
       attachWs: false,
+      requireVerifiedSession: true,
+      trustProxy: true,
       inlineHtml: INDEX_HTML,
+    }).catch((err) => {
+      bootPromise = null;
+      throw err;
     });
   }
   return bootPromise;
@@ -98,6 +147,10 @@ export default {
     const targetUrl = `http://127.0.0.1:${booted.port}${url.pathname}${url.search}`;
     const headers = new Headers(request.headers);
     headers.delete('host');
+    if (!headers.get('x-forwarded-for')) {
+      const clientIp = headers.get('cf-connecting-ip') || headers.get('x-real-ip');
+      if (clientIp) headers.set('x-forwarded-for', clientIp);
+    }
 
     const init: RequestInit = {
       method: request.method,
@@ -105,7 +158,14 @@ export default {
       redirect: 'manual',
     };
     if (request.method !== 'GET' && request.method !== 'HEAD') {
-      init.body = await request.arrayBuffer();
+      const bodyResult = await readBoundedBody(request, MAX_PROXY_BODY_BYTES);
+      if (!bodyResult.ok) {
+        return new Response(JSON.stringify({ error: 'Payload too large.' }), {
+          status: 413,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      init.body = bodyResult.body;
     }
 
     const upstream = await fetch(targetUrl, init);

@@ -866,3 +866,193 @@ test('Online PlatformClient.ownsGamepass supports case-insensitive name lookup, 
     globalThis.fetch = prevFetch;
   }
 });
+
+test('Track C #7: InPageGameClient.start() guards this.disposed after every await and cleans up orphan WS room', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const gameClientSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/gameClient.ts'), 'utf8');
+  const startIdx = gameClientSrc.indexOf('public async start(): Promise<void>');
+  const endIdx = gameClientSrc.indexOf('private syncHostBeacon(): void');
+  assert.ok(startIdx > 0 && endIdx > startIdx, 'Could not locate InPageGameClient.start()');
+  const startBody = gameClientSrc.slice(startIdx, endIdx);
+
+  // Guard immediately after initRenderer()
+  assert.match(
+    startBody,
+    /await this\.engine\.initRenderer\(\);\s*if \(this\.disposed\) return;/,
+    'start() must check this.disposed right after initRenderer()'
+  );
+  // Guard immediately after waitForWebSocket()
+  assert.match(
+    startBody,
+    /await platformApi\.waitForWebSocket\(5000\);\s*if \(this\.disposed\) return;/,
+    'start() must check this.disposed right after waitForWebSocket()'
+  );
+  // Guard + WS cleanup immediately after createOrJoinWsRoom() and before attachWebSocketRoom / setRoomHandlers
+  assert.match(
+    startBody,
+    /createOrJoinWsRoom\([\s\S]*?\);\s*if \(this\.disposed\)\s*\{[\s\S]*?platformApi\.clearActiveRoomSession\(\);[\s\S]*?platformApi\.setRoomHandlers\(null,\s*null\);[\s\S]*?leave_room[\s\S]*?return;\s*\}[\s\S]*?attachWebSocketRoom/,
+    'start() must guard this.disposed and clean up WS room after createOrJoinWsRoom() before attachWebSocketRoom'
+  );
+  // Guard immediately after joinLanDirectoryServer()
+  assert.match(
+    startBody,
+    /joinLanDirectoryServer\([\s\S]*?\);\s*if \(this\.disposed\) return;/,
+    'start() must check this.disposed right after joinLanDirectoryServer()'
+  );
+  // Final guard before engine.startGame() and setInterval
+  assert.match(
+    startBody,
+    /if \(this\.disposed\) return;\s*this\.engine\.startGame\(\);\s*this\.perfTickTimer = window\.setInterval\(/,
+    'start() must guard this.disposed before startGame() and setInterval()'
+  );
+});
+
+test('Track C #13: Offline mode suppresses seasonal theme (html[data-theme]) and #portal-theme-deco in portalApp.ts and index.css', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const portalSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/portalApp.ts'), 'utf8');
+  const cssSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/index.css'), 'utf8');
+
+  const decoStart = portalSrc.indexOf('private renderThemeDeco(): void');
+  const decoEnd = portalSrc.indexOf('private renderColdBanner(): void', decoStart);
+  assert.ok(decoStart > 0 && decoEnd > decoStart, 'Could not locate renderThemeDeco()');
+  const decoBody = portalSrc.slice(decoStart, decoEnd);
+
+  assert.match(
+    decoBody,
+    /if \(!platformApi\.isOnlineMode\(\)\)/,
+    'renderThemeDeco() must check !platformApi.isOnlineMode() to suppress seasonal theme offline'
+  );
+  assert.match(
+    decoBody,
+    /document\.documentElement\.dataset\.theme\s*=\s*''/,
+    'renderThemeDeco() must clear document.documentElement.dataset.theme when offline'
+  );
+  assert.match(
+    decoBody,
+    /#portal-theme-deco'\)\?\.remove\(\)/,
+    'renderThemeDeco() must remove #portal-theme-deco when offline'
+  );
+
+  // Every seasonal override in index.css using html[data-theme]:not([data-theme=""]) must exclude offline mode
+  const seasonalLines = cssSrc.split(/\r?\n/).filter((l) => l.includes('html[data-theme]:not([data-theme=""])'));
+  assert.ok(seasonalLines.length >= 6, 'Expected seasonal theme rules in index.css');
+  for (const line of seasonalLines) {
+    assert.ok(
+      line.includes(':not(:has(body[data-app-mode="offline"]))') || line.includes('body:not([data-app-mode="offline"])'),
+      `Seasonal CSS rule must exclude offline mode: ${line}`
+    );
+  }
+  assert.match(
+    cssSrc,
+    /body\[data-app-mode="offline"\]\s+#portal-theme-deco\s*\{\s*display:\s*none;\s*\}/,
+    'index.css must hide #portal-theme-deco in offline mode'
+  );
+});
+
+test('Track C #14: loadGb tab race guard and openTradeComposerModal stale guard prevent UI overwrite and onEsc leak', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const portalSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/portalApp.ts'), 'utf8');
+
+  // 1. Verify loadGb checks staleness after fetchPlaceGuestbook before overwriting body.innerHTML
+  const gbStart = portalSrc.indexOf('const loadGb = async () =>');
+  const gbEnd = portalSrc.indexOf('body.innerHTML =', gbStart);
+  assert.ok(gbStart > 0 && gbEnd > gbStart, 'Could not locate loadGb');
+  const gbHead = portalSrc.slice(gbStart, gbEnd);
+  assert.match(
+    gbHead,
+    /fetchPlaceGuestbook\(pid\)[\s\S]*?if\s*\([^)]*isStale\(\)|detailTab\s*!==\s*'leaderboard'|!body\.isConnected/,
+    'loadGb must abort if stale/tab switched after awaiting fetchPlaceGuestbook(pid)'
+  );
+
+  // 2. Verify onOpenTrade uses modalSeq and passes isStale to openTradeComposerModal
+  const openTradeIdx = portalSrc.indexOf('onOpenTrade:');
+  const openTradeBlock = portalSrc.slice(openTradeIdx, openTradeIdx + 650);
+  assert.match(openTradeBlock, /modalSeq/, 'onOpenTrade must track modalSeq');
+  assert.match(openTradeBlock, /cleanup\(\)/, 'onOpenTrade must invoke cleanup() if stale after resolving');
+
+  // 3. Behavioral test of openTradeComposerModal: when isStale flips true during fetchUserLimiteds,
+  // it must not mutate host.innerHTML and must not register a keydown (onEsc) listener.
+  const { platformApi } = await import('./api');
+  const { openTradeComposerModal } = await import('../ui/tradeViews');
+
+  const prevAppMode = platformApi.appMode;
+  const prevMode = platformApi.mode;
+  const prevUser = platformApi.currentUser;
+  const prevFetch = platformApi.fetchUserLimiteds.bind(platformApi);
+  const prevWindow = (globalThis as any).window;
+
+  let addedKeydown = 0;
+  (globalThis as any).window = {
+    addEventListener: (ev: string) => { if (ev === 'keydown') addedKeydown++; },
+    removeEventListener: () => {},
+  };
+
+  let stale = false;
+  let resolveFetch!: (v: { instances: [] }) => void;
+  platformApi.appMode = 'online';
+  platformApi.mode = 'online';
+  platformApi.currentUser = {
+    id: 'u1',
+    username: 'Tester',
+    createdAt: 1,
+    tix: 0,
+    roadbux: 100,
+    bio: '',
+    statusBlurb: '',
+    avatar: {} as any,
+    customTShirtId: null,
+    customTShirtPixels: null,
+    ownedHats: [],
+    ownedFaces: [],
+    ownedTShirts: [],
+    ownedCustomTShirts: [],
+    ownedGamepasses: [],
+    limitedInstances: [],
+    badges: {},
+    favorites: [],
+    votes: {},
+    stats: { totalWins: 0, totalKos: 0, roundsPlayed: 0, obbyBestSec: null, visitsByPlace: {}, recentlyPlayed: [] },
+  };
+  platformApi.fetchUserLimiteds = () => new Promise((res) => { resolveFetch = res; }) as any;
+
+  const host = { innerHTML: 'EXISTING_MODAL' } as unknown as HTMLElement;
+  const toasts: string[] = [];
+  try {
+    const p = openTradeComposerModal(
+      host,
+      'TargetUser',
+      { onCreated: () => {}, onToast: (m) => toasts.push(m) },
+      () => stale
+    );
+    // Simulate user closing/switching modal before fetch resolves
+    stale = true;
+    resolveFetch({ instances: [] });
+    const cleanup = await p;
+    assert.equal(cleanup, undefined, 'Stale openTradeComposerModal must return undefined');
+    assert.equal(host.innerHTML, 'EXISTING_MODAL', 'Stale openTradeComposerModal must not overwrite active modal host');
+    assert.equal(addedKeydown, 0, 'Stale openTradeComposerModal must not leak window keydown listener');
+    assert.equal(toasts.length, 0);
+  } finally {
+    platformApi.appMode = prevAppMode;
+    platformApi.mode = prevMode;
+    platformApi.currentUser = prevUser;
+    platformApi.fetchUserLimiteds = prevFetch;
+    if (prevWindow === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = prevWindow;
+  }
+});
+
+test('Track C #19 (gameClient): ESC menu overlay uses rbx-modal-header for Offline theme and has aria-label', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const gameClientSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/gameClient.ts'), 'utf8');
+  const menuIdx = gameClientSrc.indexOf('id="gc-menu-overlay"');
+  assert.ok(menuIdx > 0, 'Could not locate #gc-menu-overlay');
+  const menuBlock = gameClientSrc.slice(menuIdx, menuIdx + 420);
+  assert.match(menuBlock, /aria-label="Game menu"/, '#gc-menu-overlay must have aria-label="Game menu"');
+  assert.match(menuBlock, /class="rbx-modal-header\b/, '#gc-menu-overlay header must use rbx-modal-header');
+  assert.doesNotMatch(menuBlock, /class="rbx-topbar\b/, '#gc-menu-overlay header must not hardcode rbx-topbar');
+});

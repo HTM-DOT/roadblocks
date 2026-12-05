@@ -1662,6 +1662,10 @@ test('Track A #3-rooms & #13: WsRoomHub binary rate limit, MAX_BUS_QUEUE cap, an
     const g1 = { id: 'guest-1', ws: g1Ws.ws, userId: null, username: 'Guest1', avatar: {}, customTShirtPixels: null, roomId: null, slot: 0, lastPingMs: Date.now() };
     const g2 = { id: 'guest-2', ws: g2Ws.ws, userId: null, username: 'Guest2', avatar: {}, customTShirtPixels: null, roomId: null, slot: 0, lastPingMs: Date.now() };
     const u1 = { id: 'auth-1', ws: u1Ws.ws, userId: 'usr-other', username: 'OtherUser', avatar: {}, customTShirtPixels: null, roomId: null, slot: 0, lastPingMs: Date.now() };
+    const hubClients = (hub as unknown as { clients: Map<string, unknown> }).clients;
+    hubClients.set(g1.id, g1);
+    hubClients.set(g2.id, g2);
+    hubClients.set(u1.id, u1);
 
     const handleControl = (hub as unknown as { handleControlMessage: (c: unknown, raw: string) => Promise<void> }).handleControlMessage.bind(hub);
 

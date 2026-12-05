@@ -147,6 +147,22 @@ const TX_TAG_NAME_BUF = new Uint8Array(96);
 const ATMOS_NET_LIST: readonly string[] = ['', 'day', 'sunset', 'night', 'storm', 'blizzard', 'volcano', 'sandstorm', 'acid'];
 const TEXT_DEC = new TextDecoder();
 
+function encodeUtf8Max(text: string, maxChars: number, maxBytes = 255): Uint8Array {
+  let limit = Math.min(text.length, maxChars);
+  if (limit > 0 && limit < text.length) {
+    const code = text.charCodeAt(limit - 1);
+    if (code >= 0xd800 && code <= 0xdbff) limit--;
+  }
+  const encoded = TEXT_ENC.encode(limit < text.length ? text.slice(0, limit) : text);
+  const cap = Math.max(0, Math.min(255, maxBytes));
+  if (encoded.length <= cap) return encoded;
+  let end = cap;
+  while (end > 0 && (encoded[end] & 0xc0) === 0x80) {
+    end--;
+  }
+  return encoded.subarray(0, end);
+}
+
 export function encodeInputPacket(
   seq: number,
   moveX: number,
@@ -234,7 +250,7 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
   for (let i = 0; i < MAX_PLAYERS; i++) if (world.pConnected[i]) pCount++;
   v.setUint8(o++, pCount);
 
-  // Players (28 bytes each)
+  // Players (31 bytes each)
   for (let i = 0; i < MAX_PLAYERS; i++) {
     if (!world.pConnected[i]) continue;
     v.setUint8(o++, i);
@@ -247,7 +263,8 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
       (world.pGrounded[i] ? 128 : 0);
     v.setUint8(o++, flags);
     v.setUint8(o++, (world.pPreset[i] & 15) | ((world.pToolSlot[i] & 15) << 4));
-    v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.pHp[i]))));
+    v.setUint16(o, Math.max(0, Math.min(65535, Math.round(world.pHp[i]))), true); o += 2;
+    v.setUint16(o, Math.max(1, Math.min(65535, Math.round(world.pMaxHp[i] || 100))), true); o += 2;
     v.setFloat32(o, world.pPosX[i], true); o += 4;
     v.setFloat32(o, world.pPosY[i], true); o += 4;
     v.setFloat32(o, world.pPosZ[i], true); o += 4;
@@ -601,7 +618,7 @@ export function unpackSmallestThreeQuat(
 }
 
 export function encodeChatPacket(slot: number, text: string): Uint8Array<ArrayBuffer> {
-  const bytes = TEXT_ENC.encode(text.slice(0, 180));
+  const bytes = encodeUtf8Max(text, 180, 255);
   TX_EVENT_VIEW.setUint8(0, PKT_CHAT);
   TX_EVENT_VIEW.setUint8(1, slot);
   TX_EVENT_VIEW.setUint8(2, bytes.length);
@@ -610,7 +627,7 @@ export function encodeChatPacket(slot: number, text: string): Uint8Array<ArrayBu
 }
 
 export function encodeJoinPacket(name: string, preset: number, avatar?: AvatarConfig): Uint8Array<ArrayBuffer> {
-  const bytes = TEXT_ENC.encode(name.slice(0, 20));
+  const bytes = encodeUtf8Max(name, 20, 255);
   TX_EVENT_VIEW.setUint8(0, PKT_JOIN);
   TX_EVENT_VIEW.setUint8(1, preset);
   TX_EVENT_VIEW.setUint8(2, bytes.length);
@@ -648,8 +665,7 @@ export function encodeAvatarPacket(slot: number, avatar: AvatarConfig, name?: st
   packAvatarBytes(avatar, TX_EVENT_U8, 2);
   let o = 2 + AVATAR_BYTES;
   if (name) {
-    const raw = TEXT_ENC.encode(name.slice(0, 24));
-    const nb = raw.length > 24 ? raw.subarray(0, 24) : raw;
+    const nb = encodeUtf8Max(name, 24, 24);
     TX_EVENT_VIEW.setUint8(o++, nb.length);
     TX_EVENT_U8.set(nb, o);
     o += nb.length;
@@ -670,8 +686,7 @@ export function encodeWelcomePacket(
   const encodedNames: Uint8Array[] = new Array(MAX_PLAYERS);
   let needed = 6 + (hasAvatars ? 1 + MAX_PLAYERS * AVATAR_BYTES : 0);
   for (let i = 0; i < MAX_PLAYERS; i++) {
-    const rawNb = TEXT_ENC.encode(names[i] || `P${i + 1}`);
-    const nb = rawNb.length > 24 ? rawNb.subarray(0, 24) : rawNb;
+    const nb = encodeUtf8Max(names[i] || `P${i + 1}`, 24, 24);
     encodedNames[i] = nb;
     needed += 1 + nb.length;
   }
@@ -710,7 +725,7 @@ export function encodeRoundPacket(
   disasterType2 = 0,
   disasterEvent = 0
 ): Uint8Array<ArrayBuffer> {
-  const bytes = TEXT_ENC.encode(winnerText.slice(0, 96));
+  const bytes = encodeUtf8Max(winnerText, 96, 255);
   TX_EVENT_VIEW.setUint8(0, PKT_ROUND);
   TX_EVENT_VIEW.setUint8(1, mode);
   TX_EVENT_VIEW.setUint8(2, disaster);
@@ -729,8 +744,8 @@ export function encodeLeavePacket(): Uint8Array<ArrayBuffer> {
 }
 
 export function encodeScriptHudPacket(kind: number, textA: string, textB = ''): Uint8Array<ArrayBuffer> {
-  const bA = TEXT_ENC.encode(textA.slice(0, 120));
-  const bB = TEXT_ENC.encode(textB.slice(0, 64));
+  const bA = encodeUtf8Max(textA, 120, 255);
+  const bB = encodeUtf8Max(textB, 64, 255);
   let o = 0;
   TX_EVENT_VIEW.setUint8(o++, PKT_SCRIPT_HUD);
   TX_EVENT_VIEW.setUint8(o++, kind);
@@ -746,8 +761,8 @@ export function encodeScriptHudPacket(kind: number, textA: string, textB = ''): 
  * targetSlot: 0xff = broadcast to all clients; 0..7 = specific player slot.
  */
 export function encodeRemoteEventPacket(targetSlot: number, name: string, payload: string): Uint8Array<ArrayBuffer> {
-  const bName = TEXT_ENC.encode(name.slice(0, 48));
-  const bPay = TEXT_ENC.encode(payload.slice(0, 160));
+  const bName = encodeUtf8Max(name, 48, 255);
+  const bPay = encodeUtf8Max(payload, 160, 255);
   let o = 0;
   TX_EVENT_VIEW.setUint8(o++, PKT_REMOTE_EVENT);
   TX_EVENT_VIEW.setUint8(o++, targetSlot & 0xff);
@@ -892,7 +907,7 @@ export function encodeScriptFxPacket(
   d: number,
   text = ''
 ): Uint8Array<ArrayBuffer> {
-  const bText = TEXT_ENC.encode(text.slice(0, 48));
+  const bText = encodeUtf8Max(text, 48, 255);
   let o = 0;
   TX_EVENT_VIEW.setUint8(o++, PKT_SCRIPT_FX);
   TX_EVENT_VIEW.setUint8(o++, fxKind & 0xff);
@@ -2013,7 +2028,8 @@ export function applySnapshotPacket(
     const slot = view.getUint8(o++);
     const flags = view.getUint8(o++);
     const preset = view.getUint8(o++);
-    const hp = view.getUint8(o++);
+    const hp = view.getUint16(o, true); o += 2;
+    const maxHp = view.getUint16(o, true); o += 2;
     const px = view.getFloat32(o, true); o += 4;
     const py = view.getFloat32(o, true); o += 4;
     const pz = view.getFloat32(o, true); o += 4;
@@ -2038,6 +2054,7 @@ export function applySnapshotPacket(
     world.pTeam[slot] = (flags >>> 5) & 3;
     world.pPreset[slot] = preset & 15;
     world.pHp[slot] = hp;
+    world.pMaxHp[slot] = maxHp;
     world.pKos[slot] = kos;
     world.pWins[slot] = wins;
     world.pSwingTimer[slot] = swing;

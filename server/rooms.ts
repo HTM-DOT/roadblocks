@@ -1038,6 +1038,10 @@ export class WsRoomHub {
     });
   }
 
+  private isClientConnected(client: WsClient): boolean {
+    return this.clients.has(client.id) && client.ws.readyState === WebSocket.OPEN;
+  }
+
   private sendJson(ws: WebSocket, obj: unknown): void {
     if (ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(obj));
@@ -1204,6 +1208,7 @@ export class WsRoomHub {
       }
       client.lastCreateRoomMs = now;
       await this.leaveRoom(client);
+      if (!this.isClientConnected(client)) return;
       if (this.rooms.size >= MAX_ACTIVE_ROOMS) {
         this.sendJson(client.ws, { type: 'room_error', error: 'Maximum active servers reached. Please try again later.' });
         return;
@@ -1211,6 +1216,7 @@ export class WsRoomHub {
       const placeId = String(msg.placeId || 'crossroads').slice(0, 48);
       if (!PLACE_BY_ID[placeId as PlaceId] && !this.repo.state.places[placeId]) {
         await this.repo.reloadFromBackend();
+        if (!this.isClientConnected(client)) return;
       }
       const placeTitle = String(msg.placeTitle || placeId).slice(0, 48);
       const serverName = String(msg.serverName || `${client.username}'s ${placeTitle}`).slice(0, 48);
@@ -1238,6 +1244,10 @@ export class WsRoomHub {
       };
       this.rooms.set(serverId, room);
       await this.saveRoomToDb(room);
+      if (!this.isClientConnected(client)) {
+        await this.leaveRoom(client);
+        return;
+      }
 
       // Spawn authoritative ServerGameRoom on this isolate (runs physics + server-only scripts!)
       const gameRoom = this.createGameRoom(serverId, placeId);
@@ -1270,11 +1280,13 @@ export class WsRoomHub {
 
     if (type === 'join_room') {
       await this.leaveRoom(client);
+      if (!this.isClientConnected(client)) return;
       const serverId = String(msg.serverId || '');
       const joinRes = await this.mutateRoomAtomically<
         | { ok: true; room: SharedRoom; freeSlot: number; member: SharedMember; sessionToken: string }
         | { ok: false; error: string }
       >(serverId, (room) => {
+        if (!this.isClientConnected(client)) return { action: 'noop', result: { ok: false, error: 'Client disconnected.' } };
         if (!room) return { action: 'noop', result: { ok: false, error: 'Server is no longer active.' } };
         if (room.isPrivate) {
           const isCreator =
@@ -1306,6 +1318,10 @@ export class WsRoomHub {
         room.members[client.id] = member;
         return { action: 'save', room, result: { ok: true, room, freeSlot, member, sessionToken } };
       });
+      if (!this.isClientConnected(client)) {
+        if (joinRes.ok) await this.leaveRoom(client);
+        return;
+      }
       if (!joinRes.ok) {
         this.sendJson(client.ws, { type: 'room_error', error: joinRes.error });
         return;
@@ -1339,6 +1355,10 @@ export class WsRoomHub {
         this.addLocalPlayer(localGameRoom, client, freeSlot);
       } else if (room.hostClientId === 'server') {
         await this.ensureListener();
+        if (!this.isClientConnected(client)) {
+          await this.leaveRoom(client);
+          return;
+        }
         this.enqueueBus({ kind: 'room_join', from: this.isolateId, roomId: room.serverId, member });
       }
       this.broadcastRooms();
@@ -1348,6 +1368,7 @@ export class WsRoomHub {
 
     if (type === 'rejoin_room') {
       await this.leaveRoom(client);
+      if (!this.isClientConnected(client)) return;
       const serverId = String(msg.serverId || '');
       const tok = String(msg.sessionToken || '');
       const verified = this.verifyRoomToken(tok, serverId);
@@ -1372,6 +1393,7 @@ export class WsRoomHub {
         | { ok: true; room: SharedRoom; slot: number; member: SharedMember }
         | { ok: false; error: string }
       >(serverId, (room) => {
+        if (!this.isClientConnected(client)) return { action: 'noop', result: { ok: false, error: 'Client disconnected.' } };
         if (!room) return { action: 'noop', result: { ok: false, error: 'Room ended while disconnected.' } };
         const memberList = Object.values(room.members);
         if (room.isPrivate) {
@@ -1405,6 +1427,10 @@ export class WsRoomHub {
         room.members[client.id] = member;
         return { action: 'save', room, result: { ok: true, room, slot, member } };
       });
+      if (!this.isClientConnected(client)) {
+        if (rejoinRes.ok) await this.leaveRoom(client);
+        return;
+      }
       if (!rejoinRes.ok) {
         this.sendJson(client.ws, { type: 'room_error', error: rejoinRes.error });
         return;
@@ -1427,6 +1453,10 @@ export class WsRoomHub {
         this.addLocalPlayer(localGameRoom, client, slot, true);
       } else if (room.hostClientId === 'server') {
         await this.ensureListener();
+        if (!this.isClientConnected(client)) {
+          await this.leaveRoom(client);
+          return;
+        }
         this.enqueueBus({ kind: 'room_join', from: this.isolateId, roomId: room.serverId, member, isRejoin: true });
       }
       this.broadcastRooms();

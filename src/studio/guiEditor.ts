@@ -210,6 +210,7 @@ export class GuiEditor {
   private boxes = new Map<string, HTMLElement>();
   private resizeObs: ResizeObserver | null = null;
   private previewScale = 1;
+  private activeDragCleanup: (() => void) | null = null;
 
   constructor(host: HTMLElement, initial: GuiElement[], onChange: (els: GuiElement[]) => void) {
     this.host = host;
@@ -229,6 +230,8 @@ export class GuiEditor {
   }
 
   public destroy(): void {
+    this.activeDragCleanup?.();
+    this.activeDragCleanup = null;
     this.resizeObs?.disconnect();
     this.resizeObs = null;
     this.layer?.destroy();
@@ -448,6 +451,8 @@ export class GuiEditor {
     if (ev.button !== 0 || !start || !parentBox) return;
     const pr = parentBox.getBoundingClientRect();
     if (pr.width === 0 || pr.height === 0) return;
+    this.activeDragCleanup?.();
+    this.activeDragCleanup = null;
     if (this.selId !== id) this.select(id);
     const sx = ev.clientX;
     const sy = ev.clientY;
@@ -464,13 +469,20 @@ export class GuiEditor {
       if (live && box) Object.assign(box.style, anchorStyle(live));
       this.drawPreview();
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointerup', onFinish);
+      window.removeEventListener('pointercancel', onFinish);
+      if (this.activeDragCleanup === cleanup) this.activeDragCleanup = null;
+    };
+    const onFinish = () => {
+      cleanup();
       if (moved) this.commit(this.els);
     };
+    this.activeDragCleanup = cleanup;
     window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointerup', onFinish);
+    window.addEventListener('pointercancel', onFinish);
   }
 
   private propsHtml(e: GuiElement): string {

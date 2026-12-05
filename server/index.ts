@@ -154,11 +154,33 @@ function toPublicSummary(user: UserRecord, repo: RoadblocksRepository, hub: WsRo
 
 export async function startServer(
   port = PORT,
-  options?: { host?: string; attachWs?: boolean; inlineHtml?: string; disableRateLimit?: boolean }
+  options?: {
+    host?: string;
+    attachWs?: boolean;
+    requireVerifiedSession?: boolean;
+    trustProxy?: boolean;
+    inlineHtml?: string;
+    disableRateLimit?: boolean;
+    repo?: RoadblocksRepository;
+  }
 ) {
-  const repo = await RoadblocksRepository.init();
+  const repo = options?.repo ?? await RoadblocksRepository.init();
   const app = express();
-  app.use(express.json({ limit: '16mb' }));
+  const largeJsonParser = express.json({ limit: '16mb' });
+  const defaultJsonParser = express.json({ limit: '512kb' });
+  app.use((req, res, next) => {
+    const p = req.path;
+    if (
+      p === '/api/places' ||
+      p.startsWith('/api/places/') ||
+      p === '/api/catalog/tshirt' ||
+      p.startsWith('/api/admin/')
+    ) {
+      largeJsonParser(req, res, next);
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
 
   const defaultAllowedOrigins = new Set<string>([
     'https://htm-dot.github.io',
@@ -182,7 +204,8 @@ export async function startServer(
     }
   };
 
-  if (process.env.TRUST_PROXY === '1') {
+  const trustProxy = process.env.TRUST_PROXY === '1' || !!options?.trustProxy;
+  if (trustProxy) {
     app.set('trust proxy', 1);
   }
 
@@ -202,21 +225,35 @@ export async function startServer(
     next();
   });
 
-  // Non-spoofable sliding-window rate limiter keyed by remote IP + authenticated userId
+  // Non-spoofable sliding-window rate limiter keyed by remote IP + authenticated userId (or IP-only for auth)
+  const MAX_RATE_BUCKETS = 8000;
   const rateBuckets = new Map<string, { count: number; resetAt: number }>();
-  const rateLimit = (group: string, maxReq: number, windowMs: number) => {
+  const rateLimit = (group: string, maxReq: number, windowMs: number, opts?: { keyByIpOnly?: boolean }) => {
     return (req: Request, res: Response, next: () => void) => {
       if (options?.disableRateLimit) { next(); return; }
       const now = Date.now();
       if (rateBuckets.size > 4000) {
         for (const [k, b] of rateBuckets) if (b.resetAt <= now) rateBuckets.delete(k);
+        if (rateBuckets.size > MAX_RATE_BUCKETS) {
+          const toEvict = rateBuckets.size - MAX_RATE_BUCKETS;
+          let evicted = 0;
+          for (const k of rateBuckets.keys()) {
+            rateBuckets.delete(k);
+            if (++evicted >= toEvict) break;
+          }
+        }
       }
-      const ip = (process.env.TRUST_PROXY === '1' ? req.ip : req.socket.remoteAddress) || 'local';
-      const u = repo.getUserByToken(extractToken(req));
+      const ip = (trustProxy ? req.ip : req.socket.remoteAddress) || 'local';
+      const u = opts?.keyByIpOnly ? null : repo.getUserByToken(extractToken(req));
       const key = u ? `${group}:u:${u.id}` : `${group}:ip:${ip}`;
       const cur = rateBuckets.get(key);
       if (!cur || cur.resetAt <= now) {
+        rateBuckets.delete(key);
         rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+        if (rateBuckets.size > MAX_RATE_BUCKETS) {
+          const oldest = rateBuckets.keys().next().value;
+          if (oldest !== undefined) rateBuckets.delete(oldest);
+        }
         next();
         return;
       }
@@ -241,29 +278,69 @@ export async function startServer(
   // Keep state synchronized across serverless isolates when backed by Postgres (serialized mutations).
   // In single-instance persistent hosting (ROADBLOCKS_SINGLE_INSTANCE=1), in-memory state is authoritative
   // and we skip redundant per-request full reloads while still flushing mutations to Postgres.
-  const singleInstance = process.env.ROADBLOCKS_SINGLE_INSTANCE === '1';
-  let pgMutationQueue: Promise<void> = Promise.resolve();
   app.use('/api', async (req, res, next) => {
-    if (repo.storageKind !== 'postgres' || singleInstance) { next(); return; }
+    if (repo.storageKind !== 'postgres' || repo.isSingleInstance()) { next(); return; }
     const isMut = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
     if (!isMut) {
-      await pgMutationQueue;
+      await repo.waitForMutationQueue();
       await repo.reloadFromBackend();
       next();
       return;
     }
-    let release!: () => void;
-    const prev = pgMutationQueue;
-    pgMutationQueue = new Promise<void>((r) => { release = r; });
-    await prev;
-    await repo.reloadFromBackend();
-    let finished = false;
-    res.once('finish', () => {
-      finished = true;
-      repo.flushNow().catch(() => {}).finally(() => release());
+    const release = await repo.acquireMutationLock();
+    let released = false;
+    const releaseOnce = () => {
+      if (released) return;
+      released = true;
+      release();
+    };
+    res.once('close', () => { if (!endIntercepted) releaseOnce(); });
+
+    try {
+      await repo.reloadFromBackend();
+    } catch (err) {
+      releaseOnce();
+      next(err);
+      return;
+    }
+
+    // Intercept res.end so Postgres COMMIT completes before the HTTP response is sent to the client.
+    const origEnd = res.end.bind(res);
+    let endIntercepted = false;
+    res.end = ((...args: unknown[]) => {
+      if (endIntercepted) {
+        return (origEnd as (...a: unknown[]) => Response)(...args);
+      }
+      endIntercepted = true;
+      if (!repo.isDirty()) {
+        releaseOnce();
+        return (origEnd as (...a: unknown[]) => Response)(...args);
+      }
+      repo.flushNow().then(
+        () => {
+          releaseOnce();
+          (origEnd as (...a: unknown[]) => Response)(...args);
+        },
+        (err) => {
+          console.error('[RoadblocksDB] flush failed before response:', (err as Error).message);
+          releaseOnce();
+          if (!res.headersSent) {
+            res.statusCode = 500;
+            const body = JSON.stringify({ error: 'Database persistence failed. Please try again.' });
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.setHeader('Content-Length', Buffer.byteLength(body));
+            (origEnd as (chunk: string, enc: BufferEncoding) => Response)(body, 'utf8');
+          } else {
+            (origEnd as (...a: unknown[]) => Response)(...args);
+          }
+        }
+      );
+      return res;
+    }) as typeof res.end;
+
+    repo.runWithMutationLockContext(() => {
+      next();
     });
-    res.once('close', () => { if (!finished) release(); });
-    next();
   });
 
   // --- Health ---
@@ -281,7 +358,7 @@ export async function startServer(
   });
 
   // --- Auth ---
-  app.post('/api/auth/signup', rateLimit('auth', 15, 60_000), (req, res) => {
+  app.post('/api/auth/signup', rateLimit('auth', 15, 60_000, { keyByIpOnly: true }), (req, res) => {
     try {
       const { username, password, starterPreset } = req.body || {};
       const user = repo.createUser(String(username || ''), String(password || ''), Number(starterPreset) || 0);
@@ -293,7 +370,7 @@ export async function startServer(
     }
   });
 
-  app.post('/api/auth/login', rateLimit('auth', 25, 60_000), (req, res) => {
+  app.post('/api/auth/login', rateLimit('auth', 25, 60_000, { keyByIpOnly: true }), (req, res) => {
     const { username, password } = req.body || {};
     const pw = String(password || '');
     if (pw.length > MAX_PASSWORD_LENGTH) {
@@ -397,14 +474,14 @@ export async function startServer(
       return;
     }
 
-    const wsAttached = options?.attachWs !== false;
+    const requireVerifiedSession = options?.requireVerifiedSession ?? (options?.attachWs !== false);
     let kos: number;
     let wins: number;
     let rounds: number;
     let effectiveObbySec: number | undefined;
     let effectiveSentChat: boolean;
 
-    if (wsAttached) {
+    if (requireVerifiedSession) {
       const verified = hub.consumeVerifiedSession(auth.id, pid);
       if (!verified) {
         res.status(403).json({ error: 'No verified game session found for this place.' });
@@ -1227,7 +1304,12 @@ export async function startServer(
       const n = Math.floor(Number(v) || 0);
       return n >= 0 && n <= 24 ? n : 0;
     });
-    const price = Math.max(0, Math.min(100, Math.floor(Number(priceTix) || 0)));
+    const rawPrice = Math.floor(Number(priceTix) || 0);
+    if (rawPrice === 1) {
+      res.status(400).json({ error: 'Paid T-Shirts must be priced at least 2 Tix (or 0 for free).' });
+      return;
+    }
+    const price = Math.max(0, Math.min(100, rawPrice));
     const item: CustomCatalogItem = {
       id: 'ctsh-' + crypto.randomBytes(5).toString('hex'),
       kind: 'tshirt',

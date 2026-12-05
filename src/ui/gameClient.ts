@@ -291,6 +291,7 @@ export class InPageGameClient implements HudBridge {
 
   public async start(): Promise<void> {
     await this.engine.initRenderer();
+    if (this.disposed) return;
     const prof = store.get();
     const place = PLACE_BY_ID[this.currentPlaceId as PlaceId];
     const placeTitle = this.req.customPlace?.title || place?.title || this.currentPlaceId;
@@ -305,6 +306,7 @@ export class InPageGameClient implements HudBridge {
 
     if (this.req.mode === 'ws-host' || this.req.mode === 'ws-join') {
       const ws = await platformApi.waitForWebSocket(5000);
+      if (this.disposed) return;
       const roomRes = this.req.mode === 'ws-host'
         ? await platformApi.createOrJoinWsRoom('create_room', {
             placeId: this.currentPlaceId,
@@ -316,6 +318,12 @@ export class InPageGameClient implements HudBridge {
         : await platformApi.createOrJoinWsRoom('join_room', {
             serverId: this.req.wsServerId,
           });
+      if (this.disposed) {
+        platformApi.clearActiveRoomSession();
+        platformApi.setRoomHandlers(null, null);
+        platformApi.sendWsJson({ type: 'leave_room' });
+        return;
+      }
       this.serverId = roomRes.serverId;
       this.roomCode = roomRes.serverId.slice(-4).toUpperCase();
       this.engine.net.attachWebSocketRoom(ws, roomRes.isHost, roomRes.slot, uname, uav, uCustom);
@@ -362,8 +370,10 @@ export class InPageGameClient implements HudBridge {
         uname,
         uav
       );
+      if (this.disposed) return;
     }
 
+    if (this.disposed) return;
     this.engine.startGame();
     this.perfTickTimer = window.setInterval(() => this.updatePerfHud(), 500);
     this.updatePerfHud();
@@ -515,9 +525,9 @@ export class InPageGameClient implements HudBridge {
         <div id="gc-hotbar" data-no-click-sound class="fixed bottom-4 left-1/2 -translate-x-1/2 flex items-end gap-2 z-20"></div>
 
         <!-- ESC / CLASSIC PLATFORM MENU OVERLAY -->
-        <div id="gc-menu-overlay" role="dialog" aria-modal="true" class="fixed inset-0 z-40 bg-black/60 flex items-center justify-center p-4 hidden">
+        <div id="gc-menu-overlay" role="dialog" aria-modal="true" aria-label="Game menu" class="fixed inset-0 z-40 bg-black/60 flex items-center justify-center p-4 hidden">
           <div class="w-full max-w-lg rbx-panel overflow-hidden text-rb-text shadow-2xl">
-            <div class="rbx-topbar px-4 py-2.5 flex items-center justify-between">
+            <div class="rbx-modal-header px-4 py-2.5 flex items-center justify-between">
               <div class="flex items-center gap-2">
                 <span class="font-black text-sm tracking-wide text-white">ROADBLOCKS MENU</span>
                 <span class="text-xs text-blue-200">· ${escapeHtml(displayTitle)}</span>
@@ -534,9 +544,9 @@ export class InPageGameClient implements HudBridge {
         </div>
 
         <!-- CROSSROADS TELEPORT PROMPT -->
-        <div id="gc-teleport-overlay" role="dialog" aria-modal="true" class="fixed inset-0 z-40 bg-black/55 flex items-center justify-center p-4 hidden">
+        <div id="gc-teleport-overlay" role="dialog" aria-modal="true" aria-label="Place teleporter" class="fixed inset-0 z-40 bg-black/55 flex items-center justify-center p-4 hidden">
           <div class="w-full max-w-sm rbx-panel text-rb-text shadow-2xl overflow-hidden">
-            <div class="rbx-topbar text-white px-4 py-2 font-bold text-sm">Place Teleporter</div>
+            <div class="rbx-modal-header text-white px-4 py-2 font-bold text-sm">Place Teleporter</div>
             <div class="p-5 text-center">
               <div id="gc-tp-title" class="font-bold text-base mb-2">Teleport to Doomspire Brickbattle?</div>
               <p class="text-xs text-[#526072] mb-4">You will leave Crossroads and launch directly into the selected Place.</p>

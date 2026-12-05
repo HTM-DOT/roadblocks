@@ -247,3 +247,61 @@ test('Admin portal /api/admin/portal/items reports non-zero sales for purchased 
     if (prevKey === undefined) delete process.env.ROADBLOCKS_ADMIN_KEY; else process.env.ROADBLOCKS_ADMIN_KEY = prevKey;
   }
 });
+
+test('Admin DELETE /items/:id cleans up limitedMeta under withEconomyLock so recreated item does not inherit stale metadata (#16)', async () => {
+  const os = await import('node:os');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { startServer } = await import('./index');
+  const tmpDb = path.join(os.tmpdir(), `rb-admin-delmeta-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevKey = process.env.ROADBLOCKS_ADMIN_KEY;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  process.env.ROADBLOCKS_ADMIN_KEY = 'delmeta-test-admin-key-123456';
+  const srv = await startServer(0, { host: '127.0.0.1', attachWs: false, disableRateLimit: true });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const admin = (p: string, method = 'GET', body?: unknown) =>
+    fetch(`${base}/api/admin/portal${p}`, {
+      method,
+      headers: { Authorization: 'Bearer delmeta-test-admin-key-123456', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+
+  try {
+    assert.equal((await admin('/arm', 'POST')).status, 200);
+
+    // 1. Launch a Limited-U live hat on id 210 with stock 10
+    const put1 = await admin('/items', 'PUT', {
+      ...HAT, id: 210, name: 'Temp Limited Hat', desc: 'Limited-U', currency: 'bux', price: 50, limitedUStock: 10,
+    });
+    assert.equal(put1.status, 200);
+    assert.equal(srv.repo.state.limitedMeta?.['hat:210']?.status, 'limited-u');
+    assert.equal(srv.repo.state.limitedMeta?.['hat:210']?.stock, 10);
+
+    // 2. Delete the live hat (0 owners) -> limitedMeta['hat:210'] must be removed
+    const del = await admin('/items/210?kind=hat', 'DELETE');
+    assert.equal(del.status, 200);
+    assert.equal(srv.repo.state.limitedMeta?.['hat:210'], undefined, 'limitedMeta must be deleted when live item is removed');
+
+    // 3. Recreate a normal (non-Limited) live hat on the same id 210 -> must NOT inherit stale limitedMeta
+    const put2 = await admin('/items', 'PUT', {
+      ...HAT, id: 210, name: 'Fresh Normal Hat', desc: 'Regular hat', currency: 'tix', price: 15,
+    });
+    assert.equal(put2.status, 200);
+    assert.equal(srv.repo.state.limitedMeta?.['hat:210'], undefined, 'recreated non-Limited item must not inherit stale limitedMeta');
+
+    const itemsRes = await admin('/items');
+    assert.equal(itemsRes.status, 200);
+    const itemsData = (await itemsRes.json()) as any;
+    const hat210 = itemsData.items.find((x: any) => x.kind === 'hat' && x.id === 210);
+    assert.ok(hat210);
+    assert.equal(hat210.name, 'Fresh Normal Hat');
+    assert.equal(hat210.limited, null);
+  } finally {
+    srv.httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.httpServer.close(() => resolve()));
+    for (const f of [tmpDb, `${tmpDb}.admin-key`]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevKey === undefined) delete process.env.ROADBLOCKS_ADMIN_KEY; else process.env.ROADBLOCKS_ADMIN_KEY = prevKey;
+  }
+});
