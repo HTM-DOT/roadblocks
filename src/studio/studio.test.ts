@@ -475,10 +475,15 @@ test('ClickDetector: Studio command, packBricks persistence, raycast, PKT_CLICK_
     room.stepServerTick();
     assert.equal(user.tix, startTix);
 
-    // In-range click must succeed
+    // In-range click must succeed. Script Tix needs 20s in room and recent input; award runs under the economy lock.
+    const clickPlayer = (room as unknown as { players: Map<string, { joinedAtMs: number; lastActiveInputMs: number }> }).players.get('c1')!;
+    clickPlayer.joinedAtMs = Date.now() - 30_000;
+    clickPlayer.lastActiveInputMs = Date.now();
     room.handleClientBinary('c1', encodeClickBrickPacket(1));
     room.stepServerTick();
-    assert.equal(user.tix, startTix + 4);
+    await repo.withEconomyLock(() => {});
+    // p_award_tix amt 4 is clamped to SCRIPT_TIX_MAX_PER_CALL (3) by the economy rules
+    assert.equal(user.tix, startTix + 3);
     room.dispose();
   } finally {
     if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;

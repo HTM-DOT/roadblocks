@@ -6,6 +6,7 @@ import type {
   DbStateSnapshot,
   LimitedInstanceRecord,
   LimitedItemMeta,
+  PlaceDailyVisitorsRecord,
   PlaceGamepassRecord,
   TradeRecord,
   UserRecord,
@@ -30,6 +31,19 @@ import {
   TRADE_EXPIRY_MS,
   RAP_WINDOW,
 } from '../src/platform/economy';
+import {
+  MAX_DAILY_EXCHANGE_BUX,
+  SESSION_DAILY_TIX_CAP,
+  SESSION_DAILY_BUX_CAP,
+  CREATOR_VISITS_PER_BUX,
+  CREATOR_VISIT_PAYOUT_BUX,
+  CREATOR_DAILY_VISIT_BUX_CAP,
+  todayUtcStr,
+  ensureDailyEconomyState,
+  computeActivePlayStreakBonus,
+  computeSessionRewardRaw,
+  computeCurrencyExchange,
+} from '../src/platform/quests';
 
 function ensureMaps(state: DbStateSnapshot) {
   if (!state.limitedMeta) state.limitedMeta = {};
@@ -975,4 +989,189 @@ export function userOwnsGamepass(
 
   const user = state.users[userId];
   return Boolean(user && Array.isArray(user.ownedGamepasses) && user.ownedGamepasses.includes(gp.id));
+}
+
+const MAX_PLACE_DAILY_VISITOR_IDS = 100;
+
+export function ensurePlaceDailyVisitors(
+  state: DbStateSnapshot,
+  utcDay: string
+): Record<string, PlaceDailyVisitorsRecord> {
+  if (!state.placeDailyVisitors || typeof state.placeDailyVisitors !== 'object' || Array.isArray(state.placeDailyVisitors)) {
+    state.placeDailyVisitors = {};
+  }
+  const map = state.placeDailyVisitors;
+  for (const key of Object.keys(map)) {
+    const rec = map[key];
+    if (!rec || rec.day !== utcDay || !Array.isArray(rec.userIds)) {
+      delete map[key];
+    }
+  }
+  return map;
+}
+
+export function applySessionRewards(
+  user: UserRecord,
+  input: { placeId: string; kos: number; wins: number; obbySec?: unknown },
+  nowMs = Date.now()
+):
+  | {
+      ok: true;
+      earnedTix: number;
+      earnedBux: number;
+      obbyFinished: boolean;
+      isActivePlay: boolean;
+      streakBonus?: { awarded: boolean; streak: number; bonusTix: number; bonusBux: number; isMilestone: boolean };
+    }
+  | { ok: false; status: number; error: string } {
+  if (user.isOfficial) {
+    return { ok: false, status: 403, error: 'Official accounts cannot earn session rewards.' };
+  }
+  const utcDay = todayUtcStr(nowMs);
+  const legacyLoginDate = user.lastActivePlayDate === undefined ? user.lastLoginDate : undefined;
+  const daily = ensureDailyEconomyState(user.dailyEconomy, utcDay, legacyLoginDate);
+  user.dailyEconomy = daily;
+
+  const raw = computeSessionRewardRaw(input);
+  const remainingTix = Math.max(0, SESSION_DAILY_TIX_CAP - daily.sessionTix);
+  const remainingBux = Math.max(0, SESSION_DAILY_BUX_CAP - daily.sessionBux);
+  const earnedTix = Math.min(raw.rawTix, remainingTix);
+  const earnedBux = Math.min(raw.rawBux, remainingBux);
+
+  daily.sessionTix += earnedTix;
+  daily.sessionBux += earnedBux;
+  user.tix += earnedTix;
+  user.roadbux += earnedBux;
+
+  let streakBonus:
+    | { awarded: boolean; streak: number; bonusTix: number; bonusBux: number; isMilestone: boolean }
+    | undefined;
+  if (raw.isActivePlay && !daily.activeStreakClaimed) {
+    const effectiveLastPlay = user.lastActivePlayDate ?? user.lastLoginDate;
+    const sb = computeActivePlayStreakBonus(effectiveLastPlay, user.loginStreak, nowMs);
+    if (sb.awarded) {
+      user.tix += sb.bonusTix;
+      user.roadbux += sb.bonusBux;
+      user.lastActivePlayDate = sb.today;
+      user.loginStreak = sb.nextStreak;
+      daily.activeStreakClaimed = true;
+      streakBonus = {
+        awarded: true,
+        streak: sb.nextStreak,
+        bonusTix: sb.bonusTix,
+        bonusBux: sb.bonusBux,
+        isMilestone: sb.isMilestone,
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    earnedTix,
+    earnedBux,
+    obbyFinished: raw.obbyFinished,
+    isActivePlay: raw.isActivePlay,
+    streakBonus,
+  };
+}
+
+export function applyCurrencyExchange(
+  user: UserRecord,
+  direction: 'tix_to_bux' | 'bux_to_tix',
+  rawUnits: unknown,
+  nowMs = Date.now()
+):
+  | { ok: true; spentLabel: string; gainedLabel: string; remainingDailyBux: number }
+  | { ok: false; status: number; error: string } {
+  if (user.isOfficial) {
+    return { ok: false, status: 403, error: 'Official accounts cannot exchange currency.' };
+  }
+  const utcDay = todayUtcStr(nowMs);
+  const legacyLoginDate = user.lastActivePlayDate === undefined ? user.lastLoginDate : undefined;
+  const daily = ensureDailyEconomyState(user.dailyEconomy, utcDay, legacyLoginDate);
+  user.dailyEconomy = daily;
+
+  const res = computeCurrencyExchange(user.tix, user.roadbux, direction, rawUnits, daily.exchangedBux);
+  if (!res.ok) {
+    return { ok: false, status: 400, error: res.error };
+  }
+  user.tix = res.nextTix;
+  user.roadbux = res.nextBux;
+  daily.exchangedBux += res.units;
+  return {
+    ok: true,
+    spentLabel: res.spentLabel,
+    gainedLabel: res.gainedLabel,
+    remainingDailyBux: Math.max(0, MAX_DAILY_EXCHANGE_BUX - daily.exchangedBux),
+  };
+}
+
+export function recordCreatorPlaceVisit(
+  state: DbStateSnapshot,
+  placeId: string,
+  visitor: UserRecord | null,
+  nowMs = Date.now()
+): { uniqueToday: boolean; creatorId: string; creatorPayoutBux: number; placeTitle: string } {
+  const utcDay = todayUtcStr(nowMs);
+  const visitorsMap = ensurePlaceDailyVisitors(state, utcDay);
+
+  const place = state.places[placeId];
+  if (!place || !visitor || visitor.isOfficial || visitor.id === place.creatorId) {
+    return {
+      uniqueToday: false,
+      creatorId: place?.creatorId || '',
+      creatorPayoutBux: 0,
+      placeTitle: place?.title || '',
+    };
+  }
+
+  const isActiveVisitor =
+    (visitor.stats?.roundsPlayed || 0) >= 1 ||
+    (visitor.stats?.totalKos || 0) >= 1 ||
+    (visitor.stats?.totalWins || 0) >= 1;
+  if (!isActiveVisitor) {
+    return { uniqueToday: false, creatorId: place.creatorId, creatorPayoutBux: 0, placeTitle: place.title };
+  }
+
+  const creator = state.users[place.creatorId];
+  if (!creator || creator.isOfficial) {
+    return { uniqueToday: false, creatorId: place.creatorId, creatorPayoutBux: 0, placeTitle: place.title };
+  }
+
+  const creatorLegacyLogin = creator.lastActivePlayDate === undefined ? creator.lastLoginDate : undefined;
+  const creatorDaily = ensureDailyEconomyState(creator.dailyEconomy, utcDay, creatorLegacyLogin);
+  creator.dailyEconomy = creatorDaily;
+
+  if (creatorDaily.creatorVisitBux >= CREATOR_DAILY_VISIT_BUX_CAP) {
+    return { uniqueToday: false, creatorId: creator.id, creatorPayoutBux: 0, placeTitle: place.title };
+  }
+
+  let rec = visitorsMap[placeId];
+  if (!rec) {
+    rec = { day: utcDay, userIds: [] };
+    visitorsMap[placeId] = rec;
+  }
+  if (rec.userIds.includes(visitor.id) || rec.userIds.length >= MAX_PLACE_DAILY_VISITOR_IDS) {
+    return { uniqueToday: false, creatorId: creator.id, creatorPayoutBux: 0, placeTitle: place.title };
+  }
+
+  rec.userIds.push(visitor.id);
+  place.qualifiedVisits = (place.qualifiedVisits || 0) + 1;
+
+  let creatorPayoutBux = 0;
+  if (place.qualifiedVisits % CREATOR_VISITS_PER_BUX === 0) {
+    const remainingCap = Math.max(0, CREATOR_DAILY_VISIT_BUX_CAP - creatorDaily.creatorVisitBux);
+    creatorPayoutBux = Math.min(CREATOR_VISIT_PAYOUT_BUX, remainingCap);
+    if (creatorPayoutBux > 0) {
+      creator.roadbux += creatorPayoutBux;
+      creatorDaily.creatorVisitBux += creatorPayoutBux;
+    }
+  }
+
+  return {
+    uniqueToday: true,
+    creatorId: creator.id,
+    creatorPayoutBux,
+    placeTitle: place.title,
+  };
 }

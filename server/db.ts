@@ -24,9 +24,11 @@ import type {
 } from './types';
 import { isUserBanned } from './types';
 import {
+  STARTER_TIX,
+  STARTER_ROADBUX,
   createDailyQuestState,
   ensureDailyQuestState,
-  computeDailyLoginBonus,
+  ensureDailyEconomyState,
 } from '../src/platform/quests';
 import {
   CLASSIC_AVATAR_PRESETS,
@@ -122,6 +124,7 @@ function createInitialState(): DbStateSnapshot {
     limitedInstances: {},
     trades: {},
     gamepasses: {},
+    placeDailyVisitors: {},
   };
 }
 
@@ -366,6 +369,7 @@ export class RoadblocksRepository {
           limitedInstances: loaded.limitedInstances || {},
           trades: loaded.trades || {},
           gamepasses: loaded.gamepasses && typeof loaded.gamepasses === 'object' && !Array.isArray(loaded.gamepasses) ? loaded.gamepasses : {},
+          placeDailyVisitors: loaded.placeDailyVisitors && typeof loaded.placeDailyVisitors === 'object' && !Array.isArray(loaded.placeDailyVisitors) ? loaded.placeDailyVisitors : {},
         }
       : initial;
 
@@ -452,6 +456,7 @@ export class RoadblocksRepository {
           limitedInstances: loaded.limitedInstances || {},
           trades: loaded.trades || {},
           gamepasses: loaded.gamepasses && typeof loaded.gamepasses === 'object' && !Array.isArray(loaded.gamepasses) ? loaded.gamepasses : {},
+          placeDailyVisitors: loaded.placeDailyVisitors && typeof loaded.placeDailyVisitors === 'object' && !Array.isArray(loaded.placeDailyVisitors) ? loaded.placeDailyVisitors : {},
         };
         registerLiveItems(this.state.liveItems || []);
         bootstrapLimitedCatalog(this.state);
@@ -495,6 +500,7 @@ export class RoadblocksRepository {
     if (startFace && !isItemFree(startFace)) startAv.face = 0;
     if (startTShirt && !isItemFree(startTShirt)) startAv.tshirt = 0;
     const id = 'usr-' + crypto.randomBytes(6).toString('hex');
+    const today = todayUtc();
     const user: UserRecord = {
       id,
       username: clean,
@@ -503,12 +509,14 @@ export class RoadblocksRepository {
       passwordHash: hash,
       salt,
       createdAt: Date.now(),
-      lastLoginDate: todayUtc(),
-      loginStreak: 1,
-      dailyQuests: createDailyQuestState(todayUtc()),
+      lastLoginDate: today,
+      lastActivePlayDate: '',
+      loginStreak: 0,
+      dailyQuests: createDailyQuestState(today),
+      dailyEconomy: ensureDailyEconomyState(undefined, today),
       savedOutfits: [],
-      tix: 80,
-      roadbux: 15,
+      tix: STARTER_TIX,
+      roadbux: STARTER_ROADBUX,
       bio: `Hi, I'm ${clean}! Welcome to my Roadblocks profile.`,
       statusBlurb: 'Exploring Roadblocks!',
       avatar: startAv,
@@ -531,7 +539,7 @@ export class RoadblocksRepository {
       },
     };
     this.state.users[id] = user;
-    this.addNotification(id, 'stipend', 'Welcome to Roadblocks! You received +15 Daily Tix.');
+    this.addNotification(id, 'stipend', 'Welcome to Roadblocks! Play matches and complete Daily Quests to earn Tix and Roadbux.');
     this.scheduleSave();
     return user;
   }
@@ -585,26 +593,30 @@ export class RoadblocksRepository {
   public ensureUserQuests(user: UserRecord) {
     user.dailyQuests = ensureDailyQuestState(user.dailyQuests, todayUtc());
     if (!Array.isArray(user.savedOutfits)) user.savedOutfits = [];
-    if (!user.loginStreak || user.loginStreak < 1) user.loginStreak = 1;
+    if (typeof user.loginStreak !== 'number' || !Number.isFinite(user.loginStreak) || user.loginStreak < 0) {
+      user.loginStreak = 0;
+    }
     return user.dailyQuests;
   }
 
   public claimDailyStipend(user: UserRecord): boolean {
     this.ensureUserQuests(user);
-    const bonus = computeDailyLoginBonus(user.lastLoginDate, user.loginStreak);
-    if (bonus.awarded) {
-      user.lastLoginDate = bonus.today;
-      user.loginStreak = bonus.nextStreak;
-      user.tix += bonus.bonusTix;
-      this.addNotification(
-        user.id,
-        'stipend',
-        `Day ${bonus.nextStreak} Login Bonus: +${bonus.bonusTix} Tix awarded!`,
-        undefined,
-        '#/home'
-      );
+    const today = todayUtc();
+    let dirty = false;
+    if (user.lastActivePlayDate === undefined) {
+      const priorLoginDate = user.lastLoginDate || '';
+      user.lastActivePlayDate = priorLoginDate;
+      if (priorLoginDate === today && !user.dailyEconomy) {
+        user.dailyEconomy = ensureDailyEconomyState(undefined, today, today);
+      }
+      dirty = true;
+    }
+    if (user.lastLoginDate !== today) {
+      user.lastLoginDate = today;
+      dirty = true;
+    }
+    if (dirty) {
       this.scheduleSave();
-      return true;
     }
     return false;
   }
@@ -671,6 +683,9 @@ export class RoadblocksRepository {
     this.deletedPlaceRev.set(placeId, ++this.placeRevSeq);
     delete this.state.guestbook[placeId];
     delete this.state.highScores[placeId];
+    if (this.state.placeDailyVisitors && typeof this.state.placeDailyVisitors === 'object' && !Array.isArray(this.state.placeDailyVisitors)) {
+      delete this.state.placeDailyVisitors[placeId];
+    }
     const deletedPassIds = new Set<string>();
     if (this.state.gamepasses && typeof this.state.gamepasses === 'object' && !Array.isArray(this.state.gamepasses)) {
       for (const [gpId, gp] of Object.entries(this.state.gamepasses)) {

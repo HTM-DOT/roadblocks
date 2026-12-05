@@ -27,7 +27,8 @@ import {
   DAILY_QUEST_DEFS,
   MAX_SAVED_OUTFITS,
   advanceDailyQuests,
-  computeCurrencyExchange,
+  ensureDailyEconomyState,
+  todayUtcStr,
 } from '../src/platform/quests';
 import {
   HAT_DEFS,
@@ -53,6 +54,9 @@ import {
   createPlaceGamepass,
   updatePlaceGamepass,
   buyPlaceGamepass,
+  applySessionRewards,
+  applyCurrencyExchange,
+  recordCreatorPlaceVisit,
 } from './economy';
 import { ALL_BADGES, PLACE_BY_ID, PLACES, type PlaceId } from '../src/platform/places';
 import { getOfficialPlaceRecord } from '../src/platform/officialPlaces';
@@ -92,13 +96,19 @@ function sanitizeUserForSelf(user: UserRecord, repo: RoadblocksRepository) {
     : null;
   const dailyQuests = repo.ensureUserQuests(user);
   const { unread: unreadMessages } = repo.getMessagesFor(user.id);
+  const dailyEconomy = ensureDailyEconomyState(
+    user.dailyEconomy,
+    todayUtcStr(),
+    user.lastActivePlayDate === undefined ? user.lastLoginDate : undefined
+  );
   return {
     id: user.id,
     username: user.username,
     isOfficial: !!user.isOfficial,
     createdAt: user.createdAt,
-    loginStreak: user.loginStreak || 1,
+    loginStreak: typeof user.loginStreak === 'number' && Number.isFinite(user.loginStreak) && user.loginStreak >= 0 ? user.loginStreak : 0,
     dailyQuests,
+    dailyEconomy,
     savedOutfits: user.savedOutfits || [],
     unreadMessages,
     tix: user.tix,
@@ -276,7 +286,7 @@ export async function startServer(
       const user = repo.createUser(String(username || ''), String(password || ''), Number(starterPreset) || 0);
       const token = repo.createSession(user.id);
       setSessionCookie(req, res, token);
-      res.status(201).json({ token, user: sanitizeUserForSelf(user, repo), dailyStipendAwarded: true });
+      res.status(201).json({ token, user: sanitizeUserForSelf(user, repo), dailyStipendAwarded: false });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
     }
@@ -363,14 +373,11 @@ export async function startServer(
   });
 
   const lastSessionSubmit = new Map<string, number>();
-  const SESSION_DAILY_TIX_CAP = 250;
-  const SESSION_DAILY_BUX_CAP = 25;
-  const sessionDailyRewards = new Map<string, { day: string; tix: number; bux: number }>();
-  app.post('/api/me/session-result', rateLimit('session', 4, 60_000), (req, res) => {
-    const user = authUser(req);
-    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+  app.post('/api/me/session-result', rateLimit('session', 4, 60_000), async (req, res) => {
+    const auth = authUser(req);
+    if (!auth) { res.status(401).json({ error: 'Sign in required.' }); return; }
     const nowMs = Date.now();
-    const prevSubmit = lastSessionSubmit.get(user.id) || 0;
+    const prevSubmit = lastSessionSubmit.get(auth.id) || 0;
     if (!options?.disableRateLimit && nowMs - prevSubmit < 12_000) {
       res.status(429).json({ error: 'Session results can only be submitted once every 12 seconds.' });
       return;
@@ -380,74 +387,106 @@ export async function startServer(
         if (nowMs - ts > 60_000) lastSessionSubmit.delete(uid);
       }
     }
-    lastSessionSubmit.set(user.id, nowMs);
-    const { placeId, deltaKos = 0, deltaWins = 0, roundsPlayed = 1, sentChat = false, obbySec } = req.body || {};
+    lastSessionSubmit.set(auth.id, nowMs);
+    const { placeId, deltaKos = 0, deltaWins = 0, roundsPlayed = 0, sentChat = false, obbySec } = req.body || {};
+    const pid = String(placeId || '');
     // Anti-exploit: cap unverified client-submitted session deltas conservatively
-    const kos = Math.max(0, Math.min(20, Math.floor(Number(deltaKos) || 0)));
-    const wins = Math.max(0, Math.min(3, Math.floor(Number(deltaWins) || 0)));
-    const rounds = Math.max(0, Math.min(3, Math.floor(Number(roundsPlayed) || 0)));
+    const kos = Math.max(0, Math.min(12, Math.floor(Number(deltaKos) || 0)));
+    const wins = Math.max(0, Math.min(2, Math.floor(Number(deltaWins) || 0)));
+    const rounds = Math.max(0, Math.min(2, Math.floor(Number(roundsPlayed) || 0)));
 
-    const utcDay = new Date(nowMs).toISOString().slice(0, 10);
-    let daily = sessionDailyRewards.get(user.id);
-    if (!daily || daily.day !== utcDay) {
-      daily = { day: utcDay, tix: 0, bux: 0 };
-      sessionDailyRewards.set(user.id, daily);
-    }
-    const rawTix = kos * 5 + wins * 20 + rounds * 10;
-    const rawBux = wins * 5;
-    const earnedTix = Math.max(0, Math.min(rawTix, SESSION_DAILY_TIX_CAP - daily.tix));
-    const earnedBux = Math.max(0, Math.min(rawBux, SESSION_DAILY_BUX_CAP - daily.bux));
-    daily.tix += earnedTix;
-    daily.bux += earnedBux;
-    user.tix += earnedTix;
-    user.roadbux += earnedBux;
-    user.stats.totalKos += kos;
-    user.stats.totalWins += wins;
-    user.stats.roundsPlayed += rounds;
-    user.dailyQuests = advanceDailyQuests(user.dailyQuests, { rounds, kos, wins });
+    const out = await repo.withEconomyLock(() => {
+      const user = repo.findUserById(auth.id);
+      if (!user) return { ok: false as const, status: 401, error: 'Sign in required.' };
 
-    const newBadges: string[] = [];
-    const unlock = (bid: string) => {
-      if (user.badges[bid]) return;
-      const def = ALL_BADGES.find((b) => b.id === bid);
-      if (!def) return;
-      user.badges[bid] = true;
-      user.tix += def.rewardTix;
-      user.roadbux += def.rewardBux;
-      newBadges.push(def.name);
-      const n = repo.addNotification(user.id, 'badge', `Badge Unlocked: ${def.name} (+${def.rewardTix} Tix, +${def.rewardBux} R$)`);
-      hub.notifyUser(user.id, n);
-    };
+      const reward = applySessionRewards(user, { placeId: pid, kos, wins, obbySec }, nowMs);
+      if (!reward.ok) return { ok: false as const, status: reward.status, error: reward.error };
 
-    if (placeId === 'crossroads') unlock('crossroads_welcome');
-    if (user.stats.totalKos >= 10) unlock('crossroads_bloxxer');
-    if (sentChat) unlock('crossroads_social');
-    if (placeId === 'sfoth' && kos >= 1) unlock('sfoth_firstko');
-    if (placeId === 'sfoth' && kos >= 5) unlock('sfoth_streak');
-    if (placeId === 'sfoth' && wins >= 1) unlock('sfoth_champion');
-    if (placeId === 'doomspire' && wins >= 1) unlock('doom_victor');
-    if (placeId === 'doomspire' && kos >= 3) unlock('doom_demo');
-    if (placeId === 'disaster' && wins >= 1) unlock('dis_survivor');
-    if (placeId === 'spleef' && wins >= 1) unlock('spleef_win');
-    if (user.stats.totalWins >= 3) unlock('spleef_champ');
-    if (placeId === 'obby' && typeof obbySec === 'number' && Number.isFinite(obbySec) && obbySec >= 8 && obbySec <= 3600) {
-      unlock('obby_finisher');
-      if (obbySec < 45) unlock('obby_speed');
-      if (user.stats.obbyBestSec === null || obbySec < user.stats.obbyBestSec) {
-        user.stats.obbyBestSec = +obbySec.toFixed(1);
+      const isObby = pid === 'obby';
+      const effectiveKos = isObby ? 0 : kos;
+      const effectiveWins = isObby ? 0 : wins;
+
+      user.stats.totalKos += effectiveKos;
+      user.stats.totalWins += effectiveWins;
+      user.stats.roundsPlayed += rounds;
+      user.dailyQuests = advanceDailyQuests(user.dailyQuests, { rounds, kos: effectiveKos, wins: effectiveWins });
+
+      const newBadges: string[] = [];
+      const pendingNotifs: Array<ReturnType<RoadblocksRepository['addNotification']>> = [];
+      const unlock = (bid: string) => {
+        if (user.badges[bid]) return;
+        const def = ALL_BADGES.find((b) => b.id === bid);
+        if (!def) return;
+        user.badges[bid] = true;
+        user.tix += def.rewardTix;
+        user.roadbux += def.rewardBux;
+        newBadges.push(def.name);
+        pendingNotifs.push(
+          repo.addNotification(user.id, 'badge', `Badge Unlocked: ${def.name} (+${def.rewardTix} Tix, +${def.rewardBux} R$)`)
+        );
+      };
+
+      if (pid === 'crossroads') unlock('crossroads_welcome');
+      if (user.stats.totalKos >= 10) unlock('crossroads_bloxxer');
+      if (sentChat) unlock('crossroads_social');
+      if (pid === 'sfoth' && effectiveKos >= 1) unlock('sfoth_firstko');
+      if (pid === 'sfoth' && effectiveKos >= 5) unlock('sfoth_streak');
+      if (pid === 'sfoth' && effectiveWins >= 1) unlock('sfoth_champion');
+      if (pid === 'doomspire' && effectiveWins >= 1) unlock('doom_victor');
+      if (pid === 'doomspire' && effectiveKos >= 3) unlock('doom_demo');
+      if (pid === 'disaster' && effectiveWins >= 1) unlock('dis_survivor');
+      if (pid === 'spleef' && effectiveWins >= 1) unlock('spleef_win');
+      if (user.stats.totalWins >= 3) unlock('spleef_champ');
+      if (reward.obbyFinished && typeof obbySec === 'number') {
+        unlock('obby_finisher');
+        if (obbySec < 45) unlock('obby_speed');
+        if (user.stats.obbyBestSec === null || obbySec < user.stats.obbyBestSec) {
+          user.stats.obbyBestSec = +obbySec.toFixed(1);
+        }
+        repo.addHighScore('obby', user.username, `${obbySec.toFixed(1)}s`, obbySec, true);
       }
-      repo.addHighScore('obby', user.username, `${obbySec.toFixed(1)}s`, obbySec, true);
-    }
-    if (kos > 0 && (placeId === 'crossroads' || placeId === 'sfoth')) {
-      repo.addHighScore(placeId, user.username, `${kos} KOs`, kos, false);
-    }
-    if (wins > 0 && typeof placeId === 'string') {
-      const label = placeId === 'disaster' ? `${wins} Survivals` : `${wins} Wins`;
-      repo.addHighScore(placeId, user.username, label, wins, false);
-    }
+      if (effectiveKos > 0 && (pid === 'crossroads' || pid === 'sfoth')) {
+        repo.addHighScore(pid, user.username, `${effectiveKos} KOs`, effectiveKos, false);
+      }
+      if (effectiveWins > 0 && pid) {
+        const label = pid === 'disaster' ? `${effectiveWins} Survivals` : `${effectiveWins} Wins`;
+        repo.addHighScore(pid, user.username, label, effectiveWins, false);
+      }
 
-    repo.scheduleSave();
-    res.json({ user: sanitizeUserForSelf(user, repo), earnedTix, earnedBux, newBadges });
+      if (reward.streakBonus?.awarded) {
+        const sb = reward.streakBonus;
+        pendingNotifs.push(
+          repo.addNotification(
+            user.id,
+            'stipend',
+            `Day ${sb.streak} Active Play Bonus: +${sb.bonusTix} Tix, +${sb.bonusBux} R$`,
+            undefined,
+            '#/home'
+          )
+        );
+      }
+
+      return {
+        ok: true as const,
+        userId: user.id,
+        user: sanitizeUserForSelf(user, repo),
+        earnedTix: reward.earnedTix,
+        earnedBux: reward.earnedBux,
+        newBadges,
+        streakBonus: reward.streakBonus,
+        pendingNotifs,
+      };
+    });
+
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    for (const n of out.pendingNotifs) hub.notifyUser(out.userId, n);
+    res.json({
+      user: out.user,
+      earnedTix: out.earnedTix,
+      earnedBux: out.earnedBux,
+      newBadges: out.newBadges,
+      streakBonus: out.streakBonus,
+    });
   });
 
   // --- People & Profiles ---
@@ -813,6 +852,7 @@ export async function startServer(
         return '';
       })(),
       visits: existing?.visits || 0,
+      qualifiedVisits: existing?.qualifiedVisits || 0,
       likes: existing?.likes || 0,
       dislikes: existing?.dislikes || 0,
       favorites: existing?.favorites || 0,
@@ -924,14 +964,43 @@ export async function startServer(
     }
   });
 
-  app.post('/api/places/:id/visit', rateLimit('visit', 20, 60_000), (req, res) => {
+  app.post('/api/places/:id/visit', rateLimit('visit', 20, 60_000), async (req, res) => {
     const pid = req.params.id;
+    const auth = authUser(req);
+    if (repo.state.places[pid] && auth) {
+      const out = await repo.withEconomyLock(() => {
+        const place = repo.state.places[pid];
+        if (!place) return { found: false as const };
+        place.visits++;
+        const user = repo.findUserById(auth.id);
+        if (user) {
+          user.stats.visitsByPlace[pid] = (user.stats.visitsByPlace[pid] || 0) + 1;
+          user.stats.recentlyPlayed = [pid, ...user.stats.recentlyPlayed.filter((x) => x !== pid)].slice(0, 6);
+        }
+        const payout = recordCreatorPlaceVisit(repo.state, pid, user ?? null);
+        repo.markPlaceDirty(pid);
+        let notif: ReturnType<RoadblocksRepository['addNotification']> | null = null;
+        if (payout.creatorPayoutBux > 0 && payout.creatorId) {
+          notif = repo.addNotification(
+            payout.creatorId,
+            'stipend',
+            `Place Visit Payout: +${payout.creatorPayoutBux} R$ from "${payout.placeTitle}"`,
+            undefined,
+            `#/game/${encodeURIComponent(pid)}`
+          );
+        }
+        return { found: true as const, creatorId: payout.creatorId, notif };
+      });
+      if (!out.found) { res.status(404).json({ error: 'Place not found.' }); return; }
+      if (out.notif && out.creatorId) hub.notifyUser(out.creatorId, out.notif);
+      res.json({ ok: true });
+      return;
+    }
     const comm = repo.state.places[pid];
     if (comm) {
       comm.visits++;
       repo.markPlaceDirty(pid);
-    }
-    else if (PLACE_BY_ID[pid as keyof typeof PLACE_BY_ID]) {
+    } else if (PLACE_BY_ID[pid as keyof typeof PLACE_BY_ID]) {
       const c = repo.state.officialCounters[pid] || { visits: 0, likes: 0, dislikes: 0, favorites: 0 };
       c.visits++;
       repo.state.officialCounters[pid] = c;
@@ -939,10 +1008,9 @@ export async function startServer(
       res.status(404).json({ error: 'Place not found.' });
       return;
     }
-    const user = authUser(req);
-    if (user) {
-      user.stats.visitsByPlace[pid] = (user.stats.visitsByPlace[pid] || 0) + 1;
-      user.stats.recentlyPlayed = [pid, ...user.stats.recentlyPlayed.filter((x) => x !== pid)].slice(0, 6);
+    if (auth) {
+      auth.stats.visitsByPlace[pid] = (auth.stats.visitsByPlace[pid] || 0) + 1;
+      auth.stats.recentlyPlayed = [pid, ...auth.stats.recentlyPlayed.filter((x) => x !== pid)].slice(0, 6);
     }
     repo.scheduleSave();
     res.json({ ok: true });
@@ -1378,10 +1446,8 @@ export async function startServer(
     const out = await repo.withEconomyLock(() => {
       const user = repo.findUserById(auth.id);
       if (!user) return { ok: false as const, status: 401, error: 'Sign in required.' };
-      const result = computeCurrencyExchange(user.tix, user.roadbux, direction, Number(amount));
-      if (!result.ok) return { ok: false as const, status: 400, error: result.error };
-      user.tix = result.nextTix;
-      user.roadbux = result.nextBux;
+      const result = applyCurrencyExchange(user, direction, amount);
+      if (!result.ok) return { ok: false as const, status: result.status, error: result.error };
       return {
         ok: true as const,
         spentLabel: result.spentLabel,

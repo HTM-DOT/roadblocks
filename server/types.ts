@@ -6,7 +6,8 @@ import type { AvatarConfig, LiveItemDef } from '../src/engine/avatar';
 import type { GuiElement } from '../src/engine/gui';
 import type { CustomAnimation } from '../src/engine/charLook';
 import type { SoundPatch } from '../src/engine/audio/patch';
-import type { DailyQuestState } from '../src/platform/quests';
+import type { DailyQuestState, UserDailyEconomyState } from '../src/platform/quests';
+export type { UserDailyEconomyState } from '../src/platform/quests';
 import type { PlaceGenre, PlaceId } from '../src/platform/places';
 
 export const MAX_STUDIO_BRICKS = 60_000;
@@ -235,11 +236,17 @@ export interface PublishedPlaceRecord {
   thumbCamera: StudioCameraPose;
   thumbDataUrl: string;
   visits: number;
+  qualifiedVisits?: number;
   likes: number;
   dislikes: number;
   favorites: number;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface PlaceDailyVisitorsRecord {
+  day: string; // YYYY-MM-DD UTC
+  userIds: string[];
 }
 
 export type DataStorePrimitive = number | string | boolean;
@@ -367,8 +374,10 @@ export interface UserRecord {
   salt: string;
   createdAt: number;
   lastLoginDate: string; // YYYY-MM-DD UTC
+  lastActivePlayDate?: string; // YYYY-MM-DD UTC
   loginStreak?: number;
   dailyQuests?: DailyQuestState;
+  dailyEconomy?: UserDailyEconomyState;
   savedOutfits?: SavedOutfitRecord[];
   tix: number;
   roadbux: number;
@@ -553,6 +562,7 @@ export interface DbStateSnapshot {
   limitedInstances?: Record<string, LimitedInstanceRecord>;
   trades?: Record<string, TradeRecord>;
   gamepasses?: Record<string, PlaceGamepassRecord>;
+  placeDailyVisitors?: Record<string, PlaceDailyVisitorsRecord>;
   siteNotices?: SiteNotice[];
   siteTheme?: { name: SiteThemeName; endsAt: number | null; setAt: number };
   liveItems?: LiveItemDef[];

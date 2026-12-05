@@ -40,7 +40,15 @@ import {
   type SiteThemeName,
 } from '../../server/types';
 import { computeSellerPayout } from './economy';
-import { createDailyQuestState, type DailyQuestState } from './quests';
+import {
+  MAX_DAILY_EXCHANGE_BUX,
+  createDailyQuestState,
+  ensureDailyEconomyState,
+  todayUtcStr,
+  type DailyQuestState,
+  type UserDailyEconomyState,
+  type ActiveStreakBonusResult,
+} from './quests';
 import { PLACE_BY_ID, PLACES, type PlaceId } from './places';
 import { loadOfficialPlaceRecord } from './officialPlaces/lazy';
 import {
@@ -92,6 +100,7 @@ export interface OnlineUserSelf {
   createdAt: number;
   loginStreak?: number;
   dailyQuests?: DailyQuestState;
+  dailyEconomy?: UserDailyEconomyState;
   savedOutfits?: SavedOutfitRecord[];
   unreadMessages?: number;
   tix: number;
@@ -829,17 +838,33 @@ export class PlatformClient {
     roundsPlayed: number,
     sentChat: boolean,
     obbySec?: number
-  ): Promise<{ earnedTix: number; earnedBux: number; newBadges: string[] }> {
+  ): Promise<{ earnedTix: number; earnedBux: number; newBadges: string[]; streakBonus?: ActiveStreakBonusResult }> {
     if (this.isOnlineMode()) {
       if (this.isOnline() && this.currentUser) {
         try {
-          const res = await this.apiFetch<{ user: OnlineUserSelf; earnedTix: number; earnedBux: number; newBadges: string[] }>('/api/me/session-result', {
+          const res = await this.apiFetch<{
+            user: OnlineUserSelf;
+            earnedTix: number;
+            earnedBux: number;
+            newBadges: string[];
+            streakBonus?: { awarded: boolean; streak?: number; nextStreak?: number; today?: string; bonusTix: number; bonusBux: number; isMilestone: boolean };
+          }>('/api/me/session-result', {
             method: 'POST',
             body: JSON.stringify({ placeId, deltaKos, deltaWins, roundsPlayed, sentChat, obbySec }),
           });
           this.currentUser = res.user;
           this.emit();
-          return { earnedTix: res.earnedTix, earnedBux: res.earnedBux, newBadges: res.newBadges };
+          const streakBonus: ActiveStreakBonusResult | undefined = res.streakBonus
+            ? {
+                awarded: Boolean(res.streakBonus.awarded),
+                today: res.streakBonus.today ?? todayUtcStr(),
+                nextStreak: res.streakBonus.nextStreak ?? res.streakBonus.streak ?? 0,
+                bonusTix: res.streakBonus.bonusTix ?? 0,
+                bonusBux: res.streakBonus.bonusBux ?? 0,
+                isMilestone: Boolean(res.streakBonus.isMilestone),
+              }
+            : undefined;
+          return { earnedTix: res.earnedTix, earnedBux: res.earnedBux, newBadges: res.newBadges, streakBonus };
         } catch { /* ignore */ }
       }
       return { earnedTix: 0, earnedBux: 0, newBadges: [] };
@@ -1775,6 +1800,13 @@ export class PlatformClient {
     return { spentLabel: res.spentLabel, gainedLabel: res.gainedLabel };
   }
 
+  public getRemainingDailyExchangeBux(): number {
+    if (this.isOfflineMode()) return store.getRemainingDailyExchangeBux();
+    if (!this.currentUser) return 0;
+    const daily = ensureDailyEconomyState(this.currentUser.dailyEconomy, todayUtcStr());
+    return Math.max(0, MAX_DAILY_EXCHANGE_BUX - daily.exchangedBux);
+  }
+
   // --- Daily Quests (Online & Offline) ---
   public getActiveDailyQuests(): DailyQuestState {
     if (this.isOfflineMode()) return store.getDailyQuests();
@@ -1783,8 +1815,8 @@ export class PlatformClient {
   }
 
   public getActiveLoginStreak(): number {
-    if (this.isOfflineMode()) return store.get().loginStreak || 1;
-    return this.currentUser?.loginStreak || 1;
+    if (this.isOfflineMode()) return Math.max(0, Math.floor(Number(store.get().loginStreak) || 0));
+    return Math.max(0, Math.floor(Number(this.currentUser?.loginStreak) || 0));
   }
 
   public async claimDailyQuest(questId: string): Promise<{ rewardTix: number; rewardBux: number }> {

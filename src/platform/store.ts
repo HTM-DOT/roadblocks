@@ -12,15 +12,24 @@ import {
 } from '../engine/avatar';
 import { ALL_BADGES, type BadgeDef, type PlaceId } from './places';
 import {
+  STARTER_TIX,
+  STARTER_ROADBUX,
+  MAX_DAILY_EXCHANGE_BUX,
+  SESSION_DAILY_TIX_CAP,
+  SESSION_DAILY_BUX_CAP,
   DAILY_QUEST_DEFS,
   MAX_SAVED_OUTFITS,
   createDailyQuestState,
   ensureDailyQuestState,
+  ensureDailyEconomyState,
   advanceDailyQuests,
-  computeDailyLoginBonus,
+  computeActivePlayStreakBonus,
+  computeSessionRewardRaw,
   computeCurrencyExchange,
   todayUtcStr,
   type DailyQuestState,
+  type UserDailyEconomyState,
+  type ActiveStreakBonusResult,
 } from './quests';
 import type { SavedOutfitRecord } from '../../server/types';
 
@@ -59,8 +68,10 @@ export interface OfflineProfile {
     recentlyPlayed: string[];
   };
   lastLoginDate?: string;
+  lastActivePlayDate?: string;
   loginStreak?: number;
   dailyQuests?: DailyQuestState;
+  dailyEconomy?: UserDailyEconomyState;
   savedOutfits?: SavedOutfitRecord[];
   favorites: string[];
   votes: Record<string, 'up' | 'down'>;
@@ -97,10 +108,11 @@ export function getOrCreateDefaultPlayerName(): string {
 
 function createDefaultOfflineProfile(): OfflineProfile {
   const host = typeof window !== 'undefined' && window.location.hostname ? window.location.hostname : 'localhost';
+  const today = todayUtcStr();
   return {
     username: getOrCreateDefaultPlayerName(),
-    tix: 65,
-    roadbux: 15,
+    tix: STARTER_TIX,
+    roadbux: STARTER_ROADBUX,
     avatar: defaultAvatar(),
     ownedHats: [0, 1, 2],
     ownedFaces: [0, 1, 2, 3, 4, 5],
@@ -116,9 +128,11 @@ function createDefaultOfflineProfile(): OfflineProfile {
       visitsByPlace: {},
       recentlyPlayed: [],
     },
-    lastLoginDate: todayUtcStr(),
-    loginStreak: 1,
-    dailyQuests: createDailyQuestState(todayUtcStr()),
+    lastLoginDate: today,
+    lastActivePlayDate: '',
+    loginStreak: 0,
+    dailyQuests: createDailyQuestState(today),
+    dailyEconomy: ensureDailyEconomyState(undefined, today),
     savedOutfits: [],
     favorites: [],
     votes: {},
@@ -137,7 +151,7 @@ function createDefaultOfflineProfile(): OfflineProfile {
 
 type Listener = () => void;
 
-class OfflineSandboxStore {
+export class OfflineSandboxStore {
   private profile: OfflineProfile;
   private listeners = new Set<Listener>();
 
@@ -169,8 +183,14 @@ class OfflineSandboxStore {
           recentlyPlayed: Array.isArray(parsed.stats?.recentlyPlayed) ? parsed.stats.recentlyPlayed : [],
         },
         lastLoginDate: parsed.lastLoginDate || def.lastLoginDate,
-        loginStreak: Math.max(1, Number(parsed.loginStreak) || 1),
+        lastActivePlayDate: typeof parsed.lastActivePlayDate === 'string' ? parsed.lastActivePlayDate : undefined,
+        loginStreak: Math.max(0, Math.floor(Number(parsed.loginStreak) || 0)),
         dailyQuests: ensureDailyQuestState(parsed.dailyQuests, todayUtcStr()),
+        dailyEconomy: ensureDailyEconomyState(
+          parsed.dailyEconomy,
+          todayUtcStr(),
+          parsed.lastActivePlayDate === undefined ? parsed.lastLoginDate : undefined
+        ),
         savedOutfits: Array.isArray(parsed.savedOutfits) ? parsed.savedOutfits.slice(0, MAX_SAVED_OUTFITS) : [],
         favorites: Array.isArray(parsed.favorites) ? parsed.favorites : [],
         votes: { ...(parsed.votes || {}) },
@@ -373,14 +393,43 @@ class OfflineSandboxStore {
     roundsPlayed: number,
     sentChat: boolean,
     obbySec?: number
-  ): { earnedTix: number; earnedBux: number; newBadges: string[] } {
-    const earnedTix = deltaKos * 5 + deltaWins * 20 + roundsPlayed * 10;
-    const earnedBux = deltaWins * 5;
+  ): { earnedTix: number; earnedBux: number; newBadges: string[]; streakBonus?: ActiveStreakBonusResult } {
+    const safeRounds = Math.max(0, Math.min(2, Math.floor(Number(roundsPlayed) || 0)));
+    const today = todayUtcStr();
+    const legacyLoginDate = this.profile.lastActivePlayDate === undefined ? this.profile.lastLoginDate : undefined;
+    const daily = ensureDailyEconomyState(this.profile.dailyEconomy, today, legacyLoginDate);
+    this.profile.dailyEconomy = daily;
+
+    const raw = computeSessionRewardRaw({ placeId, kos: deltaKos, wins: deltaWins, obbySec });
+    const remainingTix = Math.max(0, SESSION_DAILY_TIX_CAP - daily.sessionTix);
+    const remainingBux = Math.max(0, SESSION_DAILY_BUX_CAP - daily.sessionBux);
+    const earnedTix = Math.min(raw.rawTix, remainingTix);
+    const earnedBux = Math.min(raw.rawBux, remainingBux);
+
+    daily.sessionTix += earnedTix;
+    daily.sessionBux += earnedBux;
     this.profile.tix += earnedTix;
     this.profile.roadbux += earnedBux;
-    this.profile.stats.totalKos += deltaKos;
-    this.profile.stats.totalWins += deltaWins;
-    this.profile.stats.roundsPlayed += roundsPlayed;
+
+    let streakBonus: ActiveStreakBonusResult | undefined;
+    if (raw.isActivePlay && !daily.activeStreakClaimed) {
+      const effectiveLastPlay = this.profile.lastActivePlayDate ?? this.profile.lastLoginDate;
+      const sb = computeActivePlayStreakBonus(effectiveLastPlay, this.profile.loginStreak);
+      if (sb.awarded) {
+        this.profile.tix += sb.bonusTix;
+        this.profile.roadbux += sb.bonusBux;
+        this.profile.lastActivePlayDate = sb.today;
+        this.profile.loginStreak = sb.nextStreak;
+        daily.activeStreakClaimed = true;
+        streakBonus = sb;
+      }
+    }
+
+    const effectiveKos = raw.effectiveKos;
+    const effectiveWins = raw.effectiveWins;
+    this.profile.stats.totalKos += effectiveKos;
+    this.profile.stats.totalWins += effectiveWins;
+    this.profile.stats.roundsPlayed += safeRounds;
 
     const newBadges: string[] = [];
     const tryUnlock = (id: string) => {
@@ -397,15 +446,15 @@ class OfflineSandboxStore {
 
     if (this.profile.stats.totalKos >= 10) tryUnlock('crossroads_bloxxer');
     if (sentChat) tryUnlock('crossroads_social');
-    if (placeId === 'sfoth' && deltaKos >= 1) tryUnlock('sfoth_firstko');
-    if (placeId === 'sfoth' && deltaKos >= 5) tryUnlock('sfoth_streak');
-    if (placeId === 'sfoth' && deltaWins >= 1) tryUnlock('sfoth_champion');
-    if (placeId === 'doomspire' && deltaWins >= 1) tryUnlock('doom_victor');
-    if (placeId === 'doomspire' && deltaKos >= 3) tryUnlock('doom_demo');
-    if (placeId === 'disaster' && deltaWins >= 1) tryUnlock('dis_survivor');
-    if (placeId === 'spleef' && deltaWins >= 1) tryUnlock('spleef_win');
+    if (placeId === 'sfoth' && effectiveKos >= 1) tryUnlock('sfoth_firstko');
+    if (placeId === 'sfoth' && effectiveKos >= 5) tryUnlock('sfoth_streak');
+    if (placeId === 'sfoth' && effectiveWins >= 1) tryUnlock('sfoth_champion');
+    if (placeId === 'doomspire' && effectiveWins >= 1) tryUnlock('doom_victor');
+    if (placeId === 'doomspire' && effectiveKos >= 3) tryUnlock('doom_demo');
+    if (placeId === 'disaster' && effectiveWins >= 1) tryUnlock('dis_survivor');
+    if (placeId === 'spleef' && effectiveWins >= 1) tryUnlock('spleef_win');
     if (this.profile.stats.totalWins >= 3) tryUnlock('spleef_champ');
-    if (placeId === 'obby' && obbySec && obbySec > 0) {
+    if (raw.obbyFinished && typeof obbySec === 'number') {
       tryUnlock('obby_finisher');
       if (obbySec < 45) tryUnlock('obby_speed');
       if (this.profile.stats.obbyBestSec === null || obbySec < this.profile.stats.obbyBestSec) {
@@ -413,21 +462,21 @@ class OfflineSandboxStore {
       }
       this.addHighScore('obby', `${obbySec.toFixed(1)}s`, obbySec, true);
     }
-    if (deltaKos > 0 && (placeId === 'crossroads' || placeId === 'sfoth')) {
-      this.addHighScore(placeId, `${deltaKos} KOs`, deltaKos, false);
+    if (effectiveKos > 0 && (placeId === 'crossroads' || placeId === 'sfoth')) {
+      this.addHighScore(placeId, `${effectiveKos} KOs`, effectiveKos, false);
     }
-    if (deltaWins > 0) {
-      const label = placeId === 'disaster' ? `${deltaWins} Survivals` : `${deltaWins} Wins`;
-      this.addHighScore(placeId, label, deltaWins, false);
+    if (effectiveWins > 0) {
+      const label = placeId === 'disaster' ? `${effectiveWins} Survivals` : `${effectiveWins} Wins`;
+      this.addHighScore(placeId, label, effectiveWins, false);
     }
 
     this.profile.dailyQuests = advanceDailyQuests(this.profile.dailyQuests, {
-      rounds: roundsPlayed,
-      kos: deltaKos,
-      wins: deltaWins,
+      rounds: safeRounds,
+      kos: effectiveKos,
+      wins: effectiveWins,
     });
     this.save();
-    return { earnedTix, earnedBux, newBadges };
+    return { earnedTix, earnedBux, newBadges, streakBonus };
   }
 
   private addHighScore(placeId: string, scoreLabel: string, value: number, lowerIsBetter: boolean): void {
@@ -477,14 +526,7 @@ class OfflineSandboxStore {
 
   public claimOfflineDailyBonus(): { awarded: boolean; streak: number; bonusTix: number } {
     this.profile.dailyQuests = ensureDailyQuestState(this.profile.dailyQuests, todayUtcStr());
-    const b = computeDailyLoginBonus(this.profile.lastLoginDate, this.profile.loginStreak);
-    if (b.awarded) {
-      this.profile.lastLoginDate = b.today;
-      this.profile.loginStreak = b.nextStreak;
-      this.profile.tix += b.bonusTix;
-      this.save();
-    }
-    return { awarded: b.awarded, streak: this.profile.loginStreak || 1, bonusTix: b.bonusTix };
+    return { awarded: false, streak: Math.max(0, Math.floor(Number(this.profile.loginStreak) || 0)), bonusTix: 0 };
   }
 
   public getDailyQuests(): DailyQuestState {
@@ -511,12 +553,24 @@ class OfflineSandboxStore {
   }
 
   public exchangeCurrency(direction: 'tix_to_bux' | 'bux_to_tix', units: number) {
-    const res = computeCurrencyExchange(this.profile.tix, this.profile.roadbux, direction, units);
+    const today = todayUtcStr();
+    const legacyLoginDate = this.profile.lastActivePlayDate === undefined ? this.profile.lastLoginDate : undefined;
+    const daily = ensureDailyEconomyState(this.profile.dailyEconomy, today, legacyLoginDate);
+    this.profile.dailyEconomy = daily;
+    const res = computeCurrencyExchange(this.profile.tix, this.profile.roadbux, direction, units, daily.exchangedBux);
     if (!res.ok) return res;
     this.profile.tix = res.nextTix;
     this.profile.roadbux = res.nextBux;
+    daily.exchangedBux += res.units;
     this.save();
     return res;
+  }
+
+  public getRemainingDailyExchangeBux(): number {
+    const today = todayUtcStr();
+    const legacyLoginDate = this.profile.lastActivePlayDate === undefined ? this.profile.lastLoginDate : undefined;
+    const daily = ensureDailyEconomyState(this.profile.dailyEconomy, today, legacyLoginDate);
+    return Math.max(0, MAX_DAILY_EXCHANGE_BUX - daily.exchangedBux);
   }
 
   public saveOutfit(name: string): { ok: true; outfit: SavedOutfitRecord } | { ok: false; error: string } {

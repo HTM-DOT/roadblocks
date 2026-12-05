@@ -33,6 +33,13 @@ import { initRapierPhysics, RapierPhysicsBackend } from '../src/engine/physicsBa
 import { loadMap, loadCustomPlace } from '../src/engine/maps';
 import { BlockScriptRuntime } from '../src/engine/scriptRuntime';
 import {
+  SCRIPT_TIX_HOURLY_CAP,
+  SCRIPT_TIX_DAILY_CAP,
+  SCRIPT_TIX_MAX_PER_CALL,
+  ensureDailyEconomyState,
+  todayUtcStr,
+} from '../src/platform/quests';
+import {
   PKT_INPUT,
   PKT_CHAT,
   PKT_JOIN,
@@ -123,7 +130,6 @@ function createInputRing(): QueuedInput[] {
   return ring;
 }
 const MAX_LAG_COMP_MS = 250;
-const SCRIPT_TIX_HOURLY_CAP = 50;
 const SCRIPT_TIX_PRUNE_THRESHOLD = 256;
 export const userHourlyScriptTix = new Map<string, { windowStart: number; earned: number }>();
 
@@ -207,6 +213,9 @@ interface RoomPlayerState {
   lastSeq: number;        // last SIMULATED seq (stamped as ackSeq on snapshots)
   lastQueuedSeq: number;  // highest RECEIVED seq (monotonic dedup)
   lastInputMs: number;
+  joinedAtMs: number;
+  lastActiveInputMs: number;
+  lastInputSig: string;
   inputRing: QueuedInput[];
   inputHead: number;
   inputLen: number;
@@ -410,9 +419,11 @@ export class ServerGameRoom {
         if (!cid) return;
         const p = this.players.get(cid);
         if (!p || !p.userId) return;
-        const user = this.repo.findUserById(p.userId);
-        if (!user) return;
         const now = Date.now();
+        if (now - p.joinedAtMs < 20_000 || now - p.lastActiveInputMs > 15_000) return;
+        const rawAmt = Number(amount);
+        if (!Number.isFinite(rawAmt)) return;
+        const safeAmt = Math.max(1, Math.min(SCRIPT_TIX_MAX_PER_CALL, Math.round(rawAmt)));
         if (userHourlyScriptTix.size > SCRIPT_TIX_PRUNE_THRESHOLD) {
           pruneExpiredScriptTix(now);
         }
@@ -421,11 +432,22 @@ export class ServerGameRoom {
           rec = { windowStart: now, earned: 0 };
           userHourlyScriptTix.set(p.userId, rec);
         }
-        const safeAmt = Math.max(1, Math.min(10, Math.round(amount)));
         if (rec.earned + safeAmt > SCRIPT_TIX_HOURLY_CAP) return;
+        const userId = p.userId;
         rec.earned += safeAmt;
-        user.tix += safeAmt;
-        this.repo.scheduleSave();
+        void this.repo.withEconomyLock(() => {
+          const user = this.repo.findUserById(userId);
+          if (!user || user.isOfficial) return;
+          const legacyLoginDate = user.lastActivePlayDate === undefined ? user.lastLoginDate : undefined;
+          user.dailyEconomy = ensureDailyEconomyState(user.dailyEconomy, todayUtcStr(now), legacyLoginDate);
+          const remaining = Math.max(0, SCRIPT_TIX_DAILY_CAP - user.dailyEconomy.scriptTix);
+          const granted = Math.min(safeAmt, remaining);
+          if (granted <= 0) return;
+          user.tix += granted;
+          user.dailyEconomy.scriptTix += granted;
+        }).catch((err) => {
+          console.error('[GameRoom] onAwardTix economy lock failed:', err);
+        });
       },
       onCustomSfx: (name) => {
         this.transport.broadcastBinaryToRoom(Buffer.from(encodeScriptFxPacket(2, 0, 0, 0, 0, name)));
@@ -921,6 +943,9 @@ export class ServerGameRoom {
       lastSeq: 0,
       lastQueuedSeq: 0,
       lastInputMs: now,
+      joinedAtMs: now,
+      lastActiveInputMs: 0,
+      lastInputSig: '',
       inputRing: createInputRing(),
       inputHead: 0,
       inputLen: 0,
@@ -1590,6 +1615,11 @@ export class ServerGameRoom {
 
       p.lastQueuedSeq = inpSeq;
       p.lastInputMs = now;
+      const sig = `${Math.round(mx * 10)},${Math.round(mz * 10)},${btns & ~BTN_SHIFTLOCK}`;
+      if (sig !== p.lastInputSig) {
+        p.lastInputSig = sig;
+        p.lastActiveInputMs = now;
+      }
       // Push into per-player fixed-size ring buffer (O(1), zero heap allocation)
       if (p.inputLen >= INPUT_RING_CAP) {
         p.inputHead = (p.inputHead + 1) & INPUT_RING_MASK;

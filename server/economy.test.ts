@@ -23,7 +23,30 @@ import {
   updatePlaceGamepass,
   buyPlaceGamepass,
   userOwnsGamepass,
+  ensurePlaceDailyVisitors,
+  applySessionRewards,
+  applyCurrencyExchange,
+  recordCreatorPlaceVisit,
 } from './economy';
+import {
+  STARTER_TIX,
+  STARTER_ROADBUX,
+  TIX_PER_ROADBUX,
+  MAX_DAILY_EXCHANGE_BUX,
+  SESSION_DAILY_TIX_CAP,
+  SESSION_DAILY_BUX_CAP,
+  SCRIPT_TIX_HOURLY_CAP,
+  SCRIPT_TIX_DAILY_CAP,
+  SCRIPT_TIX_MAX_PER_CALL,
+  CREATOR_VISITS_PER_BUX,
+  CREATOR_VISIT_PAYOUT_BUX,
+  CREATOR_DAILY_VISIT_BUX_CAP,
+  DAILY_QUEST_DEFS,
+  ensureDailyEconomyState,
+  computeActivePlayStreakBonus,
+  computeSessionRewardRaw,
+  computeCurrencyExchange,
+} from '../src/platform/quests';
 import { computeRap, TRADE_EXPIRY_MS } from '../src/platform/economy';
 
 function makeUser(id: string, username: string, opts: Partial<UserRecord> = {}): UserRecord {
@@ -1320,7 +1343,11 @@ test('HTTP Track 1 security & economy regressions: CORS PUT/trycloudflare, Secur
     const httpCookieHeader = regHttp.headers.get('set-cookie') || '';
     assert.ok(!/;\s*Secure\b/i.test(httpCookieHeader), 'Plain HTTP cookie should not have Secure');
     const aliceCookie = httpCookieHeader.split(';')[0];
-    const aliceUser = ((await regHttp.json()) as any).user;
+    const aliceSignupBody = (await regHttp.json()) as any;
+    assert.equal(aliceSignupBody.dailyStipendAwarded, false);
+    const aliceUser = aliceSignupBody.user;
+    assert.equal(aliceUser.tix, 20);
+    assert.ok(aliceUser.dailyEconomy && typeof aliceUser.dailyEconomy.day === 'string');
 
     const regHttps = await fetch(`${base}/api/auth/signup`, {
       method: 'POST',
@@ -1397,11 +1424,12 @@ test('HTTP Track 1 security & economy regressions: CORS PUT/trycloudflare, Secur
     const exRes = await fetch(`${base}/api/economy/exchange`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: aliceCookie },
-      body: JSON.stringify({ direction: 'tix_to_bux', amount: 2 }),
+      body: JSON.stringify({ direction: 'tix_to_bux', amount: 1 }),
     });
     assert.equal(exRes.status, 200);
     const exData = await exRes.json() as any;
-    assert.equal(exData.user.roadbux, aliceUser.roadbux + 2);
+    assert.equal(exData.user.roadbux, aliceUser.roadbux + 1);
+    assert.equal(exData.user.tix, aliceUser.tix - 20);
 
     srv.repo.state.users[aliceUser.id].dailyQuests!.progress.win_match = 1;
     const qRes = await fetch(`${base}/api/me/quests/claim`, {
@@ -1422,5 +1450,532 @@ test('HTTP Track 1 security & economy regressions: CORS PUT/trycloudflare, Secur
     try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
     if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
     if (prevCf === undefined) delete process.env.ALLOW_TRYCLOUDFLARE; else process.env.ALLOW_TRYCLOUDFLARE = prevCf;
+  }
+});
+
+test('Economy rebalance constants, DAILY_QUEST_DEFS, and computeSessionRewardRaw mutual exclusivity', () => {
+  assert.equal(STARTER_TIX, 20);
+  assert.equal(STARTER_ROADBUX, 15);
+  assert.equal(TIX_PER_ROADBUX, 20);
+  assert.equal(MAX_DAILY_EXCHANGE_BUX, 25);
+  assert.equal(SESSION_DAILY_TIX_CAP, 120);
+  assert.equal(SESSION_DAILY_BUX_CAP, 50);
+  assert.equal(SCRIPT_TIX_HOURLY_CAP, 15);
+  assert.equal(SCRIPT_TIX_DAILY_CAP, 30);
+  assert.equal(SCRIPT_TIX_MAX_PER_CALL, 3);
+  assert.equal(CREATOR_VISITS_PER_BUX, 5);
+  assert.equal(CREATOR_VISIT_PAYOUT_BUX, 2);
+  assert.equal(CREATOR_DAILY_VISIT_BUX_CAP, 40);
+
+  const byId = Object.fromEntries(DAILY_QUEST_DEFS.map((q) => [q.id, q]));
+  assert.equal(byId.play_rounds.rewardTix, 10);
+  assert.equal(byId.play_rounds.rewardBux, 5);
+  assert.equal(byId.score_kos.rewardTix, 15);
+  assert.equal(byId.score_kos.rewardBux, 7);
+  assert.equal(byId.win_match.rewardTix, 20);
+  assert.equal(byId.win_match.rewardBux, 10);
+
+  // Zero activity yields 0 Tix, 0 R$, isActivePlay=false
+  const idle = computeSessionRewardRaw({ placeId: 'crossroads', kos: 0, wins: 0 });
+  assert.equal(idle.isActivePlay, false);
+  assert.equal(idle.rawTix, 0);
+  assert.equal(idle.rawBux, 0);
+
+  // Combat clamps kos<=12, wins<=2 and ignores obbySec
+  const combat = computeSessionRewardRaw({ placeId: 'crossroads', kos: 99, wins: 9, obbySec: 25 });
+  assert.equal(combat.obbyFinished, false);
+  assert.equal(combat.isActivePlay, true);
+  assert.equal(combat.rawTix, 12 * 4 + 2 * 15); // 78
+  assert.equal(combat.rawBux, Math.floor(12 / 2) * 2 + 2 * 8); // 28
+
+  // Obby ignores kos/wins and validates 8..3600 bounds
+  const obbyCheat = computeSessionRewardRaw({ placeId: 'obby', kos: 10, wins: 2, obbySec: 7.9 });
+  assert.equal(obbyCheat.obbyFinished, false);
+  assert.equal(obbyCheat.isActivePlay, false);
+  assert.equal(obbyCheat.rawTix, 0);
+  assert.equal(obbyCheat.rawBux, 0);
+
+  const obbyTooSlow = computeSessionRewardRaw({ placeId: 'obby', kos: 10, wins: 2, obbySec: 3601 });
+  assert.equal(obbyTooSlow.obbyFinished, false);
+  assert.equal(obbyTooSlow.rawTix, 0);
+
+  const obbyOk = computeSessionRewardRaw({ placeId: 'obby', kos: 10, wins: 2, obbySec: 45.2 });
+  assert.equal(obbyOk.obbyFinished, true);
+  assert.equal(obbyOk.isActivePlay, true);
+  assert.equal(obbyOk.rawTix, 15);
+  assert.equal(obbyOk.rawBux, 8);
+});
+
+test('applySessionRewards: official guard, daily caps, UTC rollover, Day-1 & Day-7 streaks, and legacy mid-day migration', () => {
+  const day1Ms = Date.UTC(2026, 11, 5, 12, 0, 0); // 2026-12-05
+  const day2Ms = Date.UTC(2026, 11, 6, 12, 0, 0); // 2026-12-06
+
+  // Official account rejected
+  const official = makeUser('usr-off', 'Roadblocks', { isOfficial: true, tix: 0, roadbux: 0 });
+  const offRes = applySessionRewards(official, { placeId: 'crossroads', kos: 5, wins: 1 }, day1Ms);
+  assert.equal(offRes.ok, false);
+  assert.equal(official.tix, 0);
+  assert.equal(official.roadbux, 0);
+
+  // Brand-new signup (lastActivePlayDate: '', loginStreak: 0, lastLoginDate: today) gets Day-1 active streak (5 Tix, 2 R$)
+  const newbie = makeUser('u-new', 'NewPlayer', {
+    tix: 20,
+    roadbux: 15,
+    lastLoginDate: '2026-12-05',
+    lastActivePlayDate: '',
+    loginStreak: 0,
+  });
+  // Empty round does NOT award streak or session rewards
+  const emptyRes = applySessionRewards(newbie, { placeId: 'crossroads', kos: 0, wins: 0 }, day1Ms);
+  assert.equal(emptyRes.ok, true);
+  if (!emptyRes.ok) return;
+  assert.equal(emptyRes.earnedTix, 0);
+  assert.equal(emptyRes.earnedBux, 0);
+  assert.equal(emptyRes.streakBonus, undefined);
+  assert.equal(newbie.loginStreak, 0);
+
+  // First active match awards session reward + Day-1 streak
+  const s1 = applySessionRewards(newbie, { placeId: 'crossroads', kos: 4, wins: 1 }, day1Ms);
+  assert.equal(s1.ok, true);
+  if (!s1.ok) return;
+  assert.equal(s1.earnedTix, 4 * 4 + 15); // 31
+  assert.equal(s1.earnedBux, 4 + 8); // 12
+  assert.deepEqual(s1.streakBonus, { awarded: true, streak: 1, bonusTix: 5, bonusBux: 2, isMilestone: false });
+  assert.equal(newbie.tix, 20 + 31 + 5);
+  assert.equal(newbie.roadbux, 15 + 12 + 2);
+  assert.equal(newbie.loginStreak, 1);
+  assert.equal(newbie.lastActivePlayDate, '2026-12-05');
+
+  // Repeated sessions hit daily caps (120 Tix, 50 R$) and do not re-award streak
+  applySessionRewards(newbie, { placeId: 'crossroads', kos: 12, wins: 2 }, day1Ms + 1000); // +78 Tix (tot 109), +28 R$ (tot 40)
+  const s3 = applySessionRewards(newbie, { placeId: 'crossroads', kos: 12, wins: 2 }, day1Ms + 2000);
+  assert.equal(s3.ok, true);
+  if (!s3.ok) return;
+  assert.equal(s3.earnedTix, 11); // 120 - 109
+  assert.equal(s3.earnedBux, 10); // 50 - 40
+  assert.equal(s3.streakBonus, undefined);
+  assert.equal(newbie.dailyEconomy?.sessionTix, 120);
+  assert.equal(newbie.dailyEconomy?.sessionBux, 50);
+
+  // Next UTC day resets daily caps and advances streak to Day 2 (7 Tix, 2 R$)
+  const sNextDay = applySessionRewards(newbie, { placeId: 'obby', kos: 0, wins: 0, obbySec: 30 }, day2Ms);
+  assert.equal(sNextDay.ok, true);
+  if (!sNextDay.ok) return;
+  assert.equal(sNextDay.obbyFinished, true);
+  assert.equal(sNextDay.earnedTix, 15);
+  assert.equal(sNextDay.earnedBux, 8);
+  assert.deepEqual(sNextDay.streakBonus, { awarded: true, streak: 2, bonusTix: 7, bonusBux: 2, isMilestone: false });
+
+  // Day-7 milestone awards 15 Tix + 10 R$
+  const day7Bonus = computeActivePlayStreakBonus('2026-12-04', 6, day1Ms);
+  assert.deepEqual(day7Bonus, {
+    awarded: true,
+    today: '2026-12-05',
+    nextStreak: 7,
+    bonusTix: 15,
+    bonusBux: 10,
+    isMilestone: true,
+  });
+
+  // Pre-deploy legacy mid-day user (no dailyEconomy, no lastActivePlayDate, lastLoginDate === today, loginStreak: 4)
+  // must NOT double-dip today and must keep loginStreak: 4
+  const legacyMidDay = makeUser('u-leg', 'LegacyUser', {
+    tix: 50,
+    roadbux: 15,
+    lastLoginDate: '2026-12-05',
+    loginStreak: 4,
+  });
+  const legRes = applySessionRewards(legacyMidDay, { placeId: 'obby', kos: 0, wins: 0, obbySec: 25 }, day1Ms);
+  assert.equal(legRes.ok, true);
+  if (!legRes.ok) return;
+  assert.equal(legRes.streakBonus, undefined);
+  assert.equal(legacyMidDay.dailyEconomy?.activeStreakClaimed, true);
+  assert.equal(legacyMidDay.loginStreak, 4);
+  assert.equal(legacyMidDay.tix, 50 + 15);
+  assert.equal(legacyMidDay.roadbux, 15 + 8);
+
+  // ensureDailyEconomyState sanitizes corrupt/negative values
+  const sanitized = ensureDailyEconomyState(
+    { day: '2026-12-05', sessionTix: -5, sessionBux: Number.NaN, exchangedBux: 3.9, creatorVisitBux: Infinity, scriptTix: 2, activeStreakClaimed: false },
+    '2026-12-05'
+  );
+  assert.deepEqual(sanitized, {
+    day: '2026-12-05',
+    sessionTix: 0,
+    sessionBux: 0,
+    exchangedBux: 3,
+    creatorVisitBux: 0,
+    scriptTix: 2,
+    activeStreakClaimed: false,
+  });
+});
+
+test('applyCurrencyExchange & computeCurrencyExchange: 20:1 rate, 25 R$/day cap, strict input validation, official guard', () => {
+  const day1Ms = Date.UTC(2026, 11, 5, 12, 0, 0);
+  const day2Ms = Date.UTC(2026, 11, 6, 12, 0, 0);
+
+  // Strict invalid inputs rejected
+  for (const bad of [true, false, null, undefined, '', 0, -1, 1.5, 26, Number.NaN]) {
+    const r = computeCurrencyExchange(1000, 0, 'tix_to_bux', bad, 0);
+    assert.equal(r.ok, false, `Expected ${String(bad)} to be rejected`);
+  }
+
+  // Official account rejected
+  const official = makeUser('usr-off', 'Klautthe', { isOfficial: true, tix: 1000, roadbux: 0 });
+  const offEx = applyCurrencyExchange(official, 'tix_to_bux', 1, day1Ms);
+  assert.equal(offEx.ok, false);
+  if (!offEx.ok) assert.equal(offEx.status, 403);
+
+  const player = makeUser('u-ex', 'Exchanger', { tix: 1000, roadbux: 10 });
+  const r1 = applyCurrencyExchange(player, 'tix_to_bux', 20, day1Ms);
+  assert.equal(r1.ok, true);
+  assert.equal(player.tix, 1000 - 20 * 20); // 600
+  assert.equal(player.roadbux, 30);
+  assert.equal(player.dailyEconomy?.exchangedBux, 20);
+
+  // Exceeding remaining 5 R$ cap fails with 400
+  const rOver = applyCurrencyExchange(player, 'tix_to_bux', 6, day1Ms);
+  assert.equal(rOver.ok, false);
+  if (!rOver.ok) {
+    assert.equal(rOver.status, 400);
+    assert.match(rOver.error, /5/);
+  }
+
+  // Remaining 5 R$ succeeds
+  const r2 = applyCurrencyExchange(player, 'tix_to_bux', 5, day1Ms);
+  assert.equal(r2.ok, true);
+  assert.equal(player.tix, 500);
+  assert.equal(player.roadbux, 35);
+  assert.equal(player.dailyEconomy?.exchangedBux, 25);
+
+  // Next UTC day resets cap
+  const rNext = applyCurrencyExchange(player, 'tix_to_bux', 1, day2Ms);
+  assert.equal(rNext.ok, true);
+  assert.equal(player.tix, 480);
+  assert.equal(player.roadbux, 36);
+  assert.equal(player.dailyEconomy?.exchangedBux, 1);
+});
+
+test('recordCreatorPlaceVisit: Sybil 0-activity filter, deduplication, official/self guards, 5-visit +2 R$ payout, 40 R$/day cap, 100-cap, stale-day pruning', () => {
+  const day1Ms = Date.UTC(2026, 11, 5, 12, 0, 0);
+  const day2Ms = Date.UTC(2026, 11, 6, 12, 0, 0);
+
+  const creator = makeUser('u-creator', 'MapMaker', { roadbux: 10 });
+  const officialCreator = makeUser('u-off-c', 'Roadblocks', { isOfficial: true, roadbux: 0 });
+  const sybilAlt = makeUser('u-alt', 'FreshAlt', { stats: { totalWins: 0, totalKos: 0, roundsPlayed: 0, obbyBestSec: null, visitsByPlace: {}, recentlyPlayed: [] } });
+  const officialVisitor = makeUser('u-off-v', 'Jemni', { isOfficial: true, stats: { totalWins: 5, totalKos: 5, roundsPlayed: 5, obbyBestSec: null, visitsByPlace: {}, recentlyPlayed: [] } });
+
+  const visitors: UserRecord[] = [];
+  for (let i = 0; i < 105; i++) {
+    visitors.push(makeUser(`u-vis-${i}`, `Visitor${i}`, {
+      stats: { totalWins: 0, totalKos: 0, roundsPlayed: 1, obbyBestSec: null, visitsByPlace: {}, recentlyPlayed: [] },
+    }));
+  }
+
+  const state = makeState([creator, officialCreator, sybilAlt, officialVisitor, ...visitors]);
+  state.places['p-comm'] = makePlace('p-comm', creator.id, creator.username, 'Creator World');
+  state.places['p-off'] = makePlace('p-off', officialCreator.id, officialCreator.username, 'Official World');
+  state.placeDailyVisitors = {
+    'stale-place': { day: '2026-12-01', userIds: ['old-u'] },
+  };
+
+  // Stale-day entry pruned on first call; null / self / sybil / official visitor / official creator all ignored
+  assert.equal(recordCreatorPlaceVisit(state, 'p-comm', null, day1Ms).uniqueToday, false);
+  assert.equal(state.placeDailyVisitors!['stale-place'], undefined, 'Stale-day placeDailyVisitors must be pruned');
+  assert.equal(recordCreatorPlaceVisit(state, 'p-comm', creator, day1Ms).uniqueToday, false);
+  assert.equal(recordCreatorPlaceVisit(state, 'p-comm', sybilAlt, day1Ms).uniqueToday, false);
+  assert.equal(recordCreatorPlaceVisit(state, 'p-comm', officialVisitor, day1Ms).uniqueToday, false);
+  assert.equal(recordCreatorPlaceVisit(state, 'p-off', visitors[0], day1Ms).uniqueToday, false);
+  assert.equal(state.places['p-comm'].qualifiedVisits || 0, 0);
+
+  // First 4 unique active visitors -> no payout yet; duplicate visitor ignored
+  for (let i = 0; i < 4; i++) {
+    const res = recordCreatorPlaceVisit(state, 'p-comm', visitors[i], day1Ms);
+    assert.equal(res.uniqueToday, true);
+    assert.equal(res.creatorPayoutBux, 0);
+  }
+  const dup = recordCreatorPlaceVisit(state, 'p-comm', visitors[0], day1Ms);
+  assert.equal(dup.uniqueToday, false);
+  assert.equal(state.places['p-comm'].qualifiedVisits, 4);
+
+  // 5th unique active visitor -> +2 R$ payout
+  const fifth = recordCreatorPlaceVisit(state, 'p-comm', visitors[4], day1Ms);
+  assert.equal(fifth.uniqueToday, true);
+  assert.equal(fifth.creatorPayoutBux, 2);
+  assert.equal(creator.roadbux, 12);
+  assert.equal(creator.dailyEconomy?.creatorVisitBux, 2);
+
+  // Remaining visitors up to 100 -> creator hits 40 R$/day cap (20 payouts * 2 R$) and stops appending to placeDailyVisitors
+  for (let i = 5; i < 105; i++) {
+    recordCreatorPlaceVisit(state, 'p-comm', visitors[i], day1Ms);
+  }
+  assert.equal(creator.dailyEconomy?.creatorVisitBux, 40);
+  assert.equal(creator.roadbux, 50); // 10 + 40
+  assert.equal(state.placeDailyVisitors!['p-comm'].userIds.length, 100);
+  assert.equal(state.places['p-comm'].qualifiedVisits, 100);
+
+  // Next UTC day prunes day1 entries and allows fresh unique visits again
+  ensurePlaceDailyVisitors(state, '2026-12-06');
+  assert.equal(state.placeDailyVisitors!['p-comm'], undefined);
+  const nextDayVisit = recordCreatorPlaceVisit(state, 'p-comm', visitors[0], day2Ms);
+  assert.equal(nextDayVisit.uniqueToday, true);
+  assert.equal(ensurePlaceDailyVisitors(state, '2026-12-06')['p-comm']?.userIds.length, 1);
+});
+
+test('HTTP E2E Economy Rebalance: auth guards, session-result caps/exclusivity/streak, exchange 20:1 & 25/day cap, creator visits, republish qualifiedVisits, and public summary privacy', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { startServer } = await import('./index');
+  const tmpDb = path.join(os.tmpdir(), `rb-econ-rebal-http-${Date.now()}.json`);
+  const tmpDs = path.join(os.tmpdir(), `rb-econ-rebal-ds-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevDs = process.env.ROADBLOCKS_DATASTORE_PATH;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  process.env.ROADBLOCKS_DATASTORE_PATH = tmpDs;
+  const srv = await startServer(0, { host: '127.0.0.1', attachWs: false, disableRateLimit: true });
+  const addr = srv.httpServer.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const base = `http://127.0.0.1:${port}`;
+
+  async function signup(username: string) {
+    const r = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username, password: 'password123' }),
+    });
+    assert.equal(r.status, 201, `signup ${username} failed`);
+    const cookie = (r.headers.get('set-cookie') || '').split(';')[0];
+    const body = (await r.json()) as any;
+    return { cookie, body, user: body.user };
+  }
+
+  try {
+    // 1. 401 on unauthenticated /api/me/session-result and /api/economy/exchange
+    const unauthSess = await fetch(`${base}/api/me/session-result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ placeId: 'crossroads', deltaKos: 3, deltaWins: 1, roundsPlayed: 1 }),
+    });
+    assert.equal(unauthSess.status, 401);
+
+    const unauthEx = await fetch(`${base}/api/economy/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ direction: 'tix_to_bux', amount: 1 }),
+    });
+    assert.equal(unauthEx.status, 401);
+
+    // 2. Signup gives 20 Tix, 15 R$, dailyStipendAwarded=false, dailyEconomy present
+    const p1 = await signup('RebalPlayer1');
+    assert.equal(p1.body.dailyStipendAwarded, false);
+    assert.equal(p1.user.tix, 20);
+    assert.equal(p1.user.roadbux, 15);
+    assert.equal(p1.user.dailyEconomy.sessionTix, 0);
+    assert.equal(p1.user.dailyEconomy.exchangedBux, 0);
+
+    // 3. Session result with 0 KOs, 0 wins, roundsPlayed: 2 gives 0 Tix, 0 R$, no streakBonus
+    const idleRes = await fetch(`${base}/api/me/session-result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: p1.cookie },
+      body: JSON.stringify({ placeId: 'crossroads', deltaKos: 0, deltaWins: 0, roundsPlayed: 2 }),
+    });
+    assert.equal(idleRes.status, 200);
+    const idleData = (await idleRes.json()) as any;
+    assert.equal(idleData.earnedTix, 0);
+    assert.equal(idleData.earnedBux, 0);
+    assert.equal(idleData.streakBonus, undefined);
+    assert.equal(idleData.user.dailyEconomy.activeStreakClaimed, false);
+
+    // 4. Active combat session awards Tix + R$ + Day-1 streakBonus (5 Tix, 2 R$)
+    const activeRes = await fetch(`${base}/api/me/session-result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: p1.cookie },
+      body: JSON.stringify({ placeId: 'crossroads', deltaKos: 4, deltaWins: 1, roundsPlayed: 1 }),
+    });
+    assert.equal(activeRes.status, 200);
+    const activeData = (await activeRes.json()) as any;
+    assert.equal(activeData.earnedTix, 31); // 4*4 + 15
+    assert.equal(activeData.earnedBux, 12); // 4 + 8
+    assert.deepEqual(activeData.streakBonus, {
+      awarded: true,
+      streak: 1,
+      bonusTix: 5,
+      bonusBux: 2,
+      isMilestone: false,
+    });
+    assert.equal(activeData.user.dailyEconomy.sessionTix, 31);
+    assert.equal(activeData.user.dailyEconomy.sessionBux, 12);
+    assert.equal(activeData.user.dailyEconomy.activeStreakClaimed, true);
+
+    // 5. Obby vs combat mutual exclusivity
+    const obbyPlayer = await signup('RebalObby');
+    const obbyRes = await fetch(`${base}/api/me/session-result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: obbyPlayer.cookie },
+      body: JSON.stringify({ placeId: 'obby', deltaKos: 10, deltaWins: 2, roundsPlayed: 1, obbySec: 32.5 }),
+    });
+    assert.equal(obbyRes.status, 200);
+    const obbyData = (await obbyRes.json()) as any;
+    assert.equal(obbyData.earnedTix, 15);
+    assert.equal(obbyData.earnedBux, 8);
+    assert.equal(obbyData.user.stats.totalKos, 0, 'Obby must not credit combat KOs');
+    assert.equal(obbyData.user.stats.totalWins, 0, 'Obby must not credit combat wins');
+    assert.equal(obbyData.user.stats.obbyBestSec, 32.5);
+    assert.equal(obbyData.user.badges.obby_finisher, true);
+
+    const combatPlayer = await signup('RebalCombat');
+    const combatRes = await fetch(`${base}/api/me/session-result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: combatPlayer.cookie },
+      body: JSON.stringify({ placeId: 'crossroads', deltaKos: 2, deltaWins: 0, roundsPlayed: 1, obbySec: 20 }),
+    });
+    assert.equal(combatRes.status, 200);
+    const combatData = (await combatRes.json()) as any;
+    assert.equal(combatData.earnedTix, 8);
+    assert.equal(combatData.earnedBux, 2);
+    assert.equal(combatData.user.stats.obbyBestSec, null, 'Combat must not set obbyBestSec');
+    assert.equal(combatData.user.badges.obby_finisher, undefined, 'Combat must not unlock obby badge');
+
+    // 6. Persisted daily session caps (120 Tix, 50 R$) across multiple requests
+    await fetch(`${base}/api/me/session-result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: p1.cookie },
+      body: JSON.stringify({ placeId: 'crossroads', deltaKos: 12, deltaWins: 2, roundsPlayed: 2 }),
+    });
+    const capRes = await fetch(`${base}/api/me/session-result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: p1.cookie },
+      body: JSON.stringify({ placeId: 'crossroads', deltaKos: 12, deltaWins: 2, roundsPlayed: 2 }),
+    });
+    assert.equal(capRes.status, 200);
+    const capData = (await capRes.json()) as any;
+    assert.equal(capData.earnedTix, 11); // 120 - (31 + 78)
+    assert.equal(capData.earnedBux, 10); // 50 - (12 + 28)
+    assert.equal(capData.user.dailyEconomy.sessionTix, 120);
+    assert.equal(capData.user.dailyEconomy.sessionBux, 50);
+
+    // 7. /api/economy/exchange: 20:1 rate, rejects booleans, enforces 25 R$/day persisted cap
+    srv.repo.state.users[p1.user.id].tix = 1000;
+    const boolEx = await fetch(`${base}/api/economy/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: p1.cookie },
+      body: JSON.stringify({ direction: 'tix_to_bux', amount: true }),
+    });
+    assert.equal(boolEx.status, 400);
+
+    const ex20 = await fetch(`${base}/api/economy/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: p1.cookie },
+      body: JSON.stringify({ direction: 'tix_to_bux', amount: 20 }),
+    });
+    assert.equal(ex20.status, 200);
+    const ex20Data = (await ex20.json()) as any;
+    assert.equal(ex20Data.user.tix, 600);
+    assert.equal(ex20Data.user.dailyEconomy.exchangedBux, 20);
+
+    const exOver = await fetch(`${base}/api/economy/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: p1.cookie },
+      body: JSON.stringify({ direction: 'tix_to_bux', amount: 6 }),
+    });
+    assert.equal(exOver.status, 400);
+
+    const ex5 = await fetch(`${base}/api/economy/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: p1.cookie },
+      body: JSON.stringify({ direction: 'tix_to_bux', amount: 5 }),
+    });
+    assert.equal(ex5.status, 200);
+    const ex5Data = (await ex5.json()) as any;
+    assert.equal(ex5Data.user.dailyEconomy.exchangedBux, 25);
+
+    const exAfterCap = await fetch(`${base}/api/economy/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: p1.cookie },
+      body: JSON.stringify({ direction: 'tix_to_bux', amount: 1 }),
+    });
+    assert.equal(exAfterCap.status, 400);
+
+    // 8. Creator Place visit payouts (+2 R$ per 5 unique active visitors), 0-activity alt & self-visit ignored, republish preserves qualifiedVisits
+    const creator = await signup('RebalCreator');
+    const pubRes = await fetch(`${base}/api/places`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: creator.cookie },
+      body: JSON.stringify({
+        title: 'Creator Payout Place',
+        description: 'Testing visit payouts',
+        genre: 'Obby',
+        bricks: [{ x: 0, y: 0, z: 0, sx: 10, sy: 1, sz: 10, colorIdx: 1, mat: 0, flags: 1 }],
+      }),
+    });
+    assert.equal(pubRes.status, 201);
+    const placeId = ((await pubRes.json()) as any).place.id as string;
+    const creatorStartBux = srv.repo.state.users[creator.user.id].roadbux;
+
+    // Creator self-visit ignored
+    await fetch(`${base}/api/places/${placeId}/visit`, {
+      method: 'POST',
+      headers: { Cookie: creator.cookie },
+    });
+    assert.equal(srv.repo.state.places[placeId].qualifiedVisits || 0, 0);
+
+    // 0-activity alt ignored
+    const alt = await signup('RebalZeroAlt');
+    await fetch(`${base}/api/places/${placeId}/visit`, {
+      method: 'POST',
+      headers: { Cookie: alt.cookie },
+    });
+    assert.equal(srv.repo.state.places[placeId].qualifiedVisits || 0, 0);
+
+    // 5 unique active visitors -> creator earns +2 R$
+    for (let i = 1; i <= 5; i++) {
+      const vis = await signup(`RebalVis${i}`);
+      srv.repo.state.users[vis.user.id].stats.roundsPlayed = 1;
+      const vRes = await fetch(`${base}/api/places/${placeId}/visit`, {
+        method: 'POST',
+        headers: { Cookie: vis.cookie },
+      });
+      assert.equal(vRes.status, 200);
+    }
+    assert.equal(srv.repo.state.places[placeId].qualifiedVisits, 5);
+    const payoutNotif = srv.repo.state.notifications.find(
+      (n) => n.userId === creator.user.id && n.text.includes('Place Visit Payout:')
+    );
+    assert.ok(payoutNotif, 'expected creator visit payout notification');
+    assert.equal(payoutNotif!.linkHash, `#/game/${encodeURIComponent(placeId)}`);
+    assert.equal(srv.repo.state.users[creator.user.id].roadbux, creatorStartBux + 2);
+
+    // Republishing preserves qualifiedVisits
+    const repubRes = await fetch(`${base}/api/places`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: creator.cookie },
+      body: JSON.stringify({
+        id: placeId,
+        title: 'Creator Payout Place v2',
+        description: 'Republished',
+        genre: 'Obby',
+        bricks: [{ x: 0, y: 0, z: 0, sx: 12, sy: 1, sz: 12, colorIdx: 1, mat: 0, flags: 1 }],
+      }),
+    });
+    assert.equal(repubRes.status, 200);
+    assert.equal(srv.repo.state.places[placeId].qualifiedVisits, 5);
+
+    // 9. Public summary (/api/users/:username) never leaks dailyEconomy, passwordHash, or salt
+    const pubUserRes = await fetch(`${base}/api/users/${encodeURIComponent('RebalPlayer1')}`);
+    assert.equal(pubUserRes.status, 200);
+    const pubUserData = (await pubUserRes.json()) as any;
+    assert.equal(pubUserData.user.dailyEconomy, undefined);
+    assert.equal(pubUserData.user.passwordHash, undefined);
+    assert.equal(pubUserData.user.salt, undefined);
+    assert.equal(pubUserData.user.tix, undefined);
+    assert.equal(pubUserData.user.roadbux, undefined);
+  } finally {
+    srv.httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.httpServer.close(() => resolve()));
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+    try { fs.unlinkSync(tmpDs); } catch { /* ignore */ }
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevDs === undefined) delete process.env.ROADBLOCKS_DATASTORE_PATH; else process.env.ROADBLOCKS_DATASTORE_PATH = prevDs;
   }
 });

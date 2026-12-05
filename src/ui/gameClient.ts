@@ -1015,17 +1015,19 @@ export class InPageGameClient implements HudBridge {
 
   private finalizeSession(): SessionSummary {
     const placeId = this.currentPlaceId;
-    const rounds = Math.max(1, this.sessionRounds);
+    const rounds = Math.max(0, this.sessionRounds);
     if (platformApi.isOnlineMode()) {
       if (platformApi.isOnline() && platformApi.currentUser) {
         platformApi
           .recordSessionResult(placeId, this.sessionKos, this.sessionWins, rounds, this.sessionChat, this.sessionObbyBest)
           .then((res) => {
-            if (res.earnedTix > 0 || res.earnedBux > 0 || res.newBadges.length > 0) {
+            const totalTix = res.earnedTix + (res.streakBonus?.awarded ? res.streakBonus.bonusTix : 0);
+            const totalBux = res.earnedBux + (res.streakBonus?.awarded ? res.streakBonus.bonusBux : 0);
+            if (totalTix > 0 || totalBux > 0 || res.newBadges.length > 0) {
               this.onAsyncSessionReward?.({
                 placeId,
-                earnedTix: res.earnedTix,
-                earnedBux: res.earnedBux,
+                earnedTix: totalTix,
+                earnedBux: totalBux,
                 newBadges: res.newBadges,
               });
             }
@@ -1046,10 +1048,12 @@ export class InPageGameClient implements HudBridge {
       this.sessionChat,
       this.sessionObbyBest
     );
+    const totalTix = res.earnedTix + (res.streakBonus?.awarded ? res.streakBonus.bonusTix : 0);
+    const totalBux = res.earnedBux + (res.streakBonus?.awarded ? res.streakBonus.bonusBux : 0);
     return {
       placeId,
-      earnedTix: res.earnedTix,
-      earnedBux: res.earnedBux,
+      earnedTix: totalTix,
+      earnedBux: totalBux,
       newBadges: res.newBadges,
     };
   }

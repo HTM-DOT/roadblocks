@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { applySessionRewards } from './economy';
+import { todayUtcStr, yesterdayUtcStr } from '../src/platform/quests';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -411,4 +413,172 @@ test('ServerGameRoom rate-limits PKT_PING (~5/s) and PKT_AVATAR (~2/s)', async (
   } finally {
     await gr.dispose();
   }
+});
+
+test('Economy rebalance: new users start with 20 Tix / 15 R$, loginStreak 0, and claimDailyStipend awards 0 passive Tix', async () => {
+  const pool = new FakePgPool();
+  const repo = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', pool));
+  const user = repo.createUser('RebalNewbie', 'secret123');
+
+  assert.equal(user.tix, 20);
+  assert.equal(user.roadbux, 15);
+  assert.equal(user.loginStreak, 0);
+  assert.equal(user.lastActivePlayDate, '');
+  assert.equal(user.dailyEconomy?.activeStreakClaimed, false);
+
+  // Welcome notification mentions active play / daily quests, not passive +15 Daily Tix
+  const welcome = repo.state.notifications.find((n) => n.userId === user.id);
+  assert.ok(welcome && /Daily Quests/i.test(welcome.text));
+  assert.ok(welcome && !/\+15 Daily Tix/i.test(welcome.text));
+
+  // Simulate next-day login: claimDailyStipend must NOT award passive Tix and must keep loginStreak = 0
+  user.lastLoginDate = '2020-01-01';
+  const awarded = repo.claimDailyStipend(user);
+  assert.equal(awarded, false);
+  assert.equal(user.tix, 20);
+  assert.equal(user.loginStreak, 0);
+});
+
+test('Economy rebalance: legacy snapshots missing dailyEconomy, placeDailyVisitors, qualifiedVisits load and round-trip in LocalFileBackend and PostgresBackend', async () => {
+  const tmpFile = path.join(os.tmpdir(), `roadblocks-econ-legacy-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
+  try {
+    // Write a legacy snapshot with missing placeDailyVisitors and corrupt array test
+    const legacyPlace = makePlace('comm-leg-econ', 'u-leg', 'Legacy Econ Place');
+    fs.writeFileSync(tmpFile, JSON.stringify({
+      users: {},
+      sessions: {},
+      places: { [legacyPlace.id]: legacyPlace },
+      placeDailyVisitors: ['corrupt-array'],
+    }));
+    const repo1 = await RoadblocksRepository.initWithBackend(new LocalFileBackend(tmpFile));
+    assert.deepEqual(repo1.state.placeDailyVisitors, {});
+    assert.equal(Array.isArray(repo1.state.placeDailyVisitors), false);
+    assert.equal(repo1.state.places[legacyPlace.id]?.qualifiedVisits, undefined);
+
+    // Mutate and persist dailyEconomy, placeDailyVisitors, qualifiedVisits
+    const u = repo1.createUser('LocalLegacyU', 'secret123');
+    u.dailyEconomy = {
+      day: '2026-12-05',
+      sessionTix: 40,
+      sessionBux: 16,
+      exchangedBux: 5,
+      creatorVisitBux: 2,
+      scriptTix: 3,
+      activeStreakClaimed: true,
+    };
+    repo1.state.places[legacyPlace.id].qualifiedVisits = 5;
+    repo1.markPlaceDirty(legacyPlace.id);
+    repo1.state.placeDailyVisitors![legacyPlace.id] = { day: '2026-12-05', userIds: [u.id] };
+    await repo1.flushNow();
+
+    const repo2 = await RoadblocksRepository.initWithBackend(new LocalFileBackend(tmpFile));
+    assert.equal(repo2.state.users[u.id]?.dailyEconomy?.sessionTix, 40);
+    assert.equal(repo2.state.users[u.id]?.dailyEconomy?.exchangedBux, 5);
+    assert.equal(repo2.state.places[legacyPlace.id]?.qualifiedVisits, 5);
+    assert.deepEqual(repo2.state.placeDailyVisitors?.[legacyPlace.id], { day: '2026-12-05', userIds: [u.id] });
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch { /* ignore */ }
+  }
+
+  // PostgresBackend legacy normalization + reloadFromBackend + round-trip
+  const pool = new FakePgPool();
+  const pgPlace = makePlace('comm-pg-econ', 'u-pg', 'PG Econ Place');
+  pool.stateRow = { users: {}, sessions: {}, places: { [pgPlace.id]: pgPlace } };
+  const pgRepo1 = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', pool));
+  assert.deepEqual(pgRepo1.state.placeDailyVisitors, {});
+
+  // Corrupt array on reloadFromBackend normalizes to {}
+  pool.stateRow = { ...pool.stateRow, placeDailyVisitors: ['bad'] };
+  await pgRepo1.reloadFromBackend();
+  assert.deepEqual(pgRepo1.state.placeDailyVisitors, {});
+  assert.equal(Array.isArray(pgRepo1.state.placeDailyVisitors), false);
+
+  const pgUser = pgRepo1.createUser('PgLegacyU', 'secret123');
+  pgUser.dailyEconomy = {
+    day: '2026-12-05',
+    sessionTix: 60,
+    sessionBux: 24,
+    exchangedBux: 10,
+    creatorVisitBux: 4,
+    scriptTix: 6,
+    activeStreakClaimed: true,
+  };
+  pgRepo1.state.places[pgPlace.id].qualifiedVisits = 10;
+  pgRepo1.markPlaceDirty(pgPlace.id);
+  pgRepo1.state.placeDailyVisitors![pgPlace.id] = { day: '2026-12-05', userIds: [pgUser.id] };
+  await pgRepo1.flushNow();
+
+  const pgRepo2 = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', pool));
+  assert.equal(pgRepo2.state.users[pgUser.id]?.dailyEconomy?.sessionBux, 24);
+  assert.equal(pgRepo2.state.places[pgPlace.id]?.qualifiedVisits, 10);
+  assert.deepEqual(pgRepo2.state.placeDailyVisitors?.[pgPlace.id], { day: '2026-12-05', userIds: [pgUser.id] });
+});
+
+test('deletePlace removes placeDailyVisitors entry for the deleted place', async () => {
+  const pool = new FakePgPool();
+  const repo = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', pool));
+  const creator = repo.createUser('VisDelCreator', 'secret123');
+  const p1 = makePlace('comm-vis-del', creator.id, 'Delete Me');
+  const p2 = makePlace('comm-vis-keep', creator.id, 'Keep Me');
+  repo.upsertPlace(p1);
+  repo.upsertPlace(p2);
+
+  repo.state.placeDailyVisitors = {
+    [p1.id]: { day: '2026-12-05', userIds: ['u-a', 'u-b'] },
+    [p2.id]: { day: '2026-12-05', userIds: ['u-c'] },
+  };
+
+  assert.equal(repo.deletePlace(p1.id, creator.id), true);
+  assert.equal(repo.state.placeDailyVisitors[p1.id], undefined);
+  assert.deepEqual(repo.state.placeDailyVisitors[p2.id], { day: '2026-12-05', userIds: ['u-c'] });
+});
+
+test('claimDailyStipend migrates pre-deploy Online users without locking out Active Play Streak', async () => {
+  const pool = new FakePgPool();
+  const repo = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', pool));
+  const now = Date.now();
+  const today = todayUtcStr(now);
+  const yesterday = yesterdayUtcStr(now);
+
+  // Case A: Legacy user logged in yesterday (pre-deploy) -> logs in today -> plays first match today -> advances streak
+  const userA = repo.createUser('LegacyYest', 'secret123');
+  delete (userA as any).lastActivePlayDate;
+  delete (userA as any).dailyEconomy;
+  userA.lastLoginDate = yesterday;
+  userA.loginStreak = 3;
+
+  assert.equal(repo.claimDailyStipend(userA), false);
+  assert.equal(userA.lastLoginDate, today);
+  assert.equal(userA.lastActivePlayDate, yesterday);
+
+  const resA = applySessionRewards(userA, { placeId: 'crossroads', kos: 2, wins: 0 }, now);
+  assert.equal(resA.ok, true);
+  if (!resA.ok) throw new Error('expected ok');
+  assert.equal(resA.streakBonus?.awarded, true);
+  assert.equal(resA.streakBonus?.streak, 4);
+  assert.equal(userA.lastActivePlayDate, today);
+  assert.equal(userA.loginStreak, 4);
+
+  // Case B: Legacy user already logged in today pre-deploy -> no double-dip today, but unlocks tomorrow
+  const userB = repo.createUser('LegacyToday', 'secret123');
+  delete (userB as any).lastActivePlayDate;
+  delete (userB as any).dailyEconomy;
+  userB.lastLoginDate = today;
+  userB.loginStreak = 2;
+
+  assert.equal(repo.claimDailyStipend(userB), false);
+  assert.equal(userB.lastActivePlayDate, today);
+  assert.equal(userB.dailyEconomy?.activeStreakClaimed, true);
+
+  const resB0 = applySessionRewards(userB, { placeId: 'crossroads', kos: 2, wins: 0 }, now);
+  assert.equal(resB0.ok, true);
+  if (!resB0.ok) throw new Error('expected ok');
+  assert.equal(resB0.streakBonus?.awarded ?? false, false);
+
+  const tomorrowMs = now + 86_400_000;
+  const resB1 = applySessionRewards(userB, { placeId: 'crossroads', kos: 2, wins: 0 }, tomorrowMs);
+  assert.equal(resB1.ok, true);
+  if (!resB1.ok) throw new Error('expected ok');
+  assert.equal(resB1.streakBonus?.awarded, true);
+  assert.equal(resB1.streakBonus?.streak, 3);
 });

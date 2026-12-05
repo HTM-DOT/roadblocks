@@ -5,6 +5,7 @@ import { platformApi } from '../platform/api';
 import {
   DAILY_QUEST_DEFS,
   TIX_PER_ROADBUX,
+  MAX_DAILY_EXCHANGE_BUX,
   MAX_SAVED_OUTFITS,
   type DailyQuestState,
 } from '../platform/quests';
@@ -108,7 +109,7 @@ export function wireDailyQuestsCard(
 }
 
 /**
- * Classic Roadblocks Trade Currency Modal (Tix <-> Roadbux, 10 Tix = 1 R$).
+ * Classic Roadblocks Trade Currency Modal (Tix -> Roadbux, 20 Tix = 1 R$, capped at 25 R$/day).
  */
 export function openTradeCurrencyModal(
   modalHost: HTMLElement,
@@ -136,6 +137,8 @@ export function openTradeCurrencyModal(
   const render = () => {
     const tix = platformApi.getActiveTix();
     const bux = platformApi.getActiveRoadbux();
+    const remaining = platformApi.getRemainingDailyExchangeBux();
+    const limitReached = remaining <= 0;
     modalHost.innerHTML = `
       <div class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4" id="tc-backdrop" role="dialog" aria-modal="true" aria-label="Trade Currency">
         <div class="w-full max-w-md rbx-panel overflow-hidden text-[#16202c]">
@@ -154,18 +157,19 @@ export function openTradeCurrencyModal(
                 <div class="text-lg font-black text-[#15803d] tabular-nums">R$ ${bux.toLocaleString()}</div>
               </div>
             </div>
-            <div class="bg-[#eff6ff] border border-[#93c5fd] rounded px-3 py-2 text-[11px] text-[#1e3a8a] font-bold text-center">
-              Classic Fixed Rate: ${TIX_PER_ROADBUX} Tix &rarr; 1 R$ (zero fees)
+            <div class="bg-[#eff6ff] border border-[#93c5fd] rounded px-3 py-2 text-[11px] text-[#1e3a8a] font-bold text-center space-y-0.5">
+              <div>Fixed Rate: ${TIX_PER_ROADBUX} Tix &rarr; 1 R$ (zero fees)</div>
+              <div class="text-[#354354] font-semibold">Daily Limit: ${remaining} / ${MAX_DAILY_EXCHANGE_BUX} R$ left today</div>
             </div>
             <form id="tc-form" class="space-y-2.5">
               <div>
                 <label class="block font-bold mb-1">Roadbux to Receive (1 R$ = ${TIX_PER_ROADBUX} Tix)</label>
-                <input id="tc-amt" type="number" min="1" max="10000" step="1" value="1"
+                <input id="tc-amt" type="number" min="1" max="${Math.max(1, remaining)}" step="1" value="1" ${limitReached ? 'disabled' : ''}
                   class="w-full rb-input px-2.5 py-1.5 text-xs font-mono font-bold tabular-nums" />
               </div>
               <div id="tc-preview" class="text-[11px] font-bold text-[#354354]"></div>
               <div id="tc-err" class="text-xs font-bold text-[#dc2626] hidden"></div>
-              <button type="submit" class="rbx-btn-play w-full py-2 rounded text-xs font-extrabold">Convert Tix to Roadbux</button>
+              <button type="submit" ${limitReached ? 'disabled' : ''} class="rbx-btn-play w-full py-2 rounded text-xs font-extrabold ${limitReached ? 'opacity-50 cursor-not-allowed' : ''}">Convert Tix to Roadbux</button>
             </form>
           </div>
         </div>
@@ -186,6 +190,10 @@ export function openTradeCurrencyModal(
     const errEl = modalHost.querySelector('#tc-err') as HTMLElement;
 
     const updatePreview = () => {
+      if (limitReached) {
+        prevEl.textContent = `Daily exchange limit reached (${MAX_DAILY_EXCHANGE_BUX} R$/day). Try again tomorrow.`;
+        return;
+      }
       const u = Math.max(1, Math.floor(Number(amtEl.value) || 0));
       prevEl.textContent = `Spend ${u * TIX_PER_ROADBUX} Tix -> Receive ${u} R$`;
     };
@@ -198,7 +206,7 @@ export function openTradeCurrencyModal(
       const u = Math.floor(Number(amtEl.value) || 0);
       try {
         const res = await platformApi.exchangeCurrency('tix_to_bux', u);
-        onToast(`Converted ${res.spentLabel} into ${res.gainedLabel}!`);
+        onToast(`Converted ${res.spentLabel} into ${res.gainedLabel}.`);
         onCompleted();
         render();
       } catch (err) {

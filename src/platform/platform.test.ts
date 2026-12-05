@@ -3,14 +3,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  STARTER_TIX,
+  STARTER_ROADBUX,
   TIX_PER_ROADBUX,
+  MAX_DAILY_EXCHANGE_BUX,
+  SESSION_DAILY_TIX_CAP,
+  SESSION_DAILY_BUX_CAP,
   MAX_SAVED_OUTFITS,
   DAILY_QUEST_DEFS,
   createDailyQuestState,
   ensureDailyQuestState,
   advanceDailyQuests,
-  computeDailyLoginBonus,
+  computeActivePlayStreakBonus,
   computeCurrencyExchange,
+  todayUtcStr,
+  yesterdayUtcStr,
 } from './quests';
 
 test('Platform Economy: Trade Currency converts Tix -> Roadbux and rejects bux_to_tix or invalid amounts', () => {
@@ -34,32 +41,41 @@ test('Platform Economy: Trade Currency converts Tix -> Roadbux and rejects bux_t
   assert.equal(computeCurrencyExchange(500_000, 50_000, 'tix_to_bux', 10_001).ok, false);
 });
 
-test('Platform Retention: Daily Login Streak increments consecutively, caps at 45 Tix, and resets after missed day', () => {
+test('Platform Retention: Active Play Streak scales Days 1-6, awards Day-7 milestone, and resets after missed day', () => {
   const day1 = Date.UTC(2026, 10, 10, 12, 0, 0);
   const day2 = Date.UTC(2026, 10, 11, 12, 0, 0);
   const day4 = Date.UTC(2026, 10, 13, 12, 0, 0);
 
   // Same day -> not awarded again
-  const same = computeDailyLoginBonus('2026-11-10', 3, day1);
+  const same = computeActivePlayStreakBonus('2026-11-10', 3, day1);
   assert.equal(same.awarded, false);
   assert.equal(same.nextStreak, 3);
+  assert.equal(same.bonusTix, 0);
+  assert.equal(same.bonusBux, 0);
 
-  // Consecutive day -> streak increments & bonus scales (+5/day)
-  const consec = computeDailyLoginBonus('2026-11-10', 3, day2);
+  // Consecutive day (Day 4) -> streak increments & bonus scales (+2 Tix/day, +2 R$)
+  const consec = computeActivePlayStreakBonus('2026-11-10', 3, day2);
   assert.equal(consec.awarded, true);
   assert.equal(consec.nextStreak, 4);
-  assert.equal(consec.bonusTix, 15 + 3 * 5);
+  assert.equal(consec.bonusTix, 11);
+  assert.equal(consec.bonusBux, 2);
+  assert.equal(consec.isMilestone, false);
 
-  // High streak caps bonus at 45 Tix/day
-  const high = computeDailyLoginBonus('2026-11-10', 12, day2);
-  assert.equal(high.nextStreak, 13);
-  assert.equal(high.bonusTix, 45);
+  // Day 7 milestone -> 15 Tix + 10 R$
+  const milestone = computeActivePlayStreakBonus('2026-11-10', 6, day2);
+  assert.equal(milestone.awarded, true);
+  assert.equal(milestone.nextStreak, 7);
+  assert.equal(milestone.bonusTix, 15);
+  assert.equal(milestone.bonusBux, 10);
+  assert.equal(milestone.isMilestone, true);
 
-  // Skipped day -> streak resets to 1 (15 Tix)
-  const missed = computeDailyLoginBonus('2026-11-10', 5, day4);
+  // Skipped day -> streak resets to 1 (5 Tix, 2 R$)
+  const missed = computeActivePlayStreakBonus('2026-11-10', 5, day4);
   assert.equal(missed.awarded, true);
   assert.equal(missed.nextStreak, 1);
-  assert.equal(missed.bonusTix, 15);
+  assert.equal(missed.bonusTix, 5);
+  assert.equal(missed.bonusBux, 2);
+  assert.equal(missed.isMilestone, false);
 });
 
 test('Platform Quests: Daily quests advance, cap at targets, and reset cleanly on new UTC date', () => {
@@ -94,14 +110,17 @@ test('Platform Offline Store: Trade Currency, Daily Quests claim idempotency, an
   const { store } = await import('./store');
 
   const p0 = store.get();
+  assert.equal(p0.tix, STARTER_TIX);
+  assert.equal(p0.roadbux, STARTER_ROADBUX);
   const startTix = p0.tix;
   const startBux = p0.roadbux;
 
-  // Exchange 2 R$ worth of Tix -> +2 R$, -20 Tix
-  const ex = store.exchangeCurrency('tix_to_bux', 2);
+  // Exchange 1 R$ worth of Tix -> +1 R$, -20 Tix (20:1 rate)
+  const ex = store.exchangeCurrency('tix_to_bux', 1);
   assert.equal(ex.ok, true);
-  assert.equal(store.get().tix, startTix - 20);
-  assert.equal(store.get().roadbux, startBux + 2);
+  assert.equal(store.get().tix, startTix - TIX_PER_ROADBUX);
+  assert.equal(store.get().roadbux, startBux + 1);
+  assert.equal(store.getRemainingDailyExchangeBux(), MAX_DAILY_EXCHANGE_BUX - 1);
 
   // Record session to complete win_match quest, then claim once (second claim must fail)
   store.recordSessionResult('disaster', 3, 1, 2, false);
@@ -453,4 +472,211 @@ test('PlatformClient Track 1 parity: offline resetPlaceWorld, votePlace, favorit
     globalThis.fetch = origFetch;
     unsub();
   }
+});
+
+test('Offline Sandbox Parity: starter balance, zero passive daily bonus, idle sessions, obby bounds & mutual exclusivity, streaks, caps, corruption sanitization, and PlatformClient remaining exchange', async () => {
+  const mem = new Map<string, string>();
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, String(v)); },
+    removeItem: (k: string) => { mem.delete(k); },
+  };
+  (globalThis as any).window = {
+    location: { origin: 'http://localhost:3000', protocol: 'http:', host: 'localhost:3000', hostname: 'localhost', search: '' },
+  };
+  const { OfflineSandboxStore, store } = await import('./store');
+  const { PlatformClient } = await import('./api');
+
+  // 1. Fresh offline profile starts at 20 Tix, 15 R$, loginStreak 0, lastActivePlayDate ''
+  const s1 = new OfflineSandboxStore();
+  assert.equal(s1.get().tix, 20);
+  assert.equal(s1.get().roadbux, 15);
+  assert.equal(s1.get().loginStreak, 0);
+  assert.equal(s1.get().lastActivePlayDate, '');
+  assert.equal(s1.getRemainingDailyExchangeBux(), MAX_DAILY_EXCHANGE_BUX);
+
+  // 2. claimOfflineDailyBonus awards 0 passive Tix
+  const passive = s1.claimOfflineDailyBonus();
+  assert.equal(passive.awarded, false);
+  assert.equal(passive.bonusTix, 0);
+  assert.equal(passive.streak, 0);
+  assert.equal(s1.get().tix, 20);
+
+  // 3. Idle session (rounds: 2, kos: 0, wins: 0) yields 0 Tix, 0 R$, no streak bonus
+  const idleRes = s1.recordSessionResult('crossroads', 0, 0, 2, false);
+  assert.equal(idleRes.earnedTix, 0);
+  assert.equal(idleRes.earnedBux, 0);
+  assert.equal(idleRes.streakBonus, undefined);
+  assert.equal(s1.get().tix, 20);
+  assert.equal(s1.get().roadbux, 15);
+  assert.equal(s1.get().dailyEconomy?.activeStreakClaimed, false);
+
+  // 4. Obby bounds (<8s and >3600s rejected) & combat mutual exclusivity
+  const fastObby = s1.recordSessionResult('obby', 5, 1, 1, false, 7.9);
+  assert.equal(fastObby.earnedTix, 0);
+  assert.equal(fastObby.earnedBux, 0);
+  assert.equal(fastObby.streakBonus, undefined);
+  assert.equal(s1.get().badges['obby_finisher'], undefined);
+
+  const slowObby = s1.recordSessionResult('obby', 5, 1, 1, false, 3601);
+  assert.equal(slowObby.earnedTix, 0);
+  assert.equal(slowObby.earnedBux, 0);
+  assert.equal(slowObby.streakBonus, undefined);
+
+  // Non-obby ignores obbySec
+  const nonObby = s1.recordSessionResult('crossroads', 0, 0, 1, false, 30);
+  assert.equal(nonObby.earnedTix, 0);
+  assert.equal(nonObby.earnedBux, 0);
+
+  // Valid obby (30s) with combat kos/wins -> ignores combat kos/wins, awards Obby (15T/8R$) + Day-1 streak (5T/2R$)
+  const validObby = s1.recordSessionResult('obby', 6, 2, 1, false, 30);
+  assert.equal(validObby.earnedTix, 15);
+  assert.equal(validObby.earnedBux, 8);
+  assert.equal(validObby.streakBonus?.awarded, true);
+  assert.equal(validObby.streakBonus?.nextStreak, 1);
+  assert.equal(validObby.streakBonus?.bonusTix, 5);
+  assert.equal(validObby.streakBonus?.bonusBux, 2);
+  assert.equal(s1.get().stats.totalKos, 0);
+  assert.equal(s1.get().stats.totalWins, 0);
+  assert.equal(s1.get().dailyEconomy?.activeStreakClaimed, true);
+
+  // Second active session same UTC day does NOT double-award streak
+  const secondToday = s1.recordSessionResult('crossroads', 4, 1, 2, false);
+  assert.equal(secondToday.earnedTix, 4 * 4 + 15);
+  assert.equal(secondToday.earnedBux, Math.floor(4 / 2) * 2 + 8);
+  assert.equal(secondToday.streakBonus, undefined);
+
+  // 5. Persisted daily session caps (120 Tix, 50 R$) across multiple sessions
+  for (let i = 0; i < 6; i++) {
+    s1.recordSessionResult('crossroads', 12, 2, 2, false);
+  }
+  assert.equal(s1.get().dailyEconomy?.sessionTix, SESSION_DAILY_TIX_CAP);
+  assert.equal(s1.get().dailyEconomy?.sessionBux, SESSION_DAILY_BUX_CAP);
+  const capped = s1.recordSessionResult('crossroads', 12, 2, 2, false);
+  assert.equal(capped.earnedTix, 0);
+  assert.equal(capped.earnedBux, 0);
+
+  // 6. Day-7 active streak milestone (15 Tix, 10 R$)
+  mem.clear();
+  const yesterday = yesterdayUtcStr();
+  mem.set(
+    'roadblocks_offline_profile_v1',
+    JSON.stringify({
+      tix: 20,
+      roadbux: 15,
+      lastLoginDate: yesterday,
+      lastActivePlayDate: yesterday,
+      loginStreak: 6,
+      dailyEconomy: { day: yesterday, sessionTix: 50, sessionBux: 20, exchangedBux: 10, creatorVisitBux: 0, scriptTix: 0, activeStreakClaimed: true },
+    })
+  );
+  const sDay7 = new OfflineSandboxStore();
+  const day7Res = sDay7.recordSessionResult('crossroads', 2, 0, 1, false);
+  assert.equal(day7Res.streakBonus?.awarded, true);
+  assert.equal(day7Res.streakBonus?.nextStreak, 7);
+  assert.equal(day7Res.streakBonus?.bonusTix, 15);
+  assert.equal(day7Res.streakBonus?.bonusBux, 10);
+  assert.equal(day7Res.streakBonus?.isMilestone, true);
+
+  // 7. Persisted daily exchange cap (25 R$/day)
+  sDay7.get().tix = 2000;
+  const ex1 = sDay7.exchangeCurrency('tix_to_bux', 20);
+  assert.equal(ex1.ok, true);
+  assert.equal(sDay7.getRemainingDailyExchangeBux(), 5);
+  const exOver = sDay7.exchangeCurrency('tix_to_bux', 6);
+  assert.equal(exOver.ok, false);
+  const exRest = sDay7.exchangeCurrency('tix_to_bux', 5);
+  assert.equal(exRest.ok, true);
+  assert.equal(sDay7.getRemainingDailyExchangeBux(), 0);
+  assert.equal(sDay7.exchangeCurrency('tix_to_bux', 1).ok, false);
+
+  // 8. localStorage corruption sanitization & legacy pre-deploy no-double-dip migration
+  const today = todayUtcStr();
+  mem.set(
+    'roadblocks_offline_profile_v1',
+    JSON.stringify({
+      tix: 100,
+      roadbux: 10,
+      lastLoginDate: today,
+      loginStreak: 3,
+      dailyEconomy: {
+        day: today,
+        sessionTix: 'not-a-number',
+        sessionBux: -99,
+        exchangedBux: null,
+        creatorVisitBux: Number.NaN,
+        scriptTix: -5,
+        activeStreakClaimed: false,
+      },
+    })
+  );
+  const sCorrupt = new OfflineSandboxStore();
+  assert.equal(sCorrupt.get().dailyEconomy?.sessionTix, 0);
+  assert.equal(sCorrupt.get().dailyEconomy?.sessionBux, 0);
+  assert.equal(sCorrupt.get().dailyEconomy?.exchangedBux, 0);
+  assert.equal(sCorrupt.get().dailyEconomy?.scriptTix, 0);
+
+  // Legacy pre-deploy profile (no dailyEconomy, no lastActivePlayDate, lastLoginDate === today)
+  mem.set(
+    'roadblocks_offline_profile_v1',
+    JSON.stringify({
+      tix: 65,
+      roadbux: 15,
+      lastLoginDate: today,
+      loginStreak: 4,
+    })
+  );
+  const sLegacy = new OfflineSandboxStore();
+  assert.equal(sLegacy.get().dailyEconomy?.activeStreakClaimed, true);
+  const legacySession = sLegacy.recordSessionResult('crossroads', 2, 0, 1, false);
+  assert.equal(legacySession.streakBonus, undefined);
+  assert.equal(sLegacy.get().loginStreak, 4);
+
+  // 9. PlatformClient.getRemainingDailyExchangeBux() in Offline & Online modes
+  const client = new PlatformClient();
+  client.appMode = 'offline';
+  client.mode = 'offline';
+  assert.equal(client.getRemainingDailyExchangeBux(), store.getRemainingDailyExchangeBux());
+
+  client.appMode = 'online';
+  client.mode = 'online';
+  client.currentUser = null;
+  assert.equal(client.getRemainingDailyExchangeBux(), 0);
+  client.currentUser = {
+    id: 'u1',
+    username: 'Tester',
+    createdAt: 1,
+    tix: 500,
+    roadbux: 20,
+    bio: '',
+    statusBlurb: '',
+    avatar: store.get().avatar,
+    customTShirtId: null,
+    customTShirtPixels: null,
+    ownedHats: [],
+    ownedFaces: [],
+    ownedTShirts: [],
+    ownedCustomTShirts: [],
+    badges: {},
+    favorites: [],
+    votes: {},
+    dailyEconomy: {
+      day: today,
+      sessionTix: 0,
+      sessionBux: 0,
+      exchangedBux: 9,
+      creatorVisitBux: 0,
+      scriptTix: 0,
+      activeStreakClaimed: false,
+    },
+    stats: { totalWins: 0, totalKos: 0, roundsPlayed: 0, obbyBestSec: null, visitsByPlace: {}, recentlyPlayed: [] },
+  };
+  assert.equal(client.getRemainingDailyExchangeBux(), MAX_DAILY_EXCHANGE_BUX - 9);
+
+  // Brand-new Online and Offline accounts with loginStreak === 0 report 0 (not 1)
+  client.currentUser.loginStreak = 0;
+  assert.equal(client.getActiveLoginStreak(), 0);
+  client.appMode = 'offline';
+  store.get().loginStreak = 0;
+  assert.equal(client.getActiveLoginStreak(), 0);
 });

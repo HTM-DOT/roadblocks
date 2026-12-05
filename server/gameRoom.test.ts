@@ -29,7 +29,7 @@ import {
   PKT_WELCOME,
   PKT_CUSTOM_TSHIRT,
 } from '../src/engine/netcode';
-import { WorldState, stepWorld, stepSinglePlayer, BF_SOLID, BF_DYNAMIC, BF_SEAT, BTN_JUMP } from '../src/engine/physics';
+import { WorldState, stepWorld, stepSinglePlayer, BF_SOLID, BF_DYNAMIC, BF_SEAT, BTN_JUMP, BTN_SHIFTLOCK } from '../src/engine/physics';
 import { loadCustomPlace, loadMap } from '../src/engine/maps';
 import { getOfficialPlaceRecord } from '../src/platform/officialPlaces';
 import { BlockScriptRuntime } from '../src/engine/scriptRuntime';
@@ -162,12 +162,17 @@ test('ServerGameRoom: anti-exploit input clamping, rate limiting, secret server 
   assert.ok(unicastLog.some((m) => m.data[0] === PKT_PONG), 'ServerGameRoom must reply with PKT_PONG');
 
   // 3. Client fires RemoteEvent -> secret server script moves gate, awards Tix on server, and fires client event back!
+  // Satisfy >= 20s anti-AFK room-presence guard (player already sent active input above)
+  const roomPlayers = (room as unknown as { players: Map<string, { joinedAtMs: number }> }).players;
+  const p1State = roomPlayers.get('c1')!;
+  p1State.joinedAtMs = Date.now() - 25_000;
   unicastLog.length = 0;
   room.handleClientBinary('c1', encodeRemoteEventPacket(0, 'open_gate', 'please'));
   room.stepServerTick();
+  await repo.withEconomyLock(() => {});
 
   assert.equal(room.world.bPosY[0], 10, 'Secret server script must move gate brick authoritatively');
-  assert.equal(user.tix, startTix + 5, 'Server script p_award_tix must credit authenticated user on server');
+  assert.equal(user.tix, startTix + 3, 'Server script p_award_tix must credit authenticated user on server (clamped to 3 Tix/call)');
   assert.ok(
     unicastLog.some((m) => m.cid === 'c1' && m.data[0] === PKT_REMOTE_EVENT),
     'Server script net_fire_client must send PKT_REMOTE_EVENT back to player'
@@ -1345,3 +1350,126 @@ test('Wave 2 #24: lastRxBinSeq eviction cap, coalesced rooms/presence broadcasts
   }
 });
 
+
+test('Economy rebalance: ServerGameRoom onAwardTix anti-AFK guards, ShiftLock/held-key non-refresh, isOfficial guard, 3/call, 15/hr & 30/day caps', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-gameroom-afk-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  userHourlyScriptTix.clear();
+  const repo = await RoadblocksRepository.init();
+  try {
+    const user = repo.createUser('AfkTester', 'secret1234', 0);
+    const official = repo.findUserByUsername('Roadblocks')!;
+    const place = makeSamplePlace();
+    place.id = 'comm-afk-test';
+    place.scripts = [
+      {
+        id: 'sc-award',
+        name: 'AwardScript',
+        enabled: true,
+        runContext: 'server',
+        stacks: [
+          [
+            { id: 'h1', op: 'ev_server_event', fields: { name: 'grant_tix' } },
+            { id: 't1', op: 'p_award_tix', fields: { amt: 10 } },
+          ],
+        ],
+      },
+    ];
+    repo.upsertPlace(place);
+
+    const room = new ServerGameRoom(
+      'wsrv-afk',
+      place.id,
+      repo,
+      { sendBinaryToClient: () => {}, broadcastBinaryToRoom: () => {} },
+      false
+    );
+
+    const playersMap = (room as unknown as {
+      players: Map<string, { joinedAtMs: number; lastActiveInputMs: number; lastInputSig: string }>;
+    }).players;
+
+    async function triggerGrant(cid: string, slot: number) {
+      (room as unknown as { scriptRuntime: { tixAwardedThisRound: number } }).scriptRuntime.tixAwardedThisRound = 0;
+      room.handleClientBinary(cid, encodeRemoteEventPacket(slot, 'grant_tix', ''));
+      room.stepServerTick();
+      await repo.withEconomyLock(() => {});
+    }
+
+    room.addPlayer('c-user', 0, user.id, user.username, defaultAvatar());
+    room.addPlayer('c-off', 1, official.id, official.username, defaultAvatar());
+    const pUser = playersMap.get('c-user')!;
+    const pOff = playersMap.get('c-off')!;
+
+    let seq = 1;
+    const startTix = user.tix;
+
+    // 1. < 20s join guard blocks payout even with fresh input
+    room.handleClientBinary('c-user', encodeInputPacket(seq++, 1, 0, 0, 0, 0, 0));
+    await triggerGrant('c-user', 0);
+    assert.equal(user.tix, startTix, '< 20s in room must block onAwardTix');
+
+    // 2. > 15s idle guard blocks payout even after >= 20s in room
+    pUser.joinedAtMs = Date.now() - 30_000;
+    pUser.lastActiveInputMs = Date.now() - 20_000;
+    await triggerGrant('c-user', 0);
+    assert.equal(user.tix, startTix, '> 15s idle must block onAwardTix');
+
+    // 3. Held-key repeat (identical input) does NOT refresh lastActiveInputMs
+    room.handleClientBinary('c-user', encodeInputPacket(seq++, 1, 0, 0, 0, 0, 0));
+    await triggerGrant('c-user', 0);
+    assert.equal(user.tix, startTix, 'Identical held-key input must not refresh lastActiveInputMs');
+
+    // 4. ShiftLock-only toggle does NOT refresh lastActiveInputMs
+    room.handleClientBinary('c-user', encodeInputPacket(seq++, 1, 0, 0, 0, BTN_SHIFTLOCK, 0));
+    await triggerGrant('c-user', 0);
+    assert.equal(user.tix, startTix, 'ShiftLock toggle must not refresh lastActiveInputMs');
+
+    // 5. Real input change (movement or non-ShiftLock button) refreshes lastActiveInputMs and awards clamped 3 Tix
+    room.handleClientBinary('c-user', encodeInputPacket(seq++, 0, 1, 0, 0, BTN_JUMP, 0));
+    await triggerGrant('c-user', 0);
+    assert.equal(user.tix, startTix + 3, 'Input change must allow onAwardTix clamped to 3 Tix/call');
+    assert.equal(user.dailyEconomy?.scriptTix, 3);
+
+    // 6. Official account never receives script Tix even when active and >= 20s in room
+    const offStartTix = official.tix;
+    pOff.joinedAtMs = Date.now() - 30_000;
+    room.handleClientBinary('c-off', encodeInputPacket(1, 0, 1, 0, 0, BTN_JUMP, 0));
+    await triggerGrant('c-off', 1);
+    assert.equal(official.tix, offStartTix, 'Official account must never be mutated by onAwardTix');
+
+    // 7. Hourly cap = 15 Tix/hr (4 more calls of 3 Tix -> total 15; 6th call -> blocked)
+    for (let i = 0; i < 4; i++) {
+      await triggerGrant('c-user', 0);
+    }
+    assert.equal(user.tix, startTix + 15);
+    assert.equal(user.dailyEconomy?.scriptTix, 15);
+    await triggerGrant('c-user', 0);
+    assert.equal(user.tix, startTix + 15, 'Hourly cap (15 Tix/hr) must block 6th call');
+
+    // 8. Daily persisted cap = 30 Tix/day: expire hourly window, earn 15 more, then block at 30/day
+    const hourlyRec = userHourlyScriptTix.get(user.id)!;
+    hourlyRec.windowStart = Date.now() - 3600_001;
+    for (let i = 0; i < 5; i++) {
+      await triggerGrant('c-user', 0);
+    }
+    assert.equal(user.tix, startTix + 30);
+    assert.equal(user.dailyEconomy?.scriptTix, 30);
+
+    // Expire hourly window again — daily cap (30/day) must still block!
+    userHourlyScriptTix.get(user.id)!.windowStart = Date.now() - 3600_001;
+    await triggerGrant('c-user', 0);
+    assert.equal(user.tix, startTix + 30, 'Persisted daily cap (30 Tix/day) must block further awards');
+    assert.equal(user.dailyEconomy?.scriptTix, 30);
+
+    await room.dispose();
+  } finally {
+    userHourlyScriptTix.clear();
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});

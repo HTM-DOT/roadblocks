@@ -1084,22 +1084,12 @@ export class BloxPortalApp {
     const recentIds = (stats.recentlyPlayed || ['crossroads', 'doomspire', 'sfoth']).slice(0, 4);
     const liveServers = this.getUnifiedServers();
     const isOffline = platformApi.isOfflineMode();
-    if (isOffline) {
-      const b = store.claimOfflineDailyBonus();
-      if (b.awarded) this.showToast(`Day ${b.streak} Login Bonus: +${b.bonusTix} Tix!`);
-    }
     const quests = platformApi.getActiveDailyQuests();
     const streak = platformApi.getActiveLoginStreak();
     const commPlaces = platformApi.getVisibleCommunityPlaces().slice(0, 3);
 
     this.mainEl.innerHTML = `
       <div class="space-y-5">
-        ${platformApi.dailyStipendBanner ? `
-          <div class="bg-[#fef9c3] border border-[#eab308] text-[#854d0e] rounded px-4 py-2.5 text-xs font-extrabold flex items-center justify-between">
-            ${uiIcon('party', 'w-5 h-5 shrink-0')}<span>Day ${streak} Login Bonus Claimed! You received +${15 + Math.min(streak - 1, 6) * 5} Tix for signing in today!</span>
-            <button id="home-dismiss-stipend" type="button" class="underline cursor-pointer">Dismiss</button>
-          </div>
-        ` : ''}
 
         <!-- Greeting Header + My Feed -->
         <section class="rbx-panel p-4 grid grid-cols-1 lg:grid-cols-12 gap-5 items-center">
@@ -1245,10 +1235,6 @@ export class BloxPortalApp {
       </div>
     `;
 
-    this.mainEl.querySelector('#home-dismiss-stipend')?.addEventListener('click', () => {
-      platformApi.dailyStipendBanner = false;
-      this.renderHomePage();
-    });
     const homeAvatarBox = this.mainEl.querySelector('#home-avatar-box') as HTMLElement | null;
     if (homeAvatarBox) {
       const openAv = () => this.navigate('avatar');
@@ -2472,7 +2458,7 @@ export class BloxPortalApp {
             </div>
             <div class="flex bg-[#eef2f6] border-b border-[#c3cbd6] text-xs font-bold">
               <button data-authtab="login" type="button" class="flex-1 py-2 cursor-pointer ${tab === 'login' ? 'bg-white text-[#134a8a] border-b-2 border-[#196ec7]' : 'text-[#556375]'}">Log In</button>
-              <button data-authtab="signup" type="button" class="flex-1 py-2 cursor-pointer ${tab === 'signup' ? 'bg-white text-[#134a8a] border-b-2 border-[#196ec7]' : 'text-[#556375]'}">Sign Up (+15 Daily Tix)</button>
+              <button data-authtab="signup" type="button" class="flex-1 py-2 cursor-pointer ${tab === 'signup' ? 'bg-white text-[#134a8a] border-b-2 border-[#196ec7]' : 'text-[#556375]'}">Sign Up</button>
             </div>
             <form id="am-form" class="p-4 space-y-3 text-xs">
               ${!platformApi.isOnline() ? `<div class="bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] p-2 rounded">Server is currently Offline. You can play as Guest offline or configure your server URL.</div>` : ''}
@@ -2516,10 +2502,10 @@ export class BloxPortalApp {
           if (tab === 'signup') {
             const pr = Number((this.modalHostEl.querySelector('#am-preset') as HTMLSelectElement)?.value || 0);
             await platformApi.signup(u, p, pr);
-            this.showToast(`Welcome, ${u}! +15 Daily Tix awarded!`);
+            this.showToast(`Welcome, ${u}! Play matches and complete Daily Quests to earn Tix and Roadbux.`);
           } else {
             const res = await platformApi.login(u, p);
-            const st = Math.max(1, res.user.loginStreak || 1); const bonus = 15 + Math.min(st - 1, 6) * 5; this.showToast(res.dailyStipendAwarded ? `Welcome back, ${res.user.username}! Day ${st} Bonus: +${bonus} Tix!` : `Signed in as ${res.user.username}`);
+            this.showToast(`Signed in as ${res.user.username}`);
           }
           close();
           this.renderTopbar();
