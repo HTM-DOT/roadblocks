@@ -120,7 +120,7 @@ test('HTTP Gamepasses API: auth, ownership, CRUD, purchase, notifications, and p
     });
     assert.equal(noTokCreate.status, 401);
 
-    // 401 for official account token ('Roadblocks')
+    // 403 for official account token ('Roadblocks'): official accounts cannot manage gamepasses
     const officialUser = srv.repo.findUserByUsername('Roadblocks');
     assert.ok(officialUser, 'Official Roadblocks account should exist');
     const officialToken = srv.repo.createSession(officialUser.id);
@@ -128,7 +128,7 @@ test('HTTP Gamepasses API: auth, ownership, CRUD, purchase, notifications, and p
       token: officialToken,
       body: { name: 'Official Pass', priceBux: 100 },
     });
-    assert.equal(officialCreate.status, 401);
+    assert.equal(officialCreate.status, 403);
 
     // 403 for non-owner creating a gamepass
     const nonOwnerCreate = await apiJson(srv.baseUrl, 'POST', `/api/places/${place.id}/gamepasses`, {
@@ -150,14 +150,14 @@ test('HTTP Gamepasses API: auth, ownership, CRUD, purchase, notifications, and p
     assert.equal(pass.active, true);
     assert.equal(pass.sales, 0);
 
-    // 401 without token & official token on PATCH and BUY
+    // 401 without token; 403 for official token on PATCH and BUY
     assert.equal(
       (await apiJson(srv.baseUrl, 'PATCH', `/api/gamepasses/${pass.id}`, { body: { priceBux: 120 } })).status,
       401
     );
     assert.equal(
       (await apiJson(srv.baseUrl, 'PATCH', `/api/gamepasses/${pass.id}`, { token: officialToken, body: { priceBux: 120 } })).status,
-      401
+      403
     );
     assert.equal(
       (await apiJson(srv.baseUrl, 'POST', `/api/gamepasses/${pass.id}/buy`, { body: {} })).status,
@@ -165,7 +165,7 @@ test('HTTP Gamepasses API: auth, ownership, CRUD, purchase, notifications, and p
     );
     assert.equal(
       (await apiJson(srv.baseUrl, 'POST', `/api/gamepasses/${pass.id}/buy`, { token: officialToken, body: {} })).status,
-      401
+      403
     );
 
     // 403 for non-owner editing gamepass
