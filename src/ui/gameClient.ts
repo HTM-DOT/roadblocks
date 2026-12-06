@@ -35,7 +35,6 @@ import {
 } from '../engine/physics';
 import { projectWorldToScreen } from '../engine/math';
 import { DISASTER_MAPS } from '../engine/maps';
-import { renderAvatarPortrait } from '../engine/thumbnails';
 import { PLACE_BY_ID, PLACE_BY_MODE, type PlaceId } from '../platform/places';
 import { platformApi } from '../platform/api';
 import { unpackBricks, type PublishedPlaceRecord } from '../../server/types';
@@ -126,6 +125,13 @@ export class InPageGameClient implements HudBridge {
   private disasterEventEl!: HTMLElement;
   private disasterCardEl!: HTMLElement;
   private spectatorPillEl!: HTMLElement;
+  private netBannerEl!: HTMLElement;
+  private damageVignetteEl!: HTMLElement;
+  private readonly reducedMotion = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    : false;
+  private localDeathStartMs = 0;
+  private lastLocalAlive = 1;
   private lastClientDisasterKey = '';
   private modeTitleEl!: HTMLElement;
   private timerEl!: HTMLElement;
@@ -334,10 +340,23 @@ export class InPageGameClient implements HudBridge {
             this.engine.net.promoteToWebSocketHost();
             this.onAnnouncement('Host migrated — you are now the room host!');
           } else if (ev.type === 'ws_disconnected') {
-            this.onAnnouncement('Connection interrupted — reconnecting...');
+            this.engine.net.statusText = 'Reconnecting...';
+            this.showNetBanner('disconnected', 'Connection interrupted — reconnecting...');
+            if (this.engine.phase === 'paused') this.renderMenuBody();
           } else if (ev.type === 'ws_reconnected' && ev.ws) {
+            this.hideNetBanner();
             this.engine.net.rebindWebSocket(ev.ws as WebSocket, typeof ev.slot === 'number' ? ev.slot : undefined);
             this.onAnnouncement('Reconnected to Online Server!');
+            if (this.engine.phase === 'paused') this.renderMenuBody();
+          } else if (ev.type === 'room_error' || ev.type === 'kicked') {
+            const rawMsg = typeof ev.message === 'string' && ev.message.trim()
+              ? ev.message.trim()
+              : (typeof ev.error === 'string' && ev.error.trim()
+                ? ev.error.trim()
+                : (ev.type === 'kicked' ? 'You were removed from this server.' : 'Connection to this room was lost.'));
+            this.engine.net.statusText = ev.type === 'kicked' ? 'Disconnected (Removed)' : 'Disconnected (Room Error)';
+            this.showNetBanner(ev.type === 'kicked' ? 'kicked' : 'error', rawMsg);
+            if (this.engine.phase === 'paused') this.renderMenuBody();
           }
         }
       );
@@ -395,6 +414,7 @@ export class InPageGameClient implements HudBridge {
         <canvas id="blox-canvas" data-testid="game-canvas" tabindex="0" class="block w-full h-full outline-none"></canvas>
         <div id="blox-labels" class="fixed inset-0 pointer-events-none z-10 overflow-hidden"></div>
         <div id="gc-gui-layer" class="fixed inset-0 pointer-events-none z-[15]"></div>
+        <div id="gc-damage-vignette" class="fixed inset-0 pointer-events-none z-[18]" style="opacity:0;box-shadow:inset 0 0 64px 18px rgba(220,38,38,0.85);"></div>
 
         <!-- Shift-Lock / Weapon Aim Crosshair -->
         <div id="blox-crosshair" class="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 pointer-events-none z-20 hidden transition-transform duration-75">
@@ -433,9 +453,12 @@ export class InPageGameClient implements HudBridge {
             <button id="gc-lb-toggle" type="button" tabindex="-1" class="sm:hidden classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer" aria-label="Toggle Players">Players</button>
             <button id="gc-shiftlock" type="button" tabindex="-1" class="hidden sm:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Shift-Lock</button>
             <button id="gc-audio" type="button" tabindex="-1" class="hidden sm:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">SFX On</button>
-            ${this.req.isStudioTest ? `<button id="gc-stop-test" type="button" tabindex="-1" class="rbx-btn-red text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer whitespace-nowrap">Stop Testing</button><button id="gc-ds-toggle" type="button" tabindex="-1" class="hidden md:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">DataStore</button><button id="gc-clear-test-data" type="button" tabindex="-1" class="hidden md:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">Clear Test Data</button>` : ""}<button id="gc-reset" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Reset [R]</button>
+            ${this.req.isStudioTest ? `<button id="gc-stop-test" type="button" tabindex="-1" class="rbx-btn-red text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer whitespace-nowrap">Stop Testing</button><button id="gc-ds-toggle" type="button" tabindex="-1" class="hidden md:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">DataStore</button><button id="gc-clear-test-data" type="button" tabindex="-1" class="hidden md:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">Clear Test Data</button>` : ""}<button id="gc-reset" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Reset [Shift+R]</button>
           </div>
         </div>
+
+        <!-- Persistent Network Disconnect / Room Error Banner -->
+        <div id="gc-net-banner" role="alert" class="fixed top-12 left-1/2 -translate-x-1/2 max-w-lg w-[calc(100vw-24px)] sm:w-auto hud-card px-3.5 py-2 text-xs font-bold hidden z-[35] flex flex-wrap items-center justify-center gap-2.5"></div>
 
         <!-- Center Top Announcement Banner -->
         <div id="gc-announce" class="fixed top-12 left-1/2 -translate-x-1/2 max-w-md text-center hud-card px-4 py-1.5 text-xs sm:text-sm font-extrabold hidden pointer-events-none z-30"></div>
@@ -451,7 +474,7 @@ export class InPageGameClient implements HudBridge {
           <div class="hud-panel overflow-hidden">
           <div id="gc-chat-list" class="px-2.5 py-2 h-24 sm:h-32 overflow-y-auto text-xs space-y-1 hud-text-shadow"></div>
           <form id="gc-chat-form" class="flex bg-[#09264a]/70 border-t border-[#09264a]">
-            <input id="gc-chat-input" type="text" maxlength="140" placeholder="Press / to chat..."
+            <input id="gc-chat-input" type="text" maxlength="120" placeholder="Press / to chat..."
               class="flex-1 min-w-0 bg-transparent px-2.5 py-1.5 text-xs text-white placeholder-white/60 focus-visible:ring-2 focus-visible:ring-[#ffdf33] focus-visible:ring-inset outline-none" />
             <button type="submit" tabindex="-1" class="px-2.5 py-1 text-xs font-bold text-[#ffdf33] hover:text-white cursor-pointer">Send</button>
           </form>
@@ -581,6 +604,8 @@ export class InPageGameClient implements HudBridge {
     this.disasterEventEl = this.container.querySelector('#gc-disaster-event') as HTMLElement;
     this.disasterCardEl = this.container.querySelector('#gc-disaster-card') as HTMLElement;
     this.spectatorPillEl = this.container.querySelector('#gc-spectator-pill') as HTMLElement;
+    this.netBannerEl = this.container.querySelector('#gc-net-banner') as HTMLElement;
+    this.damageVignetteEl = this.container.querySelector('#gc-damage-vignette') as HTMLElement;
     this.scriptHudEl = this.container.querySelector('#gc-script-hud') as HTMLElement;
     this.scriptDebugEl = this.container.querySelector('#gc-script-debug');
     this.perfHudEl = this.container.querySelector('#gc-perf') as HTMLElement;
@@ -864,6 +889,31 @@ export class InPageGameClient implements HudBridge {
     this.teleportOverlay.classList.add('hidden');
   }
 
+  private showNetBanner(kind: 'disconnected' | 'error' | 'kicked', message: string): void {
+    if (this.disposed || !this.netBannerEl) return;
+    const isErr = kind === 'error' || kind === 'kicked';
+    this.netBannerEl.style.borderColor = isErr ? '#dc2626' : '#d97706';
+    this.netBannerEl.innerHTML = `
+      <span class="font-extrabold ${isErr ? 'text-[#fecaca]' : 'text-[#fde68a]'}">${escapeHtml(message)}</span>
+      <span class="flex items-center gap-1.5">
+        ${kind === 'error' ? '<button id="gc-net-retry" type="button" tabindex="-1" class="rbx-btn-blue text-white text-[11px] font-extrabold px-2.5 py-1 rounded cursor-pointer">Reconnect</button>' : ''}
+        <button id="gc-net-leave" type="button" tabindex="-1" class="rbx-btn-red text-white text-[11px] font-extrabold px-2.5 py-1 rounded cursor-pointer">Return to Portal</button>
+      </span>
+    `;
+    this.netBannerEl.classList.remove('hidden');
+    this.netBannerEl.querySelector('#gc-net-leave')?.addEventListener('click', () => this.leaveGame());
+    this.netBannerEl.querySelector('#gc-net-retry')?.addEventListener('click', () => {
+      this.hideNetBanner();
+      this.leaveAndSwitch(this.currentPlaceId);
+    });
+  }
+
+  private hideNetBanner(): void {
+    if (!this.netBannerEl) return;
+    this.netBannerEl.classList.add('hidden');
+    this.netBannerEl.innerHTML = '';
+  }
+
   private renderMenuBody(): void {
     this.container.querySelectorAll<HTMLButtonElement>('.gc-mtab').forEach((btn) => {
       const active = btn.dataset.mtab === this.menuTab;
@@ -881,7 +931,7 @@ export class InPageGameClient implements HudBridge {
             ${this.roomCode ? `<span class="font-mono text-rb-warning font-bold">Room: ${escapeHtml(this.roomCode)}</span>` : ''}
           </div>
           <button id="m-resume" type="button" class="rbx-btn-play font-extrabold py-2.5 rounded cursor-pointer text-sm">Resume Game</button>
-          <button id="m-reset" type="button" class="rbx-btn-grey font-bold py-2 rounded cursor-pointer text-sm">Reset Character (R)</button>
+          <button id="m-reset" type="button" class="rbx-btn-grey font-bold py-2 rounded cursor-pointer text-sm">Reset Character (Shift+R)</button>
           <button id="m-leave" type="button" class="rbx-btn-red py-2.5 rounded cursor-pointer text-sm font-extrabold mt-2">Leave Game & Return to Place Page</button>
         </div>
       `;
@@ -894,11 +944,13 @@ export class InPageGameClient implements HudBridge {
     } else if (this.menuTab === 'players') {
       const roster = this.engine.getRosterPlayers();
       const rows = roster.map((p) => {
-        const img = renderAvatarPortrait(p.avatar, 'bust');
+        const headHex = BRICK_PALETTE[p.avatar?.head]?.hex || '#f5cd30';
+        const torsoHex = BRICK_PALETTE[p.avatar?.torso]?.hex || '#1d6ce0';
+        const initial = (p.name.trim()[0] || '?').toUpperCase();
         return `
           <div class="flex items-center justify-between rbx-subpanel px-2.5 py-1.5">
             <div class="flex items-center gap-2">
-              <img src="${img}" alt="" class="w-7 h-7 rounded border border-rb-border bg-[#9ec5eb] object-cover" />
+              <span class="w-7 h-7 rounded border border-rb-border flex items-center justify-center text-[11px] font-black text-white shrink-0" style="background:linear-gradient(180deg, ${headHex} 0% 48%, ${torsoHex} 48% 100%);text-shadow:0 1px 2px rgba(0,0,0,0.75);">${escapeHtml(initial)}</span>
               <span class="text-xs font-bold text-rb-text">${escapeHtml(p.name)}</span>
               ${p.isBot ? '<span class="text-rb-sm px-1.5 py-0.5 rounded bg-[#e2e8f0] text-rb-text-2 font-bold">BOT</span>' : '<span class="text-rb-sm px-1.5 py-0.5 rounded bg-[#dcfce7] text-rb-success font-bold">PLAYER</span>'}
             </div>
@@ -940,8 +992,8 @@ export class InPageGameClient implements HudBridge {
             </select>
           </div>
           <div class="flex items-center justify-between">
-            <label class="font-bold text-rb-text">Audio Volume</label>
-            <input id="set-vol" type="range" min="0" max="1" step="0.05" value="${s.volume}" class="w-36 accent-[#5bb6ff]" />
+            <label id="set-vol-label" class="font-bold text-rb-text">Audio Volume${this.engine.sound.isMuted() ? ' (Muted)' : ''}</label>
+            <input id="set-vol" type="range" min="0" max="1" step="0.05" value="${this.engine.sound.isMuted() ? 0 : s.volume}" class="w-36 accent-[#5bb6ff]" />
           </div>
           <div class="flex items-center justify-between">
             <label class="font-bold text-rb-text">Mouse Sensitivity</label>
@@ -973,7 +1025,10 @@ export class InPageGameClient implements HudBridge {
         const val = Number((e.target as HTMLInputElement).value);
         store.updateSettings({ volume: val });
         this.engine.sound.setVolume(val);
-        this.audioBtn.textContent = this.engine.sound.isMuted() ? 'SFX Off' : 'SFX On';
+        const mutedNow = this.engine.sound.isMuted();
+        this.audioBtn.textContent = mutedNow ? 'SFX Off' : 'SFX On';
+        const volLbl = this.menuBodyEl.querySelector('#set-vol-label');
+        if (volLbl) volLbl.textContent = mutedNow ? 'Audio Volume (Muted)' : 'Audio Volume';
       });
       this.menuBodyEl.querySelector('#set-sens')?.addEventListener('input', (e) => {
         const val = Number((e.target as HTMLInputElement).value);
@@ -1233,19 +1288,47 @@ export class InPageGameClient implements HudBridge {
         }
       }
 
-      const spectating = world.roundPhase === 'active' && world.pEliminated[localSlot] === 1;
-      if (spectating) {
-        this.spectatorPillEl.textContent = `Spectating from Lobby · Next round in ${sec}s`;
-        this.spectatorPillEl.classList.remove('hidden');
-      } else {
-        this.spectatorPillEl.classList.add('hidden');
-      }
     } else {
       this.disasterPhaseEl.classList.add('hidden');
       this.disasterEl.classList.add('hidden');
       this.disasterEventEl.classList.add('hidden');
-      this.spectatorPillEl.classList.add('hidden');
       if (!this.disasterAlertActive) this.disasterCardEl.classList.add('hidden');
+    }
+
+    // Unified death / respawn / elimination indicator across ALL game modes
+    const localAlive = world.pAlive[localSlot] === 1;
+    const localElim = world.pEliminated[localSlot] === 1;
+    if (!localAlive && this.lastLocalAlive === 1) {
+      this.localDeathStartMs = performance.now();
+    } else if (localAlive) {
+      this.localDeathStartMs = 0;
+    }
+    this.lastLocalAlive = localAlive ? 1 : 0;
+
+    if ((world.mode === MODE_DISASTER || world.disasterModeEnabled) && world.roundPhase === 'active' && localElim) {
+      this.spectatorPillEl.textContent = `Spectating from Lobby · Next round in ${sec}s`;
+      this.spectatorPillEl.classList.remove('hidden');
+    } else if (localElim) {
+      this.spectatorPillEl.textContent = sec > 0 ? `Eliminated — Spectating · Next round in ${sec}s` : 'Eliminated — Spectating';
+      this.spectatorPillEl.classList.remove('hidden');
+    } else if (!localAlive) {
+      const respawnLeft = world.pRespawn[localSlot] > 0
+        ? Math.max(1, Math.ceil(world.pRespawn[localSlot]))
+        : Math.max(1, Math.ceil(3 - (performance.now() - this.localDeathStartMs) / 1000));
+      this.spectatorPillEl.textContent = `Respawning in ${respawnLeft}s`;
+      this.spectatorPillEl.classList.remove('hidden');
+    } else {
+      this.spectatorPillEl.classList.add('hidden');
+    }
+
+    // Subtle damage vignette driven by pHitFlash (respects prefers-reduced-motion)
+    const hitFlash = Math.max(0, Math.min(1, world.pHitFlash[localSlot] || 0));
+    if (this.damageVignetteEl) {
+      const maxAlpha = this.reducedMotion ? 0.22 : 0.6;
+      const alpha = hitFlash > 0.01 ? (hitFlash * maxAlpha).toFixed(3) : '0';
+      if (this.damageVignetteEl.style.opacity !== alpha) {
+        this.damageVignetteEl.style.opacity = alpha;
+      }
     }
 
     // Creator Script HUD Stat pill (#gc-script-hud)

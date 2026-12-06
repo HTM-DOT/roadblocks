@@ -312,14 +312,20 @@ export class GameGuiLayer {
         el.style.pointerEvents = 'auto';
         el.style.cursor = 'pointer';
         el.setAttribute('role', 'button');
-        el.tabIndex = 0;
+        el.tabIndex = -1;
         el.addEventListener('pointerdown', stopPointer);
-        el.addEventListener('click', (e) => { e.stopPropagation(); this.onClick(def.name); });
+        el.addEventListener('click', (e) => {
+          e.stopPropagation();
+          el.blur?.();
+          (document.getElementById?.('blox-canvas') as HTMLElement | null)?.focus?.();
+          this.onClick(def.name);
+        });
         el.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter' || e.key === ' ') {
+          if (e.key === 'Enter') {
             e.preventDefault();
             e.stopPropagation();
             this.onClick(def.name);
+            el.blur?.();
           }
         });
       }
@@ -414,14 +420,20 @@ export class GameGuiLayer {
       cell = { el: cellEl, icon: lbl.icon, text: lbl.text };
     }
     cellEl.setAttribute('role', 'button');
-    cellEl.tabIndex = 0;
+    cellEl.tabIndex = -1;
     cellEl.addEventListener('pointerdown', stopPointer);
-    cellEl.addEventListener('click', (e) => { e.stopPropagation(); this.onClick(gridName, id); });
+    cellEl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      cellEl.blur?.();
+      (document.getElementById?.('blox-canvas') as HTMLElement | null)?.focus?.();
+      this.onClick(gridName, id);
+    });
     cellEl.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
+      if (e.key === 'Enter') {
         e.preventDefault();
         e.stopPropagation();
         this.onClick(gridName, id);
+        cellEl.blur?.();
       }
     });
     return cell;

@@ -185,13 +185,19 @@ test('GameGuiLayer grid toggles pointerEvents with cell count and stops wheel pr
     const inner = gridEl.children[0];
     const cellEl = inner.children[0];
     assert.equal(cellEl.getAttribute('role'), 'button', 'grid cell has role="button"');
-    assert.equal(cellEl.tabIndex, 0, 'grid cell is keyboard focusable');
+    assert.equal(cellEl.tabIndex, -1, 'grid cell uses tabIndex=-1 so clicks do not trap focus');
 
     const spaceEvt = makeEvent('keydown', { key: ' ' });
     cellEl.dispatch(spaceEvt);
-    assert.equal(spaceEvt.defaultPrevented, true, 'Space prevents default');
-    assert.equal(spaceEvt.stopped, true, 'Space stops propagation');
-    assert.deepEqual(clicks, [['Inventory', 'sword']], 'Space activates grid cell');
+    assert.equal(spaceEvt.defaultPrevented, false, 'Space must NOT be hijacked from gameplay jump');
+    assert.equal(spaceEvt.stopped, false, 'Space must propagate to window jump handler');
+    assert.deepEqual(clicks, [], 'Space does not activate grid cell');
+
+    const enterEvt = makeEvent('keydown', { key: 'Enter' });
+    cellEl.dispatch(enterEvt);
+    assert.equal(enterEvt.defaultPrevented, true, 'Enter prevents default');
+    assert.equal(enterEvt.stopped, true, 'Enter stops propagation');
+    assert.deepEqual(clicks, [['Inventory', 'sword']], 'Enter activates grid cell');
 
     layer.applyOp({ t: 'gridRemove', n: 'Inventory', id: 'sword' });
     assert.equal(gridEl.style.pointerEvents, '', 'removing last item clears pointerEvents');
@@ -205,7 +211,7 @@ test('GameGuiLayer grid toggles pointerEvents with cell count and stops wheel pr
   });
 });
 
-test('GameGuiLayer buttons expose role="button", tabIndex=0, and activate on Enter/Space', () => {
+test('GameGuiLayer buttons expose role="button", tabIndex=-1, activate on Enter, and never hijack Space', () => {
   withMockDom((host) => {
     const clicks: Array<[string, string | undefined]> = [];
     const layer = new GameGuiLayer(
@@ -216,7 +222,13 @@ test('GameGuiLayer buttons expose role="button", tabIndex=0, and activate on Ent
 
     const btnEl = host.children[0];
     assert.equal(btnEl.getAttribute('role'), 'button');
-    assert.equal(btnEl.tabIndex, 0);
+    assert.equal(btnEl.tabIndex, -1);
+
+    let blurred = false;
+    (btnEl as unknown as { blur: () => void }).blur = () => { blurred = true; };
+    const clickEvt = makeEvent('click', {});
+    btnEl.dispatch(clickEvt);
+    assert.equal(blurred, true, 'clicking GUI button blurs focus so Space remains jump');
 
     const enterEvt = makeEvent('keydown', { key: 'Enter' });
     btnEl.dispatch(enterEvt);
@@ -225,8 +237,8 @@ test('GameGuiLayer buttons expose role="button", tabIndex=0, and activate on Ent
 
     const spaceEvt = makeEvent('keydown', { key: ' ' });
     btnEl.dispatch(spaceEvt);
-    assert.equal(spaceEvt.defaultPrevented, true);
-    assert.equal(spaceEvt.stopped, true);
+    assert.equal(spaceEvt.defaultPrevented, false, 'Space must never be hijacked by Creator GUI button');
+    assert.equal(spaceEvt.stopped, false, 'Space must propagate to gameplay jump');
 
     const otherEvt = makeEvent('keydown', { key: 'a' });
     btnEl.dispatch(otherEvt);

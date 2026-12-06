@@ -1056,3 +1056,253 @@ test('Track C #19 (gameClient): ESC menu overlay uses rbx-modal-header for Offli
   assert.match(menuBlock, /class="rbx-modal-header\b/, '#gc-menu-overlay header must use rbx-modal-header');
   assert.doesNotMatch(menuBlock, /class="rbx-topbar\b/, '#gc-menu-overlay header must not hardcode rbx-topbar');
 });
+
+test('Bloco 3 #4: OfflineSandboxStore preserves custom username across reloads, strips control chars, and preserves settings.muted', async () => {
+  const mem = new Map<string, string>();
+  const prevStorage = (globalThis as unknown as { localStorage?: Storage }).localStorage;
+  (globalThis as unknown as { localStorage: Storage }).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, String(v)); },
+    removeItem: (k: string) => { mem.delete(k); },
+    clear: () => { mem.clear(); },
+    key: (i: number) => Array.from(mem.keys())[i] ?? null,
+    get length() { return mem.size; },
+  } as Storage;
+
+  try {
+    const { OfflineSandboxStore, sanitizeOfflineUsername } = await import('./store');
+    assert.equal(sanitizeOfflineUsername('  BrickMaster\x00\x1f  '), 'BrickMaster');
+    assert.equal(sanitizeOfflineUsername('   \x07\n\t  '), null);
+    assert.equal(sanitizeOfflineUsername('A'.repeat(30)), 'A'.repeat(18));
+
+    const s1 = new OfflineSandboxStore();
+    s1.setUsername('  ClassicBuilder\x01  ');
+    s1.updateSettings({ muted: true });
+    assert.equal(s1.get().username, 'ClassicBuilder');
+    assert.equal(s1.get().settings.muted, true);
+
+    // Reload from localStorage -> custom username and muted setting must survive
+    const s2 = new OfflineSandboxStore();
+    assert.equal(s2.get().username, 'ClassicBuilder', 'Custom offline username must persist across reloads');
+    assert.equal(s2.get().settings.muted, true, 'settings.muted must persist across reloads');
+
+    // Corrupted/control-only username falls back to Player XXXXX
+    const raw = JSON.parse(mem.get('roadblocks_offline_profile_v1')!) as Record<string, unknown>;
+    raw.username = '\x00\x1b   ';
+    mem.set('roadblocks_offline_profile_v1', JSON.stringify(raw));
+    const s3 = new OfflineSandboxStore();
+    assert.match(s3.get().username, /^Player \d{5}$/);
+  } finally {
+    if (prevStorage !== undefined) {
+      (globalThis as unknown as { localStorage: Storage }).localStorage = prevStorage;
+    }
+  }
+});
+
+test('Bloco 3 #1/#2/#3: PlatformClient waits for auth_ok, restores prevHandler on timeout, clears activeRoomSession on room_error, stops reconnect on 4003, backs off & reprobes health, and handles apiFetch timeout & 401 session cleanup', async () => {
+  const mem = new Map<string, string>();
+  const prevStorage = (globalThis as unknown as { localStorage?: Storage }).localStorage;
+  const prevWindow = (globalThis as unknown as { window?: unknown }).window;
+  const prevWs = (globalThis as unknown as { WebSocket?: unknown }).WebSocket;
+  const prevFetch = globalThis.fetch;
+
+  (globalThis as unknown as { localStorage: Storage }).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, String(v)); },
+    removeItem: (k: string) => { mem.delete(k); },
+    clear: () => { mem.clear(); },
+    key: (i: number) => Array.from(mem.keys())[i] ?? null,
+    get length() { return mem.size; },
+  } as Storage;
+
+  (globalThis as unknown as { window: unknown }).window = {
+    location: { search: '', hostname: 'localhost', protocol: 'http:', origin: 'http://localhost:3000' },
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
+    setInterval: globalThis.setInterval,
+    clearInterval: globalThis.clearInterval,
+  };
+
+  class MockWS {
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    public readyState = 0;
+    public binaryType = 'arraybuffer';
+    public sent: string[] = [];
+    public onopen: (() => void) | null = null;
+    public onmessage: ((ev: { data: unknown }) => void) | null = null;
+    public onclose: ((ev: { code?: number; reason?: string }) => void) | null = null;
+    constructor(public url: string) {
+      mockInstances.push(this);
+    }
+    send(data: string) { this.sent.push(data); }
+    close() { this.readyState = MockWS.CLOSED; }
+    triggerOpen() { this.readyState = MockWS.OPEN; this.onopen?.(); }
+    triggerJson(obj: Record<string, unknown>) { this.onmessage?.({ data: JSON.stringify(obj) }); }
+    triggerClose(code = 1006, reason = '') { this.readyState = MockWS.CLOSED; this.onclose?.({ code, reason }); }
+  }
+  const mockInstances: MockWS[] = [];
+  (globalThis as unknown as { WebSocket: unknown }).WebSocket = MockWS;
+
+  try {
+    const { PlatformClient } = await import('./api');
+    const client = new PlatformClient();
+    client.appMode = 'online';
+    client.mode = 'online';
+    client.serverUrl = 'http://localhost:3000';
+    client.token = 'tok-valid';
+    mem.set('roadblocks_online_token_v1', 'tok-valid');
+
+    // 1. waitForWebSocket waits for auth_ok (not just ws.onopen)
+    let wsResolved = false;
+    const waitPromise = client.waitForWebSocket(1500).then((ws) => { wsResolved = true; return ws; });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(mockInstances.length, 1);
+    const ws1 = mockInstances[0];
+    ws1.triggerOpen();
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(wsResolved, false, 'waitForWebSocket must NOT resolve before auth_ok');
+    ws1.triggerJson({ type: 'auth_ok', userId: 'u-1' });
+    await waitPromise;
+    assert.equal(wsResolved, true, 'waitForWebSocket must resolve once auth_ok arrives');
+
+    // 2. createOrJoinWsRoom timeout restores prevHandler (does not wipe it to null)
+    const receivedEvents: Record<string, unknown>[] = [];
+    const prevHandler = (ev: Record<string, unknown>) => { receivedEvents.push(ev); };
+    client.setRoomHandlers(null, prevHandler);
+    await assert.rejects(
+      () => client.createOrJoinWsRoom('create_room', { placeId: 'crossroads' }, 60),
+      /Timed out joining Online Server/
+    );
+    // Verify prevHandler is still active after timeout
+    ws1.triggerJson({ type: 'room_joined', serverId: 'srv-1', sessionToken: 'st-1', placeId: 'crossroads', isHost: false, slot: 0, serverName: 'S1' });
+    assert.equal(receivedEvents.length, 1);
+    assert.equal(receivedEvents[0].type, 'room_joined');
+
+    // 3. room_error clears activeRoomSession and forwards to roomEventHandler
+    const clientAny = client as unknown as {
+      activeRoomSession: { serverId: string; sessionToken: string } | null;
+      computeNextWsReconnectDelayMs: () => number;
+      wsReconnectAttempts: number;
+      attemptWsReconnect: () => Promise<void>;
+      apiFetch: <T>(path: string, opts?: RequestInit & { timeoutMs?: number }) => Promise<T>;
+      closeWebSocket: (reset?: boolean) => void;
+    };
+    assert.deepEqual(clientAny.activeRoomSession, { serverId: 'srv-1', sessionToken: 'st-1' });
+    ws1.triggerJson({ type: 'room_error', error: 'Room ended while disconnected.' });
+    assert.equal(clientAny.activeRoomSession, null, 'room_error must clear activeRoomSession');
+    assert.equal(receivedEvents[receivedEvents.length - 1].type, 'room_error');
+
+    // 4. CloseEvent 4003 (kick/ban) does NOT reconnect, clears activeRoomSession, and notifies handler
+    clientAny.activeRoomSession = { serverId: 'srv-2', sessionToken: 'st-2' };
+    const countBeforeKick = mockInstances.length;
+    ws1.triggerClose(4003, 'Kicked by moderator');
+    assert.equal(clientAny.activeRoomSession, null, '4003 close must clear activeRoomSession');
+    const lastEv = receivedEvents[receivedEvents.length - 1];
+    assert.equal(lastEv.type, 'room_error');
+    assert.equal(lastEv.error, 'Kicked by moderator');
+    // Wait briefly and verify no reconnect timer opened another WS
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(mockInstances.length, countBeforeKick, '4003 close must NOT reconnect');
+    await assert.rejects(() => client.waitForWebSocket(200), /Disconnected by server/);
+
+    // 5. Exponential backoff escalates and caps at 20_000ms, and reprobes /api/health after 3 failures
+    clientAny.wsReconnectAttempts = 0;
+    const d0 = clientAny.computeNextWsReconnectDelayMs();
+    const d1 = clientAny.computeNextWsReconnectDelayMs();
+    const d2 = clientAny.computeNextWsReconnectDelayMs();
+    const d3 = clientAny.computeNextWsReconnectDelayMs();
+    const d4 = clientAny.computeNextWsReconnectDelayMs();
+    const d5 = clientAny.computeNextWsReconnectDelayMs();
+    assert.ok(d0 >= 1200 && d0 <= 1500, `attempt 0 delay out of range: ${d0}`);
+    assert.ok(d1 > d0, `attempt 1 (${d1}) should exceed attempt 0 (${d0})`);
+    assert.ok(d2 > d1, `attempt 2 (${d2}) should exceed attempt 1 (${d1})`);
+    assert.ok(d3 > d2, `attempt 3 (${d3}) should exceed attempt 2 (${d2})`);
+    assert.ok(d4 <= 20_000 && d5 <= 20_000, `backoff must cap at 20_000ms (got ${d4}, ${d5})`);
+
+    // Health reprobe when unhealthy transitions client to offline
+    (client as unknown as { wsBlockedByKick: boolean }).wsBlockedByKick = false;
+    client.appMode = 'online';
+    client.mode = 'online';
+    let healthProbed = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      if (String(input).includes('/api/health')) {
+        healthProbed++;
+        return new Response(JSON.stringify({ ok: false }), { status: 503 });
+      }
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+    clientAny.wsReconnectAttempts = 3;
+    await clientAny.attemptWsReconnect();
+    assert.equal(healthProbed, 1, 'attemptWsReconnect must probe /api/health after 3 consecutive failures');
+    assert.equal(client.mode, 'offline', 'Unhealthy /api/health reprobe must transition mode to offline');
+
+    // 6. apiFetch timeout aborts hanging request
+    client.mode = 'online';
+    globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('Aborted', 'AbortError'));
+        });
+      })) as typeof fetch;
+    await assert.rejects(
+      () => clientAny.apiFetch('/api/slow', { timeoutMs: 50 }),
+      /Request timed out/
+    );
+
+    // 7. apiFetch 401 with active session (and open WS) clears token/currentUser/localStorage, preserves sessionExpiredMessage, resets wsAuthReady, and triggers onSessionExpired
+    const wsOpen = new MockWS('ws://localhost:3000/ws');
+    wsOpen.readyState = MockWS.OPEN;
+    (client as unknown as { ws: MockWS | null; wsAuthReady: boolean }).ws = wsOpen;
+    (client as unknown as { ws: MockWS | null; wsAuthReady: boolean }).wsAuthReady = true;
+    client.token = 'tok-expired';
+    mem.set('roadblocks_online_token_v1', 'tok-expired');
+    client.currentUser = {
+      id: 'u-exp',
+      username: 'ExpiredUser',
+      createdAt: 1,
+      tix: 10,
+      roadbux: 0,
+      bio: '',
+      statusBlurb: '',
+      avatar: { head: 24, torso: 23, leftArm: 24, rightArm: 24, leftLeg: 119, rightLeg: 119, face: 0, hat: 0, tshirt: 0 },
+      customTShirtId: null,
+      customTShirtPixels: null,
+      ownedHats: [],
+      ownedFaces: [],
+      ownedTShirts: [],
+      ownedCustomTShirts: [],
+      badges: {},
+      favorites: [],
+      votes: {},
+      stats: { totalWins: 0, totalKos: 0, roundsPlayed: 0, obbyBestSec: null, visitsByPlace: {}, recentlyPlayed: [] },
+    };
+    const expiredReasons: string[] = [];
+    const unsubExpired = client.onSessionExpired((r) => expiredReasons.push(r));
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ error: 'Invalid or expired session.' }), {
+        status: 401,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+
+    // Calling recordSessionResult hits /api/me/session-result -> 401 -> clears session cleanly
+    await client.recordSessionResult('crossroads', 1, 0, 1, false);
+    unsubExpired();
+    assert.equal(client.token, null, '401 must clear client.token');
+    assert.equal(client.currentUser, null, '401 must clear client.currentUser');
+    assert.equal(mem.get('roadblocks_online_token_v1'), undefined, '401 must remove token from localStorage');
+    assert.equal(expiredReasons.length, 1, '401 must notify onSessionExpired subscribers');
+    assert.equal(expiredReasons[0], 'Invalid or expired session.');
+    assert.equal(client.sessionExpiredMessage, 'Invalid or expired session.', '401 with open WS must preserve sessionExpiredMessage');
+    assert.equal((client as unknown as { wsAuthReady: boolean }).wsAuthReady, false, '401 with open WS must reset wsAuthReady until guest auth_ok');
+    assert.ok(wsOpen.sent.some((s) => s.includes('"type":"auth"') && s.includes('"token":null')), '401 with open WS must send guest auth');
+
+    clientAny.closeWebSocket(true);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevWs !== undefined) (globalThis as unknown as { WebSocket: unknown }).WebSocket = prevWs;
+    if (prevWindow !== undefined) (globalThis as unknown as { window: unknown }).window = prevWindow;
+    if (prevStorage !== undefined) (globalThis as unknown as { localStorage: Storage }).localStorage = prevStorage;
+  }
+});

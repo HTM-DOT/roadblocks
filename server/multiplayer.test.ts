@@ -816,3 +816,236 @@ test('Track B #8: disconnecting mid create_room or join_room leaves zero ghost m
     try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
   }
 });
+
+test('Bloco 3 #1: empty room grace period allows rejoin_room on WS drop, disposes on expiry, and skips grace on voluntary leave or 4003 kick', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-bloco3-grace-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+
+  const repo = await RoadblocksRepository.init();
+  const httpServer = http.createServer();
+  const hub = new WsRoomHub(httpServer, repo, { emptyRoomGraceMs: 250 });
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const addr = httpServer.address() as { port: number };
+  const url = `ws://127.0.0.1:${addr.port}/ws`;
+
+  const openSockets: WebSocket[] = [];
+  const connectRaw = async () => {
+    const ws = new WebSocket(url);
+    openSockets.push(ws);
+    const inbox: Record<string, unknown>[] = [];
+    const waiters: Array<(m: Record<string, unknown>) => boolean> = [];
+    ws.on('message', (data, isBin) => {
+      if (isBin) return;
+      const msg = JSON.parse(data.toString()) as Record<string, unknown>;
+      for (let i = 0; i < waiters.length; i++) {
+        if (waiters[i](msg)) {
+          waiters.splice(i, 1);
+          return;
+        }
+      }
+      inbox.push(msg);
+    });
+    const waitFor = (pred: (m: Record<string, unknown>) => boolean, timeoutMs = 2000) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const idx = inbox.findIndex(pred);
+        if (idx >= 0) {
+          resolve(inbox.splice(idx, 1)[0]);
+          return;
+        }
+        const t = setTimeout(() => reject(new Error('Timed out waiting for WS message')), timeoutMs);
+        waiters.push((m) => {
+          if (!pred(m)) return false;
+          clearTimeout(t);
+          resolve(m);
+          return true;
+        });
+      });
+    await waitFor((m) => m.type === 'hello');
+    return {
+      ws,
+      send: (obj: Record<string, unknown>) => ws.send(JSON.stringify(obj)),
+      waitFor,
+    };
+  };
+
+  try {
+    const hubInternal = hub as unknown as {
+      rooms: Map<string, SharedRoom>;
+      gameRooms: Map<string, unknown>;
+    };
+
+    // 1. Create room and abruptly drop WS (no leave_room)
+    const c1 = await connectRaw();
+    c1.send({ type: 'auth', token: null, username: 'SoloDropper' });
+    await c1.waitFor((m) => m.type === 'auth_ok');
+    c1.send({ type: 'create_room', placeId: 'crossroads', placeTitle: 'Crossroads' });
+    const joined = await c1.waitFor((m) => m.type === 'room_joined');
+    const serverId = String(joined.serverId);
+    const sessionToken = String(joined.sessionToken);
+    assert.equal(hubInternal.rooms.size, 1);
+    assert.equal(hubInternal.gameRooms.size, 1);
+
+    // Abrupt drop
+    c1.ws.terminate();
+    await new Promise((r) => setTimeout(r, 60));
+
+    // Room must survive during grace period, but be hidden from public lobby list while 0 players
+    assert.equal(hubInternal.rooms.has(serverId), true, 'Room must remain alive during grace period');
+    assert.equal(hubInternal.gameRooms.has(serverId), true, 'GameRoom must remain alive during grace period');
+    assert.equal(hub.getPublicServers().length, 0, 'Empty room in grace period should not appear in public server list');
+
+    // 2. Reconnect within grace window -> rejoin_room succeeds and cancels disposal
+    const c2 = await connectRaw();
+    c2.send({ type: 'auth', token: null, username: 'SoloDropper' });
+    await c2.waitFor((m) => m.type === 'auth_ok');
+    c2.send({ type: 'rejoin_room', serverId, sessionToken });
+    const rejoined = await c2.waitFor((m) => m.type === 'room_rejoined');
+    assert.equal(rejoined.serverId, serverId);
+    assert.equal(hub.getPublicServers().length, 1);
+
+    // Wait longer than grace period -> room must STILL be alive because timer was cancelled
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(hubInternal.rooms.has(serverId), true, 'Rejoined room must not be disposed after cancelled grace timer');
+
+    // 3. Drop abruptly again and let grace period expire -> room & GameRoom disposed
+    c2.ws.terminate();
+    await new Promise((r) => setTimeout(r, 360));
+    assert.equal(hubInternal.rooms.has(serverId), false, 'Room must be deleted after grace period expires');
+    assert.equal(hubInternal.gameRooms.has(serverId), false, 'GameRoom must be disposed after grace period expires');
+
+    const c3 = await connectRaw();
+    c3.send({ type: 'auth', token: null, username: 'LateRejoiner' });
+    await c3.waitFor((m) => m.type === 'auth_ok');
+    c3.send({ type: 'rejoin_room', serverId, sessionToken });
+    const errMsg = await c3.waitFor((m) => m.type === 'room_error');
+    assert.ok(String(errMsg.error || '').length > 0);
+
+    // 4. Voluntary leave_room disposes immediately (no grace period)
+    c3.send({ type: 'create_room', placeId: 'crossroads', placeTitle: 'Crossroads' });
+    const joined2 = await c3.waitFor((m) => m.type === 'room_joined');
+    const serverId2 = String(joined2.serverId);
+    c3.send({ type: 'leave_room' });
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(hubInternal.rooms.has(serverId2), false, 'Voluntary leave_room must delete room immediately');
+    assert.equal(hubInternal.gameRooms.has(serverId2), false, 'Voluntary leave_room must dispose GameRoom immediately');
+
+    // 5. Administrative kick (4003) disposes immediately (no grace period)
+    const kickUser = repo.createUser('KickTarget', 'pass1234', 0);
+    const kickToken = repo.createSession(kickUser.id);
+    const c4 = await connectRaw();
+    c4.send({ type: 'auth', token: kickToken });
+    await c4.waitFor((m) => m.type === 'auth_ok');
+    c4.send({ type: 'create_room', placeId: 'crossroads', placeTitle: 'Crossroads' });
+    const joined3 = await c4.waitFor((m) => m.type === 'room_joined');
+    const serverId3 = String(joined3.serverId);
+    const kickedCount = hub.disconnectUser(kickUser.id, 'Kicked by moderator');
+    assert.equal(kickedCount, 1);
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(hubInternal.rooms.has(serverId3), false, 'Kicked user room must delete immediately without grace period');
+    assert.equal(hubInternal.gameRooms.has(serverId3), false, 'Kicked user GameRoom must dispose immediately');
+  } finally {
+    for (const ws of openSockets) {
+      try { ws.terminate(); } catch { /* ignore */ }
+    }
+    hub.dispose();
+    await new Promise<void>((r) => httpServer.close(() => r()));
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});
+
+test('Bloco 3 #2: server serializes control messages per WS client so auth completes before create_room/join_room (zero Guest race)', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-bloco3-auth-queue-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+
+  const repo = await RoadblocksRepository.init();
+  const u1User = repo.createUser('QueueHost', 'pass1234', 0);
+  const u2User = repo.createUser('QueueJoiner', 'pass1234', 0);
+  const u1 = { user: u1User, token: repo.createSession(u1User.id) };
+  const u2 = { user: u2User, token: repo.createSession(u2User.id) };
+
+  // Force auth to hit async reloadFromBackend() with a delay by evicting tokens until reload runs
+  const savedSessions = { ...repo.state.sessions };
+  delete repo.state.sessions[u1.token];
+  delete repo.state.sessions[u2.token];
+  const origReload = repo.reloadFromBackend.bind(repo);
+  repo.reloadFromBackend = async () => {
+    await new Promise((r) => setTimeout(r, 50));
+    Object.assign(repo.state.sessions, savedSessions);
+    return origReload();
+  };
+
+  const httpServer = http.createServer();
+  const hub = new WsRoomHub(httpServer, repo, { emptyRoomGraceMs: 0 });
+  await new Promise<void>((resolve) => httpServer.listen(0, '127.0.0.1', resolve));
+  const addr = httpServer.address() as { port: number };
+  const url = `ws://127.0.0.1:${addr.port}/ws`;
+
+  const openSockets: WebSocket[] = [];
+  const connectAndBlast = async (messages: Record<string, unknown>[]) => {
+    const ws = new WebSocket(url);
+    openSockets.push(ws);
+    const received: Record<string, unknown>[] = [];
+    await new Promise<void>((resolve) => ws.once('open', () => resolve()));
+    ws.on('message', (data, isBin) => {
+      if (isBin) return;
+      received.push(JSON.parse(data.toString()) as Record<string, unknown>);
+    });
+    for (const m of messages) ws.send(JSON.stringify(m));
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline) {
+      if (received.some((m) => m.type === 'room_joined' || m.type === 'room_error')) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    return received;
+  };
+
+  try {
+    const rx1 = await connectAndBlast([
+      { type: 'auth', token: u1.token },
+      { type: 'create_room', placeId: 'crossroads', placeTitle: 'Crossroads' },
+    ]);
+    const authIdx1 = rx1.findIndex((m) => m.type === 'auth_ok');
+    const joinIdx1 = rx1.findIndex((m) => m.type === 'room_joined');
+    assert.ok(authIdx1 >= 0 && joinIdx1 > authIdx1, 'auth_ok must precede room_joined');
+    assert.equal(rx1[authIdx1].userId, u1.user.id);
+
+    const serverId = String(rx1[joinIdx1].serverId);
+    const hubInternal = hub as unknown as { rooms: Map<string, SharedRoom> };
+    const room1 = hubInternal.rooms.get(serverId)!;
+    assert.equal(room1.creatorUserId, u1.user.id, 'Creator must be authenticated user, not Guest');
+    assert.equal(Object.values(room1.members)[0].username, 'QueueHost');
+
+    // Second user blasts auth + join_room back-to-back
+    delete repo.state.sessions[u2.token];
+    const rx2 = await connectAndBlast([
+      { type: 'auth', token: u2.token },
+      { type: 'join_room', serverId },
+    ]);
+    const authIdx2 = rx2.findIndex((m) => m.type === 'auth_ok');
+    const joinIdx2 = rx2.findIndex((m) => m.type === 'room_joined');
+    assert.ok(authIdx2 >= 0 && joinIdx2 > authIdx2, 'auth_ok must precede room_joined for joiner');
+    const members = Object.values(hubInternal.rooms.get(serverId)!.members);
+    assert.ok(
+      members.some((m) => m.userId === u2.user.id && m.username === 'QueueJoiner'),
+      'Joiner must enter room as authenticated QueueJoiner, not Guest'
+    );
+  } finally {
+    repo.reloadFromBackend = origReload;
+    for (const ws of openSockets) {
+      try { ws.terminate(); } catch { /* ignore */ }
+    }
+    hub.dispose();
+    await new Promise<void>((r) => httpServer.close(() => r()));
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});

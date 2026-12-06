@@ -9,9 +9,29 @@ import {
   MAX_SAVED_OUTFITS,
   type DailyQuestState,
 } from '../platform/quests';
-import { renderAvatarPortrait } from '../engine/thumbnails';
+import type { AvatarHydrationSpec } from '../engine/thumbnails';
 import type { SavedOutfitRecord } from '../../server/types';
 import { uiIcon } from './uiIcons';
+import { trapModalFocus } from './rbDialog';
+
+const AVATAR_PLACEHOLDER_SVG =
+  'data:image/svg+xml,' +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#98c8f2"/><stop offset="100%" stop-color="#d9ebfa"/></linearGradient></defs><rect width="64" height="64" fill="url(#g)"/><circle cx="32" cy="24" r="10" fill="#ffffff" fill-opacity="0.45"/><rect x="18" y="37" width="28" height="20" rx="4" fill="#ffffff" fill-opacity="0.45"/></svg>'
+  );
+
+let thumbModPromise: Promise<typeof import('../engine/thumbnails')> | null = null;
+let thumbModCache: typeof import('../engine/thumbnails') | null = null;
+
+function loadThumbnails(): Promise<typeof import('../engine/thumbnails')> {
+  if (!thumbModPromise) {
+    thumbModPromise = import('../engine/thumbnails').then((m) => {
+      thumbModCache = m;
+      return m;
+    });
+  }
+  return thumbModPromise;
+}
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -97,12 +117,25 @@ export function wireDailyQuestsCard(
   container.querySelector('#home-open-trade')?.addEventListener('click', onOpenTrade);
   container.querySelectorAll<HTMLButtonElement>('[data-claim-quest]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+      const origLabel = btn.textContent || 'Claim';
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+      btn.textContent = 'Claiming...';
+      let succeeded = false;
       try {
         const res = await platformApi.claimDailyQuest(btn.dataset.claimQuest!);
+        succeeded = true;
         onToast(`Quest Reward: +${res.rewardTix} Tix, +${res.rewardBux} R$!`);
         onClaimed();
       } catch (err) {
-        onToast((err as Error).message);
+        onToast((err as Error).message || 'Failed to claim quest reward.');
+      } finally {
+        if (!succeeded && btn.isConnected) {
+          btn.disabled = false;
+          btn.removeAttribute('aria-busy');
+          btn.textContent = origLabel;
+        }
       }
     });
   });
@@ -116,17 +149,15 @@ export function openTradeCurrencyModal(
   onCompleted: () => void,
   onToast: (msg: string) => void
 ): () => void {
-  let escBound = false;
-  const onEsc = (ev: KeyboardEvent) => {
-    if (ev.key === 'Escape') {
-      ev.preventDefault();
-      close();
-    }
-  };
+  const prevFocus = document.activeElement as HTMLElement | null;
+  let releaseFocusTrap: (() => void) | null = null;
   const cleanup = () => {
-    if (escBound) {
-      window.removeEventListener('keydown', onEsc);
-      escBound = false;
+    if (releaseFocusTrap) {
+      releaseFocusTrap();
+      releaseFocusTrap = null;
+    }
+    if (prevFocus && prevFocus.isConnected) {
+      prevFocus.focus?.();
     }
   };
   const close = () => {
@@ -135,13 +166,17 @@ export function openTradeCurrencyModal(
   };
 
   const render = () => {
+    if (releaseFocusTrap) {
+      releaseFocusTrap();
+      releaseFocusTrap = null;
+    }
     const tix = platformApi.getActiveTix();
     const bux = platformApi.getActiveRoadbux();
     const remaining = platformApi.getRemainingDailyExchangeBux();
     const limitReached = remaining <= 0;
     modalHost.innerHTML = `
-      <div class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4" id="tc-backdrop" role="dialog" aria-modal="true" aria-label="Trade Currency">
-        <div class="w-full max-w-md rbx-panel overflow-hidden text-[#16202c]">
+      <div class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4" id="tc-backdrop">
+        <div role="dialog" aria-modal="true" aria-label="Trade Currency" class="w-full max-w-md rbx-panel overflow-hidden text-[#16202c]">
           <div class="rbx-modal-header px-4 py-2.5 flex items-center justify-between">
             <span class="font-extrabold text-sm">Trade Currency (Tix &rarr; Roadbux)</span>
             <button id="tc-close" type="button" class="text-xs font-bold text-blue-100 hover:text-white cursor-pointer">Close</button>
@@ -176,9 +211,9 @@ export function openTradeCurrencyModal(
       </div>
     `;
 
-    if (!escBound) {
-      window.addEventListener('keydown', onEsc);
-      escBound = true;
+    const dialogEl = modalHost.querySelector<HTMLElement>('[role="dialog"]');
+    if (dialogEl) {
+      releaseFocusTrap = trapModalFocus(dialogEl, { onEscape: close, restoreFocusTo: null });
     }
     modalHost.querySelector('#tc-close')?.addEventListener('click', close);
     modalHost.querySelector('#tc-backdrop')?.addEventListener('click', (e) => {
@@ -200,18 +235,35 @@ export function openTradeCurrencyModal(
     amtEl.addEventListener('input', updatePreview);
     updatePreview();
 
-    modalHost.querySelector('#tc-form')?.addEventListener('submit', async (e) => {
+    const formEl = modalHost.querySelector<HTMLFormElement>('#tc-form');
+    formEl?.addEventListener('submit', async (e) => {
       e.preventDefault();
+      const submitBtn = formEl.querySelector<HTMLButtonElement>('button[type="submit"]');
+      if (submitBtn?.disabled) return;
       errEl.classList.add('hidden');
       const u = Math.floor(Number(amtEl.value) || 0);
+      const origLabel = submitBtn?.textContent || 'Convert Tix to Roadbux';
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.setAttribute('aria-busy', 'true');
+        submitBtn.textContent = 'Converting...';
+      }
+      let succeeded = false;
       try {
         const res = await platformApi.exchangeCurrency('tix_to_bux', u);
+        succeeded = true;
         onToast(`Converted ${res.spentLabel} into ${res.gainedLabel}.`);
         onCompleted();
         render();
       } catch (err) {
-        errEl.textContent = (err as Error).message;
+        errEl.textContent = (err as Error).message || 'Currency conversion failed.';
         errEl.classList.remove('hidden');
+      } finally {
+        if (!succeeded && submitBtn && submitBtn.isConnected) {
+          submitBtn.disabled = false;
+          submitBtn.removeAttribute('aria-busy');
+          submitBtn.textContent = origLabel;
+        }
       }
     });
   };
@@ -223,6 +275,7 @@ export function openTradeCurrencyModal(
  * Saved Avatar Outfits Panel for Avatar Customizer (Online & Offline).
  */
 export function renderSavedOutfitsPanelHtml(outfits: readonly SavedOutfitRecord[]): string {
+  const customCatalog = platformApi.getVisibleCustomCatalog();
   return `
     <div class="rbx-panel p-3.5 space-y-2.5 text-xs">
       <div class="flex items-center justify-between">
@@ -236,22 +289,50 @@ export function renderSavedOutfitsPanelHtml(outfits: readonly SavedOutfitRecord[
       ${outfits.length === 0
         ? `<div class="text-[11px] text-[#556375]">No saved outfits yet. Customize your avatar and save a look for 1-click switching!</div>`
         : `<div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
-            ${outfits.map((o) => `
+            ${outfits.map((o) => {
+              const px = o.customTShirtId ? (customCatalog.find((c) => c.id === o.customTShirtId)?.pixels16 || null) : null;
+              const cached = thumbModCache?.getCachedAvatarPortrait(o.avatar, 'bust', px) || null;
+              const key = `outfit-${o.id}`;
+              return `
               <div class="rbx-subpanel p-2 flex flex-col justify-between gap-1.5">
                 <div class="flex items-center gap-2">
-                  <img src="${renderAvatarPortrait(o.avatar, 'bust', o.customTShirtId ? (platformApi.getVisibleCustomCatalog().find((c) => c.id === o.customTShirtId)?.pixels16 || null) : null)}" alt="" class="w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0" />
+                  <img ${cached ? '' : `data-avatar-key="${esc(key)}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0" />
                   <div class="font-bold text-[#16202c] truncate text-[11px]">${esc(o.name)}</div>
                 </div>
                 <div class="flex gap-1">
-                  <button data-wear-outfit="${esc(o.id)}" type="button" class="rbx-btn-play flex-1 py-0.5 rounded text-rb-sm">Wear</button>
-                  <button data-del-outfit="${esc(o.id)}" type="button" aria-label="Delete outfit ${esc(o.name)}" class="rbx-btn-grey px-2 py-0.5 rounded text-rb-sm text-[#b91c1c]">&times;</button>
+                  <button data-wear-outfit="${esc(o.id)}" type="button" class="rbx-btn-play flex-1 py-1.5 rounded text-rb-sm">Wear</button>
+                  <button data-del-outfit="${esc(o.id)}" type="button" aria-label="Delete outfit ${esc(o.name)}" class="rbx-btn-grey px-2.5 py-1.5 min-w-[32px] rounded text-rb-sm text-[#b91c1c]">&times;</button>
                 </div>
               </div>
-            `).join('')}
+            `;
+            }).join('')}
           </div>`
       }
     </div>
   `;
+}
+
+/** Asynchronously hydrates Saved Outfit portraits using the time-sliced avatar queue. */
+export function hydrateSavedOutfitsAvatars(host: HTMLElement, outfits: readonly SavedOutfitRecord[]): () => void {
+  if (outfits.length === 0) return () => {};
+  const customCatalog = platformApi.getVisibleCustomCatalog();
+  const specs = new Map<string, AvatarHydrationSpec>();
+  for (const o of outfits) {
+    const px = o.customTShirtId ? (customCatalog.find((c) => c.id === o.customTShirtId)?.pixels16 || null) : null;
+    if (thumbModCache?.getCachedAvatarPortrait(o.avatar, 'bust', px)) continue;
+    specs.set(`outfit-${o.id}`, { cfg: o.avatar, mode: 'bust', customPixels: px });
+  }
+  if (specs.size === 0) return () => {};
+  let cancelled = false;
+  let cancelInner: (() => void) | null = null;
+  void loadThumbnails().then((m) => {
+    if (cancelled || !host.isConnected) return;
+    cancelInner = m.hydrateAvatarImages(host, specs);
+  });
+  return () => {
+    cancelled = true;
+    cancelInner?.();
+  };
 }
 
 /**
@@ -288,25 +369,9 @@ export async function renderMessagesView(
   let composeTo = initialComposeTo;
   let composeSubject = '';
   let innerSeq = 0;
+  let cachedData: Awaited<ReturnType<typeof platformApi.fetchMessages>> | null = null;
 
-  const load = async () => {
-    const mySeq = ++innerSeq;
-    let data: Awaited<ReturnType<typeof platformApi.fetchMessages>>;
-    try {
-      data = await platformApi.fetchMessages();
-    } catch (err) {
-      if (isStale?.() || mySeq !== innerSeq) return;
-      container.innerHTML = `
-        <div class="rbx-panel p-6 text-center space-y-3">
-          <div class="text-sm font-extrabold text-[#b91c1c]">Failed to load Messages</div>
-          <p class="text-xs text-[#556375]">${esc((err as Error)?.message || 'Unexpected error.')}</p>
-          <button id="pm-retry" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs">Retry</button>
-        </div>
-      `;
-      container.querySelector('#pm-retry')?.addEventListener('click', () => { load(); });
-      return;
-    }
-    if (isStale?.() || mySeq !== innerSeq) return;
+  const renderView = (data: Awaited<ReturnType<typeof platformApi.fetchMessages>>, mySeq: number) => {
     container.innerHTML = `
       <div class="space-y-4">
         <div class="rbx-panel p-4 flex flex-wrap items-center justify-between gap-2">
@@ -314,7 +379,7 @@ export async function renderMessagesView(
             <h1 class="text-xl font-bold text-[#16202c]">Messages</h1>
             <p class="text-xs text-[#556375]">Private player-to-player Inbox on Roadblocks Online.</p>
           </div>
-          <div class="flex gap-1.5 text-xs">
+          <div class="flex flex-wrap gap-1.5 text-xs">
             <button data-mtab="inbox" type="button" class="${activeTab === 'inbox' ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-3 py-1.5 rounded">
               Inbox ${data.unread > 0 ? `(${data.unread})` : ''}
             </button>
@@ -324,6 +389,7 @@ export async function renderMessagesView(
             <button data-mtab="compose" type="button" class="${activeTab === 'compose' ? 'rbx-btn-play' : 'rbx-btn-grey'} px-3 py-1.5 rounded">
               + Compose
             </button>
+            <button id="pm-refresh" type="button" class="rbx-btn-grey px-3 py-1.5 rounded">Refresh</button>
           </div>
         </div>
 
@@ -363,8 +429,8 @@ export async function renderMessagesView(
                           </div>
                           <p class="text-xs text-[#243040] whitespace-pre-wrap">${esc(m.body)}</p>
                           <div class="flex gap-2 pt-1">
-                            ${!m.read ? `<button data-mark-read="${esc(m.id)}" type="button" class="rbx-btn-grey px-2.5 py-0.5 rounded text-[11px]">Mark Read</button>` : ''}
-                            <button data-reply-to="${esc(m.fromUsername)}" data-reply-subj="${esc(m.subject)}" type="button" class="rbx-btn-blue px-2.5 py-0.5 rounded text-[11px]">Reply</button>
+                            ${!m.read ? `<button data-mark-read="${esc(m.id)}" type="button" class="rbx-btn-grey px-3 py-1.5 rounded text-[11px]">Mark Read</button>` : ''}
+                            <button data-reply-to="${esc(m.fromUsername)}" data-reply-subj="${esc(m.subject)}" type="button" class="rbx-btn-blue px-3 py-1.5 rounded text-[11px]">Reply</button>
                           </div>
                         </div>
                       `).join('')}
@@ -390,10 +456,12 @@ export async function renderMessagesView(
       </div>
     `;
 
+    container.querySelector('#pm-refresh')?.addEventListener('click', () => { void load(); });
     container.querySelectorAll<HTMLButtonElement>('[data-mtab]').forEach((b) => {
       b.addEventListener('click', () => {
         activeTab = b.dataset.mtab as 'inbox' | 'sent' | 'compose';
-        load();
+        if (cachedData) renderView(cachedData, mySeq);
+        else void load();
       });
     });
     container.querySelectorAll<HTMLElement>('[data-open-user]').forEach((el) => {
@@ -401,13 +469,26 @@ export async function renderMessagesView(
     });
     container.querySelectorAll<HTMLButtonElement>('[data-mark-read]').forEach((b) => {
       b.addEventListener('click', async () => {
+        if (b.disabled) return;
+        const origLabel = b.textContent || 'Mark Read';
+        b.disabled = true;
+        b.setAttribute('aria-busy', 'true');
+        b.textContent = 'Saving...';
+        let succeeded = false;
         try {
           await platformApi.markMessageRead(b.dataset.markRead!);
+          succeeded = true;
           if (isStale?.() || mySeq !== innerSeq) return;
           cb.onRefreshTopbar();
-          load();
+          void load();
         } catch (err) {
-          cb.onToast((err as Error).message);
+          cb.onToast((err as Error).message || 'Failed to mark message read.');
+        } finally {
+          if (!succeeded && b.isConnected) {
+            b.disabled = false;
+            b.removeAttribute('aria-busy');
+            b.textContent = origLabel;
+          }
         }
       });
     });
@@ -417,26 +498,66 @@ export async function renderMessagesView(
         const orig = b.dataset.replySubj || '';
         composeSubject = orig.startsWith('Re:') ? orig : `Re: ${orig}`;
         activeTab = 'compose';
-        load();
+        if (cachedData) renderView(cachedData, mySeq);
+        else void load();
       });
     });
-    container.querySelector('#pm-compose-form')?.addEventListener('submit', async (e) => {
+    const composeForm = container.querySelector<HTMLFormElement>('#pm-compose-form');
+    composeForm?.addEventListener('submit', async (e) => {
       e.preventDefault();
+      const submitBtn = composeForm.querySelector<HTMLButtonElement>('button[type="submit"]');
+      if (submitBtn?.disabled) return;
       const to = (container.querySelector('#pm-to') as HTMLInputElement).value.trim();
       const subj = (container.querySelector('#pm-subj') as HTMLInputElement).value.trim();
       const body = (container.querySelector('#pm-body') as HTMLTextAreaElement).value.trim();
+      const origLabel = submitBtn?.textContent || 'Send Message';
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.setAttribute('aria-busy', 'true');
+        submitBtn.textContent = 'Sending...';
+      }
+      let succeeded = false;
       try {
         await platformApi.sendMessage(to, subj, body);
+        succeeded = true;
         if (isStale?.() || mySeq !== innerSeq) return;
         cb.onToast(`Message sent to ${to}!`);
         composeTo = '';
         composeSubject = '';
         activeTab = 'sent';
-        load();
+        void load();
       } catch (err) {
-        cb.onToast((err as Error).message);
+        cb.onToast((err as Error).message || 'Failed to send message.');
+      } finally {
+        if (!succeeded && submitBtn && submitBtn.isConnected) {
+          submitBtn.disabled = false;
+          submitBtn.removeAttribute('aria-busy');
+          submitBtn.textContent = origLabel;
+        }
       }
     });
+  };
+
+  const load = async () => {
+    const mySeq = ++innerSeq;
+    let data: Awaited<ReturnType<typeof platformApi.fetchMessages>>;
+    try {
+      data = await platformApi.fetchMessages();
+    } catch (err) {
+      if (isStale?.() || mySeq !== innerSeq) return;
+      container.innerHTML = `
+        <div class="rbx-panel p-6 text-center space-y-3">
+          <div class="text-sm font-extrabold text-[#b91c1c]">Failed to load Messages</div>
+          <p class="text-xs text-[#556375]">${esc((err as Error)?.message || 'Unexpected error.')}</p>
+          <button id="pm-retry" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs">Retry</button>
+        </div>
+      `;
+      container.querySelector('#pm-retry')?.addEventListener('click', () => { void load(); });
+      return;
+    }
+    if (isStale?.() || mySeq !== innerSeq) return;
+    cachedData = data;
+    renderView(data, mySeq);
   };
   await load();
 }
@@ -452,6 +573,8 @@ export async function renderLeaderboardsView(
   const data = await platformApi.fetchLeaderboards();
   if (isStale?.()) return;
 
+  const lbSpecs = new Map<string, AvatarHydrationSpec>();
+  let lbSeq = 0;
   const renderPlayerList = (
     title: string,
     unit: string,
@@ -462,16 +585,21 @@ export async function renderLeaderboardsView(
       <div class="p-3 divide-y divide-[#e2e8f0] text-xs">
         ${rows.length === 0
           ? `<div class="py-5 text-center text-[#556375]">No records yet. Play rounds to claim the #1 spot!</div>`
-          : rows.map((r, i) => `
+          : rows.map((r, i) => {
+              const key = `lb-${lbSeq++}`;
+              const cached = thumbModCache?.getCachedAvatarPortrait(r.avatar, 'bust', r.customTShirtPixels) || null;
+              if (!cached) lbSpecs.set(key, { cfg: r.avatar, mode: 'bust', customPixels: r.customTShirtPixels });
+              return `
               <div class="py-2 flex items-center justify-between gap-2">
                 <div class="flex items-center gap-2.5 min-w-0 cursor-pointer" role="button" tabindex="0" data-open-user="${esc(r.username)}">
                   <span class="w-6 text-center font-mono font-black tabular-nums ${i === 0 ? 'text-[#854d0e]' : i === 1 ? 'text-rb-text-3' : i === 2 ? 'text-[#b45309]' : 'text-rb-text-3'}">#${i + 1}</span>
-                  <img src="${renderAvatarPortrait(r.avatar, 'bust', r.customTShirtPixels)}" alt="" class="w-8 h-8 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0" />
+                  <img ${cached ? '' : `data-avatar-key="${key}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-8 h-8 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0" />
                   <span class="font-extrabold text-[#196ec7] hover:underline truncate">${esc(r.username)}</span>
                 </div>
                 <span class="font-mono font-extrabold text-[#16202c] shrink-0 tabular-nums">${esc(r.label || `${r.value} ${unit}`)}</span>
               </div>
-            `).join('')
+            `;
+            }).join('')
         }
       </div>
     </section>
@@ -521,4 +649,10 @@ export async function renderLeaderboardsView(
     el.addEventListener('click', open);
     bindKeyActivate(el, open);
   });
+  if (lbSpecs.size > 0) {
+    void loadThumbnails().then((m) => {
+      if (isStale?.() || !container.isConnected) return;
+      m.hydrateAvatarImages(container, lbSpecs);
+    });
+  }
 }

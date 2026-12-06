@@ -294,12 +294,30 @@ export function isItemOwned(item: UnifiedCatalogItem): boolean {
     if (item.kind === 'hat') return isItemFree(item) || u.ownedHats.includes(Number(item.rawId));
     if (item.kind === 'face') return isItemFree(item) || u.ownedFaces.includes(Number(item.rawId));
     if (item.kind === 'tshirt') return isItemFree(item) || u.ownedTShirts.includes(Number(item.rawId));
+    if (item.kind === 'bundle') {
+      const b = BUNDLE_DEFS.find((x) => x.id === String(item.rawId));
+      if (!b) return false;
+      return isItemFree(item) || (
+        (b.hatId === 0 || u.ownedHats.includes(b.hatId)) &&
+        (b.faceId === 0 || u.ownedFaces.includes(b.faceId)) &&
+        (b.tshirtId === 0 || u.ownedTShirts.includes(b.tshirtId))
+      );
+    }
     if (item.kind === 'custom-tshirt') return u.ownedCustomTShirts.includes(String(item.rawId)) || item.creator === u.username;
     return false;
   }
   if (item.kind === 'hat') return isItemFree(item) || store.isHatUnlocked(Number(item.rawId));
   if (item.kind === 'face') return isItemFree(item) || store.isFaceUnlocked(Number(item.rawId));
   if (item.kind === 'tshirt') return isItemFree(item) || store.isTShirtUnlocked(Number(item.rawId));
+  if (item.kind === 'bundle') {
+    const b = BUNDLE_DEFS.find((x) => x.id === String(item.rawId));
+    if (!b) return false;
+    return isItemFree(item) || (
+      store.isHatUnlocked(b.hatId) &&
+      store.isFaceUnlocked(b.faceId) &&
+      store.isTShirtUnlocked(b.tshirtId)
+    );
+  }
   if (item.kind === 'custom-tshirt') return store.get().ownedCustomTShirts.includes(String(item.rawId));
   return false;
 }
@@ -574,7 +592,16 @@ export function mountCatalogItemDetailView(
     if (item.kind === 'hat') base.hat = Number(item.rawId);
     if (item.kind === 'face') base.face = Number(item.rawId);
     if (item.kind === 'tshirt') base.tshirt = Number(item.rawId);
-    if (item.kind === 'bundle') return { cfg: item.previewAvatar, px: null };
+    if (item.kind === 'bundle') {
+      if (!tryOnMine) return { cfg: { ...item.previewAvatar }, px: null };
+      const b = BUNDLE_DEFS.find((x) => x.id === String(item.rawId));
+      if (b) {
+        base.hat = b.hatId;
+        base.face = b.faceId;
+        base.tshirt = b.tshirtId;
+      }
+      return { cfg: base, px: null };
+    }
     if (item.kind === 'custom-tshirt') {
       base.tshirt = 0;
       return { cfg: base, px: item.customPixels || null };
@@ -804,22 +831,30 @@ export function mountCatalogItemDetailView(
     vp.setAvatar(next.cfg, next.px);
   });
 
-  const equipItem = async () => {
-    const av = { ...platformApi.getActiveAvatar() };
-    if (item.kind === 'hat') av.hat = Number(item.rawId);
-    if (item.kind === 'face') av.face = Number(item.rawId);
-    if (item.kind === 'tshirt') av.tshirt = Number(item.rawId);
-    if (item.kind === 'bundle') {
-      const b = BUNDLE_DEFS.find((x) => x.id === item.rawId);
-      if (b) Object.assign(av, b.colors, { hat: b.hatId, face: b.faceId, tshirt: b.tshirtId });
+  let disposed = false;
+
+  const equipItem = async (): Promise<boolean> => {
+    try {
+      const av = { ...platformApi.getActiveAvatar() };
+      if (item.kind === 'hat') av.hat = Number(item.rawId);
+      if (item.kind === 'face') av.face = Number(item.rawId);
+      if (item.kind === 'tshirt') av.tshirt = Number(item.rawId);
+      if (item.kind === 'bundle') {
+        const b = BUNDLE_DEFS.find((x) => x.id === item.rawId);
+        if (b) Object.assign(av, b.colors, { hat: b.hatId, face: b.faceId, tshirt: b.tshirtId });
+      }
+      if (item.kind === 'custom-tshirt') {
+        av.tshirt = 0;
+        await platformApi.updateProfile({ avatar: av, customTShirtId: String(item.rawId), customTShirtPixels: item.customPixels || null });
+      } else {
+        await platformApi.updateProfile({ avatar: av });
+      }
+      if (!disposed) cb.onToast(`Equipped "${item.name}"!`);
+      return true;
+    } catch (err) {
+      if (!disposed) cb.onToast((err as Error).message || 'Failed to equip item.');
+      return false;
     }
-    if (item.kind === 'custom-tshirt') {
-      av.tshirt = 0;
-      await platformApi.updateProfile({ avatar: av, customTShirtId: String(item.rawId), customTShirtPixels: item.customPixels || null });
-    } else {
-      await platformApi.updateProfile({ avatar: av });
-    }
-    cb.onToast(`Equipped "${item.name}"!`);
   };
 
   const buyBtn = container.querySelector<HTMLButtonElement>('#cid-buy');
@@ -829,19 +864,45 @@ export function mountCatalogItemDetailView(
       cb.onRequireAuth();
       return;
     }
+    const origLabel = buyBtn.textContent || 'Buy Now';
     buyBtn.disabled = true;
+    buyBtn.setAttribute('aria-busy', 'true');
+    buyBtn.textContent = 'Buying...';
+    let succeeded = false;
     try {
       await platformApi.buyCatalogItem(item.kind, item.rawId);
+      succeeded = true;
       uiSound('uiPurchase');
       await equipItem();
-      cb.onOpenItem(item.key);
+      if (!disposed) cb.onOpenItem(item.key);
     } catch (err) {
-      buyBtn.disabled = false;
-      cb.onToast((err as Error).message);
+      cb.onToast((err as Error).message || 'Purchase failed.');
+    } finally {
+      if (!succeeded && buyBtn.isConnected) {
+        buyBtn.disabled = false;
+        buyBtn.removeAttribute('aria-busy');
+        buyBtn.textContent = origLabel;
+      }
     }
   });
 
-  container.querySelector('#cid-wear')?.addEventListener('click', () => equipItem());
+  const wearBtn = container.querySelector<HTMLButtonElement>('#cid-wear');
+  wearBtn?.addEventListener('click', async () => {
+    if (wearBtn.disabled) return;
+    const origLabel = wearBtn.textContent || 'Wear Item';
+    wearBtn.disabled = true;
+    wearBtn.setAttribute('aria-busy', 'true');
+    wearBtn.textContent = 'Equipping...';
+    try {
+      await equipItem();
+    } finally {
+      if (wearBtn.isConnected) {
+        wearBtn.disabled = false;
+        wearBtn.removeAttribute('aria-busy');
+        wearBtn.textContent = origLabel;
+      }
+    }
+  });
   container.querySelector('#cid-view-bundle')?.addEventListener('click', () => {
     if (item.bundleOnly) cb.onOpenItem(`bundle:${item.bundleOnly}`);
   });
@@ -857,27 +918,53 @@ export function mountCatalogItemDetailView(
 
   container.querySelectorAll<HTMLButtonElement>('[data-list-resale]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
       const id = btn.dataset.listResale!;
       const inp = container.querySelector<HTMLInputElement>(`[data-resale-input="${id}"]`);
       const price = Number(inp?.value || 0);
+      const origLabel = btn.textContent || 'Sell';
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+      btn.textContent = 'Listing...';
+      let succeeded = false;
       try {
         await platformApi.listForResale(id, price);
+        succeeded = true;
         cb.onToast(`Listed for ${price} R$ (you receive ${computeSellerPayout(price).net} R$ after 30% fee).`);
-        cb.onOpenItem(item.key);
+        if (!disposed) cb.onOpenItem(item.key);
       } catch (err) {
-        cb.onToast((err as Error).message);
+        cb.onToast((err as Error).message || 'Failed to list item for resale.');
+      } finally {
+        if (!succeeded && btn.isConnected) {
+          btn.disabled = false;
+          btn.removeAttribute('aria-busy');
+          btn.textContent = origLabel;
+        }
       }
     });
   });
 
   container.querySelectorAll<HTMLButtonElement>('[data-cancel-resale]').forEach((btn) => {
     btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+      const origLabel = btn.textContent || 'Unlist';
+      btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+      btn.textContent = 'Cancelling...';
+      let succeeded = false;
       try {
         await platformApi.cancelResale(btn.dataset.cancelResale!);
+        succeeded = true;
         cb.onToast('Resale listing cancelled.');
-        cb.onOpenItem(item.key);
+        if (!disposed) cb.onOpenItem(item.key);
       } catch (err) {
-        cb.onToast((err as Error).message);
+        cb.onToast((err as Error).message || 'Failed to cancel resale listing.');
+      } finally {
+        if (!succeeded && btn.isConnected) {
+          btn.disabled = false;
+          btn.removeAttribute('aria-busy');
+          btn.textContent = origLabel;
+        }
       }
     });
   });
@@ -886,15 +973,25 @@ export function mountCatalogItemDetailView(
     btn.addEventListener('click', async () => {
       if (btn.disabled) return;
       if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
+      const origLabel = btn.textContent || 'Buy';
       btn.disabled = true;
+      btn.setAttribute('aria-busy', 'true');
+      btn.textContent = 'Buying...';
+      let succeeded = false;
       try {
         await platformApi.buyResale(btn.dataset.buyResale!);
+        succeeded = true;
         uiSound('uiPurchase');
         cb.onToast(`Purchased Limited "${item.name}"!`);
-        cb.onOpenItem(item.key);
+        if (!disposed) cb.onOpenItem(item.key);
       } catch (err) {
-        btn.disabled = false;
-        cb.onToast((err as Error).message);
+        cb.onToast((err as Error).message || 'Resale purchase failed.');
+      } finally {
+        if (!succeeded && btn.isConnected) {
+          btn.disabled = false;
+          btn.removeAttribute('aria-busy');
+          btn.textContent = origLabel;
+        }
       }
     });
   });
@@ -902,7 +999,24 @@ export function mountCatalogItemDetailView(
   if (!isOffline) {
     const listEl = container.querySelector('#cid-comments-list') as HTMLElement;
     const renderComments = async () => {
-      const comments = await platformApi.fetchItemComments(item.key);
+      let comments: Awaited<ReturnType<typeof platformApi.fetchItemComments>>;
+      try {
+        comments = await platformApi.fetchItemComments(item.key);
+      } catch (err) {
+        if (disposed || !listEl.isConnected) return;
+        listEl.innerHTML = `
+          <div class="rbx-subpanel p-3 flex items-center justify-between gap-2 text-xs">
+            <span class="text-[#b91c1c] font-bold">${esc((err as Error)?.message || 'Failed to load comments.')}</span>
+            <button id="cid-comments-retry" type="button" class="rbx-btn-blue px-3 py-1 rounded text-xs shrink-0">Retry</button>
+          </div>
+        `;
+        listEl.querySelector('#cid-comments-retry')?.addEventListener('click', () => {
+          listEl.innerHTML = `<div class="text-rb-text-3">Loading comments...</div>`;
+          void renderComments();
+        });
+        return;
+      }
+      if (disposed || !listEl.isConnected) return;
       if (comments.length === 0) {
         listEl.innerHTML = `<div class="text-rb-text-3">No comments yet.</div>`;
         return;
@@ -923,25 +1037,46 @@ export function mountCatalogItemDetailView(
         </div>
       `;
       }).join('');
-      if (commentSpecs.size > 0) {
+      if (commentSpecs.size > 0 && !disposed) {
         cancelCommentsHydrate = hydrateAvatarImages(listEl, commentSpecs);
       }
     };
-    renderComments();
+    void renderComments();
 
-    container.querySelector('#cid-comment-form')?.addEventListener('submit', async (e) => {
+    const commentForm = container.querySelector<HTMLFormElement>('#cid-comment-form');
+    commentForm?.addEventListener('submit', async (e) => {
       e.preventDefault();
       if (!platformApi.isOnline() || !platformApi.currentUser) { cb.onRequireAuth(); return; }
       const inp = container.querySelector('#cid-comment-in') as HTMLInputElement;
       if (!inp.value.trim()) return;
-      await platformApi.postItemComment(item.key, inp.value);
-      inp.value = '';
-      renderComments();
+      const submitBtn = commentForm.querySelector<HTMLButtonElement>('button[type="submit"]');
+      if (submitBtn?.disabled) return;
+      const origLabel = submitBtn?.textContent || 'Post';
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.setAttribute('aria-busy', 'true');
+        submitBtn.textContent = 'Posting...';
+      }
+      try {
+        await platformApi.postItemComment(item.key, inp.value);
+        if (disposed) return;
+        inp.value = '';
+        void renderComments();
+      } catch (err) {
+        cb.onToast((err as Error).message || 'Failed to post comment.');
+      } finally {
+        if (submitBtn && submitBtn.isConnected) {
+          submitBtn.disabled = false;
+          submitBtn.removeAttribute('aria-busy');
+          submitBtn.textContent = origLabel;
+        }
+      }
     });
   }
 
   return {
     dispose: () => {
+      disposed = true;
       if (countdownTimer !== null) clearInterval(countdownTimer);
       cancelMoreHydrate();
       if (cancelCommentsHydrate) { cancelCommentsHydrate(); cancelCommentsHydrate = null; }

@@ -6,6 +6,7 @@ import { renderAvatarPortrait } from '../engine/thumbnails';
 import { computeSellerPayout, MAX_TRADE_ITEMS_PER_SIDE } from '../platform/economy';
 import { platformApi } from '../platform/api';
 import type { LimitedInstanceRecord, TradeRecord } from '../../server/types';
+import { trapModalFocus } from './rbDialog';
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -85,25 +86,9 @@ export async function renderTradesPageView(
   let activeTab: 'inbound' | 'outbound' | 'completed' = 'inbound';
   const myId = platformApi.currentUser.id;
   let innerSeq = 0;
+  let cachedData: Awaited<ReturnType<typeof platformApi.fetchTrades>> | null = null;
 
-  const draw = async () => {
-    const mySeq = ++innerSeq;
-    let data: Awaited<ReturnType<typeof platformApi.fetchTrades>>;
-    try {
-      data = await platformApi.fetchTrades();
-    } catch (err) {
-      if (isStale?.() || mySeq !== innerSeq) return;
-      container.innerHTML = `
-        <div class="rbx-panel p-6 text-center space-y-3">
-          <div class="text-sm font-extrabold text-[#b91c1c]">Failed to load Trades</div>
-          <p class="text-xs text-[#556375]">${esc((err as Error)?.message || 'Unexpected error.')}</p>
-          <button id="tr-retry" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs">Retry</button>
-        </div>
-      `;
-      container.querySelector('#tr-retry')?.addEventListener('click', () => { draw(); });
-      return;
-    }
-    if (isStale?.() || mySeq !== innerSeq) return;
+  const renderView = (data: Awaited<ReturnType<typeof platformApi.fetchTrades>>, mySeq: number) => {
     const inbound = data.trades.filter((t) => t.status === 'pending' && t.toUserId === myId);
     const outbound = data.trades.filter((t) => t.status === 'pending' && t.fromUserId === myId);
     const completed = data.trades.filter((t) => t.status !== 'pending');
@@ -124,6 +109,7 @@ export async function renderTradesPageView(
             <h1 class="text-xl font-bold text-[#16202c]">Limited Trades</h1>
             <p class="text-xs text-[#556375]">Swap up to ${MAX_TRADE_ITEMS_PER_SIDE} Limited items per side + optional R$ sweetener (30% fee on R$). Visit any player's profile to start a new trade.</p>
           </div>
+          <button id="tr-refresh" type="button" class="rbx-btn-grey px-3 py-1.5 rounded text-xs">Refresh</button>
         </div>
 
         <div class="rbx-tab-strip">
@@ -150,7 +136,7 @@ export async function renderTradesPageView(
                         <button type="button" data-trade-user="${esc(toName)}" class="text-[#196ec7] hover:underline cursor-pointer">${esc(toName)}</button>
                         <span class="text-rb-text-3 font-normal ml-2">${new Date(tr.createdAt).toLocaleString()}</span>
                       </div>
-                      <div class="flex items-center gap-2">
+                      <div class="flex items-center gap-2" data-tr-actions="${esc(tr.id)}">
                         ${statusBadge(tr.status)}
                         ${tr.status === 'pending' && isInbound ? `
                           <button type="button" data-tr-act="accept" data-tr-id="${esc(tr.id)}" class="rbx-btn-play px-3 py-1 rounded text-xs">Accept</button>
@@ -190,8 +176,13 @@ export async function renderTradesPageView(
       </div>
     `;
 
+    container.querySelector('#tr-refresh')?.addEventListener('click', () => { void fetchAndDraw(); });
     container.querySelectorAll<HTMLButtonElement>('[data-ttab]').forEach((b) => {
-      b.addEventListener('click', () => { activeTab = b.dataset.ttab as typeof activeTab; draw(); });
+      b.addEventListener('click', () => {
+        activeTab = b.dataset.ttab as typeof activeTab;
+        if (cachedData) renderView(cachedData, mySeq);
+        else void fetchAndDraw();
+      });
     });
     container.querySelectorAll<HTMLElement>('[data-trade-item]').forEach((el) => {
       const open = () => cb.onOpenItem(el.dataset.tradeItem!);
@@ -204,23 +195,58 @@ export async function renderTradesPageView(
     container.querySelectorAll<HTMLButtonElement>('[data-tr-act]').forEach((b) => {
       b.addEventListener('click', async () => {
         if (b.disabled) return;
-        b.disabled = true;
+        const trId = b.dataset.trId!;
         const act = b.dataset.trAct as 'accept' | 'decline' | 'cancel';
+        const group = Array.from(container.querySelectorAll<HTMLButtonElement>(`[data-tr-act][data-tr-id="${CSS.escape ? CSS.escape(trId) : trId}"]`));
+        const origLabel = b.textContent || '';
+        const loadingLabel = act === 'accept' ? 'Accepting...' : act === 'decline' ? 'Declining...' : 'Cancelling...';
+        group.forEach((btn) => { btn.disabled = true; });
+        b.setAttribute('aria-busy', 'true');
+        b.textContent = loadingLabel;
+        let succeeded = false;
         try {
-          await platformApi.respondToTrade(b.dataset.trId!, act);
+          await platformApi.respondToTrade(trId, act);
+          succeeded = true;
           if (isStale?.() || mySeq !== innerSeq) return;
           cb.onToast(`Trade ${act === 'accept' ? 'accepted' : act === 'decline' ? 'declined' : 'cancelled'}!`);
           cb.onChanged();
-          draw();
+          void fetchAndDraw();
         } catch (err) {
-          b.disabled = false;
-          cb.onToast((err as Error).message);
+          cb.onToast((err as Error).message || 'Trade action failed.');
+        } finally {
+          if (!succeeded && b.isConnected) {
+            group.forEach((btn) => { btn.disabled = false; });
+            b.removeAttribute('aria-busy');
+            b.textContent = origLabel;
+          }
         }
       });
     });
   };
 
-  await draw();
+  const fetchAndDraw = async () => {
+    const mySeq = ++innerSeq;
+    let data: Awaited<ReturnType<typeof platformApi.fetchTrades>>;
+    try {
+      data = await platformApi.fetchTrades();
+    } catch (err) {
+      if (isStale?.() || mySeq !== innerSeq) return;
+      container.innerHTML = `
+        <div class="rbx-panel p-6 text-center space-y-3">
+          <div class="text-sm font-extrabold text-[#b91c1c]">Failed to load Trades</div>
+          <p class="text-xs text-[#556375]">${esc((err as Error)?.message || 'Unexpected error.')}</p>
+          <button id="tr-retry" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs">Retry</button>
+        </div>
+      `;
+      container.querySelector('#tr-retry')?.addEventListener('click', () => { void fetchAndDraw(); });
+      return;
+    }
+    if (isStale?.() || mySeq !== innerSeq) return;
+    cachedData = data;
+    renderView(data, mySeq);
+  };
+
+  await fetchAndDraw();
 }
 
 export async function openTradeComposerModal(
@@ -252,17 +278,11 @@ export async function openTradeComposerModal(
   let offerBux = 0;
   let requestBux = 0;
 
-  let escBound = false;
-  const onEsc = (ev: KeyboardEvent) => {
-    if (ev.key === 'Escape') {
-      ev.preventDefault();
-      close();
-    }
-  };
+  let releaseFocusTrap: (() => void) | null = null;
   const cleanup = () => {
-    if (escBound) {
-      window.removeEventListener('keydown', onEsc);
-      escBound = false;
+    if (releaseFocusTrap) {
+      releaseFocusTrap();
+      releaseFocusTrap = null;
     }
   };
   const close = () => {
@@ -270,127 +290,155 @@ export async function openTradeComposerModal(
     host.innerHTML = '';
   };
 
-  const render = () => {
-    const pickGrid = (list: LimitedInstanceRecord[], selected: Set<string>, side: 'mine' | 'theirs') => {
-      if (list.length === 0) {
-        return `<div class="text-xs text-rb-text-3 italic py-4 text-center">No unlisted Limited items available.</div>`;
-      }
-      return `<div class="grid grid-cols-2 gap-2 max-h-56 overflow-y-auto">
-        ${list.map((inst) => {
-          const def = getOfficialItemDef(inst.itemKey);
-          const name = def?.name || inst.itemKey;
-          const img = renderAvatarPortrait(itemAvatarFor(inst.itemKey), def?.kind === 'tshirt' ? 'full' : 'bust');
-          const active = selected.has(inst.id);
-          return `
-            <button type="button" data-pick-side="${side}" data-pick-id="${esc(inst.id)}"
-              class="rbx-subpanel p-2 flex items-center gap-2 text-left cursor-pointer ${active ? 'border-2 border-[#196ec7] bg-[#eef5ff]' : ''}">
-              <img src="${img}" alt="${esc(name)}" class="w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
-              <div class="min-w-0">
-                <div class="text-[11px] font-extrabold text-[#143d70] truncate">${esc(name)}</div>
-                <div class="text-rb-sm text-[#556375] tabular-nums">${inst.serial !== null ? `#${inst.serial}` : 'Limited'}</div>
-              </div>
-            </button>`;
-        }).join('')}
-      </div>`;
-    };
-
-    host.innerHTML = `
-      <div class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4" id="trc-backdrop" role="dialog" aria-modal="true" aria-label="Trade with ${esc(targetUsername)}">
-        <div class="rbx-panel w-full max-w-3xl max-h-[90vh] overflow-hidden flex flex-col">
-          <div class="rbx-modal-header px-4 py-2.5 flex items-center justify-between shrink-0">
-            <h2 class="text-sm font-bold">Trade with ${esc(targetUsername)}</h2>
-            <button id="trc-close" type="button" class="text-xs font-bold text-blue-100 hover:text-white cursor-pointer">Close</button>
-          </div>
-          <div class="p-5 space-y-4 overflow-y-auto">
-
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-            <div class="space-y-2">
-              <div class="text-xs font-extrabold text-[#134a8a]">Your Offer (${selectedMine.size}/${MAX_TRADE_ITEMS_PER_SIDE})</div>
-              ${pickGrid(myTradable, selectedMine, 'mine')}
-              <label class="block text-xs font-bold text-[#334155]">
-                Add R$ (you have ${platformApi.currentUser!.roadbux} R$):
-                <input id="trc-offer-bux" type="number" min="0" max="${platformApi.currentUser!.roadbux}" step="1" value="${offerBux}"
-                  class="mt-1 w-full rb-input px-2 py-1 text-xs tabular-nums" />
-              </label>
-              <div id="trc-offer-net" class="text-[11px] text-[#15803d] min-h-[16px] tabular-nums">${offerBux > 0 ? `${esc(targetUsername)} receives ${computeSellerPayout(offerBux).net} R$ (30% fee)` : ''}</div>
-            </div>
-
-            <div class="space-y-2">
-              <div class="text-xs font-extrabold text-[#134a8a] tabular-nums">${esc(targetUsername)}'s Items (${selectedTheirs.size}/${MAX_TRADE_ITEMS_PER_SIDE})</div>
-              ${pickGrid(theirTradable, selectedTheirs, 'theirs')}
-              <label class="block text-xs font-bold text-[#334155]">
-                Request R$:
-                <input id="trc-req-bux" type="number" min="0" max="1000000" step="1" value="${requestBux}"
-                  class="mt-1 w-full rb-input px-2 py-1 text-xs tabular-nums" />
-              </label>
-              <div id="trc-req-net" class="text-[11px] text-[#15803d] min-h-[16px] tabular-nums">${requestBux > 0 ? `You receive ${computeSellerPayout(requestBux).net} R$ (30% fee)` : ''}</div>
-            </div>
-          </div>
-
-          <div class="flex items-center justify-end gap-2 pt-2 border-t border-[#cfd6e0]">
-            <button id="trc-cancel" type="button" class="rbx-btn-grey px-4 py-2 rounded text-xs">Cancel</button>
-            <button id="trc-send" type="button" class="rbx-btn-play px-5 py-2 rounded text-xs">Send Trade Offer</button>
-          </div>
-          </div>
-        </div>
-      </div>
-    `;
-
-    if (!escBound) {
-      window.addEventListener('keydown', onEsc);
-      escBound = true;
+  const pickGrid = (list: LimitedInstanceRecord[], selected: Set<string>, side: 'mine' | 'theirs') => {
+    if (list.length === 0) {
+      return `<div class="text-xs text-rb-text-3 italic py-4 text-center">No unlisted Limited items available.</div>`;
     }
-    host.querySelector('#trc-close')?.addEventListener('click', close);
-    host.querySelector('#trc-cancel')?.addEventListener('click', close);
-    host.querySelector('#trc-backdrop')?.addEventListener('click', (e) => { if (e.target === e.currentTarget) close(); });
-
-    host.querySelectorAll<HTMLButtonElement>('[data-pick-id]').forEach((b) => {
-      b.addEventListener('click', () => {
-        const set = b.dataset.pickSide === 'mine' ? selectedMine : selectedTheirs;
-        const id = b.dataset.pickId!;
-        if (set.has(id)) set.delete(id);
-        else if (set.size < MAX_TRADE_ITEMS_PER_SIDE) set.add(id);
-        render();
-      });
-    });
-
-    const offerInp = host.querySelector<HTMLInputElement>('#trc-offer-bux');
-    const reqInp = host.querySelector<HTMLInputElement>('#trc-req-bux');
-    const updateFeePreviews = () => {
-      const oNet = host.querySelector('#trc-offer-net');
-      const rNet = host.querySelector('#trc-req-net');
-      if (oNet) oNet.textContent = offerBux > 0 ? `${targetUsername} receives ${computeSellerPayout(offerBux).net} R$ (30% fee)` : '';
-      if (rNet) rNet.textContent = requestBux > 0 ? `You receive ${computeSellerPayout(requestBux).net} R$ (30% fee)` : '';
-    };
-    offerInp?.addEventListener('input', () => {
-      offerBux = Math.max(0, Math.floor(Number(offerInp.value) || 0));
-      if (offerBux > 0 && requestBux > 0) { requestBux = 0; if (reqInp) reqInp.value = '0'; }
-      updateFeePreviews();
-    });
-    reqInp?.addEventListener('input', () => {
-      requestBux = Math.max(0, Math.floor(Number(reqInp.value) || 0));
-      if (requestBux > 0 && offerBux > 0) { offerBux = 0; if (offerInp) offerInp.value = '0'; }
-      updateFeePreviews();
-    });
-
-    host.querySelector('#trc-send')?.addEventListener('click', async () => {
-      try {
-        await platformApi.createTrade({
-          toUsername: targetUsername,
-          offerInstanceIds: Array.from(selectedMine),
-          offerBux,
-          requestInstanceIds: Array.from(selectedTheirs),
-          requestBux,
-        });
-        close();
-        cb.onToast(`Trade offer sent to ${targetUsername}!`);
-        cb.onCreated();
-      } catch (err) {
-        cb.onToast((err as Error).message);
-      }
-    });
+    return `<div class="grid grid-cols-2 gap-2 max-h-56 overflow-y-auto">
+      ${list.map((inst) => {
+        const def = getOfficialItemDef(inst.itemKey);
+        const name = def?.name || inst.itemKey;
+        const img = renderAvatarPortrait(itemAvatarFor(inst.itemKey), def?.kind === 'tshirt' ? 'full' : 'bust');
+        const active = selected.has(inst.id);
+        return `
+          <button type="button" data-pick-side="${side}" data-pick-id="${esc(inst.id)}" aria-pressed="${active}"
+            class="rbx-subpanel p-2 flex items-center gap-2 text-left cursor-pointer ${active ? 'border-2 border-[#196ec7] bg-[#eef5ff]' : ''}">
+            <img src="${img}" alt="${esc(name)}" class="w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
+            <div class="min-w-0">
+              <div class="text-[11px] font-extrabold text-[#143d70] truncate">${esc(name)}</div>
+              <div class="text-rb-sm text-[#556375] tabular-nums">${inst.serial !== null ? `#${inst.serial}` : 'Limited'}</div>
+            </div>
+          </button>`;
+      }).join('')}
+    </div>`;
   };
 
-  render();
+  host.innerHTML = `
+    <div class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4" id="trc-backdrop">
+      <div class="rbx-panel w-full max-w-3xl max-h-[90vh] overflow-hidden flex flex-col" role="dialog" aria-modal="true" aria-label="Trade with ${esc(targetUsername)}">
+        <div class="rbx-modal-header px-4 py-2.5 flex items-center justify-between shrink-0">
+          <h2 class="text-sm font-bold">Trade with ${esc(targetUsername)}</h2>
+          <button id="trc-close" type="button" class="text-xs font-bold text-blue-100 hover:text-white cursor-pointer">Close</button>
+        </div>
+        <div class="p-5 space-y-4 overflow-y-auto">
+
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div class="space-y-2">
+            <div id="trc-mine-count" class="text-xs font-extrabold text-[#134a8a] tabular-nums">Your Offer (${selectedMine.size}/${MAX_TRADE_ITEMS_PER_SIDE})</div>
+            ${pickGrid(myTradable, selectedMine, 'mine')}
+            <label class="block text-xs font-bold text-[#334155]">
+              Add R$ (you have ${platformApi.currentUser!.roadbux} R$):
+              <input id="trc-offer-bux" type="number" min="0" max="${platformApi.currentUser!.roadbux}" step="1" value="${offerBux}"
+                class="mt-1 w-full rb-input px-2 py-1 text-xs tabular-nums" />
+            </label>
+            <div id="trc-offer-net" class="text-[11px] text-[#15803d] min-h-[16px] tabular-nums"></div>
+          </div>
+
+          <div class="space-y-2">
+            <div id="trc-theirs-count" class="text-xs font-extrabold text-[#134a8a] tabular-nums">${esc(targetUsername)}'s Items (${selectedTheirs.size}/${MAX_TRADE_ITEMS_PER_SIDE})</div>
+            ${pickGrid(theirTradable, selectedTheirs, 'theirs')}
+            <label class="block text-xs font-bold text-[#334155]">
+              Request R$:
+              <input id="trc-req-bux" type="number" min="0" max="1000000" step="1" value="${requestBux}"
+                class="mt-1 w-full rb-input px-2 py-1 text-xs tabular-nums" />
+            </label>
+            <div id="trc-req-net" class="text-[11px] text-[#15803d] min-h-[16px] tabular-nums"></div>
+          </div>
+        </div>
+
+        <div class="flex items-center justify-end gap-2 pt-2 border-t border-[#cfd6e0]">
+          <button id="trc-cancel" type="button" class="rbx-btn-grey px-4 py-2 rounded text-xs">Cancel</button>
+          <button id="trc-send" type="button" class="rbx-btn-play px-5 py-2 rounded text-xs">Send Trade Offer</button>
+        </div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const dialogEl = host.querySelector<HTMLElement>('[role="dialog"]');
+  if (dialogEl) {
+    releaseFocusTrap = trapModalFocus(dialogEl, { onEscape: close });
+  }
+  host.querySelector('#trc-close')?.addEventListener('click', close);
+  host.querySelector('#trc-cancel')?.addEventListener('click', close);
+  host.querySelector('#trc-backdrop')?.addEventListener('click', (e) => { if (e.target === e.currentTarget) close(); });
+
+  const mineCountEl = host.querySelector('#trc-mine-count');
+  const theirsCountEl = host.querySelector('#trc-theirs-count');
+  host.querySelectorAll<HTMLButtonElement>('[data-pick-id]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const isMine = b.dataset.pickSide === 'mine';
+      const set = isMine ? selectedMine : selectedTheirs;
+      const id = b.dataset.pickId!;
+      if (set.has(id)) {
+        set.delete(id);
+      } else if (set.size < MAX_TRADE_ITEMS_PER_SIDE) {
+        set.add(id);
+      } else {
+        return;
+      }
+      const active = set.has(id);
+      b.setAttribute('aria-pressed', String(active));
+      b.classList.toggle('border-2', active);
+      b.classList.toggle('border-[#196ec7]', active);
+      b.classList.toggle('bg-[#eef5ff]', active);
+      if (isMine && mineCountEl) {
+        mineCountEl.textContent = `Your Offer (${selectedMine.size}/${MAX_TRADE_ITEMS_PER_SIDE})`;
+      } else if (!isMine && theirsCountEl) {
+        theirsCountEl.textContent = `${targetUsername}'s Items (${selectedTheirs.size}/${MAX_TRADE_ITEMS_PER_SIDE})`;
+      }
+    });
+  });
+
+  const offerInp = host.querySelector<HTMLInputElement>('#trc-offer-bux');
+  const reqInp = host.querySelector<HTMLInputElement>('#trc-req-bux');
+  const updateFeePreviews = () => {
+    const oNet = host.querySelector('#trc-offer-net');
+    const rNet = host.querySelector('#trc-req-net');
+    if (oNet) oNet.textContent = offerBux > 0 ? `${targetUsername} receives ${computeSellerPayout(offerBux).net} R$ (30% fee)` : '';
+    if (rNet) rNet.textContent = requestBux > 0 ? `You receive ${computeSellerPayout(requestBux).net} R$ (30% fee)` : '';
+  };
+  offerInp?.addEventListener('input', () => {
+    offerBux = Math.max(0, Math.floor(Number(offerInp.value) || 0));
+    if (offerBux > 0 && requestBux > 0) { requestBux = 0; if (reqInp) reqInp.value = '0'; }
+    updateFeePreviews();
+  });
+  reqInp?.addEventListener('input', () => {
+    requestBux = Math.max(0, Math.floor(Number(reqInp.value) || 0));
+    if (requestBux > 0 && offerBux > 0) { offerBux = 0; if (offerInp) offerInp.value = '0'; }
+    updateFeePreviews();
+  });
+
+  const sendBtn = host.querySelector<HTMLButtonElement>('#trc-send');
+  sendBtn?.addEventListener('click', async () => {
+    if (sendBtn.disabled) return;
+    const origLabel = sendBtn.textContent || 'Send Trade Offer';
+    sendBtn.disabled = true;
+    sendBtn.setAttribute('aria-busy', 'true');
+    sendBtn.textContent = 'Sending...';
+    let closed = false;
+    try {
+      await platformApi.createTrade({
+        toUsername: targetUsername,
+        offerInstanceIds: Array.from(selectedMine),
+        offerBux,
+        requestInstanceIds: Array.from(selectedTheirs),
+        requestBux,
+      });
+      closed = true;
+      close();
+      cb.onToast(`Trade offer sent to ${targetUsername}!`);
+      cb.onCreated();
+    } catch (err) {
+      cb.onToast((err as Error).message || 'Failed to send trade offer.');
+    } finally {
+      if (!closed && sendBtn.isConnected) {
+        sendBtn.disabled = false;
+        sendBtn.removeAttribute('aria-busy');
+        sendBtn.textContent = origLabel;
+      }
+    }
+  });
+
   return cleanup;
 }

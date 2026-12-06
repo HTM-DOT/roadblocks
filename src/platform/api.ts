@@ -138,6 +138,10 @@ export interface FriendsData {
 const DISCOVERY_RAW_URL = 'https://raw.githubusercontent.com/HTM-DOT/roadblocks/server-endpoint/server.json';
 const DISCOVERY_API_URL = 'https://api.github.com/repos/HTM-DOT/roadblocks/contents/server.json?ref=server-endpoint';
 const DISCOVERY_CACHE_MS = 60_000;
+const API_FETCH_TIMEOUT_MS = 15_000;
+const WS_RECONNECT_BASE_MS = 1200;
+const WS_RECONNECT_MAX_MS = 20_000;
+const WS_HEALTH_REPROBE_AFTER = 3;
 
 function isStaticFrontendHost(hostname: string): boolean {
   const h = hostname.toLowerCase();
@@ -184,6 +188,7 @@ export class PlatformClient {
   private liveSig = '';
   private liveTimer = 0;
   public lastConnectError = '';
+  public sessionExpiredMessage = '';
 
   // Online-only synced state
   public wsServers: LiveWsServerInfo[] = [];
@@ -211,12 +216,16 @@ export class PlatformClient {
   private placeGamepassesCache = new Map<string, PlaceGamepassRecord[]>();
 
   private ws: WebSocket | null = null;
-  private reconnectTimer = 0;
-  private wsHeartbeatTimer = 0;
+  private wsAuthReady = false;
+  private wsReconnectAttempts = 0;
+  private wsBlockedByKick = false;
+  private reconnectTimer: ReturnType<typeof setTimeout> | number = 0;
+  private wsHeartbeatTimer: ReturnType<typeof setInterval> | number = 0;
   // Friends/presence are re-fetched on a timer: presence_list events can be missed (WS drop, hidden tab).
-  private socialPollTimer = 0;
+  private socialPollTimer: ReturnType<typeof setInterval> | number = 0;
   private activeRoomSession: { serverId: string; sessionToken: string } | null = null;
   private listeners = new Set<Listener>();
+  private sessionExpiredListeners = new Set<(reason: string) => void>();
   private binaryHandler: BinaryHandler | null = null;
   private pendingBinaryFrames: ArrayBuffer[] = [];
   private roomEventHandler: RoomEventHandler | null = null;
@@ -295,6 +304,30 @@ export class PlatformClient {
   public subscribe(fn: Listener): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
+  }
+
+  public onSessionExpired(fn: (reason: string) => void): () => void {
+    this.sessionExpiredListeners.add(fn);
+    return () => this.sessionExpiredListeners.delete(fn);
+  }
+
+  private handleExpiredSession(reason: string): void {
+    if (!this.token && !this.currentUser) return;
+    this.token = null;
+    this.currentUser = null;
+    try { localStorage.removeItem(ONLINE_TOKEN_KEY); } catch { /* ignore */ }
+    this.friendsData = { friends: [], incoming: [], outgoing: [] };
+    this.notifications = [];
+    this.unreadNotifications = 0;
+    this.sessionExpiredMessage = reason;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.wsAuthReady = false;
+      this.sendWsJson({ type: 'auth', token: null, username: this.guestName, avatar: store.get().avatar });
+    }
+    for (const fn of this.sessionExpiredListeners) {
+      try { fn(reason); } catch { /* ignore */ }
+    }
+    this.emit();
   }
 
   private emit(): void {
@@ -457,6 +490,8 @@ export class PlatformClient {
     }
     this.mode = 'connecting';
     this.lastConnectError = '';
+    this.wsBlockedByKick = false;
+    this.wsReconnectAttempts = 0;
     this.emit();
 
     const useDiscovery = !this.hasCustomServerUrl && isStaticFrontendHost(window.location.hostname);
@@ -492,23 +527,63 @@ export class PlatformClient {
     return false;
   }
 
-  private async apiFetch<T>(path: string, opts: RequestInit = {}): Promise<T> {
+  private async apiFetch<T>(path: string, opts: RequestInit & { timeoutMs?: number } = {}): Promise<T> {
     if (!this.serverUrl) throw new Error('Offline mode');
+    const { timeoutMs = API_FETCH_TIMEOUT_MS, signal: externalSignal, ...fetchOpts } = opts;
     const headers: Record<string, string> = {
-      ...(opts.headers as Record<string, string> | undefined),
+      ...(fetchOpts.headers as Record<string, string> | undefined),
     };
-    if (opts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+    if (fetchOpts.body && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+    const hadSession = Boolean(this.token || this.currentUser);
     if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
-    const res = await fetch(`${this.serverUrl}${path}`, {
-      ...opts,
-      headers,
-      credentials: 'include',
-    });
-    const text = await res.text();
+
+    const ctrl = new AbortController();
+    let timedOut = false;
+    const onExternalAbort = () => ctrl.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) ctrl.abort();
+      else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const timer = timeoutMs > 0
+      ? globalThis.setTimeout(() => {
+          timedOut = true;
+          ctrl.abort();
+        }, timeoutMs)
+      : null;
+
+    let res: Response;
+    let text: string;
+    try {
+      res = await fetch(`${this.serverUrl}${path}`, {
+        ...fetchOpts,
+        headers,
+        credentials: 'include',
+        signal: ctrl.signal,
+      });
+      text = await res.text();
+    } catch (err) {
+      if (timedOut) {
+        throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`);
+      }
+      throw err;
+    } finally {
+      if (timer !== null) globalThis.clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    }
+
     let json: Record<string, unknown> = {};
     try { json = text ? JSON.parse(text) : {}; } catch { /* ignore */ }
     if (!res.ok) {
-      throw new Error(String(json.error || `Request failed (${res.status})`));
+      const errMsg = String(json.error || `Request failed (${res.status})`);
+      if (
+        res.status === 401 &&
+        hadSession &&
+        !path.startsWith('/api/auth/login') &&
+        !path.startsWith('/api/auth/signup')
+      ) {
+        this.handleExpiredSession(errMsg);
+      }
+      throw new Error(errMsg);
     }
     return json as T;
   }
@@ -584,29 +659,64 @@ export class PlatformClient {
   }
 
   // --- Persistent WebSocket (/ws) ---
+  private computeNextWsReconnectDelayMs(): number {
+    const attempt = this.wsReconnectAttempts++;
+    const expDelay = Math.min(WS_RECONNECT_MAX_MS, Math.round(WS_RECONNECT_BASE_MS * Math.pow(2, attempt)));
+    const jitterFactor = 0.85 + Math.random() * 0.3;
+    return Math.min(WS_RECONNECT_MAX_MS, Math.max(WS_RECONNECT_BASE_MS, Math.round(expDelay * jitterFactor)));
+  }
+
+  private async attemptWsReconnect(): Promise<void> {
+    if (this.appMode !== 'online' || this.mode !== 'online' || this.wsBlockedByKick) return;
+    if (this.wsReconnectAttempts >= WS_HEALTH_REPROBE_AFTER) {
+      let healthy = await this.probeHealth(this.serverUrl);
+      if (!healthy && !this.hasCustomServerUrl && isStaticFrontendHost(window.location.hostname)) {
+        const fresh = await this.resolveDiscoveredServerUrl(true);
+        if (fresh && fresh !== this.serverUrl) {
+          this.serverUrl = fresh;
+          healthy = await this.probeHealth(this.serverUrl);
+        }
+      }
+      if (!healthy) {
+        this.mode = 'offline';
+        this.lastConnectError = 'Lost connection to Roadblocks Online server.';
+        this.closeWebSocket();
+        this.emit();
+        return;
+      }
+    }
+    if (this.appMode === 'online' && this.mode === 'online' && !this.wsBlockedByKick) {
+      this.openWebSocket();
+    }
+  }
+
   private openWebSocket(): void {
-    this.closeWebSocket();
-    if (!this.isOnline() || !this.serverUrl) return;
+    this.closeWebSocket(false);
+    if (!this.isOnline() || !this.serverUrl || this.wsBlockedByKick) return;
     const wsUrl = this.serverUrl.replace(/^http/i, 'ws') + '/ws';
     try {
       const ws = new WebSocket(wsUrl);
       ws.binaryType = 'arraybuffer';
       this.ws = ws;
+      this.wsAuthReady = false;
       ws.onopen = () => {
+        if (this.ws !== ws) return;
+        this.wsReconnectAttempts = 0;
         this.sendWsJson({
           type: 'auth',
           token: this.token,
           username: this.getActiveUsername(),
           avatar: this.getActiveAvatar(),
         });
-        window.clearInterval(this.wsHeartbeatTimer);
-        this.wsHeartbeatTimer = window.setInterval(() => {
+        globalThis.clearInterval(this.wsHeartbeatTimer);
+        this.wsHeartbeatTimer = globalThis.setInterval(() => {
           this.sendWsJson({ type: 'ping', ts: Date.now() });
         }, 10_000);
-        window.clearInterval(this.socialPollTimer);
-        this.socialPollTimer = window.setInterval(() => { void this.refreshSocial(); }, 20_000);
+        globalThis.clearInterval(this.socialPollTimer);
+        this.socialPollTimer = globalThis.setInterval(() => { void this.refreshSocial(); }, 20_000);
       };
       ws.onmessage = (ev) => {
+        if (this.ws !== ws) return;
         if (ev.data instanceof ArrayBuffer) {
           if (this.binaryHandler) {
             this.binaryHandler(ev.data);
@@ -618,6 +728,7 @@ export class PlatformClient {
         try {
           const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
           if (msg.type === 'auth_ok') {
+            this.wsAuthReady = true;
             void this.refreshSocial();
             // Rejoin ONLY after server confirms auth so player rejoins authenticated (not as guest!)
             if (this.activeRoomSession) {
@@ -646,6 +757,8 @@ export class PlatformClient {
           } else if (msg.type === 'room_joined' || msg.type === 'room_error' || msg.type === 'host_migrated' || msg.type === 'room_rejoined') {
             if ((msg.type === 'room_joined' || msg.type === 'room_rejoined') && typeof msg.serverId === 'string' && typeof msg.sessionToken === 'string') {
               this.activeRoomSession = { serverId: msg.serverId, sessionToken: msg.sessionToken };
+            } else if (msg.type === 'room_error') {
+              this.activeRoomSession = null;
             }
             if (msg.type === 'room_rejoined' && this.ws) {
               this.roomEventHandler?.({ ...msg, type: 'ws_reconnected', ws: this.ws });
@@ -655,34 +768,53 @@ export class PlatformClient {
           }
         } catch { /* ignore */ }
       };
-      ws.onclose = () => {
+      ws.onclose = (ev) => {
+        if (this.ws !== ws) return;
         this.ws = null;
-        window.clearInterval(this.wsHeartbeatTimer);
+        this.wsAuthReady = false;
+        globalThis.clearInterval(this.wsHeartbeatTimer);
         this.wsHeartbeatTimer = 0;
-        window.clearInterval(this.socialPollTimer);
+        globalThis.clearInterval(this.socialPollTimer);
         this.socialPollTimer = 0;
+        if (ev && ev.code === 4003) {
+          this.wsBlockedByKick = true;
+          this.activeRoomSession = null;
+          globalThis.clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = 0;
+          this.roomEventHandler?.({
+            type: 'room_error',
+            error: ev.reason || 'Disconnected by server.',
+          });
+          this.emit();
+          return;
+        }
         if (this.activeRoomSession) {
           this.roomEventHandler?.({ type: 'ws_disconnected' });
         }
         if (this.appMode === 'online' && this.mode === 'online') {
-          window.clearTimeout(this.reconnectTimer);
-          this.reconnectTimer = window.setTimeout(() => {
-            this.openWebSocket();
-          }, 1200);
+          const delay = this.computeNextWsReconnectDelayMs();
+          globalThis.clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = globalThis.setTimeout(() => {
+            this.reconnectTimer = 0;
+            void this.attemptWsReconnect();
+          }, delay);
         }
       };
     } catch {
       this.ws = null;
+      this.wsAuthReady = false;
     }
   }
 
-  private closeWebSocket(): void {
-    window.clearTimeout(this.reconnectTimer);
+  private closeWebSocket(resetBackoff = true): void {
+    globalThis.clearTimeout(this.reconnectTimer);
     this.reconnectTimer = 0;
-    window.clearInterval(this.wsHeartbeatTimer);
+    globalThis.clearInterval(this.wsHeartbeatTimer);
     this.wsHeartbeatTimer = 0;
-    window.clearInterval(this.socialPollTimer);
+    globalThis.clearInterval(this.socialPollTimer);
     this.socialPollTimer = 0;
+    this.wsAuthReady = false;
+    if (resetBackoff) this.wsReconnectAttempts = 0;
     if (this.ws) {
       try { this.ws.onclose = null; this.ws.close(); } catch { /* ignore */ }
       this.ws = null;
@@ -698,16 +830,22 @@ export class PlatformClient {
   }
 
   public async waitForWebSocket(timeoutMs = 5000): Promise<WebSocket> {
+    if (this.wsBlockedByKick) {
+      throw new Error('Disconnected by server.');
+    }
     const existing = this.getWebSocket();
-    if (existing) return existing;
+    if (existing && this.wsAuthReady) return existing;
     if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
       this.openWebSocket();
     }
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
+      if (this.wsBlockedByKick) {
+        throw new Error('Disconnected by server.');
+      }
       const open = this.getWebSocket();
-      if (open) return open;
-      await new Promise((r) => setTimeout(r, 60));
+      if (open && this.wsAuthReady) return open;
+      await new Promise((r) => setTimeout(r, 40));
     }
     throw new Error('Timed out connecting to Roadblocks Online WebSocket.');
   }
@@ -731,30 +869,34 @@ export class PlatformClient {
 
   public async createOrJoinWsRoom(
     action: 'create_room' | 'join_room',
-    params: Record<string, unknown>
+    params: Record<string, unknown>,
+    timeoutMs = 6000
   ): Promise<{ serverId: string; placeId: string; isHost: boolean; authoritativeServer?: boolean; slot: number; serverName: string; sessionToken?: string }> {
     await this.waitForWebSocket(5000);
     return new Promise((resolve, reject) => {
       const ws = this.getWebSocket();
       if (!ws) { reject(new Error('WebSocket not connected')); return; }
-      const timer = window.setTimeout(() => {
-        this.roomEventHandler = null;
-        reject(new Error('Timed out joining Online Server'));
-      }, 6000);
       const prevHandler = this.roomEventHandler;
-      this.roomEventHandler = (ev) => {
+      const wrappedHandler: RoomEventHandler = (ev) => {
         if (ev.type === 'room_joined') {
-          window.clearTimeout(timer);
-          this.roomEventHandler = prevHandler;
+          globalThis.clearTimeout(timer);
+          if (this.roomEventHandler === wrappedHandler) this.roomEventHandler = prevHandler;
           resolve(ev as unknown as { serverId: string; placeId: string; isHost: boolean; authoritativeServer?: boolean; slot: number; serverName: string; sessionToken?: string });
         } else if (ev.type === 'room_error') {
-          window.clearTimeout(timer);
-          this.roomEventHandler = prevHandler;
+          globalThis.clearTimeout(timer);
+          if (this.roomEventHandler === wrappedHandler) this.roomEventHandler = prevHandler;
           reject(new Error(String(ev.error || 'Failed to join room')));
         } else {
           prevHandler?.(ev);
         }
       };
+      const timer = globalThis.setTimeout(() => {
+        if (this.roomEventHandler === wrappedHandler) {
+          this.roomEventHandler = prevHandler;
+        }
+        reject(new Error('Timed out joining Online Server'));
+      }, timeoutMs);
+      this.roomEventHandler = wrappedHandler;
       this.sendWsJson({ type: action, ...params });
     });
   }
@@ -768,8 +910,13 @@ export class PlatformClient {
     this.token = res.token;
     localStorage.setItem(ONLINE_TOKEN_KEY, res.token);
     this.currentUser = res.user;
+    this.sessionExpiredMessage = '';
+    this.wsBlockedByKick = false;
     this.dailyStipendBanner = res.dailyStipendAwarded;
-    this.sendWsJson({ type: 'auth', token: this.token });
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.wsAuthReady = false;
+      this.sendWsJson({ type: 'auth', token: this.token });
+    }
     await this.refreshSocial();
     this.emit();
     return res.user;
@@ -783,8 +930,13 @@ export class PlatformClient {
     this.token = res.token;
     localStorage.setItem(ONLINE_TOKEN_KEY, res.token);
     this.currentUser = res.user;
+    this.sessionExpiredMessage = '';
+    this.wsBlockedByKick = false;
     this.dailyStipendBanner = res.dailyStipendAwarded;
-    this.sendWsJson({ type: 'auth', token: this.token });
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.wsAuthReady = false;
+      this.sendWsJson({ type: 'auth', token: this.token });
+    }
     await this.refreshSocial();
     this.emit();
     return { user: res.user, dailyStipendAwarded: res.dailyStipendAwarded };
@@ -800,7 +952,12 @@ export class PlatformClient {
     this.friendsData = { friends: [], incoming: [], outgoing: [] };
     this.notifications = [];
     this.unreadNotifications = 0;
-    this.sendWsJson({ type: 'auth', token: null, username: this.guestName, avatar: store.get().avatar });
+    this.sessionExpiredMessage = '';
+    this.wsBlockedByKick = false;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.wsAuthReady = false;
+      this.sendWsJson({ type: 'auth', token: null, username: this.guestName, avatar: store.get().avatar });
+    }
     this.emit();
   }
 
@@ -867,7 +1024,9 @@ export class PlatformClient {
               }
             : undefined;
           return { earnedTix: res.earnedTix, earnedBux: res.earnedBux, newBadges: res.newBadges, streakBonus };
-        } catch { /* ignore */ }
+        } catch (err) {
+          console.warn('[PlatformClient] Failed to record session result:', err);
+        }
       }
       return { earnedTix: 0, earnedBux: 0, newBadges: [] };
     }

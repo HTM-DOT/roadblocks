@@ -41,8 +41,26 @@ export class SoundEngine {
   private buses: Record<BusName, GainNode> | null = null;
   private busVolume: Record<BusName, number> = { sfx: 1, ui: 1, music: 1, ambient: 1 };
   private res: VoiceResources | null = null;
-  private muted = false;
+  private muted = SoundEngine.readPersistedMuted();
   private volume = 0.8;
+
+  private static readPersistedMuted(): boolean {
+    try {
+      return typeof localStorage !== 'undefined' && localStorage.getItem('roadblocks_audio_muted') === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  private static writePersistedMuted(m: boolean): void {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('roadblocks_audio_muted', m ? '1' : '0');
+      }
+    } catch {
+      /* ignore storage errors */
+    }
+  }
 
   // Voice ring (preallocated): a slot is free once its end time has passed.
   private voiceEnd = new Float64Array(MAX_VOICES);
@@ -355,6 +373,7 @@ export class SoundEngine {
 
   public setMuted(m: boolean): void {
     this.muted = m;
+    SoundEngine.writePersistedMuted(m);
     if (!m && this.volume <= 0.001) {
       this.volume = 0.5;
     }
@@ -368,9 +387,24 @@ export class SoundEngine {
     return this.muted;
   }
 
+  /** Applies initial Place/settings volume without unmuting a user who explicitly muted audio. */
+  public applyInitialVolume(v: number): void {
+    this.volume = Math.max(0, Math.min(1, v));
+    if (this.volume <= 0.001) {
+      this.muted = true;
+    } else if (SoundEngine.readPersistedMuted()) {
+      this.muted = true;
+    }
+    if (this.masterGain) {
+      this.masterGain.gain.value = this.muted ? 0 : this.volume;
+    }
+    if (!this.muted) this.reconcileAmbient();
+  }
+
   public setVolume(v: number): void {
     this.volume = Math.max(0, Math.min(1, v));
     this.muted = this.volume <= 0.001;
+    SoundEngine.writePersistedMuted(this.muted);
     if (this.masterGain) {
       this.masterGain.gain.value = this.muted ? 0 : this.volume;
     }

@@ -707,3 +707,33 @@ test('Playtest Audit #24: movementAudio suppresses double fall thud, emits metal
   // Splash preset exists in TOY_KIT and plays cleanly
   assert.ok(TOY_KIT.splash, 'splash preset must exist in TOY_KIT');
 });
+
+test('Bloco 1 #9: SoundEngine mute persists across applyInitialVolume (Place switches)', async () => {
+  const { SoundEngine } = await import('../audio');
+  const storeMap = new Map<string, string>();
+  const origStorage = (globalThis as unknown as { localStorage?: unknown }).localStorage;
+  (globalThis as unknown as { localStorage: unknown }).localStorage = {
+    getItem: (k: string) => storeMap.get(k) ?? null,
+    setItem: (k: string, v: string) => { storeMap.set(k, v); },
+  };
+  try {
+    const s1 = new SoundEngine();
+    s1.setMuted(true);
+    assert.equal(s1.isMuted(), true);
+    assert.equal(storeMap.get('roadblocks_audio_muted'), '1');
+
+    // Simulate switching to a new Place with saved volume = 0.8
+    const s2 = new SoundEngine();
+    s2.applyInitialVolume(0.8);
+    assert.equal(s2.isMuted(), true, 'applyInitialVolume must not unmute a persisted muted user');
+    assert.equal(s2.getVolume(), 0);
+
+    // Explicitly adjusting volume slider unmutes and persists
+    s2.setVolume(0.6);
+    assert.equal(s2.isMuted(), false);
+    assert.equal(storeMap.get('roadblocks_audio_muted'), '0');
+  } finally {
+    if (origStorage === undefined) delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+    else (globalThis as unknown as { localStorage: unknown }).localStorage = origStorage;
+  }
+});

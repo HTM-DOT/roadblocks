@@ -1402,3 +1402,115 @@ test('Playtest Audit #2/#5/#16/#17: ragdoll dMat/dParam/owner replication, remot
   interp.sampleRemotePlayers(1080, 0, wSnap);
   assert.equal(wSnap.pPosX[1], 50, 'teleport >14 studs must snap instead of sliding through walls');
 });
+
+test('Bloco 1 #1 & #4: BloxGameEngine pause zeros inputs & throttles netcode to 30Hz; setVirtualButton latches quick taps', async () => {
+  const { BloxGameEngine } = await import('./game');
+  const { BTN_JUMP, BTN_USE, BTN_LUNGE, BTN_INTERACT } = await import('./physics');
+
+  // Minimal mock DOM environment for BloxGameEngine
+  const listeners = new Map<string, Set<(...a: unknown[]) => void>>();
+  const addL = (t: string, fn: (...a: unknown[]) => void) => {
+    if (!listeners.has(t)) listeners.set(t, new Set());
+    listeners.get(t)!.add(fn);
+  };
+  const remL = (t: string, fn: (...a: unknown[]) => void) => { listeners.get(t)?.delete(fn); };
+
+  const origWin = (globalThis as unknown as { window?: unknown }).window;
+  const origDoc = (globalThis as unknown as { document?: unknown }).document;
+  const origRaf = (globalThis as unknown as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+  const origCancelRaf = (globalThis as unknown as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+
+  (globalThis as unknown as { window: unknown }).window = {
+    location: { search: '' },
+    innerWidth: 1280,
+    innerHeight: 720,
+    devicePixelRatio: 1,
+    addEventListener: addL,
+    removeEventListener: remL,
+  };
+  (globalThis as unknown as { document: unknown }).document = {
+    body: { dataset: {} },
+    hidden: false,
+    pointerLockElement: null,
+    activeElement: null,
+    addEventListener: addL,
+    removeEventListener: remL,
+    exitPointerLock: () => {},
+  };
+  (globalThis as unknown as { requestAnimationFrame: unknown }).requestAnimationFrame = () => 1;
+  (globalThis as unknown as { cancelAnimationFrame: unknown }).cancelAnimationFrame = () => {};
+
+  const fakeCanvas = {
+    width: 1280,
+    height: 720,
+    style: { cursor: '' },
+    parentElement: null,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    focus: () => {},
+  } as unknown as HTMLCanvasElement;
+
+  const engine = new BloxGameEngine(fakeCanvas, {
+    onPhaseChange: () => {},
+    onChat: () => {},
+    onAnnouncement: () => {},
+    onSyncHud: () => {},
+    onProjectLabels: () => {},
+  });
+
+  try {
+    // 1. Test setVirtualButton 1-tick latches (quick tap < 33ms)
+    engine.setPhase('playing');
+    engine.setVirtualButton(BTN_JUMP, true);
+    engine.setVirtualButton(BTN_JUMP, false);
+    engine.setVirtualButton(BTN_USE, true);
+    engine.setVirtualButton(BTN_USE, false);
+    engine.setVirtualButton(BTN_LUNGE, true);
+    engine.setVirtualButton(BTN_LUNGE, false);
+    engine.setVirtualButton(BTN_INTERACT, true);
+    engine.setVirtualButton(BTN_INTERACT, false);
+    (engine as unknown as { gatherLocalInput: () => void }).gatherLocalInput();
+    const btns = engine.world.inButtons[engine.net.localSlot];
+    assert.ok((btns & BTN_JUMP) !== 0, 'quick tap BTN_JUMP must latch for 1 tick');
+    assert.ok((btns & BTN_USE) !== 0, 'quick tap BTN_USE must latch for 1 tick');
+    assert.ok((btns & BTN_LUNGE) !== 0, 'quick tap BTN_LUNGE must latch for 1 tick');
+    assert.ok((btns & BTN_INTERACT) !== 0, 'quick tap BTN_INTERACT must latch for 1 tick');
+
+    // 2. Test multiplayer pause zeros inputs & throttles tickNetwork to 30Hz (not 120Hz)
+    engine.world.inMoveX[engine.net.localSlot] = 1;
+    engine.world.inMoveZ[engine.net.localSlot] = -1;
+    engine.world.inButtons[engine.net.localSlot] = BTN_USE;
+    (engine.net as unknown as { role: string }).role = 'client';
+    let tickCount = 0;
+    const origTick = engine.net.tickNetwork.bind(engine.net);
+    engine.net.tickNetwork = () => { tickCount++; };
+
+    engine.setPhase('paused');
+    assert.equal(engine.world.inMoveX[engine.net.localSlot], 0, 'pause must zero inMoveX');
+    assert.equal(engine.world.inMoveZ[engine.net.localSlot], 0, 'pause must zero inMoveZ');
+    assert.equal(engine.world.inButtons[engine.net.localSlot], 0, 'pause must zero inButtons');
+
+    // Simulate 120 frames at 120 Hz (1.0 second total, 8.333ms per frame)
+    const loopFn = (engine as unknown as { loop: (nowMs: number) => void }).loop;
+    let t = 1000;
+    (engine as unknown as { lastFrameMs: number }).lastFrameMs = t;
+    for (let f = 0; f < 120; f++) {
+      t += 1000 / 120;
+      loopFn(t);
+    }
+    // Should be ~30-31 ticks (30 Hz + 1 immediate release), NEVER 120!
+    assert.ok(tickCount >= 29 && tickCount <= 32, `paused tickNetwork must be throttled to ~30 Hz, got ${tickCount}`);
+    engine.net.tickNetwork = origTick;
+  } finally {
+    engine.dispose();
+    if (origWin === undefined) delete (globalThis as unknown as { window?: unknown }).window;
+    else (globalThis as unknown as { window: unknown }).window = origWin;
+    if (origDoc === undefined) delete (globalThis as unknown as { document?: unknown }).document;
+    else (globalThis as unknown as { document: unknown }).document = origDoc;
+    if (origRaf === undefined) delete (globalThis as unknown as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+    else (globalThis as unknown as { requestAnimationFrame: unknown }).requestAnimationFrame = origRaf;
+    if (origCancelRaf === undefined) delete (globalThis as unknown as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+    else (globalThis as unknown as { cancelAnimationFrame: unknown }).cancelAnimationFrame = origCancelRaf;
+  }
+});

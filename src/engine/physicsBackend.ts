@@ -72,6 +72,15 @@ export async function initRapierPhysics(): Promise<boolean> {
   return rapierInitPromise;
 }
 
+/**
+ * Idempotently starts downloading and initializing @dimforge/rapier3d-compat in the background
+ * using the shared singleton init promise without blocking the caller or rejecting.
+ */
+export function prefetchRapier(): void {
+  if (rapierReady && RAPIER !== null) return;
+  void initRapierPhysics();
+}
+
 interface JointHandleEntry {
   record: JointRecord;
   handle: RAPIER_NS.ImpulseJoint;

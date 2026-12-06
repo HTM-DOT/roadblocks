@@ -709,7 +709,7 @@ export class ServerGameRoom {
       onKillFeed: (victim, killer) => {
         const vn = this.world.pNames[victim] || `Player ${victim + 1}`;
         const kn = this.world.pNames[killer] || `Player ${killer + 1}`;
-        this.transport.broadcastBinaryToRoom(Buffer.from(encodeChatPacket(killer, `${kn} bloxxed ${vn}!`)));
+        this.transport.broadcastBinaryToRoom(Buffer.from(encodeScriptHudPacket(2, `${kn} bloxxed ${vn}!`, 'System')));
       },
       onRoundEnd: (winnerName, mode) => {
         const now = Date.now();
@@ -1117,7 +1117,7 @@ export class ServerGameRoom {
     if (verifiedTShirt) {
       this.transport.broadcastBinaryToRoom(Buffer.from(encodeCustomTShirtPacket(slot, verifiedTShirt)));
     }
-    this.transport.broadcastBinaryToRoom(Buffer.from(encodeChatPacket(slot, `${safeName} joined the game!`)));
+    this.transport.broadcastBinaryToRoom(Buffer.from(encodeScriptHudPacket(2, `${safeName} joined the game!`, 'System')));
   }
 
   /** Resolved GUI state for one slot (shared layer plus its overrides), split into packets of at most 16 KB. */
@@ -1639,7 +1639,7 @@ export class ServerGameRoom {
           this.leaderboardWrites.delete(k);
         }
       }
-      this.transport.broadcastBinaryToRoom(Buffer.from(encodeChatPacket(p.slot, `${p.username} left the server.`)));
+      this.transport.broadcastBinaryToRoom(Buffer.from(encodeScriptHudPacket(2, `${p.username} left the server.`, 'System')));
     }
   }
 

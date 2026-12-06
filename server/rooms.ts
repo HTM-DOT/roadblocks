@@ -29,6 +29,10 @@ interface WsClient {
   ctrlCount?: number;
   binWindowStart?: number;
   binCount?: number;
+  roomJoined?: boolean;
+  kicked?: boolean;
+  voluntaryLeave?: boolean;
+  controlQueue?: Promise<void>;
 }
 
 const MAX_BUS_QUEUE = 512;
@@ -69,6 +73,7 @@ export interface WsRoomHubOptions {
   busAdapter?: BusAdapter;
   sharedRoomsMap?: Map<string, SharedRoom>;
   datastore?: DataStoreBackend;
+  emptyRoomGraceMs?: number;
 }
 
 type BusMessage =
@@ -110,6 +115,7 @@ export const MAX_ACTIVE_ROOMS = 64;
 export const MAX_WS_PER_IP = 24;
 const MAX_RX_BIN_SEQ = 4096;
 const BROADCAST_COALESCE_MS = 150;
+const DEFAULT_EMPTY_ROOM_GRACE_MS = 12_000;
 
 export function encodeBusBinary(buf: Buffer): { b64: string; z?: 1 } {
   if (buf.length >= 192) {
@@ -162,6 +168,8 @@ export class WsRoomHub {
   private roomLocks = new Map<string, Promise<void>>();
   private roomsBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
   private presenceBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
+  private emptyRoomGraceMs: number;
+  private emptyRoomGraceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private disposed = false;
 
   constructor(httpServer: HttpServer | null, repo: RoadblocksRepository, opts?: WsRoomHubOptions) {
@@ -169,6 +177,9 @@ export class WsRoomHub {
     this.busAdapter = opts?.busAdapter ?? null;
     this.sharedRoomsMap = opts?.sharedRoomsMap ?? null;
     this.datastore = opts?.datastore;
+    this.emptyRoomGraceMs = typeof opts?.emptyRoomGraceMs === 'number' && opts.emptyRoomGraceMs >= 0
+      ? opts.emptyRoomGraceMs
+      : DEFAULT_EMPTY_ROOM_GRACE_MS;
     if (httpServer) {
       this.wss = new WebSocketServer({ server: httpServer, path: '/ws', maxPayload: 64 * 1024, perMessageDeflate: false });
       this.wss.on('connection', (ws, req) => this.handleConnection(ws, req));
@@ -261,6 +272,10 @@ export class WsRoomHub {
       clearTimeout(this.presenceBroadcastTimer);
       this.presenceBroadcastTimer = null;
     }
+    for (const timer of this.emptyRoomGraceTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.emptyRoomGraceTimers.clear();
     this.busQueue.length = 0;
     this.rxChunks.clear();
     this.lastRxBinSeq.clear();
@@ -726,6 +741,7 @@ export class WsRoomHub {
     }
 
     if (msg.kind === 'room_join') {
+      this.cancelEmptyRoomGraceTimer(msg.roomId);
       const r = this.rooms.get(msg.roomId);
       if (r) r.members[msg.member.id] = msg.member;
       const gr = this.gameRooms.get(msg.roomId);
@@ -749,6 +765,7 @@ export class WsRoomHub {
     }
 
     if (msg.kind === 'room_dispose') {
+      this.cancelEmptyRoomGraceTimer(msg.roomId);
       const gr = this.gameRooms.get(msg.roomId);
       if (gr) {
         void gr.dispose();
@@ -1016,13 +1033,21 @@ export class WsRoomHub {
       if (isBinary) {
         this.handleBinaryFrame(client, data);
       } else {
-        void this.handleControlMessage(client, data.toString());
+        const raw = data.toString();
+        try {
+          const peek = JSON.parse(raw) as { type?: unknown };
+          if (peek && peek.type === 'leave_room') client.voluntaryLeave = true;
+        } catch { /* ignore */ }
+        client.controlQueue = (client.controlQueue ?? Promise.resolve())
+          .then(() => this.handleControlMessage(client, raw))
+          .catch(() => { /* isolate per-message errors so client queue never stalls */ });
       }
     });
 
     ws.on('close', () => {
       releaseIp();
-      void this.leaveRoom(client);
+      const allowGracePeriod = Boolean(client.roomJoined && !client.kicked && !client.voluntaryLeave);
+      void this.leaveRoom(client, { allowGracePeriod });
       this.clients.delete(cid);
       this.pruneRxBinSeqForTarget(cid);
       this.broadcastPresence();
@@ -1031,7 +1056,8 @@ export class WsRoomHub {
 
     ws.on('error', () => {
       releaseIp();
-      void this.leaveRoom(client);
+      const allowGracePeriod = Boolean(client.roomJoined && !client.kicked && !client.voluntaryLeave);
+      void this.leaveRoom(client, { allowGracePeriod });
       this.clients.delete(cid);
       this.pruneRxBinSeqForTarget(cid);
       this.scheduleCloseListenerIfIdle();
@@ -1128,6 +1154,7 @@ export class WsRoomHub {
   }
 
   private async handleControlMessage(client: WsClient, raw: string): Promise<void> {
+    if (!this.isClientConnected(client)) return;
     const now = Date.now();
     if (!client.ctrlWindowStart || now - client.ctrlWindowStart >= 1000) {
       client.ctrlWindowStart = now;
@@ -1262,6 +1289,8 @@ export class WsRoomHub {
         expiresAt: Date.now() + 24 * 60 * 60 * 1000,
       });
 
+      client.roomJoined = true;
+      client.voluntaryLeave = false;
       this.sendJson(client.ws, {
         type: 'room_joined',
         serverId,
@@ -1327,6 +1356,9 @@ export class WsRoomHub {
         return;
       }
       const { room, freeSlot, member, sessionToken } = joinRes;
+      this.cancelEmptyRoomGraceTimer(room.serverId);
+      client.roomJoined = true;
+      client.voluntaryLeave = false;
 
       this.sessionTokens.set(sessionToken, {
         serverId: room.serverId,
@@ -1436,6 +1468,9 @@ export class WsRoomHub {
         return;
       }
       const { room, slot, member } = rejoinRes;
+      this.cancelEmptyRoomGraceTimer(room.serverId);
+      client.roomJoined = true;
+      client.voluntaryLeave = false;
 
       this.sendJson(client.ws, {
         type: 'room_rejoined',
@@ -1600,12 +1635,51 @@ export class WsRoomHub {
     }
   }
 
-  private async leaveRoom(client: WsClient): Promise<void> {
+  private cancelEmptyRoomGraceTimer(serverId: string): void {
+    const existing = this.emptyRoomGraceTimers.get(serverId);
+    if (existing) {
+      clearTimeout(existing);
+      this.emptyRoomGraceTimers.delete(serverId);
+    }
+  }
+
+  private scheduleEmptyRoomDisposal(serverId: string, wasServerHost: boolean): void {
+    this.cancelEmptyRoomGraceTimer(serverId);
+    const timer = setTimeout(() => {
+      this.emptyRoomGraceTimers.delete(serverId);
+      void this.disposeRoomIfStillEmpty(serverId, wasServerHost);
+    }, this.emptyRoomGraceMs);
+    timer.unref?.();
+    this.emptyRoomGraceTimers.set(serverId, timer);
+  }
+
+  private async disposeRoomIfStillEmpty(serverId: string, wasServerHost: boolean): Promise<void> {
+    if (this.disposed) return;
+    const deleted = await this.mutateRoomAtomically<boolean>(serverId, (room) => {
+      if (!room) return { action: 'noop', result: false };
+      if (Object.keys(room.members).length > 0) return { action: 'noop', result: false };
+      return { action: 'delete', result: true };
+    });
+    if (!deleted) return;
+    const localGameRoom = this.gameRooms.get(serverId);
+    if (localGameRoom) {
+      this.gameRooms.delete(serverId);
+      await localGameRoom.dispose();
+    } else if (wasServerHost) {
+      this.publishBus({ kind: 'room_dispose', from: this.isolateId, roomId: serverId });
+    }
+    this.broadcastRooms();
+    this.broadcastPresence();
+  }
+
+  private async leaveRoom(client: WsClient, opts?: { allowGracePeriod?: boolean }): Promise<void> {
     if (!client.roomId) return;
     const oldRoomId = client.roomId;
     const oldSlot = client.slot;
     client.roomId = null;
     client.slot = 0;
+    client.roomJoined = false;
+    const useGrace = Boolean(opts?.allowGracePeriod && this.emptyRoomGraceMs > 0 && !this.disposed);
 
     const leaveRes = await this.mutateRoomAtomically<{
       found: boolean;
@@ -1613,6 +1687,7 @@ export class WsRoomHub {
       wasServerHost: boolean;
       wasP2pHost: boolean;
       empty: boolean;
+      deferredDelete: boolean;
       remaining: SharedMember[];
       nextHost?: SharedMember;
       hostClientId: string;
@@ -1620,7 +1695,7 @@ export class WsRoomHub {
       if (!room) {
         return {
           action: 'noop',
-          result: { found: false, serverId: oldRoomId, wasServerHost: false, wasP2pHost: false, empty: false, remaining: [], hostClientId: '' },
+          result: { found: false, serverId: oldRoomId, wasServerHost: false, wasP2pHost: false, empty: false, deferredDelete: false, remaining: [], hostClientId: '' },
         };
       }
       delete room.members[client.id];
@@ -1628,9 +1703,16 @@ export class WsRoomHub {
       const wasServerHost = room.hostClientId === 'server';
       const wasP2pHost = room.hostClientId === client.id;
       if (remaining.length === 0) {
+        if (useGrace) {
+          return {
+            action: 'save',
+            room,
+            result: { found: true, serverId: room.serverId, wasServerHost, wasP2pHost, empty: true, deferredDelete: true, remaining, hostClientId: room.hostClientId },
+          };
+        }
         return {
           action: 'delete',
-          result: { found: true, serverId: room.serverId, wasServerHost, wasP2pHost, empty: true, remaining, hostClientId: room.hostClientId },
+          result: { found: true, serverId: room.serverId, wasServerHost, wasP2pHost, empty: true, deferredDelete: false, remaining, hostClientId: room.hostClientId },
         };
       }
       if (wasP2pHost) {
@@ -1639,13 +1721,13 @@ export class WsRoomHub {
         return {
           action: 'save',
           room,
-          result: { found: true, serverId: room.serverId, wasServerHost, wasP2pHost, empty: false, remaining, nextHost, hostClientId: room.hostClientId },
+          result: { found: true, serverId: room.serverId, wasServerHost, wasP2pHost, empty: false, deferredDelete: false, remaining, nextHost, hostClientId: room.hostClientId },
         };
       }
       return {
         action: 'save',
         room,
-        result: { found: true, serverId: room.serverId, wasServerHost, wasP2pHost, empty: false, remaining, hostClientId: room.hostClientId },
+        result: { found: true, serverId: room.serverId, wasServerHost, wasP2pHost, empty: false, deferredDelete: false, remaining, hostClientId: room.hostClientId },
       };
     });
     if (!leaveRes.found) return;
@@ -1658,11 +1740,16 @@ export class WsRoomHub {
     }
 
     if (leaveRes.empty) {
-      if (localGameRoom) {
-        this.gameRooms.delete(leaveRes.serverId);
-        await localGameRoom.dispose();
-      } else if (leaveRes.wasServerHost) {
-        this.publishBus({ kind: 'room_dispose', from: this.isolateId, roomId: leaveRes.serverId });
+      if (leaveRes.deferredDelete) {
+        this.scheduleEmptyRoomDisposal(leaveRes.serverId, leaveRes.wasServerHost);
+      } else {
+        this.cancelEmptyRoomGraceTimer(leaveRes.serverId);
+        if (localGameRoom) {
+          this.gameRooms.delete(leaveRes.serverId);
+          await localGameRoom.dispose();
+        } else if (leaveRes.wasServerHost) {
+          this.publishBus({ kind: 'room_dispose', from: this.isolateId, roomId: leaveRes.serverId });
+        }
       }
     } else if (leaveRes.wasP2pHost && leaveRes.nextHost) {
       for (const m of leaveRes.remaining) {
@@ -1690,6 +1777,7 @@ export class WsRoomHub {
     const list: LiveWsServerInfo[] = [];
     for (const r of this.rooms.values()) {
       if (r.isPrivate) continue;
+      if (Object.keys(r.members).length === 0) continue;
       const host = r.members[r.hostClientId];
       list.push({
         serverId: r.serverId,
@@ -1828,6 +1916,7 @@ export class WsRoomHub {
     let n = 0;
     for (const c of this.clients.values()) {
       if (c.userId === userId) {
+        c.kicked = true;
         this.sendJson(c.ws, { type: 'notification', data: { kind: 'system', text: reason } });
         c.ws.close(4003, reason.slice(0, 100));
         n++;

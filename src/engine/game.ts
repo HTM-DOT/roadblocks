@@ -282,7 +282,10 @@ export class BloxGameEngine {
   private pendingReset = false;
   private chatFocused = false;
   private chatMsgId = 1;
+  private lastChatSendMs = -Infinity;
   private portalCooldown = 0;
+  private wasPointerLocked = false;
+  private pausedNetAccum = 0;
 
   // Camera & matrix scratch buffers (zero per-frame allocations!)
   private readonly projMat = new Float32Array(16);
@@ -349,7 +352,7 @@ export class BloxGameEngine {
     if (typeof opts.shiftLock === 'boolean') this.shiftLock = opts.shiftLock;
     if (typeof opts.mouseSensitivity === 'number') this.mouseSensitivity = clamp(opts.mouseSensitivity, 0.1, 5);
     if (typeof opts.volume === 'number') {
-      this.sound.setVolume(opts.volume);
+      this.sound.applyInitialVolume(opts.volume);
     }
     if (typeof opts.botCount === 'number') this.world.botCount = clamp(Math.round(opts.botCount), 0, MAX_PLAYERS - 1);
 
@@ -509,7 +512,7 @@ export class BloxGameEngine {
       },
       onScriptHud: (kind, textA, textB) => {
         if (kind === 1) this.hud.onAnnouncement(textA);
-        else if (kind === 2) this.hud.onChat({ id: this.chatMsgId++, sender: 'Script', text: textA, system: true });
+        else if (kind === 2) this.hud.onChat({ id: this.chatMsgId++, sender: textB || 'Script', text: textA, system: true });
         else if (kind === 3) {
           this.world.customHudLabel = textA;
           this.world.customHudValue = textB;
@@ -817,10 +820,21 @@ export class BloxGameEngine {
       this.mouseLeftDown = false;
       this.rightDragging = false;
       this.clearVirtualInputs();
-      if (document.pointerLockElement) {
+      const s = this.net.localSlot;
+      if (s >= 0 && s < MAX_PLAYERS) {
+        this.world.inMoveX[s] = 0;
+        this.world.inMoveZ[s] = 0;
+        this.world.inButtons[s] = 0;
+      }
+      if (p === 'paused') {
+        this.pausedNetAccum = FIXED_DT;
+      }
+      if (typeof document !== 'undefined' && document.pointerLockElement) {
+        this.wasPointerLocked = false;
         document.exitPointerLock?.();
       }
     } else {
+      this.pausedNetAccum = 0;
       (document.activeElement as HTMLElement | null)?.blur?.();
       this.canvas.focus?.();
     }
@@ -893,6 +907,12 @@ export class BloxGameEngine {
   public sendChat(raw: string): void {
     const text = raw.trim().slice(0, 120);
     if (!text) return;
+    const now = performance.now();
+    if (this.net.role === 'client' && now - this.lastChatSendMs < 800) {
+      this.hud.onChat({ id: this.chatMsgId++, sender: 'System', text: 'Slow down — wait a moment before sending another message.', system: true });
+      return;
+    }
+    this.lastChatSendMs = now;
     const s = this.net.localSlot;
     if (this.net.role !== 'client') {
       this.world.pSpeech[s] = text;
@@ -921,7 +941,8 @@ export class BloxGameEngine {
 
   public toggleShiftLock(): void {
     this.shiftLock = !this.shiftLock;
-    if (!this.shiftLock && document.pointerLockElement) {
+    if (!this.shiftLock && this.camDist >= 1.2 && typeof document !== 'undefined' && document.pointerLockElement) {
+      this.wasPointerLocked = false;
       document.exitPointerLock?.();
     }
     this.syncHudNow();
@@ -931,8 +952,11 @@ export class BloxGameEngine {
     this.virtualMoveRight = 0;
     this.virtualMoveFwd = 0;
     this.virtualButtons = 0;
+    this.pendingJump = false;
     this.pendingInteract = false;
     this.pendingUse = false;
+    this.pendingLunge = false;
+    this.pendingReset = false;
   }
 
   public setVirtualMove(right: number, fwd: number): void {
@@ -942,9 +966,16 @@ export class BloxGameEngine {
   }
 
   public setVirtualButton(bit: number, down: boolean): void {
-    if (down) this.sound.unlock();
-    if (down) this.virtualButtons |= bit;
-    else this.virtualButtons &= ~bit;
+    if (down) {
+      this.sound.unlock();
+      this.virtualButtons |= bit;
+      if (bit & BTN_JUMP) this.pendingJump = true;
+      if (bit & BTN_USE) this.pendingUse = true;
+      if (bit & BTN_LUNGE) this.pendingLunge = true;
+      if (bit & BTN_INTERACT) this.pendingInteract = true;
+    } else {
+      this.virtualButtons &= ~bit;
+    }
   }
 
   public triggerInteract(): void {
@@ -970,6 +1001,7 @@ export class BloxGameEngine {
       this.clearVirtualInputs();
       this.rightDragging = false;
       if (typeof document !== 'undefined' && document.pointerLockElement === this.canvas) {
+        this.wasPointerLocked = false;
         document.exitPointerLock?.();
       }
     }
@@ -1021,6 +1053,7 @@ export class BloxGameEngine {
     window.addEventListener('keyup', this.onKeyUp);
     window.addEventListener('blur', this.onWindowBlur);
     document.addEventListener('visibilitychange', this.onVisChange);
+    document.addEventListener('pointerlockchange', this.onPointerLockChange);
     this.canvas.addEventListener('mousedown', this.onMouseDown);
     window.addEventListener('mouseup', this.onMouseUp);
     window.addEventListener('mousemove', this.onMouseMove);
@@ -1042,6 +1075,16 @@ export class BloxGameEngine {
 
   private onVisChange = (): void => {
     if (document.hidden) this.onWindowBlur();
+  };
+
+  private onPointerLockChange = (): void => {
+    const locked = typeof document !== 'undefined' && document.pointerLockElement === this.canvas;
+    if (this.wasPointerLocked && !locked) {
+      if (this.phase === 'playing' && !this.chatFocused && (this.shiftLock || this.camDist < 1.2)) {
+        this.setPhase('paused');
+      }
+    }
+    this.wasPointerLocked = locked;
   };
 
   private onKeyDown = (e: KeyboardEvent): void => {
@@ -1091,7 +1134,7 @@ export class BloxGameEngine {
       this.equipToolSlot(Number(e.code.slice(5)));
       return;
     }
-    if (e.code === 'KeyR' && !e.repeat) { this.triggerResetCharacter(); return; }
+    if (e.code === 'KeyR' && e.shiftKey && !e.repeat) { this.triggerResetCharacter(); return; }
     if (e.code === 'KeyM' && !e.repeat) {
       this.sound.setMuted(!this.sound.isMuted());
       this.syncHudNow();
@@ -1126,8 +1169,10 @@ export class BloxGameEngine {
         this.triggerLocalBrickClick(this.hoveredClickBrick);
         return;
       }
-      if (this.shiftLock && document.pointerLockElement !== this.canvas) {
-        this.canvas.requestPointerLock?.();
+      const needsPointerLock = this.shiftLock || this.camDist < 1.2;
+      if (needsPointerLock && typeof this.canvas.requestPointerLock === 'function' && document.pointerLockElement !== this.canvas) {
+        this.canvas.requestPointerLock();
+        return;
       }
       const now = performance.now();
       if (now - this.lastClickMs < 340) {
@@ -1169,6 +1214,10 @@ export class BloxGameEngine {
     if (this.phase !== 'playing') return;
     e.preventDefault();
     this.targetCamDist = clamp(this.targetCamDist + e.deltaY * 0.012, 0.4, 28.0);
+    if (this.targetCamDist >= 1.2 && !this.shiftLock && typeof document !== 'undefined' && document.pointerLockElement === this.canvas) {
+      this.wasPointerLocked = false;
+      document.exitPointerLock?.();
+    }
   };
 
   private gatherLocalInput(): void {
@@ -1742,14 +1791,18 @@ export class BloxGameEngine {
           const cy = Math.max(ty - 3.5, ty + dirY * d);
           const cz = tz + dirZ * d;
           if (this.pointHitsSolidBrick(cx, cy, cz)) {
-            dist = Math.max(1.2, (dist * (k - 1)) / steps);
+            dist = Math.max(0.5, (dist * (k - 1)) / steps);
             break;
           }
         }
       }
 
-      const distDamp = dist < this.smoothWallDist ? 1 - Math.exp(-28 * dt) : 1 - Math.exp(-14 * dt);
-      this.smoothWallDist += (dist - this.smoothWallDist) * distDamp;
+      if (dist < this.smoothWallDist) {
+        this.smoothWallDist = dist;
+      } else {
+        const distDamp = 1 - Math.exp(-14 * dt);
+        this.smoothWallDist += (dist - this.smoothWallDist) * distDamp;
+      }
     }
   }
 
@@ -1946,6 +1999,7 @@ export class BloxGameEngine {
     this.advanceCameraState(dt);
 
     if (this.phase !== 'paused') {
+      this.pausedNetAccum = 0;
       this.simAccum += dt;
       let steps = 0;
       while (this.simAccum >= FIXED_DT && steps < 3) {
@@ -1958,7 +2012,19 @@ export class BloxGameEngine {
         steps++;
       }
     } else if (this.net.role !== 'solo') {
-      this.net.tickNetwork(nowMs);
+      this.pausedNetAccum += dt;
+      let netSteps = 0;
+      while (this.pausedNetAccum >= FIXED_DT && netSteps < 3) {
+        const s = this.net.localSlot;
+        if (s >= 0 && s < MAX_PLAYERS) {
+          this.world.inMoveX[s] = 0;
+          this.world.inMoveZ[s] = 0;
+          this.world.inButtons[s] = 0;
+        }
+        this.net.tickNetwork(nowMs);
+        this.pausedNetAccum -= FIXED_DT;
+        netSteps++;
+      }
     }
 
     this.net.decayRenderError(dt);
@@ -2041,7 +2107,7 @@ export class BloxGameEngine {
       this.opts.onCrosshairFrame(cp.x, cp.y, cp.freeCursor, this.aimOverEnemy, visible);
     }
 
-    const firstPerson = this.phase !== 'title' && !this.fixedCamActive && this.camDist < 1.2;
+    const firstPerson = this.phase !== 'title' && !this.fixedCamActive && (this.camDist < 1.2 || this.smoothWallDist < 1.2);
     const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
     this.batches.buildFromWorld(
       this.world,
@@ -2332,6 +2398,7 @@ export class BloxGameEngine {
     window.removeEventListener('keyup', this.onKeyUp);
     window.removeEventListener('blur', this.onWindowBlur);
     document.removeEventListener('visibilitychange', this.onVisChange);
+    document.removeEventListener('pointerlockchange', this.onPointerLockChange);
     this.canvas.removeEventListener('mousedown', this.onMouseDown);
     window.removeEventListener('mouseup', this.onMouseUp);
     window.removeEventListener('mousemove', this.onMouseMove);

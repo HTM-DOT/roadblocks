@@ -1295,3 +1295,10 @@ html[data-theme="newyear"] .rb-theme-particle { width: 7px; height: 12px; border
 @media (prefers-reduced-motion: reduce) {
   #portal-theme-deco { display: none; }
 }
+
+/* Hide hover-only Quick Play overlay on touch/coarse-pointer devices so taps open Place details cleanly */
+@media (hover: none), (pointer: coarse) {
+  .rb-quickplay-overlay {
+    display: none;
+  }
+}

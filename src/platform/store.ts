@@ -87,11 +87,23 @@ export interface OfflineProfile {
     showPerfHud: boolean;
     lanSignalUrl: string;
     touchControls?: boolean;
+    muted?: boolean;
   };
 }
 
 const OFFLINE_STORAGE_KEY = 'roadblocks_offline_profile_v1';
 const PLAYER_ID_KEY = 'roadblocks_default_player_id_v1';
+
+export function sanitizeOfflineUsername(name: unknown): string | null {
+  if (typeof name !== 'string') return null;
+  let cleaned = '';
+  for (let i = 0; i < name.length; i++) {
+    const code = name.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) cleaned += name[i];
+  }
+  const trimmed = cleaned.trim().slice(0, 18);
+  return trimmed.length > 0 ? trimmed : null;
+}
 
 export function getOrCreateDefaultPlayerName(): string {
   try {
@@ -168,7 +180,7 @@ export class OfflineSandboxStore {
       return {
         ...def,
         ...parsed,
-        username: parsed.username && /^Player \d{5}$/.test(parsed.username) ? parsed.username : def.username,
+        username: sanitizeOfflineUsername(parsed.username) ?? def.username,
         avatar: sanitizeAvatar(parsed.avatar),
         ownedHats: Array.isArray(parsed.ownedHats) ? Array.from(new Set([0, 1, 2, ...parsed.ownedHats])) : def.ownedHats,
         ownedFaces: Array.isArray(parsed.ownedFaces) ? Array.from(new Set([0, 1, 2, 3, 4, 5, ...parsed.ownedFaces])) : def.ownedFaces,
@@ -221,7 +233,7 @@ export class OfflineSandboxStore {
   }
 
   public setUsername(name: string): void {
-    const clean = name.trim().slice(0, 18) || getOrCreateDefaultPlayerName();
+    const clean = sanitizeOfflineUsername(name) ?? getOrCreateDefaultPlayerName();
     if (clean === this.profile.username) return;
     this.profile.username = clean;
     this.save();

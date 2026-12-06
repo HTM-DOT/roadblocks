@@ -641,3 +641,16 @@ test('Playtest Audit #3/#9/#10/#18: ragdoll respects charLook, syncWorld cleans 
   }
   assert.ok(checkedYaw, 'fallback head debris must exist');
 });
+
+test('Bloco 3 #5: prefetchRapier() is exported, idempotent, non-throwing, and warms up initRapierPhysics()', async () => {
+  const mod = await import('./physicsBackend');
+  assert.equal(typeof mod.prefetchRapier, 'function');
+  assert.doesNotThrow(() => {
+    mod.prefetchRapier();
+    mod.prefetchRapier();
+  });
+  const ok = await mod.initRapierPhysics();
+  assert.equal(ok, true);
+  assert.equal(mod.isRapierReady(), true);
+  assert.doesNotThrow(() => mod.prefetchRapier());
+});

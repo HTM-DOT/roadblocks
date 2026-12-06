@@ -30,6 +30,8 @@ import {
   PKT_CUSTOM_TSHIRT,
   PKT_JOIN,
   PKT_CLICK_BRICK,
+  PKT_CHAT,
+  PKT_SCRIPT_HUD,
 } from '../src/engine/netcode';
 import { WorldState, stepWorld, stepSinglePlayer, BF_SOLID, BF_DYNAMIC, BF_SEAT, BF_CLICKABLE, BTN_JUMP, BTN_SHIFTLOCK, MOVE_SPEED, JUMP_VEL } from '../src/engine/physics';
 import { loadCustomPlace, loadMap } from '../src/engine/maps';
@@ -1705,5 +1707,50 @@ test('Track A #3-rooms & #13: WsRoomHub binary rate limit, MAX_BUS_QUEUE cap, an
     if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
     if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
     try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});
+
+test('Bloco 1 #11: joined, left, and bloxxed events broadcast as system HUD packets (kind=2), not player PKT_CHAT', async () => {
+  const broadcasts: Uint8Array[] = [];
+  const tmpDb = path.join(os.tmpdir(), `rb-syschat-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+  const dbRepo = await RoadblocksRepository.init();
+  const room = new ServerGameRoom(
+    'srv-syschat',
+    'sfoth',
+    dbRepo,
+    {
+      sendBinaryToClient: () => {},
+      broadcastBinaryToRoom: (buf) => { broadcasts.push(new Uint8Array(buf)); },
+    },
+    false,
+  );
+  try {
+    room.addPlayer('c1', 0, 'u1', 'Alice', defaultAvatar());
+    room.addPlayer('c2', 1, 'u2', 'Bob', defaultAvatar());
+    // Verify joined messages are PKT_SCRIPT_HUD (0x16 = 22) kind=2, NOT PKT_CHAT (0x04)
+    const chatPackets = broadcasts.filter((b) => b[0] === PKT_CHAT);
+    assert.equal(chatPackets.length, 0, 'join events must NOT be sent as player PKT_CHAT');
+    const sysHudPackets = broadcasts.filter((b) => b[0] === PKT_SCRIPT_HUD && b[1] === 2);
+    assert.ok(sysHudPackets.length >= 2, 'join events must be sent as PKT_SCRIPT_HUD kind=2');
+    const decoded = sysHudPackets.map((b) => Buffer.from(b).toString('utf8'));
+    assert.ok(decoded.some((s) => s.includes('Alice joined the game!') && s.includes('System')));
+    assert.ok(decoded.some((s) => s.includes('Bob joined the game!') && s.includes('System')));
+
+    broadcasts.length = 0;
+    room.removePlayer('c2');
+    assert.equal(broadcasts.filter((b) => b[0] === PKT_CHAT).length, 0, 'leave event must NOT be sent as player PKT_CHAT');
+    const leftSys = broadcasts.filter((b) => b[0] === PKT_SCRIPT_HUD && b[1] === 2);
+    assert.equal(leftSys.length, 1, 'leave event must be sent as PKT_SCRIPT_HUD kind=2');
+    assert.ok(Buffer.from(leftSys[0]).toString('utf8').includes('Bob left the server.'));
+  } finally {
+    room.dispose();
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH;
+    else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    fs.rmSync(tmpDb, { force: true });
   }
 });

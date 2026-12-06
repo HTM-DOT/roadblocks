@@ -452,10 +452,26 @@ export async function renderUserProfileView(
       cb.onJoinWsRoom(user.presence.placeId, user.presence.roomId);
     }
   });
-  container.querySelector('#up-add-fr')?.addEventListener('click', async () => {
+  const addFrBtn = container.querySelector<HTMLButtonElement>('#up-add-fr');
+  addFrBtn?.addEventListener('click', async () => {
+    if (addFrBtn.disabled) return;
     if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
-    await platformApi.sendFriendRequest(user!.username);
-    cb.onToast(`Friend Request sent to ${user!.username}!`);
+    const origText = addFrBtn.textContent || '+ Add Friend';
+    addFrBtn.disabled = true;
+    addFrBtn.setAttribute('aria-busy', 'true');
+    addFrBtn.textContent = 'Sending...';
+    try {
+      await platformApi.sendFriendRequest(user!.username);
+      if (isStale?.()) return;
+      addFrBtn.removeAttribute('aria-busy');
+      addFrBtn.textContent = 'Request Sent';
+      cb.onToast(`Friend Request sent to ${user!.username}!`);
+    } catch (err) {
+      addFrBtn.disabled = false;
+      addFrBtn.removeAttribute('aria-busy');
+      addFrBtn.textContent = origText;
+      cb.onToast((err as Error).message || 'Failed to send friend request.');
+    }
   });
   container.querySelector('#up-unfriend')?.addEventListener('click', async () => {
     if (!platformApi.currentUser) { cb.onRequireAuth(); return; }

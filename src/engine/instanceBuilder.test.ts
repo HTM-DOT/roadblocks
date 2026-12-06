@@ -503,13 +503,16 @@ test('1. Equivalence: mixed brick scene with frustum + shadow culling, unculled,
   assertBatchesEquivalent(extractRecords(batches.cylTransp, batches.cylTranspCount), refUnculled.cylTransp, 'cylTransp (unculled)');
   assertBatchesEquivalent(extractRecords(batches.cwTransp, batches.cwTranspCount), refUnculled.cwTransp, 'cwTransp (unculled)');
 
-  // Case C: quakeIntensity > 0
+  // Case C: quakeIntensity > 0 (GPU shader uniform quakeOffsetX/Z preserves static spatial cache)
+  batches.buildFromWorld(world, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  const verBeforeQuake = batches.staticBrickOpaqueVersion;
   world.quakeIntensity = 0.65;
   batches.buildFromWorld(world, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
-  const refQuake = buildReferenceBricks(world, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
-  assert.equal(batches.lastCulledCount, refQuake.culledCount, 'culledCount mismatch (quake)');
-  assertBatchesEquivalent(extractRecords(batches.brickOpaque, batches.brickOpaqueCount), refQuake.brickOpaque, 'brickOpaque (quake)');
-  assertBatchesEquivalent(extractRecords(batches.wedgeOpaque, batches.wedgeOpaqueCount), refQuake.wedgeOpaque, 'wedgeOpaque (quake)');
+  const expectedQuakeX = Math.sin(world.simTime * 42) * world.quakeIntensity;
+  const expectedQuakeZ = Math.cos(world.simTime * 37) * world.quakeIntensity;
+  assert.ok(Math.abs(batches.quakeOffsetX - expectedQuakeX) < 1e-6, 'quakeOffsetX matches formula');
+  assert.ok(Math.abs(batches.quakeOffsetZ - expectedQuakeZ) < 1e-6, 'quakeOffsetZ matches formula');
+  assert.equal(batches.staticBrickOpaqueVersion, verBeforeQuake, 'quakeIntensity > 0 must NOT invalidate static brick cache');
 
   // Case D: Full scene with players (hats + custom T-shirt + tools), NPCs, debris, projectiles, particles
   const entityWorld = buildMixedWorld(true);
@@ -611,17 +614,21 @@ test('2. Cache invalidation across every WorldState mutation path', () => {
   }
   assert.ok(foundUpdatedColor, 'direct color edit + markRenderStaticDirty should be visible');
 
-  // 2i. quakeIntensity transition 0 -> 0.5 -> 0
+  // 2i. quakeIntensity transition 0 -> 0.5 -> 0 (GPU offset without static cache invalidation)
   w.simTime = 1.0;
   batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
   const preQuakeX = batches.brickOpaque[12];
+  const preQuakeVer = batches.staticBrickOpaqueVersion;
+  assert.equal(batches.quakeOffsetX, 0);
   w.quakeIntensity = 0.5;
   batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
-  const duringQuakeX = batches.brickOpaque[12];
-  assert.notEqual(duringQuakeX, preQuakeX, 'quakeIntensity > 0 must offset brick positions');
+  assert.notEqual(batches.quakeOffsetX, 0, 'quakeIntensity > 0 must set GPU quakeOffsetX');
+  assert.equal(batches.brickOpaque[12], preQuakeX, 'static brick buffer stays intact during earthquake');
+  assert.equal(batches.staticBrickOpaqueVersion, preQuakeVer, 'static cache version must not churn during earthquake');
   w.quakeIntensity = 0;
   batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
-  assert.equal(batches.brickOpaque[12], preQuakeX, 'returning quakeIntensity to 0 must restore static positions');
+  assert.equal(batches.quakeOffsetX, 0, 'returning quakeIntensity to 0 must zero quakeOffsetX');
+  assert.equal(batches.quakeOffsetZ, 0, 'returning quakeIntensity to 0 must zero quakeOffsetZ');
 
   // 2j. resetPools
   prevVer = w.renderStaticVersion;
@@ -1816,14 +1823,20 @@ test('18. (P2 #21 & #22) cachedVisibleTransp geometric growth and translucent di
   assert.equal(batches.cylTranspVersion, ctVer1);
   assert.equal(batches.cwTranspVersion, cwtVer1);
 
-  // Frame 3: add 1 dynamic particle -> lazily allocates cachedVisibleTranspBrick with geometric capacity (>= 256 * INSTANCE_FLOATS)
+  // Frame 3: add dynamic particles -> static brickTransp prefix stays sorted & untouched (tail-only GPU upload!)
+  const btFullVer1 = batches.brickTranspVersion;
   w.ptActive[0] = 1; w.ptLife[0] = 0.5; w.ptMaxLife[0] = 1.0; w.ptSize[0] = 0.5;
   w.ptPosX[0] = 0; w.ptPosY[0] = 3; w.ptPosZ[0] = 2;
+  w.ptActive[1] = 1; w.ptLife[1] = 0.5; w.ptMaxLife[1] = 1.0; w.ptSize[1] = 0.5;
+  w.ptPosX[1] = 0; w.ptPosY[1] = 3; w.ptPosZ[1] = -8;
   batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
-  const cacheBuf = (batches as unknown as { cachedVisibleTranspBrick: Float32Array | null }).cachedVisibleTranspBrick;
-  assert.ok(cacheBuf !== null, 'lazy transparent cache should allocate when mixed with dynamic particles');
-  assert.ok(cacheBuf.length >= 256 * INSTANCE_FLOATS, 'geometric growth must allocate >= 256-instance initial capacity');
-  assert.notEqual(batches.staticBrickTranspVersion, btVer1, 'mixing dynamic particle must bump staticBrickTranspVersion');
+  assert.equal(batches.staticBrickTranspVersion, btVer1, 'dynamic particles must NOT bump staticBrickTranspVersion');
+  assert.notEqual(batches.brickTranspVersion, btFullVer1, 'brickTranspVersion must bump when dynamic particle tail changes');
+  assert.equal(batches.brickTranspCount, batches.staticBrickTranspCount + 2, '2 particles emitted into dynamic tail');
+  // Dynamic particle tail must itself be sorted back-to-front relative to camera (camZ = 38 -> z=-8 farther than z=2)
+  const p0z = batches.brickTransp[batches.staticBrickTranspCount * INSTANCE_FLOATS + 14];
+  const p1z = batches.brickTransp[(batches.staticBrickTranspCount + 1) * INSTANCE_FLOATS + 14];
+  assert.ok(p0z < p1z, `dynamic particle tail sorted farthest-first: got ${p0z} then ${p1z}`);
   // Other 4 translucent batches were unaffected -> versions stay unchanged!
   assert.equal(batches.wedgeTranspVersion, wtVer1);
   assert.equal(batches.sphereTranspVersion, stVer1);
@@ -2029,4 +2042,15 @@ test('Playtest Audit #1/#4/#8/#13/#14/#3/#25: contact shadows on wedges/swim/sea
   bRag.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
   assert.equal(bRag.headCount, 1, 'ragdoll head must route to head mesh');
   assert.ok(bRag.brickOpaqueCount > 5, 'ragdoll hat and custom 16x16 shirt pixels must render');
+});
+
+test('Bloco 1 #14: WebGL2 and WebGPU shadow dirty checks track propsStaticVersion and quakeOffset, and WebGPU clears liveDecalTex on null', async () => {
+  const { readFileSync } = await import('node:fs');
+  const glSrc = readFileSync(new URL('./rendererWebGL2.ts', import.meta.url), 'utf8');
+  const gpuSrc = readFileSync(new URL('./rendererWebGPU.ts', import.meta.url), 'utf8');
+  assert.ok(glSrc.includes('batches.propsStaticVersion[k] !== this.lastShadowPropVer[k]'), 'WebGL2 shadow check must track propsStaticVersion');
+  assert.ok(gpuSrc.includes('batches.propsStaticVersion[k] !== this.lastShadowPropVer[k]'), 'WebGPU shadow check must track propsStaticVersion');
+  assert.ok(glSrc.includes('batches.quakeOffsetX !== this.lastShadowQuakeX'), 'WebGL2 shadow check must track quakeOffset');
+  assert.ok(gpuSrc.includes('batches.quakeOffsetX !== this.lastShadowQuakeX'), 'WebGPU shadow check must track quakeOffset');
+  assert.ok(gpuSrc.includes('this.emptyDecalPixel'), 'WebGPU syncLiveDecalAtlas must clear liveDecalTex with 1x1 transparent pixel when null');
 });

@@ -37,6 +37,7 @@ import {
   MAX_WEDGE_TRANSP_INST,
   PROP_CYL,
   PROP_CORNER_WEDGE,
+  PROP_MESH_COUNT,
 } from './instanceBuilder';
 
 export type GraphicsTier = 'webgpu-hw' | 'webgpu-fallback' | 'webgl2-compat';
@@ -122,7 +123,7 @@ struct VSIn {
 fn vs_shadow(in: VSIn) -> @builtin(position) vec4<f32> {
   let inst = instances[in.instIdx];
   let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
-  let wp = model * vec4<f32>(in.pos, 1.0);
+  let wp = model * vec4<f32>(in.pos, 1.0) + vec4<f32>(frame.lightMeta.z, 0.0, frame.lightMeta.w, 0.0);
   return frame.lightViewProj * wp;
 }
 
@@ -130,7 +131,7 @@ fn vs_shadow(in: VSIn) -> @builtin(position) vec4<f32> {
 fn vs_shadow_far(in: VSIn) -> @builtin(position) vec4<f32> {
   let inst = instances[in.instIdx];
   let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
-  let wp = model * vec4<f32>(in.pos, 1.0);
+  let wp = model * vec4<f32>(in.pos, 1.0) + vec4<f32>(frame.lightMeta.z, 0.0, frame.lightMeta.w, 0.0);
   return frame.lightViewProjFar * wp;
 }
 `;
@@ -178,7 +179,7 @@ struct VSOut {
 fn vs_main(in: VSIn) -> VSOut {
   let inst = instances[in.instIdx];
   let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
-  let wp = model * vec4<f32>(in.pos, 1.0);
+  let wp = model * vec4<f32>(in.pos, 1.0) + vec4<f32>(frame.lightMeta.z, 0.0, frame.lightMeta.w, 0.0);
 
   // Inverse-transpose normal transform for accurate non-uniform brick & wedge slope normals!
   let sxLen = max(length(inst.m0.xyz), 0.0001);
@@ -1637,6 +1638,10 @@ export class WebGPURenderer implements IRenderer {
   private lastShadowBrickVer = -1;
   private lastShadowWedgeVer = -1;
   private lastShadowSphereVer = -1;
+  private lastShadowPropVer = new Int32Array(PROP_MESH_COUNT).fill(-1);
+  private lastShadowQuakeX = 0;
+  private lastShadowQuakeZ = 0;
+  private readonly emptyDecalPixel = new Uint8Array(4);
   private shadowValid = false;
   private lastShadowDynCount = -1;
   private lastShadowCsm = false;
@@ -2185,6 +2190,24 @@ export class WebGPURenderer implements IRenderer {
         { bytesPerRow: LIVE_DECAL_ATLAS_W * 4, rowsPerImage: LIVE_DECAL_ATLAS_H },
         { width: LIVE_DECAL_ATLAS_W, height: LIVE_DECAL_ATLAS_H }
       );
+    } else {
+      if (this.liveDecalAtlasAllocated) {
+        this.liveDecalTex.destroy();
+        this.liveDecalTex = this.device.createTexture({
+          size: [1, 1],
+          format: 'rgba8unorm',
+          usage: GPUTextureUsage.TEXTURE_BINDING | (GPUTextureUsage.COPY_DST ?? 2),
+        });
+        this.liveDecalView = this.liveDecalTex.createView();
+        this.liveDecalAtlasAllocated = false;
+        this.rebuildMainBindGroups();
+      }
+      this.device.queue.writeTexture?.(
+        { texture: this.liveDecalTex },
+        this.emptyDecalPixel,
+        { bytesPerRow: 4, rowsPerImage: 1 },
+        { width: 1, height: 1 }
+      );
     }
     this.liveDecalVer = ver;
   }
@@ -2269,7 +2292,7 @@ export class WebGPURenderer implements IRenderer {
     u[60] = atmosphere.skyHorizon[0]; u[61] = atmosphere.skyHorizon[1]; u[62] = atmosphere.skyHorizon[2]; u[63] = atmosphere.fogDensity;
     u[64] = atmosphere.fogColor[0]; u[65] = atmosphere.fogColor[1]; u[66] = atmosphere.fogColor[2]; u[67] = atmosphere.flashBoost;
     u[68] = atmosphere.sunColor[0]; u[69] = atmosphere.sunColor[1]; u[70] = atmosphere.sunColor[2]; u[71] = batches.skyboxId;
-    u[72] = batches.pointLightCount; u[73] = lightViewProjFar ? 1.0 : 0.0; u[74] = 0; u[75] = 0;
+    u[72] = batches.pointLightCount; u[73] = lightViewProjFar ? 1.0 : 0.0; u[74] = batches.quakeOffsetX; u[75] = batches.quakeOffsetZ;
     u.set(batches.pointLightPos, 76);
     u.set(batches.pointLightCol, 140);
     u.set(lightViewProjFar ?? lightViewProj, 204);
@@ -2449,7 +2472,14 @@ export class WebGPURenderer implements IRenderer {
       currDynCount > 0 || currDynCount !== this.lastShadowDynCount ||
       batches.staticBrickOpaqueVersion !== this.lastShadowBrickVer ||
       batches.staticWedgeOpaqueVersion !== this.lastShadowWedgeVer ||
-      batches.spheresStaticVersion !== this.lastShadowSphereVer;
+      batches.spheresStaticVersion !== this.lastShadowSphereVer ||
+      batches.quakeOffsetX !== this.lastShadowQuakeX ||
+      batches.quakeOffsetZ !== this.lastShadowQuakeZ;
+    if (!shadowDirty) {
+      for (let k = 0; k < this.meshProps.length; k++) {
+        if (batches.propsStaticVersion[k] !== this.lastShadowPropVer[k]) { shadowDirty = true; break; }
+      }
+    }
     if (!shadowDirty) {
       for (let i = 0; i < 16; i++) {
         if (Math.abs(lightViewProj[i] - this.lastShadowLvp[i]) > 1e-5) { shadowDirty = true; break; }
@@ -2463,6 +2493,11 @@ export class WebGPURenderer implements IRenderer {
       this.lastShadowBrickVer = batches.staticBrickOpaqueVersion;
       this.lastShadowWedgeVer = batches.staticWedgeOpaqueVersion;
       this.lastShadowSphereVer = batches.spheresStaticVersion;
+      for (let k = 0; k < this.meshProps.length; k++) {
+        this.lastShadowPropVer[k] = batches.propsStaticVersion[k];
+      }
+      this.lastShadowQuakeX = batches.quakeOffsetX;
+      this.lastShadowQuakeZ = batches.quakeOffsetZ;
       this.lastShadowDynCount = currDynCount;
       this.shadowValid = true;
     const sp = enc.beginRenderPass(this.shadowPassDesc) as GPURenderPassEncoderExt;

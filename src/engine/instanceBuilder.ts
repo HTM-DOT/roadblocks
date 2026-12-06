@@ -312,6 +312,8 @@ export class RenderBatches {
   public staticBrickOpaqueCount = 0;
   public staticBrickOpaqueVersion = 0;
   public skyboxId = 0;
+  public quakeOffsetX = 0;
+  public quakeOffsetZ = 0;
   public staticBrickShadowStart = 0;
   public staticBrickMainEnd = 0;
   public staticWedgeOpaqueCount = 0;
@@ -1962,12 +1964,13 @@ export class RenderBatches {
     }
   }
 
-  private sortBatchBackToFront(buf: Float32Array, count: number, camX: number, camY: number, camZ: number): void {
+  private sortBatchBackToFront(buf: Float32Array, count: number, camX: number, camY: number, camZ: number, startIdx = 0): void {
     if (count <= 1) return;
+    const baseFloat = startIdx * INSTANCE_FLOATS;
     const dist = this.sortDistSq;
     const order = this.sortOrder;
     for (let i = 0; i < count; i++) {
-      const o = i * INSTANCE_FLOATS;
+      const o = baseFloat + i * INSTANCE_FLOATS;
       const dx = buf[o + 12] - camX;
       const dy = buf[o + 13] - camY;
       const dz = buf[o + 14] - camZ;
@@ -2045,7 +2048,7 @@ export class RenderBatches {
 
     const scratch = this.sortScratch;
     for (let i = 0; i < count; i++) {
-      const srcOff = order[i] * INSTANCE_FLOATS;
+      const srcOff = baseFloat + order[i] * INSTANCE_FLOATS;
       const dstOff = i * INSTANCE_FLOATS;
       for (let k = 0; k < INSTANCE_FLOATS; k++) {
         scratch[dstOff + k] = buf[srcOff + k];
@@ -2053,7 +2056,7 @@ export class RenderBatches {
     }
     const totalFloats = count * INSTANCE_FLOATS;
     for (let i = 0; i < totalFloats; i++) {
-      buf[i] = scratch[i];
+      buf[baseFloat + i] = scratch[i];
     }
   }
 
@@ -2569,43 +2572,15 @@ export class RenderBatches {
       camX !== undefined && camY !== undefined && camZ !== undefined &&
       camX === this.lastSortCamX && camY === this.lastSortCamY && camZ === this.lastSortCamZ;
 
-    // 1. Static / Kinematic / Spleef World Bricks
+    // 1. Static / Kinematic / Spleef World Bricks (quake offset applied in GPU vertex shaders, keeping spatial cache intact)
     if (world.quakeIntensity > 0) {
-      // Earthquake fallback: optimized linear fast-path
-      const quakeX = Math.sin(world.simTime * 42) * world.quakeIntensity;
-      const quakeZ = Math.cos(world.simTime * 37) * world.quakeIntensity;
-      const bActive = world.bActive;
-      const n = world.brickCount;
-      for (let i = 0; i < n; i++) {
-        if (!bActive[i]) continue;
-        this.emitSingleBrickLinear(world, i, doCull, hasShadowFrustum, quakeX, quakeZ, lightRefX, lightRefY, lightRefZ);
-      }
-      this.staticCachePopulated = false;
-      this.lastTranspBrickSortedPure = false;
-      this.lastTranspWedgeSortedPure = false;
-      this.lastTranspSphereSortedPure = false;
-      this.lastTranspCylSortedPure = false;
-      this.lastTranspCwSortedPure = false;
-      this.staticBrickOpaqueCount = 0;
-      this.staticBrickShadowStart = 0;
-      this.staticBrickMainEnd = 0;
-      this.staticWedgeOpaqueCount = 0;
-      this.staticWedgeShadowStart = 0;
-      this.staticWedgeMainEnd = 0;
-      this.spheresStaticCount = 0;
-      this.cachedTranspBrickValid = false;
-      this.cachedTranspWedgeValid = false;
-      this.cachedTranspSphereValid = false;
-      this.cachedTranspCylValid = false;
-      this.cachedTranspCwValid = false;
-      this.staticBrickOpaqueVersion = (this.staticBrickOpaqueVersion + 1) | 0;
-      this.staticWedgeOpaqueVersion = (this.staticWedgeOpaqueVersion + 1) | 0;
-      this.spheresStaticVersion = (this.spheresStaticVersion + 1) | 0;
-      for (let p = 0; p < PROP_MESH_COUNT; p++) {
-        this.propsStaticCount[p] = 0;
-        this.propsStaticVersion[p] = (this.propsStaticVersion[p] + 1) | 0;
-      }
+      this.quakeOffsetX = Math.sin(world.simTime * 42) * world.quakeIntensity;
+      this.quakeOffsetZ = Math.cos(world.simTime * 37) * world.quakeIntensity;
     } else {
+      this.quakeOffsetX = 0;
+      this.quakeOffsetZ = 0;
+    }
+    {
       let cacheRebuilt = false;
       if (
         world !== this.cachedWorld ||
@@ -3483,22 +3458,21 @@ export class RenderBatches {
     let pureCw = false;
 
     if (camX !== undefined && camY !== undefined && camZ !== undefined) {
-      pureBrick = this.brickTranspCount === this.staticBrickTranspCount && world.quakeIntensity === 0;
-      skipBrickSort = staticHit && camSortUnchanged && pureBrick && this.lastTranspBrickSortedPure;
-      if (!skipBrickSort && this.brickTranspCount > 1) {
-        if (!pureBrick && this.staticBrickTranspCount > 0 && !this.cachedTranspBrickValid) {
-          const fl = this.staticBrickTranspCount * INSTANCE_FLOATS;
-          this.cachedVisibleTranspBrick = this.ensureTranspCacheBuf(this.cachedVisibleTranspBrick, fl);
-          const dst = this.cachedVisibleTranspBrick;
-          const src = this.brickTransp;
-          for (let k = 0; k < fl; k++) dst[k] = src[k];
-          this.cachedTranspBrickValid = true;
-        }
-        this.sortBatchBackToFront(this.brickTransp, this.brickTranspCount, camX, camY, camZ);
+      // Partition brickTransp sorting: keep static prefix [0..staticBrickTranspCount) intact so
+      // dynamic particles in the tail never force a full re-sort or full GPU buffer re-upload!
+      const staticBt = this.staticBrickTranspCount;
+      const dynBt = this.brickTranspCount - staticBt;
+      pureBrick = dynBt === 0;
+      skipBrickSort = staticHit && camSortUnchanged && this.lastTranspBrickSortedPure;
+      if (!skipBrickSort && staticBt > 1) {
+        this.sortBatchBackToFront(this.brickTransp, staticBt, camX, camY, camZ, 0);
       }
-      this.lastTranspBrickSortedPure = pureBrick;
+      if (dynBt > 1) {
+        this.sortBatchBackToFront(this.brickTransp, dynBt, camX, camY, camZ, staticBt);
+      }
+      this.lastTranspBrickSortedPure = true;
 
-      pureWedge = this.wedgeTranspCount === this.staticWedgeTranspCount && world.quakeIntensity === 0;
+      pureWedge = this.wedgeTranspCount === this.staticWedgeTranspCount;
       skipWedgeSort = staticHit && camSortUnchanged && pureWedge && this.lastTranspWedgeSortedPure;
       if (!skipWedgeSort && this.wedgeTranspCount > 1) {
         if (!pureWedge && this.staticWedgeTranspCount > 0 && !this.cachedTranspWedgeValid) {
@@ -3513,7 +3487,7 @@ export class RenderBatches {
       }
       this.lastTranspWedgeSortedPure = pureWedge;
 
-      pureSphere = this.sphereTranspCount === this.staticSphereTranspCount && world.quakeIntensity === 0;
+      pureSphere = this.sphereTranspCount === this.staticSphereTranspCount;
       skipSphereSort = staticHit && camSortUnchanged && pureSphere && this.lastTranspSphereSortedPure;
       if (!skipSphereSort && this.sphereTranspCount > 1) {
         if (!pureSphere && this.staticSphereTranspCount > 0 && !this.cachedTranspSphereValid) {
@@ -3528,7 +3502,7 @@ export class RenderBatches {
       }
       this.lastTranspSphereSortedPure = pureSphere;
 
-      pureCyl = this.cylTranspCount === this.staticCylTranspCount && world.quakeIntensity === 0;
+      pureCyl = this.cylTranspCount === this.staticCylTranspCount;
       skipCylSort = staticHit && camSortUnchanged && pureCyl && this.lastTranspCylSortedPure;
       if (!skipCylSort && this.cylTranspCount > 1) {
         if (!pureCyl && this.staticCylTranspCount > 0 && !this.cachedTranspCylValid) {
@@ -3543,7 +3517,7 @@ export class RenderBatches {
       }
       this.lastTranspCylSortedPure = pureCyl;
 
-      pureCw = this.cwTranspCount === this.staticCwTranspCount && world.quakeIntensity === 0;
+      pureCw = this.cwTranspCount === this.staticCwTranspCount;
       skipCwSort = staticHit && camSortUnchanged && pureCw && this.lastTranspCwSortedPure;
       if (!skipCwSort && this.cwTranspCount > 1) {
         if (!pureCw && this.staticCwTranspCount > 0 && !this.cachedTranspCwValid) {
@@ -3572,11 +3546,11 @@ export class RenderBatches {
     // Contact shadows render in their own dedicated pass before brickTransp so water/glass always sort over them.
 
     // Translucent dirty version tracking (enables zero-upload / tail-only upload on GPU)
-    const brickPrefixUnchanged = staticHit && skipBrickSort && pureBrick;
+    const brickPrefixUnchanged = staticHit && skipBrickSort;
     if (!brickPrefixUnchanged) {
       this.staticBrickTranspVersion = (this.staticBrickTranspVersion + 1) | 0;
     }
-    if (!(brickPrefixUnchanged && this.lastBrickTranspCount === this.brickTranspCount)) {
+    if (!(brickPrefixUnchanged && pureBrick && this.lastBrickTranspCount === this.brickTranspCount)) {
       this.brickTranspVersion = (this.brickTranspVersion + 1) | 0;
     }
     if (!(staticHit && skipWedgeSort && pureWedge && this.lastWedgeTranspCount === this.wedgeTranspCount)) {

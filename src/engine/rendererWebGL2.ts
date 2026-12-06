@@ -48,10 +48,14 @@ layout(location=5) in vec4 iM2;
 layout(location=6) in vec4 iM3;
 
 uniform mat4 uLightVP;
+uniform vec2 uQuakeOffset;
 
 void main() {
   mat4 model = mat4(iM0, iM1, iM2, iM3);
-  gl_Position = uLightVP * (model * vec4(aPos, 1.0));
+  vec4 wp = model * vec4(aPos, 1.0);
+  wp.x += uQuakeOffset.x;
+  wp.z += uQuakeOffset.y;
+  gl_Position = uLightVP * wp;
 }
 `;
 
@@ -75,6 +79,7 @@ layout(location=8) in vec4 iParams;
 uniform mat4 uViewProj;
 uniform mat4 uLightVP;
 uniform mat4 uLightVPFar;
+uniform vec2 uQuakeOffset;
 
 out vec3 vWorldPos;
 out vec3 vWorldNorm;
@@ -90,6 +95,8 @@ out vec3 vTanZ;
 void main() {
   mat4 model = mat4(iM0, iM1, iM2, iM3);
   vec4 wp = model * vec4(aPos, 1.0);
+  wp.x += uQuakeOffset.x;
+  wp.z += uQuakeOffset.y;
   float sxLen = max(length(iM0.xyz), 0.0001);
   float syLen = max(length(iM1.xyz), 0.0001);
   float szLen = max(length(iM2.xyz), 0.0001);
@@ -1490,6 +1497,9 @@ export class WebGL2FallbackRenderer implements IRenderer {
   private liveDecalVer = -1;
 
   private uShadowLightVP: WebGLUniformLocation | null = null;
+  private uShadowQuakeOffset: WebGLUniformLocation | null = null;
+  private uMainQuakeOffset: WebGLUniformLocation | null = null;
+  private readonly emptyDecalPixel = new Uint8Array(4);
 
   private uSkyInvVP: WebGLUniformLocation | null = null;
   private uSkyCam: WebGLUniformLocation | null = null;
@@ -1519,6 +1529,9 @@ export class WebGL2FallbackRenderer implements IRenderer {
   private lastShadowBrickVer = -1;
   private lastShadowWedgeVer = -1;
   private lastShadowSphereVer = -1;
+  private lastShadowPropVer = new Int32Array(PROP_MESH_COUNT).fill(-1);
+  private lastShadowQuakeX = 0;
+  private lastShadowQuakeZ = 0;
   private shadowValid = false;
   private lastShadowDynCount = -1;
   private lastShadowCsm = false;
@@ -1593,6 +1606,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.uViewProj = gl.getUniformLocation(this.progMain, 'uViewProj');
     this.uLightVP = gl.getUniformLocation(this.progMain, 'uLightVP');
     this.uLightVPFar = gl.getUniformLocation(this.progMain, 'uLightVPFar');
+    this.uMainQuakeOffset = gl.getUniformLocation(this.progMain, 'uQuakeOffset');
     this.uCsmEnabled = gl.getUniformLocation(this.progMain, 'uCsmEnabled');
     this.uCamPos = gl.getUniformLocation(this.progMain, 'uCamPos');
     this.uSunDir = gl.getUniformLocation(this.progMain, 'uSunDir');
@@ -1607,6 +1621,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.uLiveDecalAtlas = gl.getUniformLocation(this.progMain, 'uLiveDecalAtlas');
 
     this.uShadowLightVP = gl.getUniformLocation(this.shadowProg, 'uLightVP');
+    this.uShadowQuakeOffset = gl.getUniformLocation(this.shadowProg, 'uQuakeOffset');
 
     this.uSkyInvVP = gl.getUniformLocation(this.progSky, 'uInvVP');
     this.uSkyCam = gl.getUniformLocation(this.progSky, 'uCamPos');
@@ -1919,7 +1934,14 @@ export class WebGL2FallbackRenderer implements IRenderer {
         currDynCount > 0 || currDynCount !== this.lastShadowDynCount ||
         batches.staticBrickOpaqueVersion !== this.lastShadowBrickVer ||
         batches.staticWedgeOpaqueVersion !== this.lastShadowWedgeVer ||
-        batches.spheresStaticVersion !== this.lastShadowSphereVer;
+        batches.spheresStaticVersion !== this.lastShadowSphereVer ||
+        batches.quakeOffsetX !== this.lastShadowQuakeX ||
+        batches.quakeOffsetZ !== this.lastShadowQuakeZ;
+      if (!lvpChanged) {
+        for (let k = 0; k < this.meshProps.length; k++) {
+          if (batches.propsStaticVersion[k] !== this.lastShadowPropVer[k]) { lvpChanged = true; break; }
+        }
+      }
       if (!lvpChanged) {
         for (let i = 0; i < 16; i++) {
           if (Math.abs(lightViewProj[i] - this.lastShadowLvp[i]) > 1e-5) { lvpChanged = true; break; }
@@ -1933,6 +1955,11 @@ export class WebGL2FallbackRenderer implements IRenderer {
         this.lastShadowBrickVer = batches.staticBrickOpaqueVersion;
         this.lastShadowWedgeVer = batches.staticWedgeOpaqueVersion;
         this.lastShadowSphereVer = batches.spheresStaticVersion;
+        for (let k = 0; k < this.meshProps.length; k++) {
+          this.lastShadowPropVer[k] = batches.propsStaticVersion[k];
+        }
+        this.lastShadowQuakeX = batches.quakeOffsetX;
+        this.lastShadowQuakeZ = batches.quakeOffsetZ;
         this.lastShadowDynCount = currDynCount;
         this.shadowValid = true;
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
@@ -1944,6 +1971,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
         gl.enable(gl.POLYGON_OFFSET_FILL);
         gl.polygonOffset?.(2.0, 4.0);
         gl.useProgram(this.shadowProg);
+        gl.uniform2f?.(this.uShadowQuakeOffset, batches.quakeOffsetX, batches.quakeOffsetZ);
         if (lightViewProjFar) {
           const half = SHADOW_RES >> 1;
           gl.viewport(0, 0, half, half);
@@ -1976,6 +2004,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
     gl.uniformMatrix4fv(this.uViewProj, false, viewProj);
     gl.uniformMatrix4fv(this.uLightVP, false, lightViewProj);
     gl.uniformMatrix4fv(this.uLightVPFar, false, lightViewProjFar ?? lightViewProj);
+    gl.uniform2f?.(this.uMainQuakeOffset, batches.quakeOffsetX, batches.quakeOffsetZ);
     gl.uniform1f?.(this.uCsmEnabled, lightViewProjFar ? 1.0 : 0.0);
     gl.uniform4f(this.uCamPos, camX, camY, camZ, simTime);
     gl.uniform4f(this.uSunDir, sdx, sdy, sdz, 1.0 / SHADOW_RES);
@@ -2002,7 +2031,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
         if (px) {
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, LIVE_DECAL_ATLAS_W, LIVE_DECAL_ATLAS_H, 0, gl.RGBA, gl.UNSIGNED_BYTE, px);
         } else {
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.emptyDecalPixel);
         }
         this.liveDecalVer = ver;
       }
