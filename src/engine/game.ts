@@ -1311,6 +1311,19 @@ export class BloxGameEngine {
 
     if (this.phase === 'title') {
       if (e.code === 'Enter' || e.code === 'Space') {
+        const targetEl = e.target as HTMLElement | null;
+        const targetTag = targetEl?.tagName?.toUpperCase();
+        if (
+          targetTag === 'BUTTON' ||
+          targetTag === 'A' ||
+          targetTag === 'INPUT' ||
+          targetTag === 'SELECT' ||
+          targetTag === 'TEXTAREA' ||
+          targetEl?.closest?.('[aria-modal="true"], [role="dialog"], [role="alertdialog"]') ||
+          document.querySelector('[aria-modal="true"]:not(.hidden)')
+        ) {
+          return;
+        }
         e.preventDefault();
         this.startGame();
       }

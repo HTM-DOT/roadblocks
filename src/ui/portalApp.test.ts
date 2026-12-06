@@ -415,3 +415,157 @@ test('Bloco 1 UX P2 & P3: mobile profile, scroll/messages?to=, outfit delete con
   assert.doesNotMatch(plat, /requires the updated online server/);
   assert.match(portal, /\[@media\(hover:none\),\(pointer:coarse\)\]:inline-flex/);
 });
+
+test('Bloco 1 UX Audit P0 & P1: guestbook delete, WebGL2 fallback throw, blocked users unblock UI, full-slot outfit rename, Studio SPA exit guard', () => {
+  const portal = readSrc('portalApp.ts');
+  const vp = readSrc('avatarViewport.ts');
+  const social = readSrc('socialViews.ts');
+
+  // #1 [P0]: Guestbook delete calls platformApi.deletePlaceGuestbookComment(pid, cid)
+  assert.match(portal, /await platformApi\.deletePlaceGuestbookComment\(pid, cid\)/);
+  assert.doesNotMatch(portal, /deleteGuestbookComment/);
+
+  // #2 [P1]: AvatarViewport throws when WebGL2FallbackRenderer.create returns null (before rAF)
+  assert.match(vp, /if \(!this\.renderer\) \{\s*throw new Error\('WebGL2 context unavailable for AvatarViewport'\);\s*\}/);
+  assert.match(vp, /this\.init\(\);\s*activeViewportCount\+\+;/);
+  assert.match(portal, /#avatar-vp-top-controls'\)\?\.classList\.add\('hidden'\)/);
+
+  // #3 [P1]: Blocked users can be viewed and unblocked from profile and People directory
+  assert.match(social, /platformApi\.fetchBlockedUsers\(\)/);
+  assert.match(social, /platformApi\.unblockUser\(/);
+  assert.match(social, /id="up-unblock-user"/);
+  assert.match(social, /id="ppl-blocked-section"/);
+  assert.match(social, /data-unblock-user="/);
+
+  // #4 [P1]: Rename Saved Outfit handles full slots (MAX_SAVED_OUTFITS) with rollback snapshot
+  assert.match(portal, /import \{ MAX_SAVED_OUTFITS \} from '\.\.\/platform\/quests';/);
+  assert.match(portal, /const atSlotCap = platformApi\.getActiveOutfits\(\)\.length >= MAX_SAVED_OUTFITS;/);
+  assert.match(portal, /await platformApi\.saveCurrentOutfit\(rollbackSnapshot\.name\)\.catch\(\(\) => \{\}\);/);
+
+  // Frozen contract: Studio SPA exit guard checks hasUnsavedChanges() and confirms via rbConfirm
+  assert.match(portal, /hasUnsavedChanges\?:\s*\(\) => boolean/);
+  assert.match(portal, /rbConfirm\(\s*'Unsaved Studio Changes'/);
+});
+
+test('Bloco 1 UX Audit P2 & P3: AvatarViewport spin sync/reduced-motion/keyboard, mobile badge, ARIA, rbDialog shortcuts, Trade & async busy states, P3 polish', () => {
+  const portal = readSrc('portalApp.ts');
+  const cat = readSrc('catalogViews.ts');
+  const vp = readSrc('avatarViewport.ts');
+  const dlg = readSrc('rbDialog.ts');
+  const trade = readSrc('tradeViews.ts');
+  const social = readSrc('socialViews.ts');
+
+  // #5 [P2]: AvatarViewport onAutoSpinChange, prefers-reduced-motion, keyboard rotation, customizer Spin/Reset
+  assert.match(vp, /prefers-reduced-motion: reduce/);
+  assert.match(vp, /setOnAutoSpinChange/);
+  assert.match(vp, /e\.key === 'ArrowLeft'/);
+  assert.match(vp, /e\.key === 'ArrowRight'/);
+  assert.match(vp, /setAttribute\('tabindex', '0'\)/);
+  assert.match(cat, /vp\.setOnAutoSpinChange\(syncSpinBtn\)/);
+  assert.match(cat, /id="cid-3d-canvas"[^>]*tabindex="0"/);
+  assert.match(portal, /id="avatar-3d-canvas"[^>]*tabindex="0"/);
+  assert.match(portal, /id="avatar-vp-spin"/);
+  assert.match(portal, /id="avatar-vp-reset"/);
+  assert.match(portal, /vp\.setOnAutoSpinChange\(syncAvSpinBtn\)/);
+
+  // #6 [P2]: Mobile hamburger menu toggle shows aggregate pending badge
+  assert.match(portal, /const mobilePendingTotal = pendingFr \+ pendingTrades \+ unreadNtf \+ unreadMsg;/);
+  assert.match(portal, /id="nav-mobile-badge"/);
+
+  // #7 [P2]: ARIA tablist/tab/aria-selected on Games & Game Detail, aria-labels, and Host Server label for=
+  assert.match(portal, /id="nav-conn-pill"[^>]*aria-label=/);
+  assert.match(portal, /id="cat-search"[^>]*aria-label="Search Places or Creators"/);
+  assert.match(portal, /id="cat-sort"[^>]*aria-label="Sort games"/);
+  assert.match(portal, /class="rbx-tab-strip" role="tablist" aria-label="Game sources"/);
+  assert.match(portal, /data-gsource="\$\{id\}" type="button" role="tab" aria-selected=/);
+  assert.match(portal, /role="tablist" aria-label="Game details"/);
+  assert.match(portal, /data-dtab="about" type="button" role="tab" aria-selected=/);
+  assert.match(portal, /<label for="hm-name"/);
+  assert.match(portal, /<label for="hm-max"/);
+  assert.match(portal, /<label for="hm-bots"/);
+  assert.match(portal, /id="p2p-offer-out" aria-label=/);
+  assert.match(portal, /id="p2p-ans-in" aria-label=/);
+  assert.match(portal, /id="p2p-join-in" aria-label=/);
+  assert.match(portal, /id="p2p-join-out" aria-label=/);
+
+  // #8 [P2]: rbConfirm/trapModalFocus does not block Ctrl/Meta/Alt or F1-F12 shortcuts
+  assert.match(dlg, /e\.ctrlKey \|\| e\.metaKey \|\| e\.altKey/);
+  assert.match(dlg, /F\(\?:\[1-9\]\|1\[0-2\]\)/);
+
+  // #9 [P2]: Trade composer responsive grid, inline R$ hint, and async Join/Follow/Fork/Edit busy + try/catch
+  assert.match(trade, /grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto/);
+  assert.match(trade, /id="trc-bux-hint"/);
+  assert.match(portal, /Failed to join room\./);
+  assert.match(portal, /Failed to join friend\./);
+  assert.match(portal, /forkBtn\.textContent = 'Forking\.\.\.'/);
+  assert.match(portal, /editBtn\.textContent = 'Opening\.\.\.'/);
+  assert.match(portal, /Failed to join server\./);
+
+  // #10 [P3]: Catalog comment author is clickable button[data-open-user]
+  assert.match(cat, /<button type="button" data-open-user="\$\{esc\(c\.author\)\}"/);
+
+  // #11 [P3]: Avatar Body Colors R6 limbs and swatches have aria-pressed
+  assert.match(portal, /<button data-part="\$\{key\}" type="button" aria-pressed="\$\{this\.selectedPart === key\}"/);
+  assert.match(portal, /data-swatch="\$\{sw\.id\}"[^>]*aria-pressed="\$\{av\[this\.selectedPart\] === sw\.id\}"/);
+
+  // #12 [P3]: No text-[10px] in socialViews or portalApp guestbook; Activity Feed avatar removes duplicate tab-stop
+  assert.doesNotMatch(social, /text-\[10px\]/);
+  assert.doesNotMatch(portal, /text-\[10px\]/);
+  assert.match(portal, /alt="" tabindex="-1" aria-hidden="true"[^>]*data-open-user="\$\{esc\(post\.username\)\}"/);
+});
+
+test('Bloco 1 UX Audit P2 runtime: trapModalFocus with blockBackgroundKeys allows browser shortcuts (Ctrl/Meta/Alt/F1-F12)', async () => {
+  const listeners = new Map<string, Array<(e: any) => void>>();
+  const prevDoc = (globalThis as any).document;
+  const mockDoc = {
+    activeElement: null,
+    addEventListener: (type: string, fn: (e: any) => void) => {
+      const arr = listeners.get(type) || [];
+      arr.push(fn);
+      listeners.set(type, arr);
+    },
+    removeEventListener: (type: string, fn: (e: any) => void) => {
+      const arr = listeners.get(type) || [];
+      listeners.set(type, arr.filter((x) => x !== fn));
+    },
+  };
+  (globalThis as any).document = mockDoc;
+  try {
+    const { trapModalFocus } = await import('./rbDialog');
+    const fakeDialog: any = {
+      hasAttribute: () => true,
+      setAttribute: () => {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      focus: () => {},
+      contains: () => false,
+    };
+    const release = trapModalFocus(fakeDialog, { blockBackgroundKeys: true });
+    const fire = (init: Record<string, unknown>) => {
+      let prevented = false;
+      let stopped = false;
+      const ev = {
+        key: 'a',
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+        target: null,
+        preventDefault: () => { prevented = true; },
+        stopPropagation: () => { stopped = true; },
+        ...init,
+      };
+      for (const fn of listeners.get('keydown') || []) fn(ev);
+      return { prevented, stopped };
+    };
+    assert.deepEqual(fire({ key: 'r', ctrlKey: true }), { prevented: false, stopped: false });
+    assert.deepEqual(fire({ key: 'l', metaKey: true }), { prevented: false, stopped: false });
+    assert.deepEqual(fire({ key: 'ArrowLeft', altKey: true }), { prevented: false, stopped: false });
+    assert.deepEqual(fire({ key: 'F5' }), { prevented: false, stopped: false });
+    assert.deepEqual(fire({ key: 'F12' }), { prevented: false, stopped: false });
+    assert.deepEqual(fire({ key: 'w' }), { prevented: true, stopped: true });
+    release();
+  } finally {
+    (globalThis as any).document = prevDoc;
+  }
+});

@@ -93,9 +93,9 @@ type Bloco1EngineHooks = {
   setShadowQuality?: (q: 'off' | 'low' | 'medium' | 'high') => void;
   shadowQuality?: 'off' | 'low' | 'medium' | 'high';
   adjustCameraZoom?: (delta: number) => void;
-  cycleSpectatorTarget?: (dir: -1 | 1) => void;
-  getSpectatorTargetName?: () => string | null;
-  spectatorTargetSlot?: number;
+  cycleSpectateTarget?: (dir: -1 | 1) => void;
+  getSpectateTargetName?: () => string | null;
+  spectateSlot?: number;
   kickPlayer?: (slot: number, name: string) => void;
   isHost?: boolean;
 };
@@ -242,6 +242,7 @@ export class InPageGameClient implements HudBridge {
   private rendererInitialized = false;
   private releaseMenuFocusTrap: (() => void) | null = null;
   private releaseTeleportFocusTrap: (() => void) | null = null;
+  private releaseLoadingFocusTrap: (() => void) | null = null;
   private chatToggleBtn: HTMLButtonElement | null = null;
   private chatBodyEl: HTMLElement | null = null;
 
@@ -387,8 +388,16 @@ export class InPageGameClient implements HudBridge {
     this.wireActions();
   }
 
+  private releaseLoadingErrorFocusTrap(): void {
+    this.releaseLoadingFocusTrap?.();
+    this.releaseLoadingFocusTrap = null;
+  }
+
   private showLoadingOverlay(heading: string, status: string): void {
     if (this.disposed || !this.loadingOverlayEl) return;
+    this.releaseLoadingErrorFocusTrap();
+    this.loadingOverlayEl.setAttribute('role', 'status');
+    this.loadingOverlayEl.removeAttribute('aria-modal');
     this.loadingHeadingEl.textContent = heading;
     this.loadingStatusEl.textContent = status;
     this.loadingErrorEl.classList.add('hidden');
@@ -399,16 +408,29 @@ export class InPageGameClient implements HudBridge {
 
   private showLoadingError(message: string): void {
     if (this.disposed || !this.loadingOverlayEl) return;
+    this.loadingOverlayEl.setAttribute('role', 'alertdialog');
+    this.loadingOverlayEl.setAttribute('aria-modal', 'true');
     this.loadingHeadingEl.textContent = 'Connection Failed';
     this.loadingStatusEl.textContent = 'Could not launch this game session.';
     this.loadingErrorEl.textContent = message || 'Unexpected error while connecting.';
     this.loadingErrorEl.classList.remove('hidden');
     this.loadingActionsEl.classList.remove('hidden');
     this.loadingOverlayEl.classList.remove('hidden');
+    this.releaseLoadingErrorFocusTrap();
+    this.releaseLoadingFocusTrap = trapModalFocus(this.loadingOverlayEl, {
+      onEscape: () => this.leaveGame(),
+      restoreFocusTo: this.canvas,
+      blockBackgroundKeys: true,
+    });
   }
 
   private hideLoadingOverlay(): void {
-    this.loadingOverlayEl?.classList.add('hidden');
+    this.releaseLoadingErrorFocusTrap();
+    if (this.loadingOverlayEl) {
+      this.loadingOverlayEl.setAttribute('role', 'status');
+      this.loadingOverlayEl.removeAttribute('aria-modal');
+      this.loadingOverlayEl.classList.add('hidden');
+    }
   }
 
   private showDesktopCameraHint(): void {
@@ -571,14 +593,14 @@ export class InPageGameClient implements HudBridge {
 
         <!-- Classic In-Game Top Bar -->
         <div class="fixed top-0 left-0 right-0 h-10 hud-topbar px-2 sm:px-2.5 flex items-center justify-between gap-2 sm:gap-3 z-20">
-          <div class="flex items-center gap-1.5 sm:gap-2.5 min-w-0 flex-1 overflow-hidden">
+          <div class="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 overflow-hidden">
             <button id="gc-btn-menu" type="button" tabindex="-1"
               class="rbx-btn-blue text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0">
-              ${uiIcon('menu')}<span class="hidden sm:inline">Menu [Esc]</span><span class="sm:hidden">Menu</span>
+              ${uiIcon('menu')}<span>Menu<span class="hidden min-[860px]:inline"> [Esc]</span></span>
             </button>
-            <span class="hidden sm:inline-block font-black tracking-wide text-xs bg-[#cc2419] text-white px-1.5 py-0.5 hud-tag whitespace-nowrap shrink-0">ROADBLOCKS</span>
-            <span class="hidden sm:inline-block text-white/50 shrink-0">|</span>
-            <span id="gc-mode" class="text-xs sm:text-sm font-bold text-white truncate min-w-0">${escapeHtml(displayTitle)}</span>
+            <span class="hidden lg:inline-block font-black tracking-wide text-xs bg-[#cc2419] text-white px-1.5 py-0.5 hud-tag whitespace-nowrap shrink-0">ROADBLOCKS</span>
+            <span class="hidden lg:inline-block text-white/50 shrink-0">|</span>
+            <span id="gc-mode" class="text-xs sm:text-sm font-bold text-white truncate min-w-[4rem]">${escapeHtml(displayTitle)}</span>
             <span class="hidden sm:inline-block text-white/50 shrink-0">·</span>
             <span id="gc-timer" class="text-xs sm:text-sm font-mono font-bold text-[#ffdf33] tabular-nums whitespace-nowrap shrink-0">0:00</span>
             <span id="gc-disaster-phase" class="hidden text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 hud-tag whitespace-nowrap shrink-0"></span>
@@ -588,11 +610,11 @@ export class InPageGameClient implements HudBridge {
           </div>
 
           <div class="flex items-center gap-1.5 shrink-0">
-            <span id="gc-perf" class="hidden text-[11px] font-mono bg-[#0c315e] hud-tag px-2 py-0.5 text-[#bbf7d0] whitespace-nowrap"></span>
+            <span id="gc-perf" class="hidden text-[11px] font-mono bg-[#0c315e] hud-tag px-2 py-0.5 text-[#bbf7d0] whitespace-nowrap max-w-[120px] min-[860px]:max-w-none truncate"></span>
             <button id="gc-lb-toggle" type="button" tabindex="-1" class="sm:hidden classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap" aria-label="Toggle Players">Players</button>
-            <button id="gc-shiftlock" type="button" tabindex="-1" class="hidden sm:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">Shift-Lock</button>
-            <button id="gc-audio" type="button" tabindex="-1" class="hidden sm:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">SFX On</button>
-            ${this.req.isStudioTest ? `<button id="gc-stop-test" type="button" tabindex="-1" class="rbx-btn-red text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer whitespace-nowrap">Stop Testing</button><button id="gc-ds-toggle" type="button" tabindex="-1" class="hidden md:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">DataStore</button><button id="gc-clear-test-data" type="button" tabindex="-1" class="hidden md:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">Clear Test Data</button>` : ""}<button id="gc-reset" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">Reset<span class="hidden sm:inline"> [Shift+R]</span></button>
+            <button id="gc-shiftlock" type="button" tabindex="-1" class="hidden min-[860px]:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">Shift-Lock</button>
+            <button id="gc-audio" type="button" tabindex="-1" class="hidden min-[860px]:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">SFX On</button>
+            ${this.req.isStudioTest ? `<button id="gc-stop-test" type="button" tabindex="-1" class="rbx-btn-red text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer whitespace-nowrap">Stop<span class="hidden min-[860px]:inline"> Testing</span></button><button id="gc-ds-toggle" type="button" tabindex="-1" class="hidden lg:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">DataStore</button><button id="gc-clear-test-data" type="button" tabindex="-1" class="hidden lg:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">Clear Test Data</button>` : ""}<button id="gc-reset" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">Reset<span class="hidden min-[860px]:inline"> [Shift+R]</span></button>
           </div>
         </div>
 
@@ -613,7 +635,7 @@ export class InPageGameClient implements HudBridge {
         </div>
 
         <!-- Brief Desktop Camera Hint -->
-        <div id="gc-cam-hint" class="fixed bottom-24 left-1/2 -translate-x-1/2 max-w-[calc(100vw-24px)] hud-panel px-3 py-1 text-[11px] font-bold text-white/95 hidden pointer-events-none z-20 whitespace-nowrap">Hold RMB to orbit camera · Scroll to zoom · Shift for Shift-Lock</div>
+        <div id="gc-cam-hint" class="fixed bottom-24 left-1/2 -translate-x-1/2 max-w-[calc(100vw-24px)] hud-panel px-3 py-1 text-[11px] font-bold text-white/95 text-center leading-snug hidden pointer-events-none z-20 whitespace-normal sm:whitespace-nowrap">Hold RMB to orbit camera · Scroll to zoom · Shift for Shift-Lock</div>
 
         <!-- Top-Left Classic Chat Box -->
         <div id="gc-chat-wrap" class="fixed top-12 left-3 w-[min(210px,54vw)] sm:w-80 z-20">
@@ -959,6 +981,7 @@ export class InPageGameClient implements HudBridge {
       }
     });
     this.container.querySelector('#gc-loading-retry')?.addEventListener('click', () => {
+      this.releaseLoadingErrorFocusTrap();
       void this.start();
     });
     this.container.querySelector('#gc-loading-leave')?.addEventListener('click', () => {
@@ -1044,7 +1067,7 @@ export class InPageGameClient implements HudBridge {
     this.onCanvasTouchStart = (e: TouchEvent) => {
       if (!this.touchEnabled || this.engine.phase !== 'playing') return;
       this.engine.sound.unlock();
-      const cams = getCamTouches(e.touches);
+      const cams = getCamTouches(e.targetTouches);
       if (cams.length >= 2) {
         this.pinchDist = Math.hypot(cams[1].clientX - cams[0].clientX, cams[1].clientY - cams[0].clientY);
         this.camTouchId = null;
@@ -1061,7 +1084,7 @@ export class InPageGameClient implements HudBridge {
       }
     };
     this.onCanvasTouchMove = (e: TouchEvent) => {
-      const cams = getCamTouches(e.touches);
+      const cams = getCamTouches(e.targetTouches);
       if (cams.length >= 2) {
         e.preventDefault();
         const dist = Math.hypot(cams[1].clientX - cams[0].clientX, cams[1].clientY - cams[0].clientY);
@@ -1093,7 +1116,7 @@ export class InPageGameClient implements HudBridge {
       }
     };
     this.onCanvasTouchEnd = (e: TouchEvent) => {
-      const cams = getCamTouches(e.touches);
+      const cams = getCamTouches(e.targetTouches);
       if (cams.length < 2) this.pinchDist = 0;
       for (let i = 0; i < e.changedTouches.length; i++) {
         if (e.changedTouches[i].identifier === this.camTouchId) {
@@ -1168,7 +1191,7 @@ export class InPageGameClient implements HudBridge {
 
   private hasSpectatorCycleHook(): boolean {
     const hooks = this.engine as unknown as Bloco1EngineHooks;
-    return typeof hooks.cycleSpectatorTarget === 'function';
+    return typeof hooks.cycleSpectateTarget === 'function';
   }
 
   private hasKickPlayerHook(): boolean {
@@ -1188,8 +1211,8 @@ export class InPageGameClient implements HudBridge {
 
   private cycleSpectator(dir: -1 | 1): void {
     const hooks = this.engine as unknown as Bloco1EngineHooks;
-    if (typeof hooks.cycleSpectatorTarget === 'function') {
-      hooks.cycleSpectatorTarget(dir);
+    if (typeof hooks.cycleSpectateTarget === 'function') {
+      hooks.cycleSpectateTarget(dir);
     }
   }
 
@@ -1364,6 +1387,9 @@ export class InPageGameClient implements HudBridge {
             : platformApi.currentUser?.votes[this.currentPlaceId] === 'up';
           this.onAnnouncement(nowLiked ? 'Liked this Place!' : 'Removed like.');
           this.renderMenuBody();
+          if (!this.disposed && !this.menuOverlay.classList.contains('hidden')) {
+            (this.menuBodyEl.querySelector('#m-like') as HTMLElement | null)?.focus();
+          }
         } catch (err) {
           this.onAnnouncement((err as Error).message || 'Could not update vote.');
         }
@@ -1377,6 +1403,9 @@ export class InPageGameClient implements HudBridge {
           const fav = await platformApi.favoritePlace(this.currentPlaceId);
           this.onAnnouncement(fav ? 'Added to Favorites!' : 'Removed from Favorites.');
           this.renderMenuBody();
+          if (!this.disposed && !this.menuOverlay.classList.contains('hidden')) {
+            (this.menuBodyEl.querySelector('#m-fav') as HTMLElement | null)?.focus();
+          }
         } catch (err) {
           this.onAnnouncement((err as Error).message || 'Could not update favorite.');
         }
@@ -1435,6 +1464,11 @@ export class InPageGameClient implements HudBridge {
           if (this.mutedChatPlayers.has(key)) this.mutedChatPlayers.delete(key);
           else this.mutedChatPlayers.add(key);
           this.renderMenuBody();
+          if (!this.disposed && !this.menuOverlay.classList.contains('hidden')) {
+            const target = Array.from(this.menuBodyEl.querySelectorAll<HTMLButtonElement>('[data-pl-mute]'))
+              .find((b) => (b.dataset.plMute || '').toLowerCase() === key);
+            target?.focus();
+          }
         });
       });
       this.menuBodyEl.querySelectorAll<HTMLButtonElement>('[data-pl-profile]').forEach((btn) => {
@@ -1494,6 +1528,9 @@ export class InPageGameClient implements HudBridge {
         this.persistMuted(nextMuted);
         this.audioBtn.textContent = nextMuted ? 'SFX Off' : 'SFX On';
         this.renderMenuBody();
+        if (!this.disposed && !this.menuOverlay.classList.contains('hidden')) {
+          (this.menuBodyEl.querySelector('#m-mute-sfx') as HTMLElement | null)?.focus();
+        }
       });
       this.menuBodyEl.querySelector('#m-reset2')?.addEventListener('click', () => {
         this.engine.triggerResetCharacter();
@@ -1723,6 +1760,7 @@ export class InPageGameClient implements HudBridge {
   private resetTouchTracking = (): void => {
     this.joyTouchId = null;
     this.camTouchId = null;
+    this.pinchDist = 0;
     if (this.joyKnobEl) this.joyKnobEl.style.transform = 'translate3d(0, 0, 0)';
   };
 
@@ -1768,7 +1806,15 @@ export class InPageGameClient implements HudBridge {
       row.appendChild(document.createTextNode(msg.text));
     }
     this.chatListEl.appendChild(row);
+    while (this.chatListEl.childElementCount > 40) {
+      this.chatListEl.firstElementChild?.remove();
+    }
     this.chatListEl.scrollTop = this.chatListEl.scrollHeight;
+  }
+
+  public onClearChat(): void {
+    this.chatMessages = [];
+    if (this.chatListEl) this.chatListEl.innerHTML = '';
   }
 
   public onAnnouncement(text: string): void {
@@ -1920,9 +1966,9 @@ export class InPageGameClient implements HudBridge {
     const specNextEl = this.spectatorPillEl.querySelector('#gc-spec-next') as HTMLElement | null;
     const hooks = this.engine as unknown as Bloco1EngineHooks;
     const getSpecTargetName = (): string | null => {
-      if (typeof hooks.getSpectatorTargetName === 'function') return hooks.getSpectatorTargetName();
-      if (typeof hooks.spectatorTargetSlot === 'number' && world.pConnected[hooks.spectatorTargetSlot]) {
-        return world.pNames[hooks.spectatorTargetSlot] || null;
+      if (typeof hooks.getSpectateTargetName === 'function') return hooks.getSpectateTargetName();
+      if (typeof hooks.spectateSlot === 'number' && hooks.spectateSlot >= 0 && world.pConnected[hooks.spectateSlot]) {
+        return world.pNames[hooks.spectateSlot] || null;
       }
       return null;
     };
@@ -2262,7 +2308,8 @@ export class InPageGameClient implements HudBridge {
       node.style.transform = `translate3d(${Math.round(this.projScratch[0])}px, ${Math.round(this.projScratch[1])}px, 0) translate(-50%, -100%)`;
       this.labelNameEls[i].textContent = world.pNames[i];
       const sp = this.labelSpeechEls[i];
-      if (world.pSpeechTimer[i] > 0 && world.pSpeech[i]) {
+      const hasSpeech = world.pSpeechTimer[i] > 0 && !!world.pSpeech[i];
+      if (hasSpeech && !this.mutedChatPlayers.has((world.pNames[i] || '').toLowerCase())) {
         sp.textContent = world.pSpeech[i];
         sp.classList.remove('hidden');
       } else {
@@ -2346,6 +2393,7 @@ export class InPageGameClient implements HudBridge {
     this.releaseMenuFocusTrap = null;
     this.releaseTeleportFocusTrap?.();
     this.releaseTeleportFocusTrap = null;
+    this.releaseLoadingErrorFocusTrap();
     this.unbindCanvasTouch(this.canvas);
     window.removeEventListener('keydown', this.globalKeyHandler);
     window.removeEventListener('blur', this.resetTouchTracking);

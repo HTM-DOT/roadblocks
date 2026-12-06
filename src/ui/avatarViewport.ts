@@ -12,6 +12,10 @@ import type { AvatarConfig } from '../engine/avatar';
 
 export type AvatarPose = 'idle' | 'wave' | 'sword';
 
+export interface AvatarViewportOptions {
+  onAutoSpinChange?: (enabled: boolean) => void;
+}
+
 // Shared lightweight preview pool: avoids allocating 23 MiB of 65k-brick TypedArrays per instance,
 // and releases back to GC when the last active AvatarViewport disposes.
 let sharedWorld: WorldState | null = null;
@@ -52,6 +56,7 @@ export class AvatarViewport {
   private yaw = 0.32;
   private pitch = 0.14;
   private autoSpin = true;
+  private onAutoSpinChange: ((enabled: boolean) => void) | null = null;
   private dragging = false;
   private activePointerId: number | null = null;
   private lastX = 0;
@@ -62,12 +67,24 @@ export class AvatarViewport {
   private startMs = performance.now();
   private disposed = false;
 
-  constructor(canvas: HTMLCanvasElement, initialAvatar: AvatarConfig, customPixels?: number[] | null) {
+  private static prefersReducedMotion(): boolean {
+    return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  }
+
+  constructor(
+    canvas: HTMLCanvasElement,
+    initialAvatar: AvatarConfig,
+    customPixels?: number[] | null,
+    options?: AvatarViewportOptions
+  ) {
     this.canvas = canvas;
     this.avatarConfig = { ...initialAvatar };
     this.customPixels = customPixels ? [...customPixels] : null;
-    activeViewportCount++;
+    this.onAutoSpinChange = options?.onAutoSpinChange ?? null;
+    this.autoSpin = !AvatarViewport.prefersReducedMotion();
     this.init();
+    activeViewportCount++;
     this.bindEvents();
     this.requestRender();
   }
@@ -109,7 +126,10 @@ export class AvatarViewport {
     this.canvas.width = w;
     this.canvas.height = h;
     this.renderer = WebGL2FallbackRenderer.create(this.canvas, false);
-    this.renderer?.resize(w, h);
+    if (!this.renderer) {
+      throw new Error('WebGL2 context unavailable for AvatarViewport');
+    }
+    this.renderer.resize(w, h);
   }
 
   private isContinuous(): boolean {
@@ -136,8 +156,18 @@ export class AvatarViewport {
     this.requestRender();
   }
 
-  public setAutoSpin(enabled: boolean): void {
+  public setOnAutoSpinChange(cb: ((enabled: boolean) => void) | null): void {
+    this.onAutoSpinChange = cb;
+  }
+
+  private updateAutoSpin(enabled: boolean): void {
+    if (this.autoSpin === enabled) return;
     this.autoSpin = enabled;
+    this.onAutoSpinChange?.(enabled);
+  }
+
+  public setAutoSpin(enabled: boolean): void {
+    this.updateAutoSpin(enabled);
     this.requestRender();
   }
 
@@ -148,23 +178,44 @@ export class AvatarViewport {
   public resetView(): void {
     this.yaw = 0.32;
     this.pitch = 0.14;
-    this.autoSpin = true;
+    this.updateAutoSpin(!AvatarViewport.prefersReducedMotion());
     this.requestRender();
   }
 
   private bindEvents(): void {
     this.canvas.style.touchAction = 'none';
+    if (!this.canvas.hasAttribute('tabindex')) {
+      this.canvas.setAttribute('tabindex', '0');
+    }
+    if (!this.canvas.hasAttribute('aria-label')) {
+      this.canvas.setAttribute('aria-label', '3D avatar preview. Use Left and Right arrow keys to rotate.');
+    }
     this.canvas.addEventListener('pointerdown', this.onDown);
     this.canvas.addEventListener('pointermove', this.onMove);
     this.canvas.addEventListener('pointerup', this.onUp);
     this.canvas.addEventListener('pointercancel', this.onUp);
+    this.canvas.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('resize', this.onResize);
   }
+
+  private onKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      this.yaw -= 0.22;
+      this.updateAutoSpin(false);
+      this.requestRender();
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      this.yaw += 0.22;
+      this.updateAutoSpin(false);
+      this.requestRender();
+    }
+  };
 
   private onDown = (e: PointerEvent): void => {
     this.dragging = true;
     this.activePointerId = e.pointerId;
-    this.autoSpin = false;
+    this.updateAutoSpin(false);
     this.lastX = e.clientX;
     this.lastY = e.clientY;
     try {
@@ -301,6 +352,7 @@ export class AvatarViewport {
     this.canvas.removeEventListener('pointermove', this.onMove);
     this.canvas.removeEventListener('pointerup', this.onUp);
     this.canvas.removeEventListener('pointercancel', this.onUp);
+    this.canvas.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('resize', this.onResize);
     this.renderer?.dispose();
     this.renderer = null;

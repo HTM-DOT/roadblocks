@@ -389,8 +389,9 @@ export class GameGuiLayer {
     const inner = document.createElement('div');
     inner.style.cssText = `display:grid;grid-template-columns:repeat(${d.gridCols ?? 4}, ${d.cellW ?? 48}px);grid-auto-rows:${d.cellH ?? 48}px;gap:4px;align-content:start;`;
     e.el.prepend(inner);
+    e.el.style.overflowX = 'auto';
     e.el.style.overflowY = 'auto';
-    e.el.style.touchAction = 'pan-y';
+    e.el.style.touchAction = 'pan-x pan-y';
     e.el.style.pointerEvents = '';
     e.el.addEventListener('wheel', stopPointer, { passive: true });
     const tpl = d.gridTemplate !== undefined

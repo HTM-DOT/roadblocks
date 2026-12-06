@@ -1223,3 +1223,191 @@ test('Block 3 #11, #12, #33, #34 & #40: Split responsiveness, Block feedback, AR
   assert.ok(!sfxSrc.includes('zero guesswork'), 'sfxEditor must not contain promotional filler copy');
   assert.ok(sfxSrc.includes('id="sfx-peak-db"'), 'sfxEditor must render functional Peak dB readout');
 });
+
+test('Block 3 UX Audit P0 (#1, #2, #3): complete dirty detection, autosave flush on dispose + quota toast + hasUnsavedChanges, and savePlace in-flight lock', () => {
+  const src = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/studioViews.ts'), 'utf8');
+
+  // #1: All editable brick properties + multi-selection + Default Tools + Thumbnail dirty tracking
+  for (const prop of ['b.prompt', 'b.clickDist', 'b.alpha', 'b.shape', 'b.anchored', 'b.param', 'b.density', 'b.friction', 'b.restitution', 'b.moveAxis', 'b.moveAmp', 'b.moveFreq', 'b.quat']) {
+    assert.ok(src.includes(prop), `computeMutationSig must track ${prop}`);
+  }
+  assert.ok(src.includes('sortedSel.join') && src.includes('selKey:'), 'computeMutationSig must track multi-selection via selKey');
+  assert.match(src, /input\[data-sttool\][\s\S]{0,120}addEventListener\('change',\s*markDirty\)/, 'Default Tools checkboxes must trigger markDirty');
+  const thumbBlock = src.slice(src.indexOf("querySelector('#st-thumb')"), src.indexOf("querySelector('#st-test')"));
+  assert.ok(thumbBlock.includes('markDirtyRef?.()'), '#st-thumb capture must mark studio dirty');
+
+  // #2: Autosave flush in dispose(), quota warning toast, and hasUnsavedChanges()
+  const disposeBlock = src.slice(src.indexOf('dispose: () =>'), src.indexOf('getDraftPlace,'));
+  assert.ok(disposeBlock.includes('if (autosaveTimer !== null || isDirty)') && disposeBlock.includes('writeAutosaveNow()'), 'dispose() must flush pending autosave before clearing timer');
+  assert.ok(src.includes('autosaveQuotaWarned') && src.includes('storage quota full'), 'writeAutosaveNow must warn on localStorage quota error');
+  assert.ok(src.includes('hasUnsavedChanges: () => boolean') && src.includes('hasUnsavedChanges: () => isDirty'), 'mountBloxStudioView must expose hasUnsavedChanges()');
+
+  // #3: savePlace in-flight lock + disabled/aria-busy on Save & Publish buttons
+  assert.ok(src.includes('if (isSaving) return;'), 'savePlace must ignore re-entrant double-clicks');
+  assert.ok(src.includes("btn.setAttribute('aria-busy', 'true')") && src.includes('btn.disabled = busy'), 'savePlace must toggle disabled and aria-busy on Save/Publish buttons');
+});
+
+test('Block 3 UX Audit P1 (#4): Multi-level undo() works across all 5 sub-editors and Ctrl+Z/Ctrl+S are wired in studioViews', async () => {
+  const { VisualBlockEditor } = await import('./blockEditor');
+  const { GuiEditor } = await import('./guiEditor');
+  const { CustomSfxEditor } = await import('./sfxEditor');
+  const { CustomToolEditor } = await import('./toolEditor');
+  const { AnimationEditor } = await import('./animEditor');
+
+  // 1. VisualBlockEditor multi-level undo
+  const be = Object.create(VisualBlockEditor.prototype) as any;
+  let beScripts: any[] = [{ id: 's1', name: 'S1', enabled: true, stacks: [[{ id: 'b1', op: 'ctrl_wait', args: { sec: 1 } }]] }];
+  be.cb = {
+    getScripts: () => beScripts,
+    setScripts: (next: any[]) => { beScripts = next; },
+    onChange: () => {},
+  };
+  be.activeScriptIdx = 0;
+  be.undoStack = [];
+  be.activeSlot = null;
+  be.renderPreservingFocus = () => {};
+  be.pushUndoSnapshot();
+  beScripts = [{ id: 's1', name: 'S1', enabled: true, stacks: [] }];
+  be.pushUndoSnapshot();
+  beScripts = [];
+  assert.equal(be.undo(), true);
+  assert.equal(beScripts.length, 1);
+  assert.equal(be.activeScriptIdx, 0);
+  assert.equal(be.undo(), true);
+  assert.equal(beScripts[0].stacks.length, 1);
+  assert.equal(be.activeScriptIdx, 0);
+  assert.equal(be.undo(), false);
+
+  // 2. GuiEditor multi-level undo
+  const ge = Object.create(GuiEditor.prototype) as any;
+  ge.els = [{ id: 'g1', name: 'Panel', kind: 'frame', anchor: 'tl', x: 0, y: 0, w: 20, h: 20, ox: 0, oy: 0, ow: 0, oh: 0, visible: true, z: 0 }];
+  ge.selId = 'g1';
+  ge.undoStack = [];
+  ge.onChange = () => {};
+  ge.renderPreservingFocus = () => {};
+  ge.pushUndoSnapshot();
+  ge.els = [];
+  ge.selId = null;
+  assert.equal(ge.undo(), true);
+  assert.equal(ge.els.length, 1);
+  assert.equal(ge.selId, 'g1');
+  assert.equal(ge.undo(), false);
+
+  // 3. CustomSfxEditor multi-level undo + play5 timer cleanup
+  const se = Object.create(CustomSfxEditor.prototype) as any;
+  se.assets = [{ id: 'a1', name: 'Hit', kind: 'wave', wave: new Array(64).fill(0), pitchCurve: new Array(32).fill(0), ampCurve: new Array(32).fill(1), baseFreq: 220, duration: 0.3, noiseMix: 0, filterHz: 4000, volume: 0.8 }];
+  se.selectedId = 'a1';
+  se.undoStack = [];
+  se.host = { querySelector: () => null };
+  const tHandle = setTimeout(() => {}, 60000);
+  (tHandle as any).unref?.();
+  se.play5Timers = [tHandle];
+  se.player = { stop: () => {}, dispose: () => {} };
+  se.onChange = () => {};
+  se.render = () => {};
+  se.pushUndo();
+  se.assets = [{ ...se.assets[0], name: 'Renamed' }];
+  assert.equal(se.undo(), true);
+  assert.equal(se.assets[0].name, 'Hit');
+  assert.equal(se.play5Timers.length, 0, 'undo must clear active play5 timers');
+  assert.equal(se.undo(), false);
+
+  // 4. CustomToolEditor multi-level undo
+  const te = Object.create(CustomToolEditor.prototype) as any;
+  te.tools = [{ id: 't1', name: 'Blade', kind: 'melee', shape: 'sword', damage: 25, cooldown: 0.5, range: 6, speed: 60, primary: 3, accent: 0, starter: true }];
+  te.selectedId = 't1';
+  te.host = { querySelector: () => null };
+  te.undoStack = [];
+  te.onChange = () => {};
+  te.render = () => {};
+  te.pushUndo();
+  te.tools = [{ ...te.tools[0], damage: 99 }];
+  assert.equal(te.undo(), true);
+  assert.equal(te.tools[0].damage, 25);
+  assert.equal(te.undo(), false);
+
+  // 5. AnimationEditor multi-level undo
+  const ae = Object.create(AnimationEditor.prototype) as any;
+  ae.anims = [{ id: 'an1', name: 'Wave', duration: 1.0, loop: true, keys: [{ t: 0, p: new Array(10).fill(0) }] }];
+  ae.activeIdx = 0;
+  ae.time = 0;
+  ae.host = { querySelector: () => null };
+  ae.undoStack = [];
+  ae.playing = false;
+  ae.raf = 0;
+  ae.onChange = () => {};
+  ae.render = () => {};
+  ae.pushUndo();
+  ae.anims = [{ id: 'an1', name: 'Wave', duration: 0.5, loop: false, keys: [{ t: 0, p: new Array(10).fill(0) }] }];
+  assert.equal(ae.undo(), true);
+  assert.equal(ae.anims[0].duration, 1.0);
+  assert.equal(ae.undo(), false);
+
+  // 6. studioViews wires Ctrl+S and Ctrl+Z to active sub-editor
+  const svSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/studioViews.ts'), 'utf8');
+  assert.ok(svSrc.includes("e.code === 'KeyS'") && svSrc.includes('savePlace(false)'), 'Ctrl+S must save place without leaving Studio');
+  assert.ok(svSrc.includes("e.code === 'KeyZ'") && svSrc.includes('blockEditor?.undo()') && svSrc.includes('guiEditor.undo()') && svSrc.includes('sfxEditor.undo()') && svSrc.includes('animEditor.undo()') && svSrc.includes('toolEditor.undo()'), 'Ctrl+Z must route to active sub-editor undo()');
+});
+
+test('Block 3 UX Audit P1 (#5, #6, #7, #8, #9): C-block targeting, focus/scroll preservation, Anim dedupe/stopPlayback, GUI leaf sibling/icon hide/scroll, Split categories & resize exit', () => {
+  const blockSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/studio/blockEditor.ts'), 'utf8');
+  const guiSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/studio/guiEditor.ts'), 'utf8');
+  const animSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/studio/animEditor.ts'), 'utf8');
+  const svSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/studioViews.ts'), 'utf8');
+
+  // #5: C-block & else targeting without DnD + Drop hint in elseWrap
+  assert.ok(blockSrc.includes('activeSlot') && blockSrc.includes("branch: 'body' | 'elseBody'"), 'blockEditor must track activeSlot for C-block body/elseBody');
+  assert.ok(blockSrc.includes('Drop blocks here'), 'blockEditor must render Drop blocks here hint in C-block/else slots');
+
+  // #6: Focus & scroll preservation in Block and GUI editors
+  assert.ok(blockSrc.includes('renderPreservingFocus') && blockSrc.includes('captureFocusAndScroll'), 'blockEditor must preserve focus and scroll on commit');
+  assert.ok(guiSrc.includes('renderPreservingFocus') && guiSrc.includes('captureFocusAndScroll'), 'guiEditor must preserve focus and scroll on commit');
+
+  // #7: Anim duration shrink dedupes colliding timestamps + setViewMode stops playback
+  assert.ok(animSrc.includes('1e-4') || animSrc.includes('dedup'), 'animEditor must deduplicate colliding keyframes when shrinking duration');
+  assert.ok(svSrc.includes("if (mode !== 'anims') animEditor.stopPlayback();"), 'setViewMode must stop animEditor playback when leaving Anim tab');
+
+  // #8: GUI Editor leaf sibling insert, hide icon picker for frame/bar/grid, independent properties scroll
+  assert.ok(guiSrc.includes('LEAF_KINDS') && guiSrc.includes('curSel.parent'), 'GuiEditor + Add must insert as sibling when a leaf element is selected');
+  assert.ok(guiSrc.includes('ICON_UNUSED_KINDS') || (guiSrc.includes("'frame'") && guiSrc.includes("'bar'") && guiSrc.includes("'grid'")), 'GuiEditor must hide icon picker for frame/bar/grid');
+  assert.ok(guiSrc.includes('overflow-y-auto') && guiSrc.includes('lg:sticky'), 'GuiEditor must scroll properties independently while keeping preview sticky');
+
+  // #9: Split view keeps 8 categories accessible + auto-exits split below 1280px
+  assert.ok(blockSrc.includes('beCompactCats'), 'blockEditor must render compact 8-category bar in Split mode');
+  assert.ok(svSrc.includes('(max-width: 1279px)') && svSrc.includes("setViewMode('3d')"), 'studioViews must auto-exit split to 3d below 1280px');
+});
+
+test('Block 3 UX Audit P2/P3 (#10, #11, #12, #13, #14, #15): Tool SVG preview + live subtitle, Inspector narrow grid, distinct icons + Ctrl+K, SFX timers + patch duration, 32x32 copy, Anim toast throttle', async () => {
+  const { STUDIO_ICONS } = await import('../ui/studioIcons');
+  const svSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/studioViews.ts'), 'utf8');
+  const toolSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/studio/toolEditor.ts'), 'utf8');
+  const sfxSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/studio/sfxEditor.ts'), 'utf8');
+  const animSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/studio/animEditor.ts'), 'utf8');
+
+  // #10: Custom Tool SVG preview + live sidebar subtitle
+  assert.ok(toolSrc.includes('renderToolPreviewSvg') && toolSrc.includes('id="ct-preview"'), 'toolEditor must render 2D SVG tool preview');
+  assert.ok(toolSrc.includes('data-ct-sub=') && toolSrc.includes('updateActiveSidebarSubtitle'), 'toolEditor must update sidebar subtitle live on damage/starter edit');
+
+  // #11: Inspector Position/Size min-w-0 + Align & Space grid-cols-3
+  assert.ok(svSrc.includes('flex items-center gap-0.5 min-w-0'), 'Position/Size labels must include min-w-0');
+  const alignBlock = svSrc.slice(svSrc.indexOf('Align &amp; Space'), svSrc.indexOf('id="st-joint-weld"'));
+  assert.ok(alignBlock.includes('grid-cols-3 gap-1') && !alignBlock.includes('grid-cols-5'), 'Align & Space must use grid-cols-3 instead of cramped grid-cols-5');
+
+  // #12: Distinct icons for Rotate 3D vs Rotate 90° and File vs Template + Ctrl+K switches to 3d if hidden
+  assert.ok(STUDIO_ICONS.rotate3d && STUDIO_ICONS.rotate3d !== STUDIO_ICONS.rotate, 'STUDIO_ICONS.rotate3d must exist and differ from rotate');
+  assert.ok(STUDIO_ICONS.file && STUDIO_ICONS.file !== STUDIO_ICONS.template, 'STUDIO_ICONS.file must exist and differ from template');
+  assert.ok(svSrc.includes("t === 'rotate' ? 'rotate3d' : t") && svSrc.includes('STUDIO_ICONS.file'), 'studioViews must use rotate3d and file icons');
+  assert.ok(svSrc.includes("if (pane3d.classList.contains('hidden'))") && svSrc.includes("setViewMode('3d')"), 'Ctrl+K must switch to 3d when #st-3d-pane is hidden');
+
+  // #13: SFX play5 timers cleanup + patch duration in oscilloscope
+  assert.ok(sfxSrc.includes('clearPlay5Timers') && sfxSrc.includes('play5Timers'), 'sfxEditor must track and cancel play5 timers');
+  assert.ok(sfxSrc.includes('a.patch?.duration ?? a.duration'), 'sfxEditor oscilloscope label must use a.patch?.duration ?? a.duration');
+
+  // #14: Create Hub T-Shirt copy updated to 32x32
+  const createHubBlock = svSrc.slice(svSrc.indexOf('export function renderCreateHubView'), svSrc.indexOf('export function drawPixels16'));
+  assert.ok(!createHubBlock.includes('16×16') && !createHubBlock.includes('16x16'), 'Create Hub must not reference obsolete 16×16 T-Shirt size');
+  assert.ok(createHubBlock.includes('32×32'), 'Create Hub must reference 32×32 T-Shirt size');
+
+  // #15: Anim MAX_ANIM_KEYS toast throttle & slider revert
+  assert.ok(animSrc.includes('lastMaxKeyToastAt') && animSrc.includes('notifyMaxKeys'), 'animEditor must throttle MAX_ANIM_KEYS toast');
+});

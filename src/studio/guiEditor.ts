@@ -18,6 +18,8 @@ export function hotkeyError(key: string): string | null {
 }
 
 const KINDS: GuiKind[] = ['frame', 'text', 'button', 'bar', 'grid', 'icon'];
+const LEAF_KINDS = new Set<GuiKind>(['text', 'button', 'bar', 'icon']);
+const ICON_UNUSED_KINDS = new Set<GuiKind>(['frame', 'bar', 'grid']);
 const ANCHORS: GuiAnchor[] = ['tl', 't', 'tr', 'l', 'c', 'r', 'bl', 'b', 'br'];
 const ANCHOR_TIP: Record<GuiAnchor, string> = {
   tl: 'Top left', t: 'Top', tr: 'Top right', l: 'Left', c: 'Center', r: 'Right', bl: 'Bottom left', b: 'Bottom', br: 'Bottom right',
@@ -198,12 +200,19 @@ function addOption(sel: HTMLSelectElement, value: string, label: string): void {
   sel.append(o);
 }
 
+interface GuiUndoEntry {
+  els: GuiElement[];
+  selId: string | null;
+}
+
 export class GuiEditor {
+  private static readonly MAX_UNDO = 30;
+
   private readonly host: HTMLElement;
   private readonly onChange: (els: GuiElement[]) => void;
   private readonly onToast?: (msg: string) => void;
   private els: GuiElement[];
-  private undoSnapshot: GuiElement[] | null = null;
+  private undoStack: GuiUndoEntry[] = [];
   private selId: string | null = null;
   private phone = false;
   private showGuides = true;
@@ -228,6 +237,31 @@ export class GuiEditor {
     this.render();
   }
 
+  private cloneElements(els: GuiElement[]): GuiElement[] {
+    return els.map((e) => ({ ...e }));
+  }
+
+  private pushUndoSnapshot(entry?: GuiUndoEntry): void {
+    const snap = entry
+      ? { els: this.cloneElements(entry.els), selId: entry.selId }
+      : { els: this.cloneElements(this.els), selId: this.selId };
+    this.undoStack.push(snap);
+    if (this.undoStack.length > GuiEditor.MAX_UNDO) {
+      this.undoStack.shift();
+    }
+  }
+
+  public undo(): boolean {
+    const snap = this.undoStack.pop();
+    if (!snap) return false;
+    this.els = sanitizeGui(this.cloneElements(snap.els));
+    this.selId = snap.selId && this.els.some((e) => e.id === snap.selId) ? snap.selId : null;
+    this.status = '';
+    this.renderPreservingFocus();
+    this.onChange(this.getElements());
+    return true;
+  }
+
   public getElements(): GuiElement[] {
     return this.els.map((e) => ({ ...e }));
   }
@@ -235,6 +269,7 @@ export class GuiEditor {
   public setElements(els: GuiElement[]): void {
     this.els = sanitizeGui(els);
     this.selId = null;
+    this.undoStack = [];
     this.render();
   }
 
@@ -248,6 +283,98 @@ export class GuiEditor {
     this.host.innerHTML = '';
   }
 
+  private captureFocusAndScroll(): {
+    selector: string | null;
+    selStart: number | null;
+    selEnd: number | null;
+    scrolls: Array<{ sel: string; top: number; left: number }>;
+    hostScroll: { top: number; left: number };
+  } {
+    const active = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    const inHost = !!(active && this.host.contains(active));
+    let selector: string | null = null;
+    if (inHost) {
+      const escAttr = (v: string) => v.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      if (active.id) {
+        const safeId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(active.id)
+          : active.id.replace(/([^\w-])/g, '\\$1');
+        selector = `#${safeId}`;
+      } else if (active.dataset?.f) {
+        selector = `#gu-props [data-f="${escAttr(active.dataset.f)}"]`;
+      } else if (active.dataset?.ganchor) {
+        selector = `[data-ganchor="${escAttr(active.dataset.ganchor)}"]`;
+      } else if (active.dataset?.gcolor && active.dataset?.v) {
+        selector = `[data-gcolor="${escAttr(active.dataset.gcolor)}"][data-v="${escAttr(active.dataset.v)}"]`;
+      } else if (active.dataset?.gclear) {
+        selector = `[data-gclear="${escAttr(active.dataset.gclear)}"]`;
+      } else if (active.dataset?.gicon !== undefined) {
+        selector = `[data-gicon="${escAttr(active.dataset.gicon)}"]`;
+      } else if (active.dataset?.gsel) {
+        selector = `[data-gsel="${escAttr(active.dataset.gsel)}"]`;
+      }
+    }
+    let selStart: number | null = null;
+    let selEnd: number | null = null;
+    if (inHost && active instanceof HTMLInputElement && (active.type === 'text' || active.type === 'search')) {
+      try {
+        selStart = active.selectionStart;
+        selEnd = active.selectionEnd;
+      } catch {
+        /* ignore */
+      }
+    }
+    const scrollSelectors = ['#gu-tree', '#gu-props', '#gu-icons'];
+    const scrolls: Array<{ sel: string; top: number; left: number }> = [];
+    for (const sel of scrollSelectors) {
+      const el = this.host.querySelector<HTMLElement>(sel);
+      if (el) scrolls.push({ sel, top: el.scrollTop, left: el.scrollLeft });
+    }
+    return {
+      selector,
+      selStart,
+      selEnd,
+      scrolls,
+      hostScroll: { top: this.host.scrollTop, left: this.host.scrollLeft },
+    };
+  }
+
+  private renderPreservingFocus(): void {
+    const snap = this.captureFocusAndScroll();
+    this.render();
+    this.host.scrollTop = snap.hostScroll.top;
+    this.host.scrollLeft = snap.hostScroll.left;
+    for (const s of snap.scrolls) {
+      const el = this.host.querySelector<HTMLElement>(s.sel);
+      if (el) {
+        el.scrollTop = s.top;
+        el.scrollLeft = s.left;
+      }
+    }
+    if (snap.selector) {
+      const target = this.host.querySelector<HTMLElement>(snap.selector);
+      if (target) {
+        try {
+          target.focus({ preventScroll: true });
+        } catch {
+          target.focus();
+        }
+        if (
+          target instanceof HTMLInputElement &&
+          snap.selStart !== null &&
+          snap.selEnd !== null &&
+          (target.type === 'text' || target.type === 'search')
+        ) {
+          try {
+            target.setSelectionRange(snap.selStart, snap.selEnd);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+  }
+
   public render(): void {
     this.resizeObs?.disconnect();
     this.resizeObs = null;
@@ -258,11 +385,11 @@ export class GuiEditor {
     const vw = this.phone ? 844 : 1280;
     const vh = this.phone ? 390 : 720;
     this.host.innerHTML = `
-      <div class="grid grid-cols-1 lg:grid-cols-12 gap-3 p-3 text-xs">
-        <div class="lg:col-span-3 rbx-subpanel p-3 space-y-2">
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-3 p-3 text-xs items-start">
+        <div class="lg:col-span-3 rbx-subpanel p-3 space-y-2 lg:sticky lg:top-2">
           <div class="flex items-center justify-between gap-1">
             <div class="font-extrabold text-sm text-[#134a8a]">UI Elements (${this.els.length}/${GUI_LIMITS.maxElements})</div>
-            <button id="gu-undo" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-rb-sm font-bold" ${this.undoSnapshot ? '' : 'disabled'} title="Undo last UI deletion">Undo</button>
+            <button id="gu-undo" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-rb-sm font-bold" ${this.undoStack.length > 0 ? '' : 'disabled'} title="Undo (Ctrl+Z)">Undo</button>
           </div>
           <div class="flex gap-1.5">
             <select id="gu-kind" aria-label="UI element kind" class="flex-1 rb-input">
@@ -274,7 +401,7 @@ export class GuiEditor {
           <div id="gu-target-hint" class="text-rb-sm text-[#556375]"></div>
           <div id="gu-tree" class="space-y-0.5 max-h-[460px] overflow-y-auto"></div>
         </div>
-        <div class="lg:col-span-5 space-y-2">
+        <div class="lg:col-span-5 space-y-2 lg:sticky lg:top-2">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="flex flex-wrap items-center gap-1.5">
               <div class="inline-flex gap-1">
@@ -305,16 +432,23 @@ export class GuiEditor {
           </div>
           <div class="text-rb-sm text-[#556375]">Click an element to select it. Drag absolute elements to move or resize; auto-layout frames arrange children automatically.</div>
         </div>
-        <div id="gu-props" class="lg:col-span-4 rbx-subpanel p-3 space-y-2.5">
+        <div id="gu-props" class="lg:col-span-4 rbx-subpanel p-3 space-y-2.5 lg:max-h-[calc(100vh-140px)] lg:overflow-y-auto">
           ${sel ? this.propsHtml(sel) : '<div class="text-[#556375]">Select an element in the tree or on the canvas to edit it.</div>'}
         </div>
       </div>`;
     (this.host.querySelector('#gu-status') as HTMLElement).textContent = this.status;
     const targetHint = this.host.querySelector('#gu-target-hint') as HTMLElement | null;
     if (targetHint) {
-      targetHint.textContent = sel
-        ? `New elements are placed inside "${sel.name}".`
-        : 'New elements are placed at Root.';
+      if (!sel) {
+        targetHint.textContent = 'New elements are placed at Root.';
+      } else if (LEAF_KINDS.has(sel.kind)) {
+        const parentEl = sel.parent ? this.els.find((x) => x.id === sel.parent) : undefined;
+        targetHint.textContent = parentEl
+          ? `New elements are placed as siblings inside "${parentEl.name}".`
+          : `New elements are placed at Root (sibling of "${sel.name}").`;
+      } else {
+        targetHint.textContent = `New elements are placed inside "${sel.name}".`;
+      }
     }
     this.buildTree();
     this.mountBoxes(this.host.querySelector('#gu-overlay') as HTMLElement, undefined, undefined);
@@ -363,7 +497,7 @@ export class GuiEditor {
   private select(id: string | null): void {
     this.selId = id;
     this.status = '';
-    this.render();
+    this.renderPreservingFocus();
   }
 
   private diagnoseRejection(next: GuiElement[]): string {
@@ -396,17 +530,21 @@ export class GuiEditor {
   }
 
   // Validates through sanitizeGui: a dropped element means the change broke a rule (name, limit, depth).
-  private commit(next: GuiElement[]): void {
+  private commit(next: GuiElement[], undoOverride?: GuiUndoEntry | false): boolean {
     const out = sanitizeGui(next);
     if (out.length !== next.length) {
       this.status = this.diagnoseRejection(next);
-      this.render();
-      return;
+      this.renderPreservingFocus();
+      return false;
+    }
+    if (undoOverride !== false) {
+      this.pushUndoSnapshot(undoOverride);
     }
     this.els = out;
     this.status = '';
-    this.render();
+    this.renderPreservingFocus();
     this.onChange(this.getElements());
+    return true;
   }
 
   private patch(id: string, p: Partial<GuiElement>): void {
@@ -502,6 +640,7 @@ export class GuiEditor {
     this.activeDragCleanup?.();
     this.activeDragCleanup = null;
     if (this.selId !== id) this.select(id);
+    const preDragSnapshot: GuiUndoEntry = { els: this.cloneElements(this.els), selId: this.selId };
     const sx = ev.clientX;
     const sy = ev.clientY;
     const scale = this.previewScale > 0 ? this.previewScale : 1;
@@ -542,7 +681,7 @@ export class GuiEditor {
     };
     const onFinish = () => {
       cleanup();
-      if (moved) this.commit(this.els);
+      if (moved) this.commit(this.els, preDragSnapshot);
     };
     this.activeDragCleanup = cleanup;
     window.addEventListener('pointermove', onMove);
@@ -611,6 +750,12 @@ export class GuiEditor {
     const grid = e.kind === 'grid' ? `
       <label class="block font-bold text-[#354354]">Cell template (child with "template" checked)
         <select id="gu-tpl" class="mt-0.5 w-full rb-input"></select></label>` : '';
+    const iconSection = ICON_UNUSED_KINDS.has(e.kind) ? '' : `
+      <div id="gu-icon">
+        <div class="font-bold text-[#354354] mb-1">Icon</div>
+        <input id="gu-iq" type="search" placeholder="Search icons" aria-label="Search icons" class="mb-1.5 w-full rb-input" />
+        <div id="gu-icons" class="max-h-44 overflow-y-auto space-y-1.5"></div>
+      </div>`;
     return `
       <div class="font-extrabold text-sm text-[#134a8a]">Properties</div>
       <label class="block font-bold text-[#354354]">Name<input type="text" data-f="name" maxlength="${GUI_LIMITS.maxName}" class="mt-0.5 w-full rb-input" /></label>
@@ -633,11 +778,7 @@ export class GuiEditor {
       ${textFields}
       ${hotkey}
       ${grid}
-      <div>
-        <div class="font-bold text-[#354354] mb-1">Icon</div>
-        <input id="gu-iq" type="search" placeholder="Search icons" aria-label="Search icons" class="mb-1.5 w-full rb-input" />
-        <div id="gu-icons" class="max-h-44 overflow-y-auto space-y-1.5"></div>
-      </div>
+      ${iconSection}
       <button id="gu-del" type="button" class="w-full rbx-btn-red px-2.5 py-1.5 rounded text-xs font-bold">Delete element and its children</button>`;
   }
 
@@ -680,28 +821,38 @@ export class GuiEditor {
   private bind(sel: GuiElement | undefined): void {
     const $ = (s: string) => this.host.querySelector(s) as HTMLElement | null;
     $('#gu-undo')?.addEventListener('click', () => {
-      if (!this.undoSnapshot) return;
-      const restored = this.undoSnapshot.map((e) => ({ ...e }));
-      this.undoSnapshot = null;
-      this.commit(restored);
-      this.onToast?.('Restored previous UI elements.');
+      if (this.undo()) {
+        this.onToast?.('Undid last UI change.');
+      }
     });
     $('#gu-deselect')?.addEventListener('click', () => this.select(null));
     $('#gu-add')?.addEventListener('click', () => {
       const kind = ($('#gu-kind') as HTMLSelectElement).value as GuiKind;
-      const el = newElement(this.els, kind, this.selId ?? undefined);
+      const prev: GuiUndoEntry = { els: this.cloneElements(this.els), selId: this.selId };
+      const curSel = this.selected();
+      const targetParent = curSel
+        ? (LEAF_KINDS.has(curSel.kind) ? curSel.parent : curSel.id)
+        : undefined;
+      const el = newElement(this.els, kind, targetParent);
       this.selId = el.id;
-      this.commit([...this.els, el]);
+      if (!this.commit([...this.els, el], prev)) {
+        this.selId = prev.selId;
+        this.renderPreservingFocus();
+      }
     });
     this.host.querySelectorAll<HTMLElement>('[data-gphone]').forEach((b) => {
-      b.addEventListener('click', () => { this.phone = b.dataset.gphone === '1'; this.render(); });
+      b.addEventListener('click', () => { this.phone = b.dataset.gphone === '1'; this.renderPreservingFocus(); });
     });
-    $('#gu-guides-btn')?.addEventListener('click', () => { this.showGuides = !this.showGuides; this.render(); });
+    $('#gu-guides-btn')?.addEventListener('click', () => { this.showGuides = !this.showGuides; this.renderPreservingFocus(); });
     this.host.querySelectorAll<HTMLElement>('[data-gpreset]').forEach((b) => {
       b.addEventListener('click', () => {
+        const prev: GuiUndoEntry = { els: this.cloneElements(this.els), selId: this.selId };
         const added = buildGuiPreset(this.els, b.dataset.gpreset as GuiPresetKind);
         if (added.length) this.selId = added[0].id;
-        this.commit([...this.els, ...added]);
+        if (!this.commit([...this.els, ...added], prev)) {
+          this.selId = prev.selId;
+          this.renderPreservingFocus();
+        }
       });
     });
     $('#gu-frame')?.addEventListener('pointerdown', (ev) => { if (ev.target === ev.currentTarget) this.select(null); });
@@ -737,10 +888,14 @@ export class GuiEditor {
         : `Delete "${sel.name}"?`;
       const ok = await rbConfirm('Delete UI Element', msg, 'Delete', true);
       if (!ok) return;
-      this.undoSnapshot = this.els.map((e) => ({ ...e }));
+      const prev: GuiUndoEntry = { els: this.cloneElements(this.els), selId: this.selId };
       this.selId = null;
-      this.commit(this.els.filter((e) => !drop.has(e.id)));
-      this.onToast?.(`Deleted "${sel.name}".`);
+      if (this.commit(this.els.filter((e) => !drop.has(e.id)), prev)) {
+        this.onToast?.(`Deleted "${sel.name}".`);
+      } else {
+        this.selId = prev.selId;
+        this.renderPreservingFocus();
+      }
     });
   }
 
@@ -751,7 +906,7 @@ export class GuiEditor {
     if (f === 'name') {
       const name = raw.trim();
       if (name) this.commit(renameElement(this.els, id, name.slice(0, GUI_LIMITS.maxName)));
-      else this.render();
+      else this.renderPreservingFocus();
       return;
     }
     if (inp instanceof HTMLInputElement && inp.type === 'checkbox') {
@@ -761,13 +916,13 @@ export class GuiEditor {
     if (inp.dataset.hex !== undefined) {
       const v = raw.trim();
       if (v === '' || HEX.test(v)) this.patch(id, { [f]: v || undefined } as Partial<GuiElement>);
-      else { this.status = 'Colors use #rrggbb or #rrggbbaa.'; this.render(); }
+      else { this.status = 'Colors use #rrggbb or #rrggbbaa.'; this.renderPreservingFocus(); }
       return;
     }
     if (inp.dataset.num !== undefined) {
       const n = Number(raw);
       if (raw.trim() !== '' && Number.isFinite(n)) this.patch(id, { [f]: n } as Partial<GuiElement>);
-      else this.render();
+      else this.renderPreservingFocus();
       return;
     }
     if (f === 'key') {

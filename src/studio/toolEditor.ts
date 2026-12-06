@@ -11,6 +11,68 @@ function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+function safeHex(hex: string | undefined, fallback: string): string {
+  return hex && /^#[0-9a-fA-F]{3,8}$/.test(hex) ? hex : fallback;
+}
+
+function renderToolPreviewSvg(tool: CustomToolDef): string {
+  const primary = safeHex(BRICK_PALETTE[tool.colorIdx]?.hex, '#94a3b8');
+  const accent = safeHex(BRICK_PALETTE[tool.accentColorIdx]?.hex, '#38bdf8');
+  let body = '';
+  switch (tool.shape) {
+    case 'launcher':
+      body = `
+        <rect x="46" y="12" width="26" height="6" rx="1.5" fill="${primary}" stroke="#1e293b" stroke-width="1.5" />
+        <rect x="52" y="42" width="12" height="14" rx="2" fill="${primary}" stroke="#1e293b" stroke-width="2" />
+        <rect x="24" y="18" width="84" height="24" rx="3" fill="${primary}" stroke="#1e293b" stroke-width="2" />
+        <rect x="16" y="15" width="10" height="30" rx="2" fill="${accent}" stroke="#1e293b" stroke-width="2" />
+        <rect x="104" y="14" width="12" height="32" rx="2" fill="${accent}" stroke="#1e293b" stroke-width="2" />
+        <polygon points="116,18 130,30 116,42" fill="${accent}" stroke="#1e293b" stroke-width="2" stroke-linejoin="round" />`;
+      break;
+    case 'staff':
+      body = `
+        <rect x="18" y="28" width="86" height="9" rx="2" fill="${primary}" stroke="#1e293b" stroke-width="2" />
+        <rect x="86" y="24" width="8" height="17" rx="1.5" fill="${accent}" stroke="#1e293b" stroke-width="1.5" />
+        <rect x="96" y="26" width="6" height="13" rx="1" fill="${primary}" stroke="#1e293b" stroke-width="1.5" />
+        <polygon points="114,14 128,32 114,50 100,32" fill="${accent}" stroke="#1e293b" stroke-width="2" stroke-linejoin="round" />
+        <polygon points="114,21 121,32 114,43 107,32" fill="#ffffff" fill-opacity="0.35" />`;
+      break;
+    case 'sword':
+      body = `
+        <rect x="14" y="26" width="8" height="12" rx="2" fill="${accent}" stroke="#1e293b" stroke-width="2" />
+        <rect x="22" y="28" width="20" height="8" rx="1" fill="${primary}" stroke="#1e293b" stroke-width="2" />
+        <polygon points="51,22 114,22 128,32 114,42 51,42" fill="${primary}" stroke="#1e293b" stroke-width="2" stroke-linejoin="round" />
+        <line x1="56" y1="32" x2="112" y2="32" stroke="${accent}" stroke-width="3" stroke-linecap="round" />
+        <rect x="42" y="14" width="9" height="36" rx="2" fill="${accent}" stroke="#1e293b" stroke-width="2" />`;
+      break;
+    case 'hammer':
+      body = `
+        <rect x="18" y="27" width="68" height="10" rx="2" fill="${primary}" stroke="#1e293b" stroke-width="2" />
+        <rect x="24" y="27" width="14" height="10" fill="${accent}" stroke="#1e293b" stroke-width="1.5" />
+        <rect x="82" y="10" width="38" height="44" rx="3" fill="${primary}" stroke="#1e293b" stroke-width="2" />
+        <rect x="82" y="10" width="38" height="9" rx="2" fill="${accent}" stroke="#1e293b" stroke-width="2" />
+        <rect x="82" y="45" width="38" height="9" rx="2" fill="${accent}" stroke="#1e293b" stroke-width="2" />`;
+      break;
+    case 'wand':
+      body = `
+        <rect x="20" y="29" width="82" height="7" rx="2" fill="${primary}" stroke="#1e293b" stroke-width="2" />
+        <rect x="92" y="26" width="8" height="13" rx="1.5" fill="${accent}" stroke="#1e293b" stroke-width="1.5" />
+        <polygon points="114,12 119,27 132,32 119,37 114,52 109,37 96,32 109,27" fill="${accent}" stroke="#1e293b" stroke-width="2" stroke-linejoin="round" />`;
+      break;
+    case 'blaster':
+    default:
+      body = `
+        <rect x="36" y="34" width="14" height="22" rx="2" fill="${primary}" stroke="#1e293b" stroke-width="2" />
+        <rect x="40" y="12" width="16" height="6" rx="1" fill="${accent}" stroke="#1e293b" stroke-width="1.5" />
+        <rect x="28" y="18" width="66" height="20" rx="3" fill="${primary}" stroke="#1e293b" stroke-width="2" />
+        <rect x="94" y="21" width="22" height="12" rx="1.5" fill="${primary}" stroke="#1e293b" stroke-width="2" />
+        <rect x="114" y="21" width="8" height="12" rx="1.5" fill="${accent}" stroke="#1e293b" stroke-width="2" />
+        <rect x="44" y="23" width="38" height="7" rx="1.5" fill="${accent}" stroke="#1e293b" stroke-width="1.5" />`;
+      break;
+  }
+  return `<svg viewBox="0 0 140 64" class="w-36 h-16 shrink-0" aria-hidden="true" focusable="false">${body}</svg>`;
+}
+
 export const CUSTOM_TOOL_PRESETS: ReadonlyArray<{ label: string; make: () => CustomToolDef }> = [
   {
     label: 'Laser Blaster (Beam)',
@@ -143,7 +205,8 @@ export class CustomToolEditor {
   private onToast: (msg: string) => void;
   private getCustomSfx?: () => CustomSfxAsset[];
   private sfxPlayer: CustomSfxPlayer | null = null;
-  private undoSnapshot: CustomToolDef[] | null = null;
+  private static readonly MAX_UNDO = 30;
+  private undoStack: Array<{ tools: CustomToolDef[]; selectedId: string | null }> = [];
   private activeIdx = 0;
 
   constructor(
@@ -191,9 +254,53 @@ export class CustomToolEditor {
   }
 
   public setTools(next: CustomToolDef[]): void {
+    this.undoStack = [];
     this.tools = next.slice(0, 16).map((t) => ({ ...t }));
     this.activeIdx = 0;
     this.emitAndRender();
+  }
+
+  private cloneTools(list: CustomToolDef[]): CustomToolDef[] {
+    return list.map((t) => ({ ...t }));
+  }
+
+  private pushUndo(): void {
+    this.undoStack.push({
+      tools: this.cloneTools(this.tools),
+      selectedId: this.tools[this.activeIdx]?.id ?? null,
+    });
+    if (this.undoStack.length > CustomToolEditor.MAX_UNDO) {
+      this.undoStack.shift();
+    }
+    this.syncUndoButton();
+  }
+
+  private syncUndoButton(): void {
+    const btn = this.host.querySelector<HTMLButtonElement>('#ct-undo');
+    if (btn) btn.disabled = this.undoStack.length === 0;
+  }
+
+  public undo(): boolean {
+    if (!this.undoStack || this.undoStack.length === 0) return false;
+    const snap = this.undoStack.pop()!;
+    this.tools = this.cloneTools(snap.tools);
+    if (snap.selectedId) {
+      const idx = this.tools.findIndex((t) => t.id === snap.selectedId);
+      this.activeIdx = idx >= 0 ? idx : Math.max(0, Math.min(this.activeIdx, this.tools.length - 1));
+    } else {
+      this.activeIdx = Math.max(0, Math.min(this.activeIdx, this.tools.length - 1));
+    }
+    this.emitAndRender();
+    return true;
+  }
+
+  private formatToolSubtitle(t: CustomToolDef): string {
+    return `${t.kind} · ${t.shape} · ${t.damage} dmg · ${t.giveByDefault === false ? 'Shop/Script Only' : 'Starter'}`;
+  }
+
+  private updateActiveSidebarSubtitle(active: CustomToolDef): void {
+    const sub = this.host.querySelector<HTMLElement>(`[data-ct-sub="${this.activeIdx}"]`);
+    if (sub) sub.textContent = this.formatToolSubtitle(active);
   }
 
   private emitAndRender(): void {
@@ -214,7 +321,7 @@ export class CustomToolEditor {
           <div class="flex items-center justify-between gap-1.5">
             <div class="font-extrabold text-sm text-[#134a8a]">Custom Tools (${this.tools.length}/16)</div>
             <div class="flex items-center gap-1">
-              <button id="ct-undo" type="button" class="rbx-btn-grey px-2 py-1 rounded text-[11px] font-bold" ${this.undoSnapshot ? '' : 'disabled'} title="Undo last tool deletion">Undo</button>
+              <button id="ct-undo" type="button" class="rbx-btn-grey px-2 py-1 rounded text-[11px] font-bold" ${this.undoStack.length > 0 ? '' : 'disabled'} title="Undo (Ctrl+Z)">Undo</button>
               <button id="ct-add-blank" type="button" class="rbx-btn-blue px-2.5 py-1 rounded text-[11px] font-bold">+ New Tool</button>
             </div>
           </div>
@@ -237,7 +344,7 @@ export class CustomToolEditor {
                         <span class="w-4 h-4 rounded-xs border border-black/30 shrink-0" style="background:${hex}"></span>
                         <div class="min-w-0">
                           <div class="font-bold text-[#16202c] truncate">${esc(t.name)}</div>
-                          <div class="text-[10px] text-[#556375]">${t.kind} · ${t.shape} · ${t.damage} dmg${t.giveByDefault === false ? ' · Shop/Script Only' : ''}</div>
+                          <div data-ct-sub="${idx}" class="text-[10px] text-[#556375]">${esc(this.formatToolSubtitle(t))}</div>
                         </div>
                       </div>
                       <button data-ct-del="${idx}" type="button" class="text-[#b91c1c] font-bold px-1.5 hover:bg-[#fee2e2] rounded" title="Delete Tool" aria-label="Delete tool">×</button>
@@ -261,6 +368,18 @@ export class CustomToolEditor {
                 <label class="flex items-center gap-1.5 font-bold text-[#243040] cursor-pointer" title="Automatically include in players' starter hotbar">
                   <input id="ct-starter" type="checkbox" ${active.giveByDefault !== false ? 'checked' : ''} /> Starter Hotbar
                 </label>
+              </div>
+              <div id="ct-preview" class="flex items-center gap-3 p-2 rounded border border-[#c3cbd6] bg-[#eef3f9]">
+                <div class="rounded border border-[#c3cbd6] bg-white px-2 py-1 flex items-center justify-center">
+                  ${renderToolPreviewSvg(active)}
+                </div>
+                <div class="min-w-0 space-y-1 text-[11px] text-[#354354]">
+                  <div class="font-extrabold text-[#134a8a] capitalize">${esc(active.shape)} · ${esc(active.kind)}</div>
+                  <div class="flex items-center gap-2 flex-wrap">
+                    <span class="inline-flex items-center gap-1"><span class="w-3 h-3 rounded-xs border border-black/30 inline-block" style="background:${safeHex(BRICK_PALETTE[active.colorIdx]?.hex, '#94a3b8')}"></span>Primary</span>
+                    <span class="inline-flex items-center gap-1"><span class="w-3 h-3 rounded-xs border border-black/30 inline-block" style="background:${safeHex(BRICK_PALETTE[active.accentColorIdx]?.hex, '#38bdf8')}"></span>Accent</span>
+                  </div>
+                </div>
               </div>
               <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <div>
@@ -334,6 +453,7 @@ export class CustomToolEditor {
 
     this.host.querySelector('#ct-add-blank')?.addEventListener('click', () => {
       if (this.tools.length >= 16) { this.onToast('Max 16 custom tools reached.'); return; }
+      this.pushUndo();
       const item = CUSTOM_TOOL_PRESETS[0].make();
       item.name = `Custom Tool ${this.tools.length + 1}`;
       this.tools.push(item);
@@ -344,17 +464,13 @@ export class CustomToolEditor {
       const idx = Number((e.target as HTMLSelectElement).value);
       if (Number.isNaN(idx) || !CUSTOM_TOOL_PRESETS[idx]) return;
       if (this.tools.length >= 16) { this.onToast('Max 16 custom tools reached.'); return; }
+      this.pushUndo();
       this.tools.push(CUSTOM_TOOL_PRESETS[idx].make());
       this.activeIdx = this.tools.length - 1;
       this.emitAndRender();
     });
     this.host.querySelector('#ct-undo')?.addEventListener('click', () => {
-      if (!this.undoSnapshot) return;
-      this.tools = this.undoSnapshot.map((t) => ({ ...t }));
-      this.undoSnapshot = null;
-      this.activeIdx = Math.min(this.activeIdx, Math.max(0, this.tools.length - 1));
-      this.emitAndRender();
-      this.onToast('Restored previous tools.');
+      if (this.undo()) this.onToast('Undid last tool change.');
     });
     this.host.querySelectorAll<HTMLElement>('[data-ct-sel]').forEach((row) => {
       const selectRow = () => {
@@ -377,7 +493,7 @@ export class CustomToolEditor {
         if (!target) return;
         const ok = await rbConfirm('Delete Custom Tool', `Delete custom tool "${target.name}"?`, 'Delete', true);
         if (!ok) return;
-        this.undoSnapshot = this.getTools();
+        this.pushUndo();
         this.tools.splice(idx, 1);
         this.activeIdx = Math.max(0, idx - 1);
         this.emitAndRender();
@@ -387,38 +503,79 @@ export class CustomToolEditor {
     if (!active) return;
 
     this.host.querySelector('#ct-starter')?.addEventListener('change', (e) => {
+      this.pushUndo();
       active.giveByDefault = (e.target as HTMLInputElement).checked;
+      this.updateActiveSidebarSubtitle(active);
       this.onChange(this.getTools());
     });
     this.host.querySelector('#ct-name')?.addEventListener('change', (e) => {
-      active.name = (e.target as HTMLInputElement).value.trim().slice(0, 28) || 'Custom Tool';
+      const nextName = (e.target as HTMLInputElement).value.trim().slice(0, 28) || 'Custom Tool';
+      if (nextName === active.name) return;
+      this.pushUndo();
+      active.name = nextName;
       this.emitAndRender();
     });
     this.host.querySelector('#ct-kind')?.addEventListener('change', (e) => {
-      active.kind = (e.target as HTMLSelectElement).value as CustomToolDef['kind'];
+      const nextKind = (e.target as HTMLSelectElement).value as CustomToolDef['kind'];
+      if (nextKind === active.kind) return;
+      this.pushUndo();
+      active.kind = nextKind;
       this.emitAndRender();
     });
     this.host.querySelector('#ct-shape')?.addEventListener('change', (e) => {
-      active.shape = (e.target as HTMLSelectElement).value as CustomToolDef['shape'];
+      const nextShape = (e.target as HTMLSelectElement).value as CustomToolDef['shape'];
+      if (nextShape === active.shape) return;
+      this.pushUndo();
+      active.shape = nextShape;
       this.emitAndRender();
     });
     this.host.querySelectorAll<HTMLButtonElement>('[data-ct-c1]').forEach((b) => {
-      b.addEventListener('click', () => { active.colorIdx = Number(b.dataset.ctC1) || 0; this.emitAndRender(); });
+      b.addEventListener('click', () => {
+        const nextIdx = Number(b.dataset.ctC1) || 0;
+        if (nextIdx === active.colorIdx) return;
+        this.pushUndo();
+        active.colorIdx = nextIdx;
+        this.emitAndRender();
+      });
     });
     this.host.querySelectorAll<HTMLButtonElement>('[data-ct-c2]').forEach((b) => {
-      b.addEventListener('click', () => { active.accentColorIdx = Number(b.dataset.ctC2) || 0; this.emitAndRender(); });
+      b.addEventListener('click', () => {
+        const nextIdx = Number(b.dataset.ctC2) || 0;
+        if (nextIdx === active.accentColorIdx) return;
+        this.pushUndo();
+        active.accentColorIdx = nextIdx;
+        this.emitAndRender();
+      });
     });
-    this.host.querySelector('#ct-dmg')?.addEventListener('change', (e) => { active.damage = Math.max(0, Math.min(200, Number((e.target as HTMLInputElement).value) || 0)); this.onChange(this.getTools()); });
-    this.host.querySelector('#ct-cd')?.addEventListener('change', (e) => { active.cooldown = Math.max(0.1, Math.min(10, Number((e.target as HTMLInputElement).value) || 0.5)); this.onChange(this.getTools()); });
-    this.host.querySelector('#ct-spd')?.addEventListener('change', (e) => { active.speed = Math.max(10, Math.min(140, Number((e.target as HTMLInputElement).value) || 60)); this.onChange(this.getTools()); });
-    this.host.querySelector('#ct-rng')?.addEventListener('change', (e) => { active.range = Math.max(2, Math.min(400, Number((e.target as HTMLInputElement).value) || 80)); this.onChange(this.getTools()); });
-    this.host.querySelector('#ct-blast')?.addEventListener('change', (e) => { active.blastRadius = Math.max(0, Math.min(24, Number((e.target as HTMLInputElement).value) || 0)); this.onChange(this.getTools()); });
-    this.host.querySelector('#ct-grav')?.addEventListener('change', (e) => { active.gravityScale = Math.max(0, Math.min(2, Number((e.target as HTMLInputElement).value) || 0)); this.onChange(this.getTools()); });
-    this.host.querySelector('#ct-sfx')?.addEventListener('change', (e) => { active.sfx = (e.target as HTMLSelectElement).value as CustomToolDef['sfx']; this.onChange(this.getTools()); });
+    const dmgInput = this.host.querySelector<HTMLInputElement>('#ct-dmg');
+    let dmgUndoPushed = false;
+    dmgInput?.addEventListener('input', (e) => {
+      if (!dmgUndoPushed) {
+        this.pushUndo();
+        dmgUndoPushed = true;
+      }
+      active.damage = Math.max(0, Math.min(200, Number((e.target as HTMLInputElement).value) || 0));
+      this.updateActiveSidebarSubtitle(active);
+      this.onChange(this.getTools());
+    });
+    dmgInput?.addEventListener('change', (e) => {
+      if (!dmgUndoPushed) this.pushUndo();
+      dmgUndoPushed = false;
+      active.damage = Math.max(0, Math.min(200, Number((e.target as HTMLInputElement).value) || 0));
+      this.updateActiveSidebarSubtitle(active);
+      this.onChange(this.getTools());
+    });
+    this.host.querySelector('#ct-cd')?.addEventListener('change', (e) => { this.pushUndo(); active.cooldown = Math.max(0.1, Math.min(10, Number((e.target as HTMLInputElement).value) || 0.5)); this.onChange(this.getTools()); });
+    this.host.querySelector('#ct-spd')?.addEventListener('change', (e) => { this.pushUndo(); active.speed = Math.max(10, Math.min(140, Number((e.target as HTMLInputElement).value) || 60)); this.onChange(this.getTools()); });
+    this.host.querySelector('#ct-rng')?.addEventListener('change', (e) => { this.pushUndo(); active.range = Math.max(2, Math.min(400, Number((e.target as HTMLInputElement).value) || 80)); this.onChange(this.getTools()); });
+    this.host.querySelector('#ct-blast')?.addEventListener('change', (e) => { this.pushUndo(); active.blastRadius = Math.max(0, Math.min(24, Number((e.target as HTMLInputElement).value) || 0)); this.onChange(this.getTools()); });
+    this.host.querySelector('#ct-grav')?.addEventListener('change', (e) => { this.pushUndo(); active.gravityScale = Math.max(0, Math.min(2, Number((e.target as HTMLInputElement).value) || 0)); this.onChange(this.getTools()); });
+    this.host.querySelector('#ct-sfx')?.addEventListener('change', (e) => { this.pushUndo(); active.sfx = (e.target as HTMLSelectElement).value as CustomToolDef['sfx']; this.onChange(this.getTools()); });
     this.host.querySelector('#ct-sfx-play')?.addEventListener('click', () => {
       this.auditionSfx(String(active.sfx || 'Interact'));
     });
     this.host.querySelector('#ct-ev')?.addEventListener('change', (e) => {
+      this.pushUndo();
       const v = (e.target as HTMLInputElement).value.trim().slice(0, 48);
       if (v) active.scriptEvent = v;
       else delete active.scriptEvent;

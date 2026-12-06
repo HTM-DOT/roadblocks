@@ -110,7 +110,9 @@ export class AnimationEditor {
   private anims: CustomAnimation[];
   private onChange: (next: CustomAnimation[]) => void;
   private onToast?: (msg: string) => void;
-  private undoSnapshot: CustomAnimation[] | null = null;
+  private static readonly MAX_UNDO = 30;
+  private undoStack: Array<{ anims: CustomAnimation[]; selId: string | null; time: number }> = [];
+  private lastMaxKeyToastAt = 0;
   private activeIdx = 0;
   private time = 0;
   private playing = false;
@@ -135,11 +137,58 @@ export class AnimationEditor {
   }
 
   public setAnimations(next: CustomAnimation[]): void {
+    this.undoStack = [];
     this.anims = next.slice(0, MAX_ANIMATIONS).map((a) => ({ ...a, keys: a.keys.map((k) => ({ t: k.t, p: k.p.slice() })) }));
     this.activeIdx = 0;
     this.time = 0;
     this.emit();
     this.render();
+  }
+
+  private cloneAnims(list: CustomAnimation[]): CustomAnimation[] {
+    return list.map((a) => ({ ...a, keys: a.keys.map((k) => ({ t: k.t, p: k.p.slice() })) }));
+  }
+
+  private pushUndo(): void {
+    this.undoStack.push({
+      anims: this.cloneAnims(this.anims),
+      selId: this.active?.id ?? null,
+      time: this.time,
+    });
+    if (this.undoStack.length > AnimationEditor.MAX_UNDO) {
+      this.undoStack.shift();
+    }
+    this.syncUndoButton();
+  }
+
+  private syncUndoButton(): void {
+    const btn = this.host.querySelector<HTMLButtonElement>('#an-undo');
+    if (btn) btn.disabled = this.undoStack.length === 0;
+  }
+
+  private notifyMaxKeys(): void {
+    const now = Date.now();
+    if (now - this.lastMaxKeyToastAt < 1500) return;
+    this.lastMaxKeyToastAt = now;
+    this.onToast?.(`Maximum ${MAX_ANIM_KEYS} keyframes reached.`);
+  }
+
+  public undo(): boolean {
+    if (!this.undoStack || this.undoStack.length === 0) return false;
+    this.stopPlayback();
+    const snap = this.undoStack.pop()!;
+    this.anims = this.cloneAnims(snap.anims);
+    if (snap.selId) {
+      const idx = this.anims.findIndex((x) => x.id === snap.selId);
+      this.activeIdx = idx >= 0 ? idx : Math.max(0, Math.min(this.activeIdx, this.anims.length - 1));
+    } else {
+      this.activeIdx = Math.max(0, Math.min(this.activeIdx, this.anims.length - 1));
+    }
+    const restored = this.active;
+    this.time = restored ? Math.max(0, Math.min(snap.time, restored.duration)) : 0;
+    this.emit();
+    this.render();
+    return true;
   }
 
   private get active(): CustomAnimation | null {
@@ -174,7 +223,7 @@ export class AnimationEditor {
         <div class="lg:col-span-3 rbx-subpanel p-3 space-y-2 flex flex-col">
           <div class="flex items-center justify-between gap-1">
             <div class="font-extrabold text-sm text-[#134a8a]">Animations (${this.anims.length}/${MAX_ANIMATIONS})</div>
-            <button id="an-undo" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[11px] font-bold" ${this.undoSnapshot ? '' : 'disabled'} title="Undo last animation deletion">Undo</button>
+            <button id="an-undo" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[11px] font-bold" ${this.undoStack.length > 0 ? '' : 'disabled'} title="Undo (Ctrl+Z)">Undo</button>
           </div>
           <div class="flex gap-1.5">
             <button id="an-new" type="button" class="rbx-btn-blue px-2.5 py-1 rounded text-[11px] font-bold" ${atAnimCap ? 'disabled title="Maximum animations reached"' : ''}>+ New</button>
@@ -300,19 +349,14 @@ export class AnimationEditor {
         return;
       }
       this.stopPlayback();
+      this.pushUndo();
       this.anims.push(anim);
       this.activeIdx = this.anims.length - 1;
       this.time = 0;
       this.emit(); this.render();
     };
     q('#an-undo')?.addEventListener('click', () => {
-      if (!this.undoSnapshot) return;
-      this.stopPlayback();
-      this.anims = this.undoSnapshot.map((x) => ({ ...x, keys: x.keys.map((k) => ({ t: k.t, p: k.p.slice() })) }));
-      this.undoSnapshot = null;
-      this.activeIdx = Math.min(this.activeIdx, Math.max(0, this.anims.length - 1));
-      this.emit(); this.render();
-      this.onToast?.('Restored previous animations.');
+      if (this.undo()) this.onToast?.('Undid last animation change.');
     });
     q('#an-new')?.addEventListener('click', () =>
       add({ id: newId(), name: `Animation ${this.anims.length + 1}`, duration: 1, loop: false, keys: [{ t: 0, p: rest() }, { t: 1, p: rest() }] }));
@@ -344,7 +388,7 @@ export class AnimationEditor {
         true
       );
       if (!ok) return;
-      this.undoSnapshot = this.getAnimations();
+      this.pushUndo();
       this.stopPlayback();
       this.anims.splice(idx, 1);
       this.emit(); this.render();
@@ -353,17 +397,34 @@ export class AnimationEditor {
     const a = this.active;
     if (!a) return;
     q<HTMLInputElement>('#an-name')?.addEventListener('change', (e) => {
-      a.name = (e.target as HTMLInputElement).value.trim().slice(0, 32) || a.name;
+      const nextName = (e.target as HTMLInputElement).value.trim().slice(0, 32) || a.name;
+      if (nextName === a.name) return;
+      this.pushUndo();
+      a.name = nextName;
       this.emit(); this.render();
     });
     q<HTMLInputElement>('#an-dur')?.addEventListener('change', (e) => {
       const d = Number((e.target as HTMLInputElement).value);
-      a.duration = Math.max(0.1, Math.min(30, Number.isFinite(d) ? d : a.duration));
-      for (const k of a.keys) k.t = Math.min(k.t, a.duration);
+      const nextDur = Math.max(0.1, Math.min(30, Number.isFinite(d) ? d : a.duration));
+      this.pushUndo();
+      a.duration = nextDur;
+      a.keys.sort((x, y) => x.t - y.t);
+      const deduped: { t: number; p: number[] }[] = [];
+      for (const k of a.keys) {
+        const t = Math.max(0, Math.min(a.duration, k.t));
+        const prev = deduped[deduped.length - 1];
+        if (prev && Math.abs(prev.t - t) <= 1e-4) {
+          deduped[deduped.length - 1] = { t, p: k.p.slice() };
+        } else {
+          deduped.push({ t, p: k.p.slice() });
+        }
+      }
+      a.keys = deduped;
       this.time = Math.min(this.time, a.duration);
       this.emit(); this.render();
     });
     q<HTMLInputElement>('#an-loop')?.addEventListener('change', (e) => {
+      this.pushUndo();
       a.loop = (e.target as HTMLInputElement).checked;
       this.emit(); this.render();
     });
@@ -394,17 +455,26 @@ export class AnimationEditor {
       this.render();
     }));
     q('#an-key')?.addEventListener('click', () => {
+      const willAdd = this.keyAtTime(a) < 0 && a.keys.length < MAX_ANIM_KEYS;
+      if (willAdd) this.pushUndo();
       const k = this.ensureKey(a, true);
       if (!k) return;
       this.emit(); this.render();
     });
     q('#an-unkey')?.addEventListener('click', () => {
       const i = this.keyAtTime(a);
-      if (i >= 0) a.keys.splice(i, 1);
+      if (i < 0) return;
+      this.pushUndo();
+      a.keys.splice(i, 1);
       this.emit(); this.render();
     });
     q('#an-reset-pose')?.addEventListener('click', () => {
       this.stopPlayback();
+      if (this.keyAtTime(a) < 0 && a.keys.length >= MAX_ANIM_KEYS) {
+        this.notifyMaxKeys();
+        return;
+      }
+      this.pushUndo();
       const k = this.ensureKey(a, true);
       if (!k) return;
       k.p = rest();
@@ -412,17 +482,35 @@ export class AnimationEditor {
       this.onToast?.('Pose reset to rest.');
     });
     this.host.querySelectorAll<HTMLInputElement>('[data-an-ch]').forEach((el) => {
+      let sliderUndoPushed = false;
       el.addEventListener('input', () => {
         this.stopPlayback();
-        const k = this.ensureKey(a, false);
-        if (!k) {
-          this.onToast?.(`Maximum ${MAX_ANIM_KEYS} keyframes reached.`);
+        const ch = Number(el.dataset.anCh);
+        const hasKey = this.keyAtTime(a) >= 0;
+        if (!hasKey && a.keys.length >= MAX_ANIM_KEYS) {
+          this.notifyMaxKeys();
+          const evaluated = this.currentPose();
+          el.value = String(evaluated[ch]);
+          const lab = this.host.querySelector(`[data-an-chv="${ch}"]`);
+          if (lab) lab.textContent = ch === ROOT_Y_CH ? Number(evaluated[ch]).toFixed(2) : String(Math.round(evaluated[ch]));
           return;
         }
-        k.p[Number(el.dataset.anCh)] = Number(el.value);
+        if (!sliderUndoPushed) {
+          this.pushUndo();
+          sliderUndoPushed = true;
+        }
+        const k = this.ensureKey(a, false);
+        if (!k) {
+          this.notifyMaxKeys();
+          const evaluated = this.currentPose();
+          el.value = String(evaluated[ch]);
+          return;
+        }
+        k.p[ch] = Number(el.value);
         this.refreshLive();
       });
       el.addEventListener('change', () => {
+        sliderUndoPushed = false;
         const fid = (document.activeElement as HTMLElement | null)?.id;
         this.emit();
         rerenderPreservingFocus(fid && fid.startsWith('an-ch-') ? fid : undefined);
@@ -435,7 +523,7 @@ export class AnimationEditor {
     const i = this.keyAtTime(a);
     if (i >= 0) return a.keys[i];
     if (a.keys.length >= MAX_ANIM_KEYS) {
-      if (notifyCap) this.onToast?.(`Maximum ${MAX_ANIM_KEYS} keyframes reached.`);
+      if (notifyCap) this.notifyMaxKeys();
       return null;
     }
     const k = { t: Math.round(this.time * 100) / 100, p: Array.from(this.currentPose()) };

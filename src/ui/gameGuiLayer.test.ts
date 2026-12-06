@@ -515,3 +515,111 @@ test('Block 2 #2, #30, #39: net-banner WCAG AA contrast, z-[25] class, and prefe
   assert.match(clientSrc, /this\.engine\.net\.pingMs/, 'HUD/menu must read engine.net.pingMs');
   assert.match(cssSrc, /#gc-net-banner:not\(\.hidden\)\s*~\s*#gc-announce/, 'CSS must offset #gc-announce when #gc-net-banner is visible');
 });
+
+test('Block 2 audit #8: GameGuiLayer grid enables horizontal scroll on wide grids and classic-bar label has strong text-shadow', () => {
+  withMockDom((host) => {
+    const layer = new GameGuiLayer(
+      host as unknown as HTMLElement,
+      [base({ id: 'wideGrid', name: 'WideGrid', kind: 'grid', gridCols: 8, cellW: 56, cellH: 48 })],
+      () => {},
+    );
+    const gridEl = host.children[0];
+    assert.equal(gridEl.style.overflowX, 'auto', 'grid must set overflowX = auto for wide mobile grids');
+    assert.equal(gridEl.style.overflowY, 'auto', 'grid must keep overflowY = auto');
+    assert.equal(gridEl.style.touchAction, 'pan-x pan-y', 'grid must allow pan-x pan-y touch scrolling');
+    layer.destroy();
+  });
+
+  const cssSrc = readFileSync(resolve(__testDir, '../index.css'), 'utf8');
+  assert.match(
+    cssSrc,
+    /\.rb-gui-style-classic-bar\s*>\s*\.rb-gui-label\s*\{[^}]*text-shadow:/,
+    '.rb-gui-style-classic-bar > .rb-gui-label must declare strong text-shadow for readability over bright fills',
+  );
+});
+
+test('Block 2 audit #1-#7, #9: HUD multi-touch, spectate hooks, loading error trap, landscape layout, chat pruning/mute, topbar, and polish', () => {
+  const clientSrc = readFileSync(resolve(__testDir, 'gameClient.ts'), 'utf8');
+  const gameSrc = readFileSync(resolve(__testDir, '../engine/game.ts'), 'utf8');
+  const cssSrc = readFileSync(resolve(__testDir, '../index.css'), 'utf8');
+
+  // #1: Multi-touch camera uses e.targetTouches (not e.touches)
+  const touchStartBlock = clientSrc.slice(
+    clientSrc.indexOf('this.onCanvasTouchStart ='),
+    clientSrc.indexOf('this.bindCanvasTouch(this.canvas);'),
+  );
+  assert.doesNotMatch(touchStartBlock, /getCamTouches\(e\.touches\)/, 'canvas touch handlers must not read global e.touches');
+  assert.equal(
+    (touchStartBlock.match(/getCamTouches\(e\.targetTouches\)/g) || []).length,
+    3,
+    'onCanvasTouchStart/Move/End must all use getCamTouches(e.targetTouches)',
+  );
+
+  // #2: Spectator hooks match BloxGameEngine real methods (cycleSpectateTarget / getSpectateTargetName / spectateSlot)
+  assert.doesNotMatch(clientSrc, /cycleSpectatorTarget|getSpectatorTargetName|spectatorTargetSlot/, 'stale Spectator hook names must be removed');
+  assert.match(clientSrc, /typeof hooks\.cycleSpectateTarget === 'function'/, 'must check cycleSpectateTarget');
+  assert.match(clientSrc, /typeof hooks\.getSpectateTargetName === 'function'/, 'must check getSpectateTargetName');
+  assert.match(clientSrc, /hooks\.spectateSlot/, 'must support optional spectateSlot fallback');
+  assert.match(gameSrc, /public cycleSpectateTarget\(/, 'BloxGameEngine must preserve cycleSpectateTarget');
+  assert.match(gameSrc, /public getSpectateTargetName\(/, 'BloxGameEngine must preserve getSpectateTargetName');
+
+  // #3: Loading error overlay focus trap + game.ts title-phase Enter/Space guard
+  assert.match(clientSrc, /trapModalFocus\(this\.loadingOverlayEl/, 'showLoadingError must trap focus in #gc-loading-overlay');
+  assert.match(clientSrc, /this\.releaseLoadingErrorFocusTrap\(\)/, 'must release loading focus trap on retry/hide/dispose');
+  const titlePhaseBlock = gameSrc.slice(
+    gameSrc.indexOf("if (this.phase === 'title')"),
+    gameSrc.indexOf("if (e.code === 'Escape' || e.code === 'KeyP')"),
+  );
+  for (const tag of ['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA']) {
+    assert.ok(titlePhaseBlock.includes(`'${tag}'`), `title-phase onKeyDown must ignore Enter/Space on <${tag.toLowerCase()}>`);
+  }
+  assert.match(titlePhaseBlock, /aria-modal="true"/, 'title-phase onKeyDown must ignore Enter/Space when a modal overlay is open');
+
+  // #4: Landscape (max-height: 500px) compact hotbar + separated banners/pills in touch/compact modes
+  const landscapeBlock = cssSrc.slice(cssSrc.indexOf('@media (max-height: 500px)'));
+  assert.match(landscapeBlock, /#gc-hotbar\s*>\s*button\[data-slot\]\s*\{[^}]*width:\s*2\.75rem;\s*height:\s*2\.75rem;/, 'landscape must compact hotbar slots to 44px');
+  assert.match(cssSrc, /#blox-game-client\.is-touch-hud\s+#gc-net-banner:not\(\.hidden\)\s*~\s*#gc-spectator-pill/, 'touch HUD must offset #gc-spectator-pill below #gc-net-banner');
+  assert.match(cssSrc, /#blox-game-client\.is-touch-hud\s+#gc-net-banner:not\(\.hidden\)\s*~\s*#gc-disaster-card/, 'touch HUD must offset #gc-disaster-card below #gc-net-banner');
+  assert.match(landscapeBlock, /#gc-net-banner:not\(\.hidden\)\s*~\s*#gc-announce/, 'landscape must offset #gc-announce below #gc-net-banner');
+  assert.match(landscapeBlock, /#gc-net-banner:not\(\.hidden\)\s*~\s*#gc-spectator-pill/, 'landscape must offset #gc-spectator-pill below #gc-net-banner');
+  assert.match(landscapeBlock, /#gc-net-banner:not\(\.hidden\)\s*~\s*#gc-disaster-card/, 'landscape must offset #gc-disaster-card below #gc-net-banner');
+
+  // #5: 3D speech bubbles hidden for muted players
+  const projBlock = clientSrc.slice(
+    clientSrc.indexOf('public onProjectLabels('),
+    clientSrc.indexOf('const portalCoords:'),
+  );
+  assert.match(projBlock, /this\.mutedChatPlayers\.has\(/, 'onProjectLabels must suppress 3D speech bubbles for muted players');
+
+  // #6: Chat DOM pruning > 40 + onClearChat()
+  const chatBlock = clientSrc.slice(
+    clientSrc.indexOf('public onChat('),
+    clientSrc.indexOf('public onAnnouncement('),
+  );
+  assert.match(chatBlock, /this\.chatListEl\.childElementCount\s*>\s*40/, 'onChat must prune chatListEl DOM children above 40');
+  assert.match(chatBlock, /public onClearChat\(\):\s*void/, 'InPageGameClient must implement onClearChat()');
+  assert.match(chatBlock, /this\.chatMessages\s*=\s*\[\]/, 'onClearChat must clear chatMessages');
+  assert.match(chatBlock, /this\.chatListEl\.innerHTML\s*=\s*''/, 'onClearChat must clear chatListEl.innerHTML');
+
+  // #7: Top bar collapses secondary controls in 640px-850px range
+  const topBarBlock = clientSrc.slice(
+    clientSrc.indexOf('<!-- Classic In-Game Top Bar -->'),
+    clientSrc.indexOf('<!-- Persistent Network Disconnect'),
+  );
+  assert.match(topBarBlock, /id="gc-mode"[^>]*min-w-\[4rem\]/, '#gc-mode must keep minimum readable width');
+  assert.match(topBarBlock, /id="gc-shiftlock"[^>]*hidden min-\[860px\]:inline-flex/, '#gc-shiftlock must collapse in 640-850px');
+  assert.match(topBarBlock, /id="gc-audio"[^>]*hidden min-\[860px\]:inline-flex/, '#gc-audio must collapse in 640-850px');
+  assert.match(topBarBlock, /id="gc-ds-toggle"[^>]*hidden lg:inline-flex/, '#gc-ds-toggle must collapse below lg');
+
+  // #9: pinchDist reset, #gc-cam-hint wrap below sm, Esc menu toggle focus restoration
+  const resetTouchBlock = clientSrc.slice(
+    clientSrc.indexOf('private resetTouchTracking ='),
+    clientSrc.indexOf('public onPhaseChange('),
+  );
+  assert.match(resetTouchBlock, /this\.pinchDist\s*=\s*0;/, 'resetTouchTracking must reset pinchDist to 0');
+  assert.match(clientSrc, /id="gc-cam-hint"[^>]*whitespace-normal sm:whitespace-nowrap/, '#gc-cam-hint must allow wrapping below sm');
+  assert.match(clientSrc, /querySelector\('#m-like'\)[^;]*\?\.focus\(\)/, 'Esc menu Like toggle must restore focus');
+  assert.match(clientSrc, /querySelector\('#m-fav'\)[^;]*\?\.focus\(\)/, 'Esc menu Favorite toggle must restore focus');
+  assert.match(clientSrc, /querySelector\('#m-mute-sfx'\)[^;]*\?\.focus\(\)/, 'Esc menu Mute Audio toggle must restore focus');
+  assert.match(clientSrc, /\[data-pl-mute\][\s\S]{0,200}target\?\.focus\(\)/, 'Esc menu Mute Chat toggle must restore focus');
+});

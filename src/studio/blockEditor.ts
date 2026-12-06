@@ -24,7 +24,19 @@ export interface BlockEditorCallbacks {
   onToast?: (msg: string) => void;
 }
 
+interface BlockUndoEntry {
+  scripts: BlockScriptDoc[];
+  selectedId: string | null;
+}
+
+interface ActiveSlot {
+  blockId: string;
+  branch: 'body' | 'elseBody';
+}
+
 export class VisualBlockEditor {
+  private static readonly MAX_UNDO = 30;
+
   private host: HTMLElement;
   private cb: BlockEditorCallbacks;
   private activeScriptIdx = 0;
@@ -34,8 +46,9 @@ export class VisualBlockEditor {
   private dragOp: string | null = null;
   private armedSocket: { node: BlockNode; fieldName: string; boolOnly: boolean } | null = null;
   private armedSocketEl: HTMLElement | null = null;
+  private activeSlot: ActiveSlot | null = null;
   private feedbackMsg = '';
-  private undoSnapshot: BlockScriptDoc[] | null = null;
+  private undoStack: BlockUndoEntry[] = [];
   private compactMode = false;
   private showSplitScripts = false;
   private showSplitPalette = true;
@@ -57,7 +70,43 @@ export class VisualBlockEditor {
       this.showSplitScripts = false;
       this.showSplitPalette = true;
     }
-    this.render();
+    this.renderPreservingFocus();
+  }
+
+  public undo(): boolean {
+    const snap = this.undoStack.pop();
+    if (!snap) return false;
+    const restored = this.cloneScripts(snap.scripts);
+    if (snap.selectedId) {
+      const foundIdx = restored.findIndex((s) => s.id === snap.selectedId);
+      this.activeScriptIdx = foundIdx >= 0
+        ? foundIdx
+        : Math.max(0, Math.min(this.activeScriptIdx, restored.length - 1));
+    } else {
+      this.activeScriptIdx = Math.max(0, Math.min(this.activeScriptIdx, restored.length - 1));
+    }
+    const active = restored[this.activeScriptIdx];
+    this.activeStackIdx = active && active.stacks.length > 0
+      ? Math.max(0, Math.min(this.activeStackIdx, active.stacks.length - 1))
+      : 0;
+    this.armedSocket = null;
+    this.activeSlot = null;
+    this.feedbackMsg = '';
+    this.cb.setScripts(restored);
+    this.renderPreservingFocus();
+    return true;
+  }
+
+  private pushUndoSnapshot(scriptsSnapshot?: BlockScriptDoc[]): void {
+    const src = scriptsSnapshot ?? this.getScripts();
+    const active = src[this.activeScriptIdx] ?? null;
+    this.undoStack.push({
+      scripts: this.cloneScripts(src),
+      selectedId: active ? active.id : null,
+    });
+    if (this.undoStack.length > VisualBlockEditor.MAX_UNDO) {
+      this.undoStack.shift();
+    }
   }
 
   private notify(msg: string): void {
@@ -93,10 +142,113 @@ export class VisualBlockEditor {
     return JSON.parse(JSON.stringify(scripts));
   }
 
+  private findBlockById(stacks: BlockNode[][], blockId: string): BlockNode | null {
+    const walk = (list: BlockNode[]): BlockNode | null => {
+      for (const n of list) {
+        if (n.id === blockId) return n;
+        if (n.body) {
+          const hit = walk(n.body);
+          if (hit) return hit;
+        }
+        if (n.elseBody) {
+          const hit = walk(n.elseBody);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+    for (const st of stacks) {
+      const hit = walk(st);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  private captureFocusAndScroll(): {
+    id: string | null;
+    beFocus: string | null;
+    selStart: number | null;
+    selEnd: number | null;
+    scrolls: Array<{ sel: string; top: number; left: number }>;
+    hostScroll: { top: number; left: number };
+  } {
+    const active = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    const inHost = !!(active && this.host.contains(active));
+    const id = inHost && active.id ? active.id : null;
+    const beFocus = inHost && active.dataset?.beFocus ? active.dataset.beFocus : null;
+    let selStart: number | null = null;
+    let selEnd: number | null = null;
+    if (inHost && active instanceof HTMLInputElement && (active.type === 'text' || active.type === 'search')) {
+      try {
+        selStart = active.selectionStart;
+        selEnd = active.selectionEnd;
+      } catch {
+        /* ignore unsupported input types */
+      }
+    }
+    const scrollSelectors = ['.rb-blocks-script-list', '.rb-blocks-palette', '.rb-blocks-workspace'];
+    const scrolls: Array<{ sel: string; top: number; left: number }> = [];
+    for (const sel of scrollSelectors) {
+      const el = this.host.querySelector<HTMLElement>(sel);
+      if (el) scrolls.push({ sel, top: el.scrollTop, left: el.scrollLeft });
+    }
+    return {
+      id,
+      beFocus,
+      selStart,
+      selEnd,
+      scrolls,
+      hostScroll: { top: this.host.scrollTop, left: this.host.scrollLeft },
+    };
+  }
+
+  private renderPreservingFocus(): void {
+    const snap = this.captureFocusAndScroll();
+    this.render();
+    this.host.scrollTop = snap.hostScroll.top;
+    this.host.scrollLeft = snap.hostScroll.left;
+    for (const s of snap.scrolls) {
+      const el = this.host.querySelector<HTMLElement>(s.sel);
+      if (el) {
+        el.scrollTop = s.top;
+        el.scrollLeft = s.left;
+      }
+    }
+    let target: HTMLElement | null = null;
+    if (snap.id) {
+      const safeId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(snap.id)
+        : snap.id.replace(/([^\w-])/g, '\\$1');
+      target = this.host.querySelector<HTMLElement>(`#${safeId}`);
+    } else if (snap.beFocus) {
+      const safeVal = snap.beFocus.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      target = this.host.querySelector<HTMLElement>(`[data-be-focus="${safeVal}"]`);
+    }
+    if (target) {
+      try {
+        target.focus({ preventScroll: true });
+      } catch {
+        target.focus();
+      }
+      if (
+        target instanceof HTMLInputElement &&
+        snap.selStart !== null &&
+        snap.selEnd !== null &&
+        (target.type === 'text' || target.type === 'search')
+      ) {
+        try {
+          target.setSelectionRange(snap.selStart, snap.selEnd);
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+
   private commit(scripts: BlockScriptDoc[]): void {
     this.feedbackMsg = '';
     this.cb.setScripts(scripts);
-    this.render();
+    this.renderPreservingFocus();
   }
 
   private getActiveScript(): BlockScriptDoc | null {
@@ -119,6 +271,7 @@ export class VisualBlockEditor {
         this.notify('This socket requires a boolean (diamond) condition block.');
         return;
       }
+      this.pushUndoSnapshot();
       if (!this.armedSocket.node.inputs) this.armedSocket.node.inputs = {};
       this.armedSocket.node.inputs[this.armedSocket.fieldName] = makeBlock(op);
       this.armedSocket = null;
@@ -127,6 +280,7 @@ export class VisualBlockEditor {
       return;
     }
     const scripts = this.getScripts();
+    this.pushUndoSnapshot(scripts);
     let sc = this.getActiveScript();
     if (!sc) {
       sc = { id: 'sc-' + Math.random().toString(36).slice(2, 7), name: 'Main Script', enabled: true, stacks: [] };
@@ -138,8 +292,25 @@ export class VisualBlockEditor {
     if (spec.shape === 'hat') {
       sc.stacks.push([node]);
       this.activeStackIdx = sc.stacks.length - 1;
+      this.activeSlot = null;
     } else if (targetList) {
       targetList.push(node);
+    } else if (this.activeSlot) {
+      const slotOwner = this.findBlockById(sc.stacks, this.activeSlot.blockId);
+      if (slotOwner) {
+        const branch = this.activeSlot.branch;
+        if (!slotOwner[branch]) slotOwner[branch] = [];
+        slotOwner[branch]!.push(node);
+      } else {
+        this.activeSlot = null;
+        if (sc.stacks.length === 0) {
+          sc.stacks.push([makeBlock('ev_game_start'), node]);
+          this.activeStackIdx = 0;
+        } else {
+          const idx = Math.max(0, Math.min(this.activeStackIdx, sc.stacks.length - 1));
+          sc.stacks[idx].push(node);
+        }
+      }
     } else {
       if (sc.stacks.length === 0) {
         sc.stacks.push([makeBlock('ev_game_start'), node]);
@@ -158,6 +329,12 @@ export class VisualBlockEditor {
     const scripts = this.getScripts();
     const activeScript = this.getActiveScript();
     const brickTags = this.cb.getBrickTags();
+
+    if (activeScript && this.activeSlot && !this.findBlockById(activeScript.stacks, this.activeSlot.blockId)) {
+      this.activeSlot = null;
+    } else if (!activeScript) {
+      this.activeSlot = null;
+    }
 
     const shell = document.createElement('div');
     shell.className = 'rb-blocks-ide';
@@ -184,6 +361,7 @@ export class VisualBlockEditor {
     newBtn.className = 'rbx-btn-blue px-2 py-1 text-rb-sm font-bold';
     newBtn.textContent = '+ New Script';
     newBtn.onclick = () => {
+      this.pushUndoSnapshot(scripts);
       const next: BlockScriptDoc[] = [...scripts, {
         id: 'sc-' + Math.random().toString(36).slice(2, 7),
         name: `Script ${scripts.length + 1}`,
@@ -193,6 +371,7 @@ export class VisualBlockEditor {
       }];
       this.activeScriptIdx = next.length - 1;
       this.activeStackIdx = 0;
+      this.activeSlot = null;
       this.commit(next);
     };
     scriptCol.appendChild(newBtn);
@@ -209,10 +388,12 @@ export class VisualBlockEditor {
     tplSel.onchange = () => {
       const found = SCRIPT_TEMPLATES.find((t) => t.id === tplSel.value);
       if (!found) return;
+      this.pushUndoSnapshot(scripts);
       const doc = found.build();
       const next = [...scripts, doc];
       this.activeScriptIdx = next.length - 1;
       this.activeStackIdx = 0;
+      this.activeSlot = null;
       this.commit(next);
       this.cb.onTemplateApplied?.(found.id);
     };
@@ -239,7 +420,8 @@ export class VisualBlockEditor {
         this.activeScriptIdx = idx;
         this.activeStackIdx = 0;
         this.armedSocket = null;
-        this.render();
+        this.activeSlot = null;
+        this.renderPreservingFocus();
       };
       row.onclick = selectScript;
       row.onkeydown = (e) => {
@@ -252,10 +434,15 @@ export class VisualBlockEditor {
       const chk = document.createElement('input');
       chk.type = 'checkbox';
       chk.checked = sc.enabled;
+      chk.dataset.beFocus = `sc-chk:${sc.id}`;
       chk.title = 'Enable / Disable Script';
       chk.setAttribute('aria-label', `Enable script ${sc.name}`);
       chk.onclick = (e) => e.stopPropagation();
-      chk.onchange = () => { sc.enabled = chk.checked; this.commit(scripts); };
+      chk.onchange = () => {
+        this.pushUndoSnapshot(scripts);
+        sc.enabled = chk.checked;
+        this.commit(scripts);
+      };
 
       const nm = document.createElement('span');
       nm.className = 'rb-blocks-script-name';
@@ -265,6 +452,7 @@ export class VisualBlockEditor {
       ctxBtn.type = 'button';
       const isClient = sc.runContext === 'client';
       ctxBtn.textContent = isClient ? 'CLI' : 'SRV';
+      ctxBtn.dataset.beFocus = `sc-ctx:${sc.id}`;
       ctxBtn.style.cssText = `font-size:11px;font-weight:800;padding:1px 5px;border-radius:3px;border:1px solid rgba(0,0,0,.25);cursor:pointer;background:${isClient ? '#dbeafe' : '#dcfce7'};color:${isClient ? '#1d4ed8' : '#15803d'};`;
       ctxBtn.title = isClient
         ? 'Client Script (LocalScript): runs on each player device for UI/FX. Click to switch to Server.'
@@ -272,6 +460,7 @@ export class VisualBlockEditor {
       ctxBtn.setAttribute('aria-label', `Switch ${sc.name} context (currently ${isClient ? 'Client' : 'Server'})`);
       ctxBtn.onclick = (e) => {
         e.stopPropagation();
+        this.pushUndoSnapshot(scripts);
         sc.runContext = isClient ? 'server' : 'client';
         this.commit(scripts);
       };
@@ -291,10 +480,11 @@ export class VisualBlockEditor {
           true
         );
         if (!ok) return;
-        this.undoSnapshot = this.cloneScripts(scripts);
+        this.pushUndoSnapshot(scripts);
         const next = scripts.filter((_, i) => i !== idx);
         this.activeScriptIdx = Math.max(0, idx - 1);
         this.armedSocket = null;
+        this.activeSlot = null;
         this.commit(next);
         this.cb.onToast?.(`Deleted script "${sc.name}".`);
       };
@@ -317,10 +507,11 @@ export class VisualBlockEditor {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'rb-blocks-cat-btn' + (this.activeCategory === cat.id ? ' active' : '');
+      btn.dataset.beFocus = `cat:${cat.id}`;
       btn.setAttribute('aria-pressed', String(this.activeCategory === cat.id));
       btn.style.setProperty('--cat-col', cat.color);
       btn.innerHTML = `<span class="rb-blocks-cat-dot" style="background:${cat.color}"></span><span>${cat.label}</span>`;
-      btn.onclick = () => { this.activeCategory = cat.id; this.searchQuery = ''; this.render(); };
+      btn.onclick = () => { this.activeCategory = cat.id; this.searchQuery = ''; this.renderPreservingFocus(); };
       catList.appendChild(btn);
     }
     scriptCol.appendChild(catList);
@@ -329,6 +520,44 @@ export class VisualBlockEditor {
     const paletteCol = document.createElement('div');
     paletteCol.className = 'rb-blocks-palette';
     const activeCatMeta = BLOCK_CATEGORIES.find((c) => c.id === this.activeCategory) || BLOCK_CATEGORIES[0];
+
+    // Compact category strip so all 8 categories stay accessible in Split mode when the script sidebar is collapsed.
+    if (this.compactMode && !this.showSplitScripts) {
+      const compactCats = document.createElement('div');
+      compactCats.dataset.beCompactCats = '1';
+      compactCats.setAttribute('role', 'group');
+      compactCats.setAttribute('aria-label', 'Block categories');
+      compactCats.style.cssText = 'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px;margin-bottom:6px;';
+      for (const cat of BLOCK_CATEGORIES) {
+        const isActive = this.activeCategory === cat.id;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.dataset.beCompactCat = cat.id;
+        btn.dataset.beFocus = `ccat:${cat.id}`;
+        btn.setAttribute('aria-pressed', String(isActive));
+        btn.title = cat.label;
+        btn.style.cssText =
+          `display:flex;align-items:center;gap:4px;padding:3px 5px;border-radius:3px;font-size:10px;font-weight:700;cursor:pointer;min-width:0;text-align:left;` +
+          `border:1px solid ${isActive ? cat.color : '#cbd5e1'};` +
+          `background:${isActive ? '#ffffff' : '#e2e8f0'};` +
+          `color:#0f172a;` +
+          (isActive ? `box-shadow:inset 3px 0 0 ${cat.color};` : '');
+        const dot = document.createElement('span');
+        dot.className = 'rb-blocks-cat-dot';
+        dot.style.cssText = `width:7px;height:7px;background:${cat.color};flex-shrink:0;`;
+        const lbl = document.createElement('span');
+        lbl.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+        lbl.textContent = cat.label;
+        btn.append(dot, lbl);
+        btn.onclick = () => {
+          this.activeCategory = cat.id;
+          this.searchQuery = '';
+          this.renderPreservingFocus();
+        };
+        compactCats.appendChild(btn);
+      }
+      paletteCol.appendChild(compactCats);
+    }
 
     const searchInput = document.createElement('input');
     searchInput.id = 'be-block-search';
@@ -388,6 +617,8 @@ export class VisualBlockEditor {
         chip.className = `rb-block-pill rb-shape-${spec.shape}`;
         chip.style.background = CATEGORY_COLOR[spec.category] || activeCatMeta.color;
         chip.draggable = true;
+        chip.dataset.beOp = spec.op;
+        chip.dataset.beFocus = `pal:${spec.op}`;
         chip.setAttribute('role', 'button');
         chip.tabIndex = 0;
         chip.textContent = spec.label;
@@ -435,11 +666,11 @@ export class VisualBlockEditor {
       splitBar.append(
         mkToggle(this.showSplitScripts ? 'Hide Scripts' : 'Scripts', this.showSplitScripts, () => {
           this.showSplitScripts = !this.showSplitScripts;
-          this.render();
+          this.renderPreservingFocus();
         }),
         mkToggle(this.showSplitPalette ? 'Hide Blocks' : 'Blocks', this.showSplitPalette, () => {
           this.showSplitPalette = !this.showSplitPalette;
-          this.render();
+          this.renderPreservingFocus();
         })
       );
       wsCol.appendChild(splitBar);
@@ -454,9 +685,28 @@ export class VisualBlockEditor {
     wsCol.appendChild(fbBanner);
 
     wsCol.onclick = (e) => {
-      if (e.target === wsCol && this.armedSocket) {
+      if (e.target === wsCol || (e.target as HTMLElement).classList.contains('rb-blocks-stacks')) {
+        let changed = false;
+        if (this.armedSocket) {
+          this.armedSocket = null;
+          this.clearArmedVisual();
+        }
+        if (this.activeSlot) {
+          this.activeSlot = null;
+          changed = true;
+        }
+        if (changed) this.renderPreservingFocus();
+      }
+    };
+    wsCol.onkeydown = (e) => {
+      if (e.key === 'Escape' && (this.activeSlot || this.armedSocket)) {
+        e.preventDefault();
         this.armedSocket = null;
         this.clearArmedVisual();
+        if (this.activeSlot) {
+          this.activeSlot = null;
+          this.renderPreservingFocus();
+        }
       }
     };
     wsCol.ondragover = (e) => { e.preventDefault(); wsCol.classList.add('drag-over'); };
@@ -469,36 +719,51 @@ export class VisualBlockEditor {
       if (op) this.addBlockToCurrent(op);
     };
 
-    if (!activeScript) {
-      const emptyWs = document.createElement('div');
-      emptyWs.className = 'rb-blocks-empty';
-      emptyWs.innerHTML = '<strong>Roadblocks Visual Scripting</strong><p>Create a script or pick a 1-click template (Coin Collector, Button Opens Door, Rising Lava Survival) on the left to start snapping blocks together.</p>';
-      wsCol.appendChild(emptyWs);
-    } else {
-      const wsTop = document.createElement('div');
-      wsTop.className = 'rb-blocks-ws-header';
-      const nameInput = document.createElement('input');
-      nameInput.className = 'rb-input';
-      nameInput.style.maxWidth = '220px';
-      nameInput.value = activeScript.name;
-      nameInput.setAttribute('aria-label', 'Script name');
-      nameInput.onchange = () => { activeScript.name = nameInput.value.trim() || 'Script'; this.commit(scripts); };
-
+    const makeUndoButton = (): HTMLButtonElement => {
       const undoBtn = document.createElement('button');
       undoBtn.type = 'button';
       undoBtn.id = 'be-undo';
       undoBtn.className = 'rbx-btn-grey px-2 py-0.5 rounded text-[11px] font-bold';
       undoBtn.textContent = 'Undo';
-      undoBtn.title = 'Undo last deletion';
-      undoBtn.disabled = !this.undoSnapshot;
+      undoBtn.title = 'Undo (Ctrl+Z)';
+      undoBtn.disabled = this.undoStack.length === 0;
       undoBtn.onclick = () => {
-        if (!this.undoSnapshot) return;
-        const restored = this.cloneScripts(this.undoSnapshot);
-        this.undoSnapshot = null;
-        this.armedSocket = null;
-        this.commit(restored);
-        this.cb.onToast?.('Restored previous scripts.');
+        if (this.undo()) {
+          this.cb.onToast?.('Undid last script change.');
+        }
       };
+      return undoBtn;
+    };
+
+    if (!activeScript) {
+      const emptyWs = document.createElement('div');
+      emptyWs.className = 'rb-blocks-empty';
+      emptyWs.innerHTML = '<strong>Roadblocks Visual Scripting</strong><p>Create a script or pick a 1-click template (Coin Collector, Button Opens Door, Rising Lava Survival) on the left to start snapping blocks together.</p>';
+      if (this.undoStack.length > 0) {
+        const undoWrap = document.createElement('div');
+        undoWrap.style.marginTop = '8px';
+        undoWrap.appendChild(makeUndoButton());
+        emptyWs.appendChild(undoWrap);
+      }
+      wsCol.appendChild(emptyWs);
+    } else {
+      const wsTop = document.createElement('div');
+      wsTop.className = 'rb-blocks-ws-header';
+      const nameInput = document.createElement('input');
+      nameInput.id = 'be-script-name';
+      nameInput.className = 'rb-input';
+      nameInput.style.maxWidth = '220px';
+      nameInput.value = activeScript.name;
+      nameInput.setAttribute('aria-label', 'Script name');
+      nameInput.onchange = () => {
+        const nextName = nameInput.value.trim() || 'Script';
+        if (nextName === activeScript.name) return;
+        this.pushUndoSnapshot(scripts);
+        activeScript.name = nextName;
+        this.commit(scripts);
+      };
+
+      const undoBtn = makeUndoButton();
 
       const tagHint = document.createElement('span');
       tagHint.className = 'text-rb-text-3';
@@ -519,17 +784,22 @@ export class VisualBlockEditor {
         stackCard.setAttribute('role', 'button');
         stackCard.tabIndex = 0;
         stackCard.setAttribute('aria-label', `Block stack ${sIdx + 1}`);
-        const selectStack = () => {
+        const selectStack = (disarmSlot: boolean) => {
           this.activeStackIdx = sIdx;
+          if (disarmSlot && this.activeSlot) {
+            this.activeSlot = null;
+            this.renderPreservingFocus();
+            return;
+          }
           stacksWrap.querySelectorAll('.rb-block-stack').forEach((el, i) => {
             el.classList.toggle('selected-stack', i === sIdx);
           });
         };
-        stackCard.onclick = selectStack;
+        stackCard.onclick = (e) => selectStack(e.target === stackCard);
         stackCard.onkeydown = (e) => {
           if ((e.key === 'Enter' || e.key === ' ') && e.target === stackCard) {
             e.preventDefault();
-            selectStack();
+            selectStack(true);
           }
         };
 
@@ -623,6 +893,7 @@ export class VisualBlockEditor {
       up.onclick = (e) => {
         e.stopPropagation();
         if (idx > 0 && BLOCK_SPEC_MAP[parentList[idx - 1].op]?.shape !== 'hat') {
+          this.pushUndoSnapshot(allScripts);
           [parentList[idx - 1], parentList[idx]] = [parentList[idx], parentList[idx - 1]];
           this.commit(allScripts);
         }
@@ -638,6 +909,7 @@ export class VisualBlockEditor {
       dn.setAttribute('aria-label', 'Move block down');
       dn.onclick = (e) => {
         e.stopPropagation();
+        this.pushUndoSnapshot(allScripts);
         [parentList[idx + 1], parentList[idx]] = [parentList[idx], parentList[idx + 1]];
         this.commit(allScripts);
       };
@@ -661,45 +933,104 @@ export class VisualBlockEditor {
           true
         );
         if (!ok) return;
-        this.undoSnapshot = this.cloneScripts(allScripts);
+        this.pushUndoSnapshot(allScripts);
         allStacks.splice(stackIdx, 1);
         this.commit(allScripts);
         this.cb.onToast?.('Deleted block stack.');
         return;
       }
+      this.pushUndoSnapshot(allScripts);
       parentList.splice(idx, 1);
+      if (this.activeSlot?.blockId === node.id) {
+        this.activeSlot = null;
+      }
       this.commit(allScripts);
     };
     actions.appendChild(del);
     header.appendChild(actions);
     wrap.appendChild(header);
 
+    const configureSlotWrap = (
+      slotWrap: HTMLElement,
+      branch: 'body' | 'elseBody',
+      branchList: BlockNode[],
+      ariaLabel: string
+    ) => {
+      const isArmed = this.activeSlot?.blockId === node.id && this.activeSlot.branch === branch;
+      slotWrap.className = 'rb-block-body' + (isArmed ? ' is-armed-slot' : '');
+      slotWrap.style.borderLeftColor = cat.color;
+      slotWrap.style.cursor = 'pointer';
+      slotWrap.dataset.slotBlock = node.id;
+      slotWrap.dataset.slotBranch = branch;
+      slotWrap.dataset.beFocus = `slot:${node.id}:${branch}`;
+      slotWrap.tabIndex = 0;
+      slotWrap.setAttribute('role', 'button');
+      slotWrap.setAttribute('aria-pressed', String(isArmed));
+      slotWrap.setAttribute('aria-label', ariaLabel);
+      if (isArmed) {
+        slotWrap.style.outline = '2px solid #f59e0b';
+        slotWrap.style.outlineOffset = '1px';
+        slotWrap.style.background = 'rgba(245, 158, 11, 0.10)';
+        slotWrap.style.borderRadius = '4px';
+      }
+
+      const toggleSlot = () => {
+        if (this.activeSlot?.blockId === node.id && this.activeSlot.branch === branch) {
+          this.activeSlot = null;
+        } else {
+          this.activeSlot = { blockId: node.id, branch };
+        }
+        this.renderPreservingFocus();
+      };
+
+      slotWrap.onclick = (e) => {
+        const t = e.target as HTMLElement;
+        if (t === slotWrap || t.classList.contains('rb-block-drop-hint')) {
+          e.stopPropagation();
+          toggleSlot();
+        }
+      };
+      slotWrap.onkeydown = (e) => {
+        if (e.target !== slotWrap) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          e.stopPropagation();
+          toggleSlot();
+        } else if (e.key === 'Escape' && this.activeSlot) {
+          e.preventDefault();
+          e.stopPropagation();
+          this.activeSlot = null;
+          this.renderPreservingFocus();
+        }
+      };
+      slotWrap.ondragover = (e) => { e.preventDefault(); e.stopPropagation(); slotWrap.classList.add('drag-over'); };
+      slotWrap.ondragleave = () => slotWrap.classList.remove('drag-over');
+      slotWrap.ondrop = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        slotWrap.classList.remove('drag-over');
+        const op = e.dataTransfer?.getData('text/plain') || this.dragOp;
+        this.dragOp = null;
+        if (op) this.addBlockToCurrent(op, branchList);
+      };
+
+      branchList.forEach((child, cIdx) => {
+        slotWrap.appendChild(this.renderBlockNode(child, branchList, cIdx, allScripts, brickTags));
+      });
+      if (branchList.length === 0) {
+        const dropHint = document.createElement('div');
+        dropHint.className = 'rb-block-drop-hint';
+        dropHint.textContent = isArmed
+          ? 'Targeted — click a palette block to insert here'
+          : 'Drop blocks here — or click to target';
+        slotWrap.appendChild(dropHint);
+      }
+    };
+
     if (spec && (spec.shape === 'c-block' || spec.shape === 'c-else')) {
       if (!node.body) node.body = [];
       const bodyWrap = document.createElement('div');
-      bodyWrap.className = 'rb-block-body';
-      bodyWrap.style.borderLeftColor = cat.color;
-
-      bodyWrap.ondragover = (e) => { e.preventDefault(); e.stopPropagation(); bodyWrap.classList.add('drag-over'); };
-      bodyWrap.ondragleave = () => bodyWrap.classList.remove('drag-over');
-      bodyWrap.ondrop = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        bodyWrap.classList.remove('drag-over');
-        const op = e.dataTransfer?.getData('text/plain') || this.dragOp;
-        this.dragOp = null;
-        if (op) this.addBlockToCurrent(op, node.body);
-      };
-
-      node.body.forEach((child, cIdx) => {
-        bodyWrap.appendChild(this.renderBlockNode(child, node.body!, cIdx, allScripts, brickTags));
-      });
-      if (node.body.length === 0) {
-        const dropHint = document.createElement('div');
-        dropHint.className = 'rb-block-drop-hint';
-        dropHint.textContent = 'Drop blocks here';
-        bodyWrap.appendChild(dropHint);
-      }
+      configureSlotWrap(bodyWrap, 'body', node.body, `Target ${spec.label} body for new blocks`);
       wrap.appendChild(bodyWrap);
 
       if (spec.shape === 'c-else') {
@@ -711,21 +1042,7 @@ export class VisualBlockEditor {
         wrap.appendChild(elseHdr);
 
         const elseWrap = document.createElement('div');
-        elseWrap.className = 'rb-block-body';
-        elseWrap.style.borderLeftColor = cat.color;
-        elseWrap.ondragover = (e) => { e.preventDefault(); e.stopPropagation(); elseWrap.classList.add('drag-over'); };
-        elseWrap.ondragleave = () => elseWrap.classList.remove('drag-over');
-        elseWrap.ondrop = (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          elseWrap.classList.remove('drag-over');
-          const op = e.dataTransfer?.getData('text/plain') || this.dragOp;
-          this.dragOp = null;
-          if (op) this.addBlockToCurrent(op, node.elseBody);
-        };
-        node.elseBody.forEach((child, cIdx) => {
-          elseWrap.appendChild(this.renderBlockNode(child, node.elseBody!, cIdx, allScripts, brickTags));
-        });
+        configureSlotWrap(elseWrap, 'elseBody', node.elseBody, `Target ${spec.label} Else branch for new blocks`);
         wrap.appendChild(elseWrap);
       }
     }
@@ -762,6 +1079,7 @@ export class VisualBlockEditor {
           this.notify('This socket requires a boolean (diamond) condition block.');
           return;
         }
+        this.pushUndoSnapshot(allScripts);
         node.inputs![f.name] = makeBlock(op!);
         this.commit(allScripts);
       };
@@ -769,6 +1087,7 @@ export class VisualBlockEditor {
         this.renderReporterPill(
           plugged,
           () => {
+            this.pushUndoSnapshot(allScripts);
             delete node.inputs![f.name];
             this.commit(allScripts);
           },
@@ -784,6 +1103,7 @@ export class VisualBlockEditor {
     if (f.kind === 'color') {
       const sel = document.createElement('select');
       sel.className = 'rb-block-input';
+      sel.dataset.beFocus = `blk:${node.id}:f:${f.name}`;
       sel.title = f.label || f.name;
       BRICK_PALETTE.forEach((p, ci) => {
         const opt = document.createElement('option');
@@ -792,11 +1112,16 @@ export class VisualBlockEditor {
         if (Number(curVal) === ci) opt.selected = true;
         sel.appendChild(opt);
       });
-      sel.onchange = () => { node.fields[f.name] = Number(sel.value); this.commit(allScripts); };
+      sel.onchange = () => {
+        this.pushUndoSnapshot(allScripts);
+        node.fields[f.name] = Number(sel.value);
+        this.commit(allScripts);
+      };
       ctrl = sel;
     } else if (f.kind === 'select' && f.options) {
       const sel = document.createElement('select');
       sel.className = 'rb-block-input';
+      sel.dataset.beFocus = `blk:${node.id}:f:${f.name}`;
       sel.title = f.label || f.name;
       for (const optVal of f.options) {
         const opt = document.createElement('option');
@@ -805,11 +1130,16 @@ export class VisualBlockEditor {
         if (String(curVal) === optVal) opt.selected = true;
         sel.appendChild(opt);
       }
-      sel.onchange = () => { node.fields[f.name] = sel.value; this.commit(allScripts); };
+      sel.onchange = () => {
+        this.pushUndoSnapshot(allScripts);
+        node.fields[f.name] = sel.value;
+        this.commit(allScripts);
+      };
       ctrl = sel;
     } else if (f.kind === 'bool') {
       const sel = document.createElement('select');
       sel.className = 'rb-block-input';
+      sel.dataset.beFocus = `blk:${node.id}:f:${f.name}`;
       for (const bVal of ['true', 'false']) {
         const opt = document.createElement('option');
         opt.value = bVal;
@@ -817,11 +1147,16 @@ export class VisualBlockEditor {
         if (String(curVal) === bVal) opt.selected = true;
         sel.appendChild(opt);
       }
-      sel.onchange = () => { node.fields[f.name] = sel.value === 'true'; this.commit(allScripts); };
+      sel.onchange = () => {
+        this.pushUndoSnapshot(allScripts);
+        node.fields[f.name] = sel.value === 'true';
+        this.commit(allScripts);
+      };
       ctrl = sel;
     } else {
       const el = document.createElement('input');
       el.className = 'rb-block-input';
+      el.dataset.beFocus = `blk:${node.id}:f:${f.name}`;
       el.type = f.kind === 'number' ? 'number' : 'text';
       el.title = f.label || f.name;
       el.placeholder = f.label || f.name;
@@ -831,6 +1166,7 @@ export class VisualBlockEditor {
         el.setAttribute('list', 'rb-brick-tags-datalist');
       }
       el.onchange = () => {
+        this.pushUndoSnapshot(allScripts);
         node.fields[f.name] = f.kind === 'number' ? Number(el.value) : el.value;
         this.commit(allScripts);
       };
@@ -873,6 +1209,7 @@ export class VisualBlockEditor {
         this.notify('This socket requires a boolean (diamond) condition block.');
         return;
       }
+      this.pushUndoSnapshot(allScripts);
       this.armedSocket = null;
       this.clearArmedVisual();
       node.inputs![f.name] = makeBlock(op!);
@@ -881,6 +1218,7 @@ export class VisualBlockEditor {
 
     const pick = document.createElement('select');
     pick.className = 'rb-socket-pick';
+    pick.dataset.beFocus = `blk:${node.id}:pick:${f.name}`;
     pick.title = 'Plug Sensing / Operator / Variable block';
     pick.setAttribute('aria-label', `Plug expression block into ${f.label || f.name}`);
     const placeholder = document.createElement('option');
@@ -897,6 +1235,7 @@ export class VisualBlockEditor {
     }
     pick.onchange = () => {
       if (!pick.value) return;
+      this.pushUndoSnapshot(allScripts);
       node.inputs![f.name] = makeBlock(pick.value);
       this.commit(allScripts);
     };

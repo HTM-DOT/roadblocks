@@ -55,7 +55,9 @@ export class CustomSfxEditor {
   private peakFillEl: HTMLElement | null = null;
   private peakDbEl: HTMLElement | null = null;
   private clipBadgeEl: HTMLElement | null = null;
-  private undoSnapshot: CustomSfxAsset[] | null = null;
+  private static readonly MAX_UNDO = 30;
+  private undoStack: Array<{ assets: CustomSfxAsset[]; selectedId: string | null }> = [];
+  private play5Timers: ReturnType<typeof setTimeout>[] = [];
   private timeLabelEl: HTMLElement | null = null;
   private waveCanvas: HTMLCanvasElement | null = null;
   private pitchCanvas: HTMLCanvasElement | null = null;
@@ -91,6 +93,8 @@ export class CustomSfxEditor {
   }
 
   public setAssets(next: CustomSfxAsset[]): void {
+    this.clearPlay5Timers();
+    this.undoStack = [];
     if (!Array.isArray(next) || next.length === 0) {
       this.assets = [withPatch(WAVE_SFX_PRESETS[0].create())];
       this.selectedId = this.assets[0].id;
@@ -113,8 +117,53 @@ export class CustomSfxEditor {
 
   public dispose(): void {
     this.disposed = true;
+    this.clearPlay5Timers();
     cancelAnimationFrame(this.rafId);
     this.player.dispose();
+  }
+
+  private cloneAssets(list: CustomSfxAsset[]): CustomSfxAsset[] {
+    return JSON.parse(JSON.stringify(list.map(withPatch))) as CustomSfxAsset[];
+  }
+
+  private pushUndoSnapshot(assets: CustomSfxAsset[], selectedId: string | null): void {
+    this.undoStack.push({
+      assets: this.cloneAssets(assets),
+      selectedId,
+    });
+    if (this.undoStack.length > CustomSfxEditor.MAX_UNDO) {
+      this.undoStack.shift();
+    }
+    this.syncUndoButton();
+  }
+
+  private pushUndo(): void {
+    this.pushUndoSnapshot(this.assets, this.selectedId);
+  }
+
+  private syncUndoButton(): void {
+    const btn = this.host.querySelector<HTMLButtonElement>('#sfx-undo');
+    if (btn) btn.disabled = this.undoStack.length === 0;
+  }
+
+  private clearPlay5Timers(): void {
+    if (!this.play5Timers) return;
+    for (const id of this.play5Timers) clearTimeout(id);
+    this.play5Timers.length = 0;
+  }
+
+  public undo(): boolean {
+    if (!this.undoStack || this.undoStack.length === 0) return false;
+    this.clearPlay5Timers();
+    this.player.stop();
+    const snap = this.undoStack.pop()!;
+    this.assets = this.cloneAssets(snap.assets);
+    this.selectedId = snap.selectedId && this.assets.some((a) => a.id === snap.selectedId)
+      ? snap.selectedId
+      : this.assets[0].id;
+    this.emitChange();
+    this.render();
+    return true;
   }
 
   private current(): CustomSfxAsset {
@@ -208,9 +257,11 @@ export class CustomSfxEditor {
         this.clipBadgeEl.classList.toggle('hidden', !state.clipping);
       }
       if (this.timeLabelEl) {
+        const a = this.current();
+        const dur = a.patch?.duration ?? a.duration;
         this.timeLabelEl.textContent = state.playing
           ? `${state.elapsed.toFixed(2)}s / ${state.duration.toFixed(2)}s`
-          : `Ready · ${this.current().kind === 'midi' ? `${this.current().midiNotes?.length || 0} notes` : `${this.current().duration.toFixed(2)}s`}`;
+          : `Ready · ${a.kind === 'midi' ? `${a.midiNotes?.length || 0} notes` : `${dur.toFixed(2)}s`}`;
       }
 
       // Redraw playhead overlays while playing
@@ -254,7 +305,7 @@ export class CustomSfxEditor {
         <aside class="lg:col-span-3 border-r border-[#c8d0db] bg-[#eef2f7] p-3 space-y-3 flex flex-col">
           <div class="flex items-center justify-between gap-1">
             <span class="font-extrabold text-[#134a8a]">SFX Library (${this.assets.length}/32)</span>
-            <button id="sfx-undo" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[11px] font-bold" ${this.undoSnapshot ? '' : 'disabled'} title="Undo last SFX deletion">Undo</button>
+            <button id="sfx-undo" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[11px] font-bold" ${this.undoStack.length > 0 ? '' : 'disabled'} title="Undo (Ctrl+Z)">Undo</button>
           </div>
           <div class="grid grid-cols-2 gap-1.5">
             <button id="sfx-add-wave" type="button" class="rbx-btn-blue py-1.5 rounded font-bold text-[11px]">+ Wave SFX</button>
@@ -736,6 +787,8 @@ export class CustomSfxEditor {
         this.onToast('Max 32 custom SFX per Place.');
         return;
       }
+      this.clearPlay5Timers();
+      this.pushUndo();
       this.assets.push(asset);
       this.selectedId = asset.id;
       this.emitChange();
@@ -754,6 +807,8 @@ export class CustomSfxEditor {
     this.host.querySelector('#sfx-add-wave')?.addEventListener('click', () => {
       if (this.assets.length >= 32) { this.onToast('Max 32 custom SFX per Place.'); return; }
       const next = createSfxAsset(`SFX ${this.assets.length + 1}`, 'wave');
+      this.clearPlay5Timers();
+      this.pushUndo();
       this.assets.push(next);
       this.selectedId = next.id;
       this.emitChange();
@@ -780,18 +835,13 @@ export class CustomSfxEditor {
     });
 
     this.host.querySelector('#sfx-undo')?.addEventListener('click', () => {
-      if (!this.undoSnapshot) return;
-      this.assets = this.undoSnapshot.map(withPatch);
-      this.undoSnapshot = null;
-      if (!this.assets.some((a) => a.id === this.selectedId)) this.selectedId = this.assets[0].id;
-      this.emitChange();
-      this.render();
-      this.onToast('Restored previous SFX library.');
+      if (this.undo()) this.onToast('Undid last SFX change.');
     });
 
     // Library select / quick-play / delete
     this.host.querySelectorAll<HTMLElement>('[data-sfx-select]').forEach((el) => {
       const selectAsset = () => {
+        this.clearPlay5Timers();
         this.selectedId = el.dataset.sfxSelect!;
         this.render();
       };
@@ -822,7 +872,8 @@ export class CustomSfxEditor {
         if (!target) return;
         const ok = await rbConfirm('Delete Custom SFX', `Delete audio asset "${target.name}"?`, 'Delete', true);
         if (!ok) return;
-        this.undoSnapshot = this.getAssets();
+        this.clearPlay5Timers();
+        this.pushUndo();
         this.assets = this.assets.filter((a) => a.id !== delId);
         if (!this.assets.some((a) => a.id === this.selectedId)) this.selectedId = this.assets[0].id;
         this.emitChange();
@@ -842,6 +893,8 @@ export class CustomSfxEditor {
           this.onToast('Max 32 custom SFX per Place.');
           return;
         }
+        this.clearPlay5Timers();
+        this.pushUndo();
         this.assets.push(created);
         this.selectedId = created.id;
         this.emitChange();
@@ -864,6 +917,8 @@ export class CustomSfxEditor {
           this.onToast('Max 32 custom SFX per Place.');
           return;
         }
+        this.clearPlay5Timers();
+        this.pushUndo();
         this.assets.push(created);
         this.selectedId = created.id;
         this.emitChange();
@@ -873,7 +928,13 @@ export class CustomSfxEditor {
     });
 
     // Top bar controls
-    this.host.querySelector<HTMLInputElement>('#sfx-name')?.addEventListener('input', (e) => {
+    const nameInput = this.host.querySelector<HTMLInputElement>('#sfx-name');
+    let nameUndoPushed = false;
+    nameInput?.addEventListener('input', (e) => {
+      if (!nameUndoPushed) {
+        this.pushUndo();
+        nameUndoPushed = true;
+      }
       asset.name = (e.target as HTMLInputElement).value.slice(0, 32) || 'SFX';
       this.host.querySelectorAll<HTMLElement>('[data-sfx-item-name]').forEach((el) => {
         if (el.dataset.sfxItemName === asset.id) el.textContent = asset.name;
@@ -882,10 +943,13 @@ export class CustomSfxEditor {
       if (snippetEl) snippetEl.textContent = asset.name;
       this.emitChange();
     });
+    nameInput?.addEventListener('blur', () => { nameUndoPushed = false; });
     this.host.querySelectorAll<HTMLButtonElement>('[data-sfx-kind]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const k = btn.dataset.sfxKind as 'wave' | 'midi';
         if (asset.kind === k) return;
+        this.clearPlay5Timers();
+        this.pushUndo();
         asset.kind = k;
         if (k === 'midi' && (!asset.midiNotes || asset.midiNotes.length === 0)) {
           asset.midiNotes = makeBuiltInMidiNotes('fanfare');
@@ -900,11 +964,15 @@ export class CustomSfxEditor {
       this.liveAudition = (e.target as HTMLInputElement).checked;
     });
     this.host.querySelector('#sfx-play')?.addEventListener('click', () => this.player.playAsset(asset));
-    this.host.querySelector('#sfx-stop')?.addEventListener('click', () => this.player.stop());
+    this.host.querySelector('#sfx-stop')?.addEventListener('click', () => {
+      this.clearPlay5Timers();
+      this.player.stop();
+    });
 
     // Waveform shape presets & brushes
     this.host.querySelectorAll<HTMLButtonElement>('[data-wshape]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        this.pushUndo();
         this.setWave(makeWavePreset(btn.dataset.wshape as Parameters<typeof makeWavePreset>[0]));
         this.drawWaveCanvas();
         this.emitChange();
@@ -912,18 +980,21 @@ export class CustomSfxEditor {
       });
     });
     this.host.querySelector('#sfx-w-smooth')?.addEventListener('click', () => {
+      this.pushUndo();
       this.setWave(smoothWave(this.getWave()));
       this.drawWaveCanvas();
       this.emitChange();
       if (this.liveAudition) this.auditionWave(asset, 0.22);
     });
     this.host.querySelector('#sfx-w-norm')?.addEventListener('click', () => {
+      this.pushUndo();
       this.setWave(normalizeWave(this.getWave()));
       this.drawWaveCanvas();
       this.emitChange();
       if (this.liveAudition) this.auditionWave(asset, 0.22);
     });
     this.host.querySelector('#sfx-w-mirror')?.addEventListener('click', () => {
+      this.pushUndo();
       this.setWave(mirrorWave(this.getWave()));
       this.drawWaveCanvas();
       this.emitChange();
@@ -956,7 +1027,7 @@ export class CustomSfxEditor {
     }, () => {
       this.emitChange();
       if (this.liveAudition) this.auditionWave(asset, 0.24);
-    });
+    }, () => this.pushUndo());
 
     if (asset.kind === 'wave') {
       this.wireDrawableCanvas(this.pitchCanvas, this.getPitch(), -24, 24, () => {
@@ -964,16 +1035,17 @@ export class CustomSfxEditor {
       }, () => {
         this.emitChange();
         if (this.liveAudition) this.player.playAsset(asset);
-      });
+      }, () => this.pushUndo());
       this.wireDrawableCanvas(this.ampCanvas, this.getAmp(), 0, 1, () => {
         this.drawAmpCurve(-1);
       }, () => {
         this.emitChange();
         if (this.liveAudition) this.player.playAsset(asset);
-      });
+      }, () => this.pushUndo());
 
       this.host.querySelectorAll<HTMLButtonElement>('[data-pcurve]').forEach((btn) => {
         btn.addEventListener('click', () => {
+          this.pushUndo();
           this.setPitch(makeDefaultPitchCurve(btn.dataset.pcurve as Parameters<typeof makeDefaultPitchCurve>[0]));
           this.drawPitchCurve(-1);
           this.emitChange();
@@ -982,6 +1054,7 @@ export class CustomSfxEditor {
       });
       this.host.querySelectorAll<HTMLButtonElement>('[data-acurve]').forEach((btn) => {
         btn.addEventListener('click', () => {
+          this.pushUndo();
           this.setAmp(makeDefaultAmpCurve(btn.dataset.acurve as Parameters<typeof makeDefaultAmpCurve>[0]));
           this.drawAmpCurve(-1);
           this.emitChange();
@@ -991,10 +1064,38 @@ export class CustomSfxEditor {
 
       const panelHost = this.host.querySelector<HTMLElement>('#sfx-layer-panel');
       if (panelHost && asset.patch) {
+        let panelBaseline = this.cloneAssets(this.assets);
+        let panelBaselineJson = JSON.stringify(panelBaseline);
+        let panelLiveDirty = false;
         const onEdit = (kind: LayerPanelEdit) => {
-          this.emitChange();
-          if (kind === 'structure') { this.render(); return; }
+          if (kind === 'live') {
+            if (!panelLiveDirty) {
+              this.pushUndoSnapshot(panelBaseline, this.selectedId);
+              panelLiveDirty = true;
+            }
+            this.emitChange();
+            return;
+          }
+          if (kind === 'structure') {
+            const currentJson = JSON.stringify(this.cloneAssets(this.assets));
+            if (currentJson !== panelBaselineJson) {
+              this.pushUndoSnapshot(panelBaseline, this.selectedId);
+            }
+            this.emitChange();
+            this.render();
+            return;
+          }
           if (kind === 'commit') {
+            if (!panelLiveDirty) {
+              const currentJson = JSON.stringify(this.cloneAssets(this.assets));
+              if (currentJson !== panelBaselineJson) {
+                this.pushUndoSnapshot(panelBaseline, this.selectedId);
+              }
+            }
+            panelLiveDirty = false;
+            panelBaseline = this.cloneAssets(this.assets);
+            panelBaselineJson = JSON.stringify(panelBaseline);
+            this.emitChange();
             if (this.liveAudition) this.player.playAsset(asset);
             renderLayerPanel(panelHost, asset.patch!, this.layerState, onEdit); // refresh layer summaries
             this.wirePlay5(panelHost, asset);
@@ -1007,6 +1108,7 @@ export class CustomSfxEditor {
       // MIDI controls
       this.host.querySelectorAll<HTMLInputElement>('[data-midi-track]').forEach((cb) => {
         cb.addEventListener('change', () => {
+          this.pushUndo();
           const tr = Number(cb.dataset.midiTrack);
           const muted = new Set(asset.midiMutedTracks || []);
           if (cb.checked) muted.delete(tr);
@@ -1018,6 +1120,7 @@ export class CustomSfxEditor {
         });
       });
       this.host.querySelector<HTMLSelectElement>('#sfx-m-timbre')?.addEventListener('change', (e) => {
+        this.pushUndo();
         asset.midiTimbre = (e.target as HTMLSelectElement).value as CustomSfxAsset['midiTimbre'];
         this.emitChange();
         if (this.liveAudition) this.player.playAsset(asset);
@@ -1025,13 +1128,19 @@ export class CustomSfxEditor {
       const bindMidiSlider = (id: string, lblId: string, apply: (v: number) => string) => {
         const el = this.host.querySelector<HTMLInputElement>(id);
         const lbl = this.host.querySelector<HTMLElement>(lblId);
+        let sliderUndoPushed = false;
         el?.addEventListener('input', () => {
+          if (!sliderUndoPushed) {
+            this.pushUndo();
+            sliderUndoPushed = true;
+          }
           const text = apply(Number(el.value));
           if (lbl) lbl.textContent = text;
           this.drawMidiPianoRoll(-1);
           this.emitChange();
         });
         el?.addEventListener('change', () => {
+          sliderUndoPushed = false;
           if (this.liveAudition) this.player.playAsset(asset);
         });
       };
@@ -1056,7 +1165,15 @@ export class CustomSfxEditor {
 
   private wirePlay5(panelHost: HTMLElement, asset: CustomSfxAsset): void {
     panelHost.querySelector('#sfx-play5')?.addEventListener('click', () => {
-      for (let i = 0; i < 5; i++) setTimeout(() => { if (!this.disposed) this.player.playAsset(asset, false); }, i * 450);
+      this.clearPlay5Timers();
+      for (let i = 0; i < 5; i++) {
+        const timer = setTimeout(() => {
+          const idx = this.play5Timers.indexOf(timer);
+          if (idx >= 0) this.play5Timers.splice(idx, 1);
+          if (!this.disposed) this.player.playAsset(asset, false);
+        }, i * 450);
+        this.play5Timers.push(timer);
+      }
     });
   }
 
@@ -1066,7 +1183,8 @@ export class CustomSfxEditor {
     minVal: number,
     maxVal: number,
     onStroke: () => void,
-    onEnd: () => void
+    onEnd: () => void,
+    onStart?: () => void
   ): void {
     if (!canvas) return;
     let drawing = false;
@@ -1097,6 +1215,7 @@ export class CustomSfxEditor {
     canvas.addEventListener('pointerdown', (e) => {
       drawing = true;
       lastIdx = -1;
+      onStart?.();
       canvas.setPointerCapture(e.pointerId);
       applyPointer(e.clientX, e.clientY);
     });

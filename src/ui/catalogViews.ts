@@ -698,7 +698,7 @@ export function mountCatalogItemDetailView(
       <section class="rbx-panel p-5 grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div class="lg:col-span-5 flex flex-col items-center gap-3">
           <div id="cid-vp-wrap" class="w-full aspect-square max-w-[360px] rounded border border-[#aeb7c4] overflow-hidden bg-[#7eb8ee] relative">
-            <canvas id="cid-3d-canvas" class="block w-full h-full cursor-grab active:cursor-grabbing"></canvas>
+            <canvas id="cid-3d-canvas" tabindex="0" aria-label="3D item preview. Use Left and Right arrow keys to rotate." class="block w-full h-full cursor-grab active:cursor-grabbing"></canvas>
             <img id="cid-2d-fallback" src="${AVATAR_PLACEHOLDER_SVG}" alt="${esc(item.name)}" class="hidden w-full h-full object-cover" />
             <div id="cid-vp-top-controls" class="absolute top-2 right-2 flex items-center gap-1">
               <button id="cid-vp-spin" type="button" aria-pressed="true" class="rbx-btn-blue px-2 py-0.5 rounded text-[11px]">Spin: On</button>
@@ -879,6 +879,13 @@ export function mountCatalogItemDetailView(
       ['cid-fallback', { cfg, mode, customPixels: px, priority: 'high' }],
     ]));
   };
+  const spinBtn = container.querySelector<HTMLButtonElement>('#cid-vp-spin');
+  const syncSpinBtn = (on: boolean) => {
+    if (!spinBtn) return;
+    spinBtn.textContent = on ? 'Spin: On' : 'Spin: Off';
+    spinBtn.setAttribute('aria-pressed', String(on));
+    spinBtn.className = `${on ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-2 py-0.5 rounded text-[11px]`;
+  };
   try {
     vp = new AvatarViewport(canvas, initPv.cfg, initPv.px);
   } catch {
@@ -890,6 +897,10 @@ export function mountCatalogItemDetailView(
       fallbackImg.classList.remove('hidden');
       updateFallbackPortrait(initPv.cfg, initPv.px);
     }
+  }
+  if (vp) {
+    vp.setOnAutoSpinChange(syncSpinBtn);
+    syncSpinBtn(vp.isAutoSpin());
   }
   const moreSpecs = new Map<string, AvatarHydrationSpec>();
   for (const m of moreItems) {
@@ -931,23 +942,16 @@ export function mountCatalogItemDetailView(
     if (vp) vp.setAvatar(next.cfg, next.px);
     else updateFallbackPortrait(next.cfg, next.px);
   });
-  const spinBtn = container.querySelector<HTMLButtonElement>('#cid-vp-spin');
   spinBtn?.addEventListener('click', () => {
     if (!vp) return;
     const next = !vp.isAutoSpin();
     vp.setAutoSpin(next);
-    spinBtn.textContent = next ? 'Spin: On' : 'Spin: Off';
-    spinBtn.setAttribute('aria-pressed', String(next));
-    spinBtn.className = `${next ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-2 py-0.5 rounded text-[11px]`;
+    syncSpinBtn(vp.isAutoSpin());
   });
   container.querySelector('#cid-vp-reset')?.addEventListener('click', () => {
     if (!vp) return;
     vp.resetView();
-    if (spinBtn) {
-      spinBtn.textContent = 'Spin: On';
-      spinBtn.setAttribute('aria-pressed', 'true');
-      spinBtn.className = 'rbx-btn-blue px-2 py-0.5 rounded text-[11px]';
-    }
+    syncSpinBtn(vp.isAutoSpin());
   });
   container.querySelectorAll<HTMLButtonElement>('[data-cid-pose]').forEach((b) => {
     b.addEventListener('click', () => {
@@ -1202,7 +1206,7 @@ export function mountCatalogItemDetailView(
           <div class="flex items-start gap-2 min-w-0">
             <img ${cached ? '' : `data-avatar-key="${cKey}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-7 h-7 rounded-xs border border-[#b6bec9] bg-[#9ec5eb] shrink-0" />
             <div class="min-w-0">
-              <strong class="text-[#196ec7]">${esc(c.author)}</strong>
+              <button type="button" data-open-user="${esc(c.author)}" class="font-extrabold text-[#196ec7] hover:underline cursor-pointer">${esc(c.author)}</button>
               <p class="text-[#243040] break-words">${esc(c.text)}</p>
             </div>
           </div>
@@ -1210,6 +1214,9 @@ export function mountCatalogItemDetailView(
         </div>
       `;
       }).join('');
+      listEl.querySelectorAll<HTMLButtonElement>('[data-open-user]').forEach((btn) => {
+        btn.addEventListener('click', () => cb.onOpenUser(btn.dataset.openUser!));
+      });
       listEl.querySelectorAll<HTMLButtonElement>('[data-del-item-comment]').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const cid = btn.dataset.delItemComment!;

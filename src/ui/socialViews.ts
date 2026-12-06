@@ -74,8 +74,16 @@ export async function renderPeopleDirectoryView(
   const load = async () => {
     const mySeq = ++innerSeq;
     let users: UserPublicSummary[];
+    let blockedUsers: UserPublicSummary[] = [];
     try {
-      users = await platformApi.fetchUsers(query);
+      const [fetchedUsers, blockedRes] = await Promise.all([
+        platformApi.fetchUsers(query),
+        platformApi.currentUser
+          ? platformApi.fetchBlockedUsers().catch(() => ({ blockedUsers: [] as UserPublicSummary[], blockedUserIds: [] as string[] }))
+          : Promise.resolve({ blockedUsers: [] as UserPublicSummary[], blockedUserIds: [] as string[] }),
+      ]);
+      users = fetchedUsers;
+      blockedUsers = blockedRes.blockedUsers || [];
     } catch (err) {
       if (isStale?.() || mySeq !== innerSeq) return;
       container.innerHTML = `
@@ -174,6 +182,26 @@ export async function renderPeopleDirectoryView(
                 ${users.map((u) => renderPersonCard(u, selfId, friendIds.has(u.id), peopleSpecs, `ppl-card-${pplAvatarSeq++}`)).join('')}
               </div>`}
         </section>
+
+        ${blockedUsers.length > 0 ? `
+          <section class="rbx-panel overflow-hidden" id="ppl-blocked-section">
+            <div class="rbx-panel-header px-4 py-2 text-sm">Blocked Users (${blockedUsers.length})</div>
+            <div class="p-3.5 space-y-2">
+              ${blockedUsers.map((bu) => `
+                <div class="rbx-subpanel p-2.5 flex items-center justify-between gap-3">
+                  <button type="button" class="flex items-center gap-2.5 min-w-0 text-left cursor-pointer group" data-open-user="${esc(bu.username)}">
+                    ${avatarImgTag(bu.avatar, bu.customTShirtPixels, 'w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover')}
+                    <div class="min-w-0">
+                      <div class="text-xs font-extrabold text-[#196ec7] group-hover:underline truncate">${esc(bu.username)}</div>
+                      <span class="rb-badge rb-badge-slate">Blocked</span>
+                    </div>
+                  </button>
+                  <button data-unblock-user="${esc(bu.username)}" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs shrink-0">Unblock</button>
+                </div>
+              `).join('')}
+            </div>
+          </section>
+        ` : ''}
       </div>
     `;
 
@@ -268,6 +296,30 @@ export async function renderPeopleDirectoryView(
           load();
         } catch (err) {
           cb.onToast((err as Error).message || 'Failed to cancel friend request.');
+        }
+      });
+    });
+    container.querySelectorAll<HTMLButtonElement>('[data-unblock-user]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        if (b.disabled) return;
+        const uname = b.dataset.unblockUser!;
+        if (!(await rbConfirm('Unblock User', `Unblock ${uname}? They will be able to message and send friend requests to you again.`, 'Unblock'))) return;
+        const origLabel = b.textContent || 'Unblock';
+        b.disabled = true;
+        b.setAttribute('aria-busy', 'true');
+        b.textContent = 'Unblocking...';
+        try {
+          await platformApi.unblockUser(uname);
+          if (isStale?.() || mySeq !== innerSeq) return;
+          cb.onToast(`Unblocked ${uname}.`);
+          load();
+        } catch (err) {
+          if (b.isConnected) {
+            b.disabled = false;
+            b.removeAttribute('aria-busy');
+            b.textContent = origLabel;
+          }
+          cb.onToast((err as Error).message || 'Failed to unblock user.');
         }
       });
     });
@@ -413,6 +465,19 @@ export async function renderUserProfileView(
   const isOutgoing = !isOfflineSelf && platformApi.friendsData.outgoing.some(
     (o) => o.user.username.toLowerCase() === user!.username.toLowerCase()
   );
+  let isBlocked = false;
+  if (!isOfflineSelf && !isSelf && !user.isOfficial && platformApi.isOnline() && platformApi.currentUser) {
+    try {
+      const blockedRes = await platformApi.fetchBlockedUsers();
+      if (isStale?.()) return;
+      const targetId = user.id;
+      const targetLower = user.username.toLowerCase();
+      isBlocked = blockedRes.blockedUserIds.includes(targetId)
+        || blockedRes.blockedUsers.some((b) => b.id === targetId || b.username.toLowerCase() === targetLower);
+    } catch {
+      isBlocked = false;
+    }
+  }
   const profileSpecs = new Map<string, AvatarHydrationSpec>();
   const cachedFullPortrait = getCachedAvatarPortrait(user.avatar, 'full', user.customTShirtPixels);
   if (!cachedFullPortrait) {
@@ -486,15 +551,19 @@ export async function renderUserProfileView(
               </div>
               <div class="flex flex-wrap items-center gap-2">
                 ${statusHtml}
-                ${!user.isOfficial && !isSelf && !isFriend && platformApi.isOnline()
+                ${!user.isOfficial && !isSelf && !isFriend && !isBlocked && platformApi.isOnline()
                   ? (isOutgoing
                       ? `<button id="up-cancel-fr" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs text-[#b91c1c]">Cancel Request</button>`
                       : `<button id="up-add-fr" type="button" class="rbx-btn-blue px-3.5 py-1 rounded text-xs">+ Add Friend</button>`)
                   : ''}
                 ${isFriend ? `<span class="text-xs font-bold text-rb-success px-2 inline-flex items-center gap-1">Friends ${uiIcon('check', 'w-3.5 h-3.5')}</span><button id="up-unfriend" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs text-[#b91c1c]">Unfriend</button>` : ''}
-                ${!user.isOfficial && !isSelf && platformApi.isOnline() ? `<button id="up-msg-user" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs inline-flex items-center gap-1">${uiIcon('mail')} Message</button>` : ''}
-                ${!user.isOfficial && !isSelf && platformApi.isOnline() ? `<button id="up-trade-user" type="button" class="rbx-btn-play px-3 py-1 rounded text-xs">Trade</button>` : ''}
-                ${!user.isOfficial && !isSelf && platformApi.isOnline() && platformApi.currentUser ? `<button id="up-block-user" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs text-[#b91c1c]">Block</button>` : ''}
+                ${!user.isOfficial && !isSelf && !isBlocked && platformApi.isOnline() ? `<button id="up-msg-user" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs inline-flex items-center gap-1">${uiIcon('mail')} Message</button>` : ''}
+                ${!user.isOfficial && !isSelf && !isBlocked && platformApi.isOnline() ? `<button id="up-trade-user" type="button" class="rbx-btn-play px-3 py-1 rounded text-xs">Trade</button>` : ''}
+                ${!user.isOfficial && !isSelf && platformApi.isOnline() && platformApi.currentUser
+                  ? (isBlocked
+                      ? `<span class="rb-badge rb-badge-slate">Blocked</span><button id="up-unblock-user" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs">Unblock</button>`
+                      : `<button id="up-block-user" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs text-[#b91c1c]">Block</button>`)
+                  : ''}
               </div>
             </div>
 
@@ -614,12 +683,12 @@ export async function renderUserProfileView(
                       ? `<button type="button" data-open-place="${esc(b.placeId)}" title="${esc(b.desc)}" class="rbx-subpanel p-2 text-center cursor-pointer hover:border-[#196ec7] w-full group">
                            <img src="${generateBadgeIcon(b, true)}" alt="${esc(b.name)}" class="w-11 h-11 mx-auto" />
                            <div class="text-rb-sm font-bold text-[#143d70] group-hover:underline truncate mt-1">${esc(b.name)}</div>
-                           <div class="text-[10px] text-[#556375] truncate mt-0.5">${esc(b.desc)}</div>
+                           <div class="text-[11px] text-[#556375] truncate mt-0.5">${esc(b.desc)}</div>
                          </button>`
                       : `<div title="${esc(b.desc)}" class="rbx-subpanel p-2 text-center">
                            <img src="${generateBadgeIcon(b, true)}" alt="${esc(b.name)}" class="w-11 h-11 mx-auto" />
                            <div class="text-rb-sm font-bold text-[#16202c] truncate mt-1">${esc(b.name)}</div>
-                           <div class="text-[10px] text-[#556375] truncate mt-0.5">${esc(b.desc)}</div>
+                           <div class="text-[11px] text-[#556375] truncate mt-0.5">${esc(b.desc)}</div>
                          </div>`
                   )).join('')
               }
@@ -741,21 +810,50 @@ export async function renderUserProfileView(
       cb.onToast((err as Error).message || 'Failed to cancel friend request.');
     }
   });
-  container.querySelector('#up-block-user')?.addEventListener('click', async () => {
+  const blockBtn = container.querySelector<HTMLButtonElement>('#up-block-user');
+  blockBtn?.addEventListener('click', async () => {
+    if (blockBtn.disabled) return;
     if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
     if (!(await rbConfirm('Block User', `Block ${user!.username}? They will no longer be able to message or send requests to you.`, 'Block', true))) return;
-    const apiExt = platformApi as unknown as { blockUser?: (username: string) => Promise<void> };
+    const origLabel = blockBtn.textContent || 'Block';
+    blockBtn.disabled = true;
+    blockBtn.setAttribute('aria-busy', 'true');
+    blockBtn.textContent = 'Blocking...';
     try {
-      if (typeof apiExt.blockUser === 'function') {
-        await apiExt.blockUser(user!.username);
-        if (isStale?.()) return;
-        cb.onToast(`Blocked ${user!.username}.`);
-        renderUserProfileView(container, username, cb, isStale);
-      } else {
-        cb.onToast('Blocking is not available on this server right now.');
-      }
+      await platformApi.blockUser(user!.username);
+      if (isStale?.()) return;
+      cb.onToast(`Blocked ${user!.username}.`);
+      renderUserProfileView(container, username, cb, isStale);
     } catch (err) {
+      if (blockBtn.isConnected) {
+        blockBtn.disabled = false;
+        blockBtn.removeAttribute('aria-busy');
+        blockBtn.textContent = origLabel;
+      }
       cb.onToast((err as Error).message || 'Failed to block user.');
+    }
+  });
+  const unblockBtn = container.querySelector<HTMLButtonElement>('#up-unblock-user');
+  unblockBtn?.addEventListener('click', async () => {
+    if (unblockBtn.disabled) return;
+    if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
+    if (!(await rbConfirm('Unblock User', `Unblock ${user!.username}? They will be able to message and send friend requests to you again.`, 'Unblock'))) return;
+    const origLabel = unblockBtn.textContent || 'Unblock';
+    unblockBtn.disabled = true;
+    unblockBtn.setAttribute('aria-busy', 'true');
+    unblockBtn.textContent = 'Unblocking...';
+    try {
+      await platformApi.unblockUser(user!.username);
+      if (isStale?.()) return;
+      cb.onToast(`Unblocked ${user!.username}.`);
+      renderUserProfileView(container, username, cb, isStale);
+    } catch (err) {
+      if (unblockBtn.isConnected) {
+        unblockBtn.disabled = false;
+        unblockBtn.removeAttribute('aria-busy');
+        unblockBtn.textContent = origLabel;
+      }
+      cb.onToast((err as Error).message || 'Failed to unblock user.');
     }
   });
   container.querySelector('#up-pass-form')?.addEventListener('submit', async (e) => {

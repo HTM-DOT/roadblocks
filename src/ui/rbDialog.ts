@@ -93,6 +93,9 @@ export function trapModalFocus(dialogEl: HTMLElement, opts: TrapModalFocusOption
       return;
     }
     if (opts.blockBackgroundKeys) {
+      if (e.ctrlKey || e.metaKey || e.altKey || /^F(?:[1-9]|1[0-2])$/.test(e.key)) {
+        return;
+      }
       if ((e.key === 'Enter' || e.key === ' ') && dialogEl.contains(e.target as Node)) {
         e.stopPropagation();
         return;

@@ -513,7 +513,7 @@ export async function openTradeComposerModal(
     if (list.length === 0) {
       return `<div class="text-xs text-rb-text-3 italic py-4 text-center">No unlisted Limited items available.</div>`;
     }
-    return `<div class="grid grid-cols-2 gap-2 max-h-56 overflow-y-auto">
+    return `<div class="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto">
       ${list.map((inst) => {
         const def = getOfficialItemDef(inst.itemKey);
         const name = def?.name || inst.itemKey;
@@ -577,6 +577,8 @@ export async function openTradeComposerModal(
             <div id="trc-req-net" class="text-[11px] text-[#15803d] min-h-[16px] tabular-nums"></div>
           </div>
         </div>
+
+        <p id="trc-bux-hint" class="text-[11px] text-[#556375]">Only one side of a trade can include R$; entering R$ on one side resets the other side to 0.</p>
 
         <div class="flex items-center justify-end gap-2 pt-2 border-t border-[#cfd6e0]">
           <button id="trc-cancel" type="button" class="rbx-btn-grey px-4 py-2 rounded text-xs">Cancel</button>
