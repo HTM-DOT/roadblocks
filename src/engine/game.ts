@@ -2393,7 +2393,8 @@ export class BloxGameEngine {
       z01,
       lightAnchorX,
       lightAnchorY,
-      lightAnchorZ
+      lightAnchorZ,
+      this.renderer ? this.lightViewProjMat : undefined
     );
 
     // Smoothly interpolate dynamic sky/fog/lighting atmosphere toward active preset

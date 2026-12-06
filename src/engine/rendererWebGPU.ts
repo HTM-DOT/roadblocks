@@ -24,6 +24,7 @@ import {
 } from './liveDecals';
 import {
   RenderBatches,
+  INSTANCE_FLOATS,
   INSTANCE_BYTES,
   MAX_BRICK_INST,
   MAX_TRANSP_INST,
@@ -79,6 +80,14 @@ type GPURenderPassEncoderExt = GPURenderPassEncoder & {
   drawIndexed(indexCount: number, instanceCount?: number, firstIndex?: number, baseVertex?: number, firstInstance?: number): void;
 };
 
+type GPUCommandEncoderExt = GPUCommandEncoder & {
+  copyTextureToTexture?(
+    source: { texture: GPUTexture },
+    destination: { texture: GPUTexture },
+    copySize: { width: number; height: number }
+  ): void;
+};
+
 const WGSL_COMMON = /* wgsl */ `
 struct FrameUniforms {
   viewProj: mat4x4<f32>,
@@ -123,7 +132,7 @@ struct VSIn {
 fn vs_shadow(in: VSIn) -> @builtin(position) vec4<f32> {
   let inst = instances[in.instIdx];
   let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
-  let wp = model * vec4<f32>(in.pos, 1.0) + vec4<f32>(frame.lightMeta.z, 0.0, frame.lightMeta.w, 0.0);
+  let wp = model * vec4<f32>(in.pos, 1.0) + vec4<f32>(frame.pointLightInfo.z, 0.0, frame.pointLightInfo.w, 0.0);
   return frame.lightViewProj * wp;
 }
 
@@ -131,7 +140,7 @@ fn vs_shadow(in: VSIn) -> @builtin(position) vec4<f32> {
 fn vs_shadow_far(in: VSIn) -> @builtin(position) vec4<f32> {
   let inst = instances[in.instIdx];
   let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
-  let wp = model * vec4<f32>(in.pos, 1.0) + vec4<f32>(frame.lightMeta.z, 0.0, frame.lightMeta.w, 0.0);
+  let wp = model * vec4<f32>(in.pos, 1.0) + vec4<f32>(frame.pointLightInfo.z, 0.0, frame.pointLightInfo.w, 0.0);
   return frame.lightViewProjFar * wp;
 }
 `;
@@ -169,17 +178,17 @@ struct VSOut {
   @location(3) localNorm: vec3<f32>,
   @location(4) color: vec4<f32>,
   @location(5) params: vec4<f32>,
-  @location(6) lightPos: vec4<f32>,
+  @location(6) lightPos: vec3<f32>,
   @location(7) tanX: vec3<f32>,
   @location(8) tanZ: vec3<f32>,
-  @location(9) lightPosFar: vec4<f32>,
+  @location(9) lightPosFar: vec3<f32>,
 };
 
 @vertex
 fn vs_main(in: VSIn) -> VSOut {
   let inst = instances[in.instIdx];
   let model = mat4x4<f32>(inst.m0, inst.m1, inst.m2, inst.m3);
-  let wp = model * vec4<f32>(in.pos, 1.0) + vec4<f32>(frame.lightMeta.z, 0.0, frame.lightMeta.w, 0.0);
+  let wp = model * vec4<f32>(in.pos, 1.0) + vec4<f32>(frame.pointLightInfo.z, 0.0, frame.pointLightInfo.w, 0.0);
 
   // Inverse-transpose normal transform for accurate non-uniform brick & wedge slope normals!
   let sxLen = max(length(inst.m0.xyz), 0.0001);
@@ -198,9 +207,11 @@ fn vs_main(in: VSIn) -> VSOut {
   out.localNorm = in.norm;
   out.color = inst.color;
   out.params = inst.params;
-  // Normal offset bias avoids shadow acne on plastic studs/faces
-  out.lightPos = frame.lightViewProj * vec4<f32>(wp.xyz + wn * 0.14, 1.0);
-  out.lightPosFar = frame.lightViewProjFar * vec4<f32>(wp.xyz + wn * 0.28, 1.0);
+  // Normal offset bias avoids shadow acne on plastic studs/faces; orthographic cascades have w == 1
+  let lp0 = (frame.lightViewProj * vec4<f32>(wp.xyz + wn * 0.14, 1.0)).xyz;
+  out.lightPos = vec3<f32>(lp0.x * 0.5 + 0.5, 0.5 - lp0.y * 0.5, lp0.z);
+  let lp1 = (frame.lightViewProjFar * vec4<f32>(wp.xyz + wn * 0.28, 1.0)).xyz;
+  out.lightPosFar = vec3<f32>(lp1.x * 0.5 + 0.5, 0.5 - lp1.y * 0.5, lp1.z);
   out.tanX = rx;
   out.tanZ = rz;
   return out;
@@ -1152,18 +1163,18 @@ fn sampleShadowTile(uv: vec2<f32>, pz: f32, tileMin: vec2<f32>, tileScale: vec2<
   return mix(pcfVis, 1.0, fade);
 }
 
-fn sampleShadowCSM(lpNear: vec4<f32>, lpFar: vec4<f32>, texel: f32, dist: f32) -> f32 {
+fn sampleShadowCSM(lpNear: vec3<f32>, lpFar: vec3<f32>, texel: f32, dist: f32) -> f32 {
   if (frame.pointLightInfo.y > 0.5) {
     let distFade = smoothstep(185.0, 215.0, dist);
     if (distFade >= 1.0) { return 1.0; }
-    let p0 = lpNear.xyz / lpNear.w;
-    let uv0 = vec2<f32>(p0.x * 0.5 + 0.5, 0.5 - p0.y * 0.5);
+    let p0 = lpNear;
+    let uv0 = p0.xy;
     let edge0 = min(min(uv0.x, 1.0 - uv0.x), min(uv0.y, 1.0 - uv0.y));
     if (edge0 > 0.02 && p0.z >= 0.0 && p0.z <= 1.0) {
       let s0 = sampleShadowTile(uv0, p0.z, vec2<f32>(0.0, 0.0), vec2<f32>(0.5, 0.5), texel, 0.0010, false);
       if (edge0 >= 0.08) { return mix(s0, 1.0, distFade); }
-      let p1 = lpFar.xyz / lpFar.w;
-      let uv1 = vec2<f32>(p1.x * 0.5 + 0.5, 0.5 - p1.y * 0.5);
+      let p1 = lpFar;
+      let uv1 = p1.xy;
       var s1 = 1.0;
       if (uv1.x >= 0.0 && uv1.x <= 1.0 && uv1.y >= 0.0 && uv1.y <= 1.0 && p1.z >= 0.0 && p1.z <= 1.0) {
         s1 = sampleShadowTile(uv1, p1.z, vec2<f32>(0.5, 0.0), vec2<f32>(0.5, 0.5), texel, 0.0022, true);
@@ -1171,8 +1182,8 @@ fn sampleShadowCSM(lpNear: vec4<f32>, lpFar: vec4<f32>, texel: f32, dist: f32) -
       let blend = smoothstep(0.02, 0.08, edge0);
       return mix(mix(s1, s0, blend), 1.0, distFade);
     }
-    let p1 = lpFar.xyz / lpFar.w;
-    let uv1 = vec2<f32>(p1.x * 0.5 + 0.5, 0.5 - p1.y * 0.5);
+    let p1 = lpFar;
+    let uv1 = p1.xy;
     if (uv1.x >= 0.0 && uv1.x <= 1.0 && uv1.y >= 0.0 && uv1.y <= 1.0 && p1.z >= 0.0 && p1.z <= 1.0) {
       let s1 = sampleShadowTile(uv1, p1.z, vec2<f32>(0.5, 0.0), vec2<f32>(0.5, 0.5), texel, 0.0022, true);
       return mix(s1, 1.0, distFade);
@@ -1180,86 +1191,80 @@ fn sampleShadowCSM(lpNear: vec4<f32>, lpFar: vec4<f32>, texel: f32, dist: f32) -
     return 1.0;
   }
   if (dist > 95.0) { return 1.0; }
-  let proj = lpNear.xyz / lpNear.w;
-  let uv = vec2<f32>(proj.x * 0.5 + 0.5, 0.5 - proj.y * 0.5);
-  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
+  let uv = lpNear.xy;
+  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || lpNear.z < 0.0 || lpNear.z > 1.0) {
     return 1.0;
   }
-  return sampleShadowTile(uv, proj.z, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), texel, 0.0012, true);
+  return sampleShadowTile(uv, lpNear.z, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), texel, 0.0012, true);
 }
 
-@fragment
-fn fs_main(in: VSOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4<f32> {
-  let matType = i32(in.params.x + 0.5);
-  let scale = in.params.yzw;
-  var baseCol = in.color.rgb;
-  var N = normalize(in.worldNorm);
-  if (!isFront) { N = -N; }
-  var specPower = 48.0;
-  var specStrength = 0.34;
-  var emissive = 0.0;
+struct MatSurface {
+  baseCol: vec3<f32>,
+  N: vec3<f32>,
+  specPower: f32,
+  specStrength: f32,
+  emissive: f32,
+};
 
-  // Compute local brick coordinates & derivative AA in uniform control flow (WGSL requirement!)
-  let lx = (in.localPos.x + 0.5) * scale.x;
-  let ly = (in.localPos.y + 0.5) * scale.y;
-  let lz = (in.localPos.z + 0.5) * scale.z;
-  let studFw = max(fwidth(lx), fwidth(lz));
-  let studAA = 1.0 - smoothstep(0.18, 0.56, studFw);
+fn evalWorldMaterial(
+  matType: i32,
+  inPos: vec3<f32>,
+  inNorm: vec3<f32>,
+  scale: vec3<f32>,
+  tanX: vec3<f32>,
+  tanZ: vec3<f32>,
+  lx: f32,
+  ly: f32,
+  lz: f32,
+  studAA: f32,
+  initCol: vec3<f32>,
+  initN: vec3<f32>
+) -> MatSurface {
+  var surf: MatSurface;
+  surf.baseCol = initCol;
+  surf.N = initN;
+  surf.specPower = 48.0;
+  surf.specStrength = 0.34;
+  surf.emissive = 0.0;
 
-  // Material 0: Classic Studded Plastic Brick (top studs, bottom inlets, subtle edge bevels!)
   if (matType == 0) {
-    if (in.localNorm.y > 0.9) {
-      // Repeating 1-stud circular raised stud grid
+    if (inNorm.y > 0.9) {
       let cell = fract(vec2<f32>(lx, lz)) - vec2<f32>(0.5, 0.5);
       let d = length(cell);
-      // Stud cap highlight + bevel rim + base AO ring
       let rim = smoothstep(0.24, 0.32, d) * (1.0 - smoothstep(0.32, 0.39, d)) * studAA;
       let cap = (1.0 - smoothstep(0.27, 0.31, d)) * studAA;
       let ao = 1.0 - 0.24 * smoothstep(0.31, 0.36, d) * (1.0 - smoothstep(0.38, 0.46, d)) * studAA;
-      baseCol *= ao;
-      baseCol += vec3<f32>(0.045) * cap;
-      // Perturb world normal radially on stud rim in rotated instance tangent basis!
+      surf.baseCol *= ao;
+      surf.baseCol += vec3<f32>(0.045) * cap;
       let dir2 = cell / max(d, 0.001);
-      let rimPerturb = in.tanX * dir2.x + in.tanZ * dir2.y;
-      N = normalize(N + rimPerturb * rim * 0.52);
-    } else if (in.localNorm.y < -0.9) {
-      // Bottom circular stud inlets
+      let rimPerturb = tanX * dir2.x + tanZ * dir2.y;
+      surf.N = normalize(surf.N + rimPerturb * rim * 0.52);
+    } else if (inNorm.y < -0.9) {
       let cell = fract(vec2<f32>(lx, lz)) - vec2<f32>(0.5, 0.5);
       let d = length(cell);
       let recess = smoothstep(0.24, 0.30, d) * (1.0 - smoothstep(0.30, 0.36, d)) * studAA;
-      baseCol *= (1.0 - 0.22 * recess);
+      surf.baseCol *= (1.0 - 0.22 * recess);
     }
-
-    // Subtle classic brick edge bevel highlight
     let edgeX = min(lx, scale.x - lx);
     let edgeY = min(ly, scale.y - ly);
     let edgeZ = min(lz, scale.z - lz);
     var minEdge = 1.0;
-    if (abs(in.localNorm.y) > 0.5) { minEdge = min(edgeX, edgeZ); }
-    else if (abs(in.localNorm.x) > 0.5) { minEdge = min(edgeY, edgeZ); }
+    if (abs(inNorm.y) > 0.5) { minEdge = min(edgeX, edgeZ); }
+    else if (abs(inNorm.x) > 0.5) { minEdge = min(edgeY, edgeZ); }
     else { minEdge = min(edgeX, edgeY); }
     let bevel = 1.0 - smoothstep(0.0, 0.11, minEdge);
-    baseCol = mix(baseCol, baseCol * 0.86 + vec3<f32>(0.06), bevel * 0.6);
+    surf.baseCol = mix(surf.baseCol, surf.baseCol * 0.86 + vec3<f32>(0.06), bevel * 0.6);
   } else if (matType == 2) {
-    // Neon / Translucent Emissive
-    emissive = 0.72;
-    specStrength = 0.55;
-  } else if (matType == 3) {
-    // R6 Head with Procedural Classic Smiley Face!
-    if (in.localPos.z >= 0.20) {
-      let face = evalClassicFace(in.localPos, in.params.y);
-      baseCol = mix(baseCol, face.rgb, face.a);
-      specStrength = 0.40 * (1.0 - face.a * 0.8);
-    }
+    surf.emissive = 0.72;
+    surf.specStrength = 0.55;
   } else if (matType == 4) {
-    // Metallic Truss Ladder cross-bracing pattern (parity with WebGL2)
     var u: f32;
     var v: f32;
-    if (abs(in.localNorm.y) > 0.5) {
+    if (abs(inNorm.y) > 0.5) {
       u = lx;
       v = lz;
     } else {
-      u = select(lx, lz, abs(in.localNorm.x) > 0.5);
+      u = select(lx, lz, abs(inNorm.x) > 0.5);
       v = ly;
     }
     let fU = fract(u * 0.5);
@@ -1267,12 +1272,11 @@ fn fs_main(in: VSOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4
     let border = min(min(fU, 1.0 - fU), min(fV, 1.0 - fV));
     let diag = min(abs(fU - fV), abs(fU + fV - 1.0));
     let bar = 1.0 - smoothstep(0.08, 0.13, min(border, diag * 0.85));
-    baseCol = mix(baseCol * 0.35, baseCol * 1.45 + vec3<f32>(0.18), bar);
-    specPower = 64.0;
-    specStrength = 0.48;
+    surf.baseCol = mix(surf.baseCol * 0.35, surf.baseCol * 1.45 + vec3<f32>(0.18), bar);
+    surf.specPower = 64.0;
+    surf.specStrength = 0.48;
   } else if (matType >= 7 && matType <= 10) {
-    // Classic surfaces on top/bottom faces: 7 Inlet, 8 Weld, 9 Glue, 10 Universal (keep in sync with WebGL2)
-    if (abs(in.localNorm.y) > 0.9) {
+    if (abs(inNorm.y) > 0.9) {
       let cell = fract(vec2<f32>(lx, lz)) - vec2<f32>(0.5);
       let d = length(cell);
       var shade = 0.0;
@@ -1291,29 +1295,200 @@ fn fs_main(in: VSOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4
         let rim = smoothstep(0.24, 0.32, d) * (1.0 - smoothstep(0.32, 0.39, d));
         shade = 0.30 * (1.0 - smoothstep(0.12, 0.17, d));
         let dir2 = cell / max(d, 0.001);
-        let rimPerturb = in.tanX * dir2.x + in.tanZ * dir2.y;
-        N = normalize(N + rimPerturb * rim * 0.52 * studAA);
+        let rimPerturb = tanX * dir2.x + tanZ * dir2.y;
+        surf.N = normalize(surf.N + rimPerturb * rim * 0.52 * studAA);
       }
-      baseCol *= 1.0 - shade * studAA;
+      surf.baseCol *= 1.0 - shade * studAA;
+    }
+  } else if (matType == 5) {
+    if (inNorm.y > 0.7) {
+      let p = inPos.xz * 2.0;
+      let d = length(p);
+      let ring = smoothstep(0.55, 0.62, d) * (1.0 - smoothstep(0.75, 0.82, d));
+      let ang = atan2(p.y, p.x);
+      let c4 = cos(ang * 4.0);
+      let c4_2 = c4 * c4;
+      let rays = (c4_2 * c4_2 * c4_2) * (1.0 - smoothstep(0.15, 0.56, d));
+      let center = 1.0 - smoothstep(0.14, 0.20, d);
+      let decal = clamp(ring + rays * 0.85 + center, 0.0, 1.0);
+      surf.baseCol = mix(surf.baseCol, vec3<f32>(0.98, 0.99, 1.0), decal * 0.88);
+    }
+  }
+  return surf;
+}
+
+fn shadeSurface(
+  matType: i32,
+  worldPos: vec3<f32>,
+  lightPos: vec3<f32>,
+  lightPosFar: vec3<f32>,
+  surf: MatSurface,
+  inAlpha: f32,
+  isWater: bool
+) -> vec4<f32> {
+  let toCam = frame.camPos.xyz - worldPos;
+  let dist = length(toCam);
+  let V = toCam / max(dist, 0.0001);
+  let L = frame.sunDir.xyz;
+  let N = surf.N;
+  let ndotl = max(dot(N, L), 0.0);
+  var shadow = 1.0;
+  if (matType != 2 && ndotl > 0.0 && dist <= 220.0) {
+    shadow = sampleShadowCSM(lightPos, lightPosFar, frame.sunDir.w, dist);
+  }
+
+  let hemi = N.y * 0.5 + 0.5;
+  let ambTint = frame.skyZenith.w;
+  let flash = frame.fogColor.w;
+  let skyAmb = mix(vec3<f32>(0.34, 0.43, 0.56), mix(frame.skyHorizon.xyz, frame.skyZenith.xyz, 0.50) * 0.54, 0.35);
+  let gndAmb = mix(vec3<f32>(0.18, 0.22, 0.30), frame.skyHorizon.xyz * 0.24, 0.30);
+  let ambient = mix(gndAmb, skyAmb, hemi) * ambTint + vec3<f32>(flash * 0.45);
+  let sunCol = frame.sunColor.xyz;
+  var spec = 0.0;
+  if (ndotl > 0.01 && shadow > 0.001) {
+    let H = normalize(L + V);
+    let ndoth = max(dot(N, H), 0.0);
+    if (ndoth > 0.0) {
+      spec = pow(ndoth, surf.specPower) * surf.specStrength * shadow;
+    }
+  }
+
+  var lit = surf.baseCol * (ambient + sunCol * ndotl * shadow * 0.88) + sunCol * spec;
+  var outAlpha = inAlpha;
+  if (isWater) {
+    let f1 = 1.0 - max(dot(N, V), 0.0);
+    let fresnel = f1 * f1 * f1;
+    lit = mix(lit, frame.skyHorizon.xyz * 0.95 + sunCol * 0.15, fresnel * 0.52);
+    outAlpha = clamp(inAlpha + fresnel * 0.26, 0.35, 0.94);
+  }
+
+  let plCount = i32(frame.pointLightInfo.x + 0.5);
+  if (matType != 2 && plCount > 0 && dist < 220.0) {
+    for (var pi: i32 = 0; pi < 16; pi = pi + 1) {
+      if (pi >= plCount) { break; }
+      let plP = frame.pointLightPos[pi];
+      let plC = frame.pointLightCol[pi];
+      let toL = plP.xyz - worldPos;
+      let d2 = dot(toL, toL);
+      let r2 = plP.w * plP.w;
+      if (d2 < r2 && d2 > 0.0001) {
+        let d = sqrt(d2);
+        let pL = toL / d;
+        let atten = clamp(1.0 - d / plP.w, 0.0, 1.0);
+        let smoothAtten = atten * atten * plC.w;
+        let pNdotL = max(dot(N, pL), 0.18);
+        lit = lit + surf.baseCol * plC.rgb * pNdotL * smoothAtten;
+      }
+    }
+  }
+
+  lit = mix(lit, surf.baseCol * 1.15, surf.emissive);
+
+  let fogDens = frame.skyHorizon.w;
+  let fogStart = mix(185.0, 28.0, fogDens);
+  let fogRange = mix(620.0, 105.0, fogDens);
+  let fogMax = mix(0.68, 0.92, fogDens);
+  var fogAmt = clamp((dist - fogStart) / fogRange, 0.0, fogMax);
+  let farFade = smoothstep(950.0, 2250.0, dist) * 0.96;
+  fogAmt = max(fogAmt, farFade);
+  if (fogAmt > 0.0) {
+    let sv = max(dot(-V, L), 0.0);
+    let sv2 = sv * sv;
+    let sunScatter = (sv2 * sv2 * sv2) * (1.0 - fogDens * 0.65) * 0.22;
+    let fogCol = clamp(frame.fogColor.xyz + sunCol * sunScatter + vec3<f32>(flash * 0.35), vec3<f32>(0.0), vec3<f32>(1.0));
+    lit = mix(lit, fogCol, fogAmt);
+  }
+
+  let softLit = lit / (vec3<f32>(1.0) + max(lit - vec3<f32>(1.0), vec3<f32>(0.0)) * 0.45);
+  let finalRgb = clamp(pow(clamp(softLit, vec3<f32>(0.0), vec3<f32>(1.35)), vec3<f32>(0.96)), vec3<f32>(0.0), vec3<f32>(1.0));
+  return vec4<f32>(finalRgb, outAlpha);
+}
+
+// Specialized Opaque World fragment shader (no discard -> Hardware Early-Z, no evalClassicFace/evalTShirt)
+@fragment
+fn fs_opaque(in: VSOut) -> @location(0) vec4<f32> {
+  let matType = i32(in.params.x + 0.5);
+  let scale = in.params.yzw;
+  let lx = (in.localPos.x + 0.5) * scale.x;
+  let ly = (in.localPos.y + 0.5) * scale.y;
+  let lz = (in.localPos.z + 0.5) * scale.z;
+  let studFw = max(fwidth(lx), fwidth(lz));
+  let studAA = 1.0 - smoothstep(0.18, 0.56, studFw);
+
+  let surf = evalWorldMaterial(matType, in.localPos, in.localNorm, scale, in.tanX, in.tanZ, lx, ly, lz, studAA, in.color.rgb, normalize(in.worldNorm));
+  return shadeSurface(matType, in.worldPos, in.lightPos, in.lightPosFar, surf, in.color.a, false);
+}
+
+// Specialized Avatar/Head/TShirt fragment shader (no discard -> Hardware Early-Z)
+@fragment
+fn fs_avatar(in: VSOut) -> @location(0) vec4<f32> {
+  let matType = i32(in.params.x + 0.5);
+  let scale = in.params.yzw;
+  let lx = (in.localPos.x + 0.5) * scale.x;
+  let ly = (in.localPos.y + 0.5) * scale.y;
+  let lz = (in.localPos.z + 0.5) * scale.z;
+  let studFw = max(fwidth(lx), fwidth(lz));
+  let studAA = 1.0 - smoothstep(0.18, 0.56, studFw);
+
+  var surf = evalWorldMaterial(matType, in.localPos, in.localNorm, scale, in.tanX, in.tanZ, lx, ly, lz, studAA, in.color.rgb, normalize(in.worldNorm));
+  if (matType == 3) {
+    if (in.localPos.z >= 0.20) {
+      let face = evalClassicFace(in.localPos, in.params.y);
+      surf.baseCol = mix(surf.baseCol, face.rgb, face.a);
+      surf.specStrength = 0.40 * (1.0 - face.a * 0.8);
     }
   } else if (matType == 6) {
     let tshirtId = i32(in.params.y + 0.5);
     if (tshirtId > 0 && in.localNorm.z >= 0.7) {
-      baseCol = evalTShirt(in.localPos, in.localNorm, baseCol, tshirtId);
+      surf.baseCol = evalTShirt(in.localPos, in.localNorm, surf.baseCol, tshirtId);
     }
-  } else if (matType == 5) {
-    // SpawnLocation Decal on top face!
-    if (in.localNorm.y > 0.7) {
-      let p = in.localPos.xz * 2.0;
-      let d = length(p);
-      let ring = smoothstep(0.55, 0.62, d) * (1.0 - smoothstep(0.75, 0.82, d));
-      let ang = atan2(p.y, p.x);
-      let rays = pow(abs(cos(ang * 4.0)), 6.0) * (1.0 - smoothstep(0.15, 0.56, d));
-      let center = 1.0 - smoothstep(0.14, 0.20, d);
-      let decal = clamp(ring + rays * 0.85 + center, 0.0, 1.0);
-      baseCol = mix(baseCol, vec3<f32>(0.98, 0.99, 1.0), decal * 0.88);
+  }
+  return shadeSurface(matType, in.worldPos, in.lightPos, in.lightPosFar, surf, in.color.a, false);
+}
+
+// Specialized Transparent/Water/ContactShadow fragment shader (no evalClassicFace/evalTShirt)
+@fragment
+fn fs_transp(in: VSOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4<f32> {
+  let matType = i32(in.params.x + 0.5);
+  let scale = in.params.yzw;
+  // Compute local brick coordinates & derivative AA in uniform control flow (WGSL requirement!)
+  let lx = (in.localPos.x + 0.5) * scale.x;
+  let ly = (in.localPos.y + 0.5) * scale.y;
+  let lz = (in.localPos.z + 0.5) * scale.z;
+  let studFw = max(fwidth(lx), fwidth(lz));
+  let studAA = 1.0 - smoothstep(0.18, 0.56, studFw);
+
+  if (matType == 12) {
+    if (!isFront) { discard; }
+    let r2 = dot(in.localPos.xz * 2.0, in.localPos.xz * 2.0);
+    let csAlpha = in.color.a * (1.0 - smoothstep(0.30, 1.0, r2));
+    if (csAlpha <= 0.005) { discard; }
+    let toCam = frame.camPos.xyz - in.worldPos;
+    let dist = length(toCam);
+    var lit = in.color.rgb;
+    let fogDens = frame.skyHorizon.w;
+    let fogStart = mix(185.0, 28.0, fogDens);
+    let fogRange = mix(620.0, 105.0, fogDens);
+    let fogMax = mix(0.68, 0.92, fogDens);
+    let fogAmt = max(clamp((dist - fogStart) / fogRange, 0.0, fogMax), smoothstep(950.0, 2250.0, dist) * 0.96);
+    if (fogAmt > 0.0) {
+      let V = toCam / max(dist, 0.0001);
+      let sv = max(dot(-V, frame.sunDir.xyz), 0.0);
+      let sv2 = sv * sv;
+      let sunScatter = (sv2 * sv2 * sv2) * (1.0 - fogDens * 0.65) * 0.22;
+      let fogCol = clamp(frame.fogColor.xyz + frame.sunColor.xyz * sunScatter + vec3<f32>(frame.fogColor.w * 0.35), vec3<f32>(0.0), vec3<f32>(1.0));
+      lit = mix(lit, fogCol, fogAmt);
     }
-  } else if (matType == 11) {
+    let softLit = lit / (vec3<f32>(1.0) + max(lit - vec3<f32>(1.0), vec3<f32>(0.0)) * 0.45);
+    let finalRgb = clamp(pow(clamp(softLit, vec3<f32>(0.0), vec3<f32>(1.35)), vec3<f32>(0.96)), vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>(finalRgb, csAlpha);
+  }
+
+  var N = normalize(in.worldNorm);
+  if (!isFront) { N = -N; }
+  var surf = evalWorldMaterial(matType, in.localPos, in.localNorm, scale, in.tanX, in.tanZ, lx, ly, lz, studAA, in.color.rgb, N);
+
+  if (matType == 11) {
     // Discard exterior back-faces of water volumes (eliminates interior bottom/wall sky-fresnel
     // shimmer & seam double-blending) while keeping underwater back-faces visible (+0.45 margin).
     if (!isFront) {
@@ -1331,91 +1506,19 @@ fn fs_main(in: VSOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4
     let w1 = sin(wp.x * 0.55 + wt * 2.1 + cos(wp.y * 0.42 - wt * 1.3));
     let w2 = cos(wp.y * 0.65 - wt * 1.7 + sin(wp.x * 0.38 + wt * 1.1));
     if (in.localNorm.y > 0.7) {
-      N = normalize(N + vec3<f32>(w1 * 0.09, 0.0, w2 * 0.09));
+      surf.N = normalize(surf.N + vec3<f32>(w1 * 0.09, 0.0, w2 * 0.09));
       let caustic = smoothstep(0.35, 0.95, (w1 + w2) * 0.5 + 0.5);
-      baseCol = mix(baseCol * 0.88, baseCol + vec3<f32>(0.14, 0.22, 0.26), caustic * 0.38);
+      surf.baseCol = mix(surf.baseCol * 0.88, surf.baseCol + vec3<f32>(0.14, 0.22, 0.26), caustic * 0.38);
       let ex = (0.5 - abs(in.localPos.x)) * in.params.y;
       let ez = (0.5 - abs(in.localPos.z)) * in.params.w;
       let foam = 1.0 - smoothstep(0.05, 0.42, min(ex, ez));
-      baseCol = mix(baseCol, vec3<f32>(0.88, 0.96, 1.0), foam * 0.55);
+      surf.baseCol = mix(surf.baseCol, vec3<f32>(0.88, 0.96, 1.0), foam * 0.55);
     }
-    specPower = 96.0;
-    specStrength = 0.85;
+    surf.specPower = 96.0;
+    surf.specStrength = 0.85;
   }
 
-  let dist = length(frame.camPos.xyz - in.worldPos);
-  let L = normalize(frame.sunDir.xyz);
-  let V = normalize(frame.camPos.xyz - in.worldPos);
-  let H = normalize(L + V);
-  let ndotl = max(dot(N, L), 0.0);
-  var shadow = 1.0;
-  // Distance LOD: skip 9-tap PCF beyond shadow frustum (95 studs)
-  if (matType != 2 && matType != 12 && ndotl > 0.0 && dist <= 220.0) {
-    shadow = sampleShadowCSM(in.lightPos, in.lightPosFar, frame.sunDir.w, dist);
-  }
-
-  // Calibrated atmosphere-coupled hemisphere ambient (preserves crisp classic contrast & thumbnails)
-  let hemi = N.y * 0.5 + 0.5;
-  let ambTint = frame.skyZenith.w;
-  let flash = frame.fogColor.w;
-  let skyAmb = mix(vec3<f32>(0.34, 0.43, 0.56), mix(frame.skyHorizon.xyz, frame.skyZenith.xyz, 0.50) * 0.54, 0.35);
-  let gndAmb = mix(vec3<f32>(0.18, 0.22, 0.30), frame.skyHorizon.xyz * 0.24, 0.30);
-  let ambient = mix(gndAmb, skyAmb, hemi) * ambTint + vec3<f32>(flash * 0.45);
-  let sunCol = frame.sunColor.xyz;
-  let spec = pow(max(dot(N, H), 0.0), specPower) * specStrength * shadow * step(0.01, ndotl);
-  let fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
-
-  var lit = select(baseCol * (ambient + sunCol * ndotl * shadow * 0.88) + sunCol * spec, baseCol, matType == 12);
-  if (matType == 11) {
-    lit = mix(lit, frame.skyHorizon.xyz * 0.95 + sunCol * 0.15, fresnel * 0.52);
-  }
-
-  // Distance LOD: skip point light loop beyond 220 studs
-  let plCount = i32(frame.pointLightInfo.x + 0.5);
-  if (matType != 2 && matType != 12 && plCount > 0 && dist < 220.0) {
-    for (var pi: i32 = 0; pi < 16; pi = pi + 1) {
-      if (pi >= plCount) { break; }
-      let plP = frame.pointLightPos[pi];
-      let plC = frame.pointLightCol[pi];
-      let toL = plP.xyz - in.worldPos;
-      let d2 = dot(toL, toL);
-      let r2 = plP.w * plP.w;
-      if (d2 < r2 && d2 > 0.0001) {
-        let d = sqrt(d2);
-        let pL = toL / d;
-        let atten = clamp(1.0 - d / plP.w, 0.0, 1.0);
-        let smoothAtten = atten * atten * plC.w;
-        let pNdotL = max(dot(N, pL), 0.18);
-        lit = lit + baseCol * plC.rgb * pNdotL * smoothAtten;
-      }
-    }
-  }
-
-  lit = mix(lit, baseCol * 1.15, emissive);
-
-  // Aerial perspective fog with solar in-scattering & far horizon blend (up to 2400 studs)
-  let fogDens = frame.skyHorizon.w;
-  let fogStart = mix(185.0, 28.0, fogDens);
-  let fogRange = mix(620.0, 105.0, fogDens);
-  let fogMax = mix(0.68, 0.92, fogDens);
-  var fogAmt = clamp((dist - fogStart) / fogRange, 0.0, fogMax);
-  let farFade = smoothstep(950.0, 2250.0, dist) * 0.96;
-  fogAmt = max(fogAmt, farFade);
-  let sunScatter = pow(max(dot(-V, L), 0.0), 6.0) * (1.0 - fogDens * 0.65) * 0.22;
-  let fogCol = clamp(frame.fogColor.xyz + sunCol * sunScatter + vec3<f32>(flash * 0.35), vec3<f32>(0.0), vec3<f32>(1.0));
-  lit = mix(lit, fogCol, fogAmt);
-
-  // Crisp BrickColor response with gentle HDR highlight rolloff only above 1.0
-  let softLit = lit / (vec3<f32>(1.0) + max(lit - vec3<f32>(1.0), vec3<f32>(0.0)) * 0.45);
-  let finalRgb = clamp(pow(clamp(softLit, vec3<f32>(0.0), vec3<f32>(1.35)), vec3<f32>(0.96)), vec3<f32>(0.0), vec3<f32>(1.0));
-  var outAlpha = select(in.color.a, clamp(in.color.a + fresnel * 0.26, 0.35, 0.94), matType == 11);
-  if (matType == 12) {
-    if (!isFront) { discard; }
-    let r2 = dot(in.localPos.xz * 2.0, in.localPos.xz * 2.0);
-    outAlpha *= 1.0 - smoothstep(0.30, 1.0, r2);
-    if (outAlpha <= 0.005) { discard; }
-  }
-  return vec4<f32>(finalRgb, outAlpha);
+  return shadeSurface(matType, in.worldPos, in.lightPos, in.lightPosFar, surf, in.color.a, matType == 11);
 }
 `;
 
@@ -1574,6 +1677,8 @@ export class WebGPURenderer implements IRenderer {
   private msaaView: GPUTextureView | null = null;
   private shadowTex: GPUTexture;
   private shadowView: GPUTextureView;
+  private staticShadowTex: GPUTexture;
+  private staticShadowView: GPUTextureView;
   private shadowSamp: GPUSampler;
   private liveDecalTex: GPUTexture;
   private liveDecalView: GPUTextureView;
@@ -1607,6 +1712,7 @@ export class WebGPURenderer implements IRenderer {
   private shadowPipe: GPURenderPipeline;
   private shadowPipeFar: GPURenderPipeline;
   private opaquePipe: GPURenderPipeline;
+  private avatarPipe: GPURenderPipeline;
   private transpPipe: GPURenderPipeline;
   private skyPipe: GPURenderPipeline;
 
@@ -1615,6 +1721,7 @@ export class WebGPURenderer implements IRenderer {
   private shadowBG_Head: GPUBindGroup;
   private shadowBG_Sphere: GPUBindGroup;
   private mainBG_Brick: GPUBindGroup;
+  private mainBG_BrickAvatar: GPUBindGroup;
   private mainBG_Transp: GPUBindGroup;
   private mainBG_ContactShadow: GPUBindGroup;
   private mainBG_Wedge: GPUBindGroup;
@@ -1628,6 +1735,11 @@ export class WebGPURenderer implements IRenderer {
 
   // Preallocated render pass descriptors (zero per-frame JS allocations!)
   private readonly shadowPassDesc: GPURenderPassDescriptor;
+  private readonly staticShadowPassDesc: GPURenderPassDescriptor;
+  private readonly dynShadowPassDesc: GPURenderPassDescriptor;
+  private readonly staticShadowCopySrc: { texture: GPUTexture };
+  private readonly shadowCopyDst: { texture: GPUTexture };
+  private readonly shadowCopySize: { width: number; height: number };
   private readonly mainColorAtt: GPURenderPassColorAttachment;
   private readonly mainDepthAtt: GPURenderPassDepthStencilAttachment;
   private readonly mainPassDesc: GPURenderPassDescriptor;
@@ -1654,9 +1766,20 @@ export class WebGPURenderer implements IRenderer {
   private lastShadowQuakeZ = 0;
   private readonly emptyDecalPixel = new Uint8Array(4);
   private shadowValid = false;
+  private staticShadowValid = false;
   private lastShadowDynCount = -1;
   private lastShadowCsm = false;
   private lastShadowLvpFar = new Float32Array(16);
+  private lastShadowBrickShadowStart = -1;
+  private lastShadowBrickNearStart = -1;
+  private lastShadowBrickNearEnd = -1;
+  private lastShadowBrickStaticCount = -1;
+  private lastShadowWedgeShadowStart = -1;
+  private lastShadowWedgeNearStart = -1;
+  private lastShadowWedgeNearEnd = -1;
+  private lastShadowWedgeStaticCount = -1;
+  private lastShadowSphereStaticCount = -1;
+  private lastShadowPropStaticCount = new Int32Array(PROP_MESH_COUNT).fill(-1);
   private lastStaticBrickVer = -1;
   private lastStaticWedgeVer = -1;
   private uploadedSpheresStaticVersion = -1;
@@ -1682,6 +1805,7 @@ export class WebGPURenderer implements IRenderer {
     shadowPipe: GPURenderPipeline,
     shadowPipeFar: GPURenderPipeline,
     opaquePipe: GPURenderPipeline,
+    avatarPipe: GPURenderPipeline,
     transpPipe: GPURenderPipeline,
     skyPipe: GPURenderPipeline,
     onDeviceLost?: (reason: string) => void
@@ -1697,6 +1821,7 @@ export class WebGPURenderer implements IRenderer {
     this.shadowPipe = shadowPipe;
     this.shadowPipeFar = shadowPipeFar;
     this.opaquePipe = opaquePipe;
+    this.avatarPipe = avatarPipe;
     this.transpPipe = transpPipe;
     this.skyPipe = skyPipe;
 
@@ -1747,12 +1872,20 @@ export class WebGPURenderer implements IRenderer {
     this.instPropBufs = this.meshProps.map(() => mkInst(MAX_PROP_INST));
     this.uploadedPropsStaticVersion = new Int32Array(this.meshProps.length).fill(-1);
 
+    const copySrcUsage = (GPUTextureUsage as unknown as { COPY_SRC?: number }).COPY_SRC ?? 1;
+    const copyDstUsage = GPUTextureUsage.COPY_DST ?? 2;
     this.shadowTex = device.createTexture({
       size: [this.shadowRes, this.shadowRes],
       format: 'depth32float',
-      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | copyDstUsage,
     });
     this.shadowView = this.shadowTex.createView();
+    this.staticShadowTex = device.createTexture({
+      size: [this.shadowRes, this.shadowRes],
+      format: 'depth32float',
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | copySrcUsage,
+    });
+    this.staticShadowView = this.staticShadowTex.createView();
     this.shadowSamp = device.createSampler({
       compare: 'less-equal',
       magFilter: 'linear',
@@ -1792,17 +1925,18 @@ export class WebGPURenderer implements IRenderer {
     this.shadowBG_Head = mkShadowBG(this.instHeadBuf);
     this.shadowBG_Sphere = mkShadowBG(this.instSphereBuf);
     this.shadowBG_Props = this.instPropBufs.map((b) => mkShadowBG(b));
-    this.mainBG_Brick = this.mkMainBG(this.opaquePipe, this.instBrickOpaqueBuf);
-    this.mainBG_Transp = this.mkMainBG(this.transpPipe, this.instBrickTranspBuf);
-    this.mainBG_ContactShadow = this.mkMainBG(this.transpPipe, this.instContactShadowBuf);
-    this.mainBG_Wedge = this.mkMainBG(this.opaquePipe, this.instWedgeOpaqueBuf);
-    this.mainBG_WedgeTransp = this.mkMainBG(this.transpPipe, this.instWedgeTranspBuf);
-    this.mainBG_Head = this.mkMainBG(this.opaquePipe, this.instHeadBuf);
-    this.mainBG_Sphere = this.mkMainBG(this.opaquePipe, this.instSphereBuf);
-    this.mainBG_SphereTransp = this.mkMainBG(this.transpPipe, this.instSphereTranspBuf);
-    this.mainBG_CylTransp = this.mkMainBG(this.transpPipe, this.instCylTranspBuf);
-    this.mainBG_CwTransp = this.mkMainBG(this.transpPipe, this.instCwTranspBuf);
-    this.mainBG_Props = this.instPropBufs.map((b) => this.mkMainBG(this.opaquePipe, b));
+    this.mainBG_Brick = this.mkWorldBG(this.opaquePipe, this.instBrickOpaqueBuf);
+    this.mainBG_BrickAvatar = this.mkAvatarBG(this.avatarPipe, this.instBrickOpaqueBuf);
+    this.mainBG_Transp = this.mkWorldBG(this.transpPipe, this.instBrickTranspBuf);
+    this.mainBG_ContactShadow = this.mkWorldBG(this.transpPipe, this.instContactShadowBuf);
+    this.mainBG_Wedge = this.mkWorldBG(this.opaquePipe, this.instWedgeOpaqueBuf);
+    this.mainBG_WedgeTransp = this.mkWorldBG(this.transpPipe, this.instWedgeTranspBuf);
+    this.mainBG_Head = this.mkAvatarBG(this.avatarPipe, this.instHeadBuf);
+    this.mainBG_Sphere = this.mkWorldBG(this.opaquePipe, this.instSphereBuf);
+    this.mainBG_SphereTransp = this.mkWorldBG(this.transpPipe, this.instSphereTranspBuf);
+    this.mainBG_CylTransp = this.mkWorldBG(this.transpPipe, this.instCylTranspBuf);
+    this.mainBG_CwTransp = this.mkWorldBG(this.transpPipe, this.instCwTranspBuf);
+    this.mainBG_Props = this.instPropBufs.map((b) => this.mkWorldBG(this.opaquePipe, b));
     this.skyBG = device.createBindGroup({
       layout: this.skyPipe.getBindGroupLayout(0),
       entries: [{ binding: 0, resource: { buffer: this.frameUniformBuf } }],
@@ -1850,6 +1984,27 @@ export class WebGPURenderer implements IRenderer {
         depthStoreOp: 'store',
       },
     };
+    this.staticShadowPassDesc = {
+      colorAttachments: [],
+      depthStencilAttachment: {
+        view: this.staticShadowView,
+        depthClearValue: 1.0,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'store',
+      },
+    };
+    this.dynShadowPassDesc = {
+      colorAttachments: [],
+      depthStencilAttachment: {
+        view: this.shadowView,
+        depthClearValue: 1.0,
+        depthLoadOp: 'load',
+        depthStoreOp: 'store',
+      },
+    };
+    this.staticShadowCopySrc = { texture: this.staticShadowTex };
+    this.shadowCopyDst = { texture: this.shadowTex };
+    this.shadowCopySize = { width: this.shadowRes, height: this.shadowRes };
     this.mainColorAtt = {
       view: this.shadowView, // replaced in render()
       clearValue: this.clearColorObj,
@@ -1911,6 +2066,7 @@ export class WebGPURenderer implements IRenderer {
     shadowPipe: GPURenderPipeline;
     shadowPipeFar: GPURenderPipeline;
     opaquePipe: GPURenderPipeline;
+    avatarPipe: GPURenderPipeline;
     transpPipe: GPURenderPipeline;
     skyPipe: GPURenderPipeline;
   } | null> {
@@ -1966,7 +2122,15 @@ export class WebGPURenderer implements IRenderer {
     const opaquePipe = device.createRenderPipeline({
       layout: 'auto',
       vertex: { module: mainMod, entryPoint: 'vs_main', buffers: [vLayout] },
-      fragment: { module: mainMod, entryPoint: 'fs_main', targets: [{ format }] },
+      fragment: { module: mainMod, entryPoint: 'fs_opaque', targets: [{ format }] },
+      primitive: { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'back' },
+      depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
+      multisample: { count: sampleCount },
+    });
+    const avatarPipe = device.createRenderPipeline({
+      layout: 'auto',
+      vertex: { module: mainMod, entryPoint: 'vs_main', buffers: [vLayout] },
+      fragment: { module: mainMod, entryPoint: 'fs_avatar', targets: [{ format }] },
       primitive: { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'back' },
       depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' },
       multisample: { count: sampleCount },
@@ -1976,7 +2140,7 @@ export class WebGPURenderer implements IRenderer {
       vertex: { module: mainMod, entryPoint: 'vs_main', buffers: [vLayout] },
       fragment: {
         module: mainMod,
-        entryPoint: 'fs_main',
+        entryPoint: 'fs_transp',
         targets: [{
           format,
           blend: {
@@ -2003,7 +2167,7 @@ export class WebGPURenderer implements IRenderer {
       console.warn(`[Roadblocks WebGPU] Pipeline validation failed (${sampleCount}x MSAA):`, err.message);
       return null;
     }
-    return { shadowPipe, shadowPipeFar, opaquePipe, transpPipe, skyPipe };
+    return { shadowPipe, shadowPipeFar, opaquePipe, avatarPipe, transpPipe, skyPipe };
   }
 
   public static async create(
@@ -2088,7 +2252,7 @@ export class WebGPURenderer implements IRenderer {
 
       const r = new WebGPURenderer(
         device, ctx, format, hasTimestamps, isFallback, sampleCount, shadowRes, maxTexDim,
-        pipes.shadowPipe, pipes.shadowPipeFar, pipes.opaquePipe, pipes.transpPipe, pipes.skyPipe,
+        pipes.shadowPipe, pipes.shadowPipeFar, pipes.opaquePipe, pipes.avatarPipe, pipes.transpPipe, pipes.skyPipe,
         onDeviceLost
       );
       r.resize(canvas.width || 1280, canvas.height || 720);
@@ -2151,7 +2315,19 @@ export class WebGPURenderer implements IRenderer {
     }
   }
 
-  private mkMainBG(pipe: GPURenderPipeline, instBuf: GPUBuffer): GPUBindGroup {
+  private mkWorldBG(pipe: GPURenderPipeline, instBuf: GPUBuffer): GPUBindGroup {
+    return this.device.createBindGroup({
+      layout: pipe.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.frameUniformBuf } },
+        { binding: 1, resource: { buffer: instBuf } },
+        { binding: 2, resource: this.shadowView },
+        { binding: 3, resource: this.shadowSamp },
+      ],
+    });
+  }
+
+  private mkAvatarBG(pipe: GPURenderPipeline, instBuf: GPUBuffer): GPUBindGroup {
     return this.device.createBindGroup({
       layout: pipe.getBindGroupLayout(0),
       entries: [
@@ -2166,17 +2342,8 @@ export class WebGPURenderer implements IRenderer {
   }
 
   private rebuildMainBindGroups(): void {
-    this.mainBG_Brick = this.mkMainBG(this.opaquePipe, this.instBrickOpaqueBuf);
-    this.mainBG_Transp = this.mkMainBG(this.transpPipe, this.instBrickTranspBuf);
-    this.mainBG_ContactShadow = this.mkMainBG(this.transpPipe, this.instContactShadowBuf);
-    this.mainBG_Wedge = this.mkMainBG(this.opaquePipe, this.instWedgeOpaqueBuf);
-    this.mainBG_WedgeTransp = this.mkMainBG(this.transpPipe, this.instWedgeTranspBuf);
-    this.mainBG_Head = this.mkMainBG(this.opaquePipe, this.instHeadBuf);
-    this.mainBG_Sphere = this.mkMainBG(this.opaquePipe, this.instSphereBuf);
-    this.mainBG_SphereTransp = this.mkMainBG(this.transpPipe, this.instSphereTranspBuf);
-    this.mainBG_CylTransp = this.mkMainBG(this.transpPipe, this.instCylTranspBuf);
-    this.mainBG_CwTransp = this.mkMainBG(this.transpPipe, this.instCwTranspBuf);
-    this.mainBG_Props = this.instPropBufs.map((b) => this.mkMainBG(this.opaquePipe, b));
+    this.mainBG_BrickAvatar = this.mkAvatarBG(this.avatarPipe, this.instBrickOpaqueBuf);
+    this.mainBG_Head = this.mkAvatarBG(this.avatarPipe, this.instHeadBuf);
   }
 
   private syncLiveDecalAtlas(): void {
@@ -2223,23 +2390,49 @@ export class WebGPURenderer implements IRenderer {
     this.liveDecalVer = ver;
   }
 
-  private drawGpuShadowCasters(sp: GPURenderPassEncoderExt, batches: RenderBatches): number {
+  private drawGpuShadowCasters(sp: GPURenderPassEncoderExt, batches: RenderBatches, nearCascade = false): number {
     let draws = 0;
-    const shadowBrickCount = batches.brickOpaqueCount - batches.staticBrickShadowStart;
-    if (shadowBrickCount > 0) {
-      sp.setBindGroup(0, this.shadowBG_Brick);
-      sp.setVertexBuffer(0, this.meshBrick.vb);
-      sp.setIndexBuffer(this.meshBrick.ib, 'uint16');
-      sp.drawIndexed(this.meshBrick.indexCount, shadowBrickCount, 0, 0, batches.staticBrickShadowStart);
-      draws++;
+    if (nearCascade && batches.staticBrickNearShadowEnd < batches.staticBrickOpaqueCount) {
+      const nearBricks = batches.staticBrickNearShadowEnd - batches.staticBrickNearShadowStart;
+      const dynBricks = batches.brickOpaqueCount - batches.staticBrickOpaqueCount;
+      if (nearBricks > 0 || dynBricks > 0) {
+        sp.setBindGroup(0, this.shadowBG_Brick);
+        sp.setVertexBuffer(0, this.meshBrick.vb);
+        sp.setIndexBuffer(this.meshBrick.ib, 'uint16');
+        if (nearBricks > 0) { sp.drawIndexed(this.meshBrick.indexCount, nearBricks, 0, 0, batches.staticBrickNearShadowStart); draws++; }
+        if (dynBricks > 0) { sp.drawIndexed(this.meshBrick.indexCount, dynBricks, 0, 0, batches.staticBrickOpaqueCount); draws++; }
+      }
+    } else {
+      const bStart = nearCascade ? batches.staticBrickNearShadowStart : batches.staticBrickShadowStart;
+      const shadowBrickCount = batches.brickOpaqueCount - bStart;
+      if (shadowBrickCount > 0) {
+        sp.setBindGroup(0, this.shadowBG_Brick);
+        sp.setVertexBuffer(0, this.meshBrick.vb);
+        sp.setIndexBuffer(this.meshBrick.ib, 'uint16');
+        sp.drawIndexed(this.meshBrick.indexCount, shadowBrickCount, 0, 0, bStart);
+        draws++;
+      }
     }
-    const shadowWedgeCount = batches.wedgeOpaqueCount - batches.staticWedgeShadowStart;
-    if (shadowWedgeCount > 0) {
-      sp.setBindGroup(0, this.shadowBG_Wedge);
-      sp.setVertexBuffer(0, this.meshWedge.vb);
-      sp.setIndexBuffer(this.meshWedge.ib, 'uint16');
-      sp.drawIndexed(this.meshWedge.indexCount, shadowWedgeCount, 0, 0, batches.staticWedgeShadowStart);
-      draws++;
+    if (nearCascade && batches.staticWedgeNearShadowEnd < batches.staticWedgeOpaqueCount) {
+      const nearWedges = batches.staticWedgeNearShadowEnd - batches.staticWedgeNearShadowStart;
+      const dynWedges = batches.wedgeOpaqueCount - batches.staticWedgeOpaqueCount;
+      if (nearWedges > 0 || dynWedges > 0) {
+        sp.setBindGroup(0, this.shadowBG_Wedge);
+        sp.setVertexBuffer(0, this.meshWedge.vb);
+        sp.setIndexBuffer(this.meshWedge.ib, 'uint16');
+        if (nearWedges > 0) { sp.drawIndexed(this.meshWedge.indexCount, nearWedges, 0, 0, batches.staticWedgeNearShadowStart); draws++; }
+        if (dynWedges > 0) { sp.drawIndexed(this.meshWedge.indexCount, dynWedges, 0, 0, batches.staticWedgeOpaqueCount); draws++; }
+      }
+    } else {
+      const wStart = nearCascade ? batches.staticWedgeNearShadowStart : batches.staticWedgeShadowStart;
+      const shadowWedgeCount = batches.wedgeOpaqueCount - wStart;
+      if (shadowWedgeCount > 0) {
+        sp.setBindGroup(0, this.shadowBG_Wedge);
+        sp.setVertexBuffer(0, this.meshWedge.vb);
+        sp.setIndexBuffer(this.meshWedge.ib, 'uint16');
+        sp.drawIndexed(this.meshWedge.indexCount, shadowWedgeCount, 0, 0, wStart);
+        draws++;
+      }
     }
     if (batches.headCount > 0) {
       sp.setBindGroup(0, this.shadowBG_Head);
@@ -2262,6 +2455,92 @@ export class WebGPURenderer implements IRenderer {
       sp.setVertexBuffer(0, this.meshProps[k].vb);
       sp.setIndexBuffer(this.meshProps[k].ib, 'uint16');
       sp.drawIndexed(this.meshProps[k].indexCount, n);
+      draws++;
+    }
+    return draws;
+  }
+
+  private drawGpuStaticShadowCasters(sp: GPURenderPassEncoderExt, batches: RenderBatches, nearCascade = false): number {
+    let draws = 0;
+    const bStart = nearCascade ? batches.staticBrickNearShadowStart : batches.staticBrickShadowStart;
+    const bEnd = nearCascade ? batches.staticBrickNearShadowEnd : batches.staticBrickOpaqueCount;
+    const staticBricks = bEnd - bStart;
+    if (staticBricks > 0) {
+      sp.setBindGroup(0, this.shadowBG_Brick);
+      sp.setVertexBuffer(0, this.meshBrick.vb);
+      sp.setIndexBuffer(this.meshBrick.ib, 'uint16');
+      sp.drawIndexed(this.meshBrick.indexCount, staticBricks, 0, 0, bStart);
+      draws++;
+    }
+    const wStart = nearCascade ? batches.staticWedgeNearShadowStart : batches.staticWedgeShadowStart;
+    const wEnd = nearCascade ? batches.staticWedgeNearShadowEnd : batches.staticWedgeOpaqueCount;
+    const staticWedges = wEnd - wStart;
+    if (staticWedges > 0) {
+      sp.setBindGroup(0, this.shadowBG_Wedge);
+      sp.setVertexBuffer(0, this.meshWedge.vb);
+      sp.setIndexBuffer(this.meshWedge.ib, 'uint16');
+      sp.drawIndexed(this.meshWedge.indexCount, staticWedges, 0, 0, wStart);
+      draws++;
+    }
+    if (batches.spheresStaticCount > 0) {
+      sp.setBindGroup(0, this.shadowBG_Sphere);
+      sp.setVertexBuffer(0, this.meshSphere.vb);
+      sp.setIndexBuffer(this.meshSphere.ib, 'uint16');
+      sp.drawIndexed(this.meshSphere.indexCount, batches.spheresStaticCount);
+      draws++;
+    }
+    for (let k = 0; k < this.meshProps.length; k++) {
+      const n = batches.propsStaticCount[k];
+      if (n <= 0) continue;
+      sp.setBindGroup(0, this.shadowBG_Props[k]);
+      sp.setVertexBuffer(0, this.meshProps[k].vb);
+      sp.setIndexBuffer(this.meshProps[k].ib, 'uint16');
+      sp.drawIndexed(this.meshProps[k].indexCount, n);
+      draws++;
+    }
+    return draws;
+  }
+
+  private drawGpuDynamicShadowCasters(sp: GPURenderPassEncoderExt, batches: RenderBatches): number {
+    let draws = 0;
+    const dynBricks = batches.brickOpaqueCount - batches.staticBrickOpaqueCount;
+    if (dynBricks > 0) {
+      sp.setBindGroup(0, this.shadowBG_Brick);
+      sp.setVertexBuffer(0, this.meshBrick.vb);
+      sp.setIndexBuffer(this.meshBrick.ib, 'uint16');
+      sp.drawIndexed(this.meshBrick.indexCount, dynBricks, 0, 0, batches.staticBrickOpaqueCount);
+      draws++;
+    }
+    const dynWedges = batches.wedgeOpaqueCount - batches.staticWedgeOpaqueCount;
+    if (dynWedges > 0) {
+      sp.setBindGroup(0, this.shadowBG_Wedge);
+      sp.setVertexBuffer(0, this.meshWedge.vb);
+      sp.setIndexBuffer(this.meshWedge.ib, 'uint16');
+      sp.drawIndexed(this.meshWedge.indexCount, dynWedges, 0, 0, batches.staticWedgeOpaqueCount);
+      draws++;
+    }
+    if (batches.headCount > 0) {
+      sp.setBindGroup(0, this.shadowBG_Head);
+      sp.setVertexBuffer(0, this.meshHead.vb);
+      sp.setIndexBuffer(this.meshHead.ib, 'uint16');
+      sp.drawIndexed(this.meshHead.indexCount, batches.headCount);
+      draws++;
+    }
+    const dynSpheres = batches.sphereCount - batches.spheresStaticCount;
+    if (dynSpheres > 0) {
+      sp.setBindGroup(0, this.shadowBG_Sphere);
+      sp.setVertexBuffer(0, this.meshSphere.vb);
+      sp.setIndexBuffer(this.meshSphere.ib, 'uint16');
+      sp.drawIndexed(this.meshSphere.indexCount, dynSpheres, 0, 0, batches.spheresStaticCount);
+      draws++;
+    }
+    for (let k = 0; k < this.meshProps.length; k++) {
+      const n = batches.propCount[k] - batches.propsStaticCount[k];
+      if (n <= 0) continue;
+      sp.setBindGroup(0, this.shadowBG_Props[k]);
+      sp.setVertexBuffer(0, this.meshProps[k].vb);
+      sp.setIndexBuffer(this.meshProps[k].ib, 'uint16');
+      sp.drawIndexed(this.meshProps[k].indexCount, n, 0, 0, batches.propsStaticCount[k]);
       draws++;
     }
     return draws;
@@ -2295,9 +2574,13 @@ export class WebGPURenderer implements IRenderer {
     u.set(lightViewProj, 32);
     u[48] = camX; u[49] = camY; u[50] = camZ; u[51] = simTime;
     const sunDir = atmosphere.sunDir;
-    u[52] = sunDir ? sunDir[0] : 0.45;
-    u[53] = sunDir ? sunDir[1] : 0.78;
-    u[54] = sunDir ? sunDir[2] : 0.42;
+    const rawSdx = sunDir ? sunDir[0] : 0.45;
+    const rawSdy = sunDir ? sunDir[1] : 0.78;
+    const rawSdz = sunDir ? sunDir[2] : 0.42;
+    const sdLen = Math.hypot(rawSdx, rawSdy, rawSdz) || 1;
+    u[52] = rawSdx / sdLen;
+    u[53] = rawSdy / sdLen;
+    u[54] = rawSdz / sdLen;
     u[55] = 1.0 / this.shadowRes;
     u[56] = atmosphere.skyZenith[0]; u[57] = atmosphere.skyZenith[1]; u[58] = atmosphere.skyZenith[2]; u[59] = atmosphere.ambientTint;
     u[60] = atmosphere.skyHorizon[0]; u[61] = atmosphere.skyHorizon[1]; u[62] = atmosphere.skyHorizon[2]; u[63] = atmosphere.fogDensity;
@@ -2470,61 +2753,126 @@ export class WebGPURenderer implements IRenderer {
     const enc = this.device.createCommandEncoder();
     let draws = 0;
 
-    // 1. Directional Sun Shadow Pass (with static dirty skip when scene/sun is idle)
+    // 1. Directional Sun Shadow Pass (with static depth cache + dynamic-only overlay)
     let currDynCount = batches.headCount +
       Math.max(0, batches.sphereCount - batches.spheresStaticCount) +
-      (batches.brickOpaqueCount - batches.staticBrickOpaqueCount) +
-      (batches.wedgeOpaqueCount - batches.staticWedgeOpaqueCount);
+      Math.max(0, batches.brickOpaqueCount - batches.staticBrickOpaqueCount) +
+      Math.max(0, batches.wedgeOpaqueCount - batches.staticWedgeOpaqueCount);
     for (let k = 0; k < this.meshProps.length; k++) {
       currDynCount += Math.max(0, batches.propCount[k] - batches.propsStaticCount[k]);
     }
     const csmNow = !!lightViewProjFar;
-    let shadowDirty = !this.shadowValid || !sameBatches || csmNow !== this.lastShadowCsm ||
-      currDynCount > 0 || currDynCount !== this.lastShadowDynCount ||
+    const encExt = enc as GPUCommandEncoderExt;
+    const useStaticCache = typeof encExt.copyTextureToTexture === 'function';
+    let staticDirty = !this.staticShadowValid || !sameBatches || csmNow !== this.lastShadowCsm ||
       batches.staticBrickOpaqueVersion !== this.lastShadowBrickVer ||
+      batches.staticBrickShadowStart !== this.lastShadowBrickShadowStart ||
+      batches.staticBrickNearShadowStart !== this.lastShadowBrickNearStart ||
+      batches.staticBrickNearShadowEnd !== this.lastShadowBrickNearEnd ||
+      batches.staticBrickOpaqueCount !== this.lastShadowBrickStaticCount ||
       batches.staticWedgeOpaqueVersion !== this.lastShadowWedgeVer ||
+      batches.staticWedgeShadowStart !== this.lastShadowWedgeShadowStart ||
+      batches.staticWedgeNearShadowStart !== this.lastShadowWedgeNearStart ||
+      batches.staticWedgeNearShadowEnd !== this.lastShadowWedgeNearEnd ||
+      batches.staticWedgeOpaqueCount !== this.lastShadowWedgeStaticCount ||
       batches.spheresStaticVersion !== this.lastShadowSphereVer ||
+      batches.spheresStaticCount !== this.lastShadowSphereStaticCount ||
       batches.quakeOffsetX !== this.lastShadowQuakeX ||
       batches.quakeOffsetZ !== this.lastShadowQuakeZ;
-    if (!shadowDirty) {
+    if (!staticDirty) {
       for (let k = 0; k < this.meshProps.length; k++) {
-        if (batches.propsStaticVersion[k] !== this.lastShadowPropVer[k]) { shadowDirty = true; break; }
+        if (
+          batches.propsStaticVersion[k] !== this.lastShadowPropVer[k] ||
+          batches.propsStaticCount[k] !== this.lastShadowPropStaticCount[k]
+        ) { staticDirty = true; break; }
       }
     }
-    if (!shadowDirty) {
+    if (!staticDirty) {
       for (let i = 0; i < 16; i++) {
-        if (Math.abs(lightViewProj[i] - this.lastShadowLvp[i]) > 1e-5) { shadowDirty = true; break; }
-        if (lightViewProjFar && Math.abs(lightViewProjFar[i] - this.lastShadowLvpFar[i]) > 1e-5) { shadowDirty = true; break; }
+        if (Math.abs(lightViewProj[i] - this.lastShadowLvp[i]) > 1e-5) { staticDirty = true; break; }
+        if (lightViewProjFar && Math.abs(lightViewProjFar[i] - this.lastShadowLvpFar[i]) > 1e-5) { staticDirty = true; break; }
       }
     }
-    if (shadowDirty) {
-      this.lastShadowLvp.set(lightViewProj);
-      if (lightViewProjFar) this.lastShadowLvpFar.set(lightViewProjFar);
-      this.lastShadowCsm = csmNow;
-      this.lastShadowBrickVer = batches.staticBrickOpaqueVersion;
-      this.lastShadowWedgeVer = batches.staticWedgeOpaqueVersion;
-      this.lastShadowSphereVer = batches.spheresStaticVersion;
-      for (let k = 0; k < this.meshProps.length; k++) {
-        this.lastShadowPropVer[k] = batches.propsStaticVersion[k];
+    const needShadowUpdate = staticDirty || !this.shadowValid || currDynCount > 0 || currDynCount !== this.lastShadowDynCount;
+    if (needShadowUpdate) {
+      if (staticDirty) {
+        this.lastShadowLvp.set(lightViewProj);
+        if (lightViewProjFar) this.lastShadowLvpFar.set(lightViewProjFar);
+        this.lastShadowCsm = csmNow;
+        this.lastShadowBrickVer = batches.staticBrickOpaqueVersion;
+        this.lastShadowBrickShadowStart = batches.staticBrickShadowStart;
+        this.lastShadowBrickNearStart = batches.staticBrickNearShadowStart;
+        this.lastShadowBrickNearEnd = batches.staticBrickNearShadowEnd;
+        this.lastShadowBrickStaticCount = batches.staticBrickOpaqueCount;
+        this.lastShadowWedgeVer = batches.staticWedgeOpaqueVersion;
+        this.lastShadowWedgeShadowStart = batches.staticWedgeShadowStart;
+        this.lastShadowWedgeNearStart = batches.staticWedgeNearShadowStart;
+        this.lastShadowWedgeNearEnd = batches.staticWedgeNearShadowEnd;
+        this.lastShadowWedgeStaticCount = batches.staticWedgeOpaqueCount;
+        this.lastShadowSphereVer = batches.spheresStaticVersion;
+        this.lastShadowSphereStaticCount = batches.spheresStaticCount;
+        for (let k = 0; k < this.meshProps.length; k++) {
+          this.lastShadowPropVer[k] = batches.propsStaticVersion[k];
+          this.lastShadowPropStaticCount[k] = batches.propsStaticCount[k];
+        }
+        this.lastShadowQuakeX = batches.quakeOffsetX;
+        this.lastShadowQuakeZ = batches.quakeOffsetZ;
       }
-      this.lastShadowQuakeX = batches.quakeOffsetX;
-      this.lastShadowQuakeZ = batches.quakeOffsetZ;
       this.lastShadowDynCount = currDynCount;
       this.shadowValid = true;
-    const sp = enc.beginRenderPass(this.shadowPassDesc) as GPURenderPassEncoderExt;
-    if (lightViewProjFar) {
-      const half = this.shadowRes >> 1;
-      sp.setViewport(0, 0, half, half, 0, 1);
-      sp.setPipeline(this.shadowPipe);
-      draws += this.drawGpuShadowCasters(sp, batches);
-      sp.setViewport(half, 0, half, half, 0, 1);
-      sp.setPipeline(this.shadowPipeFar);
-      draws += this.drawGpuShadowCasters(sp, batches);
-    } else {
-      sp.setPipeline(this.shadowPipe);
-      draws += this.drawGpuShadowCasters(sp, batches);
-    }
-    sp.end();
+      if (useStaticCache) {
+        if (staticDirty) {
+          this.staticShadowValid = true;
+          const spStatic = enc.beginRenderPass(this.staticShadowPassDesc) as GPURenderPassEncoderExt;
+          if (lightViewProjFar) {
+            const half = this.shadowRes >> 1;
+            spStatic.setViewport(0, 0, half, half, 0, 1);
+            spStatic.setPipeline(this.shadowPipe);
+            draws += this.drawGpuStaticShadowCasters(spStatic, batches, true);
+            spStatic.setViewport(half, 0, half, half, 0, 1);
+            spStatic.setPipeline(this.shadowPipeFar);
+            draws += this.drawGpuStaticShadowCasters(spStatic, batches, false);
+          } else {
+            spStatic.setPipeline(this.shadowPipe);
+            draws += this.drawGpuStaticShadowCasters(spStatic, batches, false);
+          }
+          spStatic.end();
+        }
+        this.shadowCopySize.height = csmNow ? (this.shadowRes >> 1) : this.shadowRes;
+        encExt.copyTextureToTexture!(this.staticShadowCopySrc, this.shadowCopyDst, this.shadowCopySize);
+        if (currDynCount > 0) {
+          const spDyn = enc.beginRenderPass(this.dynShadowPassDesc) as GPURenderPassEncoderExt;
+          if (lightViewProjFar) {
+            const half = this.shadowRes >> 1;
+            spDyn.setViewport(0, 0, half, half, 0, 1);
+            spDyn.setPipeline(this.shadowPipe);
+            draws += this.drawGpuDynamicShadowCasters(spDyn, batches);
+            spDyn.setViewport(half, 0, half, half, 0, 1);
+            spDyn.setPipeline(this.shadowPipeFar);
+            draws += this.drawGpuDynamicShadowCasters(spDyn, batches);
+          } else {
+            spDyn.setPipeline(this.shadowPipe);
+            draws += this.drawGpuDynamicShadowCasters(spDyn, batches);
+          }
+          spDyn.end();
+        }
+      } else {
+        this.staticShadowValid = true;
+        const sp = enc.beginRenderPass(this.shadowPassDesc) as GPURenderPassEncoderExt;
+        if (lightViewProjFar) {
+          const half = this.shadowRes >> 1;
+          sp.setViewport(0, 0, half, half, 0, 1);
+          sp.setPipeline(this.shadowPipe);
+          draws += this.drawGpuShadowCasters(sp, batches, true);
+          sp.setViewport(half, 0, half, half, 0, 1);
+          sp.setPipeline(this.shadowPipeFar);
+          draws += this.drawGpuShadowCasters(sp, batches, false);
+        } else {
+          sp.setPipeline(this.shadowPipe);
+          draws += this.drawGpuShadowCasters(sp, batches, false);
+        }
+        sp.end();
+      }
     }
 
     // 2. Main Color + Depth Pass (with optional GPU timestamp queries, preallocated descriptor)
@@ -2543,20 +2891,37 @@ export class WebGPURenderer implements IRenderer {
     this.mainColorAtt.clearValue = this.clearColorObj;
     const rp = enc.beginRenderPass(this.mainPassDesc) as GPURenderPassEncoderExt;
 
-    // Opaque instanced meshes
+    // Check if dynamic opaque bricks contain any MAT_TSHIRT (6) or MAT_HEAD (3) instance
+    let hasAvatarDynBrick = false;
+    const dynBrickStart = batches.staticBrickOpaqueCount;
+    const dynBrickCount = batches.brickOpaqueCount - dynBrickStart;
+    if (dynBrickCount > 0) {
+      const bo = batches.brickOpaque;
+      for (let i = dynBrickStart; i < batches.brickOpaqueCount; i++) {
+        const mt = bo[i * INSTANCE_FLOATS + 20];
+        if (mt === 6 || mt === 3) { hasAvatarDynBrick = true; break; }
+      }
+    }
+
+    // Opaque World instanced meshes (Early-Z enabled, no evalClassicFace/evalTShirt)
     rp.setPipeline(this.opaquePipe);
     if (batches.brickOpaqueCount > 0) {
       rp.setBindGroup(0, this.mainBG_Brick);
       rp.setVertexBuffer(0, this.meshBrick.vb);
       rp.setIndexBuffer(this.meshBrick.ib, 'uint16');
-      if (batches.staticBrickMainEnd < batches.staticBrickOpaqueCount) {
+      if (hasAvatarDynBrick) {
+        const staticEnd = Math.min(batches.staticBrickMainEnd, dynBrickStart);
+        if (staticEnd > 0) {
+          rp.drawIndexed(this.meshBrick.indexCount, staticEnd, 0, 0, 0);
+          draws++;
+        }
+      } else if (batches.staticBrickMainEnd < batches.staticBrickOpaqueCount) {
         if (batches.staticBrickMainEnd > 0) {
           rp.drawIndexed(this.meshBrick.indexCount, batches.staticBrickMainEnd, 0, 0, 0);
           draws++;
         }
-        const dynCount = batches.brickOpaqueCount - batches.staticBrickOpaqueCount;
-        if (dynCount > 0) {
-          rp.drawIndexed(this.meshBrick.indexCount, dynCount, 0, 0, batches.staticBrickOpaqueCount);
+        if (dynBrickCount > 0) {
+          rp.drawIndexed(this.meshBrick.indexCount, dynBrickCount, 0, 0, dynBrickStart);
           draws++;
         }
       } else {
@@ -2583,13 +2948,6 @@ export class WebGPURenderer implements IRenderer {
         draws++;
       }
     }
-    if (batches.headCount > 0) {
-      rp.setBindGroup(0, this.mainBG_Head);
-      rp.setVertexBuffer(0, this.meshHead.vb);
-      rp.setIndexBuffer(this.meshHead.ib, 'uint16');
-      rp.drawIndexed(this.meshHead.indexCount, batches.headCount);
-      draws++;
-    }
     if (batches.sphereCount > 0) {
       rp.setBindGroup(0, this.mainBG_Sphere);
       rp.setVertexBuffer(0, this.meshSphere.vb);
@@ -2605,6 +2963,23 @@ export class WebGPURenderer implements IRenderer {
       rp.setIndexBuffer(this.meshProps[k].ib, 'uint16');
       rp.drawIndexed(this.meshProps[k].indexCount, n);
       draws++;
+    }
+    if (batches.headCount > 0 || hasAvatarDynBrick) {
+      rp.setPipeline(this.avatarPipe);
+      if (hasAvatarDynBrick) {
+        rp.setBindGroup(0, this.mainBG_BrickAvatar);
+        rp.setVertexBuffer(0, this.meshBrick.vb);
+        rp.setIndexBuffer(this.meshBrick.ib, 'uint16');
+        rp.drawIndexed(this.meshBrick.indexCount, dynBrickCount, 0, 0, dynBrickStart);
+        draws++;
+      }
+      if (batches.headCount > 0) {
+        rp.setBindGroup(0, this.mainBG_Head);
+        rp.setVertexBuffer(0, this.meshHead.vb);
+        rp.setIndexBuffer(this.meshHead.ib, 'uint16');
+        rp.drawIndexed(this.meshHead.indexCount, batches.headCount);
+        draws++;
+      }
     }
 
     // Procedural Daytime Skybox Clouds
@@ -2723,6 +3098,7 @@ export class WebGPURenderer implements IRenderer {
     this.depthTex?.destroy();
     this.msaaTex?.destroy();
     this.shadowTex.destroy();
+    this.staticShadowTex.destroy();
     this.liveDecalTex.destroy();
     this.frameUniformBuf.destroy();
     this.instBrickOpaqueBuf.destroy();

@@ -305,6 +305,7 @@ export class RenderBatches {
   // 6 frustum planes * 7 floats [a, b, c, d, |a|, |b|, |c|] (zero allocations, zero Math.abs in hot loop)
   private readonly frustumPlanes = new Float32Array(42);
   private readonly shadowFrustumPlanes = new Float32Array(42);
+  private readonly nearShadowFrustumPlanes = new Float32Array(42);
   public lastCulledCount = 0;
 
   // Dirty-tracked static prefix counts & versions for partial GPU uploads
@@ -314,11 +315,15 @@ export class RenderBatches {
   public quakeOffsetX = 0;
   public quakeOffsetZ = 0;
   public staticBrickShadowStart = 0;
+  public staticBrickNearShadowStart = 0;
   public staticBrickMainEnd = 0;
+  public staticBrickNearShadowEnd = 0;
   public staticWedgeOpaqueCount = 0;
   public staticWedgeOpaqueVersion = 0;
   public staticWedgeShadowStart = 0;
+  public staticWedgeNearShadowStart = 0;
   public staticWedgeMainEnd = 0;
+  public staticWedgeNearShadowEnd = 0;
   public spheresStaticCount = 0;
   public spheresStaticVersion = 0;
   public readonly propsStaticCount = new Int32Array(PROP_MESH_COUNT);
@@ -351,9 +356,11 @@ export class RenderBatches {
   private staticCachePopulated = false;
   private lastStaticDoCull = false;
   private lastStaticHasShadow = false;
+  private lastStaticHasNearShadow = false;
   private lastStaticZeroToOneDepth = false;
   private readonly lastViewProj = new Float32Array(16);
   private readonly lastLightViewProj = new Float32Array(16);
+  private readonly lastLightViewProjNear = new Float32Array(16);
   private staticWedgeTranspCount = 0;
   private staticSphereTranspCount = 0;
   private staticCylTranspCount = 0;
@@ -376,8 +383,10 @@ export class RenderBatches {
   private lastCwTranspCount = -1;
   private chunkCamState = new Uint8Array(0);
   private chunkShadowState = new Uint8Array(0);
+  private chunkNearShadowState = new Uint8Array(0);
   private chunkTmpCamCls = new Uint8Array(0);
   private chunkTmpShCls = new Uint8Array(0);
+  private chunkTmpNearShCls = new Uint8Array(0);
 
   private lastSortCamX = NaN;
   private lastSortCamY = NaN;
@@ -2275,11 +2284,14 @@ export class RenderBatches {
       while (cap < numChunks) cap *= 2;
       this.chunkCamState = new Uint8Array(cap);
       this.chunkShadowState = new Uint8Array(cap);
+      this.chunkNearShadowState = new Uint8Array(cap);
       this.chunkTmpCamCls = new Uint8Array(cap);
       this.chunkTmpShCls = new Uint8Array(cap);
+      this.chunkTmpNearShCls = new Uint8Array(cap);
     }
     this.chunkCamState.fill(0, 0, numChunks);
     this.chunkShadowState.fill(0, 0, numChunks);
+    this.chunkNearShadowState.fill(0, 0, numChunks);
     this.cachedWorld = world;
     this.cachedStaticVersion = world.renderStaticVersion;
     this.cachedBrickCount = n;
@@ -2301,6 +2313,7 @@ export class RenderBatches {
     i: number,
     doCull: boolean,
     hasShadowFrustum: boolean,
+    hasNearShadowFrustum: boolean,
     quakeX: number,
     quakeZ: number,
     lightRefX: number,
@@ -2363,7 +2376,10 @@ export class RenderBatches {
         ex = whx + 0.25; ey = hy + 0.25; ez = whz + 0.25;
       }
       if (!this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, this.frustumPlanes)) {
-        const castsVisibleShadow = a >= 0.99 && hasShadowFrustum && this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, this.shadowFrustumPlanes);
+        const castsVisibleShadow = a >= 0.99 && (
+          (hasShadowFrustum && this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, this.shadowFrustumPlanes)) ||
+          (hasNearShadowFrustum && this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, this.nearShadowFrustumPlanes))
+        );
         if (!castsVisibleShadow) {
           this.lastCulledCount++;
           return;
@@ -2417,10 +2433,12 @@ export class RenderBatches {
     maxInst: number,
     isOpaque: boolean,
     checkCam: boolean,
-    checkShadow: boolean
+    checkShadow: boolean,
+    checkNearShadow = false
   ): number {
     const camP = this.frustumPlanes;
     const shP = this.shadowFrustumPlanes;
+    const shNearP = this.nearShadowFrustumPlanes;
     let culled = 0;
     for (let i = 0; i < count; i++) {
       const bo = i * 6;
@@ -2429,11 +2447,13 @@ export class RenderBatches {
       let visible = false;
       if (checkCam) {
         visible = this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, camP);
-        if (!visible && isOpaque && checkShadow) {
-          visible = this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, shP);
+        if (!visible && isOpaque) {
+          if (checkShadow) visible = this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, shP);
+          if (!visible && checkNearShadow) visible = this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, shNearP);
         }
-      } else if (checkShadow) {
-        visible = this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, shP);
+      } else {
+        if (checkShadow) visible = this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, shP);
+        if (!visible && checkNearShadow) visible = this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, shNearP);
       }
       if (!visible) {
         culled++;
@@ -2448,6 +2468,22 @@ export class RenderBatches {
     return dstCount;
   }
 
+  private cullChunkOpaqueSubBatches(
+    ch: StaticChunk,
+    checkCam: boolean,
+    checkShadow: boolean,
+    checkNearShadow: boolean
+  ): void {
+    const cnts = ch.counts;
+    const views = ch.views;
+    const bnds = ch.bounds;
+    if (cnts[SB_BO] > 0) this.brickOpaqueCount = this.cullSubBatch(views[SB_BO]!, bnds[SB_BO]!, cnts[SB_BO], this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, true, checkCam, checkShadow, checkNearShadow);
+    if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = this.cullSubBatch(views[SB_WO]!, bnds[SB_WO]!, cnts[SB_WO], this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, true, checkCam, checkShadow, checkNearShadow);
+    if (cnts[SB_SO] > 0) this.sphereCount = this.cullSubBatch(views[SB_SO]!, bnds[SB_SO]!, cnts[SB_SO], this.spheres, this.sphereCount, MAX_STATIC_SPHERE_INST, true, checkCam, checkShadow, checkNearShadow);
+    if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = this.cullSubBatch(views[SB_CO]!, bnds[SB_CO]!, cnts[SB_CO], this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_STATIC_PROP_INST, true, checkCam, checkShadow, checkNearShadow);
+    if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = this.cullSubBatch(views[SB_CWO]!, bnds[SB_CWO]!, cnts[SB_CWO], this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_STATIC_PROP_INST, true, checkCam, checkShadow, checkNearShadow);
+  }
+
   public buildFromWorld(
     world: WorldState,
     hideLocalSlot = -1,
@@ -2459,7 +2495,8 @@ export class RenderBatches {
     zeroToOneDepth = false,
     lightRefXArg?: number,
     lightRefYArg?: number,
-    lightRefZArg?: number
+    lightRefZArg?: number,
+    lightViewProjNear?: Float32Array
   ): void {
     this.brickOpaqueCount = 0;
     this.brickTranspCount = 0;
@@ -2484,10 +2521,14 @@ export class RenderBatches {
     const hasFrustum = !!viewProj;
     const doCull = hasFrustum && world.brickCount > 64;
     const hasShadowFrustum = hasFrustum && !!lightViewProj;
+    const hasNearShadowFrustum = hasFrustum && !!lightViewProjNear;
     if (hasFrustum && viewProj) {
       this.extractFrustumPlanes(viewProj, this.frustumPlanes, zeroToOneDepth);
       if (hasShadowFrustum && lightViewProj) {
         this.extractFrustumPlanes(lightViewProj, this.shadowFrustumPlanes, zeroToOneDepth);
+      }
+      if (hasNearShadowFrustum && lightViewProjNear) {
+        this.extractFrustumPlanes(lightViewProjNear, this.nearShadowFrustumPlanes, zeroToOneDepth);
       }
     }
 
@@ -2520,6 +2561,7 @@ export class RenderBatches {
         this.staticCachePopulated &&
         doCull === this.lastStaticDoCull &&
         hasShadowFrustum === this.lastStaticHasShadow &&
+        hasNearShadowFrustum === this.lastStaticHasNearShadow &&
         zeroToOneDepth === this.lastStaticZeroToOneDepth
       ) {
         if (!doCull) {
@@ -2534,6 +2576,12 @@ export class RenderBatches {
             const llvp = this.lastLightViewProj;
             for (let k = 0; k < 16; k++) {
               if (lightViewProj[k] !== llvp[k]) { same = false; break; }
+            }
+          }
+          if (same && hasNearShadowFrustum && lightViewProjNear) {
+            const llvpN = this.lastLightViewProjNear;
+            for (let k = 0; k < 16; k++) {
+              if (lightViewProjNear[k] !== llvpN[k]) { same = false; break; }
             }
           }
           staticHit = same;
@@ -2604,24 +2652,33 @@ export class RenderBatches {
           if (tc[SB_CWT] > 0) this.cwTranspCount = safeBulkCopy(this.cwTransp, this.cwTranspCount, MAX_CW_TRANSP_INST, fv[SB_CWT]!, tc[SB_CWT]);
 
           this.staticBrickShadowStart = 0;
+          this.staticBrickNearShadowStart = 0;
           this.staticBrickMainEnd = this.brickOpaqueCount;
+          this.staticBrickNearShadowEnd = this.brickOpaqueCount;
           this.staticWedgeShadowStart = 0;
+          this.staticWedgeNearShadowStart = 0;
           this.staticWedgeMainEnd = this.wedgeOpaqueCount;
+          this.staticWedgeNearShadowEnd = this.wedgeOpaqueCount;
         } else {
           const chunks = this.staticChunks;
           const numChunks = chunks.length;
           const camP = this.frustumPlanes;
           const shP = this.shadowFrustumPlanes;
+          const shNearP = this.nearShadowFrustumPlanes;
           const tmpCam = this.chunkTmpCamCls;
           const tmpSh = this.chunkTmpShCls;
+          const tmpShNear = this.chunkTmpNearShCls;
           const camSt = this.chunkCamState;
           const shSt = this.chunkShadowState;
+          const shNearSt = this.chunkNearShadowState;
+          const hasAnyShadow = hasShadowFrustum || hasNearShadowFrustum;
 
           const canReuseOpaque =
             !cacheRebuilt &&
             this.staticCachePopulated &&
             doCull === this.lastStaticDoCull &&
             hasShadowFrustum === this.lastStaticHasShadow &&
+            hasNearShadowFrustum === this.lastStaticHasNearShadow &&
             zeroToOneDepth === this.lastStaticZeroToOneDepth;
 
           let opaqueResidencyHit = canReuseOpaque;
@@ -2631,13 +2688,21 @@ export class RenderBatches {
             const cls = this.aabbFrustumClassify(ch.cx, ch.cy, ch.cz, ch.hx, ch.hy, ch.hz, camP);
             tmpCam[c] = cls;
             let sCls = 0;
-            if (hasShadowFrustum && ch.opaqueCount > 0) {
-              sCls = this.aabbFrustumClassify(ch.ocx, ch.ocy, ch.ocz, ch.ohx, ch.ohy, ch.ohz, shP);
+            let snCls = 0;
+            if (ch.opaqueCount > 0) {
+              if (hasShadowFrustum) {
+                sCls = this.aabbFrustumClassify(ch.ocx, ch.ocy, ch.ocz, ch.ohx, ch.ohy, ch.ohz, shP);
+              }
+              if (hasNearShadowFrustum) {
+                snCls = this.aabbFrustumClassify(ch.ocx, ch.ocy, ch.ocz, ch.ohx, ch.ohy, ch.ohz, shNearP);
+              }
             }
             tmpSh[c] = sCls;
+            tmpShNear[c] = snCls;
             if (opaqueResidencyHit && ch.opaqueCount > 0) {
               if (cls > 0 && camSt[c] !== 2) opaqueResidencyHit = false;
               else if (hasShadowFrustum && sCls > 0 && shSt[c] !== 2) opaqueResidencyHit = false;
+              else if (hasNearShadowFrustum && snCls > 0 && shNearSt[c] !== 2) opaqueResidencyHit = false;
             }
           }
 
@@ -2658,47 +2723,78 @@ export class RenderBatches {
                 if (ch.transpCount > 0) this.emitChunkTranspSubBatchesFull(ch);
               } else if (cls === 1) {
                 if (ch.transpCount > 0) this.cullChunkTranspSubBatches(ch);
-              } else if (hasShadowFrustum && tmpSh[c] > 0) {
+              } else if ((hasShadowFrustum && tmpSh[c] > 0) || (hasNearShadowFrustum && tmpShNear[c] > 0)) {
                 this.lastCulledCount += ch.transpCount;
               } else {
                 this.lastCulledCount += ch.totalCount;
               }
             }
           } else if (canReuseOpaque) {
-            // Moving camera crossed outside hysteresis envelope: re-pack static opaques with +48 stud padded
-            // chunk hysteresis in 3 decoupled segments [A: camOnly | B: camAndShadow | C: shadowOnly] so the
-            // next ~50-100 moving-camera frames hit opaqueResidencyHit with 0 GPU static re-uploads!
+            // Moving camera crossed outside hysteresis envelope: re-pack static opaques with padded
+            // chunk hysteresis in 5 decoupled segments:
+            // [Seg0: camOnly | Seg1: cam+FarOnly | Seg2: cam+Near | Seg3: offCam+Near | Seg4: offCam+FarOnly]
+            // Main draws [0..mainEnd), Far draws [shadowStart..staticCount), Near draws [nearStart..nearEnd).
             const HYSTERESIS_PAD = 48.0;
+            const NEAR_HYSTERESIS_PAD = 32.0;
             for (let c = 0; c < numChunks; c++) {
               const ch = chunks[c];
               if (ch.opaqueCount === 0) {
                 camSt[c] = 0;
                 shSt[c] = 0;
+                shNearSt[c] = 0;
                 continue;
               }
               const inCamPad = tmpCam[c] > 0 || this.aabbInFrustumFast(ch.ocx, ch.ocy, ch.ocz, ch.ohx + HYSTERESIS_PAD, ch.ohy + HYSTERESIS_PAD, ch.ohz + HYSTERESIS_PAD, camP);
-              const inShPad = hasShadowFrustum && (tmpSh[c] > 0 || this.aabbInFrustumFast(ch.ocx, ch.ocy, ch.ocz, ch.ohx + HYSTERESIS_PAD, ch.ohy + HYSTERESIS_PAD, ch.ohz + HYSTERESIS_PAD, shP));
+              const inFarPad = hasShadowFrustum && (tmpSh[c] > 0 || this.aabbInFrustumFast(ch.ocx, ch.ocy, ch.ocz, ch.ohx + HYSTERESIS_PAD, ch.ohy + HYSTERESIS_PAD, ch.ohz + HYSTERESIS_PAD, shP));
+              const inNearPad = hasNearShadowFrustum && (tmpShNear[c] > 0 || this.aabbInFrustumFast(ch.ocx, ch.ocy, ch.ocz, ch.ohx + NEAR_HYSTERESIS_PAD, ch.ohy + NEAR_HYSTERESIS_PAD, ch.ohz + NEAR_HYSTERESIS_PAD, shNearP));
               camSt[c] = inCamPad ? 2 : 0;
-              shSt[c] = inShPad ? 2 : 0;
+              shSt[c] = (inFarPad || inNearPad) ? 2 : 0;
+              shNearSt[c] = inNearPad ? 2 : 0;
             }
-            // Segment A: camera-only (far beyond shadow frustum; skipped by shadow pass)
-            if (hasShadowFrustum) {
+            // Seg 0: camera-only (outside both Far and Near shadow frustums)
+            if (hasAnyShadow) {
               for (let c = 0; c < numChunks; c++) {
                 if (camSt[c] === 2 && shSt[c] === 0) this.emitChunkOpaqueSubBatches(chunks[c]);
               }
             }
             this.staticBrickShadowStart = this.brickOpaqueCount;
             this.staticWedgeShadowStart = this.wedgeOpaqueCount;
-            // Segment B: visible in both camera and shadow (or all camera chunks when !hasShadowFrustum)
-            for (let c = 0; c < numChunks; c++) {
-              if (camSt[c] === 2 && (!hasShadowFrustum || shSt[c] === 2)) this.emitChunkOpaqueSubBatches(chunks[c]);
+            // Seg 1: camera + Far-only (outside Near cascade; skipped by Near shadow pass)
+            if (hasNearShadowFrustum && hasShadowFrustum) {
+              for (let c = 0; c < numChunks; c++) {
+                if (camSt[c] === 2 && shSt[c] === 2 && shNearSt[c] === 0) this.emitChunkOpaqueSubBatches(chunks[c]);
+              }
+            }
+            this.staticBrickNearShadowStart = this.brickOpaqueCount;
+            this.staticWedgeNearShadowStart = this.wedgeOpaqueCount;
+            // Seg 2: camera + Near (or camera + Far / all camera when !hasNearShadowFrustum)
+            if (hasNearShadowFrustum) {
+              for (let c = 0; c < numChunks; c++) {
+                if (camSt[c] === 2 && shNearSt[c] === 2) this.emitChunkOpaqueSubBatches(chunks[c]);
+              }
+            } else {
+              for (let c = 0; c < numChunks; c++) {
+                if (camSt[c] === 2 && (!hasShadowFrustum || shSt[c] === 2)) this.emitChunkOpaqueSubBatches(chunks[c]);
+              }
             }
             this.staticBrickMainEnd = this.brickOpaqueCount;
             this.staticWedgeMainEnd = this.wedgeOpaqueCount;
-            // Segment C: shadow-only (behind camera; skipped by main pass)
-            if (hasShadowFrustum) {
+            // Seg 3: off-camera + Near (or off-camera + Far when !hasNearShadowFrustum)
+            if (hasNearShadowFrustum) {
+              for (let c = 0; c < numChunks; c++) {
+                if (camSt[c] === 0 && shNearSt[c] === 2) this.emitChunkOpaqueSubBatches(chunks[c]);
+              }
+            } else if (hasShadowFrustum) {
               for (let c = 0; c < numChunks; c++) {
                 if (camSt[c] === 0 && shSt[c] === 2) this.emitChunkOpaqueSubBatches(chunks[c]);
+              }
+            }
+            this.staticBrickNearShadowEnd = this.brickOpaqueCount;
+            this.staticWedgeNearShadowEnd = this.wedgeOpaqueCount;
+            // Seg 4: off-camera + Far-only (outside Near cascade; skipped by Main & Near passes)
+            if (hasNearShadowFrustum && hasShadowFrustum) {
+              for (let c = 0; c < numChunks; c++) {
+                if (camSt[c] === 0 && shSt[c] === 2 && shNearSt[c] === 0) this.emitChunkOpaqueSubBatches(chunks[c]);
               }
             }
             // Exact transparent culling
@@ -2709,86 +2805,172 @@ export class RenderBatches {
                 if (ch.transpCount > 0) this.emitChunkTranspSubBatchesFull(ch);
               } else if (cls === 1) {
                 if (ch.transpCount > 0) this.cullChunkTranspSubBatches(ch);
-              } else if (hasShadowFrustum && tmpSh[c] > 0) {
+              } else if ((hasShadowFrustum && tmpSh[c] > 0) || (hasNearShadowFrustum && tmpShNear[c] > 0)) {
                 this.lastCulledCount += ch.transpCount;
               } else {
                 this.lastCulledCount += ch.totalCount;
               }
             }
           } else {
-            // Initial exact frustum + shadow cull (after rebuildStaticCache or mode change),
-            // emitted in 3 decoupled segments [A: camOnly | B: camAndShadow | C: shadowOnly]
-            // Segment A: fully inside camera, completely outside shadow frustum
-            if (hasShadowFrustum) {
+            // Initial exact frustum + dual-cascade shadow cull (after rebuildStaticCache or mode change),
+            // emitted in 5 decoupled segments:
+            // [Seg0: camOnly | Seg1: cam+FarOnly | Seg2: cam+Near | Seg3: offCam+Near | Seg4: offCam+FarOnly]
+            // Seg 0: camera-visible, completely outside both Far and Near shadow frustums
+            if (hasAnyShadow) {
               for (let c = 0; c < numChunks; c++) {
                 const ch = chunks[c];
-                if (tmpCam[c] === 2 && ch.opaqueCount > 0 && tmpSh[c] === 0) {
+                const cls = tmpCam[c];
+                if (cls === 0 || ch.opaqueCount === 0) continue;
+                if ((hasShadowFrustum && tmpSh[c] > 0) || (hasNearShadowFrustum && tmpShNear[c] > 0)) continue;
+                if (cls === 2) {
                   this.emitChunkOpaqueSubBatches(ch);
                   camSt[c] = 2;
-                  shSt[c] = 0;
+                } else {
+                  this.cullChunkOpaqueSubBatches(ch, true, false, false);
+                  camSt[c] = 1;
                 }
+                shSt[c] = 0;
+                shNearSt[c] = 0;
               }
             }
             this.staticBrickShadowStart = this.brickOpaqueCount;
             this.staticWedgeShadowStart = this.wedgeOpaqueCount;
 
-            // Segment B: camera-visible chunks that may also cast shadows (cls === 2 w/ shadow or cls === 1)
+            // Seg 1: camera-visible + Far-only (completely outside Near cascade)
+            if (hasNearShadowFrustum && hasShadowFrustum) {
+              for (let c = 0; c < numChunks; c++) {
+                const ch = chunks[c];
+                const cls = tmpCam[c];
+                if (cls === 0 || ch.opaqueCount === 0 || tmpSh[c] === 0 || tmpShNear[c] > 0) continue;
+                if (cls === 2 || tmpSh[c] === 2) {
+                  this.emitChunkOpaqueSubBatches(ch);
+                  camSt[c] = 2;
+                  shSt[c] = 2;
+                } else {
+                  this.cullChunkOpaqueSubBatches(ch, true, true, false);
+                  camSt[c] = 1;
+                  shSt[c] = 1;
+                }
+                shNearSt[c] = 0;
+              }
+            }
+            this.staticBrickNearShadowStart = this.brickOpaqueCount;
+            this.staticWedgeNearShadowStart = this.wedgeOpaqueCount;
+
+            // Seg 2: camera-visible + Near (or remaining camera-visible when !hasNearShadowFrustum)
             for (let c = 0; c < numChunks; c++) {
               const ch = chunks[c];
               const cls = tmpCam[c];
-              if (cls === 2) {
-                if (!hasShadowFrustum || tmpSh[c] > 0) {
+              if (cls === 0 || ch.opaqueCount === 0) continue;
+              if (hasNearShadowFrustum) {
+                const snCls = tmpShNear[c];
+                if (snCls === 0) continue;
+                const sCls = hasShadowFrustum ? tmpSh[c] : 0;
+                if (cls === 2 || snCls === 2 || sCls === 2) {
                   this.emitChunkOpaqueSubBatches(ch);
                   camSt[c] = 2;
-                  shSt[c] = hasShadowFrustum && ch.opaqueCount > 0 ? 2 : 0;
+                  shSt[c] = 2;
+                  shNearSt[c] = 2;
+                } else {
+                  this.cullChunkOpaqueSubBatches(ch, true, sCls > 0, true);
+                  camSt[c] = 1;
+                  shSt[c] = 1;
+                  shNearSt[c] = 1;
                 }
-                if (ch.transpCount > 0) this.emitChunkTranspSubBatchesFull(ch);
-              } else if (cls === 1) {
-                const cnts = ch.counts;
-                const views = ch.views;
-                const bnds = ch.bounds;
-                if (cnts[SB_BO] > 0) this.brickOpaqueCount = this.cullSubBatch(views[SB_BO]!, bnds[SB_BO]!, cnts[SB_BO], this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, true, true, hasShadowFrustum);
-                if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = this.cullSubBatch(views[SB_WO]!, bnds[SB_WO]!, cnts[SB_WO], this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, true, true, hasShadowFrustum);
-                if (cnts[SB_SO] > 0) this.sphereCount = this.cullSubBatch(views[SB_SO]!, bnds[SB_SO]!, cnts[SB_SO], this.spheres, this.sphereCount, MAX_STATIC_SPHERE_INST, true, true, hasShadowFrustum);
-                if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = this.cullSubBatch(views[SB_CO]!, bnds[SB_CO]!, cnts[SB_CO], this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_STATIC_PROP_INST, true, true, hasShadowFrustum);
-                if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = this.cullSubBatch(views[SB_CWO]!, bnds[SB_CWO]!, cnts[SB_CWO], this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_STATIC_PROP_INST, true, true, hasShadowFrustum);
-                if (ch.transpCount > 0) this.cullChunkTranspSubBatches(ch);
-                camSt[c] = 1;
-                shSt[c] = hasShadowFrustum && tmpSh[c] > 0 ? 1 : 0;
+              } else {
+                if (hasShadowFrustum && tmpSh[c] === 0) continue;
+                const sCls = hasShadowFrustum ? tmpSh[c] : 0;
+                if (cls === 2 || sCls === 2) {
+                  this.emitChunkOpaqueSubBatches(ch);
+                  camSt[c] = 2;
+                  shSt[c] = hasShadowFrustum ? 2 : 0;
+                } else {
+                  this.cullChunkOpaqueSubBatches(ch, true, hasShadowFrustum, false);
+                  camSt[c] = 1;
+                  shSt[c] = hasShadowFrustum ? 1 : 0;
+                }
+                shNearSt[c] = 0;
               }
             }
             this.staticBrickMainEnd = this.brickOpaqueCount;
             this.staticWedgeMainEnd = this.wedgeOpaqueCount;
 
-            // Segment C: completely outside camera frustum, inside shadow frustum (opaque only)
-            for (let c = 0; c < numChunks; c++) {
-              const ch = chunks[c];
-              if (tmpCam[c] !== 0) continue;
-              camSt[c] = 0;
-              if (hasShadowFrustum && ch.opaqueCount > 0) {
-                const sCls = tmpSh[c];
-                if (sCls === 0) {
-                  shSt[c] = 0;
-                  this.lastCulledCount += ch.totalCount;
-                } else if (sCls === 2) {
+            // Seg 3: off-camera + Near (or off-camera + Far when !hasNearShadowFrustum)
+            if (hasNearShadowFrustum) {
+              for (let c = 0; c < numChunks; c++) {
+                const ch = chunks[c];
+                if (tmpCam[c] !== 0 || ch.opaqueCount === 0) continue;
+                const snCls = tmpShNear[c];
+                if (snCls === 0) continue;
+                camSt[c] = 0;
+                const sCls = hasShadowFrustum ? tmpSh[c] : 0;
+                if (snCls === 2 || sCls === 2) {
                   this.emitChunkOpaqueSubBatches(ch);
                   shSt[c] = 2;
+                  shNearSt[c] = 2;
+                } else {
+                  this.cullChunkOpaqueSubBatches(ch, false, sCls > 0, true);
+                  shSt[c] = 1;
+                  shNearSt[c] = 1;
+                }
+              }
+            } else if (hasShadowFrustum) {
+              for (let c = 0; c < numChunks; c++) {
+                const ch = chunks[c];
+                if (tmpCam[c] !== 0 || ch.opaqueCount === 0) continue;
+                const sCls = tmpSh[c];
+                if (sCls === 0) continue;
+                camSt[c] = 0;
+                shNearSt[c] = 0;
+                if (sCls === 2) {
+                  this.emitChunkOpaqueSubBatches(ch);
+                  shSt[c] = 2;
+                } else {
+                  this.cullChunkOpaqueSubBatches(ch, false, true, false);
+                  shSt[c] = 1;
+                }
+              }
+            }
+            this.staticBrickNearShadowEnd = this.brickOpaqueCount;
+            this.staticWedgeNearShadowEnd = this.wedgeOpaqueCount;
+
+            // Seg 4: off-camera + Far-only (outside Near cascade)
+            if (hasNearShadowFrustum && hasShadowFrustum) {
+              for (let c = 0; c < numChunks; c++) {
+                const ch = chunks[c];
+                if (tmpCam[c] !== 0 || ch.opaqueCount === 0) continue;
+                const sCls = tmpSh[c];
+                if (sCls === 0 || tmpShNear[c] > 0) continue;
+                camSt[c] = 0;
+                shNearSt[c] = 0;
+                if (sCls === 2) {
+                  this.emitChunkOpaqueSubBatches(ch);
+                  shSt[c] = 2;
+                } else {
+                  this.cullChunkOpaqueSubBatches(ch, false, true, false);
+                  shSt[c] = 1;
+                }
+              }
+            }
+
+            // Exact transparent culling & culled count accounting for completely outside chunks
+            for (let c = 0; c < numChunks; c++) {
+              const ch = chunks[c];
+              const cls = tmpCam[c];
+              if (cls === 2) {
+                if (ch.transpCount > 0) this.emitChunkTranspSubBatchesFull(ch);
+              } else if (cls === 1) {
+                if (ch.transpCount > 0) this.cullChunkTranspSubBatches(ch);
+              } else {
+                camSt[c] = 0;
+                const inAnySh = ch.opaqueCount > 0 && ((hasShadowFrustum && tmpSh[c] > 0) || (hasNearShadowFrustum && tmpShNear[c] > 0));
+                if (inAnySh) {
                   this.lastCulledCount += ch.transpCount;
                 } else {
-                  const cnts = ch.counts;
-                  const views = ch.views;
-                  const bnds = ch.bounds;
-                  if (cnts[SB_BO] > 0) this.brickOpaqueCount = this.cullSubBatch(views[SB_BO]!, bnds[SB_BO]!, cnts[SB_BO], this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, true, false, true);
-                  if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = this.cullSubBatch(views[SB_WO]!, bnds[SB_WO]!, cnts[SB_WO], this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, true, false, true);
-                  if (cnts[SB_SO] > 0) this.sphereCount = this.cullSubBatch(views[SB_SO]!, bnds[SB_SO]!, cnts[SB_SO], this.spheres, this.sphereCount, MAX_STATIC_SPHERE_INST, true, false, true);
-                  if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = this.cullSubBatch(views[SB_CO]!, bnds[SB_CO]!, cnts[SB_CO], this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_STATIC_PROP_INST, true, false, true);
-                  if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = this.cullSubBatch(views[SB_CWO]!, bnds[SB_CWO]!, cnts[SB_CWO], this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_STATIC_PROP_INST, true, false, true);
-                  shSt[c] = 1;
-                  this.lastCulledCount += ch.transpCount;
+                  shSt[c] = 0;
+                  shNearSt[c] = 0;
+                  this.lastCulledCount += ch.totalCount;
                 }
-              } else {
-                shSt[c] = 0;
-                this.lastCulledCount += ch.totalCount;
               }
             }
           }
@@ -2809,10 +2991,12 @@ export class RenderBatches {
 
         this.lastStaticDoCull = doCull;
         this.lastStaticHasShadow = hasShadowFrustum;
+        this.lastStaticHasNearShadow = hasNearShadowFrustum;
         this.lastStaticZeroToOneDepth = zeroToOneDepth;
         if (doCull && viewProj) {
           this.lastViewProj.set(viewProj);
           if (hasShadowFrustum && lightViewProj) this.lastLightViewProj.set(lightViewProj);
+          if (hasNearShadowFrustum && lightViewProjNear) this.lastLightViewProjNear.set(lightViewProjNear);
         }
         this.staticCachePopulated = true;
         this.lastTranspBrickSortedPure = false;
@@ -2857,7 +3041,7 @@ export class RenderBatches {
       for (let d = 0; d < dynCount; d++) {
         const bi = dynIds[d];
         if (!bActive[bi]) continue;
-        this.emitSingleBrickLinear(world, bi, doCull, hasShadowFrustum, 0, 0, lightRefX, lightRefY, lightRefZ);
+        this.emitSingleBrickLinear(world, bi, doCull, hasShadowFrustum, hasNearShadowFrustum, 0, 0, lightRefX, lightRefY, lightRefZ);
       }
 
       // Smoothly fade lights near the 17th-closest (evicted) distance so moving through
@@ -2996,7 +3180,8 @@ export class RenderBatches {
       if (
         hasFrustum &&
         !this.aabbInFrustumFast(px, py + 3.5 * sy, pz, 4.0 * sxz * cullK, 4.5 * sy * cullK, 4.0 * sxz * cullK, this.frustumPlanes) &&
-        !(hasShadowFrustum && this.aabbInFrustumFast(px, py + 3.5 * sy, pz, 4.0 * sxz * cullK, 4.5 * sy * cullK, 4.0 * sxz * cullK, this.shadowFrustumPlanes))
+        !(hasShadowFrustum && this.aabbInFrustumFast(px, py + 3.5 * sy, pz, 4.0 * sxz * cullK, 4.5 * sy * cullK, 4.0 * sxz * cullK, this.shadowFrustumPlanes)) &&
+        !(hasNearShadowFrustum && this.aabbInFrustumFast(px, py + 3.5 * sy, pz, 4.0 * sxz * cullK, 4.5 * sy * cullK, 4.0 * sxz * cullK, this.nearShadowFrustumPlanes))
       ) {
         this.lastCulledCount++;
         continue;
@@ -3205,7 +3390,8 @@ export class RenderBatches {
       if (
         hasFrustum &&
         !this.aabbInFrustumFast(px, py + 3.0, pz, 3.5, 4.0, 3.5, this.frustumPlanes) &&
-        !(hasShadowFrustum && this.aabbInFrustumFast(px, py + 3.0, pz, 3.5, 4.0, 3.5, this.shadowFrustumPlanes))
+        !(hasShadowFrustum && this.aabbInFrustumFast(px, py + 3.0, pz, 3.5, 4.0, 3.5, this.shadowFrustumPlanes)) &&
+        !(hasNearShadowFrustum && this.aabbInFrustumFast(px, py + 3.0, pz, 3.5, 4.0, 3.5, this.nearShadowFrustumPlanes))
       ) {
         this.lastCulledCount++;
         continue;
@@ -3250,7 +3436,8 @@ export class RenderBatches {
         const rad = Math.hypot(world.dHalfX[i], world.dHalfY[i], world.dHalfZ[i]) + 0.5;
         if (
           !this.aabbInFrustumFast(world.dPosX[i], world.dPosY[i], world.dPosZ[i], rad, rad, rad, this.frustumPlanes) &&
-          !(hasShadowFrustum && this.aabbInFrustumFast(world.dPosX[i], world.dPosY[i], world.dPosZ[i], rad, rad, rad, this.shadowFrustumPlanes))
+          !(hasShadowFrustum && this.aabbInFrustumFast(world.dPosX[i], world.dPosY[i], world.dPosZ[i], rad, rad, rad, this.shadowFrustumPlanes)) &&
+          !(hasNearShadowFrustum && this.aabbInFrustumFast(world.dPosX[i], world.dPosY[i], world.dPosZ[i], rad, rad, rad, this.nearShadowFrustumPlanes))
         ) {
           this.lastCulledCount++;
           continue;
@@ -3333,7 +3520,8 @@ export class RenderBatches {
         const rad = t === PROJ_METEOR ? 2.5 : (t === PROJ_LAVA ? 1.8 : 1.2);
         if (
           !this.aabbInFrustumFast(x, y, z, rad, rad, rad, this.frustumPlanes) &&
-          !(hasShadowFrustum && this.aabbInFrustumFast(x, y, z, rad, rad, rad, this.shadowFrustumPlanes))
+          !(hasShadowFrustum && this.aabbInFrustumFast(x, y, z, rad, rad, rad, this.shadowFrustumPlanes)) &&
+          !(hasNearShadowFrustum && this.aabbInFrustumFast(x, y, z, rad, rad, rad, this.nearShadowFrustumPlanes))
         ) {
           this.lastCulledCount++;
           continue;

@@ -2267,3 +2267,224 @@ test('Bloco 1 #3/#12/#21: 1st-person viewmodel projects in front & right of came
   const danceSnapshot = Array.from(bDance.brickOpaque.subarray(0, bDance.brickOpaqueCount * 24));
   assert.notDeepEqual(danceSnapshot, idleSnapshot, 'EMOTE_DANCE must animate avatar pose');
 });
+
+test('CSM cascade culling: separates Near (42 studs) vs Far (165 studs) segments for static bricks & wedges, including Near-only, Far-only, both, and outside-both', () => {
+  const makeOrthoLight = (cx: number, cy: number, cz: number, halfExtent: number, farPlane: number) => {
+    const lProj = new Float32Array(16);
+    const lView = new Float32Array(16);
+    const lvp = new Float32Array(16);
+    mat4LookAt(lView, cx + 60, cy + 160, cz + 40, cx, cy, cz, 0, 1, 0);
+    mat4Ortho(lProj, -halfExtent, halfExtent, -halfExtent, halfExtent, 4, farPlane, false);
+    mat4Multiply(lvp, lProj, lView);
+    return lvp;
+  };
+
+  // Camera at (0, 22, 10) looking toward -Z (0, 2, -60)
+  const proj = new Float32Array(16);
+  const view = new Float32Array(16);
+  const vp = new Float32Array(16);
+  mat4Perspective(proj, (65 * Math.PI) / 180, 16 / 9, 0.25, 1800, false);
+  mat4LookAt(view, 0, 22, 10, 0, 2, -60, 0, 1, 0);
+  mat4Multiply(vp, proj, view);
+
+  // Near cascade: 42 studs centered at (0, 2, 0); Far cascade: 165 studs centered at (0, 2, 0)
+  const lvpNear = makeOrthoLight(0, 2, 0, 42, 480);
+  const lvpFar = makeOrthoLight(0, 2, 0, 165, 540);
+
+  const w = new WorldState();
+  // > 64 bricks so doCull is active:
+  // Zone 1 (cam=1, far=1, near=1): 60 bricks + 2 wedges around (0, 2, -16)
+  for (let i = 0; i < 60; i++) {
+    w.addBrick((i % 10) * 1.5 - 7, 2, -12 - Math.floor(i / 10) * 1.5, 1, 1, 1, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  w.addWedge(-2, 4, -16, 2, 2, 2, 0.2, 0.8, 0.3, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w.addWedge(2, 4, -16, 2, 2, 2, 0.2, 0.8, 0.3, 1, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+
+  // Zone 2 (cam=0, far=1, near=1): behind camera at z = +24 (inside Near 42 and Far 165)
+  w.addBrick(0, 2, 24, 2, 2, 2, 0.9, 0.2, 0.2, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w.addWedge(4, 2, 24, 2, 2, 2, 0.9, 0.2, 0.2, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+
+  // Zone 3 (cam=1, far=1, near=0): in front of camera at z = -100 (outside Near 42, inside Far 165)
+  w.addBrick(0, 2, -100, 2, 2, 2, 0.2, 0.4, 0.9, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w.addBrick(4, 2, -100, 2, 2, 2, 0.2, 0.4, 0.9, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w.addWedge(-4, 2, -100, 2, 2, 2, 0.2, 0.4, 0.9, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+
+  // Zone 4 (cam=0, far=1, near=0): behind camera at z = +105 (outside Near 42, inside Far 165)
+  w.addBrick(0, 2, 105, 2, 2, 2, 0.9, 0.6, 0.1, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w.addWedge(4, 2, 105, 2, 2, 2, 0.9, 0.6, 0.1, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+
+  // Zone 5 (cam=1, far=0, near=0): far in front of camera at z = -340 (outside both cascades)
+  w.addBrick(0, 10, -340, 4, 4, 4, 0.1, 0.9, 0.8, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w.addWedge(6, 10, -340, 4, 4, 4, 0.1, 0.9, 0.8, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+
+  // Zone 6 (cam=0, far=0, near=0): far behind camera at z = +340 (culled completely)
+  w.addBrick(0, 2, 340, 2, 2, 2, 0.1, 0.1, 0.1, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w.addWedge(4, 2, 340, 2, 2, 2, 0.1, 0.1, 0.1, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+
+  const batches = new RenderBatches();
+  batches.buildFromWorld(w, -1, vp, 0, 22, 10, lvpFar, false, 0, 22, 10, lvpNear);
+
+  // Bricks: Seg0=1 (z=-340), Seg1=2 (z=-100), Seg2=60 (z=-12..-20), Seg3=1 (z=+24), Seg4=1 (z=+105), Culled=1 (z=+340)
+  assert.equal(batches.staticBrickShadowStart, 1, 'Seg0 [0..1): cam-only brick outside both cascades');
+  assert.equal(batches.staticBrickNearShadowStart, 3, 'Seg1 [1..3): cam+Far bricks outside Near');
+  assert.equal(batches.staticBrickMainEnd, 63, 'Seg2 [3..63): cam+Near+Far bricks');
+  assert.equal(batches.staticBrickNearShadowEnd, 64, 'Seg3 [63..64): off-cam+Near+Far brick');
+  assert.equal(batches.staticBrickOpaqueCount, 65, 'Seg4 [64..65): off-cam+Far-only brick');
+
+  // Wedges: Seg0=1 (z=-340), Seg1=1 (z=-100), Seg2=2 (z=-16), Seg3=1 (z=+24), Seg4=1 (z=+105), Culled=1 (z=+340)
+  assert.equal(batches.staticWedgeShadowStart, 1, 'Wedge Seg0 [0..1): cam-only wedge');
+  assert.equal(batches.staticWedgeNearShadowStart, 2, 'Wedge Seg1 [1..2): cam+Far wedge outside Near');
+  assert.equal(batches.staticWedgeMainEnd, 4, 'Wedge Seg2 [2..4): cam+Near+Far wedges');
+  assert.equal(batches.staticWedgeNearShadowEnd, 5, 'Wedge Seg3 [4..5): off-cam+Near+Far wedge');
+  assert.equal(batches.staticWedgeOpaqueCount, 6, 'Wedge Seg4 [5..6): off-cam+Far-only wedge');
+
+  // Verify actual Z coordinates in each brick segment
+  const zAt = (buf: Float32Array, idx: number) => buf[idx * INSTANCE_FLOATS + 14];
+  assert.equal(zAt(batches.brickOpaque, 0), -340);
+  assert.equal(zAt(batches.brickOpaque, 1), -100);
+  assert.equal(zAt(batches.brickOpaque, 2), -100);
+  assert.equal(zAt(batches.brickOpaque, 63), 24);
+  assert.equal(zAt(batches.brickOpaque, 64), 105);
+
+  // Verify Near-only chunks (chunk inside Near, strictly OUTSIDE Far) for both cam-visible and off-cam
+  const lvpNearDisjoint = makeOrthoLight(0, 2, -340, 42, 480); // covers Zone 5 (z=-340) which is OUTSIDE Far (165)!
+  const bDisjoint = new RenderBatches();
+  bDisjoint.buildFromWorld(w, -1, vp, 0, 22, 10, lvpFar, false, 0, 22, 10, lvpNearDisjoint);
+  // Zone 5 (z=-340, cam=1, far=0, near=1) MUST be inside [staticBrickNearShadowStart .. staticBrickNearShadowEnd)
+  let foundNearOnlyBrick = false;
+  for (let i = bDisjoint.staticBrickNearShadowStart; i < bDisjoint.staticBrickNearShadowEnd; i++) {
+    if (Math.abs(zAt(bDisjoint.brickOpaque, i) - (-340)) < 0.1) foundNearOnlyBrick = true;
+  }
+  assert.ok(foundNearOnlyBrick, 'Near-only brick (outside Far) must be inside [staticBrickNearShadowStart..staticBrickNearShadowEnd)');
+  let foundNearOnlyWedge = false;
+  for (let i = bDisjoint.staticWedgeNearShadowStart; i < bDisjoint.staticWedgeNearShadowEnd; i++) {
+    if (Math.abs(zAt(bDisjoint.wedgeOpaque, i) - (-340)) < 0.1) foundNearOnlyWedge = true;
+  }
+  assert.ok(foundNearOnlyWedge, 'Near-only wedge (outside Far) must be inside [staticWedgeNearShadowStart..staticWedgeNearShadowEnd)');
+
+  // Off-camera Near-only chunk (z = +340, cam=0, far=0, near=1)
+  const lvpNearBehindDisjoint = makeOrthoLight(0, 2, 340, 42, 480);
+  const bBehindNearOnly = new RenderBatches();
+  bBehindNearOnly.buildFromWorld(w, -1, vp, 0, 22, 10, lvpFar, false, 0, 22, 10, lvpNearBehindDisjoint);
+  let foundOffCamNearOnly = false;
+  for (let i = bBehindNearOnly.staticBrickNearShadowStart; i < bBehindNearOnly.staticBrickNearShadowEnd; i++) {
+    if (Math.abs(zAt(bBehindNearOnly.brickOpaque, i) - 340) < 0.1) foundOffCamNearOnly = true;
+  }
+  assert.ok(foundOffCamNearOnly, 'Off-camera Near-only brick (outside cam & Far) must be emitted in Near shadow segment');
+  assert.ok(
+    bBehindNearOnly.staticBrickMainEnd <= bBehindNearOnly.staticBrickNearShadowEnd,
+    'Off-camera Near-only brick must remain after staticBrickMainEnd'
+  );
+
+  // Backward compatibility: omitting lightViewProjNear falls back Near range to Far range
+  const bCompat = new RenderBatches();
+  bCompat.buildFromWorld(w, -1, vp, 0, 22, 10, lvpFar, false, 0, 22, 10);
+  assert.equal(bCompat.staticBrickNearShadowStart, bCompat.staticBrickShadowStart);
+  assert.equal(bCompat.staticBrickNearShadowEnd, bCompat.staticBrickOpaqueCount);
+  assert.equal(bCompat.staticWedgeNearShadowStart, bCompat.staticWedgeShadowStart);
+  assert.equal(bCompat.staticWedgeNearShadowEnd, bCompat.staticWedgeOpaqueCount);
+});
+
+test('CSM cascade culling: chunk hysteresis avoids per-frame re-packs and re-packs when Near cascade moves outside envelope', async () => {
+  const makeOrthoLight = (cx: number, cy: number, cz: number, halfExtent: number, farPlane: number) => {
+    const lProj = new Float32Array(16);
+    const lView = new Float32Array(16);
+    const lvp = new Float32Array(16);
+    mat4LookAt(lView, cx + 60, cy + 160, cz + 40, cx, cy, cz, 0, 1, 0);
+    mat4Ortho(lProj, -halfExtent, halfExtent, -halfExtent, halfExtent, 4, farPlane, false);
+    mat4Multiply(lvp, lProj, lView);
+    return lvp;
+  };
+
+  const w = new WorldState();
+  // 400 bricks + 40 wedges across a wide multi-chunk grid (-200..+200)
+  for (let i = 0; i < 400; i++) {
+    const gx = (i % 20) * 20 - 200;
+    const gz = Math.floor(i / 20) * 20 - 200;
+    w.addBrick(gx, 2, gz, 4, 2, 4, 0.5, 0.6, 0.7, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+    if (i % 10 === 0) {
+      w.addWedge(gx, 4, gz, 4, 2, 4, 0.3, 0.8, 0.4, i % 4, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+    }
+  }
+
+  const batches = new RenderBatches();
+  let versionBumps = 0;
+  let prevVer = -1;
+
+  // Smooth pan 24 frames (1 stud/frame = 24 studs, within Near +32 stud hysteresis & Far +48 stud hysteresis)
+  for (let f = 0; f < 24; f++) {
+    const cx = f * 1.0;
+    const cam = makeCamera(cx, 28, 80, cx, 2, 0);
+    const lvpNear = makeOrthoLight(cx, 2, 0, 42, 480);
+    const lvpFar = makeOrthoLight(cx, 2, 0, 165, 540);
+    batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, lvpFar, false, cx, 2, 0, lvpNear);
+    if (batches.staticBrickOpaqueVersion !== prevVer) {
+      versionBumps++;
+      prevVer = batches.staticBrickOpaqueVersion;
+    }
+    const nearCount = batches.staticBrickNearShadowEnd - batches.staticBrickNearShadowStart;
+    const farCount = batches.staticBrickOpaqueCount - batches.staticBrickShadowStart;
+    assert.ok(nearCount > 0 && nearCount < farCount, `frame ${f}: expected 0 < nearCount (${nearCount}) < farCount (${farCount})`);
+    const nearWedgeCount = batches.staticWedgeNearShadowEnd - batches.staticWedgeNearShadowStart;
+    const farWedgeCount = batches.staticWedgeOpaqueCount - batches.staticWedgeShadowStart;
+    assert.ok(nearWedgeCount > 0 && nearWedgeCount < farWedgeCount, `frame ${f}: expected 0 < nearWedgeCount (${nearWedgeCount}) < farWedgeCount (${farWedgeCount})`);
+  }
+  assert.ok(versionBumps <= 2, `Expected <= 2 static opaque version bumps across 24 moving frames with CSM, got ${versionBumps}`);
+
+  // Static-camera fast-path: changing ONLY lightViewProjNear by +110 studs must invalidate fast-path & re-pack
+  const camStatic = makeCamera(0, 28, 80, 0, 2, 0);
+  const lvpFarStatic = makeOrthoLight(0, 2, 0, 165, 540);
+  const lvpNearA = makeOrthoLight(0, 2, 0, 42, 480);
+  const lvpNearB = makeOrthoLight(110, 2, 0, 42, 480);
+  batches.buildFromWorld(w, -1, camStatic.vp, camStatic.camX, camStatic.camY, camStatic.camZ, lvpFarStatic, false, 0, 2, 0, lvpNearA);
+  const verA = batches.staticBrickOpaqueVersion;
+  // Identical repeat -> zero bump
+  batches.buildFromWorld(w, -1, camStatic.vp, camStatic.camX, camStatic.camY, camStatic.camZ, lvpFarStatic, false, 0, 2, 0, lvpNearA);
+  assert.equal(batches.staticBrickOpaqueVersion, verA, 'Identical static frame with Near cascade must not bump version');
+  // Move ONLY Near cascade outside hysteresis -> MUST bump and include x=100..120 bricks in Near segment
+  batches.buildFromWorld(w, -1, camStatic.vp, camStatic.camX, camStatic.camY, camStatic.camZ, lvpFarStatic, false, 0, 2, 0, lvpNearB);
+  assert.notEqual(batches.staticBrickOpaqueVersion, verA, 'Moving Near cascade outside hysteresis must re-pack static opaque batches');
+  let foundNearB = false;
+  for (let i = batches.staticBrickNearShadowStart; i < batches.staticBrickNearShadowEnd; i++) {
+    const x = batches.brickOpaque[i * INSTANCE_FLOATS + 12];
+    const z = batches.brickOpaque[i * INSTANCE_FLOATS + 14];
+    if (Math.abs(x - 100) < 1 && Math.abs(z) < 1) foundNearB = true;
+  }
+  assert.ok(foundNearB, 'Brick at (100, 2, 0) must enter Near shadow segment after moving Near cascade to x=110');
+
+  const { readFileSync } = await import('node:fs');
+  const gameSrc = readFileSync(new URL('./game.ts', import.meta.url), 'utf8');
+  // Small world (!doCull, <= 64 bricks) exposes full static range for Near cascade too
+  const wSmall = new WorldState();
+  wSmall.addBrick(0, 2, 0, 2, 2, 2, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  wSmall.addWedge(4, 2, 0, 2, 2, 2, 0.2, 0.8, 0.3, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  const bSmall = new RenderBatches();
+  bSmall.buildFromWorld(wSmall, -1, camStatic.vp, camStatic.camX, camStatic.camY, camStatic.camZ, lvpFarStatic, false, 0, 2, 0, lvpNearA);
+  assert.equal(bSmall.staticBrickNearShadowStart, 0);
+  assert.equal(bSmall.staticBrickNearShadowEnd, 1);
+  assert.equal(bSmall.staticWedgeNearShadowStart, 0);
+  assert.equal(bSmall.staticWedgeNearShadowEnd, 1);
+
+  // Off-screen dynamic brick & projectile inside Near-only cascade are retained
+  const wDyn = new WorldState();
+  for (let i = 0; i < 66; i++) {
+    wDyn.addBrick((i % 11) * 2 - 10, 2, -15 - Math.floor(i / 11) * 2, 1.5, 1.5, 1.5, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  const dynIdx = wDyn.addBrick(0, 4, 220, 2, 2, 2, 1, 0.2, 0.2, MAT_SMOOTH, BF_SOLID | BF_DYNAMIC, 1.0, 0);
+  assert.ok(dynIdx >= 0);
+  wDyn.prActive[0] = 1;
+  wDyn.prType[0] = PROJ_ROCKET;
+  wDyn.prPosX[0] = 0; wDyn.prPosY[0] = 6; wDyn.prPosZ[0] = 220;
+  const lvpNearDyn = makeOrthoLight(0, 4, 220, 42, 480);
+  const bDyn = new RenderBatches();
+  bDyn.buildFromWorld(wDyn, -1, camStatic.vp, camStatic.camX, camStatic.camY, camStatic.camZ, lvpFarStatic, false, 0, 2, 0, lvpNearDyn);
+  assert.equal(bDyn.brickOpaqueCount, bDyn.staticBrickOpaqueCount + 1, 'Off-screen dynamic brick in Near-only cascade must be retained');
+  assert.equal(bDyn.sphereCount, 1, 'Off-screen projectile in Near-only cascade must be retained');
+
+  // Verify game.ts passes both lightViewProjFarMat (Far) and lightViewProjMat (Near) to buildFromWorld
+  assert.match(
+    gameSrc,
+    /this\.batches\.buildFromWorld\(\s*this\.world,[\s\S]*?this\.lightViewProjFarMat[\s\S]*?this\.lightViewProjMat[\s\S]*?\)/,
+    'game.ts must pass both lightViewProjFarMat (Far) and lightViewProjMat (Near) to buildFromWorld'
+  );
+});

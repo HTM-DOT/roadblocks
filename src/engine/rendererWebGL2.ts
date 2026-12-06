@@ -87,8 +87,8 @@ out vec3 vLocalPos;
 out vec3 vLocalNorm;
 out vec4 vColor;
 out vec4 vParams;
-out vec4 vLightPos;
-out vec4 vLightPosFar;
+out vec3 vLightPos;
+out vec3 vLightPosFar;
 out vec3 vTanX;
 out vec3 vTanZ;
 
@@ -111,42 +111,15 @@ void main() {
   vLocalNorm = aNorm;
   vColor = iColor;
   vParams = iParams;
-  vLightPos = uLightVP * vec4(wp.xyz + wn * 0.14, 1.0);
-  vLightPosFar = uLightVPFar * vec4(wp.xyz + wn * 0.28, 1.0);
+  vLightPos = (uLightVP * vec4(wp.xyz + wn * 0.14, 1.0)).xyz * 0.5 + 0.5;
+  vLightPosFar = (uLightVPFar * vec4(wp.xyz + wn * 0.28, 1.0)).xyz * 0.5 + 0.5;
   vTanX = rx;
   vTanZ = rz;
   gl_Position = uViewProj * wp;
 }
 `;
 
-const FS_MAIN = `#version 300 es
-precision highp float;
-in vec3 vWorldPos;
-in vec3 vWorldNorm;
-in vec3 vLocalPos;
-in vec3 vLocalNorm;
-in vec4 vColor;
-in vec4 vParams;
-in vec4 vLightPos;
-in vec4 vLightPosFar;
-in vec3 vTanX;
-in vec3 vTanZ;
-
-uniform vec4 uCamPos;
-uniform vec4 uSunDir;
-uniform vec4 uSkyZenith;
-uniform vec4 uSkyHorizon;
-uniform vec4 uFogColor;
-uniform vec4 uSunColor;
-uniform int uPointLightCount;
-uniform vec4 uPointLightPos[16];
-uniform vec4 uPointLightCol[16];
-uniform highp sampler2DShadow uShadowMap;
-uniform sampler2D uLiveDecalAtlas;
-uniform float uCsmEnabled;
-
-out vec4 fragColor;
-
+const FS_AVATAR_HELPERS = `
 vec4 sampleLiveDecal(int slot, float nx, float ny) {
   float col = float(slot - (slot / 16) * 16);
   float row = float(slot / 16);
@@ -1094,7 +1067,9 @@ vec3 evalTShirt(vec3 lp, vec3 ln, vec3 baseCol, int tid) {
   }
   return baseCol;
 }
+`;
 
+const FS_SHADOW_HELPERS = `
 float sampleShadowTile(vec3 proj, vec2 tileMin, vec2 tileScale, float texel, float bias, bool applyFade) {
   float depth = clamp(proj.z - bias, 0.0, 1.0);
   vec2 baseUv = tileMin + proj.xy * tileScale;
@@ -1114,17 +1089,15 @@ float sampleShadowTile(vec3 proj, vec2 tileMin, vec2 tileScale, float texel, flo
   return mix(1.0, rawShadow, borderFade);
 }
 
-float sampleShadowCSM(vec4 lpNear, vec4 lpFar, float texel, float dist) {
+float sampleShadowCSM(vec3 p0, vec3 p1, float texel, float dist) {
   if (uCsmEnabled > 0.5) {
     float distFade = smoothstep(185.0, 215.0, dist);
     if (distFade >= 1.0) return 1.0;
-    vec3 p0 = lpNear.xyz / lpNear.w * 0.5 + 0.5;
     float edge0 = min(min(p0.x, 1.0 - p0.x), min(p0.y, 1.0 - p0.y));
     bool in0 = edge0 > 0.02 && p0.z >= 0.0 && p0.z <= 1.0;
     if (in0) {
       float s0 = sampleShadowTile(p0, vec2(0.0, 0.0), vec2(0.5, 0.5), texel, 0.0010, false);
       if (edge0 >= 0.08) return mix(s0, 1.0, distFade);
-      vec3 p1 = lpFar.xyz / lpFar.w * 0.5 + 0.5;
       float s1 = 1.0;
       if (p1.x >= 0.0 && p1.x <= 1.0 && p1.y >= 0.0 && p1.y <= 1.0 && p1.z >= 0.0 && p1.z <= 1.0) {
         s1 = sampleShadowTile(p1, vec2(0.5, 0.0), vec2(0.5, 0.5), texel, 0.0022, true);
@@ -1132,7 +1105,6 @@ float sampleShadowCSM(vec4 lpNear, vec4 lpFar, float texel, float dist) {
       float blend = smoothstep(0.02, 0.08, edge0);
       return mix(mix(s1, s0, blend), 1.0, distFade);
     }
-    vec3 p1 = lpFar.xyz / lpFar.w * 0.5 + 0.5;
     if (p1.x >= 0.0 && p1.x <= 1.0 && p1.y >= 0.0 && p1.y <= 1.0 && p1.z >= 0.0 && p1.z <= 1.0) {
       float s1 = sampleShadowTile(p1, vec2(0.5, 0.0), vec2(0.5, 0.5), texel, 0.0022, true);
       return mix(s1, 1.0, distFade);
@@ -1140,19 +1112,78 @@ float sampleShadowCSM(vec4 lpNear, vec4 lpFar, float texel, float dist) {
     return 1.0;
   }
   if (dist > 95.0) return 1.0;
-  vec3 proj = lpNear.xyz / lpNear.w * 0.5 + 0.5;
-  if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
+  if (p0.x < 0.0 || p0.x > 1.0 || p0.y < 0.0 || p0.y > 1.0 || p0.z < 0.0 || p0.z > 1.0) {
     return 1.0;
   }
-  return sampleShadowTile(proj, vec2(0.0, 0.0), vec2(1.0, 1.0), texel, 0.0012, true);
+  return sampleShadowTile(p0, vec2(0.0, 0.0), vec2(1.0, 1.0), texel, 0.0012, true);
 }
+`;
+
+function buildMainFS(variant: 'opaque' | 'avatar' | 'transp'): string {
+  const isAvatar = variant === 'avatar';
+  const isTransp = variant === 'transp';
+  return `#version 300 es
+precision highp float;
+in vec3 vWorldPos;
+in vec3 vWorldNorm;
+in vec3 vLocalPos;
+in vec3 vLocalNorm;
+in vec4 vColor;
+in vec4 vParams;
+in vec3 vLightPos;
+in vec3 vLightPosFar;
+in vec3 vTanX;
+in vec3 vTanZ;
+
+uniform vec4 uCamPos;
+uniform vec4 uSunDir;
+uniform vec4 uSkyZenith;
+uniform vec4 uSkyHorizon;
+uniform vec4 uFogColor;
+uniform vec4 uSunColor;
+uniform int uPointLightCount;
+uniform vec4 uPointLightPos[16];
+uniform vec4 uPointLightCol[16];
+uniform highp sampler2DShadow uShadowMap;
+${isAvatar ? 'uniform sampler2D uLiveDecalAtlas;' : ''}
+uniform float uCsmEnabled;
+
+out vec4 fragColor;
+${isAvatar ? FS_AVATAR_HELPERS : ''}
+${FS_SHADOW_HELPERS}
 
 void main() {
   int matType = int(vParams.x + 0.5);
   vec3 sc = vParams.yzw;
   vec3 baseCol = vColor.rgb;
+  ${isTransp ? `if (matType == 12) {
+    if (!gl_FrontFacing) discard;
+    float r2 = dot(vLocalPos.xz * 2.0, vLocalPos.xz * 2.0);
+    float csAlpha = vColor.a * (1.0 - smoothstep(0.30, 1.0, r2));
+    if (csAlpha <= 0.005) discard;
+    vec3 toCamCs = uCamPos.xyz - vWorldPos;
+    float distCs = length(toCamCs);
+    vec3 litCs = baseCol;
+    float fogDensCs = uSkyHorizon.w;
+    float fogStartCs = mix(185.0, 28.0, fogDensCs);
+    float fogRangeCs = mix(620.0, 105.0, fogDensCs);
+    float fogMaxCs = mix(0.68, 0.92, fogDensCs);
+    float fogAmtCs = max(clamp((distCs - fogStartCs) / fogRangeCs, 0.0, fogMaxCs), smoothstep(950.0, 2250.0, distCs) * 0.96);
+    if (fogAmtCs > 0.0) {
+      vec3 Vcs = toCamCs / max(distCs, 0.0001);
+      float svCs = max(dot(-Vcs, uSunDir.xyz), 0.0);
+      float svCs2 = svCs * svCs;
+      float sunScatterCs = (svCs2 * svCs2 * svCs2) * (1.0 - fogDensCs * 0.65) * 0.22;
+      vec3 fogColCs = clamp(uFogColor.xyz + uSunColor.xyz * sunScatterCs + vec3(uFogColor.w * 0.35), 0.0, 1.0);
+      litCs = mix(litCs, fogColCs, fogAmtCs);
+    }
+    vec3 softLitCs = litCs / (vec3(1.0) + max(litCs - vec3(1.0), vec3(0.0)) * 0.45);
+    vec3 finalRgbCs = clamp(pow(clamp(softLitCs, 0.0, 1.35), vec3(0.96)), 0.0, 1.0);
+    fragColor = vec4(finalRgbCs, csAlpha);
+    return;
+  }` : ''}
   vec3 N = normalize(vWorldNorm);
-  if (!gl_FrontFacing) N = -N;
+  ${isTransp ? 'if (!gl_FrontFacing) N = -N;' : ''}
   float specPow = 48.0;
   float specStr = 0.34;
   float emissive = 0.0;
@@ -1188,13 +1219,13 @@ void main() {
   } else if (matType == 2) {
     emissive = 0.72;
     specStr = 0.55;
-  } else if (matType == 3) {
+  }${isAvatar ? ` else if (matType == 3) {
     if (vLocalPos.z >= 0.20) {
       vec4 face = evalClassicFace(vLocalPos, vParams.y);
       baseCol = mix(baseCol, face.rgb, face.a);
       specStr = 0.40 * (1.0 - face.a * 0.8);
     }
-  } else if (matType == 4) {
+  }` : ''} else if (matType == 4) {
     float u;
     float v;
     if (abs(vLocalNorm.y) > 0.5) {
@@ -1238,23 +1269,25 @@ void main() {
       }
       baseCol *= 1.0 - shade * aa;
     }
-  } else if (matType == 6) {
+  }${isAvatar ? ` else if (matType == 6) {
     int tshirtId = int(vParams.y + 0.5);
     if (tshirtId > 0 && vLocalNorm.z >= 0.7) {
       baseCol = evalTShirt(vLocalPos, vLocalNorm, baseCol, tshirtId);
     }
-  } else if (matType == 5) {
+  }` : ''} else if (matType == 5) {
     if (vLocalNorm.y > 0.7) {
       vec2 p = vLocalPos.xz * 2.0;
       float d = length(p);
       float ring = smoothstep(0.55, 0.62, d) * (1.0 - smoothstep(0.75, 0.82, d));
       float ang = atan(p.y, p.x);
-      float rays = pow(abs(cos(ang * 4.0)), 6.0) * (1.0 - smoothstep(0.15, 0.56, d));
+      float c4 = cos(ang * 4.0);
+      float c4_2 = c4 * c4;
+      float rays = (c4_2 * c4_2 * c4_2) * (1.0 - smoothstep(0.15, 0.56, d));
       float center = 1.0 - smoothstep(0.14, 0.20, d);
       float decal = clamp(ring + rays * 0.85 + center, 0.0, 1.0);
       baseCol = mix(baseCol, vec3(0.98, 0.99, 1.0), decal * 0.88);
     }
-  } else if (matType == 11) {
+  }${isTransp ? ` else if (matType == 11) {
     // Discard exterior back-faces of water volumes (eliminates interior bottom/wall sky-fresnel
     // shimmer & seam double-blending) while keeping underwater back-faces visible (+0.45 margin).
     if (!gl_FrontFacing) {
@@ -1282,12 +1315,12 @@ void main() {
     }
     specPow = 96.0;
     specStr = 0.85;
-  }
+  }` : ''}
 
-  float dist = length(uCamPos.xyz - vWorldPos);
-  vec3 L = normalize(uSunDir.xyz);
-  vec3 V = normalize(uCamPos.xyz - vWorldPos);
-  vec3 H = normalize(L + V);
+  vec3 toCam = uCamPos.xyz - vWorldPos;
+  float dist = length(toCam);
+  vec3 V = toCam / max(dist, 0.0001);
+  vec3 L = uSunDir.xyz;
   float ndotl = max(dot(N, L), 0.0);
   float hemi = N.y * 0.5 + 0.5;
   float ambTint = uSkyZenith.w;
@@ -1296,18 +1329,28 @@ void main() {
   vec3 skyAmb = mix(vec3(0.34, 0.43, 0.56), mix(uSkyHorizon.xyz, uSkyZenith.xyz, 0.50) * 0.54, 0.35);
   vec3 gndAmb = mix(vec3(0.18, 0.22, 0.30), uSkyHorizon.xyz * 0.24, 0.30);
   vec3 ambient = mix(gndAmb, skyAmb, hemi) * ambTint + vec3(flash * 0.45);
-  float shadow = (matType == 2 || matType == 12 || ndotl <= 0.0 || dist > 220.0) ? 1.0 : sampleShadowCSM(vLightPos, vLightPosFar, uSunDir.w, dist);
+  float shadow = (matType == 2 || ndotl <= 0.0 || dist > 220.0) ? 1.0 : sampleShadowCSM(vLightPos, vLightPosFar, uSunDir.w, dist);
   vec3 sunCol = uSunColor.xyz;
-  float spec = pow(max(dot(N, H), 0.0), specPow) * specStr * shadow * step(0.01, ndotl);
-  float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
-
-  vec3 lit = (matType == 12) ? baseCol : (baseCol * (ambient + sunCol * ndotl * shadow * 0.88) + sunCol * spec);
-  if (matType == 11) {
-    lit = mix(lit, uSkyHorizon.xyz * 0.95 + sunCol * 0.15, fresnel * 0.52);
+  float spec = 0.0;
+  if (ndotl > 0.01 && shadow > 0.001) {
+    vec3 H = normalize(L + V);
+    float ndoth = max(dot(N, H), 0.0);
+    if (ndoth > 0.0) {
+      spec = pow(ndoth, specPow) * specStr * shadow;
+    }
   }
 
+  vec3 lit = baseCol * (ambient + sunCol * ndotl * shadow * 0.88) + sunCol * spec;
+  ${isTransp ? `float outAlpha = vColor.a;
+  if (matType == 11) {
+    float f1 = 1.0 - max(dot(N, V), 0.0);
+    float fresnel = f1 * f1 * f1;
+    lit = mix(lit, uSkyHorizon.xyz * 0.95 + sunCol * 0.15, fresnel * 0.52);
+    outAlpha = clamp(vColor.a + fresnel * 0.26, 0.35, 0.94);
+  }` : ''}
+
   // Distance LOD: skip point light loop beyond 220 studs
-  if (matType != 2 && matType != 12 && uPointLightCount > 0 && dist < 220.0) {
+  if (matType != 2 && uPointLightCount > 0 && dist < 220.0) {
     for (int pi = 0; pi < 16; pi++) {
       if (pi >= uPointLightCount) break;
       vec4 plP = uPointLightPos[pi];
@@ -1336,23 +1379,25 @@ void main() {
   float fogAmt = clamp((dist - fogStart) / fogRange, 0.0, fogMax);
   float farFade = smoothstep(950.0, 2250.0, dist) * 0.96;
   fogAmt = max(fogAmt, farFade);
-  float sunScatter = pow(max(dot(-V, L), 0.0), 6.0) * (1.0 - fogDens * 0.65) * 0.22;
-  vec3 fogCol = clamp(uFogColor.xyz + sunCol * sunScatter + vec3(flash * 0.35), 0.0, 1.0);
-  lit = mix(lit, fogCol, fogAmt);
+  if (fogAmt > 0.0) {
+    float sv = max(dot(-V, L), 0.0);
+    float sv2 = sv * sv;
+    float sunScatter = (sv2 * sv2 * sv2) * (1.0 - fogDens * 0.65) * 0.22;
+    vec3 fogCol = clamp(uFogColor.xyz + sunCol * sunScatter + vec3(flash * 0.35), 0.0, 1.0);
+    lit = mix(lit, fogCol, fogAmt);
+  }
 
   // Crisp BrickColor response with gentle HDR highlight rolloff only above 1.0
   vec3 softLit = lit / (vec3(1.0) + max(lit - vec3(1.0), vec3(0.0)) * 0.45);
   vec3 finalRgb = clamp(pow(clamp(softLit, 0.0, 1.35), vec3(0.96)), 0.0, 1.0);
-  float outAlpha = (matType == 11) ? clamp(vColor.a + fresnel * 0.26, 0.35, 0.94) : vColor.a;
-  if (matType == 12) {
-    if (!gl_FrontFacing) discard;
-    float r2 = dot(vLocalPos.xz * 2.0, vLocalPos.xz * 2.0);
-    outAlpha *= 1.0 - smoothstep(0.30, 1.0, r2);
-    if (outAlpha <= 0.005) discard;
-  }
-  fragColor = vec4(finalRgb, outAlpha);
+  fragColor = vec4(finalRgb, ${isTransp ? 'outAlpha' : 'vColor.a'});
 }
 `;
+}
+
+const FS_OPAQUE = buildMainFS('opaque');
+const FS_AVATAR = buildMainFS('avatar');
+const FS_TRANSP = buildMainFS('transp');
 
 const VS_SKY = `#version 300 es
 precision highp float;
@@ -1470,6 +1515,25 @@ interface GLMesh {
   indexCount: number;
 }
 
+interface MainProgramUniforms {
+  uViewProj: WebGLUniformLocation | null;
+  uLightVP: WebGLUniformLocation | null;
+  uLightVPFar: WebGLUniformLocation | null;
+  uQuakeOffset: WebGLUniformLocation | null;
+  uCsmEnabled: WebGLUniformLocation | null;
+  uCamPos: WebGLUniformLocation | null;
+  uSunDir: WebGLUniformLocation | null;
+  uSkyZenith: WebGLUniformLocation | null;
+  uSkyHorizon: WebGLUniformLocation | null;
+  uFogColor: WebGLUniformLocation | null;
+  uSunColor: WebGLUniformLocation | null;
+  uPointLightCount: WebGLUniformLocation | null;
+  uPointLightPos: WebGLUniformLocation | null;
+  uPointLightCol: WebGLUniformLocation | null;
+  uShadowMap: WebGLUniformLocation | null;
+  uLiveDecalAtlas: WebGLUniformLocation | null;
+}
+
 export class WebGL2FallbackRenderer implements IRenderer {
   public readonly backend = 'WebGL2' as const;
   public readonly tier = 'webgl2-compat' as const;
@@ -1482,34 +1546,25 @@ export class WebGL2FallbackRenderer implements IRenderer {
   private viewportWidth = 1280;
   private viewportHeight = 720;
 
-  private progMain!: WebGLProgram;
+  private progOpaque!: WebGLProgram;
+  private progAvatar!: WebGLProgram;
+  private progTransp!: WebGLProgram;
   private progSky!: WebGLProgram;
   private shadowProg!: WebGLProgram;
   private skyVao!: WebGLVertexArrayObject;
   private shadowFbo: WebGLFramebuffer | null = null;
   private shadowTex: WebGLTexture | null = null;
+  private staticShadowFbo: WebGLFramebuffer | null = null;
+  private staticShadowTex: WebGLTexture | null = null;
 
-  private uViewProj: WebGLUniformLocation | null = null;
-  private uLightVP: WebGLUniformLocation | null = null;
-  private uLightVPFar: WebGLUniformLocation | null = null;
-  private uCsmEnabled: WebGLUniformLocation | null = null;
-  private uCamPos: WebGLUniformLocation | null = null;
-  private uSunDir: WebGLUniformLocation | null = null;
-  private uMainSkyZenith: WebGLUniformLocation | null = null;
-  private uMainSkyHorizon: WebGLUniformLocation | null = null;
-  private uMainFogColor: WebGLUniformLocation | null = null;
-  private uMainSunColor: WebGLUniformLocation | null = null;
-  private uPointLightCount: WebGLUniformLocation | null = null;
-  private uPointLightPos: WebGLUniformLocation | null = null;
-  private uPointLightCol: WebGLUniformLocation | null = null;
-  private uShadowMap: WebGLUniformLocation | null = null;
-  private uLiveDecalAtlas: WebGLUniformLocation | null = null;
+  private uOpaque!: MainProgramUniforms;
+  private uAvatar!: MainProgramUniforms;
+  private uTransp!: MainProgramUniforms;
   private liveDecalTex: WebGLTexture | null = null;
   private liveDecalVer = -1;
 
   private uShadowLightVP: WebGLUniformLocation | null = null;
   private uShadowQuakeOffset: WebGLUniformLocation | null = null;
-  private uMainQuakeOffset: WebGLUniformLocation | null = null;
   private readonly emptyDecalPixel = new Uint8Array(4);
 
   private uSkyInvVP: WebGLUniformLocation | null = null;
@@ -1544,9 +1599,20 @@ export class WebGL2FallbackRenderer implements IRenderer {
   private lastShadowQuakeX = 0;
   private lastShadowQuakeZ = 0;
   private shadowValid = false;
+  private staticShadowValid = false;
   private lastShadowDynCount = -1;
   private lastShadowCsm = false;
   private lastShadowLvpFar = new Float32Array(16);
+  private lastShadowBrickShadowStart = -1;
+  private lastShadowBrickNearStart = -1;
+  private lastShadowBrickNearEnd = -1;
+  private lastShadowBrickStaticCount = -1;
+  private lastShadowWedgeShadowStart = -1;
+  private lastShadowWedgeNearStart = -1;
+  private lastShadowWedgeNearEnd = -1;
+  private lastShadowWedgeStaticCount = -1;
+  private lastShadowSphereStaticCount = -1;
+  private lastShadowPropStaticCount = new Int32Array(PROP_MESH_COUNT).fill(-1);
   private lastStaticBrickVer = -1;
   private lastStaticWedgeVer = -1;
   private uploadedSpheresStaticVersion = -1;
@@ -1587,6 +1653,26 @@ export class WebGL2FallbackRenderer implements IRenderer {
       this.lastCylTranspVer = -1;
       this.lastCwTranspVer = -1;
       this.liveDecalVer = -1;
+      this.shadowValid = false;
+      this.staticShadowValid = false;
+      this.lastShadowBrickVer = -1;
+      this.lastShadowWedgeVer = -1;
+      this.lastShadowSphereVer = -1;
+      this.lastShadowPropVer.fill(-1);
+      this.lastShadowBrickShadowStart = -1;
+      this.lastShadowBrickNearStart = -1;
+      this.lastShadowBrickNearEnd = -1;
+      this.lastShadowBrickStaticCount = -1;
+      this.lastShadowWedgeShadowStart = -1;
+      this.lastShadowWedgeNearStart = -1;
+      this.lastShadowWedgeNearEnd = -1;
+      this.lastShadowWedgeStaticCount = -1;
+      this.lastShadowSphereStaticCount = -1;
+      this.lastShadowPropStaticCount.fill(-1);
+      this.lastShadowQuakeX = 0;
+      this.lastShadowQuakeZ = 0;
+      this.lastShadowDynCount = -1;
+      this.lastShadowCsm = false;
       this.contextLost = false;
     } catch {
       this.contextLost = true;
@@ -1608,28 +1694,21 @@ export class WebGL2FallbackRenderer implements IRenderer {
     const gl = this.gl;
     this.shadowFbo = null;
     this.shadowTex = null;
+    this.staticShadowFbo = null;
+    this.staticShadowTex = null;
+    this.shadowValid = false;
+    this.staticShadowValid = false;
 
-    this.progMain = this.compile(VS_MAIN, FS_MAIN);
+    this.progOpaque = this.compile(VS_MAIN, FS_OPAQUE);
+    this.progAvatar = this.compile(VS_MAIN, FS_AVATAR);
+    this.progTransp = this.compile(VS_MAIN, FS_TRANSP);
     this.progSky = this.compile(VS_SKY, FS_SKY);
     this.shadowProg = this.compile(VS_SHADOW, FS_SHADOW);
     this.skyVao = gl.createVertexArray()!;
 
-    this.uViewProj = gl.getUniformLocation(this.progMain, 'uViewProj');
-    this.uLightVP = gl.getUniformLocation(this.progMain, 'uLightVP');
-    this.uLightVPFar = gl.getUniformLocation(this.progMain, 'uLightVPFar');
-    this.uMainQuakeOffset = gl.getUniformLocation(this.progMain, 'uQuakeOffset');
-    this.uCsmEnabled = gl.getUniformLocation(this.progMain, 'uCsmEnabled');
-    this.uCamPos = gl.getUniformLocation(this.progMain, 'uCamPos');
-    this.uSunDir = gl.getUniformLocation(this.progMain, 'uSunDir');
-    this.uMainSkyZenith = gl.getUniformLocation(this.progMain, 'uSkyZenith');
-    this.uMainSkyHorizon = gl.getUniformLocation(this.progMain, 'uSkyHorizon');
-    this.uMainFogColor = gl.getUniformLocation(this.progMain, 'uFogColor');
-    this.uMainSunColor = gl.getUniformLocation(this.progMain, 'uSunColor');
-    this.uPointLightCount = gl.getUniformLocation(this.progMain, 'uPointLightCount');
-    this.uPointLightPos = gl.getUniformLocation(this.progMain, 'uPointLightPos');
-    this.uPointLightCol = gl.getUniformLocation(this.progMain, 'uPointLightCol');
-    this.uShadowMap = gl.getUniformLocation(this.progMain, 'uShadowMap');
-    this.uLiveDecalAtlas = gl.getUniformLocation(this.progMain, 'uLiveDecalAtlas');
+    this.uOpaque = this.queryMainUniforms(this.progOpaque, false);
+    this.uAvatar = this.queryMainUniforms(this.progAvatar, true);
+    this.uTransp = this.queryMainUniforms(this.progTransp, false);
 
     this.uShadowLightVP = gl.getUniformLocation(this.shadowProg, 'uLightVP');
     this.uShadowQuakeOffset = gl.getUniformLocation(this.shadowProg, 'uQuakeOffset');
@@ -1690,6 +1769,38 @@ export class WebGL2FallbackRenderer implements IRenderer {
 
         this.shadowTex = shadowTex;
         this.shadowFbo = shadowFbo;
+      }
+      if (this.shadowFbo && this.shadowTex && typeof gl.blitFramebuffer === 'function') {
+        const staticShadowTex = gl.createTexture();
+        const staticShadowFbo = gl.createFramebuffer();
+        if (staticShadowTex && staticShadowFbo) {
+          gl.bindTexture(gl.TEXTURE_2D, staticShadowTex);
+          gl.texImage2D(
+            gl.TEXTURE_2D,
+            0,
+            gl.DEPTH_COMPONENT24,
+            SHADOW_RES,
+            SHADOW_RES,
+            0,
+            gl.DEPTH_COMPONENT,
+            gl.UNSIGNED_INT,
+            null
+          );
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+          gl.bindFramebuffer(gl.FRAMEBUFFER, staticShadowFbo);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, staticShadowTex, 0);
+          gl.drawBuffers?.([gl.NONE]);
+          gl.readBuffer?.(gl.NONE);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.bindTexture(gl.TEXTURE_2D, null);
+
+          this.staticShadowTex = staticShadowTex;
+          this.staticShadowFbo = staticShadowFbo;
+        }
       }
       const decalTex = gl.createTexture();
       if (decalTex) {
@@ -1859,13 +1970,130 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.lastDrawCalls++;
   }
 
-  private drawShadowCasters(batches: RenderBatches): void {
-    this.drawUploadedMeshRange(this.meshBrickOpaque, batches.staticBrickShadowStart, batches.brickOpaqueCount - batches.staticBrickShadowStart);
-    this.drawUploadedMeshRange(this.meshWedgeOpaque, batches.staticWedgeShadowStart, batches.wedgeOpaqueCount - batches.staticWedgeShadowStart);
+  private queryMainUniforms(prog: WebGLProgram, hasDecalAtlas: boolean): MainProgramUniforms {
+    const gl = this.gl;
+    return {
+      uViewProj: gl.getUniformLocation(prog, 'uViewProj'),
+      uLightVP: gl.getUniformLocation(prog, 'uLightVP'),
+      uLightVPFar: gl.getUniformLocation(prog, 'uLightVPFar'),
+      uQuakeOffset: gl.getUniformLocation(prog, 'uQuakeOffset'),
+      uCsmEnabled: gl.getUniformLocation(prog, 'uCsmEnabled'),
+      uCamPos: gl.getUniformLocation(prog, 'uCamPos'),
+      uSunDir: gl.getUniformLocation(prog, 'uSunDir'),
+      uSkyZenith: gl.getUniformLocation(prog, 'uSkyZenith'),
+      uSkyHorizon: gl.getUniformLocation(prog, 'uSkyHorizon'),
+      uFogColor: gl.getUniformLocation(prog, 'uFogColor'),
+      uSunColor: gl.getUniformLocation(prog, 'uSunColor'),
+      uPointLightCount: gl.getUniformLocation(prog, 'uPointLightCount'),
+      uPointLightPos: gl.getUniformLocation(prog, 'uPointLightPos'),
+      uPointLightCol: gl.getUniformLocation(prog, 'uPointLightCol'),
+      uShadowMap: gl.getUniformLocation(prog, 'uShadowMap'),
+      uLiveDecalAtlas: hasDecalAtlas ? gl.getUniformLocation(prog, 'uLiveDecalAtlas') : null,
+    };
+  }
+
+  private bindMainProgram(
+    prog: WebGLProgram,
+    u: MainProgramUniforms,
+    viewProj: Float32Array,
+    lightViewProj: Float32Array,
+    lightViewProjFar: Float32Array | undefined,
+    camX: number, camY: number, camZ: number,
+    simTime: number,
+    sdx: number, sdy: number, sdz: number,
+    batches: RenderBatches,
+    atmosphere: Readonly<AtmosphereState>
+  ): void {
+    const gl = this.gl;
+    gl.useProgram(prog);
+    gl.uniformMatrix4fv(u.uViewProj, false, viewProj);
+    gl.uniformMatrix4fv(u.uLightVP, false, lightViewProj);
+    gl.uniformMatrix4fv(u.uLightVPFar, false, lightViewProjFar ?? lightViewProj);
+    gl.uniform2f?.(u.uQuakeOffset, batches.quakeOffsetX, batches.quakeOffsetZ);
+    gl.uniform1f?.(u.uCsmEnabled, lightViewProjFar ? 1.0 : 0.0);
+    gl.uniform4f(u.uCamPos, camX, camY, camZ, simTime);
+    gl.uniform4f(u.uSunDir, sdx, sdy, sdz, 1.0 / SHADOW_RES);
+    gl.uniform4f(u.uSkyZenith, atmosphere.skyZenith[0], atmosphere.skyZenith[1], atmosphere.skyZenith[2], atmosphere.ambientTint);
+    gl.uniform4f(u.uSkyHorizon, atmosphere.skyHorizon[0], atmosphere.skyHorizon[1], atmosphere.skyHorizon[2], atmosphere.fogDensity);
+    gl.uniform4f(u.uFogColor, atmosphere.fogColor[0], atmosphere.fogColor[1], atmosphere.fogColor[2], atmosphere.flashBoost);
+    gl.uniform4f(u.uSunColor, atmosphere.sunColor[0], atmosphere.sunColor[1], atmosphere.sunColor[2], 1.0);
+    gl.uniform1i(u.uPointLightCount, batches.pointLightCount);
+    if (batches.pointLightCount > 0) {
+      gl.uniform4fv(u.uPointLightPos, batches.pointLightPos);
+      gl.uniform4fv(u.uPointLightCol, batches.pointLightCol);
+    }
+    if (this.shadowTex) {
+      gl.uniform1i(u.uShadowMap, 1);
+    }
+    if (u.uLiveDecalAtlas !== null && this.liveDecalTex) {
+      gl.activeTexture?.(gl.TEXTURE2);
+      gl.bindTexture?.(gl.TEXTURE_2D, this.liveDecalTex);
+      const ver = getLiveDecalAtlasVersion();
+      if (ver !== this.liveDecalVer) {
+        const px = getLiveDecalAtlasPixels();
+        if (px) {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, LIVE_DECAL_ATLAS_W, LIVE_DECAL_ATLAS_H, 0, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        } else {
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.emptyDecalPixel);
+        }
+        this.liveDecalVer = ver;
+      }
+      gl.uniform1i(u.uLiveDecalAtlas, 2);
+    }
+  }
+
+  private drawShadowCasters(batches: RenderBatches, nearCascade = false): void {
+    if (nearCascade && batches.staticBrickNearShadowEnd < batches.staticBrickOpaqueCount) {
+      const nearBricks = batches.staticBrickNearShadowEnd - batches.staticBrickNearShadowStart;
+      if (nearBricks > 0) this.drawUploadedMeshRange(this.meshBrickOpaque, batches.staticBrickNearShadowStart, nearBricks);
+      const dynBricks = batches.brickOpaqueCount - batches.staticBrickOpaqueCount;
+      if (dynBricks > 0) this.drawUploadedMeshRange(this.meshBrickOpaque, batches.staticBrickOpaqueCount, dynBricks);
+    } else {
+      const bStart = nearCascade ? batches.staticBrickNearShadowStart : batches.staticBrickShadowStart;
+      this.drawUploadedMeshRange(this.meshBrickOpaque, bStart, batches.brickOpaqueCount - bStart);
+    }
+    if (nearCascade && batches.staticWedgeNearShadowEnd < batches.staticWedgeOpaqueCount) {
+      const nearWedges = batches.staticWedgeNearShadowEnd - batches.staticWedgeNearShadowStart;
+      if (nearWedges > 0) this.drawUploadedMeshRange(this.meshWedgeOpaque, batches.staticWedgeNearShadowStart, nearWedges);
+      const dynWedges = batches.wedgeOpaqueCount - batches.staticWedgeOpaqueCount;
+      if (dynWedges > 0) this.drawUploadedMeshRange(this.meshWedgeOpaque, batches.staticWedgeOpaqueCount, dynWedges);
+    } else {
+      const wStart = nearCascade ? batches.staticWedgeNearShadowStart : batches.staticWedgeShadowStart;
+      this.drawUploadedMeshRange(this.meshWedgeOpaque, wStart, batches.wedgeOpaqueCount - wStart);
+    }
     this.drawUploadedMesh(this.meshHead, batches.headCount);
     this.drawUploadedMesh(this.meshSphere, batches.sphereCount);
     for (let k = 0; k < this.meshProps.length; k++) {
       this.drawUploadedMesh(this.meshProps[k], batches.propCount[k]);
+    }
+  }
+
+  private drawStaticShadowCasters(batches: RenderBatches, nearCascade = false): void {
+    const bStart = nearCascade ? batches.staticBrickNearShadowStart : batches.staticBrickShadowStart;
+    const bEnd = nearCascade ? batches.staticBrickNearShadowEnd : batches.staticBrickOpaqueCount;
+    const staticBricks = bEnd - bStart;
+    if (staticBricks > 0) this.drawUploadedMeshRange(this.meshBrickOpaque, bStart, staticBricks);
+    const wStart = nearCascade ? batches.staticWedgeNearShadowStart : batches.staticWedgeShadowStart;
+    const wEnd = nearCascade ? batches.staticWedgeNearShadowEnd : batches.staticWedgeOpaqueCount;
+    const staticWedges = wEnd - wStart;
+    if (staticWedges > 0) this.drawUploadedMeshRange(this.meshWedgeOpaque, wStart, staticWedges);
+    this.drawUploadedMesh(this.meshSphere, batches.spheresStaticCount);
+    for (let k = 0; k < this.meshProps.length; k++) {
+      this.drawUploadedMesh(this.meshProps[k], batches.propsStaticCount[k]);
+    }
+  }
+
+  private drawDynamicShadowCasters(batches: RenderBatches): void {
+    const dynBricks = batches.brickOpaqueCount - batches.staticBrickOpaqueCount;
+    if (dynBricks > 0) this.drawUploadedMeshRange(this.meshBrickOpaque, batches.staticBrickOpaqueCount, dynBricks);
+    const dynWedges = batches.wedgeOpaqueCount - batches.staticWedgeOpaqueCount;
+    if (dynWedges > 0) this.drawUploadedMeshRange(this.meshWedgeOpaque, batches.staticWedgeOpaqueCount, dynWedges);
+    this.drawUploadedMesh(this.meshHead, batches.headCount);
+    const dynSpheres = batches.sphereCount - batches.spheresStaticCount;
+    if (dynSpheres > 0) this.drawUploadedMeshRange(this.meshSphere, batches.spheresStaticCount, dynSpheres);
+    for (let k = 0; k < this.meshProps.length; k++) {
+      const dynProp = batches.propCount[k] - batches.propsStaticCount[k];
+      if (dynProp > 0) this.drawUploadedMeshRange(this.meshProps[k], batches.propsStaticCount[k], dynProp);
     }
   }
 
@@ -1931,74 +2159,166 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.uploadBatch(this.meshHead, batches.heads, batches.headCount);
     this.lastBatches = batches;
 
-    // 1. Directional Sun Shadow Map Pass (2048x2048 depth-only, Segment A culled + static dirty skip)
+    // 1. Directional Sun Shadow Map Pass (2048x2048 depth-only, Segment A culled + static depth cache)
     if (this.shadowFbo && this.shadowTex) {
       let currDynCount = batches.headCount +
         Math.max(0, batches.sphereCount - batches.spheresStaticCount) +
-        (batches.brickOpaqueCount - batches.staticBrickOpaqueCount) +
-        (batches.wedgeOpaqueCount - batches.staticWedgeOpaqueCount);
+        Math.max(0, batches.brickOpaqueCount - batches.staticBrickOpaqueCount) +
+        Math.max(0, batches.wedgeOpaqueCount - batches.staticWedgeOpaqueCount);
       for (let k = 0; k < this.meshProps.length; k++) {
         currDynCount += Math.max(0, batches.propCount[k] - batches.propsStaticCount[k]);
       }
       const csmNow = !!lightViewProjFar;
-      let lvpChanged = !this.shadowValid || !sameBatches || csmNow !== this.lastShadowCsm ||
-        currDynCount > 0 || currDynCount !== this.lastShadowDynCount ||
+      const useStaticCache = !!(this.staticShadowFbo && this.staticShadowTex && typeof gl.blitFramebuffer === 'function');
+      let staticDirty = !this.staticShadowValid || !sameBatches || csmNow !== this.lastShadowCsm ||
         batches.staticBrickOpaqueVersion !== this.lastShadowBrickVer ||
+        batches.staticBrickShadowStart !== this.lastShadowBrickShadowStart ||
+        batches.staticBrickNearShadowStart !== this.lastShadowBrickNearStart ||
+        batches.staticBrickNearShadowEnd !== this.lastShadowBrickNearEnd ||
+        batches.staticBrickOpaqueCount !== this.lastShadowBrickStaticCount ||
         batches.staticWedgeOpaqueVersion !== this.lastShadowWedgeVer ||
+        batches.staticWedgeShadowStart !== this.lastShadowWedgeShadowStart ||
+        batches.staticWedgeNearShadowStart !== this.lastShadowWedgeNearStart ||
+        batches.staticWedgeNearShadowEnd !== this.lastShadowWedgeNearEnd ||
+        batches.staticWedgeOpaqueCount !== this.lastShadowWedgeStaticCount ||
         batches.spheresStaticVersion !== this.lastShadowSphereVer ||
+        batches.spheresStaticCount !== this.lastShadowSphereStaticCount ||
         batches.quakeOffsetX !== this.lastShadowQuakeX ||
         batches.quakeOffsetZ !== this.lastShadowQuakeZ;
-      if (!lvpChanged) {
+      if (!staticDirty) {
         for (let k = 0; k < this.meshProps.length; k++) {
-          if (batches.propsStaticVersion[k] !== this.lastShadowPropVer[k]) { lvpChanged = true; break; }
+          if (
+            batches.propsStaticVersion[k] !== this.lastShadowPropVer[k] ||
+            batches.propsStaticCount[k] !== this.lastShadowPropStaticCount[k]
+          ) { staticDirty = true; break; }
         }
       }
-      if (!lvpChanged) {
+      if (!staticDirty) {
         for (let i = 0; i < 16; i++) {
-          if (Math.abs(lightViewProj[i] - this.lastShadowLvp[i]) > 1e-5) { lvpChanged = true; break; }
-          if (lightViewProjFar && Math.abs(lightViewProjFar[i] - this.lastShadowLvpFar[i]) > 1e-5) { lvpChanged = true; break; }
+          if (Math.abs(lightViewProj[i] - this.lastShadowLvp[i]) > 1e-5) { staticDirty = true; break; }
+          if (lightViewProjFar && Math.abs(lightViewProjFar[i] - this.lastShadowLvpFar[i]) > 1e-5) { staticDirty = true; break; }
         }
       }
-      if (lvpChanged) {
-        this.lastShadowLvp.set(lightViewProj);
-        if (lightViewProjFar) this.lastShadowLvpFar.set(lightViewProjFar);
-        this.lastShadowCsm = csmNow;
-        this.lastShadowBrickVer = batches.staticBrickOpaqueVersion;
-        this.lastShadowWedgeVer = batches.staticWedgeOpaqueVersion;
-        this.lastShadowSphereVer = batches.spheresStaticVersion;
-        for (let k = 0; k < this.meshProps.length; k++) {
-          this.lastShadowPropVer[k] = batches.propsStaticVersion[k];
+      const needShadowUpdate = staticDirty || !this.shadowValid || currDynCount > 0 || currDynCount !== this.lastShadowDynCount;
+      if (needShadowUpdate) {
+        if (staticDirty) {
+          this.lastShadowLvp.set(lightViewProj);
+          if (lightViewProjFar) this.lastShadowLvpFar.set(lightViewProjFar);
+          this.lastShadowCsm = csmNow;
+          this.lastShadowBrickVer = batches.staticBrickOpaqueVersion;
+          this.lastShadowBrickShadowStart = batches.staticBrickShadowStart;
+          this.lastShadowBrickNearStart = batches.staticBrickNearShadowStart;
+          this.lastShadowBrickNearEnd = batches.staticBrickNearShadowEnd;
+          this.lastShadowBrickStaticCount = batches.staticBrickOpaqueCount;
+          this.lastShadowWedgeVer = batches.staticWedgeOpaqueVersion;
+          this.lastShadowWedgeShadowStart = batches.staticWedgeShadowStart;
+          this.lastShadowWedgeNearStart = batches.staticWedgeNearShadowStart;
+          this.lastShadowWedgeNearEnd = batches.staticWedgeNearShadowEnd;
+          this.lastShadowWedgeStaticCount = batches.staticWedgeOpaqueCount;
+          this.lastShadowSphereVer = batches.spheresStaticVersion;
+          this.lastShadowSphereStaticCount = batches.spheresStaticCount;
+          for (let k = 0; k < this.meshProps.length; k++) {
+            this.lastShadowPropVer[k] = batches.propsStaticVersion[k];
+            this.lastShadowPropStaticCount[k] = batches.propsStaticCount[k];
+          }
+          this.lastShadowQuakeX = batches.quakeOffsetX;
+          this.lastShadowQuakeZ = batches.quakeOffsetZ;
         }
-        this.lastShadowQuakeX = batches.quakeOffsetX;
-        this.lastShadowQuakeZ = batches.quakeOffsetZ;
         this.lastShadowDynCount = currDynCount;
         this.shadowValid = true;
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
-        gl.viewport(0, 0, SHADOW_RES, SHADOW_RES);
-        gl.colorMask?.(false, false, false, false);
-        gl.depthMask(true);
-        gl.disable(gl.BLEND);
-        gl.clear(gl.DEPTH_BUFFER_BIT);
-        gl.enable(gl.POLYGON_OFFSET_FILL);
-        gl.polygonOffset?.(2.0, 4.0);
-        gl.useProgram(this.shadowProg);
-        gl.uniform2f?.(this.uShadowQuakeOffset, batches.quakeOffsetX, batches.quakeOffsetZ);
-        if (lightViewProjFar) {
+        if (useStaticCache) {
           const half = SHADOW_RES >> 1;
-          gl.viewport(0, 0, half, half);
-          gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProj);
-          this.drawShadowCasters(batches);
-          gl.viewport(half, 0, half, half);
-          gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProjFar);
-          this.drawShadowCasters(batches);
+          let shadowStateDirty = false;
+          if (staticDirty) {
+            this.staticShadowValid = true;
+            shadowStateDirty = true;
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.staticShadowFbo);
+            gl.viewport(0, 0, SHADOW_RES, SHADOW_RES);
+            gl.colorMask?.(false, false, false, false);
+            gl.depthMask(true);
+            gl.disable(gl.BLEND);
+            gl.clear(gl.DEPTH_BUFFER_BIT);
+            gl.enable(gl.POLYGON_OFFSET_FILL);
+            gl.polygonOffset?.(2.0, 4.0);
+            gl.useProgram(this.shadowProg);
+            gl.uniform2f?.(this.uShadowQuakeOffset, batches.quakeOffsetX, batches.quakeOffsetZ);
+            if (lightViewProjFar) {
+              gl.viewport(0, 0, half, half);
+              gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProj);
+              this.drawStaticShadowCasters(batches, true);
+              gl.viewport(half, 0, half, half);
+              gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProjFar);
+              this.drawStaticShadowCasters(batches, false);
+            } else {
+              gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProj);
+              this.drawStaticShadowCasters(batches, false);
+            }
+          }
+          const blitH = csmNow ? half : SHADOW_RES;
+          gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.staticShadowFbo);
+          gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.shadowFbo);
+          gl.blitFramebuffer(0, 0, SHADOW_RES, blitH, 0, 0, SHADOW_RES, blitH, gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+          gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+          if (currDynCount > 0) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
+            if (!shadowStateDirty) {
+              shadowStateDirty = true;
+              gl.colorMask?.(false, false, false, false);
+              gl.depthMask(true);
+              gl.disable(gl.BLEND);
+              gl.enable(gl.POLYGON_OFFSET_FILL);
+              gl.polygonOffset?.(2.0, 4.0);
+              gl.useProgram(this.shadowProg);
+              gl.uniform2f?.(this.uShadowQuakeOffset, batches.quakeOffsetX, batches.quakeOffsetZ);
+            }
+            if (lightViewProjFar) {
+              gl.viewport(0, 0, half, half);
+              gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProj);
+              this.drawDynamicShadowCasters(batches);
+              gl.viewport(half, 0, half, half);
+              gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProjFar);
+              this.drawDynamicShadowCasters(batches);
+            } else {
+              gl.viewport(0, 0, SHADOW_RES, SHADOW_RES);
+              gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProj);
+              this.drawDynamicShadowCasters(batches);
+            }
+          }
+          if (shadowStateDirty) {
+            gl.disable(gl.POLYGON_OFFSET_FILL);
+            gl.colorMask?.(true, true, true, true);
+          }
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.viewport(0, 0, gl.drawingBufferWidth || this.viewportWidth, gl.drawingBufferHeight || this.viewportHeight);
         } else {
-          gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProj);
-          this.drawShadowCasters(batches);
+          this.staticShadowValid = true;
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
+          gl.viewport(0, 0, SHADOW_RES, SHADOW_RES);
+          gl.colorMask?.(false, false, false, false);
+          gl.depthMask(true);
+          gl.disable(gl.BLEND);
+          gl.clear(gl.DEPTH_BUFFER_BIT);
+          gl.enable(gl.POLYGON_OFFSET_FILL);
+          gl.polygonOffset?.(2.0, 4.0);
+          gl.useProgram(this.shadowProg);
+          gl.uniform2f?.(this.uShadowQuakeOffset, batches.quakeOffsetX, batches.quakeOffsetZ);
+          if (lightViewProjFar) {
+            const half = SHADOW_RES >> 1;
+            gl.viewport(0, 0, half, half);
+            gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProj);
+            this.drawShadowCasters(batches, true);
+            gl.viewport(half, 0, half, half);
+            gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProjFar);
+            this.drawShadowCasters(batches, false);
+          } else {
+            gl.uniformMatrix4fv(this.uShadowLightVP, false, lightViewProj);
+            this.drawShadowCasters(batches, false);
+          }
+          gl.disable(gl.POLYGON_OFFSET_FILL);
+          gl.colorMask?.(true, true, true, true);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+          gl.viewport(0, 0, gl.drawingBufferWidth || this.viewportWidth, gl.drawingBufferHeight || this.viewportHeight);
         }
-        gl.disable(gl.POLYGON_OFFSET_FILL);
-        gl.colorMask?.(true, true, true, true);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        gl.viewport(0, 0, gl.drawingBufferWidth || this.viewportWidth, gl.drawingBufferHeight || this.viewportHeight);
       }
     }
 
@@ -2007,54 +2327,44 @@ export class WebGL2FallbackRenderer implements IRenderer {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
     const sd = atmosphere.sunDir;
-    const sdx = sd ? sd[0] : 0.45;
-    const sdy = sd ? sd[1] : 0.78;
-    const sdz = sd ? sd[2] : 0.42;
+    const rawSdx = sd ? sd[0] : 0.45;
+    const rawSdy = sd ? sd[1] : 0.78;
+    const rawSdz = sd ? sd[2] : 0.42;
+    const sdLen = Math.hypot(rawSdx, rawSdy, rawSdz) || 1;
+    const sdx = rawSdx / sdLen;
+    const sdy = rawSdy / sdLen;
+    const sdz = rawSdz / sdLen;
 
-    gl.useProgram(this.progMain);
-    gl.uniformMatrix4fv(this.uViewProj, false, viewProj);
-    gl.uniformMatrix4fv(this.uLightVP, false, lightViewProj);
-    gl.uniformMatrix4fv(this.uLightVPFar, false, lightViewProjFar ?? lightViewProj);
-    gl.uniform2f?.(this.uMainQuakeOffset, batches.quakeOffsetX, batches.quakeOffsetZ);
-    gl.uniform1f?.(this.uCsmEnabled, lightViewProjFar ? 1.0 : 0.0);
-    gl.uniform4f(this.uCamPos, camX, camY, camZ, simTime);
-    gl.uniform4f(this.uSunDir, sdx, sdy, sdz, 1.0 / SHADOW_RES);
-    gl.uniform4f(this.uMainSkyZenith, atmosphere.skyZenith[0], atmosphere.skyZenith[1], atmosphere.skyZenith[2], atmosphere.ambientTint);
-    gl.uniform4f(this.uMainSkyHorizon, atmosphere.skyHorizon[0], atmosphere.skyHorizon[1], atmosphere.skyHorizon[2], atmosphere.fogDensity);
-    gl.uniform4f(this.uMainFogColor, atmosphere.fogColor[0], atmosphere.fogColor[1], atmosphere.fogColor[2], atmosphere.flashBoost);
-    gl.uniform4f(this.uMainSunColor, atmosphere.sunColor[0], atmosphere.sunColor[1], atmosphere.sunColor[2], 1.0);
-    gl.uniform1i(this.uPointLightCount, batches.pointLightCount);
-    if (batches.pointLightCount > 0) {
-      gl.uniform4fv(this.uPointLightPos, batches.pointLightPos);
-      gl.uniform4fv(this.uPointLightCol, batches.pointLightCol);
-    }
     if (this.shadowTex) {
       gl.activeTexture?.(gl.TEXTURE1);
       gl.bindTexture?.(gl.TEXTURE_2D, this.shadowTex);
-      gl.uniform1i(this.uShadowMap, 1);
     }
-    if (this.liveDecalTex) {
-      gl.activeTexture?.(gl.TEXTURE2);
-      gl.bindTexture?.(gl.TEXTURE_2D, this.liveDecalTex);
-      const ver = getLiveDecalAtlasVersion();
-      if (ver !== this.liveDecalVer) {
-        const px = getLiveDecalAtlasPixels();
-        if (px) {
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, LIVE_DECAL_ATLAS_W, LIVE_DECAL_ATLAS_H, 0, gl.RGBA, gl.UNSIGNED_BYTE, px);
-        } else {
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, this.emptyDecalPixel);
-        }
-        this.liveDecalVer = ver;
+
+    // Check if dynamic opaque bricks contain any MAT_TSHIRT (6) or MAT_HEAD (3) instance
+    let hasAvatarDynBrick = false;
+    const dynBrickStart = batches.staticBrickOpaqueCount;
+    const dynBricks = batches.brickOpaqueCount - dynBrickStart;
+    if (dynBricks > 0) {
+      const bo = batches.brickOpaque;
+      for (let i = dynBrickStart; i < batches.brickOpaqueCount; i++) {
+        const mt = bo[i * INSTANCE_FLOATS + 20];
+        if (mt === 6 || mt === 3) { hasAvatarDynBrick = true; break; }
       }
-      gl.uniform1i(this.uLiveDecalAtlas, 2);
     }
 
     gl.depthMask(true);
     gl.disable(gl.BLEND);
-    if (batches.staticBrickMainEnd < batches.staticBrickOpaqueCount) {
+    this.bindMainProgram(
+      this.progOpaque, this.uOpaque,
+      viewProj, lightViewProj, lightViewProjFar,
+      camX, camY, camZ, simTime, sdx, sdy, sdz, batches, atmosphere
+    );
+    if (hasAvatarDynBrick) {
+      const staticEnd = Math.min(batches.staticBrickMainEnd, dynBrickStart);
+      if (staticEnd > 0) this.drawUploadedMesh(this.meshBrickOpaque, staticEnd);
+    } else if (batches.staticBrickMainEnd < batches.staticBrickOpaqueCount) {
       this.drawUploadedMesh(this.meshBrickOpaque, batches.staticBrickMainEnd);
-      const dynBricks = batches.brickOpaqueCount - batches.staticBrickOpaqueCount;
-      if (dynBricks > 0) this.drawUploadedMeshRange(this.meshBrickOpaque, batches.staticBrickOpaqueCount, dynBricks);
+      if (dynBricks > 0) this.drawUploadedMeshRange(this.meshBrickOpaque, dynBrickStart, dynBricks);
     } else {
       this.drawUploadedMesh(this.meshBrickOpaque, batches.brickOpaqueCount);
     }
@@ -2065,10 +2375,20 @@ export class WebGL2FallbackRenderer implements IRenderer {
     } else {
       this.drawUploadedMesh(this.meshWedgeOpaque, batches.wedgeOpaqueCount);
     }
-    this.drawUploadedMesh(this.meshHead, batches.headCount);
     this.drawUploadedMesh(this.meshSphere, batches.sphereCount);
     for (let k = 0; k < this.meshProps.length; k++) {
       this.drawUploadedMesh(this.meshProps[k], batches.propCount[k]);
+    }
+    if (batches.headCount > 0 || hasAvatarDynBrick) {
+      this.bindMainProgram(
+        this.progAvatar, this.uAvatar,
+        viewProj, lightViewProj, lightViewProjFar,
+        camX, camY, camZ, simTime, sdx, sdy, sdz, batches, atmosphere
+      );
+      if (hasAvatarDynBrick) {
+        this.drawUploadedMeshRange(this.meshBrickOpaque, dynBrickStart, dynBricks);
+      }
+      this.drawUploadedMesh(this.meshHead, batches.headCount);
     }
 
     // 3. Skybox
@@ -2096,7 +2416,11 @@ export class WebGL2FallbackRenderer implements IRenderer {
       batches.cylTranspCount > 0 ||
       batches.cwTranspCount > 0
     ) {
-      gl.useProgram(this.progMain);
+      this.bindMainProgram(
+        this.progTransp, this.uTransp,
+        viewProj, lightViewProj, lightViewProjFar,
+        camX, camY, camZ, simTime, sdx, sdy, sdz, batches, atmosphere
+      );
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
       if (batches.contactShadowCount > 0) {
@@ -2179,7 +2503,9 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.canvas.removeEventListener?.('webglcontextrestored', this.onContextRestored);
     const gl = this.gl;
     try {
-      gl.deleteProgram(this.progMain);
+      gl.deleteProgram(this.progOpaque);
+      gl.deleteProgram(this.progAvatar);
+      gl.deleteProgram(this.progTransp);
       gl.deleteProgram(this.progSky);
       gl.deleteProgram(this.shadowProg);
       gl.deleteVertexArray(this.skyVao);
@@ -2190,6 +2516,14 @@ export class WebGL2FallbackRenderer implements IRenderer {
       if (this.shadowTex) {
         gl.deleteTexture?.(this.shadowTex);
         this.shadowTex = null;
+      }
+      if (this.staticShadowFbo) {
+        gl.deleteFramebuffer?.(this.staticShadowFbo);
+        this.staticShadowFbo = null;
+      }
+      if (this.staticShadowTex) {
+        gl.deleteTexture?.(this.staticShadowTex);
+        this.staticShadowTex = null;
       }
       if (this.liveDecalTex) {
         gl.deleteTexture?.(this.liveDecalTex);
