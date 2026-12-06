@@ -1,8 +1,11 @@
 // Roadblocks Studio Custom Tool Creator — visual designer for custom weapons, staffs,
 // blasters, melee hammers, and utility items with custom 3D shapes, BrickColors, and script hooks.
 
-import type { CustomToolDef } from '../../server/types';
+import type { CustomSfxAsset, CustomToolDef } from '../../server/types';
 import { BRICK_PALETTE } from '../engine/avatar';
+import { getSoundEngine } from '../engine/audio';
+import { rbConfirm } from '../ui/rbDialog';
+import { CustomSfxPlayer } from './sfxSynth';
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -131,24 +134,56 @@ export const CUSTOM_TOOL_PRESETS: ReadonlyArray<{ label: string; make: () => Cus
   },
 ];
 
+const BUILTIN_TOOL_SFX = ['Slash', 'Lunge', 'Rocket', 'Slingshot', 'Chime', 'Interact'] as const;
+
 export class CustomToolEditor {
   private host: HTMLElement;
   private tools: CustomToolDef[];
   private onChange: (next: CustomToolDef[]) => void;
   private onToast: (msg: string) => void;
+  private getCustomSfx?: () => CustomSfxAsset[];
+  private sfxPlayer: CustomSfxPlayer | null = null;
+  private undoSnapshot: CustomToolDef[] | null = null;
   private activeIdx = 0;
 
   constructor(
     host: HTMLElement,
     initial: CustomToolDef[],
     onChange: (next: CustomToolDef[]) => void,
-    onToast: (msg: string) => void
+    onToast: (msg: string) => void,
+    getCustomSfx?: () => CustomSfxAsset[]
   ) {
     this.host = host;
     this.tools = initial.map((t) => ({ ...t }));
     this.onChange = onChange;
     this.onToast = onToast;
+    this.getCustomSfx = getCustomSfx;
     this.render();
+  }
+
+  public dispose(): void {
+    this.sfxPlayer?.dispose();
+    this.sfxPlayer = null;
+  }
+
+  private auditionSfx(sfxName: string): void {
+    const customList = this.getCustomSfx?.() || [];
+    const custom = customList.find((a) => a.name === sfxName);
+    if (custom) {
+      if (!this.sfxPlayer) this.sfxPlayer = new CustomSfxPlayer();
+      this.sfxPlayer.playAsset(custom);
+      return;
+    }
+    const snd = getSoundEngine();
+    switch (sfxName) {
+      case 'Slash': snd.playSwordSlash(); break;
+      case 'Lunge': snd.playSwordLunge(); break;
+      case 'Rocket': snd.playRocketLaunch(); break;
+      case 'Slingshot': snd.playSlingshot(); break;
+      case 'Chime': snd.playRoundChime(); break;
+      case 'Interact': snd.playInteract(); break;
+      default: snd.playInteract(); break;
+    }
   }
 
   public getTools(): CustomToolDef[] {
@@ -169,14 +204,19 @@ export class CustomToolEditor {
   public render(): void {
     if (this.activeIdx >= this.tools.length) this.activeIdx = Math.max(0, this.tools.length - 1);
     const active = this.tools[this.activeIdx] || null;
+    const isBallistic = active ? (active.kind !== 'melee' && active.kind !== 'utility') : true;
+    const customSfxAssets = this.getCustomSfx?.() || [];
 
     this.host.innerHTML = `
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-3 p-3 text-xs h-full">
         <!-- Left Sidebar: Presets & Tool List -->
         <div class="lg:col-span-4 rbx-subpanel p-3 space-y-2.5 flex flex-col">
-          <div class="flex items-center justify-between">
+          <div class="flex items-center justify-between gap-1.5">
             <div class="font-extrabold text-sm text-[#134a8a]">Custom Tools (${this.tools.length}/16)</div>
-            <button id="ct-add-blank" type="button" class="rbx-btn-blue px-2.5 py-1 rounded text-[11px] font-bold">+ New Tool</button>
+            <div class="flex items-center gap-1">
+              <button id="ct-undo" type="button" class="rbx-btn-grey px-2 py-1 rounded text-[11px] font-bold" ${this.undoSnapshot ? '' : 'disabled'} title="Undo last tool deletion">Undo</button>
+              <button id="ct-add-blank" type="button" class="rbx-btn-blue px-2.5 py-1 rounded text-[11px] font-bold">+ New Tool</button>
+            </div>
           </div>
           <div>
             <label class="block text-[11px] font-bold text-[#354354] mb-1">Quick Preset</label>
@@ -192,7 +232,7 @@ export class CustomToolEditor {
                   const hex = BRICK_PALETTE[t.colorIdx]?.hex || '#ccc';
                   const isSel = idx === this.activeIdx;
                   return `
-                    <div data-ct-sel="${idx}" class="flex items-center justify-between gap-2 px-2 py-1.5 rounded border cursor-pointer ${isSel ? 'bg-[#dbeafe] border-[#196ec7]' : 'bg-white border-[#c3cbd6] hover:bg-[#f4f7fb]'}">
+                    <div data-ct-sel="${idx}" role="button" tabindex="0" aria-pressed="${isSel}" class="flex items-center justify-between gap-2 px-2 py-1.5 rounded border cursor-pointer ${isSel ? 'bg-[#dbeafe] border-[#196ec7]' : 'bg-white border-[#c3cbd6] hover:bg-[#f4f7fb]'}">
                       <div class="flex items-center gap-2 min-w-0">
                         <span class="w-4 h-4 rounded-xs border border-black/30 shrink-0" style="background:${hex}"></span>
                         <div class="min-w-0">
@@ -244,30 +284,42 @@ export class CustomToolEditor {
                 <div>
                   <div class="font-bold text-[#354354] mb-1">Primary BrickColor (${BRICK_PALETTE[active.colorIdx]?.name || 'Custom'})</div>
                   <div class="grid grid-cols-8 gap-1">
-                    ${BRICK_PALETTE.map((sw) => `<button data-ct-c1="${sw.id}" type="button" title="${esc(sw.name)}" style="background:${sw.hex}" class="h-5 rounded-xs border cursor-pointer ${sw.id === active.colorIdx ? 'border-2 border-black ring-1 ring-[#196ec7]' : 'border-black/25'}"></button>`).join('')}
+                    ${BRICK_PALETTE.map((sw) => `<button data-ct-c1="${sw.id}" type="button" aria-label="Primary color ${esc(sw.name)}" aria-pressed="${sw.id === active.colorIdx}" title="${esc(sw.name)}" style="background:${sw.hex}" class="h-5 rounded-xs border cursor-pointer ${sw.id === active.colorIdx ? 'border-2 border-black ring-1 ring-[#196ec7]' : 'border-black/25'}"></button>`).join('')}
                   </div>
                 </div>
                 <div>
                   <div class="font-bold text-[#354354] mb-1">Accent / Glow Color (${BRICK_PALETTE[active.accentColorIdx]?.name || 'Custom'})</div>
                   <div class="grid grid-cols-8 gap-1">
-                    ${BRICK_PALETTE.map((sw) => `<button data-ct-c2="${sw.id}" type="button" title="${esc(sw.name)}" style="background:${sw.hex}" class="h-5 rounded-xs border cursor-pointer ${sw.id === active.accentColorIdx ? 'border-2 border-black ring-1 ring-[#196ec7]' : 'border-black/25'}"></button>`).join('')}
+                    ${BRICK_PALETTE.map((sw) => `<button data-ct-c2="${sw.id}" type="button" aria-label="Accent color ${esc(sw.name)}" aria-pressed="${sw.id === active.accentColorIdx}" title="${esc(sw.name)}" style="background:${sw.hex}" class="h-5 rounded-xs border cursor-pointer ${sw.id === active.accentColorIdx ? 'border-2 border-black ring-1 ring-[#196ec7]' : 'border-black/25'}"></button>`).join('')}
                   </div>
                 </div>
               </div>
               <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
                 <label class="block font-bold text-[#354354]">Damage / Heal<input id="ct-dmg" type="number" min="0" max="200" value="${active.damage}" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1 font-mono" /></label>
                 <label class="block font-bold text-[#354354]">Cooldown (s)<input id="ct-cd" type="number" min="0.1" max="10" step="0.05" value="${active.cooldown}" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1 font-mono" /></label>
-                <label class="block font-bold text-[#354354]">Speed (studs/s)<input id="ct-spd" type="number" min="10" max="140" value="${active.speed}" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1 font-mono" /></label>
                 <label class="block font-bold text-[#354354]">Range (studs)<input id="ct-rng" type="number" min="2" max="400" value="${active.range}" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1 font-mono" /></label>
-                <label class="block font-bold text-[#354354]">Blast Radius<input id="ct-blast" type="number" min="0" max="24" step="0.5" value="${active.blastRadius}" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1 font-mono" /></label>
-                <label class="block font-bold text-[#354354]">Gravity Arc (0..2)<input id="ct-grav" type="number" min="0" max="2" step="0.05" value="${active.gravityScale}" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1 font-mono" /></label>
+                ${isBallistic ? `
+                  <label class="block font-bold text-[#354354]">Speed (studs/s)<input id="ct-spd" type="number" min="10" max="140" value="${active.speed}" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1 font-mono" /></label>
+                  <label class="block font-bold text-[#354354]">Blast Radius<input id="ct-blast" type="number" min="0" max="24" step="0.5" value="${active.blastRadius}" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1 font-mono" /></label>
+                  <label class="block font-bold text-[#354354]">Gravity Arc (0..2)<input id="ct-grav" type="number" min="0" max="2" step="0.05" value="${active.gravityScale}" class="mt-0.5 w-full bg-white border border-[#aeb7c4] rounded px-2 py-1 font-mono" /></label>
+                ` : ''}
               </div>
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                 <div>
-                  <label class="block font-bold text-[#354354] mb-0.5">Sound Effect</label>
-                  <select id="ct-sfx" class="w-full bg-white border border-[#aeb7c4] rounded px-2 py-1">
-                    ${(['Slash', 'Lunge', 'Rocket', 'Slingshot', 'Chime', 'Interact'] as const).map((s) => `<option value="${s}" ${active.sfx === s ? 'selected' : ''}>${s}</option>`).join('')}
-                  </select>
+                  <label for="ct-sfx" class="block font-bold text-[#354354] mb-0.5">Sound Effect</label>
+                  <div class="flex items-center gap-1.5">
+                    <select id="ct-sfx" class="flex-1 bg-white border border-[#aeb7c4] rounded px-2 py-1">
+                      <optgroup label="Built-in SFX">
+                        ${BUILTIN_TOOL_SFX.map((s) => `<option value="${s}" ${active.sfx === s ? 'selected' : ''}>${s}</option>`).join('')}
+                      </optgroup>
+                      ${customSfxAssets.length > 0 ? `
+                        <optgroup label="Custom Map SFX">
+                          ${customSfxAssets.map((a) => `<option value="${esc(a.name)}" ${(active.sfx as string) === a.name ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}
+                        </optgroup>
+                      ` : ''}
+                    </select>
+                    <button id="ct-sfx-play" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-[11px] font-bold shrink-0" title="Preview selected sound effect" aria-label="Preview selected sound effect">Listen</button>
+                  </div>
                 </div>
                 <div>
                   <label class="block font-bold text-[#354354] mb-0.5">Script Event Hook (<code>When Custom Tool Used</code>)</label>
@@ -296,19 +348,40 @@ export class CustomToolEditor {
       this.activeIdx = this.tools.length - 1;
       this.emitAndRender();
     });
+    this.host.querySelector('#ct-undo')?.addEventListener('click', () => {
+      if (!this.undoSnapshot) return;
+      this.tools = this.undoSnapshot.map((t) => ({ ...t }));
+      this.undoSnapshot = null;
+      this.activeIdx = Math.min(this.activeIdx, Math.max(0, this.tools.length - 1));
+      this.emitAndRender();
+      this.onToast('Restored previous tools.');
+    });
     this.host.querySelectorAll<HTMLElement>('[data-ct-sel]').forEach((row) => {
-      row.addEventListener('click', () => {
+      const selectRow = () => {
         this.activeIdx = Number(row.dataset.ctSel) || 0;
         this.render();
+      };
+      row.addEventListener('click', selectRow);
+      row.addEventListener('keydown', (e) => {
+        if ((e.key === 'Enter' || e.key === ' ') && !(e.target as HTMLElement).closest('button')) {
+          e.preventDefault();
+          selectRow();
+        }
       });
     });
     this.host.querySelectorAll<HTMLButtonElement>('[data-ct-del]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
+      btn.addEventListener('click', async (e) => {
         e.stopPropagation();
         const idx = Number(btn.dataset.ctDel);
+        const target = this.tools[idx];
+        if (!target) return;
+        const ok = await rbConfirm('Delete Custom Tool', `Delete custom tool "${target.name}"?`, 'Delete', true);
+        if (!ok) return;
+        this.undoSnapshot = this.getTools();
         this.tools.splice(idx, 1);
         this.activeIdx = Math.max(0, idx - 1);
         this.emitAndRender();
+        this.onToast(`Deleted tool "${target.name}".`);
       });
     });
     if (!active) return;
@@ -342,6 +415,9 @@ export class CustomToolEditor {
     this.host.querySelector('#ct-blast')?.addEventListener('change', (e) => { active.blastRadius = Math.max(0, Math.min(24, Number((e.target as HTMLInputElement).value) || 0)); this.onChange(this.getTools()); });
     this.host.querySelector('#ct-grav')?.addEventListener('change', (e) => { active.gravityScale = Math.max(0, Math.min(2, Number((e.target as HTMLInputElement).value) || 0)); this.onChange(this.getTools()); });
     this.host.querySelector('#ct-sfx')?.addEventListener('change', (e) => { active.sfx = (e.target as HTMLSelectElement).value as CustomToolDef['sfx']; this.onChange(this.getTools()); });
+    this.host.querySelector('#ct-sfx-play')?.addEventListener('click', () => {
+      this.auditionSfx(String(active.sfx || 'Interact'));
+    });
     this.host.querySelector('#ct-ev')?.addEventListener('change', (e) => {
       const v = (e.target as HTMLInputElement).value.trim().slice(0, 48);
       if (v) active.scriptEvent = v;

@@ -1062,3 +1062,164 @@ test('Camera flicker fix: Studio passes camera pos, lightViewProjMat and zeroToO
   // Ensure WGSL discard appears AFTER fwidth(lx)/fwidth(lz) (uniform control flow)
   assert.ok(gpuSrc.indexOf('fwidth(lx)') < gpuSrc.indexOf('cross(in.tanZ, in.tanX)'), 'WGSL MAT_WATER discard must occur after fwidth');
 });
+
+test('Block 3 #1: Studio sub-editors mark dirty, sync customAnimationsList, and round-trip in autosave + computeMutationSig', () => {
+  const studioViewsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/studioViews.ts'), 'utf8');
+  assert.match(studioViewsSrc, /let customAnimationsList\s*=\s*sanitizeAnimations/, 'customAnimationsList state must exist');
+  assert.match(studioViewsSrc, /const scriptsSig\s*=\s*JSON\.stringify\(studio\.scripts\)/, 'computeMutationSig must hash studio.scripts content');
+  // All 5 sub-editors call markDirtyRef?.()
+  const dirtyCalls = studioViewsSrc.match(/markDirtyRef\?\.\(\)/g) || [];
+  assert.ok(dirtyCalls.length >= 6, `Expected >= 6 markDirtyRef?.() calls (inspector + 5 sub-editors), found ${dirtyCalls.length}`);
+  // Autosave payload includes all 4 custom sub-editor collections
+  const autosaveBlock = studioViewsSrc.slice(studioViewsSrc.indexOf('const writeAutosaveNow'), studioViewsSrc.indexOf('const markDirty'));
+  for (const key of ['customSfx:', 'customTools:', 'customGui:', 'customAnimations:']) {
+    assert.ok(autosaveBlock.includes(key), `writeAutosaveNow must persist ${key}`);
+  }
+  // Autosave restore restores all 4 custom sub-editor collections
+  const restoreBlock = studioViewsSrc.slice(studioViewsSrc.indexOf('#st-autosave-restore'), studioViewsSrc.indexOf('#st-autosave-discard'));
+  assert.ok(restoreBlock.includes('sfxEditor.setAssets(parsed.customSfx)'), 'autosave restore must restore customSfx');
+  assert.ok(restoreBlock.includes('toolEditor.setTools(parsed.customTools)'), 'autosave restore must restore customTools');
+  assert.ok(restoreBlock.includes('guiEditor.setElements(parsed.customGui)'), 'autosave restore must restore customGui');
+  assert.ok(restoreBlock.includes('animEditor.setAnimations(sanitizeAnimations(parsed.customAnimations))'), 'autosave restore must restore customAnimations');
+});
+
+test('Block 3 #8 & #31: All 5 sub-editors and template picker require rbConfirm (danger=true) with zero window.confirm/alert', () => {
+  const files = [
+    'src/ui/studioViews.ts',
+    'src/studio/blockEditor.ts',
+    'src/studio/guiEditor.ts',
+    'src/studio/animEditor.ts',
+    'src/studio/toolEditor.ts',
+    'src/studio/sfxEditor.ts',
+  ];
+  for (const rel of files) {
+    const content = fs.readFileSync(path.resolve(process.cwd(), rel), 'utf8');
+    assert.ok(content.includes('rbConfirm('), `${rel} must use rbConfirm for destructive actions`);
+    assert.doesNotMatch(content, /window\.(confirm|alert|prompt)\s*\(/, `${rel} must not use native window.confirm/alert/prompt`);
+  }
+  const studioViewsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/studioViews.ts'), 'utf8');
+  assert.ok(studioViewsSrc.includes('id="st-dirty-badge"') && studioViewsSrc.includes('• Unsaved'), 'Studio must render • Unsaved dirty badge');
+  assert.ok(studioViewsSrc.includes('id="st-save-stay"'), 'Studio must offer Save-without-leaving button');
+  assert.ok(studioViewsSrc.includes('syncHistoryButtons'), 'Studio must sync Undo/Redo disabled state');
+});
+
+test('Block 3 #33: CustomSfxEditor.setAssets([]) clears previous map SFX instead of keeping stale audio', async () => {
+  const { CustomSfxEditor } = await import('./sfxEditor');
+  const ed = Object.create(CustomSfxEditor.prototype) as any;
+  let emitted: any[] = [];
+  let rendered = 0;
+  ed.assets = [{ id: 'stale-1', name: 'Old Map Boom', kind: 'wave', wave: new Array(64).fill(0), pitchCurve: new Array(32).fill(0), ampCurve: new Array(32).fill(1), baseFreq: 220, duration: 0.4, noiseMix: 0, filterHz: 4000, volume: 0.8 }];
+  ed.selectedId = 'stale-1';
+  ed.onChange = (next: any[]) => { emitted = next; };
+  ed.render = () => { rendered++; };
+  ed.setAssets([]);
+  assert.equal(rendered, 1, 'setAssets([]) must re-render');
+  assert.equal(emitted.length, 1, 'setAssets([]) must emit reset starter list');
+  assert.notEqual(ed.assets[0].id, 'stale-1', 'stale SFX asset must be cleared');
+  assert.notEqual(ed.assets[0].name, 'Old Map Boom', 'stale SFX name must be cleared');
+});
+
+test('Block 3 #32: GuiEditor resize updates ow/oh for pixel-sized presets and diagnoseRejection separates error rules', async () => {
+  const { GuiEditor, buildGuiPreset } = await import('./guiEditor');
+  const ed = Object.create(GuiEditor.prototype) as any;
+
+  // Separate rejection diagnostics
+  const dupErr = ed.diagnoseRejection([
+    { id: 'g1', name: 'Same', kind: 'frame', anchor: 'tl', x: 0, y: 0, w: 10, h: 10, ox: 0, oy: 0, ow: 0, oh: 0, visible: true, z: 0 },
+    { id: 'g2', name: 'Same', kind: 'text', anchor: 'tl', x: 0, y: 0, w: 10, h: 10, ox: 0, oy: 0, ow: 0, oh: 0, visible: true, z: 0 },
+  ]);
+  assert.match(dupErr, /duplicate element name/i);
+
+  const deepEls = Array.from({ length: 8 }, (_, i) => ({
+    id: `d${i}`, name: `D${i}`, parent: i > 0 ? `d${i - 1}` : undefined, kind: 'frame',
+    anchor: 'tl', x: 0, y: 0, w: 10, h: 10, ox: 0, oy: 0, ow: 0, oh: 0, visible: true, z: 0,
+  }));
+  assert.match(ed.diagnoseRejection(deepEls), /maximum nesting depth/i);
+
+  const capEls = Array.from({ length: 301 }, (_, i) => ({
+    id: `c${i}`, name: `C${i}`, kind: 'frame', anchor: 'tl', x: 0, y: 0, w: 10, h: 10, ox: 0, oy: 0, ow: 0, oh: 0, visible: true, z: 0,
+  }));
+  assert.match(ed.diagnoseRejection(capEls), /maximum 300 UI elements/i);
+
+  // Pixel-sized preset resize updates ow/oh rather than mixing % w/h
+  const winListeners = new Map<string, Set<(...args: any[]) => void>>();
+  const prevWindow = (globalThis as any).window;
+  (globalThis as any).window = {
+    addEventListener: (t: string, fn: (...args: any[]) => void) => {
+      if (!winListeners.has(t)) winListeners.set(t, new Set());
+      winListeners.get(t)!.add(fn);
+    },
+    removeEventListener: (t: string, fn: (...args: any[]) => void) => {
+      winListeners.get(t)?.delete(fn);
+    },
+  };
+  try {
+    const [btn] = buildGuiPreset([], 'action-btn');
+    assert.equal(btn.w, 0);
+    assert.equal(btn.ow, 136);
+    assert.equal(btn.oh, 40);
+    ed.els = [btn];
+    ed.selId = btn.id;
+    ed.previewScale = 0.5;
+    ed.activeDragCleanup = null;
+    ed.drawPreview = () => {};
+    ed.commit = () => {};
+    const parentEl = { getBoundingClientRect: () => ({ width: 640, height: 360 }) };
+    const boxEl = { parentElement: parentEl, style: {} as Record<string, string>, getBoundingClientRect: () => ({ width: 68, height: 20 }) };
+    ed.boxes = new Map([[btn.id, boxEl]]);
+    ed.startDrag({ button: 0, clientX: 100, clientY: 100 } as PointerEvent, btn.id, 'resize');
+    for (const fn of Array.from(winListeners.get('pointermove') || [])) fn({ clientX: 120, clientY: 110 });
+    for (const fn of Array.from(winListeners.get('pointerup') || [])) fn();
+    assert.equal(ed.els[0].w, 0, 'w% must stay 0 when resizing pixel-sized preset');
+    assert.equal(ed.els[0].h, 0, 'h% must stay 0 when resizing pixel-sized preset');
+    assert.equal(ed.els[0].ow, 176, 'ow should increase by dx / previewScale (20 / 0.5 = 40)');
+    assert.equal(ed.els[0].oh, 60, 'oh should increase by dy / previewScale (10 / 0.5 = 20)');
+  } finally {
+    if (prevWindow === undefined) delete (globalThis as any).window;
+    else (globalThis as any).window = prevWindow;
+  }
+});
+
+test('Block 3 #11, #12, #33, #34 & #40: Split responsiveness, Block feedback, ARIA/keyboard & no promotional filler', () => {
+  const studioViewsSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/ui/studioViews.ts'), 'utf8');
+  const blockSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/studio/blockEditor.ts'), 'utf8');
+  const guiSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/studio/guiEditor.ts'), 'utf8');
+  const animSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/studio/animEditor.ts'), 'utf8');
+  const toolSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/studio/toolEditor.ts'), 'utf8');
+  const sfxSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/studio/sfxEditor.ts'), 'utf8');
+
+  // #11: Split compact mode + 3D ribbon group hiding
+  assert.ok(studioViewsSrc.includes("blockEditor?.setCompactMode(viewMode === 'split')"), 'setViewMode must toggle compact mode on Split');
+  assert.ok(studioViewsSrc.includes('.aero-group[data-cap="History"]'), 'setViewMode must toggle 3D-only ribbon groups');
+  assert.ok(blockSrc.includes("shell.dataset.split = '1'"), 'blockEditor must set data-split in compact mode');
+
+  // #12: Block editor feedback & immediate selected-stack update
+  assert.ok(blockSrc.includes('Click a socket first or drag this block into a slot.'), 'blockEditor must explain clicking expression pill without armed socket');
+  assert.ok(blockSrc.includes("classList.toggle('selected-stack', i === sIdx)"), 'blockEditor must update .selected-stack immediately on click');
+  assert.ok(blockSrc.includes("el.classList.add('is-armed')"), 'blockEditor must highlight armed socket');
+
+  // #32 & #33: GUI deselect, Anim Reset Pose + focus preservation, Tool ballistic hide + audition, SFX piano pointerdown + keyboard
+  assert.ok(guiSrc.includes('id="gu-deselect"') && guiSrc.includes('Deselect / Add at Root'), 'guiEditor must include Deselect / Add at Root button');
+  assert.ok(animSrc.includes('id="an-reset-pose"') && animSrc.includes('rerenderPreservingFocus'), 'animEditor must include Reset Pose and preserve slider focus');
+  assert.ok(toolSrc.includes('id="ct-sfx-play"') && toolSrc.includes('isBallistic'), 'toolEditor must support SFX audition and hide ballistic fields for melee/utility');
+  assert.ok(sfxSrc.includes("btn.addEventListener('pointerdown'") && sfxSrc.includes("e.key === 'Enter' || e.key === ' '"), 'sfxEditor piano must respond to pointerdown and Enter/Space');
+
+  // #34: ARIA & keyboard accessibility across Studio + 5 sub-editors
+  assert.match(studioViewsSrc, /data-vmode="3d"[^>]*role="tab"[^>]*aria-selected="true"/, 'Studio mode switcher must use role="tab" and aria-selected');
+  assert.match(studioViewsSrc, /data-pcat="all"[^>]*role="tab"[^>]*aria-selected="true"/, 'Part category tabs must have role="tab" and aria-selected');
+  assert.match(studioViewsSrc, /data-qcmd="help"[^>]*aria-label=/, 'Command help ? button must have aria-label');
+  assert.match(studioViewsSrc, /id="st-explorer-search"[^>]*aria-label=/, 'Scene Explorer search must have aria-label');
+  assert.ok(blockSrc.includes("chip.setAttribute('role', 'button')") && blockSrc.includes("row.setAttribute('role', 'button')"), 'blockEditor rows and chips must be keyboard-accessible');
+  assert.match(guiSrc, /data-gcolor="\$\{f\}"[^>]*aria-label=/, 'guiEditor color swatches must have aria-label');
+  assert.match(guiSrc, /data-gicon="\$\{name\}"[^>]*aria-label=/, 'guiEditor icon buttons must have aria-label');
+  assert.match(animSrc, /data-an-sel="\$\{idx\}"[^>]*role="button"[^>]*tabindex="0"/, 'animEditor list rows must be keyboard-accessible');
+  assert.match(toolSrc, /data-ct-sel="\$\{idx\}"[^>]*role="button"[^>]*tabindex="0"/, 'toolEditor list rows must be keyboard-accessible');
+  assert.match(toolSrc, /data-ct-c1="\$\{sw\.id\}"[^>]*aria-label=/, 'toolEditor color swatches must have aria-label');
+  assert.match(sfxSrc, /data-sfx-select="\$\{esc\(a\.id\)\}"[^>]*role="button"[^>]*tabindex="0"/, 'sfxEditor list rows must be keyboard-accessible');
+  assert.match(sfxSrc, /id="sfx-name"[^>]*aria-label=/, 'sfxEditor name input must have aria-label');
+  assert.match(sfxSrc, /data-piano-note="\$\{midi\}"[^>]*aria-label="Play note \$\{name\}"/, 'sfxEditor piano keys must have aria-label');
+
+  // #40: Promotional copy removed from peak meter
+  assert.ok(!sfxSrc.includes('zero guesswork'), 'sfxEditor must not contain promotional filler copy');
+  assert.ok(sfxSrc.includes('id="sfx-peak-db"'), 'sfxEditor must render functional Peak dB readout');
+});

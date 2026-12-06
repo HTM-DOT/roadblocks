@@ -425,3 +425,93 @@ test('GameGuiLayer enforces minimum 24px right padding on hotkey buttons when pa
     layer.destroy();
   });
 });
+
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __testDir = dirname(fileURLToPath(import.meta.url));
+
+function relLum(hex: string): number {
+  const c = hex.replace('#', '');
+  const [r, g, b] = [0, 2, 4].map((i) => {
+    const v = parseInt(c.slice(i, i + 2), 16) / 255;
+    return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+function contrast(hexA: string, hexB: string): number {
+  const l1 = relLum(hexA);
+  const l2 = relLum(hexB);
+  return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+}
+
+test('Block 2 #38: move op on auto-layout child preserves relative flow instead of switching to absolute', () => {
+  withMockDom((host) => {
+    const layer = new GameGuiLayer(
+      host as unknown as HTMLElement,
+      [
+        base({ id: 'row', name: 'Row', kind: 'frame', layout: 'row', gap: 8, pad: 4, w: 0, h: 0, ow: 300, oh: 48 }),
+        base({ id: 'item', name: 'RowItem', kind: 'text', parent: 'row', text: 'Score', w: 0, h: 0, ow: 80, oh: 32 }),
+      ],
+      () => {},
+    );
+    const rowEl = host.children[0];
+    const itemEl = rowEl.children[0];
+    assert.equal(itemEl.style.position, 'relative');
+    assert.equal(itemEl.style.width, '80px');
+
+    layer.applyOp({ t: 'move', n: 'RowItem', x: 50, y: 25, w: 40, h: 0 });
+    assert.equal(itemEl.style.position, 'relative', 'auto-layout child must stay position:relative after move op');
+    assert.equal(itemEl.style.left, undefined, 'auto-layout child must not receive absolute left');
+    assert.equal(itemEl.style.top, undefined, 'auto-layout child must not receive absolute top');
+    assert.equal(itemEl.style.width, 'calc(40% + 80px)', 'auto-layout child still updates flow width');
+
+    layer.destroy();
+  });
+});
+
+test('Block 2 #2, #30, #39: net-banner WCAG AA contrast, z-[25] class, and prefers-reduced-motion HUD coverage', () => {
+  const clientSrc = readFileSync(resolve(__testDir, 'gameClient.ts'), 'utf8');
+  const cssSrc = readFileSync(resolve(__testDir, '../index.css'), 'utf8');
+
+  // #2: #gc-net-banner uses WCAG AA >= 4.5:1 dark text colors on light .hud-card
+  const bannerBlock = clientSrc.slice(
+    clientSrc.indexOf('private showNetBanner('),
+    clientSrc.indexOf('private hideNetBanner('),
+  );
+  assert.doesNotMatch(bannerBlock, /text-\[#fecaca\]|text-\[#fde68a\]/, 'net-banner must not use illegible light pastel text on light .hud-card');
+  const errColor = bannerBlock.match(/text-\[(#[0-9a-fA-F]{6})\]\s*['"]\s*:\s*['"]text-\[(#[0-9a-fA-F]{6})\]/);
+  assert.ok(errColor, 'showNetBanner must declare explicit hex colors for error and warning states');
+  for (const fg of [errColor[1], errColor[2]]) {
+    for (const bg of ['#ffffff', '#eef3f8']) {
+      const ratio = contrast(fg, bg);
+      assert.ok(ratio >= 4.5, `net-banner text ${fg} on ${bg} contrast ${ratio.toFixed(2)}:1 is below WCAG AA 4.5:1`);
+    }
+  }
+
+  // #30: valid Tailwind z-[25] on #gc-ds-panel
+  assert.match(clientSrc, /id="gc-ds-panel"[^>]*\bz-\[25\](?=\s|")/, '#gc-ds-panel must use valid Tailwind z-[25]');
+  assert.doesNotMatch(clientSrc, /id="gc-ds-panel"[^>]*\bz-25\b/, '#gc-ds-panel must not use invalid z-25');
+
+  // #39: prefers-reduced-motion covers #gc-hp-ghost, #blox-crosshair, and #gc-joy-knob
+  assert.match(
+    cssSrc,
+    /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?#gc-hp-ghost[\s\S]*?#blox-crosshair[\s\S]*?#gc-joy-knob[\s\S]*?transition:\s*none;/,
+    'prefers-reduced-motion must disable transitions on #gc-hp-ghost, #blox-crosshair, and #gc-joy-knob',
+  );
+
+  // #13, #25, #27, #28, #29 structural regression checks
+  assert.match(clientSrc, /trapModalFocus\(this\.menuOverlay/, 'Esc menu must use trapModalFocus');
+  assert.match(clientSrc, /trapModalFocus\(this\.teleportOverlay/, 'Teleport modal must use trapModalFocus');
+  for (const id of ['gc-touch-zoom-out', 'gc-touch-zoom-in', 'gc-touch-shiftlock', 'gc-touch-aim']) {
+    assert.match(clientSrc, new RegExp(`id="${id}"[^>]*min-w-11\\s+min-h-11`), `#${id} must enforce min 44x44px touch target`);
+  }
+  assert.match(clientSrc, /for="set-quality"/, 'Settings quality label must have for="set-quality"');
+  assert.match(clientSrc, /for="set-fov"/, 'Settings FOV label must have for="set-fov"');
+  assert.match(clientSrc, /for="set-vol"/, 'Settings volume label must have for="set-vol"');
+  assert.match(clientSrc, /for="set-sens"/, 'Settings sensitivity label must have for="set-sens"');
+  assert.match(clientSrc, /this\.engine\.net\.pingMs/, 'HUD/menu must read engine.net.pingMs');
+  assert.match(cssSrc, /#gc-net-banner:not\(\.hidden\)\s*~\s*#gc-announce/, 'CSS must offset #gc-announce when #gc-net-banner is visible');
+});

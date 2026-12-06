@@ -10,6 +10,7 @@ import {
   sampleAnimation,
   type CustomAnimation,
 } from '../engine/charLook';
+import { rbConfirm } from '../ui/rbDialog';
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -108,6 +109,8 @@ export class AnimationEditor {
   private host: HTMLElement;
   private anims: CustomAnimation[];
   private onChange: (next: CustomAnimation[]) => void;
+  private onToast?: (msg: string) => void;
+  private undoSnapshot: CustomAnimation[] | null = null;
   private activeIdx = 0;
   private time = 0;
   private playing = false;
@@ -115,10 +118,16 @@ export class AnimationEditor {
   private lastTs = 0;
   private readonly pose = new Float32Array(ANIM_CH_COUNT);
 
-  constructor(host: HTMLElement, initial: CustomAnimation[], onChange: (next: CustomAnimation[]) => void) {
+  constructor(
+    host: HTMLElement,
+    initial: CustomAnimation[],
+    onChange: (next: CustomAnimation[]) => void,
+    onToast?: (msg: string) => void
+  ) {
     this.host = host;
     this.anims = initial.map((a) => ({ ...a, keys: a.keys.map((k) => ({ t: k.t, p: k.p.slice() })) }));
     this.onChange = onChange;
+    this.onToast = onToast;
   }
 
   public getAnimations(): CustomAnimation[] {
@@ -158,19 +167,25 @@ export class AnimationEditor {
     const a = this.active;
     const pose = this.currentPose();
     const keyIdx = a ? this.keyAtTime(a) : -1;
+    const atAnimCap = this.anims.length >= MAX_ANIMATIONS;
+    const atKeyCap = !!a && keyIdx < 0 && a.keys.length >= MAX_ANIM_KEYS;
     this.host.innerHTML = `
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-3 p-3 text-xs h-full">
         <div class="lg:col-span-3 rbx-subpanel p-3 space-y-2 flex flex-col">
-          <div class="font-extrabold text-sm text-[#134a8a]">Animations (${this.anims.length}/${MAX_ANIMATIONS})</div>
-          <div class="flex gap-1.5">
-            <button id="an-new" type="button" class="rbx-btn-blue px-2.5 py-1 rounded text-[11px] font-bold">+ New</button>
-            <button id="an-example" type="button" class="bg-white border border-[#aeb7c4] px-2.5 py-1 rounded text-[11px] font-bold">+ Wave example</button>
+          <div class="flex items-center justify-between gap-1">
+            <div class="font-extrabold text-sm text-[#134a8a]">Animations (${this.anims.length}/${MAX_ANIMATIONS})</div>
+            <button id="an-undo" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[11px] font-bold" ${this.undoSnapshot ? '' : 'disabled'} title="Undo last animation deletion">Undo</button>
           </div>
+          <div class="flex gap-1.5">
+            <button id="an-new" type="button" class="rbx-btn-blue px-2.5 py-1 rounded text-[11px] font-bold" ${atAnimCap ? 'disabled title="Maximum animations reached"' : ''}>+ New</button>
+            <button id="an-example" type="button" class="bg-white border border-[#aeb7c4] px-2.5 py-1 rounded text-[11px] font-bold" ${atAnimCap ? 'disabled title="Maximum animations reached"' : ''}>+ Wave example</button>
+          </div>
+          ${atAnimCap ? `<div class="text-[11px] font-bold text-[#92400e] bg-[#fffbeb] border border-[#f59e0b] rounded px-2 py-1">Limit of ${MAX_ANIMATIONS} animations reached.</div>` : ''}
           <div class="space-y-1 flex-1 overflow-y-auto max-h-[420px]">
             ${this.anims.length === 0
               ? `<div class="p-4 text-center text-[#556375] border border-dashed border-[#c3cbd6] rounded">No animations yet. Create one, pose keyframes, then use the <strong>Play Animation</strong> block in a script.</div>`
               : this.anims.map((x, idx) => `
-                  <div data-an-sel="${idx}" class="flex items-center justify-between gap-2 px-2 py-1.5 rounded border cursor-pointer ${idx === this.activeIdx ? 'bg-[#dbeafe] border-[#196ec7]' : 'bg-white border-[#c3cbd6] hover:bg-[#f4f7fb]'}">
+                  <div data-an-sel="${idx}" role="button" tabindex="0" aria-pressed="${idx === this.activeIdx}" class="flex items-center justify-between gap-2 px-2 py-1.5 rounded border cursor-pointer ${idx === this.activeIdx ? 'bg-[#dbeafe] border-[#196ec7]' : 'bg-white border-[#c3cbd6] hover:bg-[#f4f7fb]'}">
                     <div class="min-w-0">
                       <div class="font-bold text-[#16202c] truncate">${esc(x.name)}</div>
                       <div class="text-[10px] text-[#556375]">${x.duration.toFixed(2)}s · ${x.keys.length} keys${x.loop ? ' · loop' : ''}</div>
@@ -197,7 +212,7 @@ export class AnimationEditor {
                 <div>
                   <div class="flex items-center justify-between font-bold text-[#354354]"><span>Time <span id="an-time-val">${this.time.toFixed(2)}</span>s</span>
                     <span class="flex gap-1">
-                      <button id="an-key" type="button" class="bg-white border border-[#aeb7c4] px-2 py-0.5 rounded font-bold">${keyIdx >= 0 ? 'Key set' : '+ Key'}</button>
+                      <button id="an-key" type="button" class="bg-white border border-[#aeb7c4] px-2 py-0.5 rounded font-bold" ${atKeyCap ? `disabled title="Maximum ${MAX_ANIM_KEYS} keyframes reached"` : ''}>${keyIdx >= 0 ? 'Key set' : '+ Key'}</button>
                       <button id="an-unkey" type="button" class="bg-white border border-[#aeb7c4] px-2 py-0.5 rounded font-bold text-[#b91c1c]" ${keyIdx >= 0 ? '' : 'disabled'}>Delete key</button>
                     </span></div>
                   <input id="an-time" type="range" min="0" max="${a.duration}" step="0.01" value="${this.time}" class="w-full" aria-label="Timeline" />
@@ -207,7 +222,10 @@ export class AnimationEditor {
                 </div>
               </div>
               <div class="space-y-1">
-                <div class="text-[10px] text-[#556375]">Moving a slider keys the pose at the current time.</div>
+                <div class="flex items-center justify-between gap-2">
+                  <div class="text-[10px] text-[#556375]">Moving a slider keys the pose at the current time${a.keys.length >= MAX_ANIM_KEYS ? ` (limit ${MAX_ANIM_KEYS} keys reached)` : ''}.</div>
+                  <button id="an-reset-pose" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[11px] font-bold shrink-0">Reset Pose</button>
+                </div>
                 ${ANIM_CHANNELS.map((ch, i) => {
                   const isRoot = i === ROOT_Y_CH;
                   return `<div class="flex items-center gap-2">
@@ -277,27 +295,60 @@ export class AnimationEditor {
   private bind(): void {
     const q = <T extends HTMLElement>(sel: string) => this.host.querySelector<T>(sel);
     const add = (anim: CustomAnimation) => {
-      if (this.anims.length >= MAX_ANIMATIONS) return;
+      if (this.anims.length >= MAX_ANIMATIONS) {
+        this.onToast?.(`Maximum ${MAX_ANIMATIONS} animations reached.`);
+        return;
+      }
       this.stopPlayback();
       this.anims.push(anim);
       this.activeIdx = this.anims.length - 1;
       this.time = 0;
       this.emit(); this.render();
     };
+    q('#an-undo')?.addEventListener('click', () => {
+      if (!this.undoSnapshot) return;
+      this.stopPlayback();
+      this.anims = this.undoSnapshot.map((x) => ({ ...x, keys: x.keys.map((k) => ({ t: k.t, p: k.p.slice() })) }));
+      this.undoSnapshot = null;
+      this.activeIdx = Math.min(this.activeIdx, Math.max(0, this.anims.length - 1));
+      this.emit(); this.render();
+      this.onToast?.('Restored previous animations.');
+    });
     q('#an-new')?.addEventListener('click', () =>
       add({ id: newId(), name: `Animation ${this.anims.length + 1}`, duration: 1, loop: false, keys: [{ t: 0, p: rest() }, { t: 1, p: rest() }] }));
     q('#an-example')?.addEventListener('click', () => add(waveExample()));
-    this.host.querySelectorAll<HTMLElement>('[data-an-sel]').forEach((el) => el.addEventListener('click', () => {
-      this.stopPlayback();
-      this.activeIdx = Number(el.dataset.anSel);
-      this.time = 0;
-      this.render();
-    }));
-    this.host.querySelectorAll<HTMLElement>('[data-an-del]').forEach((el) => el.addEventListener('click', (e) => {
+    this.host.querySelectorAll<HTMLElement>('[data-an-sel]').forEach((el) => {
+      const selectAnim = () => {
+        this.stopPlayback();
+        this.activeIdx = Number(el.dataset.anSel);
+        this.time = 0;
+        this.render();
+      };
+      el.addEventListener('click', selectAnim);
+      el.addEventListener('keydown', (e) => {
+        if ((e.key === 'Enter' || e.key === ' ') && !(e.target as HTMLElement).closest('button')) {
+          e.preventDefault();
+          selectAnim();
+        }
+      });
+    });
+    this.host.querySelectorAll<HTMLElement>('[data-an-del]').forEach((el) => el.addEventListener('click', async (e) => {
       e.stopPropagation();
+      const idx = Number(el.dataset.anDel);
+      const target = this.anims[idx];
+      if (!target) return;
+      const ok = await rbConfirm(
+        'Delete Animation',
+        `Delete animation "${target.name}" (${target.keys.length} keyframe${target.keys.length === 1 ? '' : 's'})?`,
+        'Delete',
+        true
+      );
+      if (!ok) return;
+      this.undoSnapshot = this.getAnimations();
       this.stopPlayback();
-      this.anims.splice(Number(el.dataset.anDel), 1);
+      this.anims.splice(idx, 1);
       this.emit(); this.render();
+      this.onToast?.(`Deleted animation "${target.name}".`);
     }));
     const a = this.active;
     if (!a) return;
@@ -329,35 +380,64 @@ export class AnimationEditor {
       this.time = Number((e.target as HTMLInputElement).value);
       this.refreshLive();
     });
-    q<HTMLInputElement>('#an-time')?.addEventListener('change', () => this.render());
+    const rerenderPreservingFocus = (focusId?: string) => {
+      this.render();
+      if (focusId) this.host.querySelector<HTMLElement>(`#${focusId}`)?.focus();
+    };
+    q<HTMLInputElement>('#an-time')?.addEventListener('change', () => {
+      const fid = (document.activeElement as HTMLElement | null)?.id;
+      rerenderPreservingFocus(fid === 'an-time' ? 'an-time' : undefined);
+    });
     this.host.querySelectorAll<HTMLElement>('[data-an-key]').forEach((el) => el.addEventListener('click', () => {
       this.stopPlayback();
       this.time = a.keys[Number(el.dataset.anKey)]?.t ?? 0;
       this.render();
     }));
-    q('#an-key')?.addEventListener('click', () => { this.ensureKey(a); this.emit(); this.render(); });
+    q('#an-key')?.addEventListener('click', () => {
+      const k = this.ensureKey(a, true);
+      if (!k) return;
+      this.emit(); this.render();
+    });
     q('#an-unkey')?.addEventListener('click', () => {
       const i = this.keyAtTime(a);
       if (i >= 0) a.keys.splice(i, 1);
       this.emit(); this.render();
     });
+    q('#an-reset-pose')?.addEventListener('click', () => {
+      this.stopPlayback();
+      const k = this.ensureKey(a, true);
+      if (!k) return;
+      k.p = rest();
+      this.emit(); this.render();
+      this.onToast?.('Pose reset to rest.');
+    });
     this.host.querySelectorAll<HTMLInputElement>('[data-an-ch]').forEach((el) => {
       el.addEventListener('input', () => {
         this.stopPlayback();
-        const k = this.ensureKey(a);
-        if (!k) return;
+        const k = this.ensureKey(a, false);
+        if (!k) {
+          this.onToast?.(`Maximum ${MAX_ANIM_KEYS} keyframes reached.`);
+          return;
+        }
         k.p[Number(el.dataset.anCh)] = Number(el.value);
         this.refreshLive();
       });
-      el.addEventListener('change', () => { this.emit(); this.render(); });
+      el.addEventListener('change', () => {
+        const fid = (document.activeElement as HTMLElement | null)?.id;
+        this.emit();
+        rerenderPreservingFocus(fid && fid.startsWith('an-ch-') ? fid : undefined);
+      });
     });
   }
 
   /** The key at the current time, created from the in-between pose when missing. Null when the key cap is hit. */
-  private ensureKey(a: CustomAnimation): { t: number; p: number[] } | null {
+  private ensureKey(a: CustomAnimation, notifyCap = false): { t: number; p: number[] } | null {
     const i = this.keyAtTime(a);
     if (i >= 0) return a.keys[i];
-    if (a.keys.length >= MAX_ANIM_KEYS) return null;
+    if (a.keys.length >= MAX_ANIM_KEYS) {
+      if (notifyCap) this.onToast?.(`Maximum ${MAX_ANIM_KEYS} keyframes reached.`);
+      return null;
+    }
     const k = { t: Math.round(this.time * 100) / 100, p: Array.from(this.currentPose()) };
     a.keys.push(k);
     a.keys.sort((x, y) => x.t - y.t);

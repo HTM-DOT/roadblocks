@@ -313,3 +313,105 @@ test('Bloco 3 #3 Portal, Catalog, Social, Servers & Unslop polish', () => {
     assert.doesNotMatch(src, /[\u{1F300}-\u{1FAFF}\u{2600}-\u{26FF}\u{2728}]/u, `${rel} must not use OS emojis`);
   }
 });
+
+test('Bloco 1 UX P1: trade accept confirm, resale details, counter-trade prefill, P2P #/game/ route, password minlength, focus/tab guard', () => {
+  const portal = readSrc('portalApp.ts');
+  const cat = readSrc('catalogViews.ts');
+  const trade = readSrc('tradeViews.ts');
+  const social = readSrc('socialViews.ts');
+
+  // #4: Trade accept requires rbConfirm with send/receive summary and unfavorable RAP warning
+  assert.match(trade, /import \{ rbConfirm, trapModalFocus \} from '\.\/rbDialog';/);
+  assert.match(trade, /rbConfirm\(\s*'Confirm Trade Acceptance'/);
+  assert.match(trade, /Warning: You are giving/);
+
+  // #5: Resale confirmation prints actual R$ price, #serial, and seller name (never "(Buy)")
+  assert.doesNotMatch(cat, /\(\$\{origLabel\}\)/);
+  assert.match(cat, /data-resale-price="\$\{l\.priceBux\}"/);
+  assert.match(cat, /Buy Limited "\$\{item\.name\}"\$\{serialPart\} for \$\{pricePart\} from \$\{sellerName\}\?/);
+
+  // #9: Active editable focus guard covers inputs/textareas/contentEditable and trades tab persists across re-renders
+  assert.match(portal, /if \(active\.isContentEditable\) return true;/);
+  assert.match(portal, /if \(tag === 'TEXTAREA'\) return true;/);
+  assert.match(portal, /id === 'home-feed-in'/);
+  assert.match(portal, /id === 'gs-room-code-in'/);
+  assert.match(trade, /let savedTradesTab: 'inbound' \| 'outbound' \| 'completed' = 'inbound';/);
+  assert.match(trade, /savedTradesTab = activeTab;/);
+
+  // #10: Counter-Trade prefill computes initial RAP immediately and calls updateFeePreviews() on mount
+  assert.match(trade, /id="trc-mine-rap"[^>]*>RAP: \$\{sumRap\(Array\.from\(selectedMine\), instById\)/);
+  assert.match(trade, /id="trc-theirs-rap"[^>]*>RAP: \$\{sumRap\(Array\.from\(selectedTheirs\), instById\)/);
+  assert.match(trade, /updateFeePreviews\(\);\s*offerInp\?\.addEventListener/);
+
+  // #15: P2P QR fallback uses #/game/ route and parseHashRoute supports both game/ and place/
+  assert.doesNotMatch(portal, /#\/place\/\$\{encodeURIComponent/);
+  assert.match(portal, /#\/game\/\$\{encodeURIComponent\(placeId\)\}/);
+  assert.match(portal, /h\.startsWith\('game\/'\) \|\| h\.startsWith\('place\/'\)/);
+
+  // #16: Current password input accepts 4+ chars while new password enforces 6+ chars
+  assert.match(social, /id="up-pass-cur"[^>]*minlength="4"/);
+  assert.match(social, /id="up-pass-new"[^>]*minlength="6"/);
+});
+
+test('Bloco 1 UX P2 & P3: mobile profile, scroll/messages?to=, outfit delete confirm, WebGL fallback, loading/async avatars, CTAs, ARIA & copy', () => {
+  const portal = readSrc('portalApp.ts');
+  const cat = readSrc('catalogViews.ts');
+  const trade = readSrc('tradeViews.ts');
+  const social = readSrc('socialViews.ts');
+  const plat = readSrc('platformViews.ts');
+
+  // #17: Explicit My Profile button in mobile drawer
+  assert.match(portal, /class="js-open-my-profile rbx-nav-tab">My Profile<\/button>/);
+
+  // #18: Scroll preservation on popstate + messages?to= serialization
+  assert.match(portal, /private scrollPositions = new Map<string, number>\(\);/);
+  assert.match(portal, /#\/messages\?to=\$\{encodeURIComponent\(this\.messageComposeTo\)\}/);
+
+  // #19: Deleting saved outfit requires danger rbConfirm
+  assert.match(portal, /rbConfirm\('Delete Outfit', `Delete saved outfit "\$\{outfitName\}"\? This cannot be undone\.`, 'Delete', true\)/);
+
+  // #20: AvatarViewport initialization wrapped in try/catch with 2D fallback
+  assert.match(cat, /try \{\s*vp = new AvatarViewport\(canvas, initPv\.cfg, initPv\.px\);\s*\} catch/);
+  assert.match(cat, /id="cid-2d-fallback"/);
+  assert.match(portal, /try \{\s*vp = new AvatarViewport\(canvas/);
+  assert.match(portal, /id="avatar-2d-fallback"/);
+
+  // #21: Trade composer loading shell + busy/disabled states on Refresh, Trade, Save Profile
+  assert.match(trade, /id="trc-loading-backdrop"/);
+  assert.match(trade, /refreshBtn\.textContent = 'Refreshing\.\.\.'/);
+  assert.match(plat, /refreshBtn\.textContent = 'Refreshing\.\.\.'/);
+  assert.match(social, /tradeUserBtn\.textContent = 'Opening\.\.\.'/);
+  assert.match(social, /submitBtn\.textContent = 'Saving\.\.\.'/);
+
+  // #22: Zero synchronous renderAvatarPortrait loops in socialViews.ts & tradeViews.ts
+  assert.doesNotMatch(social, /renderAvatarPortrait\(/);
+  assert.doesNotMatch(trade, /renderAvatarPortrait\(/);
+  assert.match(social, /hydrateAvatarImages\(/);
+  assert.match(trade, /hydrateAvatarImages\(/);
+
+  // #23: Offline/signed-out CTAs + message draft preservation
+  assert.match(trade, /id="tr-go-online"/);
+  assert.match(trade, /id="tr-signin-btn"/);
+  assert.match(social, /id="ppl-go-online"/);
+  assert.match(plat, /id="msg-go-online"/);
+  assert.match(plat, /const savedMessageDraft = \{ to: '', subject: '', body: '' \};/);
+  assert.match(plat, /id="pm-body"[^>]*>\$\{esc\(composeBody\)\}<\/textarea>/);
+
+  // #24: ARIA tablist/tab/aria-selected, label for=, mobile aria-expanded, combobox keyboard nav
+  assert.match(portal, /id="nav-mobile-toggle"[^>]*aria-expanded=/);
+  assert.match(portal, /role="combobox" aria-autocomplete="list"/);
+  assert.match(portal, /ev\.key === 'ArrowDown'/);
+  assert.match(portal, /ev\.key === 'ArrowUp'/);
+  assert.match(portal, /<label for="am-user"/);
+  assert.match(cat, /role="tablist" aria-label="Catalog categories"/);
+  assert.match(trade, /role="tablist" aria-label="Trade categories"/);
+  assert.match(plat, /<label for="tc-amt"/);
+  assert.match(plat, /<label for="pm-body"/);
+
+  // #35, #36, #37: Daily Quests button rename, zero technical jargon, touch-friendly game card quick-play
+  assert.match(plat, /id="home-open-trade"[^>]*>\s*Tix &rarr; R\$\s*<\/button>/);
+  assert.doesNotMatch(portal, /BroadcastChannel|lan-signal\.mjs|SDP offer exceeds QR capacity|requires the updated online server/);
+  assert.doesNotMatch(social, /requires the updated online server/);
+  assert.doesNotMatch(plat, /requires the updated online server/);
+  assert.match(portal, /\[@media\(hover:none\),\(pointer:coarse\)\]:inline-flex/);
+});

@@ -427,20 +427,20 @@ export function renderCatalogBrowseView(
           <p class="text-xs text-[#556375]">Single-currency economy · Limited &amp; Limited-U collectibles · Hats/T-Shirts/Bundles by <strong>Klautthe</strong> · Faces by <strong>Jemni</strong>.</p>
         </div>
         <div class="flex flex-wrap lg:flex-nowrap items-center gap-1.5 shrink-0">
-          <input id="catm-search" type="search" value="${esc(state.search)}" placeholder="Search Catalog..."
+          <input id="catm-search" type="search" aria-label="Search catalog" value="${esc(state.search)}" placeholder="Search Catalog..."
             class="rb-input px-2.5 py-1.5 text-xs w-36" />
-          <select id="catm-cur" class="rb-input px-2 py-1.5 text-xs font-bold">
+          <select id="catm-cur" aria-label="Filter by currency" class="rb-input px-2 py-1.5 text-xs font-bold">
             <option value="all" ${state.currency === 'all' ? 'selected' : ''}>All Currencies</option>
             <option value="free" ${state.currency === 'free' ? 'selected' : ''}>Free</option>
             <option value="tix" ${state.currency === 'tix' ? 'selected' : ''}>Tix</option>
             <option value="bux" ${state.currency === 'bux' ? 'selected' : ''}>R$ (Roadbux)</option>
           </select>
-          <select id="catm-own" class="rb-input px-2 py-1.5 text-xs font-bold">
+          <select id="catm-own" aria-label="Filter by ownership" class="rb-input px-2 py-1.5 text-xs font-bold">
             <option value="all" ${(state.ownership ?? 'all') === 'all' ? 'selected' : ''}>All Items</option>
             <option value="owned" ${state.ownership === 'owned' ? 'selected' : ''}>Owned</option>
             <option value="unowned" ${state.ownership === 'unowned' ? 'selected' : ''}>Unowned</option>
           </select>
-          <select id="catm-sort" class="rb-input px-2 py-1.5 text-xs font-bold">
+          <select id="catm-sort" aria-label="Sort catalog items" class="rb-input px-2 py-1.5 text-xs font-bold">
             <option value="popular" ${state.sort === 'popular' ? 'selected' : ''}>Popular</option>
             <option value="price-asc" ${state.sort === 'price-asc' ? 'selected' : ''}>Price: Low to High</option>
             <option value="price-desc" ${state.sort === 'price-desc' ? 'selected' : ''}>Price: High to Low</option>
@@ -451,9 +451,9 @@ export function renderCatalogBrowseView(
         </div>
       </div>
 
-      <div class="rbx-tab-strip">
+      <div class="rbx-tab-strip" role="tablist" aria-label="Catalog categories">
         ${cats.map(([cid, label]) => `
-          <button data-ccat="${cid}" type="button" class="rbx-tab-btn ${state.category === cid ? 'rbx-tab-btn-active' : ''}">${label}</button>
+          <button data-ccat="${cid}" type="button" role="tab" aria-selected="${state.category === cid}" class="rbx-tab-btn ${state.category === cid ? 'rbx-tab-btn-active' : ''}">${label}</button>
         `).join('')}
       </div>
 
@@ -583,7 +583,9 @@ export function renderCatalogBrowseView(
     b.addEventListener('click', () => {
       state.category = b.dataset.ccat as CatalogCategory;
       container.querySelectorAll<HTMLButtonElement>('[data-ccat]').forEach((x) => {
-        x.classList.toggle('rbx-tab-btn-active', x.dataset.ccat === state.category);
+        const active = x.dataset.ccat === state.category;
+        x.classList.toggle('rbx-tab-btn-active', active);
+        x.setAttribute('aria-selected', String(active));
       });
       renderGrid();
     });
@@ -693,19 +695,20 @@ export function mountCatalogItemDetailView(
 
       <section class="rbx-panel p-5 grid grid-cols-1 lg:grid-cols-12 gap-6">
         <div class="lg:col-span-5 flex flex-col items-center gap-3">
-          <div class="w-full aspect-square max-w-[360px] rounded border border-[#aeb7c4] overflow-hidden bg-[#7eb8ee] relative">
+          <div id="cid-vp-wrap" class="w-full aspect-square max-w-[360px] rounded border border-[#aeb7c4] overflow-hidden bg-[#7eb8ee] relative">
             <canvas id="cid-3d-canvas" class="block w-full h-full cursor-grab active:cursor-grabbing"></canvas>
-            <div class="absolute top-2 right-2 flex items-center gap-1">
+            <img id="cid-2d-fallback" src="${AVATAR_PLACEHOLDER_SVG}" alt="${esc(item.name)}" class="hidden w-full h-full object-cover" />
+            <div id="cid-vp-top-controls" class="absolute top-2 right-2 flex items-center gap-1">
               <button id="cid-vp-spin" type="button" aria-pressed="true" class="rbx-btn-blue px-2 py-0.5 rounded text-[11px]">Spin: On</button>
               <button id="cid-vp-reset" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[11px]">Reset</button>
             </div>
             <div class="absolute bottom-2 left-2 right-2 flex flex-wrap items-center justify-between gap-1">
-              <div class="flex items-center gap-1">
+              <div id="cid-vp-pose-controls" class="flex items-center gap-1">
                 ${(['idle', 'wave', 'sword'] as AvatarPose[]).map((p) => `
-                  <button data-cid-pose="${p}" type="button" class="${p === 'idle' ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-2 py-0.5 rounded text-[11px]">${p === 'idle' ? 'Idle' : p === 'wave' ? 'Wave' : 'Sword'}</button>
+                  <button data-cid-pose="${p}" type="button" aria-pressed="${p === 'idle'}" class="${p === 'idle' ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-2 py-0.5 rounded text-[11px]">${p === 'idle' ? 'Idle' : p === 'wave' ? 'Wave' : 'Sword'}</button>
                 `).join('')}
               </div>
-              <button id="cid-tryon" type="button" class="rbx-btn-blue px-2.5 py-0.5 rounded text-[11px]">
+              <button id="cid-tryon" type="button" aria-pressed="false" class="rbx-btn-blue px-2.5 py-0.5 rounded text-[11px]">
                 Try On My Avatar
               </button>
             </div>
@@ -772,7 +775,7 @@ export function mountCatalogItemDetailView(
                             <span class="font-extrabold text-[#15803d] tabular-nums">${l.priceBux.toLocaleString('en-US')} R$</span>
                             ${isMine
                               ? `<button type="button" data-cancel-resale="${esc(l.instanceId)}" class="rbx-btn-grey px-2.5 py-1 rounded text-[11px]">Unlist</button>`
-                              : `<button type="button" data-buy-resale="${esc(l.instanceId)}" class="rbx-btn-play px-3 py-1 rounded text-[11px]">Buy</button>`
+                              : `<button type="button" data-buy-resale="${esc(l.instanceId)}" data-resale-price="${l.priceBux}" data-resale-seller="${esc(l.sellerName)}" ${l.serial !== null ? `data-resale-serial="${l.serial}"` : ''} class="rbx-btn-play px-3 py-1 rounded text-[11px]">Buy</button>`
                             }
                           </div>
                         </div>`;
@@ -794,7 +797,7 @@ export function mountCatalogItemDetailView(
                             ${inst.resalePriceBux !== null ? `<span class="ml-1.5 text-[11px] text-[#15803d] tabular-nums">(Listed: ${inst.resalePriceBux.toLocaleString('en-US')} R$)</span>` : ''}
                           </div>
                           <div class="flex items-center gap-1.5">
-                            <input type="number" min="${MIN_RESALE_PRICE_BUX}" max="1000000" step="1" value="${curVal}" data-resale-input="${esc(inst.id)}"
+                            <input type="number" aria-label="Resale price in Roadbux" min="${MIN_RESALE_PRICE_BUX}" max="1000000" step="1" value="${curVal}" data-resale-input="${esc(inst.id)}"
                               class="w-24 rb-input px-2 py-1 text-xs font-bold tabular-nums" />
                             <span class="text-[11px] text-rb-text-3 tabular-nums" data-resale-net="${esc(inst.id)}">Net: ${netPreview} R$</span>
                             <button type="button" data-list-resale="${esc(inst.id)}" class="rbx-btn-blue px-2.5 py-1 rounded text-[11px]">${inst.resalePriceBux !== null ? 'Update' : 'Sell'}</button>
@@ -812,7 +815,7 @@ export function mountCatalogItemDetailView(
             <div class="pt-3 border-t border-[#d0d7e0] space-y-2.5">
               <h2 class="text-sm font-bold text-[#16202c]">Item Comments</h2>
               <form id="cid-comment-form" class="flex gap-2">
-                <input id="cid-comment-in" type="text" maxlength="200" placeholder="Leave a comment about this item..."
+                <input id="cid-comment-in" type="text" aria-label="Leave a comment about this item" maxlength="200" placeholder="Leave a comment about this item..."
                   class="flex-1 rb-input px-2.5 py-1.5 text-xs" />
                 <button type="submit" class="rbx-btn-blue px-3.5 py-1.5 rounded text-xs">Post</button>
               </form>
@@ -856,8 +859,36 @@ export function mountCatalogItemDetailView(
   });
 
   const canvas = container.querySelector('#cid-3d-canvas') as HTMLCanvasElement;
+  const fallbackImg = container.querySelector<HTMLImageElement>('#cid-2d-fallback');
   const initPv = getPreviewConfig();
-  const vp = new AvatarViewport(canvas, initPv.cfg, initPv.px);
+  let vp: AvatarViewport | null = null;
+  let cancelFallbackHydrate: (() => void) | null = null;
+  const updateFallbackPortrait = (cfg: AvatarConfig, px: number[] | null) => {
+    if (!fallbackImg) return;
+    if (cancelFallbackHydrate) { cancelFallbackHydrate(); cancelFallbackHydrate = null; }
+    const mode: 'bust' | 'full' = item.portraitMode ?? (item.kind === 'bundle' || item.kind === 'tshirt' || item.kind === 'custom-tshirt' ? 'full' : 'bust');
+    const cached = getCachedAvatarPortrait(cfg, mode, px);
+    if (cached) {
+      fallbackImg.src = cached;
+      return;
+    }
+    fallbackImg.setAttribute('data-avatar-key', 'cid-fallback');
+    cancelFallbackHydrate = hydrateAvatarImages(container, new Map([
+      ['cid-fallback', { cfg, mode, customPixels: px, priority: 'high' }],
+    ]));
+  };
+  try {
+    vp = new AvatarViewport(canvas, initPv.cfg, initPv.px);
+  } catch {
+    vp = null;
+    canvas.classList.add('hidden');
+    container.querySelector('#cid-vp-top-controls')?.classList.add('hidden');
+    container.querySelector('#cid-vp-pose-controls')?.classList.add('hidden');
+    if (fallbackImg) {
+      fallbackImg.classList.remove('hidden');
+      updateFallbackPortrait(initPv.cfg, initPv.px);
+    }
+  }
   const moreSpecs = new Map<string, AvatarHydrationSpec>();
   for (const m of moreItems) {
     const mMode: 'bust' | 'full' = m.portraitMode ?? (m.kind === 'bundle' || m.kind === 'tshirt' || m.kind === 'custom-tshirt' ? 'full' : 'bust');
@@ -891,12 +922,16 @@ export function mountCatalogItemDetailView(
   container.querySelector('#cid-creator')?.addEventListener('click', () => cb.onOpenUser(item.creator));
   container.querySelector('#cid-tryon')?.addEventListener('click', (e) => {
     tryOnMine = !tryOnMine;
-    (e.currentTarget as HTMLButtonElement).textContent = tryOnMine ? 'Show Mannequin' : 'Try On My Avatar';
+    const btn = e.currentTarget as HTMLButtonElement;
+    btn.textContent = tryOnMine ? 'Show Mannequin' : 'Try On My Avatar';
+    btn.setAttribute('aria-pressed', String(tryOnMine));
     const next = getPreviewConfig();
-    vp.setAvatar(next.cfg, next.px);
+    if (vp) vp.setAvatar(next.cfg, next.px);
+    else updateFallbackPortrait(next.cfg, next.px);
   });
   const spinBtn = container.querySelector<HTMLButtonElement>('#cid-vp-spin');
   spinBtn?.addEventListener('click', () => {
+    if (!vp) return;
     const next = !vp.isAutoSpin();
     vp.setAutoSpin(next);
     spinBtn.textContent = next ? 'Spin: On' : 'Spin: Off';
@@ -904,6 +939,7 @@ export function mountCatalogItemDetailView(
     spinBtn.className = `${next ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-2 py-0.5 rounded text-[11px]`;
   });
   container.querySelector('#cid-vp-reset')?.addEventListener('click', () => {
+    if (!vp) return;
     vp.resetView();
     if (spinBtn) {
       spinBtn.textContent = 'Spin: On';
@@ -913,10 +949,13 @@ export function mountCatalogItemDetailView(
   });
   container.querySelectorAll<HTMLButtonElement>('[data-cid-pose]').forEach((b) => {
     b.addEventListener('click', () => {
+      if (!vp) return;
       const pose = b.dataset.cidPose as AvatarPose;
       vp.setPose(pose);
       container.querySelectorAll<HTMLButtonElement>('[data-cid-pose]').forEach((x) => {
-        x.className = `${x.dataset.cidPose === pose ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-2 py-0.5 rounded text-[11px]`;
+        const active = x.dataset.cidPose === pose;
+        x.setAttribute('aria-pressed', String(active));
+        x.className = `${active ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-2 py-0.5 rounded text-[11px]`;
       });
     });
   });
@@ -1092,7 +1131,13 @@ export function mountCatalogItemDetailView(
       if (btn.disabled) return;
       if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
       const origLabel = btn.textContent || 'Buy';
-      if (!(await rbConfirm('Confirm Resale Purchase', `Buy Limited "${item.name}" (${origLabel}) from reseller?`, 'Buy'))) return;
+      const listing = itemListings.find((x) => x.instanceId === btn.dataset.buyResale);
+      const priceBux = listing?.priceBux ?? Number(btn.dataset.resalePrice || 0);
+      const sellerName = listing?.sellerName || btn.dataset.resaleSeller || 'reseller';
+      const serial = listing ? listing.serial : (btn.dataset.resaleSerial !== undefined ? Number(btn.dataset.resaleSerial) : null);
+      const serialPart = serial !== null && !Number.isNaN(serial) ? ` #${serial}` : '';
+      const pricePart = `${priceBux.toLocaleString('en-US')} R$`;
+      if (!(await rbConfirm('Confirm Resale Purchase', `Buy Limited "${item.name}"${serialPart} for ${pricePart} from ${sellerName}?`, 'Buy'))) return;
       btn.disabled = true;
       btn.setAttribute('aria-busy', 'true');
       btn.textContent = 'Buying...';
@@ -1217,8 +1262,9 @@ export function mountCatalogItemDetailView(
       disposed = true;
       if (countdownTimer !== null) clearInterval(countdownTimer);
       cancelMoreHydrate();
+      if (cancelFallbackHydrate) { cancelFallbackHydrate(); cancelFallbackHydrate = null; }
       if (cancelCommentsHydrate) { cancelCommentsHydrate(); cancelCommentsHydrate = null; }
-      vp.dispose();
+      vp?.dispose();
     },
   };
 }

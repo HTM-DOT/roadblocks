@@ -543,9 +543,11 @@ export function mountBloxStudioView(
   let tools: number[] = existingPlace?.tools ? [...existingPlace.tools] : [TOOL_SWORD, TOOL_ROCKET];
   let thumbDataUrl = existingPlace?.thumbDataUrl || '';
   let viewMode: '3d' | 'scripts' | 'tools' | 'sfx' | 'split' | 'gui' | 'anims' = '3d';
+  let savedPlaceId: string | undefined = existingPlace?.id;
   let customSfxList: CustomSfxAsset[] = existingPlace?.customSfx ? [...existingPlace.customSfx] : [];
   let customToolsList: CustomToolDef[] = existingPlace?.customTools ? existingPlace.customTools.map((t) => ({ ...t })) : [];
   let customGuiList: GuiElement[] = existingPlace?.customGui ? existingPlace.customGui.map((e) => ({ ...e })) : [];
+  let customAnimationsList = sanitizeAnimations(existingPlace?.customAnimations);
   let persistentWorld = existingPlace?.persistentWorld ?? false;
   let copyLocked = existingPlace?.copyLocked ?? true;
   let explorerQuery = '';
@@ -553,7 +555,7 @@ export function mountBloxStudioView(
   let isDirty = false;
   let studioReady = false;
   let markDirtyRef: (() => void) | null = null;
-  let lastMutationSig = '';
+  let lastMutationSig: { world: string; selIdx: number; selSig: string } | null = null;
   let autosaveTimer: number | null = null;
   const autosaveKey = `roadblocks_studio_autosave_${existingPlace?.id || 'new'}`;
   const initialSkybox: SkyboxPresetName = (existingPlace?.skybox && existingPlace.skybox in SKYBOX_PRESETS) ? (existingPlace.skybox as SkyboxPresetName) : 'classic';
@@ -565,14 +567,14 @@ export function mountBloxStudioView(
       <div class="aero-bar p-1.5 flex flex-wrap items-stretch justify-between gap-y-1.5 text-xs shrink-0">
         <div class="flex flex-wrap items-stretch gap-y-1.5">
           <div class="aero-group items-center gap-1.5" data-cap="View">
-            <div class="inline-flex rounded border border-[#8fb0d6] overflow-hidden self-center">
-              <button data-vmode="3d" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-[#196ec7] text-white">3D</button>
-              <button data-vmode="scripts" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Scripts</button>
-              <button data-vmode="tools" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Tools</button>
-              <button data-vmode="gui" type="button" title="UI Editor: draw the in-game GUI" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">UI</button>
-              <button data-vmode="anims" type="button" title="Animation Editor: keyframe avatar animations for scripts" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Anim</button>
-              <button data-vmode="sfx" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Audio</button>
-              <button data-vmode="split" type="button" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Split</button>
+            <div class="inline-flex rounded border border-[#8fb0d6] overflow-hidden self-center" role="tablist" aria-label="Studio Mode">
+              <button data-vmode="3d" type="button" role="tab" aria-selected="true" class="px-2.5 py-1 font-bold cursor-pointer bg-[#196ec7] text-white">3D</button>
+              <button data-vmode="scripts" type="button" role="tab" aria-selected="false" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Scripts</button>
+              <button data-vmode="tools" type="button" role="tab" aria-selected="false" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Tools</button>
+              <button data-vmode="gui" type="button" role="tab" aria-selected="false" title="UI Editor: draw the in-game GUI" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">UI</button>
+              <button data-vmode="anims" type="button" role="tab" aria-selected="false" title="Animation Editor: keyframe avatar animations for scripts" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Anim</button>
+              <button data-vmode="sfx" type="button" role="tab" aria-selected="false" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Audio</button>
+              <button data-vmode="split" type="button" role="tab" aria-selected="false" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Split</button>
             </div>
           </div>
           <div class="aero-group" data-cap="History">
@@ -628,6 +630,7 @@ export function mountBloxStudioView(
         </div>
 
         <div class="aero-group items-center gap-1.5" data-cap="Place">
+          <span id="st-dirty-badge" class="hidden px-2 py-0.5 rounded bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] font-bold text-[11px] self-center whitespace-nowrap" aria-live="polite">• Unsaved</span>
           <details id="st-file-menu" class="aero-menu relative">
             <summary class="aero-btn" title="Export, import and thumbnail">${STUDIO_ICONS.template}<span class="inline-flex items-center">File${uiIcon('caret', 'w-3 h-3')}</span></summary>
             <div class="aero-menu-list">
@@ -637,7 +640,8 @@ export function mountBloxStudioView(
             </div>
           </details>
           ${aeroBtn('id="st-test"', 'play', 'Test', 'Test play this place', '', 'is-go is-cta')}
-          ${aeroBtn('id="st-publish"', isOffline ? 'save' : 'publish', isOffline ? 'Save' : 'Publish', isOffline ? 'Save Offline Place' : 'Publish Online', '', 'is-cta is-primary')}
+          ${aeroBtn('id="st-save-stay"', 'save', 'Save', 'Save changes and stay in Studio', '', 'is-cta')}
+          ${aeroBtn('id="st-publish"', isOffline ? 'save' : 'publish', isOffline ? 'Save & View' : 'Publish & View', isOffline ? 'Save Offline Place and open details' : 'Publish Online and open details', '', 'is-cta is-primary')}
         </div>
       </div>
 
@@ -657,13 +661,13 @@ export function mountBloxStudioView(
           <div>
             <div class="font-extrabold text-[#16202c] mb-1">Part Palette</div>
             <div class="st-part-cats" role="tablist" aria-label="Part Categories">
-              <button data-pcat="all" type="button" class="st-part-cat is-active">All</button>
-              <button data-pcat="basic" type="button" class="st-part-cat">Basic</button>
-              <button data-pcat="gameplay" type="button" class="st-part-cat">Gameplay</button>
-              <button data-pcat="interactive" type="button" class="st-part-cat">Interactive</button>
-              <button data-pcat="prefabs" type="button" class="st-part-cat">Prefabs</button>
+              <button data-pcat="all" type="button" role="tab" aria-selected="true" class="st-part-cat is-active">All</button>
+              <button data-pcat="basic" type="button" role="tab" aria-selected="false" class="st-part-cat">Basic</button>
+              <button data-pcat="gameplay" type="button" role="tab" aria-selected="false" class="st-part-cat">Gameplay</button>
+              <button data-pcat="interactive" type="button" role="tab" aria-selected="false" class="st-part-cat">Interactive</button>
+              <button data-pcat="prefabs" type="button" role="tab" aria-selected="false" class="st-part-cat">Prefabs</button>
             </div>
-            <input id="st-part-search" type="search" autocomplete="off" placeholder="Search parts..." class="w-full rb-input-sm px-2 py-0.5 text-[11px] mb-1.5" />
+            <input id="st-part-search" type="search" autocomplete="off" placeholder="Search parts..." aria-label="Search parts" class="w-full rb-input-sm px-2 py-0.5 text-[11px] mb-1.5" />
             <div class="st-part-grid grid grid-cols-3 lg:grid-cols-2 gap-1">
               ${STUDIO_PARTS.map((p) => `
                 <button data-spart="${p.id}" data-spart-cat="${p.category}" data-spart-label="${esc(p.label.toLowerCase())}" type="button" title="${esc(p.label)}" class="aero-part ${p.id === 'brick' ? 'is-active' : ''}">${STUDIO_ICONS[p.id] || ''}<span>${esc(p.label)}</span></button>
@@ -718,7 +722,7 @@ export function mountBloxStudioView(
           <div class="bg-[#132236] border-t border-[#2d486b] px-2.5 py-1.5 text-[11px] text-white space-y-1 shrink-0">
             <div class="flex flex-wrap items-center gap-1.5">
               <span class="font-mono font-extrabold text-[#ffdf33] select-none" title="Studio Command Bar (Ctrl+K or /)">&gt;_</span>
-              <input id="st-cmd-input" type="text" autocomplete="off" spellcheck="false"
+              <input id="st-cmd-input" type="text" autocomplete="off" spellcheck="false" aria-label="Studio command"
                 placeholder="Command (Ctrl+K): drop · mirror x · align miny · stack 4 y · select tag door · mat neon · help"
                 class="flex-1 min-w-[140px] bg-[#0b1523] border border-[#34547d] rounded px-2 py-1 text-[11px] font-mono text-white placeholder-[#7f9bc0] focus-visible:outline-2 focus-visible:outline-rb-tix focus-visible:outline-offset-1 focus:border-[#4fa3ff]" />
               <button id="st-cmd-run" type="button" class="rbx-btn-blue px-2.5 py-1 rounded text-[11px] font-bold">Run</button>
@@ -726,7 +730,7 @@ export function mountBloxStudioView(
               <button data-qcmd="mirror x" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#cfe4ff] cursor-pointer" title="Mirror X">Mirror</button>
               <button data-qcmd="align miny" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#cfe4ff] cursor-pointer" title="Align bottoms">Align Y</button>
               <button data-qcmd="select all" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#cfe4ff] cursor-pointer" title="Select all bricks">All</button>
-              <button data-qcmd="help" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#ffdf33] cursor-pointer" title="List commands">?</button>
+              <button data-qcmd="help" type="button" aria-label="List Studio commands" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#ffdf33] cursor-pointer" title="List commands">?</button>
             </div>
             <div id="st-cmd-out" class="text-rb-sm font-mono text-[#9fd4ff] truncate hidden"></div>
           </div>
@@ -770,7 +774,7 @@ export function mountBloxStudioView(
               <span class="font-extrabold text-[#134a8a]">Scene Explorer</span>
               <span class="text-rb-sm text-[#556375]">Workspace tree</span>
             </div>
-            <input id="st-explorer-search" type="search" placeholder="Filter parts, tags, #id..."
+            <input id="st-explorer-search" type="search" placeholder="Filter parts, tags, #id..." aria-label="Filter scene parts, tags, or IDs"
               class="w-full rb-input-sm px-2 py-1 text-[11px]" />
             <div id="st-tags-list" class="space-y-1.5 text-[11px] max-h-56 overflow-y-auto pr-0.5"></div>
           </div>
@@ -1009,6 +1013,30 @@ export function mountBloxStudioView(
     });
   };
 
+  const undoBtnEl = container.querySelector('#st-undo') as HTMLButtonElement | null;
+  const redoBtnEl = container.querySelector('#st-redo') as HTMLButtonElement | null;
+  const dirtyBadgeEl = container.querySelector('#st-dirty-badge') as HTMLElement | null;
+
+  const getHistoryDepths = (): { undo: number; redo: number } => {
+    const s = studio as unknown as { undoStack?: unknown[]; redoStack?: unknown[] };
+    return {
+      undo: Array.isArray(s.undoStack) ? s.undoStack.length : 0,
+      redo: Array.isArray(s.redoStack) ? s.redoStack.length : 0,
+    };
+  };
+
+  const syncHistoryButtons = () => {
+    const depths = getHistoryDepths();
+    if (undoBtnEl) {
+      undoBtnEl.disabled = depths.undo === 0;
+      undoBtnEl.style.opacity = depths.undo === 0 ? '0.45' : '';
+    }
+    if (redoBtnEl) {
+      redoBtnEl.disabled = depths.redo === 0;
+      redoBtnEl.style.opacity = depths.redo === 0 ? '0.45' : '';
+    }
+  };
+
   const computeMutationSig = () => {
     const n = studio.bricks.length;
     const first = n > 0 ? studio.bricks[0] : null;
@@ -1016,19 +1044,24 @@ export function mountBloxStudioView(
     const selIdx = studio.selectedIndices.size === 1 ? Array.from(studio.selectedIndices)[0] : -1;
     const sel = selIdx >= 0 ? studio.bricks[selIdx] : null;
     const bSig = (b: typeof first) => b ? `${b.x},${b.y},${b.z},${b.sx},${b.sy},${b.sz},${b.colorIdx},${b.mat},${b.flags},${b.rotY},${b.tag || ''}` : '';
-    return `${n}|${studio.joints.length}|${studio.scripts.length}|${studio.teams.length}|${studio.skybox}|${studio.killPlaneY}|${bSig(first)}|${bSig(last)}|${sel ? `${selIdx}:${bSig(sel)}` : ''}`;
+    const scriptsSig = JSON.stringify(studio.scripts);
+    return {
+      world: `${n}|${studio.joints.length}|${scriptsSig}|${studio.teams.length}|${studio.skybox}|${studio.killPlaneY}|${bSig(first)}|${bSig(last)}`,
+      selIdx,
+      selSig: sel ? bSig(sel) : '',
+    };
   };
 
   const updateInspector = () => {
     if (studioReady) {
       const nextSig = computeMutationSig();
       // Ignore pure selection changes (only differing in which brick is selected, not world state)
-      const worldPart = (s: string) => s.slice(0, s.lastIndexOf('|'));
-      if (lastMutationSig && (worldPart(nextSig) !== worldPart(lastMutationSig) || (nextSig.split('|').pop()?.split(':')[0] === lastMutationSig.split('|').pop()?.split(':')[0] && nextSig !== lastMutationSig))) {
+      if (lastMutationSig && (nextSig.world !== lastMutationSig.world || (nextSig.selIdx === lastMutationSig.selIdx && nextSig.selSig !== lastMutationSig.selSig))) {
         markDirtyRef?.();
       }
       lastMutationSig = nextSig;
     }
+    syncHistoryButtons();
     syncToolUi();
     countEl.textContent = `${studio.bricks.length.toLocaleString()} / ${MAX_STUDIO_BRICKS.toLocaleString()} bricks · ${studio.scripts.length} script${studio.scripts.length === 1 ? '' : 's'}`;
     updateTagExplorer();
@@ -1504,7 +1537,9 @@ export function mountBloxStudioView(
     tab.addEventListener('click', () => {
       activePartCat = tab.dataset.pcat || 'all';
       container.querySelectorAll<HTMLButtonElement>('[data-pcat]').forEach((x) => {
-        x.classList.toggle('is-active', x.dataset.pcat === activePartCat);
+        const active = x.dataset.pcat === activePartCat;
+        x.classList.toggle('is-active', active);
+        x.setAttribute('aria-selected', String(active));
       });
       filterPartPalette();
     });
@@ -1518,34 +1553,57 @@ export function mountBloxStudioView(
     setScripts: (next) => {
       studio.scripts = next;
       updateInspector();
+      markDirtyRef?.();
     },
     getBrickTags: () => studio.getNamedTags(),
     onTemplateApplied: (id) => {
       // Starter HUD only fills an empty place; never clobbers a GUI the creator already drew.
-      if (id === 'tpl_rpg_hud' && guiEditor.getElements().length === 0) guiEditor.setElements(RPG_HUD_GUI);
+      if (id === 'tpl_rpg_hud' && guiEditor.getElements().length === 0) {
+        guiEditor.setElements(RPG_HUD_GUI);
+        customGuiList = guiEditor.getElements();
+        markDirtyRef?.();
+      }
     },
+    onToast: cb.onToast,
   });
-
-  const toolEditor = new CustomToolEditor(
-    toolsHost,
-    customToolsList,
-    (next) => {
-      customToolsList = next;
-    },
-    cb.onToast
-  );
-
-  const guiEditor = new GuiEditor(guiHost, customGuiList, (next) => {
-    customGuiList = next;
-  });
-
-  const animEditor = new AnimationEditor(animsHost, sanitizeAnimations(existingPlace?.customAnimations), () => {});
 
   const sfxEditor = new CustomSfxEditor(
     sfxHost,
     customSfxList,
     (next) => {
       customSfxList = next;
+      markDirtyRef?.();
+    },
+    cb.onToast
+  );
+
+  const toolEditor = new CustomToolEditor(
+    toolsHost,
+    customToolsList,
+    (next) => {
+      customToolsList = next;
+      markDirtyRef?.();
+    },
+    cb.onToast,
+    () => sfxEditor.getAssets()
+  );
+
+  const guiEditor = new GuiEditor(
+    guiHost,
+    customGuiList,
+    (next) => {
+      customGuiList = next;
+      markDirtyRef?.();
+    },
+    cb.onToast
+  );
+
+  const animEditor = new AnimationEditor(
+    animsHost,
+    customAnimationsList,
+    (next) => {
+      customAnimationsList = next;
+      markDirtyRef?.();
     },
     cb.onToast
   );
@@ -1553,10 +1611,17 @@ export function mountBloxStudioView(
   const setViewMode = (mode: '3d' | 'scripts' | 'tools' | 'sfx' | 'split' | 'gui' | 'anims') => {
     viewMode = mode;
     studio.setViewportActive(viewMode === '3d' || viewMode === 'split');
+    const show3dRibbon = viewMode === '3d' || viewMode === 'split';
+    blockEditor?.setCompactMode(viewMode === 'split');
+    container.querySelectorAll<HTMLElement>('.aero-group[data-cap="History"], .aero-group[data-cap="Tools"], .aero-group[data-cap="Selection"], .aero-group[data-cap="World"]').forEach((grp) => {
+      grp.classList.toggle('hidden', !show3dRibbon);
+      grp.setAttribute('aria-hidden', String(!show3dRibbon));
+    });
     paneGui.classList.add('hidden');
     paneAnims.classList.add('hidden');
     container.querySelectorAll<HTMLButtonElement>('[data-vmode]').forEach((b) => {
       const active = b.dataset.vmode === viewMode;
+      b.setAttribute('aria-selected', String(active));
       b.className = `px-2.5 py-1 font-bold cursor-pointer ${b.dataset.vmode !== '3d' ? 'border-l border-[#aeb7c4]' : ''} ${
         active ? 'bg-[#196ec7] text-white' : 'bg-white text-[#243040]'
       }`;
@@ -1654,7 +1719,7 @@ export function mountBloxStudioView(
       thumbDataUrl = studio.captureThumbnail().dataUrl;
     }
     return {
-      id: existingPlace?.id || 'draft-studio',
+      id: savedPlaceId || 'draft-studio',
       creatorId: platformApi.currentUser?.id || 'offline-local',
       creatorName: platformApi.getActiveUsername(),
       title,
@@ -1668,7 +1733,7 @@ export function mountBloxStudioView(
       customSfx: sfxEditor.getAssets(),
       customTools: toolEditor.getTools(),
       customGui: guiEditor.getElements(),
-      customAnimations: animEditor.getAnimations(),
+      customAnimations: customAnimationsList.length ? customAnimationsList : animEditor.getAnimations(),
       joints: studio.joints.map((j) => ({ ...j })),
       teams: studio.teams.map((t) => ({ ...t })),
       killPlaneY: studio.killPlaneY,
@@ -1874,9 +1939,19 @@ export function mountBloxStudioView(
       if (Array.isArray(parsed.scripts)) studio.scripts = parsed.scripts.filter((sc: any) => sc && typeof sc.id === 'string' && typeof sc.name === 'string' && Array.isArray(sc.stacks)).slice(0, 24);
       if (Array.isArray(parsed.customSfx) && parsed.customSfx.length > 0) sfxEditor.setAssets(parsed.customSfx);
       else sfxEditor.setAssets([]);
-      if (Array.isArray(parsed.customTools)) toolEditor.setTools(parsed.customTools);
-      if (Array.isArray(parsed.customGui)) guiEditor.setElements(parsed.customGui);
-      if (Array.isArray(parsed.customAnimations)) animEditor.setAnimations(sanitizeAnimations(parsed.customAnimations));
+      customSfxList = sfxEditor.getAssets();
+      if (Array.isArray(parsed.customTools)) {
+        toolEditor.setTools(parsed.customTools);
+        customToolsList = toolEditor.getTools();
+      }
+      if (Array.isArray(parsed.customGui)) {
+        guiEditor.setElements(parsed.customGui);
+        customGuiList = guiEditor.getElements();
+      }
+      if (Array.isArray(parsed.customAnimations)) {
+        animEditor.setAnimations(sanitizeAnimations(parsed.customAnimations));
+        customAnimationsList = animEditor.getAnimations();
+      }
       if (Array.isArray(parsed.teams)) {
         studio.teams = parsed.teams.slice(0, 16).map((t: any) => {
           const sw = BRICK_PALETTE[Number(t?.colorIdx)] || BRICK_PALETTE[0];
@@ -1930,8 +2005,18 @@ export function mountBloxStudioView(
     }
   });
   container.querySelector('#st-dup')?.addEventListener('click', () => studio.duplicateSelected());
-  container.querySelector('#st-undo')?.addEventListener('click', () => studio.undo());
-  container.querySelector('#st-redo')?.addEventListener('click', () => studio.redo());
+  container.querySelector('#st-undo')?.addEventListener('click', () => {
+    if (getHistoryDepths().undo === 0) return;
+    studio.undo();
+    syncHistoryButtons();
+    cb.onToast('Undid last 3D change.');
+  });
+  container.querySelector('#st-redo')?.addEventListener('click', () => {
+    if (getHistoryDepths().redo === 0) return;
+    studio.redo();
+    syncHistoryButtons();
+    cb.onToast('Redid 3D change.');
+  });
   container.querySelector('#st-bf-run')?.addEventListener('click', () => {
     const nx = Number((container.querySelector('#st-bf-x') as HTMLInputElement).value) || 1;
     const ny = Number((container.querySelector('#st-bf-y') as HTMLInputElement).value) || 1;
@@ -1946,14 +2031,26 @@ export function mountBloxStudioView(
   container.querySelector('#st-keys-btn')?.addEventListener('click', () => {
     container.querySelector('#st-keys')?.classList.toggle('hidden');
   });
-  container.querySelector('#st-tpl')?.addEventListener('change', (e) => {
+  container.querySelector('#st-tpl')?.addEventListener('change', async (e) => {
     const sel = e.target as HTMLSelectElement;
-    if (sel.value) {
-      studio.loadTemplate(sel.value as StudioTemplate);
-      const skySel = container.querySelector('#st-skybox') as HTMLSelectElement | null;
-      if (skySel) skySel.value = studio.skybox;
+    const tpl = sel.value as StudioTemplate | '';
+    if (!tpl) return;
+    const label = sel.options[sel.selectedIndex]?.text || tpl;
+    const ok = await rbConfirm(
+      'Replace Scene with Template',
+      `Load "${label}"? This replaces all current bricks in the scene (Ctrl+Z can undo).`,
+      'Replace Scene',
+      true
+    );
+    if (!ok) {
       sel.value = '';
+      return;
     }
+    studio.loadTemplate(tpl);
+    const skySel = container.querySelector('#st-skybox') as HTMLSelectElement | null;
+    if (skySel) skySel.value = studio.skybox;
+    sel.value = '';
+    cb.onToast(`Loaded "${label}" template.`);
   });
   container.querySelector('#st-thumb')?.addEventListener('click', () => {
     const cap = studio.captureThumbnail();
@@ -1977,7 +2074,12 @@ export function mountBloxStudioView(
       cb.onToast((err as Error).message);
     }
   });
-  container.querySelector('#st-publish')?.addEventListener('click', async () => {
+  const setDirty = (dirty: boolean) => {
+    isDirty = dirty;
+    dirtyBadgeEl?.classList.toggle('hidden', !dirty);
+  };
+
+  const savePlace = async (openDetailAfter: boolean) => {
     if (platformApi.isOnlineMode() && !platformApi.currentUser) {
       cb.onRequireAuth();
       return;
@@ -1985,7 +2087,7 @@ export function mountBloxStudioView(
     const draft = getDraftPlace();
     try {
       const saved = await platformApi.publishPlace({
-        id: existingPlace?.id,
+        id: savedPlaceId,
         title: draft.title,
         description: draft.description,
         genre: draft.genre,
@@ -2006,14 +2108,22 @@ export function mountBloxStudioView(
         thumbCamera: draft.thumbCamera,
         thumbDataUrl: draft.thumbDataUrl,
       } as Parameters<typeof platformApi.publishPlace>[0]);
-      isDirty = false;
+      savedPlaceId = saved.id;
+      setDirty(false);
       clearAutosave();
-      cb.onToast(isOffline ? `Saved "${saved.title}" locally in Offline Sandbox!` : `Published "${saved.title}" online!`);
-      cb.onOpenPlaceDetail(saved.id);
+      if (openDetailAfter) {
+        cb.onToast(isOffline ? `Saved "${saved.title}" locally in Offline Sandbox.` : `Published "${saved.title}" online.`);
+        cb.onOpenPlaceDetail(saved.id);
+      } else {
+        cb.onToast(isOffline ? `Saved "${saved.title}" locally.` : `Saved "${saved.title}".`);
+      }
     } catch (err) {
       cb.onToast((err as Error).message);
     }
-  });
+  };
+
+  container.querySelector('#st-save-stay')?.addEventListener('click', () => { void savePlace(false); });
+  container.querySelector('#st-publish')?.addEventListener('click', () => { void savePlace(true); });
 
   const clearAutosave = () => {
     if (autosaveTimer !== null) {
@@ -2039,6 +2149,10 @@ export function mountBloxStudioView(
         copyLocked,
         bricks: studio.bricks,
         scripts: studio.scripts,
+        customSfx: sfxEditor.getAssets(),
+        customTools: toolEditor.getTools(),
+        customGui: guiEditor.getElements(),
+        customAnimations: animEditor.getAnimations(),
         joints: studio.joints,
         teams: studio.teams,
       };
@@ -2047,7 +2161,7 @@ export function mountBloxStudioView(
   };
 
   const markDirty = () => {
-    isDirty = true;
+    setDirty(true);
     if (autosaveTimer !== null) window.clearTimeout(autosaveTimer);
     autosaveTimer = window.setTimeout(() => {
       autosaveTimer = null;
@@ -2082,6 +2196,22 @@ export function mountBloxStudioView(
           container.querySelector('#st-autosave-restore')?.addEventListener('click', () => {
             studio.replaceAllBricks(parsed.bricks, Array.isArray(parsed.joints) ? parsed.joints : []);
             if (Array.isArray(parsed.scripts)) studio.scripts = parsed.scripts;
+            if (Array.isArray(parsed.customSfx)) {
+              sfxEditor.setAssets(parsed.customSfx);
+              customSfxList = sfxEditor.getAssets();
+            }
+            if (Array.isArray(parsed.customTools)) {
+              toolEditor.setTools(parsed.customTools);
+              customToolsList = toolEditor.getTools();
+            }
+            if (Array.isArray(parsed.customGui)) {
+              guiEditor.setElements(parsed.customGui);
+              customGuiList = guiEditor.getElements();
+            }
+            if (Array.isArray(parsed.customAnimations)) {
+              animEditor.setAnimations(sanitizeAnimations(parsed.customAnimations));
+              customAnimationsList = animEditor.getAnimations();
+            }
             if (Array.isArray(parsed.teams)) studio.teams = parsed.teams;
             if (typeof parsed.killPlaneY === 'number') studio.killPlaneY = parsed.killPlaneY;
             if (parsed.skybox && parsed.skybox in SKYBOX_PRESETS) {
@@ -2129,7 +2259,7 @@ export function mountBloxStudioView(
             updateInspector();
             blockEditor?.render();
             banner.classList.add('hidden');
-            isDirty = true;
+            setDirty(true);
             cb.onToast(`Restored autosaved draft (${parsed.bricks.length} bricks).`);
           });
           container.querySelector('#st-autosave-discard')?.addEventListener('click', () => {
@@ -2160,6 +2290,7 @@ export function mountBloxStudioView(
       window.removeEventListener('beforeunload', onBeforeUnload);
       document.removeEventListener('pointerdown', closeFileMenu);
       window.removeEventListener('keydown', onGlobalCmdKey);
+      toolEditor.dispose();
       guiEditor.destroy();
       animEditor?.stopPlayback?.();
       sfxEditor.dispose();

@@ -24,6 +24,7 @@ import {
   CustomSfxPlayer,
 } from './sfxSynth';
 import { uiIcon } from '../ui/uiIcons';
+import { rbConfirm } from '../ui/rbDialog';
 import { patchForAsset, type ToneLayer } from '../engine/audio/patch';
 import { withPatch, toneWaveSamples, SFX_PRESET_GROUPS } from './sfxPatchModel';
 import { renderLayerPanel, type LayerPanelEdit } from './sfxLayerPanel';
@@ -52,7 +53,9 @@ export class CustomSfxEditor {
   private scopeCanvas: HTMLCanvasElement | null = null;
   private fftCanvas: HTMLCanvasElement | null = null;
   private peakFillEl: HTMLElement | null = null;
+  private peakDbEl: HTMLElement | null = null;
   private clipBadgeEl: HTMLElement | null = null;
+  private undoSnapshot: CustomSfxAsset[] | null = null;
   private timeLabelEl: HTMLElement | null = null;
   private waveCanvas: HTMLCanvasElement | null = null;
   private pitchCanvas: HTMLCanvasElement | null = null;
@@ -88,7 +91,13 @@ export class CustomSfxEditor {
   }
 
   public setAssets(next: CustomSfxAsset[]): void {
-    if (!Array.isArray(next) || next.length === 0) return;
+    if (!Array.isArray(next) || next.length === 0) {
+      this.assets = [withPatch(WAVE_SFX_PRESETS[0].create())];
+      this.selectedId = this.assets[0].id;
+      this.emitChange();
+      this.render();
+      return;
+    }
     this.assets = next.slice(0, 32).map((a) => ({
       ...a,
       wave: a.wave?.length === WAVE_SAMPLES ? [...a.wave] : makeWavePreset('bell'),
@@ -191,6 +200,10 @@ export class CustomSfxEditor {
         this.peakFillEl.style.width = `${pct}%`;
         this.peakFillEl.style.background = state.clipping ? '#ef4444' : pct > 75 ? '#f59e0b' : '#22c55e';
       }
+      if (this.peakDbEl) {
+        const db = state.peak > 0.0001 ? (20 * Math.log10(state.peak)).toFixed(1) : '-∞';
+        this.peakDbEl.textContent = `Peak: ${db} dB`;
+      }
       if (this.clipBadgeEl) {
         this.clipBadgeEl.classList.toggle('hidden', !state.clipping);
       }
@@ -239,8 +252,9 @@ export class CustomSfxEditor {
       <div class="grid grid-cols-1 lg:grid-cols-12 min-h-[540px] text-xs bg-[#f4f6f9]">
         <!-- Left 3 Cols: SFX Asset Library -->
         <aside class="lg:col-span-3 border-r border-[#c8d0db] bg-[#eef2f7] p-3 space-y-3 flex flex-col">
-          <div class="flex items-center justify-between">
+          <div class="flex items-center justify-between gap-1">
             <span class="font-extrabold text-[#134a8a]">SFX Library (${this.assets.length}/32)</span>
+            <button id="sfx-undo" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[11px] font-bold" ${this.undoSnapshot ? '' : 'disabled'} title="Undo last SFX deletion">Undo</button>
           </div>
           <div class="grid grid-cols-2 gap-1.5">
             <button id="sfx-add-wave" type="button" class="rbx-btn-blue py-1.5 rounded font-bold text-[11px]">+ Wave SFX</button>
@@ -250,14 +264,14 @@ export class CustomSfxEditor {
 
           <div class="space-y-1 overflow-y-auto max-h-[260px]">
             ${this.assets.map((a) => `
-              <div data-sfx-select="${esc(a.id)}" class="flex items-center gap-1.5 px-2 py-1.5 rounded border cursor-pointer ${
+              <div data-sfx-select="${esc(a.id)}" role="button" tabindex="0" aria-pressed="${a.id === asset.id}" class="flex items-center gap-1.5 px-2 py-1.5 rounded border cursor-pointer ${
                 a.id === asset.id
                   ? 'bg-[#dbeafe] border-[#196ec7] text-[#0f3b70]'
                   : 'bg-white border-[#c8d0db] text-[#243040] hover:bg-[#f8fafc]'
               }">
-                <button data-sfx-quickplay="${esc(a.id)}" type="button" class="px-1.5 py-0.5 rounded bg-[#196ec7] text-white font-bold text-rb-sm" title="Audition" aria-label="Audition">${uiIcon('play', 'w-3 h-3')}</button>
+                <button data-sfx-quickplay="${esc(a.id)}" type="button" class="px-1.5 py-0.5 rounded bg-[#196ec7] text-white font-bold text-rb-sm" title="Audition" aria-label="Audition ${esc(a.name)}">${uiIcon('play', 'w-3 h-3')}</button>
                 <div class="min-w-0 flex-1">
-                  <div class="font-bold truncate">${esc(a.name)}</div>
+                  <div data-sfx-item-name="${esc(a.id)}" class="font-bold truncate">${esc(a.name)}</div>
                   <div class="text-rb-sm text-[#556375]">${a.kind === 'midi' ? `MIDI · ${a.midiNotes?.length || 0} notes` : `WAVE · ${(a.patch?.duration ?? a.duration).toFixed(2)}s`}</div>
                 </div>
                 ${this.assets.length > 1 ? `<button data-sfx-del="${esc(a.id)}" type="button" class="text-[#b91c1c] font-bold px-1 hover:bg-[#fee2e2] rounded" title="Delete" aria-label="Delete">${uiIcon('close', 'w-3.5 h-3.5')}</button>` : ''}
@@ -287,7 +301,7 @@ export class CustomSfxEditor {
 
           <div class="rbx-subpanel p-2 text-rb-sm text-[#354354] bg-white">
             <strong class="text-[#134a8a]">Use in Scripts:</strong><br/>
-            Open <strong>Scripts</strong> → add <code>Play Custom SFX</code> and type <code>${esc(asset.name)}</code>.
+            Open <strong>Scripts</strong> → add <code>Play Custom SFX</code> and type <code id="sfx-script-name">${esc(asset.name)}</code>.
           </div>
         </aside>
 
@@ -296,11 +310,11 @@ export class CustomSfxEditor {
           <!-- Top Controls Bar -->
           <div class="rbx-subpanel p-2.5 bg-white flex flex-wrap items-center justify-between gap-2">
             <div class="flex flex-wrap items-center gap-2">
-              <input id="sfx-name" type="text" maxlength="32" value="${esc(asset.name)}"
+              <input id="sfx-name" type="text" maxlength="32" value="${esc(asset.name)}" aria-label="SFX asset name"
                 class="bg-white border border-[#aeb7c4] rounded px-2 py-1 font-extrabold text-[#16202c] w-44" />
               <div class="inline-flex rounded border border-[#aeb7c4] overflow-hidden">
-                <button data-sfx-kind="wave" type="button" class="px-2.5 py-1 font-bold cursor-pointer ${asset.kind === 'wave' ? 'bg-[#196ec7] text-white' : 'bg-white text-[#243040]'}">Wave Synth</button>
-                <button data-sfx-kind="midi" type="button" class="px-2.5 py-1 font-bold cursor-pointer border-l border-[#aeb7c4] ${asset.kind === 'midi' ? 'bg-[#196ec7] text-white' : 'bg-white text-[#243040]'}">MIDI Sequence</button>
+                <button data-sfx-kind="wave" type="button" aria-pressed="${asset.kind === 'wave'}" class="px-2.5 py-1 font-bold cursor-pointer ${asset.kind === 'wave' ? 'bg-[#196ec7] text-white' : 'bg-white text-[#243040]'}">Wave Synth</button>
+                <button data-sfx-kind="midi" type="button" aria-pressed="${asset.kind === 'midi'}" class="px-2.5 py-1 font-bold cursor-pointer border-l border-[#aeb7c4] ${asset.kind === 'midi' ? 'bg-[#196ec7] text-white' : 'bg-white text-[#243040]'}">MIDI Sequence</button>
               </div>
             </div>
             <div class="flex flex-wrap items-center gap-2">
@@ -337,8 +351,8 @@ export class CustomSfxEditor {
               <div class="h-4 bg-[#1e293b] rounded overflow-hidden border border-[#334155]">
                 <div id="sfx-peak-fill" class="h-full transition-[width] duration-75" style="width:0%;background:#22c55e"></div>
               </div>
-              <div class="text-rb-sm text-[#cbd5e1] leading-tight">
-                Hear &amp; see every edit live — zero guesswork.
+              <div id="sfx-peak-db" class="text-rb-sm font-mono tabular-nums text-[#cbd5e1] leading-tight">
+                Peak: -∞ dB
               </div>
             </div>
           </div>
@@ -367,7 +381,7 @@ export class CustomSfxEditor {
                 ${[60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84].map((midi) => {
                   const name = midiNoteToName(midi);
                   const isBlack = name.includes('#');
-                  return `<button data-piano-note="${midi}" type="button" title="${name}"
+                  return `<button data-piano-note="${midi}" type="button" title="${name}" aria-label="Play note ${name}"
                     class="flex-1 rounded-b border text-rb-sm font-bold flex items-end justify-center pb-0.5 cursor-pointer active:translate-y-0.5 ${
                       isBlack
                         ? 'bg-[#1e293b] text-[#94a3b8] border-[#0f172a] h-7'
@@ -469,6 +483,7 @@ export class CustomSfxEditor {
     this.scopeCanvas = this.host.querySelector('#sfx-scope');
     this.fftCanvas = this.host.querySelector('#sfx-fft');
     this.peakFillEl = this.host.querySelector('#sfx-peak-fill');
+    this.peakDbEl = this.host.querySelector('#sfx-peak-db');
     this.clipBadgeEl = this.host.querySelector('#sfx-clip');
     this.timeLabelEl = this.host.querySelector('#sfx-time-lbl');
     this.waveCanvas = this.host.querySelector('#sfx-wave-canvas');
@@ -764,12 +779,31 @@ export class CustomSfxEditor {
       if (f) void this.importMidiFromFile(f);
     });
 
+    this.host.querySelector('#sfx-undo')?.addEventListener('click', () => {
+      if (!this.undoSnapshot) return;
+      this.assets = this.undoSnapshot.map(withPatch);
+      this.undoSnapshot = null;
+      if (!this.assets.some((a) => a.id === this.selectedId)) this.selectedId = this.assets[0].id;
+      this.emitChange();
+      this.render();
+      this.onToast('Restored previous SFX library.');
+    });
+
     // Library select / quick-play / delete
     this.host.querySelectorAll<HTMLElement>('[data-sfx-select]').forEach((el) => {
-      el.addEventListener('click', (e) => {
-        if ((e.target as HTMLElement).closest('button')) return;
+      const selectAsset = () => {
         this.selectedId = el.dataset.sfxSelect!;
         this.render();
+      };
+      el.addEventListener('click', (e) => {
+        if ((e.target as HTMLElement).closest('button')) return;
+        selectAsset();
+      });
+      el.addEventListener('keydown', (e) => {
+        if ((e.key === 'Enter' || e.key === ' ') && !(e.target as HTMLElement).closest('button')) {
+          e.preventDefault();
+          selectAsset();
+        }
       });
     });
     this.host.querySelectorAll<HTMLButtonElement>('[data-sfx-quickplay]').forEach((btn) => {
@@ -780,13 +814,20 @@ export class CustomSfxEditor {
       });
     });
     this.host.querySelectorAll<HTMLButtonElement>('[data-sfx-del]').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
+      btn.addEventListener('click', async (e) => {
         e.stopPropagation();
         if (this.assets.length <= 1) return;
-        this.assets = this.assets.filter((a) => a.id !== btn.dataset.sfxDel);
+        const delId = btn.dataset.sfxDel!;
+        const target = this.assets.find((a) => a.id === delId);
+        if (!target) return;
+        const ok = await rbConfirm('Delete Custom SFX', `Delete audio asset "${target.name}"?`, 'Delete', true);
+        if (!ok) return;
+        this.undoSnapshot = this.getAssets();
+        this.assets = this.assets.filter((a) => a.id !== delId);
         if (!this.assets.some((a) => a.id === this.selectedId)) this.selectedId = this.assets[0].id;
         this.emitChange();
         this.render();
+        this.onToast(`Deleted SFX "${target.name}".`);
       });
     });
 
@@ -834,6 +875,11 @@ export class CustomSfxEditor {
     // Top bar controls
     this.host.querySelector<HTMLInputElement>('#sfx-name')?.addEventListener('input', (e) => {
       asset.name = (e.target as HTMLInputElement).value.slice(0, 32) || 'SFX';
+      this.host.querySelectorAll<HTMLElement>('[data-sfx-item-name]').forEach((el) => {
+        if (el.dataset.sfxItemName === asset.id) el.textContent = asset.name;
+      });
+      const snippetEl = this.host.querySelector<HTMLElement>('#sfx-script-name');
+      if (snippetEl) snippetEl.textContent = asset.name;
       this.emitChange();
     });
     this.host.querySelectorAll<HTMLButtonElement>('[data-sfx-kind]').forEach((btn) => {
@@ -884,11 +930,18 @@ export class CustomSfxEditor {
       if (this.liveAudition) this.auditionWave(asset, 0.22);
     });
 
-    // Mini Piano keys
+    // Mini Piano keys (pointer + keyboard accessible)
     this.host.querySelectorAll<HTMLButtonElement>('[data-piano-note]').forEach((btn) => {
-      btn.addEventListener('mousedown', () => {
+      const playKey = () => {
         const note = Number(btn.dataset.pianoNote) || 60;
         this.player.playNotePreview(asset, note, 0.32);
+      };
+      btn.addEventListener('pointerdown', playKey);
+      btn.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          playKey();
+        }
       });
     });
 

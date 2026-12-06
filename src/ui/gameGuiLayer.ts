@@ -100,7 +100,7 @@ export function isTypingTarget(t: EventTarget | null): boolean {
 interface Cell { el: HTMLElement; icon: HTMLElement | null; text: HTMLElement | null }
 interface Grid { inner: HTMLElement; cells: Map<string, Cell>; tpl: GuiElement | null }
 interface Entry {
-  def: GuiElement; el: HTMLElement; label: HTMLElement; icon: HTMLElement; text: HTMLElement;
+  def: GuiElement; parentDef?: GuiElement; el: HTMLElement; label: HTMLElement; icon: HTMLElement; text: HTMLElement;
   fill: HTMLElement | null; visible: boolean; grid: Grid | null;
   x: number; y: number; w: number; h: number;
 }
@@ -281,7 +281,7 @@ export class GameGuiLayer {
     Object.assign(el.style, pos, layoutContainerStyle(def));
     const lbl = this.makeLabel();
     const entry: Entry = {
-      def, el, label: lbl.wrap, icon: lbl.icon, text: lbl.text, fill: null, visible: def.visible, grid: null,
+      def, parentDef, el, label: lbl.wrap, icon: lbl.icon, text: lbl.text, fill: null, visible: def.visible, grid: null,
       x: def.x, y: def.y, w: def.w, h: def.h,
     };
     if (def.kind === 'bar') {
@@ -478,7 +478,15 @@ export class GameGuiLayer {
     if (typeof w === 'number' && Number.isFinite(w)) { e.w = clamp100(w); changed = true; }
     if (typeof h === 'number' && Number.isFinite(h)) { e.h = clamp100(h); changed = true; }
     if (!changed) return;
-    Object.assign(e.el.style, anchorStyle({ ...e.def, x: e.x, y: e.y, w: e.w, h: e.h }));
+    const nextDef = { ...e.def, x: e.x, y: e.y, w: e.w, h: e.h };
+    if (hasAutoLayout(e.parentDef)) {
+      const nextStyle = flowChildStyle(nextDef, e.parentDef!);
+      if (nextStyle.width === undefined) e.el.style.width = '';
+      if (nextStyle.flex === undefined) e.el.style.flex = '';
+      Object.assign(e.el.style, nextStyle);
+      return;
+    }
+    Object.assign(e.el.style, anchorStyle(nextDef));
   }
 
   private gridAdd(e: Entry, id: string, icon: string, text: string): void {

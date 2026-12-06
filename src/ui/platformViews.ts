@@ -105,6 +105,7 @@ export interface PlatformViewCallbacks {
   onOpenPlace: (placeId: string) => void;
   onToast: (msg: string) => void;
   onRequireAuth: () => void;
+  onGoOnline?: () => void;
   onRefreshTopbar: () => void;
 }
 
@@ -149,8 +150,8 @@ export function renderDailyQuestsCardHtml(quests: DailyQuestState, streak: numbe
           <span class="px-1.5 py-0.5 rounded-full bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] text-rb-sm font-extrabold inline-flex items-center gap-1 whitespace-nowrap">
             ${uiIcon('flame', 'w-3.5 h-3.5')} Day ${streak}
           </span>
-          <button id="home-open-trade" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-rb-sm">
-            Trade
+          <button id="home-open-trade" type="button" title="Exchange Tix for Roadbux" class="rbx-btn-grey px-1.5 py-0.5 rounded text-rb-sm">
+            Tix &rarr; R$
           </button>
         </div>
       </div>
@@ -255,7 +256,7 @@ export function openTradeCurrencyModal(
             </div>
             <form id="tc-form" class="space-y-2.5">
               <div>
-                <label class="block font-bold mb-1">Roadbux to Receive (1 R$ = ${TIX_PER_ROADBUX} Tix)</label>
+                <label for="tc-amt" class="block font-bold mb-1">Roadbux to Receive (1 R$ = ${TIX_PER_ROADBUX} Tix)</label>
                 <input id="tc-amt" type="number" min="1" max="${Math.max(1, remaining)}" step="1" value="1" ${limitReached ? 'disabled' : ''}
                   class="w-full rb-input px-2.5 py-1.5 text-xs font-mono font-bold tabular-nums" />
               </div>
@@ -340,7 +341,7 @@ export function renderSavedOutfitsPanelHtml(outfits: readonly SavedOutfitRecord[
         <span class="font-extrabold text-[#134a8a]">Saved Outfits (${outfits.length}/${MAX_SAVED_OUTFITS})</span>
       </div>
       <form id="av-save-outfit-form" class="flex gap-1.5">
-        <input id="av-outfit-name" type="text" maxlength="28" placeholder="Outfit name (e.g. Knight)"
+        <input id="av-outfit-name" type="text" aria-label="Outfit name" maxlength="28" placeholder="Outfit name (e.g. Knight)"
           class="flex-1 rb-input px-2 py-1 text-xs" />
         <button type="submit" class="rbx-btn-blue px-3 py-1 rounded text-xs" ${outfits.length >= MAX_SAVED_OUTFITS ? 'disabled' : ''}>Save</button>
       </form>
@@ -360,7 +361,7 @@ export function renderSavedOutfitsPanelHtml(outfits: readonly SavedOutfitRecord[
                 <div class="space-y-1">
                   <div class="flex gap-1">
                     <button data-wear-outfit="${esc(o.id)}" type="button" class="rbx-btn-play flex-1 py-1 rounded text-rb-sm">Wear</button>
-                    <button data-del-outfit="${esc(o.id)}" type="button" aria-label="Delete outfit ${esc(o.name)}" class="rbx-btn-grey px-2 py-1 min-w-[28px] rounded text-rb-sm text-[#b91c1c]">&times;</button>
+                    <button data-del-outfit="${esc(o.id)}" data-del-outfit-name="${esc(o.name)}" type="button" aria-label="Delete outfit ${esc(o.name)}" class="rbx-btn-grey px-2 py-1 min-w-[28px] rounded text-rb-sm text-[#b91c1c]">&times;</button>
                   </div>
                   <div class="flex gap-1">
                     <button data-update-outfit="${esc(o.id)}" type="button" title="Overwrite slot with current avatar" class="rbx-btn-grey flex-1 py-1 rounded text-rb-sm">Update</button>
@@ -402,6 +403,8 @@ export function hydrateSavedOutfitsAvatars(host: HTMLElement, outfits: readonly 
 /**
  * Private Messages / Inbox Page (#/messages).
  */
+const savedMessageDraft = { to: '', subject: '', body: '' };
+
 export async function renderMessagesView(
   container: HTMLElement,
   initialComposeTo: string,
@@ -410,11 +413,16 @@ export async function renderMessagesView(
 ): Promise<void> {
   if (!platformApi.isOnline()) {
     container.innerHTML = `
-      <div class="rbx-panel p-8 text-center space-y-2">
+      <div class="rbx-panel p-8 text-center space-y-3">
         <h1 class="text-lg font-bold text-[#16202c]">Private Messages</h1>
         <p class="text-xs text-[#556375]">Switch to Roadblocks Online and sign in to send and read Private Messages.</p>
+        <button id="msg-go-online" type="button" class="rbx-btn-blue px-5 py-2 rounded text-xs">Go Online</button>
       </div>
     `;
+    container.querySelector('#msg-go-online')?.addEventListener('click', () => {
+      if (cb.onGoOnline) cb.onGoOnline();
+      else void platformApi.chooseMode('online');
+    });
     return;
   }
   if (!platformApi.currentUser) {
@@ -430,10 +438,19 @@ export async function renderMessagesView(
   }
 
   let activeTab: 'inbox' | 'sent' | 'compose' = initialComposeTo ? 'compose' : 'inbox';
-  let composeTo = initialComposeTo;
-  let composeSubject = '';
+  let composeTo = initialComposeTo || savedMessageDraft.to;
+  let composeSubject = savedMessageDraft.subject;
+  let composeBody = savedMessageDraft.body;
   let innerSeq = 0;
   let cachedData: Awaited<ReturnType<typeof platformApi.fetchMessages>> | null = null;
+  const syncComposeDraftFromDom = () => {
+    const toEl = container.querySelector<HTMLInputElement>('#pm-to');
+    const subjEl = container.querySelector<HTMLInputElement>('#pm-subj');
+    const bodyEl = container.querySelector<HTMLTextAreaElement>('#pm-body');
+    if (toEl) { composeTo = toEl.value; savedMessageDraft.to = composeTo; }
+    if (subjEl) { composeSubject = subjEl.value; savedMessageDraft.subject = composeSubject; }
+    if (bodyEl) { composeBody = bodyEl.value; savedMessageDraft.body = composeBody; }
+  };
 
   const renderView = (data: Awaited<ReturnType<typeof platformApi.fetchMessages>>, mySeq: number) => {
     const unreadCount = data.inbox.filter((m) => !m.read).length;
@@ -444,16 +461,18 @@ export async function renderMessagesView(
             <h1 class="text-xl font-bold text-[#16202c]">Messages</h1>
             <p class="text-xs text-[#556375]">Private player-to-player Inbox on Roadblocks Online.</p>
           </div>
-          <div class="flex flex-wrap gap-1.5 text-xs">
-            <button data-mtab="inbox" type="button" class="${activeTab === 'inbox' ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-3 py-1.5 rounded">
-              Inbox ${data.unread > 0 ? `(${data.unread})` : ''}
-            </button>
-            <button data-mtab="sent" type="button" class="${activeTab === 'sent' ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-3 py-1.5 rounded">
-              Sent (${data.sent.length})
-            </button>
-            <button data-mtab="compose" type="button" class="${activeTab === 'compose' ? 'rbx-btn-play' : 'rbx-btn-grey'} px-3 py-1.5 rounded">
-              + Compose
-            </button>
+          <div class="flex flex-wrap items-center gap-1.5 text-xs">
+            <div class="flex flex-wrap gap-1.5" role="tablist" aria-label="Message folders">
+              <button data-mtab="inbox" type="button" role="tab" aria-selected="${activeTab === 'inbox'}" class="${activeTab === 'inbox' ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-3 py-1.5 rounded">
+                Inbox ${data.unread > 0 ? `(${data.unread})` : ''}
+              </button>
+              <button data-mtab="sent" type="button" role="tab" aria-selected="${activeTab === 'sent'}" class="${activeTab === 'sent' ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-3 py-1.5 rounded">
+                Sent (${data.sent.length})
+              </button>
+              <button data-mtab="compose" type="button" role="tab" aria-selected="${activeTab === 'compose'}" class="${activeTab === 'compose' ? 'rbx-btn-play' : 'rbx-btn-grey'} px-3 py-1.5 rounded">
+                + Compose
+              </button>
+            </div>
             ${activeTab === 'inbox' && unreadCount > 0
               ? `<button id="msg-mark-all-read" type="button" class="rbx-btn-grey px-3 py-1.5 rounded">Mark All Read</button>`
               : ''}
@@ -465,19 +484,19 @@ export async function renderMessagesView(
           ${activeTab === 'compose'
             ? `<form id="pm-compose-form" class="space-y-3 max-w-lg text-xs">
                  <div>
-                   <label class="block font-bold mb-1">To (Username)</label>
+                   <label for="pm-to" class="block font-bold mb-1">To (Username)</label>
                    <input id="pm-to" type="text" required maxlength="18" value="${esc(composeTo)}" placeholder="Enter username..."
                      class="w-full rb-input px-2.5 py-1.5" />
                  </div>
                  <div>
-                   <label class="block font-bold mb-1">Subject</label>
+                   <label for="pm-subj" class="block font-bold mb-1">Subject</label>
                    <input id="pm-subj" type="text" maxlength="80" value="${esc(composeSubject)}" placeholder="Hello!"
                      class="w-full rb-input px-2.5 py-1.5" />
                  </div>
                  <div>
-                   <label class="block font-bold mb-1">Message</label>
+                   <label for="pm-body" class="block font-bold mb-1">Message</label>
                    <textarea id="pm-body" rows="4" required maxlength="600" placeholder="Write your message..."
-                     class="w-full rb-input px-2.5 py-1.5"></textarea>
+                     class="w-full rb-input px-2.5 py-1.5">${esc(composeBody)}</textarea>
                  </div>
                  <button type="submit" class="rbx-btn-play px-5 py-2 rounded text-xs">Send Message</button>
                </form>`
@@ -531,7 +550,28 @@ export async function renderMessagesView(
       </div>
     `;
 
-    container.querySelector('#pm-refresh')?.addEventListener('click', () => { void load(); });
+    container.querySelector('#pm-to')?.addEventListener('input', syncComposeDraftFromDom);
+    container.querySelector('#pm-subj')?.addEventListener('input', syncComposeDraftFromDom);
+    container.querySelector('#pm-body')?.addEventListener('input', syncComposeDraftFromDom);
+
+    const refreshBtn = container.querySelector<HTMLButtonElement>('#pm-refresh');
+    refreshBtn?.addEventListener('click', async () => {
+      if (refreshBtn.disabled) return;
+      syncComposeDraftFromDom();
+      const origLabel = refreshBtn.textContent || 'Refresh';
+      refreshBtn.disabled = true;
+      refreshBtn.setAttribute('aria-busy', 'true');
+      refreshBtn.textContent = 'Refreshing...';
+      try {
+        await load();
+      } finally {
+        if (refreshBtn.isConnected) {
+          refreshBtn.disabled = false;
+          refreshBtn.removeAttribute('aria-busy');
+          refreshBtn.textContent = origLabel;
+        }
+      }
+    });
     const markAllBtn = container.querySelector<HTMLButtonElement>('#msg-mark-all-read');
     markAllBtn?.addEventListener('click', async () => {
       if (markAllBtn.disabled) return;
@@ -561,6 +601,7 @@ export async function renderMessagesView(
     });
     container.querySelectorAll<HTMLButtonElement>('[data-mtab]').forEach((b) => {
       b.addEventListener('click', () => {
+        syncComposeDraftFromDom();
         activeTab = b.dataset.mtab as 'inbox' | 'sent' | 'compose';
         if (cachedData) renderView(cachedData, mySeq);
         else void load();
@@ -576,7 +617,7 @@ export async function renderMessagesView(
         if (!(await rbConfirm('Delete Message', 'Permanently delete this private message?', 'Delete', true))) return;
         const apiExt = platformApi as unknown as { deleteMessage?: (id: string) => Promise<void> };
         if (typeof apiExt.deleteMessage !== 'function') {
-          cb.onToast('Deleting messages requires the updated online server.');
+          cb.onToast('Deleting messages is not available on this server right now.');
           return;
         }
         b.disabled = true;
@@ -619,9 +660,16 @@ export async function renderMessagesView(
     });
     container.querySelectorAll<HTMLButtonElement>('[data-reply-to]').forEach((b) => {
       b.addEventListener('click', () => {
-        composeTo = b.dataset.replyTo || '';
+        const nextTo = b.dataset.replyTo || '';
+        if (savedMessageDraft.to && savedMessageDraft.to.toLowerCase() !== nextTo.toLowerCase()) {
+          composeBody = '';
+          savedMessageDraft.body = '';
+        }
+        composeTo = nextTo;
         const orig = b.dataset.replySubj || '';
         composeSubject = orig.startsWith('Re:') ? orig : `Re: ${orig}`;
+        savedMessageDraft.to = composeTo;
+        savedMessageDraft.subject = composeSubject;
         activeTab = 'compose';
         if (cachedData) renderView(cachedData, mySeq);
         else void load();
@@ -649,6 +697,10 @@ export async function renderMessagesView(
         cb.onToast(`Message sent to ${to}!`);
         composeTo = '';
         composeSubject = '';
+        composeBody = '';
+        savedMessageDraft.to = '';
+        savedMessageDraft.subject = '';
+        savedMessageDraft.body = '';
         activeTab = 'sent';
         void load();
       } catch (err) {

@@ -7,6 +7,7 @@ import {
 } from '../engine/gui';
 import { GAME_ICON_CATEGORIES, GAME_ICON_NAMES, gameIconSvg, type GameIconName } from '../ui/gameIcons';
 import { GameGuiLayer, anchorStyle, flowChildStyle, hasAutoLayout, layoutContainerStyle } from '../ui/gameGuiLayer';
+import { rbConfirm } from '../ui/rbDialog';
 
 /** Empty means no hotkey. Otherwise one letter or digit that is not a reserved game key. */
 export function hotkeyError(key: string): string | null {
@@ -200,7 +201,9 @@ function addOption(sel: HTMLSelectElement, value: string, label: string): void {
 export class GuiEditor {
   private readonly host: HTMLElement;
   private readonly onChange: (els: GuiElement[]) => void;
+  private readonly onToast?: (msg: string) => void;
   private els: GuiElement[];
+  private undoSnapshot: GuiElement[] | null = null;
   private selId: string | null = null;
   private phone = false;
   private showGuides = true;
@@ -212,10 +215,16 @@ export class GuiEditor {
   private previewScale = 1;
   private activeDragCleanup: (() => void) | null = null;
 
-  constructor(host: HTMLElement, initial: GuiElement[], onChange: (els: GuiElement[]) => void) {
+  constructor(
+    host: HTMLElement,
+    initial: GuiElement[],
+    onChange: (els: GuiElement[]) => void,
+    onToast?: (msg: string) => void
+  ) {
     this.host = host;
     this.els = sanitizeGui(initial);
     this.onChange = onChange;
+    this.onToast = onToast;
     this.render();
   }
 
@@ -251,14 +260,18 @@ export class GuiEditor {
     this.host.innerHTML = `
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-3 p-3 text-xs">
         <div class="lg:col-span-3 rbx-subpanel p-3 space-y-2">
-          <div class="font-extrabold text-sm text-[#134a8a]">UI Elements (${this.els.length}/${GUI_LIMITS.maxElements})</div>
+          <div class="flex items-center justify-between gap-1">
+            <div class="font-extrabold text-sm text-[#134a8a]">UI Elements (${this.els.length}/${GUI_LIMITS.maxElements})</div>
+            <button id="gu-undo" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-rb-sm font-bold" ${this.undoSnapshot ? '' : 'disabled'} title="Undo last UI deletion">Undo</button>
+          </div>
           <div class="flex gap-1.5">
-            <select id="gu-kind" class="flex-1 rb-input">
+            <select id="gu-kind" aria-label="UI element kind" class="flex-1 rb-input">
               ${KINDS.map((k) => `<option value="${k}">${k}</option>`).join('')}
             </select>
             <button id="gu-add" type="button" class="rbx-btn-blue px-2.5 py-1 rounded text-rb-sm font-bold">+ Add</button>
           </div>
-          <div class="text-rb-sm text-[#556375]">New elements are placed inside the selected element.</div>
+          <button id="gu-deselect" type="button" class="w-full rbx-btn-grey px-2 py-1 rounded text-rb-sm font-bold" ${this.selId ? '' : 'disabled'}>Deselect / Add at Root</button>
+          <div id="gu-target-hint" class="text-rb-sm text-[#556375]"></div>
           <div id="gu-tree" class="space-y-0.5 max-h-[460px] overflow-y-auto"></div>
         </div>
         <div class="lg:col-span-5 space-y-2">
@@ -297,6 +310,12 @@ export class GuiEditor {
         </div>
       </div>`;
     (this.host.querySelector('#gu-status') as HTMLElement).textContent = this.status;
+    const targetHint = this.host.querySelector('#gu-target-hint') as HTMLElement | null;
+    if (targetHint) {
+      targetHint.textContent = sel
+        ? `New elements are placed inside "${sel.name}".`
+        : 'New elements are placed at Root.';
+    }
     this.buildTree();
     this.mountBoxes(this.host.querySelector('#gu-overlay') as HTMLElement, undefined, undefined);
     this.applyPreviewScale(vw);
@@ -347,11 +366,40 @@ export class GuiEditor {
     this.render();
   }
 
+  private diagnoseRejection(next: GuiElement[]): string {
+    if (next.length > GUI_LIMITS.maxElements) {
+      return `Change rejected: maximum ${GUI_LIMITS.maxElements} UI elements reached.`;
+    }
+    const seenNames = new Set<string>();
+    for (const e of next) {
+      if (seenNames.has(e.name)) {
+        return `Change rejected: duplicate element name "${e.name}".`;
+      }
+      seenNames.add(e.name);
+    }
+    const byId = new Map(next.map((e) => [e.id, e]));
+    for (const e of next) {
+      const visited = new Set<string>();
+      let cur: GuiElement | undefined = e;
+      while (cur) {
+        if (visited.has(cur.id)) {
+          return 'Change rejected: parent hierarchy cannot contain a cycle.';
+        }
+        visited.add(cur.id);
+        if (visited.size > GUI_LIMITS.maxDepth) {
+          return `Change rejected: maximum nesting depth (${GUI_LIMITS.maxDepth}) exceeded.`;
+        }
+        cur = cur.parent ? byId.get(cur.parent) : undefined;
+      }
+    }
+    return 'Change rejected: invalid element name or hierarchy.';
+  }
+
   // Validates through sanitizeGui: a dropped element means the change broke a rule (name, limit, depth).
   private commit(next: GuiElement[]): void {
     const out = sanitizeGui(next);
     if (out.length !== next.length) {
-      this.status = 'Change rejected: duplicate name, too many elements, or nested too deep.';
+      this.status = this.diagnoseRejection(next);
       this.render();
       return;
     }
@@ -456,13 +504,30 @@ export class GuiEditor {
     if (this.selId !== id) this.select(id);
     const sx = ev.clientX;
     const sy = ev.clientY;
+    const scale = this.previewScale > 0 ? this.previewScale : 1;
+    const startBox = this.boxes.get(id);
+    const startBoxRect = startBox && typeof startBox.getBoundingClientRect === 'function' ? startBox.getBoundingClientRect() : null;
+    const startBoxW = startBoxRect && startBoxRect.width > 0 ? startBoxRect.width / scale : start.ow;
+    const startBoxH = startBoxRect && startBoxRect.height > 0 ? startBoxRect.height / scale : start.oh;
     let moved = false;
     const onMove = (m: PointerEvent) => {
       if (!moved && Math.abs(m.clientX - sx) + Math.abs(m.clientY - sy) < 3) return;
       moved = true;
       const dx = ((m.clientX - sx) / pr.width) * 100;
       const dy = ((m.clientY - sy) / pr.height) * 100;
-      const p: Partial<GuiElement> = mode === 'move' ? { x: start.x + dx, y: start.y + dy } : { w: start.w + dx, h: start.h + dy };
+      const dxPx = (m.clientX - sx) / scale;
+      const dyPx = (m.clientY - sy) / scale;
+      let p: Partial<GuiElement>;
+      if (mode === 'move') {
+        p = { x: start.x + dx, y: start.y + dy };
+      } else {
+        const useOw = start.w === 0 && start.ow > 0;
+        const useOh = start.h === 0 && (start.oh > 0 || useOw);
+        p = {
+          ...(useOw ? { ow: Math.max(8, Math.round((start.ow || startBoxW) + dxPx)) } : { w: Math.max(1, start.w + dx) }),
+          ...(useOh ? { oh: Math.max(8, Math.round((start.oh || startBoxH) + dyPx)) } : { h: Math.max(1, start.h + dy) }),
+        };
+      }
       this.els = sanitizeGui(this.els.map((e) => (e.id === id ? { ...e, ...p } : e)));
       const live = this.els.find((e) => e.id === id);
       const box = this.boxes.get(id);
@@ -491,14 +556,14 @@ export class GuiEditor {
     if (e.kind === 'grid') numFields.push(['gridCols', 'Columns'], ['cellW', 'Cell width px'], ['cellH', 'Cell height px']);
     const num = ([f, label]: [keyof GuiElement, string]) =>
       `<label class="block text-rb-sm font-bold text-[#354354]">${label}<input type="number" step="any" data-f="${f}" data-num="1" class="mt-0.5 w-full rb-input px-1.5 py-0.5 font-mono" /></label>`;
-    const anchors = ANCHORS.map((a) => `<button type="button" data-ganchor="${a}" title="${ANCHOR_TIP[a]}" class="h-7 rounded text-rb-sm font-bold ${a === e.anchor ? 'rbx-btn-blue' : 'rbx-btn-grey'}">${a}</button>`).join('');
+    const anchors = ANCHORS.map((a) => `<button type="button" data-ganchor="${a}" aria-label="Anchor ${ANCHOR_TIP[a]}" aria-pressed="${a === e.anchor}" title="${ANCHOR_TIP[a]}" class="h-7 rounded text-rb-sm font-bold ${a === e.anchor ? 'rbx-btn-blue' : 'rbx-btn-grey'}">${a}</button>`).join('');
     const colors = COLOR_FIELDS.map(([f, label]) => `
       <div>
         <div class="font-bold text-[#354354] mb-0.5">${label}</div>
         <div class="flex flex-wrap items-center gap-1">
-          ${GUI_PALETTE.map((c) => `<button type="button" data-gcolor="${f}" data-v="${c}" title="${c}" style="background:${c}" class="w-4 h-4 rounded-xs border border-black/30 focus-visible:outline-2 focus-visible:outline-[#196ec7]"></button>`).join('')}
-          <button type="button" data-gclear="${f}" class="rbx-btn-grey text-rb-sm px-1.5 py-0.5 rounded">none</button>
-          <input type="text" data-f="${f}" data-hex="1" maxlength="9" placeholder="#rrggbb[aa]" class="w-28 rb-input px-1.5 py-0.5 font-mono" />
+          ${GUI_PALETTE.map((c) => `<button type="button" data-gcolor="${f}" data-v="${c}" aria-label="${label} ${c}" title="${c}" style="background:${c}" class="w-4 h-4 rounded-xs border border-black/30 focus-visible:outline-2 focus-visible:outline-[#196ec7]"></button>`).join('')}
+          <button type="button" data-gclear="${f}" aria-label="Clear ${label}" class="rbx-btn-grey text-rb-sm px-1.5 py-0.5 rounded">none</button>
+          <input type="text" data-f="${f}" data-hex="1" maxlength="9" placeholder="#rrggbb[aa]" aria-label="${label} hex value" class="w-28 rb-input px-1.5 py-0.5 font-mono" />
         </div>
       </div>`).join('');
     const styleField = `
@@ -570,7 +635,7 @@ export class GuiEditor {
       ${grid}
       <div>
         <div class="font-bold text-[#354354] mb-1">Icon</div>
-        <input id="gu-iq" type="search" placeholder="Search icons" class="mb-1.5 w-full rb-input" />
+        <input id="gu-iq" type="search" placeholder="Search icons" aria-label="Search icons" class="mb-1.5 w-full rb-input" />
         <div id="gu-icons" class="max-h-44 overflow-y-auto space-y-1.5"></div>
       </div>
       <button id="gu-del" type="button" class="w-full rbx-btn-red px-2.5 py-1.5 rounded text-xs font-bold">Delete element and its children</button>`;
@@ -602,7 +667,7 @@ export class GuiEditor {
     const box = this.host.querySelector('#gu-icons') as HTMLElement | null;
     if (!box) return;
     const q = this.iconQuery.trim().toLowerCase();
-    const cell = (name: string) => `<button type="button" data-gicon="${name}" title="${name}" class="w-7 h-7 rounded border flex items-center justify-center focus-visible:outline-2 focus-visible:outline-[#196ec7] ${name === e.icon ? 'border-[#196ec7] bg-[#dbeafe]' : 'border-[#c3cbd6] bg-white hover:bg-[#f4f7fb]'}">${gameIconSvg(name as GameIconName, 'w-4 h-4')}</button>`;
+    const cell = (name: string) => `<button type="button" data-gicon="${name}" title="${name}" aria-label="Icon ${name}" aria-pressed="${name === e.icon}" class="w-7 h-7 rounded border flex items-center justify-center focus-visible:outline-2 focus-visible:outline-[#196ec7] ${name === e.icon ? 'border-[#196ec7] bg-[#dbeafe]' : 'border-[#c3cbd6] bg-white hover:bg-[#f4f7fb]'}">${gameIconSvg(name as GameIconName, 'w-4 h-4')}</button>`;
     const listed = new Set<string>(Object.values(GAME_ICON_CATEGORIES).flat());
     const groups: [string, string[]][] = [...Object.entries(GAME_ICON_CATEGORIES), ['other', GAME_ICON_NAMES.filter((n) => !listed.has(n))]];
     const body = groups.map(([cat, names]) => {
@@ -614,6 +679,14 @@ export class GuiEditor {
 
   private bind(sel: GuiElement | undefined): void {
     const $ = (s: string) => this.host.querySelector(s) as HTMLElement | null;
+    $('#gu-undo')?.addEventListener('click', () => {
+      if (!this.undoSnapshot) return;
+      const restored = this.undoSnapshot.map((e) => ({ ...e }));
+      this.undoSnapshot = null;
+      this.commit(restored);
+      this.onToast?.('Restored previous UI elements.');
+    });
+    $('#gu-deselect')?.addEventListener('click', () => this.select(null));
     $('#gu-add')?.addEventListener('click', () => {
       const kind = ($('#gu-kind') as HTMLSelectElement).value as GuiKind;
       const el = newElement(this.els, kind, this.selId ?? undefined);
@@ -656,10 +729,18 @@ export class GuiEditor {
       const b = (e.target as HTMLElement).closest<HTMLElement>('[data-gicon]');
       if (b) this.patch(id, { icon: (b.dataset.gicon || undefined) as GameIconName | undefined });
     });
-    $('#gu-del')?.addEventListener('click', () => {
+    $('#gu-del')?.addEventListener('click', async () => {
       const drop = subtreeIds(this.els, id);
+      const childCount = drop.size - 1;
+      const msg = childCount > 0
+        ? `Delete "${sel.name}" and its ${childCount} child element${childCount === 1 ? '' : 's'}?`
+        : `Delete "${sel.name}"?`;
+      const ok = await rbConfirm('Delete UI Element', msg, 'Delete', true);
+      if (!ok) return;
+      this.undoSnapshot = this.els.map((e) => ({ ...e }));
       this.selId = null;
       this.commit(this.els.filter((e) => !drop.has(e.id)));
+      this.onToast?.(`Deleted "${sel.name}".`);
     });
   }
 

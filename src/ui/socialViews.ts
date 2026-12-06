@@ -2,7 +2,14 @@
 // Supports official verified accounts: Roadblocks (Places), Klautthe (Catalog Hats/T-Shirts/Bundles), Jemni (Catalog Faces).
 
 import { rbConfirm } from './rbDialog';
-import { renderAvatarPortrait, generateBadgeIcon, getCachedPlaceThumb } from '../engine/thumbnails';
+import {
+  AVATAR_PLACEHOLDER_SVG,
+  getCachedAvatarPortrait,
+  hydrateAvatarImages,
+  generateBadgeIcon,
+  getCachedPlaceThumb,
+  type AvatarHydrationSpec,
+} from '../engine/thumbnails';
 import { OFFICIAL_ACCOUNTS, HAT_DEFS, formatItemPrice, FACE_DEFS, TSHIRT_DEFS, BUNDLE_DEFS, defaultAvatar } from '../engine/avatar';
 import { ALL_BADGES, PLACES, PLACE_BY_ID } from '../platform/places';
 import { platformApi } from '../platform/api';
@@ -34,8 +41,9 @@ export interface SocialCallbacks {
   onJoinWsRoom: (placeId: string, roomId: string) => void;
   onToast: (msg: string) => void;
   onRequireAuth: () => void;
+  onGoOnline?: () => void;
   onOpenMessages?: (toUsername: string) => void;
-  onOpenTrade?: (toUsername: string) => void;
+  onOpenTrade?: (toUsername: string) => void | Promise<void>;
   onRefresh?: () => void;
 }
 
@@ -47,16 +55,22 @@ export async function renderPeopleDirectoryView(
 ): Promise<void> {
   if (!platformApi.isOnline()) {
     container.innerHTML = `
-      <div class="rbx-panel p-8 text-center space-y-2">
+      <div class="rbx-panel p-8 text-center space-y-3">
         <h1 class="text-lg font-bold text-[#16202c]">People &amp; Friends Directory</h1>
         <p class="text-xs text-[#556375]">Switch to Roadblocks Online to search players, manage Friend Requests, and join friends in-game.</p>
+        <button id="ppl-go-online" type="button" class="rbx-btn-blue px-5 py-2 rounded text-xs">Go Online</button>
       </div>
     `;
+    container.querySelector('#ppl-go-online')?.addEventListener('click', () => {
+      if (cb.onGoOnline) cb.onGoOnline();
+      else void platformApi.chooseMode('online');
+    });
     return;
   }
 
   let query = initialQuery;
   let innerSeq = 0;
+  let cancelPeopleHydrate: (() => void) | null = null;
   const load = async () => {
     const mySeq = ++innerSeq;
     let users: UserPublicSummary[];
@@ -76,6 +90,19 @@ export async function renderPeopleDirectoryView(
     }
     if (isStale?.() || mySeq !== innerSeq) return;
 
+    if (cancelPeopleHydrate) {
+      cancelPeopleHydrate();
+      cancelPeopleHydrate = null;
+    }
+    const peopleSpecs = new Map<string, AvatarHydrationSpec>();
+    let pplAvatarSeq = 0;
+    const avatarImgTag = (avatar: UserPublicSummary['avatar'], customPixels: number[] | null | undefined, cls: string) => {
+      const cached = getCachedAvatarPortrait(avatar, 'bust', customPixels);
+      const key = `ppl-av-${pplAvatarSeq++}`;
+      if (!cached) peopleSpecs.set(key, { cfg: avatar, mode: 'bust', customPixels });
+      return `<img ${cached ? '' : `data-avatar-key="${key}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="" class="${cls}" />`;
+    };
+
     const { friends, incoming, outgoing } = platformApi.friendsData;
     const friendIds = new Set(friends.map((f) => f.id));
     const selfId = platformApi.currentUser?.id;
@@ -88,7 +115,7 @@ export async function renderPeopleDirectoryView(
             <p class="text-xs text-[#556375]">Find Roadblocks players, manage Friend Requests, and join friends in live servers.</p>
           </div>
           <form id="ppl-search-form" class="flex gap-2">
-            <input id="ppl-search-in" type="search" value="${esc(query)}" placeholder="Search username..."
+            <input id="ppl-search-in" type="search" aria-label="Search username" value="${esc(query)}" placeholder="Search username..."
               class="rb-input px-3 py-1.5 text-xs w-52" />
             <button type="submit" class="rbx-btn-blue px-3.5 py-1.5 rounded text-xs">Search</button>
           </form>
@@ -101,7 +128,7 @@ export async function renderPeopleDirectoryView(
               ${incoming.map((req) => `
                 <div class="rbx-subpanel p-2.5 flex items-center justify-between gap-3">
                   <button type="button" class="flex items-center gap-2.5 min-w-0 text-left cursor-pointer group" data-open-user="${esc(req.user.username)}">
-                    <img src="${renderAvatarPortrait(req.user.avatar, 'bust', req.user.customTShirtPixels)}" alt="" class="w-10 h-10 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
+                    ${avatarImgTag(req.user.avatar, req.user.customTShirtPixels, 'w-10 h-10 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover')}
                     <div class="min-w-0">
                       <div class="text-xs font-extrabold text-[#196ec7] group-hover:underline truncate">${esc(req.user.username)}</div>
                       <div class="text-[11px] text-[#556375] truncate">${esc(req.user.statusBlurb)}</div>
@@ -124,7 +151,7 @@ export async function renderPeopleDirectoryView(
               ${outgoing.map((req) => `
                 <div class="rbx-subpanel p-2.5 flex items-center justify-between gap-3">
                   <button type="button" class="flex items-center gap-2.5 min-w-0 text-left cursor-pointer group" data-open-user="${esc(req.user.username)}">
-                    <img src="${renderAvatarPortrait(req.user.avatar, 'bust', req.user.customTShirtPixels)}" alt="" class="w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
+                    ${avatarImgTag(req.user.avatar, req.user.customTShirtPixels, 'w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover')}
                     <div class="min-w-0">
                       <div class="text-xs font-extrabold text-[#196ec7] group-hover:underline truncate">${esc(req.user.username)}</div>
                       ${req.user.statusBlurb ? `<div class="text-[11px] text-[#556375] truncate">${esc(req.user.statusBlurb)}</div>` : ''}
@@ -144,16 +171,37 @@ export async function renderPeopleDirectoryView(
           ${users.length === 0
             ? `<div class="rbx-subpanel p-6 text-center text-xs text-[#556375]">No players found${query ? ` matching "${esc(query)}"` : ''}.</div>`
             : `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-                ${users.map((u) => renderPersonCard(u, selfId, friendIds.has(u.id))).join('')}
+                ${users.map((u) => renderPersonCard(u, selfId, friendIds.has(u.id), peopleSpecs, `ppl-card-${pplAvatarSeq++}`)).join('')}
               </div>`}
         </section>
       </div>
     `;
 
-    container.querySelector('#ppl-search-form')?.addEventListener('submit', (e) => {
+    if (peopleSpecs.size > 0) {
+      cancelPeopleHydrate = hydrateAvatarImages(container, peopleSpecs);
+    }
+
+    const searchForm = container.querySelector<HTMLFormElement>('#ppl-search-form');
+    searchForm?.addEventListener('submit', async (e) => {
       e.preventDefault();
+      const submitBtn = searchForm.querySelector<HTMLButtonElement>('button[type="submit"]');
+      if (submitBtn?.disabled) return;
       query = (container.querySelector('#ppl-search-in') as HTMLInputElement).value.trim();
-      load();
+      const origLabel = submitBtn?.textContent || 'Search';
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.setAttribute('aria-busy', 'true');
+        submitBtn.textContent = 'Searching...';
+      }
+      try {
+        await load();
+      } finally {
+        if (submitBtn && submitBtn.isConnected) {
+          submitBtn.disabled = false;
+          submitBtn.removeAttribute('aria-busy');
+          submitBtn.textContent = origLabel;
+        }
+      }
     });
     container.querySelectorAll<HTMLElement>('[data-open-user]').forEach((el) => {
       const open = () => cb.onOpenUser(el.dataset.openUser!);
@@ -227,8 +275,15 @@ export async function renderPeopleDirectoryView(
   await load();
 }
 
-function renderPersonCard(u: UserPublicSummary, selfId: string | undefined, isFriend: boolean): string {
-  const img = renderAvatarPortrait(u.avatar, 'bust', u.customTShirtPixels);
+function renderPersonCard(
+  u: UserPublicSummary,
+  selfId: string | undefined,
+  isFriend: boolean,
+  specs: Map<string, AvatarHydrationSpec>,
+  avatarKey: string
+): string {
+  const cached = getCachedAvatarPortrait(u.avatar, 'bust', u.customTShirtPixels);
+  if (!cached) specs.set(avatarKey, { cfg: u.avatar, mode: 'bust', customPixels: u.customTShirtPixels });
   const isOutgoing = platformApi.friendsData.outgoing.some(
     (o) => o.user.username.toLowerCase() === u.username.toLowerCase()
   );
@@ -243,7 +298,7 @@ function renderPersonCard(u: UserPublicSummary, selfId: string | undefined, isFr
   return `
     <div class="rbx-subpanel p-3 flex items-center justify-between gap-2.5 hover:border-[#196ec7]">
       <button type="button" data-open-user="${esc(u.username)}" class="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer group">
-        <img src="${img}" alt="" class="w-12 h-12 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
+        <img ${cached ? '' : `data-avatar-key="${esc(avatarKey)}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-12 h-12 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
         <div class="min-w-0">
           <div class="text-xs font-extrabold text-[#143d70] truncate flex items-center gap-1">
             <span class="group-hover:underline truncate">${esc(u.username)}</span>
@@ -358,7 +413,11 @@ export async function renderUserProfileView(
   const isOutgoing = !isOfflineSelf && platformApi.friendsData.outgoing.some(
     (o) => o.user.username.toLowerCase() === user!.username.toLowerCase()
   );
-  const fullPortrait = renderAvatarPortrait(user.avatar, 'full', user.customTShirtPixels);
+  const profileSpecs = new Map<string, AvatarHydrationSpec>();
+  const cachedFullPortrait = getCachedAvatarPortrait(user.avatar, 'full', user.customTShirtPixels);
+  if (!cachedFullPortrait) {
+    profileSpecs.set('up-main-portrait', { cfg: user.avatar, mode: 'full', customPixels: user.customTShirtPixels, priority: 'high' });
+  }
   const totalVisits = Object.values(user.stats.visitsByPlace || {}).reduce((a, b) => a + b, 0);
   const unlockedBadges = ALL_BADGES.filter((b) => user!.badges[b.id]);
 
@@ -413,7 +472,7 @@ export async function renderUserProfileView(
       <section class="rbx-panel p-5 grid grid-cols-1 md:grid-cols-12 gap-5">
         <div class="md:col-span-4 flex flex-col items-center gap-3">
           <div class="w-56 h-56 rounded border border-[#aeb7c4] bg-gradient-to-b from-[#98c8f2] to-[#d9ebfa] overflow-hidden">
-            <img src="${fullPortrait}" alt="${esc(user.username)}" class="w-full h-full object-cover" />
+            <img ${cachedFullPortrait ? '' : 'data-avatar-key="up-main-portrait"'} src="${cachedFullPortrait || AVATAR_PLACEHOLDER_SVG}" alt="${esc(user.username)}" class="w-full h-full object-cover" />
           </div>
           <div class="text-xs italic text-[#475569] text-center">"${esc(user.statusBlurb)}"</div>
         </div>
@@ -452,15 +511,15 @@ export async function renderUserProfileView(
                    </form>`
                 : isSelf
                   ? `<form id="up-bio-form" class="space-y-2">
-                       <input id="up-status-in" type="text" maxlength="140" value="${esc(user.statusBlurb)}" placeholder="Status Blurb..." class="w-full rb-input px-2 py-1" />
-                       <textarea id="up-bio-in" rows="2" maxlength="300" class="w-full rb-input px-2 py-1">${esc(user.bio)}</textarea>
+                       <input id="up-status-in" type="text" aria-label="Status blurb" maxlength="140" value="${esc(user.statusBlurb)}" placeholder="Status Blurb..." class="w-full rb-input px-2 py-1" />
+                       <textarea id="up-bio-in" rows="2" aria-label="About me" maxlength="300" class="w-full rb-input px-2 py-1">${esc(user.bio)}</textarea>
                        <button type="submit" class="rbx-btn-blue px-3 py-1 rounded text-xs">Save Profile</button>
                      </form>
                      <details class="pt-2 border-t border-[#d8e0eb]">
                        <summary class="font-bold text-[#134a8a] cursor-pointer select-none">Change Password</summary>
                        <form id="up-pass-form" class="mt-2 grid grid-cols-1 sm:grid-cols-3 gap-2">
-                         <input id="up-pass-cur" type="password" required minlength="6" autocomplete="current-password" placeholder="Current password" class="rb-input px-2 py-1 text-xs" />
-                         <input id="up-pass-new" type="password" required minlength="6" autocomplete="new-password" placeholder="New password (6+ chars)" class="rb-input px-2 py-1 text-xs" />
+                         <input id="up-pass-cur" type="password" aria-label="Current password" required minlength="4" autocomplete="current-password" placeholder="Current password" class="rb-input px-2 py-1 text-xs" />
+                         <input id="up-pass-new" type="password" aria-label="New password" required minlength="6" autocomplete="new-password" placeholder="New password (6+ chars)" class="rb-input px-2 py-1 text-xs" />
                          <button type="submit" class="rbx-btn-grey px-3 py-1 rounded text-xs font-bold">Update Password</button>
                        </form>
                      </details>`
@@ -506,13 +565,19 @@ export async function renderUserProfileView(
         <section class="rbx-panel overflow-hidden">
           <div class="rbx-panel-header px-4 py-2 text-sm">Official Catalog Items (${officialCatalogCards.length})</div>
           <div class="p-4 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-3">
-            ${officialCatalogCards.map((it) => `
+            ${officialCatalogCards.map((it, idx) => {
+              const cacheKey = `catalog:${it.key}`;
+              const cached = getCachedAvatarPortrait(it.avatar, it.mode, null, cacheKey);
+              const avKey = `up-cat-${idx}`;
+              if (!cached) profileSpecs.set(avKey, { cfg: it.avatar, mode: it.mode, cacheKey });
+              return `
               <div class="rbx-subpanel p-2 text-center cursor-pointer hover:border-[#196ec7]" role="button" tabindex="0" data-open-item="${esc(it.key)}">
-                <img src="${renderAvatarPortrait(it.avatar, it.mode)}" alt="${esc(it.name)}" class="w-16 h-16 mx-auto rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] object-cover" />
+                <img ${cached ? '' : `data-avatar-key="${avKey}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="${esc(it.name)}" class="w-16 h-16 mx-auto rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] object-cover" />
                 <div class="text-[11px] font-bold text-[#143d70] truncate mt-1">${esc(it.name)}</div>
                 <div class="text-rb-sm font-bold text-[#b45309]">${esc(it.priceLabel)}</div>
               </div>
-            `).join('')}
+            `;
+            }).join('')}
           </div>
         </section>
       ` : ''}
@@ -524,12 +589,17 @@ export async function renderUserProfileView(
             <div class="p-3.5 grid grid-cols-3 sm:grid-cols-4 gap-2.5">
               ${friends.length === 0
                 ? `<div class="col-span-full text-xs text-[#556375]">No friends yet.</div>`
-                : friends.map((f) => `
+                : friends.map((f, idx) => {
+                    const cached = getCachedAvatarPortrait(f.avatar, 'bust', f.customTShirtPixels);
+                    const avKey = `up-fr-${idx}`;
+                    if (!cached) profileSpecs.set(avKey, { cfg: f.avatar, mode: 'bust', customPixels: f.customTShirtPixels });
+                    return `
                     <div class="rbx-subpanel p-2 text-center cursor-pointer hover:border-[#196ec7]" role="button" tabindex="0" data-open-user="${esc(f.username)}">
-                      <img src="${renderAvatarPortrait(f.avatar, 'bust', f.customTShirtPixels)}" alt="" class="w-12 h-12 mx-auto rounded-xs border border-[#aeb7c4] bg-[#9ec5eb]" />
+                      <img ${cached ? '' : `data-avatar-key="${avKey}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-12 h-12 mx-auto rounded-xs border border-[#aeb7c4] bg-[#9ec5eb]" />
                       <div class="text-[11px] font-bold text-[#143d70] truncate mt-1">${esc(f.username)}</div>
                     </div>
-                  `).join('')
+                  `;
+                  }).join('')
               }
             </div>
           </section>
@@ -682,7 +752,7 @@ export async function renderUserProfileView(
         cb.onToast(`Blocked ${user!.username}.`);
         renderUserProfileView(container, username, cb, isStale);
       } else {
-        cb.onToast('Blocking requires the updated online server.');
+        cb.onToast('Blocking is not available on this server right now.');
       }
     } catch (err) {
       cb.onToast((err as Error).message || 'Failed to block user.');
@@ -706,15 +776,29 @@ export async function renderUserProfileView(
         if (newEl) newEl.value = '';
         cb.onToast('Password updated successfully.');
       } else {
-        cb.onToast('Password change requires the updated online server.');
+        cb.onToast('Password changes are not available on this server right now.');
       }
     } catch (err) {
       cb.onToast((err as Error).message || 'Failed to update password.');
     }
   });
-  container.querySelector('#up-trade-user')?.addEventListener('click', () => {
+  const tradeUserBtn = container.querySelector<HTMLButtonElement>('#up-trade-user');
+  tradeUserBtn?.addEventListener('click', async () => {
+    if (tradeUserBtn.disabled) return;
     if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
-    cb.onOpenTrade?.(user!.username);
+    const origLabel = tradeUserBtn.textContent || 'Trade';
+    tradeUserBtn.disabled = true;
+    tradeUserBtn.setAttribute('aria-busy', 'true');
+    tradeUserBtn.textContent = 'Opening...';
+    try {
+      await Promise.resolve(cb.onOpenTrade?.(user!.username));
+    } finally {
+      if (tradeUserBtn.isConnected) {
+        tradeUserBtn.disabled = false;
+        tradeUserBtn.removeAttribute('aria-busy');
+        tradeUserBtn.textContent = origLabel;
+      }
+    }
   });
   container.querySelector('#prof-offline-rename-form')?.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -729,17 +813,34 @@ export async function renderUserProfileView(
     cb.onRefresh?.();
     cb.onOpenUser(updated);
   });
-  container.querySelector('#up-bio-form')?.addEventListener('submit', async (e) => {
+  const bioForm = container.querySelector<HTMLFormElement>('#up-bio-form');
+  bioForm?.addEventListener('submit', async (e) => {
     e.preventDefault();
+    const submitBtn = bioForm.querySelector<HTMLButtonElement>('button[type="submit"]');
+    if (submitBtn?.disabled) return;
     const statusBlurb = (container.querySelector('#up-status-in') as HTMLInputElement).value;
     const bio = (container.querySelector('#up-bio-in') as HTMLTextAreaElement).value;
+    const origLabel = submitBtn?.textContent || 'Save Profile';
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.setAttribute('aria-busy', 'true');
+      submitBtn.textContent = 'Saving...';
+    }
+    let succeeded = false;
     try {
       await platformApi.updateProfile({ statusBlurb, bio });
+      succeeded = true;
       if (isStale?.()) return;
       cb.onToast('Profile saved!');
       renderUserProfileView(container, username, cb, isStale);
     } catch (err) {
       cb.onToast((err as Error).message);
+    } finally {
+      if (!succeeded && submitBtn && submitBtn.isConnected) {
+        submitBtn.disabled = false;
+        submitBtn.removeAttribute('aria-busy');
+        submitBtn.textContent = origLabel;
+      }
     }
   });
   container.querySelectorAll<HTMLElement>('[data-open-user]').forEach((el) => {
@@ -761,4 +862,7 @@ export async function renderUserProfileView(
     const it = createdItems.find((x) => x.id === c.dataset.upPx);
     if (it) drawPixels16(c, it.pixels16);
   });
+  if (profileSpecs.size > 0) {
+    hydrateAvatarImages(container, profileSpecs);
+  }
 }

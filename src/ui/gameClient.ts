@@ -42,7 +42,7 @@ import { store } from '../platform/store';
 import type { DiscoveredServer, ServerDiscovery } from '../platform/discovery';
 import { BRICK_PALETTE } from '../engine/avatar';
 import { uiIcon, type UiIconName } from './uiIcons';
-import { rbConfirm } from './rbDialog';
+import { rbConfirm, trapModalFocus } from './rbDialog';
 import type { BusName } from '../engine/audio';
 
 interface HudAdvancedPrefs {
@@ -230,6 +230,21 @@ export class InPageGameClient implements HudBridge {
   private teleportTitleEl!: HTMLElement;
   private pendingTeleportPlace: string | null = null;
 
+  // Loading / Connection Error Overlay & Desktop Camera Hint
+  private loadingOverlayEl!: HTMLElement;
+  private loadingHeadingEl!: HTMLElement;
+  private loadingStatusEl!: HTMLElement;
+  private loadingErrorEl!: HTMLElement;
+  private loadingActionsEl!: HTMLElement;
+  private camHintEl!: HTMLElement;
+  private camHintTimer = 0;
+  private copyCodeTimer = 0;
+  private rendererInitialized = false;
+  private releaseMenuFocusTrap: (() => void) | null = null;
+  private releaseTeleportFocusTrap: (() => void) | null = null;
+  private chatToggleBtn: HTMLButtonElement | null = null;
+  private chatBodyEl: HTMLElement | null = null;
+
   // Pooled 3D labels
   private readonly labelNodes: HTMLElement[] = [];
   private readonly labelNameEls: HTMLElement[] = [];
@@ -256,8 +271,6 @@ export class InPageGameClient implements HudBridge {
   private hudPrefs: HudAdvancedPrefs = readHudPrefs();
   private lastCooldownRatio = 0;
   private lastCooldownPeak = 0;
-  private localSpectatorSlot = -1;
-  private lastLocalSlot = 0;
   private joyCenterX = 0;
   private joyCenterY = 0;
   private joyKnobEl: HTMLElement | null = null;
@@ -361,6 +374,7 @@ export class InPageGameClient implements HudBridge {
       }
       if (e.key === '/' && this.engine.phase === 'playing') {
         e.preventDefault();
+        if (this.chatCollapsed) this.setChatCollapsed(false);
         this.chatInput.focus();
       } else if (e.code === 'Tab' && this.engine.phase === 'playing') {
         e.preventDefault();
@@ -373,107 +387,154 @@ export class InPageGameClient implements HudBridge {
     this.wireActions();
   }
 
+  private showLoadingOverlay(heading: string, status: string): void {
+    if (this.disposed || !this.loadingOverlayEl) return;
+    this.loadingHeadingEl.textContent = heading;
+    this.loadingStatusEl.textContent = status;
+    this.loadingErrorEl.classList.add('hidden');
+    this.loadingErrorEl.textContent = '';
+    this.loadingActionsEl.classList.add('hidden');
+    this.loadingOverlayEl.classList.remove('hidden');
+  }
+
+  private showLoadingError(message: string): void {
+    if (this.disposed || !this.loadingOverlayEl) return;
+    this.loadingHeadingEl.textContent = 'Connection Failed';
+    this.loadingStatusEl.textContent = 'Could not launch this game session.';
+    this.loadingErrorEl.textContent = message || 'Unexpected error while connecting.';
+    this.loadingErrorEl.classList.remove('hidden');
+    this.loadingActionsEl.classList.remove('hidden');
+    this.loadingOverlayEl.classList.remove('hidden');
+  }
+
+  private hideLoadingOverlay(): void {
+    this.loadingOverlayEl?.classList.add('hidden');
+  }
+
+  private showDesktopCameraHint(): void {
+    if (this.disposed || this.touchEnabled || !this.camHintEl) return;
+    this.camHintEl.classList.remove('hidden');
+    window.clearTimeout(this.camHintTimer);
+    this.camHintTimer = window.setTimeout(() => {
+      this.camHintEl?.classList.add('hidden');
+    }, 6500);
+  }
+
   public async start(): Promise<void> {
-    await this.engine.initRenderer();
-    if (this.disposed) return;
-    const prof = store.get();
-    const place = PLACE_BY_ID[this.currentPlaceId as PlaceId];
-    const placeTitle = this.req.customPlace?.title || place?.title || this.currentPlaceId;
-    const uname = platformApi.getActiveUsername();
-    const uav = platformApi.getActiveAvatar();
-    const uCustom = platformApi.getActiveCustomTShirtPixels();
-    if (place || platformApi.isOfflineMode()) store.recordVisit(this.currentPlaceId);
-    platformApi.visitPlace(this.currentPlaceId);
-
-    this.roomCode = (this.req.roomCode || Math.random().toString(36).slice(2, 6)).toUpperCase();
-    this.serverId = 'srv-' + this.roomCode + '-' + Math.random().toString(36).slice(2, 6);
-
-    if (this.req.mode === 'ws-host' || this.req.mode === 'ws-join') {
-      const ws = await platformApi.waitForWebSocket(5000);
-      if (this.disposed) return;
-      const roomRes = this.req.mode === 'ws-host'
-        ? await platformApi.createOrJoinWsRoom('create_room', {
-            placeId: this.currentPlaceId,
-            placeTitle,
-            serverName: this.req.serverName || `${uname}'s ${place?.shortTitle || placeTitle}`,
-            maxPlayers: this.req.maxPlayers || 8,
-            isPrivate: !!this.req.isPrivate,
-          })
-        : await platformApi.createOrJoinWsRoom('join_room', {
-            serverId: this.req.wsServerId,
-          });
-      if (this.disposed) {
-        platformApi.clearActiveRoomSession();
-        platformApi.setRoomHandlers(null, null);
-        platformApi.sendWsJson({ type: 'leave_room' });
-        return;
+    this.showLoadingOverlay('Loading Place', 'Loading world...');
+    try {
+      if (!this.rendererInitialized) {
+        await this.engine.initRenderer();
+        if (this.disposed) return;
+        this.rendererInitialized = true;
       }
-      this.serverId = roomRes.serverId;
-      this.roomCode = roomRes.serverId.slice(-4).toUpperCase();
-      this.engine.net.attachWebSocketRoom(ws, roomRes.isHost, roomRes.slot, uname, uav, uCustom);
-      platformApi.setRoomHandlers(
-        (ab) => this.engine.net.handleWebSocketBinary(ab),
-        (ev) => {
-          if (ev.type === 'host_migrated' && ev.isHost) {
-            this.engine.net.promoteToWebSocketHost();
-            this.onAnnouncement('Host migrated — you are now the room host!');
-          } else if (ev.type === 'ws_disconnected') {
-            this.engine.net.statusText = 'Reconnecting...';
-            this.showNetBanner('disconnected', 'Connection interrupted — reconnecting...');
-            if (this.engine.phase === 'paused') this.renderMenuBody();
-          } else if (ev.type === 'ws_reconnected' && ev.ws) {
-            this.hideNetBanner();
-            this.engine.net.rebindWebSocket(ev.ws as WebSocket, typeof ev.slot === 'number' ? ev.slot : undefined);
-            this.onAnnouncement('Reconnected to Online Server!');
-            if (this.engine.phase === 'paused') this.renderMenuBody();
-          } else if (ev.type === 'room_error' || ev.type === 'kicked') {
-            const rawMsg = typeof ev.message === 'string' && ev.message.trim()
-              ? ev.message.trim()
-              : (typeof ev.error === 'string' && ev.error.trim()
-                ? ev.error.trim()
-                : (ev.type === 'kicked' ? 'You were removed from this server.' : 'Connection to this room was lost.'));
-            this.engine.net.statusText = ev.type === 'kicked' ? 'Disconnected (Removed)' : 'Disconnected (Room Error)';
-            this.showNetBanner(ev.type === 'kicked' ? 'kicked' : 'error', rawMsg);
-            if (this.engine.phase === 'paused') this.renderMenuBody();
-          }
+      const prof = store.get();
+      const place = PLACE_BY_ID[this.currentPlaceId as PlaceId];
+      const placeTitle = this.req.customPlace?.title || place?.title || this.currentPlaceId;
+      const uname = platformApi.getActiveUsername();
+      const uav = platformApi.getActiveAvatar();
+      const uCustom = platformApi.getActiveCustomTShirtPixels();
+      if (place || platformApi.isOfflineMode()) store.recordVisit(this.currentPlaceId);
+      platformApi.visitPlace(this.currentPlaceId);
+
+      this.roomCode = (this.req.roomCode || Math.random().toString(36).slice(2, 6)).toUpperCase();
+      this.serverId = 'srv-' + this.roomCode + '-' + Math.random().toString(36).slice(2, 6);
+
+      if (this.req.mode === 'ws-host' || this.req.mode === 'ws-join') {
+        this.showLoadingOverlay('Connecting', 'Connecting to server...');
+        const ws = await platformApi.waitForWebSocket(5000);
+        if (this.disposed) return;
+        const roomRes = this.req.mode === 'ws-host'
+          ? await platformApi.createOrJoinWsRoom('create_room', {
+              placeId: this.currentPlaceId,
+              placeTitle,
+              serverName: this.req.serverName || `${uname}'s ${place?.shortTitle || placeTitle}`,
+              maxPlayers: this.req.maxPlayers || 8,
+              isPrivate: !!this.req.isPrivate,
+            })
+          : await platformApi.createOrJoinWsRoom('join_room', {
+              serverId: this.req.wsServerId,
+            });
+        if (this.disposed) {
+          platformApi.clearActiveRoomSession();
+          platformApi.setRoomHandlers(null, null);
+          platformApi.sendWsJson({ type: 'leave_room' });
+          return;
         }
-      );
-    } else if (this.req.mode === 'host') {
-      this.engine.net.startBroadcastHost(this.serverId);
-      if (this.discovery.isLanConnected()) {
-        this.engine.net.startLanDirectorySignaling(this.serverId, this.discovery.getLanUrl());
+        this.serverId = roomRes.serverId;
+        this.roomCode = roomRes.serverId.slice(-4).toUpperCase();
+        this.engine.net.attachWebSocketRoom(ws, roomRes.isHost, roomRes.slot, uname, uav, uCustom);
+        platformApi.setRoomHandlers(
+          (ab) => this.engine.net.handleWebSocketBinary(ab),
+          (ev) => {
+            if (ev.type === 'host_migrated' && ev.isHost) {
+              this.engine.net.promoteToWebSocketHost();
+              this.onAnnouncement('Host migrated — you are now the room host!');
+            } else if (ev.type === 'ws_disconnected') {
+              this.engine.net.statusText = 'Reconnecting...';
+              this.showNetBanner('disconnected', 'Connection interrupted — reconnecting...');
+              if (this.engine.phase === 'paused') this.renderMenuBody();
+            } else if (ev.type === 'ws_reconnected' && ev.ws) {
+              this.hideNetBanner();
+              this.engine.net.rebindWebSocket(ev.ws as WebSocket, typeof ev.slot === 'number' ? ev.slot : undefined);
+              this.onAnnouncement('Reconnected to Online Server!');
+              if (this.engine.phase === 'paused') this.renderMenuBody();
+            } else if (ev.type === 'room_error' || ev.type === 'kicked') {
+              const rawMsg = typeof ev.message === 'string' && ev.message.trim()
+                ? ev.message.trim()
+                : (typeof ev.error === 'string' && ev.error.trim()
+                  ? ev.error.trim()
+                  : (ev.type === 'kicked' ? 'You were removed from this server.' : 'Connection to this room was lost.'));
+              this.engine.net.statusText = ev.type === 'kicked' ? 'Disconnected (Removed)' : 'Disconnected (Room Error)';
+              this.showNetBanner(ev.type === 'kicked' ? 'kicked' : 'error', rawMsg);
+              if (this.engine.phase === 'paused') this.renderMenuBody();
+            }
+          }
+        );
+      } else if (this.req.mode === 'host') {
+        this.engine.net.startBroadcastHost(this.serverId);
+        if (this.discovery.isLanConnected()) {
+          this.engine.net.startLanDirectorySignaling(this.serverId, this.discovery.getLanUrl());
+        }
+        this.discovery.startHostingBeacon({
+          serverId: this.serverId,
+          placeId: this.currentPlaceId,
+          serverName: this.req.serverName || `${uname}'s ${place?.shortTitle || placeTitle}`,
+          hostName: prof.username,
+          roomCode: this.roomCode,
+          maxPlayers: this.req.maxPlayers || 8,
+          players: this.engine.getRosterPlayers(),
+          state: 'In Game',
+          isPrivate: !!this.req.isPrivate,
+        });
+      } else if (this.req.mode === 'join-tab' && this.req.targetServer) {
+        this.serverId = this.req.targetServer.serverId;
+        this.roomCode = this.req.targetServer.roomCode;
+        this.engine.net.joinBroadcastRoom(this.serverId, uname, 0, uav);
+      } else if (this.req.mode === 'join-lan' && this.req.targetServer) {
+        this.showLoadingOverlay('Connecting', 'Connecting to server...');
+        this.serverId = this.req.targetServer.serverId;
+        this.roomCode = this.req.targetServer.roomCode;
+        await this.engine.net.joinLanDirectoryServer(
+          this.serverId,
+          this.discovery.getLanUrl(),
+          uname,
+          uav
+        );
+        if (this.disposed) return;
       }
-      this.discovery.startHostingBeacon({
-        serverId: this.serverId,
-        placeId: this.currentPlaceId,
-        serverName: this.req.serverName || `${uname}'s ${place?.shortTitle || placeTitle}`,
-        hostName: prof.username,
-        roomCode: this.roomCode,
-        maxPlayers: this.req.maxPlayers || 8,
-        players: this.engine.getRosterPlayers(),
-        state: 'In Game',
-        isPrivate: !!this.req.isPrivate,
-      });
-    } else if (this.req.mode === 'join-tab' && this.req.targetServer) {
-      this.serverId = this.req.targetServer.serverId;
-      this.roomCode = this.req.targetServer.roomCode;
-      this.engine.net.joinBroadcastRoom(this.serverId, uname, 0, uav);
-    } else if (this.req.mode === 'join-lan' && this.req.targetServer) {
-      this.serverId = this.req.targetServer.serverId;
-      this.roomCode = this.req.targetServer.roomCode;
-      await this.engine.net.joinLanDirectoryServer(
-        this.serverId,
-        this.discovery.getLanUrl(),
-        uname,
-        uav
-      );
-      if (this.disposed) return;
-    }
 
-    if (this.disposed) return;
-    this.engine.startGame();
-    this.perfTickTimer = window.setInterval(() => this.updatePerfHud(), 500);
-    this.updatePerfHud();
+      window.clearInterval(this.perfTickTimer);
+      if (this.disposed) return;
+      this.engine.startGame();
+      this.perfTickTimer = window.setInterval(() => this.updatePerfHud(), 500);
+      this.hideLoadingOverlay();
+      this.updatePerfHud();
+      this.showDesktopCameraHint();
+    } catch (err) {
+      if (this.disposed) return;
+      this.showLoadingError((err as Error)?.message || 'Could not connect to the game server.');
+    }
   }
 
   private syncHostBeacon(): void {
@@ -509,29 +570,29 @@ export class InPageGameClient implements HudBridge {
         </div>
 
         <!-- Classic In-Game Top Bar -->
-        <div class="fixed top-0 left-0 right-0 h-10 hud-topbar px-2.5 flex items-center justify-between gap-3 z-20">
-          <div class="flex items-center gap-2.5 min-w-0">
+        <div class="fixed top-0 left-0 right-0 h-10 hud-topbar px-2 sm:px-2.5 flex items-center justify-between gap-2 sm:gap-3 z-20">
+          <div class="flex items-center gap-1.5 sm:gap-2.5 min-w-0 flex-1 overflow-hidden">
             <button id="gc-btn-menu" type="button" tabindex="-1"
-              class="rbx-btn-blue text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer flex items-center gap-1.5 whitespace-nowrap">
+              class="rbx-btn-blue text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0">
               ${uiIcon('menu')}<span class="hidden sm:inline">Menu [Esc]</span><span class="sm:hidden">Menu</span>
             </button>
-            <span class="hidden sm:inline-block font-black tracking-wide text-xs bg-[#cc2419] text-white px-1.5 py-0.5 hud-tag whitespace-nowrap">ROADBLOCKS</span>
-            <span class="hidden sm:inline-block text-white/50">|</span>
-            <span id="gc-mode" class="text-xs sm:text-sm font-bold text-white truncate">${escapeHtml(displayTitle)}</span>
-            <span class="hidden sm:inline-block text-white/50">·</span>
-            <span id="gc-timer" class="text-xs sm:text-sm font-mono font-bold text-[#ffdf33] tabular-nums whitespace-nowrap">0:00</span>
-            <span id="gc-disaster-phase" class="hidden text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 hud-tag whitespace-nowrap"></span>
-            <span id="gc-disaster" class="hidden text-xs font-bold text-white bg-[#b45309] hud-tag px-1.5 py-0.5 whitespace-nowrap"></span>
-            <span id="gc-disaster-event" class="hidden text-[11px] font-extrabold text-white bg-rb-warning hud-tag px-1.5 py-0.5 whitespace-nowrap">${uiIcon('star', 'w-3.5 h-3.5 mr-1')}<span></span></span>
-            <span id="gc-script-hud" class="hidden text-xs font-bold text-white bg-[#0c315e] hud-tag px-2 py-0.5 whitespace-nowrap"></span>
+            <span class="hidden sm:inline-block font-black tracking-wide text-xs bg-[#cc2419] text-white px-1.5 py-0.5 hud-tag whitespace-nowrap shrink-0">ROADBLOCKS</span>
+            <span class="hidden sm:inline-block text-white/50 shrink-0">|</span>
+            <span id="gc-mode" class="text-xs sm:text-sm font-bold text-white truncate min-w-0">${escapeHtml(displayTitle)}</span>
+            <span class="hidden sm:inline-block text-white/50 shrink-0">·</span>
+            <span id="gc-timer" class="text-xs sm:text-sm font-mono font-bold text-[#ffdf33] tabular-nums whitespace-nowrap shrink-0">0:00</span>
+            <span id="gc-disaster-phase" class="hidden text-[11px] font-extrabold uppercase tracking-wide px-1.5 py-0.5 hud-tag whitespace-nowrap shrink-0"></span>
+            <span id="gc-disaster" class="hidden text-xs font-bold text-white bg-[#b45309] hud-tag px-1.5 py-0.5 truncate max-w-[110px] sm:max-w-[180px] min-w-0"></span>
+            <span id="gc-disaster-event" class="hidden text-[11px] font-extrabold text-white bg-rb-warning hud-tag px-1.5 py-0.5 truncate max-w-[110px] sm:max-w-[180px] min-w-0">${uiIcon('star', 'w-3.5 h-3.5 mr-1')}<span></span></span>
+            <span id="gc-script-hud" class="hidden text-xs font-bold text-white bg-[#0c315e] hud-tag px-2 py-0.5 truncate max-w-[110px] sm:max-w-[180px] min-w-0"></span>
           </div>
 
           <div class="flex items-center gap-1.5 shrink-0">
-            <span id="gc-perf" class="hidden text-[11px] font-mono bg-[#0c315e] hud-tag px-2 py-0.5 text-[#bbf7d0]"></span>
-            <button id="gc-lb-toggle" type="button" tabindex="-1" class="sm:hidden classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer" aria-label="Toggle Players">Players</button>
-            <button id="gc-shiftlock" type="button" tabindex="-1" class="hidden sm:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Shift-Lock</button>
-            <button id="gc-audio" type="button" tabindex="-1" class="hidden sm:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">SFX On</button>
-            ${this.req.isStudioTest ? `<button id="gc-stop-test" type="button" tabindex="-1" class="rbx-btn-red text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer whitespace-nowrap">Stop Testing</button><button id="gc-ds-toggle" type="button" tabindex="-1" class="hidden md:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">DataStore</button><button id="gc-clear-test-data" type="button" tabindex="-1" class="hidden md:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">Clear Test Data</button>` : ""}<button id="gc-reset" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Reset [Shift+R]</button>
+            <span id="gc-perf" class="hidden text-[11px] font-mono bg-[#0c315e] hud-tag px-2 py-0.5 text-[#bbf7d0] whitespace-nowrap"></span>
+            <button id="gc-lb-toggle" type="button" tabindex="-1" class="sm:hidden classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap" aria-label="Toggle Players">Players</button>
+            <button id="gc-shiftlock" type="button" tabindex="-1" class="hidden sm:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">Shift-Lock</button>
+            <button id="gc-audio" type="button" tabindex="-1" class="hidden sm:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">SFX On</button>
+            ${this.req.isStudioTest ? `<button id="gc-stop-test" type="button" tabindex="-1" class="rbx-btn-red text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer whitespace-nowrap">Stop Testing</button><button id="gc-ds-toggle" type="button" tabindex="-1" class="hidden md:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">DataStore</button><button id="gc-clear-test-data" type="button" tabindex="-1" class="hidden md:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">Clear Test Data</button>` : ""}<button id="gc-reset" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">Reset<span class="hidden sm:inline"> [Shift+R]</span></button>
           </div>
         </div>
 
@@ -546,10 +607,13 @@ export class InPageGameClient implements HudBridge {
 
         <!-- Spectator in Lobby Pill -->
         <div id="gc-spectator-pill" class="fixed bottom-24 left-1/2 -translate-x-1/2 max-w-[calc(100vw-24px)] hud-card px-3 py-1 text-xs font-extrabold hidden pointer-events-auto z-20 flex items-center gap-2">
-          <button id="gc-spec-prev" type="button" tabindex="-1" aria-label="Previous spectator target" class="hidden px-1.5 py-0.5 rounded bg-black/25 hover:bg-black/45 text-white cursor-pointer">&larr;</button>
+          <button id="gc-spec-prev" type="button" tabindex="-1" aria-label="Previous spectator target" class="hidden px-2 py-0.5 rounded bg-[#0c315e] hover:bg-[#134a8a] border border-[#09264a] text-white cursor-pointer">&larr;</button>
           <span id="gc-spec-text" class="truncate"></span>
-          <button id="gc-spec-next" type="button" tabindex="-1" aria-label="Next spectator target" class="hidden px-1.5 py-0.5 rounded bg-black/25 hover:bg-black/45 text-white cursor-pointer">&rarr;</button>
+          <button id="gc-spec-next" type="button" tabindex="-1" aria-label="Next spectator target" class="hidden px-2 py-0.5 rounded bg-[#0c315e] hover:bg-[#134a8a] border border-[#09264a] text-white cursor-pointer">&rarr;</button>
         </div>
+
+        <!-- Brief Desktop Camera Hint -->
+        <div id="gc-cam-hint" class="fixed bottom-24 left-1/2 -translate-x-1/2 max-w-[calc(100vw-24px)] hud-panel px-3 py-1 text-[11px] font-bold text-white/95 hidden pointer-events-none z-20 whitespace-nowrap">Hold RMB to orbit camera · Scroll to zoom · Shift for Shift-Lock</div>
 
         <!-- Top-Left Classic Chat Box -->
         <div id="gc-chat-wrap" class="fixed top-12 left-3 w-[min(210px,54vw)] sm:w-80 z-20">
@@ -579,7 +643,7 @@ export class InPageGameClient implements HudBridge {
         </div>
 
         <!-- Bottom-Left Classic Health Bar -->
-        <div class="fixed top-12 right-3 w-32 sm:top-auto sm:right-auto sm:bottom-4 sm:left-3 sm:w-52 hud-panel px-2.5 py-1.5 pointer-events-none z-20">
+        <div id="gc-health-panel" class="fixed top-12 right-3 w-32 sm:top-auto sm:right-auto sm:bottom-4 sm:left-3 sm:w-52 hud-panel px-2.5 py-1.5 pointer-events-none z-20">
           <div class="flex items-center justify-between text-[11px] font-bold text-white hud-text-shadow mb-1">
             <span>Health</span>
             <span id="gc-hp-text" class="font-mono tabular-nums">100</span>
@@ -592,7 +656,7 @@ export class InPageGameClient implements HudBridge {
         </div>
 
         ${this.req.isStudioTest ? `
-        <div id="gc-ds-panel" class="fixed top-12 right-3 sm:right-60 w-72 max-w-[calc(100vw-24px)] max-h-72 overflow-y-auto hud-panel px-2.5 py-2 text-[11px] text-white z-25 hidden">
+        <div id="gc-ds-panel" class="fixed top-12 right-3 sm:right-60 w-72 max-w-[calc(100vw-24px)] max-h-72 overflow-y-auto hud-panel px-2.5 py-2 text-[11px] text-white z-[25] hidden">
           <div class="flex items-center justify-between gap-2 pb-1 mb-1.5 border-b border-white/20">
             <span class="font-extrabold text-[#ffdf33]">Playtest DataStore</span>
             <label class="flex items-center gap-1 text-[11px] font-bold cursor-pointer">
@@ -622,12 +686,12 @@ export class InPageGameClient implements HudBridge {
             <div id="gc-joy-knob" class="w-12 h-12 rounded-full bg-white/75 border-2 border-white shadow-lg transition-transform duration-75"></div>
           </div>
           <!-- Bottom-Right Tactile Action Buttons -->
-          <div class="pointer-events-auto fixed bottom-20 right-5 flex flex-col items-end gap-2.5 touch-none select-none">
+          <div id="gc-touch-actions" class="pointer-events-auto fixed bottom-20 right-5 flex flex-col items-end gap-2.5 touch-none select-none">
             <div class="flex items-center gap-1.5">
-              <button id="gc-touch-zoom-out" type="button" aria-label="Zoom out" class="w-8 h-8 rounded-full bg-black/50 border-2 border-white/50 text-white text-sm font-black shadow-lg active:translate-y-px">&minus;</button>
-              <button id="gc-touch-zoom-in" type="button" aria-label="Zoom in" class="w-8 h-8 rounded-full bg-black/50 border-2 border-white/50 text-white text-sm font-black shadow-lg active:translate-y-px">+</button>
-              <button id="gc-touch-shiftlock" type="button" class="px-2.5 py-1.5 rounded-full bg-black/50 border-2 border-white/50 text-white text-[11px] font-black shadow-lg active:translate-y-px">SHIFT</button>
-              <button id="gc-touch-aim" type="button" class="px-2.5 py-1.5 rounded-full bg-black/50 border-2 border-white/50 text-white text-[11px] font-black shadow-lg active:translate-y-px">AIM</button>
+              <button id="gc-touch-zoom-out" type="button" aria-label="Zoom out" class="min-w-11 min-h-11 w-11 h-11 rounded-full bg-black/50 border-2 border-white/50 text-white text-sm font-black shadow-lg active:translate-y-px flex items-center justify-center">&minus;</button>
+              <button id="gc-touch-zoom-in" type="button" aria-label="Zoom in" class="min-w-11 min-h-11 w-11 h-11 rounded-full bg-black/50 border-2 border-white/50 text-white text-sm font-black shadow-lg active:translate-y-px flex items-center justify-center">+</button>
+              <button id="gc-touch-shiftlock" type="button" class="min-w-11 min-h-11 px-3 rounded-full bg-black/50 border-2 border-white/50 text-white text-[11px] font-black shadow-lg active:translate-y-px flex items-center justify-center">SHIFT</button>
+              <button id="gc-touch-aim" type="button" class="min-w-11 min-h-11 px-3 rounded-full bg-black/50 border-2 border-white/50 text-white text-[11px] font-black shadow-lg active:translate-y-px flex items-center justify-center">AIM</button>
             </div>
             <button id="gc-t-interact" type="button" class="hidden px-3.5 py-2 rounded-full bg-[#ffd426] border-2 border-[#7a4b00] text-[#3d2600] text-xs font-black shadow-lg active:translate-y-px">E · INTERACT</button>
             <div class="flex items-center gap-2.5">
@@ -674,6 +738,24 @@ export class InPageGameClient implements HudBridge {
             </div>
           </div>
         </div>
+
+        <!-- LOADING / CONNECTION STATUS OVERLAY -->
+        <div id="gc-loading-overlay" role="status" aria-live="polite" class="fixed inset-0 z-[45] bg-[#132238]/90 flex items-center justify-center p-4 hidden">
+          <div class="w-full max-w-sm rbx-panel text-rb-text shadow-2xl overflow-hidden">
+            <div class="rbx-modal-header text-white px-4 py-2 font-bold text-sm flex items-center justify-between gap-2">
+              <span id="gc-loading-heading">Loading Place</span>
+              <span class="text-xs text-blue-200 truncate max-w-[160px]">${escapeHtml(displayTitle)}</span>
+            </div>
+            <div class="p-5 text-center space-y-3">
+              <p id="gc-loading-status" class="text-sm font-bold text-rb-text">Loading world...</p>
+              <p id="gc-loading-error" class="hidden text-xs font-bold text-[#991b1b] bg-[#fef2f2] border border-[#fecaca] rounded px-3 py-2"></p>
+              <div id="gc-loading-actions" class="hidden flex justify-center gap-2.5 pt-1">
+                <button id="gc-loading-retry" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs font-extrabold cursor-pointer">Retry</button>
+                <button id="gc-loading-leave" type="button" class="rbx-btn-red px-4 py-1.5 rounded text-xs font-extrabold cursor-pointer">Return to Portal</button>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     `;
 
@@ -691,6 +773,7 @@ export class InPageGameClient implements HudBridge {
       ? savedTouch
       : (typeof window !== 'undefined' && ('ontouchstart' in window || navigator.maxTouchPoints > 0));
     this.touchHudEl.classList.toggle('hidden', !this.touchEnabled);
+    this.container.classList.toggle('is-touch-hud', this.touchEnabled);
     this.crosshairEl = this.container.querySelector('#blox-crosshair') as HTMLElement;
     this.announceEl = this.container.querySelector('#gc-announce') as HTMLElement;
     this.modeTitleEl = this.container.querySelector('#gc-mode') as HTMLElement;
@@ -712,6 +795,13 @@ export class InPageGameClient implements HudBridge {
     this.chatListEl = this.container.querySelector('#gc-chat-list') as HTMLElement;
     this.chatForm = this.container.querySelector('#gc-chat-form') as HTMLFormElement;
     this.chatInput = this.container.querySelector('#gc-chat-input') as HTMLInputElement;
+    this.chatToggleBtn = this.container.querySelector('#gc-chat-toggle') as HTMLButtonElement | null;
+    this.chatBodyEl = this.container.querySelector('#gc-chat-body') as HTMLElement | null;
+    const isCompactViewport = typeof window !== 'undefined' && (window.innerHeight <= 500 || window.innerWidth <= 400);
+    if (this.touchEnabled && isCompactViewport) {
+      this.setChatCollapsed(true);
+      this.lbVisible = false;
+    }
     this.lbWrap = this.container.querySelector('#gc-leaderboard') as HTMLElement;
     this.syncLeaderboardVisibility();
     this.lbBody = this.container.querySelector('#gc-lb-body') as HTMLElement;
@@ -724,6 +814,12 @@ export class InPageGameClient implements HudBridge {
     this.menuBodyEl = this.container.querySelector('#gc-menu-body') as HTMLElement;
     this.teleportOverlay = this.container.querySelector('#gc-teleport-overlay') as HTMLElement;
     this.teleportTitleEl = this.container.querySelector('#gc-tp-title') as HTMLElement;
+    this.loadingOverlayEl = this.container.querySelector('#gc-loading-overlay') as HTMLElement;
+    this.loadingHeadingEl = this.container.querySelector('#gc-loading-heading') as HTMLElement;
+    this.loadingStatusEl = this.container.querySelector('#gc-loading-status') as HTMLElement;
+    this.loadingErrorEl = this.container.querySelector('#gc-loading-error') as HTMLElement;
+    this.loadingActionsEl = this.container.querySelector('#gc-loading-actions') as HTMLElement;
+    this.camHintEl = this.container.querySelector('#gc-cam-hint') as HTMLElement;
 
     // Pooled 3D floating nametags & speech bubbles
     const labelsHost = this.container.querySelector('#blox-labels') as HTMLElement;
@@ -750,6 +846,15 @@ export class InPageGameClient implements HudBridge {
       sign.textContent = portalTitles[i];
       labelsHost.appendChild(sign);
       this.portalNodes.push(sign);
+    }
+  }
+
+  private setChatCollapsed(collapsed: boolean): void {
+    this.chatCollapsed = collapsed;
+    this.chatBodyEl?.classList.toggle('hidden', collapsed);
+    if (this.chatToggleBtn) {
+      this.chatToggleBtn.textContent = collapsed ? 'Show' : 'Hide';
+      this.chatToggleBtn.setAttribute('aria-expanded', String(!collapsed));
     }
   }
 
@@ -844,6 +949,25 @@ export class InPageGameClient implements HudBridge {
       this.hideTeleportPrompt();
       this.engine.setPhase('playing');
     });
+    this.menuOverlay.addEventListener('click', (e) => {
+      if (e.target === this.menuOverlay) this.engine.setPhase('playing');
+    });
+    this.teleportOverlay.addEventListener('click', (e) => {
+      if (e.target === this.teleportOverlay) {
+        this.hideTeleportPrompt();
+        this.engine.setPhase('playing');
+      }
+    });
+    this.container.querySelector('#gc-loading-retry')?.addEventListener('click', () => {
+      void this.start();
+    });
+    this.container.querySelector('#gc-loading-leave')?.addEventListener('click', () => {
+      this.leaveGame();
+    });
+    this.canvas.addEventListener('pointerdown', () => {
+      this.camHintEl?.classList.add('hidden');
+      window.clearTimeout(this.camHintTimer);
+    });
 
     // Clickable ProximityPrompt [E] badge (latched 1-tick trigger, never drops on slow frames)
     this.promptBadgeEl.addEventListener('click', () => {
@@ -901,13 +1025,8 @@ export class InPageGameClient implements HudBridge {
     joyZone.addEventListener('touchcancel', endJoy);
 
     // Desktop & mobile chat collapse toggle
-    const chatToggleBtn = this.container.querySelector('#gc-chat-toggle') as HTMLButtonElement | null;
-    const chatBodyEl = this.container.querySelector('#gc-chat-body') as HTMLElement | null;
-    chatToggleBtn?.addEventListener('click', () => {
-      this.chatCollapsed = !this.chatCollapsed;
-      chatBodyEl?.classList.toggle('hidden', this.chatCollapsed);
-      chatToggleBtn.textContent = this.chatCollapsed ? 'Show' : 'Hide';
-      chatToggleBtn.setAttribute('aria-expanded', String(!this.chatCollapsed));
+    this.chatToggleBtn?.addEventListener('click', () => {
+      this.setChatCollapsed(!this.chatCollapsed);
     });
 
     // Spectator prev/next target buttons
@@ -1042,22 +1161,36 @@ export class InPageGameClient implements HudBridge {
     this.canvas.dispatchEvent(new WheelEvent('wheel', { deltaY, bubbles: true, cancelable: true }));
   }
 
+  private hasShadowQualityHook(): boolean {
+    const hooks = this.engine as unknown as Bloco1EngineHooks;
+    return typeof hooks.setShadowQuality === 'function' || 'shadowQuality' in hooks;
+  }
+
+  private hasSpectatorCycleHook(): boolean {
+    const hooks = this.engine as unknown as Bloco1EngineHooks;
+    return typeof hooks.cycleSpectatorTarget === 'function';
+  }
+
+  private hasKickPlayerHook(): boolean {
+    const engHooks = this.engine as unknown as Bloco1EngineHooks;
+    const netHooks = this.engine.net as unknown as { kickPlayer?: (slot: number, name: string) => void };
+    return typeof engHooks.kickPlayer === 'function' || typeof netHooks.kickPlayer === 'function';
+  }
+
+  private getPingText(): string {
+    if (this.req.mode === 'solo') return '';
+    const ping = this.engine.net.pingMs;
+    if (typeof ping === 'number' && Number.isFinite(ping) && ping > 0) {
+      return `${Math.round(ping)} ms`;
+    }
+    return '';
+  }
+
   private cycleSpectator(dir: -1 | 1): void {
     const hooks = this.engine as unknown as Bloco1EngineHooks;
     if (typeof hooks.cycleSpectatorTarget === 'function') {
       hooks.cycleSpectatorTarget(dir);
-      return;
     }
-    const world = this.engine.world;
-    const localSlot = this.lastLocalSlot;
-    const alive: number[] = [];
-    for (let i = 0; i < MAX_PLAYERS; i++) {
-      if (i !== localSlot && world.pConnected[i] && world.pAlive[i]) alive.push(i);
-    }
-    if (alive.length === 0) return;
-    const curIdx = alive.indexOf(this.localSpectatorSlot);
-    const nextIdx = curIdx < 0 ? 0 : (curIdx + dir + alive.length) % alive.length;
-    this.localSpectatorSlot = alive[nextIdx];
   }
 
   private persistShiftLock(next: boolean): void {
@@ -1097,22 +1230,34 @@ export class InPageGameClient implements HudBridge {
     const place = PLACE_BY_ID[targetPlaceId as PlaceId];
     const comm = !place ? platformApi.communityPlaces.find((p) => p.id === targetPlaceId) : null;
     this.teleportTitleEl.textContent = `Teleport to ${place?.title || comm?.title || targetPlaceId}?`;
+    this.releaseMenuFocusTrap?.();
+    this.releaseMenuFocusTrap = null;
     this.teleportOverlay.classList.remove('hidden');
     this.engine.setPhase('paused');
     this.menuOverlay.classList.add('hidden');
+    this.releaseTeleportFocusTrap?.();
+    this.releaseTeleportFocusTrap = trapModalFocus(this.teleportOverlay, {
+      onEscape: () => {
+        this.hideTeleportPrompt();
+        this.engine.setPhase('playing');
+      },
+      restoreFocusTo: this.canvas,
+    });
   }
 
   private hideTeleportPrompt(): void {
     this.pendingTeleportPlace = null;
     this.teleportOverlay.classList.add('hidden');
+    this.releaseTeleportFocusTrap?.();
+    this.releaseTeleportFocusTrap = null;
   }
 
   private showNetBanner(kind: 'disconnected' | 'error' | 'kicked', message: string): void {
     if (this.disposed || !this.netBannerEl) return;
     const isErr = kind === 'error' || kind === 'kicked';
-    this.netBannerEl.style.borderColor = isErr ? '#dc2626' : '#d97706';
+    this.netBannerEl.style.borderColor = isErr ? '#b91c1c' : '#b45309';
     this.netBannerEl.innerHTML = `
-      <span class="font-extrabold ${isErr ? 'text-[#fecaca]' : 'text-[#fde68a]'}">${escapeHtml(message)}</span>
+      <span class="font-extrabold ${isErr ? 'text-[#991b1b]' : 'text-[#92400e]'}">${escapeHtml(message)}</span>
       <span class="flex items-center gap-1.5">
         ${kind === 'error' ? '<button id="gc-net-retry" type="button" tabindex="-1" class="rbx-btn-blue text-white text-[11px] font-extrabold px-2.5 py-1 rounded cursor-pointer">Reconnect</button>' : ''}
         <button id="gc-net-leave" type="button" tabindex="-1" class="rbx-btn-red text-white text-[11px] font-extrabold px-2.5 py-1 rounded cursor-pointer">Return to Portal</button>
@@ -1122,6 +1267,21 @@ export class InPageGameClient implements HudBridge {
     this.netBannerEl.querySelector('#gc-net-leave')?.addEventListener('click', () => this.leaveGame());
     this.netBannerEl.querySelector('#gc-net-retry')?.addEventListener('click', () => {
       this.hideNetBanner();
+      const targetWsServerId = this.req.wsServerId || ((this.req.mode === 'ws-host' || this.req.mode === 'ws-join') ? this.serverId : undefined);
+      const platformBridge = (window as unknown as {
+        __ROADBLOCKS_PLATFORM__?: { launchGame?: (req: LaunchRequest) => void };
+      }).__ROADBLOCKS_PLATFORM__;
+      if (targetWsServerId && typeof platformBridge?.launchGame === 'function') {
+        const reconnectReq: LaunchRequest = {
+          ...this.req,
+          mode: 'ws-join',
+          wsServerId: targetWsServerId,
+        };
+        this.finalizeSession();
+        this.dispose();
+        platformBridge.launchGame(reconnectReq);
+        return;
+      }
       this.leaveAndSwitch(this.currentPlaceId);
     });
   }
@@ -1150,9 +1310,9 @@ export class InPageGameClient implements HudBridge {
         : Boolean(platformApi.currentUser?.favorites.includes(this.currentPlaceId));
       this.menuBodyEl.innerHTML = `
         <div class="flex flex-col gap-2.5">
-          <div class="rbx-subpanel px-3 py-2 flex items-center justify-between text-xs">
-            <span class="text-rb-text-2">Server Status: <strong class="text-rb-text">${escapeHtml(status)}</strong></span>
-            ${this.roomCode ? `<span class="font-mono text-rb-warning font-bold">Room: ${escapeHtml(this.roomCode)}</span>` : ''}
+          <div class="rbx-subpanel px-3 py-2 flex items-center justify-between gap-2 text-xs">
+            <span class="text-rb-text-2">Server Status: <strong class="text-rb-text">${escapeHtml(status)}</strong>${this.getPingText() ? ` · <span class="font-mono tabular-nums font-bold text-rb-blue">${escapeHtml(this.getPingText())}</span>` : ''}</span>
+            ${this.req.mode !== 'solo' && this.roomCode ? `<span class="font-mono text-rb-warning font-bold shrink-0">Room: ${escapeHtml(this.roomCode)}</span>` : ''}
           </div>
           <button id="m-resume" type="button" class="rbx-btn-play font-extrabold py-2.5 rounded cursor-pointer text-sm">Resume Game</button>
           <div class="grid grid-cols-2 gap-2">
@@ -1168,10 +1328,15 @@ export class InPageGameClient implements HudBridge {
             <div class="grid grid-cols-2 gap-x-3 gap-y-1 text-rb-text-2">
               <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">WASD</kbd> Move</div>
               <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">Space</kbd> Jump</div>
+              <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">RMB drag</kbd> Camera Orbit</div>
+              <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">LMB</kbd> Use Tool</div>
+              <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">RMB / R</kbd> Lunge</div>
               <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">Shift</kbd> Shift-Lock</div>
               <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">1–6</kbd> Tools</div>
               <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">E</kbd> Interact</div>
               <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">V</kbd> Aim</div>
+              <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">Tab</kbd> Leaderboard</div>
+              <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">/</kbd> Chat</div>
               <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">M</kbd> Mute</div>
               <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">Esc</kbd> Menu</div>
             </div>
@@ -1247,16 +1412,18 @@ export class InPageGameClient implements HudBridge {
               <div class="flex items-center gap-1 shrink-0">
                 <button data-pl-mute="${escapeHtml(p.name)}" type="button" class="rbx-btn-grey text-[11px] font-bold px-2 py-0.5 rounded cursor-pointer">${muted ? 'Unmute' : 'Mute Chat'}</button>
                 <button data-pl-profile="${escapeHtml(p.name)}" type="button" class="rbx-btn-blue text-[11px] font-bold px-2 py-0.5 rounded cursor-pointer">Profile</button>
-                ${isHost && worldSlot >= 0 ? `<button data-pl-kick="${worldSlot}" data-pl-name="${escapeHtml(p.name)}" type="button" class="rbx-btn-red text-[11px] font-bold px-2 py-0.5 rounded cursor-pointer">Kick</button>` : ''}
+                ${isHost && worldSlot >= 0 && this.hasKickPlayerHook() ? `<button data-pl-kick="${worldSlot}" data-pl-name="${escapeHtml(p.name)}" type="button" class="rbx-btn-red text-[11px] font-bold px-2 py-0.5 rounded cursor-pointer">Kick</button>` : ''}
               </div>
             ` : ''}
           </div>
         `;
       }).join('');
+      const showRoomInvite = this.req.mode !== 'solo' && Boolean(this.roomCode);
+      const copyBtnLabel = `Copy Room Link (${this.roomCode})`;
       this.menuBodyEl.innerHTML = `
         <div class="space-y-2 max-h-[min(60vh,420px)] overflow-y-auto mb-3">${rows}</div>
         <div class="flex flex-wrap gap-2 pt-2 border-t border-rb-border-soft">
-          <button id="m-copy-code" type="button" class="rbx-btn-blue text-xs font-bold px-3 py-1.5 rounded cursor-pointer">Copy Room Code (${escapeHtml(this.roomCode || 'SOLO')})</button>
+          ${showRoomInvite ? `<button id="m-copy-code" type="button" class="rbx-btn-blue text-xs font-bold px-3 py-1.5 rounded cursor-pointer">${escapeHtml(copyBtnLabel)}</button>` : ''}
           <button id="m-mute-sfx" type="button" class="rbx-btn-grey text-xs font-bold px-3 py-1.5 rounded cursor-pointer">${this.engine.sound.isMuted() ? 'Unmute Audio' : 'Mute Audio'}</button>
           <button id="m-reset2" type="button" class="rbx-btn-grey text-xs font-bold px-3 py-1.5 rounded cursor-pointer">Reset Character</button>
         </div>
@@ -1297,8 +1464,29 @@ export class InPageGameClient implements HudBridge {
         });
       });
       this.menuBodyEl.querySelector('#m-copy-code')?.addEventListener('click', (e) => {
-        navigator.clipboard?.writeText(this.roomCode || 'SOLO').catch(() => {});
-        (e.currentTarget as HTMLButtonElement).textContent = 'Copied!';
+        const btn = e.currentTarget as HTMLButtonElement;
+        const roomRef = this.serverId || this.roomCode;
+        const baseHref = typeof window !== 'undefined' && window.location.origin && window.location.origin !== 'null'
+          ? `${window.location.origin}${window.location.pathname}`
+          : '';
+        const shareText = baseHref
+          ? `${baseHref}?room=${encodeURIComponent(roomRef)}#/game/${encodeURIComponent(this.currentPlaceId)}`
+          : roomRef;
+        const setTempLabel = (lbl: string) => {
+          btn.textContent = lbl;
+          window.clearTimeout(this.copyCodeTimer);
+          this.copyCodeTimer = window.setTimeout(() => {
+            if (btn.isConnected) btn.textContent = copyBtnLabel;
+          }, 2000);
+        };
+        if (!navigator.clipboard?.writeText) {
+          setTempLabel('Copy Failed');
+          return;
+        }
+        navigator.clipboard.writeText(shareText).then(
+          () => setTempLabel('Copied!'),
+          () => setTempLabel('Copy Failed')
+        );
       });
       this.menuBodyEl.querySelector('#m-mute-sfx')?.addEventListener('click', () => {
         const nextMuted = !this.engine.sound.isMuted();
@@ -1323,7 +1511,7 @@ export class InPageGameClient implements HudBridge {
       this.menuBodyEl.innerHTML = `
         <div class="space-y-3 text-xs max-h-[min(65vh,460px)] overflow-y-auto pr-1">
           <div class="flex items-center justify-between">
-            <label class="font-bold text-rb-text">Graphics Resolution Scale</label>
+            <label for="set-quality" class="font-bold text-rb-text">Graphics Resolution Scale</label>
             <select id="set-quality" class="rb-input font-bold">
               <option value="0.75" ${s.qualityScale === 0.75 ? 'selected' : ''}>0.75x (Performance)</option>
               <option value="1" ${s.qualityScale === 1 ? 'selected' : ''}>1.0x (Native)</option>
@@ -1331,24 +1519,25 @@ export class InPageGameClient implements HudBridge {
               <option value="2" ${s.qualityScale === 2 ? 'selected' : ''}>2.0x (Ultra)</option>
             </select>
           </div>
+          ${this.hasShadowQualityHook() ? `
           <div class="flex items-center justify-between">
-            <label class="font-bold text-rb-text">Shadows / Renderer Quality</label>
+            <label for="set-shadows" class="font-bold text-rb-text">Shadows / Renderer Quality</label>
             <select id="set-shadows" class="rb-input font-bold">
               <option value="off" ${p.shadowQuality === 'off' ? 'selected' : ''}>Off</option>
               <option value="low" ${p.shadowQuality === 'low' ? 'selected' : ''}>Low</option>
               <option value="medium" ${p.shadowQuality === 'medium' ? 'selected' : ''}>Medium</option>
               <option value="high" ${p.shadowQuality === 'high' ? 'selected' : ''}>High</option>
             </select>
-          </div>
+          </div>` : ''}
           <div class="flex items-center justify-between">
-            <label class="font-bold text-rb-text">Field of View (FOV)</label>
+            <label for="set-fov" class="font-bold text-rb-text">Field of View (FOV)</label>
             <div class="flex items-center gap-2">
               <input id="set-fov" type="range" min="55" max="100" step="1" value="${p.fov}" class="w-36 accent-[#5bb6ff]" />
               <span id="set-fov-val" class="font-bold tabular-nums w-10 text-right">${p.fov}&deg;</span>
             </div>
           </div>
           <div class="flex items-center justify-between">
-            <label id="set-vol-label" class="font-bold text-rb-text">Master Volume${this.engine.sound.isMuted() ? ' (Muted)' : ''}</label>
+            <label id="set-vol-label" for="set-vol" class="font-bold text-rb-text">Master Volume${this.engine.sound.isMuted() ? ' (Muted)' : ''}</label>
             <input id="set-vol" type="range" min="0" max="1" step="0.05" value="${this.engine.sound.isMuted() ? 0 : s.volume}" class="w-36 accent-[#5bb6ff]" />
           </div>
           <div class="rbx-subpanel p-2.5 space-y-1.5">
@@ -1357,15 +1546,15 @@ export class InPageGameClient implements HudBridge {
               const cur = Math.round((this.engine.sound.getBusVolume(bus) ?? p.busVolumes[bus]) * 100);
               return `
                 <div class="flex items-center justify-between gap-2">
-                  <label class="font-bold text-rb-text-2 w-16">${lbl}</label>
-                  <input data-bus-vol="${bus}" type="range" min="0" max="1" step="0.05" value="${(cur / 100).toFixed(2)}" class="flex-1 accent-[#5bb6ff]" />
+                  <label for="set-bus-${bus}" class="font-bold text-rb-text-2 w-16">${lbl}</label>
+                  <input id="set-bus-${bus}" data-bus-vol="${bus}" type="range" min="0" max="1" step="0.05" value="${(cur / 100).toFixed(2)}" class="flex-1 accent-[#5bb6ff]" />
                   <span data-bus-val="${bus}" class="font-mono font-bold tabular-nums w-10 text-right">${cur}%</span>
                 </div>
               `;
             }).join('')}
           </div>
           <div class="flex items-center justify-between">
-            <label class="font-bold text-rb-text">Mouse Sensitivity</label>
+            <label for="set-sens" class="font-bold text-rb-text">Mouse Sensitivity</label>
             <div class="flex items-center gap-2">
               <input id="set-sens" type="range" min="0.25" max="3" step="0.05" value="${s.mouseSensitivity ?? 1}" class="w-36 accent-[#5bb6ff]" />
               <span id="set-sens-val" class="font-bold tabular-nums w-10 text-right">${(s.mouseSensitivity ?? 1).toFixed(2)}x</span>
@@ -1456,6 +1645,7 @@ export class InPageGameClient implements HudBridge {
         this.touchEnabled = (e.target as HTMLInputElement).checked;
         store.updateSettings({ touchControls: this.touchEnabled });
         this.touchHudEl.classList.toggle('hidden', !this.touchEnabled);
+        this.container.classList.toggle('is-touch-hud', this.touchEnabled);
       });
     }
   }
@@ -1466,7 +1656,8 @@ export class InPageGameClient implements HudBridge {
     if (!show) return;
     const p = this.engine.getPerfReport();
     const fps = p.avgFrameMs > 0 ? Math.round(1000 / p.avgFrameMs) : 60;
-    this.perfHudEl.textContent = `${p.backend} · ${fps} FPS · GPU ${p.avgGpuMs.toFixed(1)}ms`;
+    const pingText = this.getPingText();
+    this.perfHudEl.textContent = `${p.backend} · ${fps} FPS · GPU ${p.avgGpuMs.toFixed(1)}ms${pingText ? ` · ${pingText}` : ''}`;
   }
 
   public leaveGame(): void {
@@ -1538,6 +1729,8 @@ export class InPageGameClient implements HudBridge {
   public onPhaseChange(phase: AppPhase): void {
     if (phase !== 'playing') {
       this.resetTouchTracking();
+      this.camHintEl?.classList.add('hidden');
+      window.clearTimeout(this.camHintTimer);
     }
     if (this.disposed) return;
     if (phase === 'playing' && this.pendingTeleportPlace) {
@@ -1545,7 +1738,18 @@ export class InPageGameClient implements HudBridge {
     }
     const showMenu = phase === 'paused' && !this.pendingTeleportPlace;
     this.menuOverlay.classList.toggle('hidden', !showMenu);
-    if (showMenu) this.renderMenuBody();
+    if (showMenu) {
+      this.renderMenuBody();
+      if (!this.releaseMenuFocusTrap) {
+        this.releaseMenuFocusTrap = trapModalFocus(this.menuOverlay, {
+          onEscape: () => this.engine.setPhase('playing'),
+          restoreFocusTo: this.canvas,
+        });
+      }
+    } else if (this.releaseMenuFocusTrap) {
+      this.releaseMenuFocusTrap();
+      this.releaseMenuFocusTrap = null;
+    }
   }
 
   public onChat(msg: ChatMessage): void {
@@ -1702,7 +1906,6 @@ export class InPageGameClient implements HudBridge {
     }
 
     // Unified death / respawn / elimination indicator across ALL game modes
-    this.lastLocalSlot = localSlot;
     const localAlive = world.pAlive[localSlot] === 1;
     const localElim = world.pEliminated[localSlot] === 1;
     if (!localAlive && this.lastLocalAlive === 1) {
@@ -1721,18 +1924,13 @@ export class InPageGameClient implements HudBridge {
       if (typeof hooks.spectatorTargetSlot === 'number' && world.pConnected[hooks.spectatorTargetSlot]) {
         return world.pNames[hooks.spectatorTargetSlot] || null;
       }
-      if (this.localSpectatorSlot >= 0 && world.pConnected[this.localSpectatorSlot] && world.pAlive[this.localSpectatorSlot]) {
-        return world.pNames[this.localSpectatorSlot] || null;
-      }
-      for (let i = 0; i < MAX_PLAYERS; i++) {
-        if (i !== localSlot && world.pConnected[i] && world.pAlive[i]) return world.pNames[i] || null;
-      }
       return null;
     };
     const isSpectating = localElim;
+    const canCycleSpectator = isSpectating && this.hasSpectatorCycleHook();
     const specTarget = isSpectating ? getSpecTargetName() : null;
-    specPrevEl?.classList.toggle('hidden', !isSpectating);
-    specNextEl?.classList.toggle('hidden', !isSpectating);
+    specPrevEl?.classList.toggle('hidden', !canCycleSpectator);
+    specNextEl?.classList.toggle('hidden', !canCycleSpectator);
 
     if ((world.mode === MODE_DISASTER || world.disasterModeEnabled) && world.roundPhase === 'active' && localElim) {
       const label = specTarget
@@ -2142,6 +2340,12 @@ export class InPageGameClient implements HudBridge {
     window.clearInterval(this.perfTickTimer);
     window.clearTimeout(this.announceTimer);
     window.clearTimeout(this.disasterAlertTimer);
+    window.clearTimeout(this.camHintTimer);
+    window.clearTimeout(this.copyCodeTimer);
+    this.releaseMenuFocusTrap?.();
+    this.releaseMenuFocusTrap = null;
+    this.releaseTeleportFocusTrap?.();
+    this.releaseTeleportFocusTrap = null;
     this.unbindCanvasTouch(this.canvas);
     window.removeEventListener('keydown', this.globalKeyHandler);
     window.removeEventListener('blur', this.resetTouchTracking);

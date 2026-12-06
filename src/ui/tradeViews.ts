@@ -2,11 +2,18 @@
 // Supports up to 4 Limited/Limited-U instances per side + optional R$ sweetener (30% platform fee).
 
 import { defaultAvatar, getOfficialItemDef, type AvatarConfig } from '../engine/avatar';
-import { renderAvatarPortrait } from '../engine/thumbnails';
+import {
+  AVATAR_PLACEHOLDER_SVG,
+  getCachedAvatarPortrait,
+  hydrateAvatarImages,
+  type AvatarHydrationSpec,
+} from '../engine/thumbnails';
 import { computeSellerPayout, MAX_TRADE_ITEMS_PER_SIDE } from '../platform/economy';
 import { platformApi } from '../platform/api';
 import type { LimitedInstanceRecord, TradeRecord } from '../../server/types';
-import { trapModalFocus } from './rbDialog';
+import { rbConfirm, trapModalFocus } from './rbDialog';
+
+let savedTradesTab: 'inbound' | 'outbound' | 'completed' = 'inbound';
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -31,17 +38,26 @@ function itemAvatarFor(itemKey: string): AvatarConfig {
   return base;
 }
 
-function renderInstanceChip(inst: LimitedInstanceRecord | undefined, idFallback: string): string {
+function renderInstanceChip(
+  inst: LimitedInstanceRecord | undefined,
+  idFallback: string,
+  specs: Map<string, AvatarHydrationSpec>,
+  avatarKey: string
+): string {
   if (!inst) {
     return `<div class="rbx-subpanel p-1.5 text-[11px] text-rb-text-3">Item (${esc(idFallback.slice(0, 8))})</div>`;
   }
   const def = getOfficialItemDef(inst.itemKey);
   const name = def?.name || inst.itemKey;
   const rap = platformApi.rapByItem[inst.itemKey];
-  const img = renderAvatarPortrait(itemAvatarFor(inst.itemKey), def?.kind === 'tshirt' ? 'full' : 'bust');
+  const mode: 'bust' | 'full' = def?.kind === 'tshirt' ? 'full' : 'bust';
+  const cfg = itemAvatarFor(inst.itemKey);
+  const cacheKey = `catalog:${inst.itemKey}`;
+  const cached = getCachedAvatarPortrait(cfg, mode, null, cacheKey);
+  if (!cached) specs.set(avatarKey, { cfg, mode, cacheKey });
   return `
     <div class="rbx-subpanel p-1.5 flex items-center gap-2 cursor-pointer hover:border-[#196ec7]" role="button" tabindex="0" data-trade-item="${esc(inst.itemKey)}">
-      <img src="${img}" alt="${esc(name)}" class="w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
+      <img ${cached ? '' : `data-avatar-key="${esc(avatarKey)}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="${esc(name)}" class="w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
       <div class="min-w-0">
         <div class="text-[11px] font-extrabold text-[#143d70] truncate">${esc(name)}</div>
         <div class="text-rb-sm text-[#556375] flex items-center gap-1 tabular-nums">
@@ -84,6 +100,8 @@ export async function renderTradesPageView(
     onOpenUser: (username: string) => void;
     onToast: (msg: string) => void;
     onChanged: () => void;
+    onRequireAuth?: () => void;
+    onGoOnline?: () => void;
     onCounterTrade?: (
     username: string,
     onCreated?: () => void,
@@ -92,22 +110,45 @@ export async function renderTradesPageView(
   },
   isStale?: () => boolean
 ): Promise<void> {
-  if (!platformApi.isOnline() || !platformApi.currentUser) {
+  if (!platformApi.isOnline()) {
     container.innerHTML = `
-      <div class="rbx-panel p-8 text-center space-y-2">
+      <div class="rbx-panel p-8 text-center space-y-3">
         <h1 class="text-lg font-bold text-[#16202c]">Limited Trades</h1>
-        <p class="text-xs text-[#556375]">Sign in to Roadblocks Online to trade Limited &amp; Limited-U items with other players.</p>
+        <p class="text-xs text-[#556375]">Switch to Roadblocks Online to trade Limited &amp; Limited-U items with other players.</p>
+        <button id="tr-go-online" type="button" class="rbx-btn-blue px-5 py-2 rounded text-xs">Go Online</button>
       </div>
     `;
+    container.querySelector('#tr-go-online')?.addEventListener('click', () => {
+      if (cb.onGoOnline) cb.onGoOnline();
+      else void platformApi.chooseMode('online');
+    });
+    return;
+  }
+  if (!platformApi.currentUser) {
+    container.innerHTML = `
+      <div class="rbx-panel p-8 text-center space-y-3">
+        <h1 class="text-lg font-bold text-[#16202c]">Limited Trades</h1>
+        <p class="text-xs text-[#556375]">Sign in to Roadblocks Online to trade Limited &amp; Limited-U items with other players.</p>
+        <button id="tr-signin-btn" type="button" class="rbx-btn-play px-5 py-2 rounded text-xs">Sign In</button>
+      </div>
+    `;
+    container.querySelector('#tr-signin-btn')?.addEventListener('click', () => cb.onRequireAuth?.());
     return;
   }
 
-  let activeTab: 'inbound' | 'outbound' | 'completed' = 'inbound';
+  let activeTab: 'inbound' | 'outbound' | 'completed' = savedTradesTab;
   const myId = platformApi.currentUser.id;
   let innerSeq = 0;
   let cachedData: Awaited<ReturnType<typeof platformApi.fetchTrades>> | null = null;
+  let cancelTradesHydrate: (() => void) | null = null;
 
   const renderView = (data: Awaited<ReturnType<typeof platformApi.fetchTrades>>, mySeq: number) => {
+    if (cancelTradesHydrate) {
+      cancelTradesHydrate();
+      cancelTradesHydrate = null;
+    }
+    const tradeSpecs = new Map<string, AvatarHydrationSpec>();
+    let chipSeq = 0;
     const inbound = data.trades.filter((t) => t.status === 'pending' && t.toUserId === myId);
     const outbound = data.trades.filter((t) => t.status === 'pending' && t.fromUserId === myId);
     const completed = data.trades.filter((t) => t.status !== 'pending');
@@ -131,10 +172,10 @@ export async function renderTradesPageView(
           <button id="tr-refresh" type="button" class="rbx-btn-grey px-3 py-1.5 rounded text-xs">Refresh</button>
         </div>
 
-        <div class="rbx-tab-strip">
-          <button data-ttab="inbound" type="button" class="rbx-tab-btn ${activeTab === 'inbound' ? 'rbx-tab-btn-active' : ''}">Inbound (${inbound.length})</button>
-          <button data-ttab="outbound" type="button" class="rbx-tab-btn ${activeTab === 'outbound' ? 'rbx-tab-btn-active' : ''}">Outbound (${outbound.length})</button>
-          <button data-ttab="completed" type="button" class="rbx-tab-btn ${activeTab === 'completed' ? 'rbx-tab-btn-active' : ''}">History (${completed.length})</button>
+        <div class="rbx-tab-strip" role="tablist" aria-label="Trade categories">
+          <button data-ttab="inbound" type="button" role="tab" aria-selected="${activeTab === 'inbound'}" class="rbx-tab-btn ${activeTab === 'inbound' ? 'rbx-tab-btn-active' : ''}">Inbound (${inbound.length})</button>
+          <button data-ttab="outbound" type="button" role="tab" aria-selected="${activeTab === 'outbound'}" class="rbx-tab-btn ${activeTab === 'outbound' ? 'rbx-tab-btn-active' : ''}">Outbound (${outbound.length})</button>
+          <button data-ttab="completed" type="button" role="tab" aria-selected="${activeTab === 'completed'}" class="rbx-tab-btn ${activeTab === 'completed' ? 'rbx-tab-btn-active' : ''}">History (${completed.length})</button>
         </div>
 
         ${list.length === 0
@@ -175,7 +216,7 @@ export async function renderTradesPageView(
                         <div class="text-[11px] font-extrabold uppercase text-[#475569] tabular-nums">${esc(fromName)} Gives (RAP ${offerRap} R$)</div>
                         <div class="grid grid-cols-2 gap-1.5">
                           ${tr.offerInstanceIds.length
-                            ? tr.offerInstanceIds.map((id) => renderInstanceChip(data.instancesById[id], id)).join('')
+                            ? tr.offerInstanceIds.map((id) => renderInstanceChip(data.instancesById[id], id, tradeSpecs, `tr-chip-${chipSeq++}`)).join('')
                             : `<div class="text-[11px] text-rb-text-3 italic col-span-2">No items</div>`}
                         </div>
                         ${tr.offerBux > 0 ? `<div class="text-xs font-extrabold text-[#15803d] tabular-nums">+ ${tr.offerBux} R$ <span class="text-[11px] font-normal text-[#556375]">(Recipient gets ${computeSellerPayout(tr.offerBux).net} R$ after 30% fee)</span></div>` : ''}
@@ -184,7 +225,7 @@ export async function renderTradesPageView(
                         <div class="text-[11px] font-extrabold uppercase text-[#475569] tabular-nums">${esc(toName)} Gives (RAP ${reqRap} R$)</div>
                         <div class="grid grid-cols-2 gap-1.5">
                           ${tr.requestInstanceIds.length
-                            ? tr.requestInstanceIds.map((id) => renderInstanceChip(data.instancesById[id], id)).join('')
+                            ? tr.requestInstanceIds.map((id) => renderInstanceChip(data.instancesById[id], id, tradeSpecs, `tr-chip-${chipSeq++}`)).join('')
                             : `<div class="text-[11px] text-rb-text-3 italic col-span-2">No items</div>`}
                         </div>
                         ${tr.requestBux > 0 ? `<div class="text-xs font-extrabold text-[#15803d] tabular-nums">+ ${tr.requestBux} R$ <span class="text-[11px] font-normal text-[#556375]">(Recipient gets ${computeSellerPayout(tr.requestBux).net} R$ after 30% fee)</span></div>` : ''}
@@ -199,10 +240,31 @@ export async function renderTradesPageView(
       <div id="tr-modal-host"></div>
     `;
 
-    container.querySelector('#tr-refresh')?.addEventListener('click', () => { void fetchAndDraw(); });
+    if (tradeSpecs.size > 0) {
+      cancelTradesHydrate = hydrateAvatarImages(container, tradeSpecs);
+    }
+
+    const refreshBtn = container.querySelector<HTMLButtonElement>('#tr-refresh');
+    refreshBtn?.addEventListener('click', async () => {
+      if (refreshBtn.disabled) return;
+      const origLabel = refreshBtn.textContent || 'Refresh';
+      refreshBtn.disabled = true;
+      refreshBtn.setAttribute('aria-busy', 'true');
+      refreshBtn.textContent = 'Refreshing...';
+      try {
+        await fetchAndDraw();
+      } finally {
+        if (refreshBtn.isConnected) {
+          refreshBtn.disabled = false;
+          refreshBtn.removeAttribute('aria-busy');
+          refreshBtn.textContent = origLabel;
+        }
+      }
+    });
     container.querySelectorAll<HTMLButtonElement>('[data-ttab]').forEach((b) => {
       b.addEventListener('click', () => {
         activeTab = b.dataset.ttab as typeof activeTab;
+        savedTradesTab = activeTab;
         if (cachedData) renderView(cachedData, mySeq);
         else void fetchAndDraw();
       });
@@ -260,6 +322,43 @@ export async function renderTradesPageView(
         if (b.disabled) return;
         const trId = b.dataset.trId!;
         const act = b.dataset.trAct as 'accept' | 'decline' | 'cancel';
+        if (act === 'accept') {
+          const tr = data.trades.find((x) => x.id === trId);
+          if (tr) {
+            const fromName = data.usersById[tr.fromUserId]?.username || 'Player';
+            const formatSide = (ids: readonly string[], bux: number, isReceiving: boolean) => {
+              const parts: string[] = [];
+              for (const id of ids) {
+                const inst = data.instancesById[id];
+                if (!inst) { parts.push(`Item (${id.slice(0, 8)})`); continue; }
+                const def = getOfficialItemDef(inst.itemKey);
+                const label = def?.name || inst.itemKey;
+                parts.push(inst.serial !== null ? `${label} (#${inst.serial})` : label);
+              }
+              if (bux > 0) {
+                parts.push(isReceiving
+                  ? `${bux.toLocaleString('en-US')} R$ (${computeSellerPayout(bux).net.toLocaleString('en-US')} R$ after 30% fee)`
+                  : `${bux.toLocaleString('en-US')} R$`);
+              }
+              return parts.length > 0 ? parts.join(', ') : 'nothing';
+            };
+            const sendRap = sumRap(tr.requestInstanceIds, data.instancesById);
+            const recvRap = sumRap(tr.offerInstanceIds, data.instancesById);
+            const sendSummary = formatSide(tr.requestInstanceIds, tr.requestBux, false);
+            const recvSummary = formatSide(tr.offerInstanceIds, tr.offerBux, true);
+            const rapDiff = sendRap - recvRap;
+            const warning = rapDiff > 0
+              ? ` Warning: You are giving ${rapDiff.toLocaleString('en-US')} R$ more in RAP than you receive (${sendRap.toLocaleString('en-US')} vs. ${recvRap.toLocaleString('en-US')} R$).`
+              : '';
+            const ok = await rbConfirm(
+              'Confirm Trade Acceptance',
+              `Accept trade with ${fromName}? You send: ${sendSummary} (RAP ${sendRap.toLocaleString('en-US')} R$). You receive: ${recvSummary} (RAP ${recvRap.toLocaleString('en-US')} R$).${warning}`,
+              'Accept Trade',
+              rapDiff > 0
+            );
+            if (!ok || isStale?.() || mySeq !== innerSeq) return;
+          }
+        }
         const group = Array.from(container.querySelectorAll<HTMLButtonElement>(`[data-tr-act][data-tr-id="${CSS.escape ? CSS.escape(trId) : trId}"]`));
         const origLabel = b.textContent || '';
         const loadingLabel = act === 'accept' ? 'Accepting...' : act === 'decline' ? 'Declining...' : 'Cancelling...';
@@ -324,21 +423,60 @@ export async function openTradeComposerModal(
     return;
   }
 
+  let loadCancelled = false;
+  let releaseLoadingTrap: (() => void) | null = null;
+  const dismissLoading = () => {
+    loadCancelled = true;
+    if (releaseLoadingTrap) {
+      releaseLoadingTrap();
+      releaseLoadingTrap = null;
+    }
+    if (!isStale?.()) host.innerHTML = '';
+  };
+  const canRenderLoading = typeof host.querySelector === 'function' && !host.innerHTML;
+  if (canRenderLoading) {
+    host.innerHTML = `
+      <div class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4" id="trc-loading-backdrop">
+        <div class="rbx-panel w-full max-w-md overflow-hidden" role="dialog" aria-modal="true" aria-busy="true" aria-label="Loading trade with ${esc(targetUsername)}">
+          <div class="rbx-modal-header px-4 py-2.5 flex items-center justify-between">
+            <h2 class="text-sm font-bold">Trade with ${esc(targetUsername)}</h2>
+            <button id="trc-loading-close" type="button" class="text-xs font-bold text-blue-100 hover:text-white cursor-pointer">Close</button>
+          </div>
+          <div class="p-6 text-center text-xs text-[#556375]">Loading Limited inventories...</div>
+        </div>
+      </div>
+    `;
+    const loadingDialog = host.querySelector<HTMLElement>('[role="dialog"]');
+    if (loadingDialog) {
+      releaseLoadingTrap = trapModalFocus(loadingDialog, { onEscape: dismissLoading });
+    }
+    host.querySelector('#trc-loading-close')?.addEventListener('click', dismissLoading);
+    host.querySelector('#trc-loading-backdrop')?.addEventListener('click', (e) => {
+      if (e.target === e.currentTarget) dismissLoading();
+    });
+  }
+
   const myAll = platformApi.currentUser.limitedInstances || [];
   const myTradable = myAll.filter((i) => i.resalePriceBux === null);
   let theirTradable: LimitedInstanceRecord[] = [];
   let theirAllCount = 0;
   try {
     const res = await platformApi.fetchUserLimiteds(targetUsername);
-    if (isStale?.()) return;
+    if (loadCancelled || isStale?.()) {
+      if (releaseLoadingTrap) { releaseLoadingTrap(); releaseLoadingTrap = null; }
+      return;
+    }
     theirAllCount = res.instances.length;
     theirTradable = res.instances.filter((i) => i.resalePriceBux === null);
   } catch (err) {
-    if (isStale?.()) return;
+    if (releaseLoadingTrap) { releaseLoadingTrap(); releaseLoadingTrap = null; }
+    if (canRenderLoading && !loadCancelled && !isStale?.()) host.innerHTML = '';
+    if (loadCancelled || isStale?.()) return;
     cb.onToast((err as Error).message);
     return;
   }
-  if (isStale?.() || !platformApi.currentUser) return;
+  if (releaseLoadingTrap) { releaseLoadingTrap(); releaseLoadingTrap = null; }
+  if (loadCancelled || isStale?.() || !platformApi.currentUser) return;
 
   const hasHiddenListed = myTradable.length < myAll.length || theirTradable.length < theirAllCount;
   const instById: Record<string, LimitedInstanceRecord> = {};
@@ -353,7 +491,12 @@ export async function openTradeComposerModal(
   let requestBux = Math.max(0, Math.floor(prefill?.requestBux || 0));
 
   let releaseFocusTrap: (() => void) | null = null;
+  let cancelModalHydrate: (() => void) | null = null;
   const cleanup = () => {
+    if (cancelModalHydrate) {
+      cancelModalHydrate();
+      cancelModalHydrate = null;
+    }
     if (releaseFocusTrap) {
       releaseFocusTrap();
       releaseFocusTrap = null;
@@ -364,6 +507,8 @@ export async function openTradeComposerModal(
     host.innerHTML = '';
   };
 
+  const modalSpecs = new Map<string, AvatarHydrationSpec>();
+  let modalChipSeq = 0;
   const pickGrid = (list: LimitedInstanceRecord[], selected: Set<string>, side: 'mine' | 'theirs') => {
     if (list.length === 0) {
       return `<div class="text-xs text-rb-text-3 italic py-4 text-center">No unlisted Limited items available.</div>`;
@@ -372,12 +517,17 @@ export async function openTradeComposerModal(
       ${list.map((inst) => {
         const def = getOfficialItemDef(inst.itemKey);
         const name = def?.name || inst.itemKey;
-        const img = renderAvatarPortrait(itemAvatarFor(inst.itemKey), def?.kind === 'tshirt' ? 'full' : 'bust');
+        const mode: 'bust' | 'full' = def?.kind === 'tshirt' ? 'full' : 'bust';
+        const cfg = itemAvatarFor(inst.itemKey);
+        const cacheKey = `catalog:${inst.itemKey}`;
+        const cached = getCachedAvatarPortrait(cfg, mode, null, cacheKey);
+        const key = `trc-item-${modalChipSeq++}`;
+        if (!cached) modalSpecs.set(key, { cfg, mode, cacheKey });
         const active = selected.has(inst.id);
         return `
           <button type="button" data-pick-side="${side}" data-pick-id="${esc(inst.id)}" aria-pressed="${active}"
             class="rbx-subpanel p-2 flex items-center gap-2 text-left cursor-pointer ${active ? 'border-2 border-[#196ec7] bg-[#eef5ff]' : ''}">
-            <img src="${img}" alt="${esc(name)}" class="w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
+            <img ${cached ? '' : `data-avatar-key="${esc(key)}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="${esc(name)}" class="w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
             <div class="min-w-0">
               <div class="text-[11px] font-extrabold text-[#143d70] truncate">${esc(name)}</div>
               <div class="text-rb-sm text-[#556375] tabular-nums">${inst.serial !== null ? `#${inst.serial}` : 'Limited'}</div>
@@ -402,7 +552,7 @@ export async function openTradeComposerModal(
           <div class="space-y-2">
             <div class="flex items-center justify-between gap-2">
               <div id="trc-mine-count" class="text-xs font-extrabold text-[#134a8a] tabular-nums">Your Offer (${selectedMine.size}/${MAX_TRADE_ITEMS_PER_SIDE})</div>
-              <div id="trc-mine-rap" class="text-[11px] font-bold text-[#0f766e] tabular-nums">RAP: 0 R$</div>
+              <div id="trc-mine-rap" class="text-[11px] font-bold text-[#0f766e] tabular-nums">RAP: ${sumRap(Array.from(selectedMine), instById).toLocaleString('en-US')} R$</div>
             </div>
             ${pickGrid(myTradable, selectedMine, 'mine')}
             <label class="block text-xs font-bold text-[#334155]">
@@ -416,7 +566,7 @@ export async function openTradeComposerModal(
           <div class="space-y-2">
             <div class="flex items-center justify-between gap-2">
               <div id="trc-theirs-count" class="text-xs font-extrabold text-[#134a8a] tabular-nums">Requesting (${selectedTheirs.size}/${MAX_TRADE_ITEMS_PER_SIDE})</div>
-              <div id="trc-theirs-rap" class="text-[11px] font-bold text-[#0f766e] tabular-nums">RAP: 0 R$</div>
+              <div id="trc-theirs-rap" class="text-[11px] font-bold text-[#0f766e] tabular-nums">RAP: ${sumRap(Array.from(selectedTheirs), instById).toLocaleString('en-US')} R$</div>
             </div>
             ${pickGrid(theirTradable, selectedTheirs, 'theirs')}
             <label class="block text-xs font-bold text-[#334155]">
@@ -437,6 +587,9 @@ export async function openTradeComposerModal(
     </div>
   `;
 
+  if (modalSpecs.size > 0) {
+    cancelModalHydrate = hydrateAvatarImages(host, modalSpecs);
+  }
   const dialogEl = host.querySelector<HTMLElement>('[role="dialog"]');
   if (dialogEl) {
     releaseFocusTrap = trapModalFocus(dialogEl, { onEscape: close });
@@ -485,6 +638,7 @@ export async function openTradeComposerModal(
     if (oNet) oNet.textContent = offerBux > 0 ? `${targetUsername} receives ${computeSellerPayout(offerBux).net} R$ (30% fee)` : '';
     if (rNet) rNet.textContent = requestBux > 0 ? `You receive ${computeSellerPayout(requestBux).net} R$ (30% fee)` : '';
   };
+  updateFeePreviews();
   offerInp?.addEventListener('input', () => {
     offerBux = Math.max(0, Math.floor(Number(offerInp.value) || 0));
     if (offerBux > 0 && requestBux > 0) { requestBux = 0; if (reqInp) reqInp.value = '0'; }
