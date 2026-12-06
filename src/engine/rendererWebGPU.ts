@@ -2838,7 +2838,7 @@ export class WebGPURenderer implements IRenderer {
           }
           spStatic.end();
         }
-        this.shadowCopySize.height = csmNow ? (this.shadowRes >> 1) : this.shadowRes;
+        // Dawn: depth32float copyTextureToTexture must cover the full subresource; a partial copy invalidates the frame's encoder (black screen).
         encExt.copyTextureToTexture!(this.staticShadowCopySrc, this.shadowCopyDst, this.shadowCopySize);
         if (currDynCount > 0) {
           const spDyn = enc.beginRenderPass(this.dynShadowPassDesc) as GPURenderPassEncoderExt;

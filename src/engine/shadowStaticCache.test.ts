@@ -424,7 +424,7 @@ test('WebGPU static shadow depth cache: warm-frame copyTextureToTexture + depthL
     resetTrace();
     renderer.render(m.vp, m.invVp, m.lvpNear, m.camX, m.camY, m.camZ, 0, batches, undefined, m.lvpFar);
     assert.equal(copies.length, 1);
-    assert.deepEqual(copies[0], { srcId: staticShadowTexId, dstId: shadowTexId, w: 2048, h: 1024 });
+    assert.deepEqual(copies[0], { srcId: staticShadowTexId, dstId: shadowTexId, w: 2048, h: 2048 });
     const staticPass1 = passes.find((p) => p.kind === 'static');
     const dynPass1 = passes.find((p) => p.kind === 'dyn');
     assert.ok(staticPass1 && staticPass1.loadOp === 'clear', 'static shadow pass must clear');
