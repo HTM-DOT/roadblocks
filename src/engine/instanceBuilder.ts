@@ -22,6 +22,7 @@ import {
   MAT_NEON,
   MAT_HEAD,
   MAT_TSHIRT,
+  MAT_CONTACT_SHADOW,
   BF_VANISHING,
   BF_SPLEEF,
   BF_BURNING,
@@ -290,8 +291,8 @@ export class RenderBatches {
   private readonly sortStack = new Int32Array(64);
 
   // Preallocated scratch for grounded avatar contact shadows (appended after static transparent sort)
-  private readonly contactShadowBuf = new Float32Array(128 * INSTANCE_FLOATS);
-  private contactShadowCount = 0;
+  public readonly contactShadowBuf = new Float32Array(128 * INSTANCE_FLOATS);
+  public contactShadowCount = 0;
 
   public readonly props: readonly Float32Array[] = Array.from({ length: PROP_MESH_COUNT }, () => new Float32Array(MAX_PROP_INST * INSTANCE_FLOATS));
   public readonly propCount = new Int32Array(PROP_MESH_COUNT);
@@ -890,18 +891,18 @@ export class RenderBatches {
 
   private pushContactShadow(
     px: number, py: number, pz: number,
-    yaw: number,
+    rx: number, yaw: number, rz: number,
     sx: number, sy: number, sz: number
   ): void {
     if (this.contactShadowCount >= 128) return;
     const o = this.contactShadowCount * INSTANCE_FLOATS;
     const buf = this.contactShadowBuf;
-    mat4FromPosEulerScale(buf, o, px, py, pz, 0, yaw, 0, sx, sy, sz);
+    mat4FromPosEulerScale(buf, o, px, py, pz, rx, yaw, rz, sx, sy, sz);
     buf[o + 16] = 0.04;
     buf[o + 17] = 0.06;
     buf[o + 18] = 0.10;
-    buf[o + 19] = 0.32;
-    buf[o + 20] = MAT_SMOOTH;
+    buf[o + 19] = 0.34;
+    buf[o + 20] = MAT_CONTACT_SHADOW;
     buf[o + 21] = sx;
     buf[o + 22] = sy;
     buf[o + 23] = sz;
@@ -3047,7 +3048,36 @@ export class RenderBatches {
     // 3. Articulated 6-Part Classic R6 Avatars + Custom Colors, Faces, T-Shirts, Hats & Tools
     for (let i = 0; i < MAX_PLAYERS; i++) {
       if (!world.pConnected[i] || !world.pAlive[i]) continue;
-      if (i === hideLocalSlot) continue;
+      if (i === hideLocalSlot) {
+        // First-person viewmodel for equipped tool so players see active weapon & swing/lunge feedback
+        const fpTool = world.getEquippedToolId(i);
+        if (fpTool !== 0) {
+          const yaw = world.pYaw[i];
+          const pitch = clamp(world.pPitch[i], -1.15, 1.25);
+          const cy = Math.cos(yaw), siny = Math.sin(yaw);
+          const cp = Math.cos(pitch), sp = Math.sin(pitch);
+          const fx = -siny * cp, fy = -sp, fz = -cy * cp;
+          const rx = cy, rz = -siny;
+          const seatDrop = world.pSeatedBrick[i] >= 0 ? 1.35 : 0;
+          const eyeX = world.pPosX[i], eyeY = world.pPosY[i] + 4.45 - seatDrop, eyeZ = world.pPosZ[i];
+          const lungeBoost = world.pLungeTimer[i] > 0 ? 0.55 : 0;
+          const swingAng = world.pSwingTimer[i] > 0 ? -0.95 + (1 - world.pSwingTimer[i] / 0.28) * 1.45 : 0;
+          const vx = eyeX + fx * (1.25 + lungeBoost) + rx * 0.62;
+          const vy = eyeY + fy * (1.25 + lungeBoost) - 0.52;
+          const vz = eyeZ + fz * (1.25 + lungeBoost) + rz * 0.62;
+          this.beginTool(vx, vy, vz, -pitch + swingAng, yaw);
+          if (fpTool === TOOL_SWORD) this.pushToolSword(world.pLungeTimer[i] > 0);
+          else if (fpTool === TOOL_ROCKET) this.pushToolRocket();
+          else if (fpTool === TOOL_SLINGSHOT) this.pushToolSlingshot();
+          else if (fpTool === TOOL_BOMB) this.pushToolBomb(world.simTime);
+          else if (fpTool === TOOL_SNOWBALL) this.pushToolSnowball();
+          else if (fpTool >= TOOL_CUSTOM_BASE) {
+            const cdef = world.getCustomToolDef(fpTool);
+            if (cdef) this.pushCustomTool(cdef, world.pLungeTimer[i] > 0, world.simTime);
+          }
+        }
+        continue;
+      }
 
       const ao = i * AVATAR_BYTES;
       // Place-scripted look overrides (colors, scale, hidden items, animation, accessories); null = own avatar
@@ -3235,9 +3265,26 @@ export class RenderBatches {
       }
       if (look) this.pushPartAccessories(world, look.acc, 'rightArm', this.limbCx, this.limbCy, this.limbCz, yaw, rightArmRot, rArmR, sxz, sy);
 
-      // Soft contact shadow disc (isolated from static transparent sort cache)
-      if (world.pGrounded[i]) {
-        this.pushContactShadow(px, pyBase + 0.04, pz, yaw, 2.1, 0.04, 1.6);
+      // Soft contact shadow disc (isolated batch rendered before water/glass; aligns to ramps & scale)
+      if (world.pGrounded[i] && !world.pSwimming[i] && world.pSeatedBrick[i] < 0) {
+        let csRx = 0, csRy = yaw, csRz = 0;
+        let csSx = 2.1 * sxz, csSz = 1.6 * sxz;
+        const stood = world.pStandingBrick[i];
+        if (stood >= 0 && world.bActive[stood] && world.bShape[stood] === SHAPE_WEDGE) {
+          const rot = world.bRotY[stood] & 3;
+          const whx = (rot & 1) ? world.bHalfZ[stood] : world.bHalfX[stood];
+          const whz = (rot & 1) ? world.bHalfX[stood] : world.bHalfZ[stood];
+          const slopeRun = (rot & 1) ? whx * 2 : whz * 2;
+          const slope = Math.atan2(world.bHalfY[stood] * 2, Math.max(0.001, slopeRun));
+          csRy = 0;
+          csSx = 1.9 * sxz;
+          csSz = 1.9 * sxz;
+          if (rot === 0) csRx = -slope;
+          else if (rot === 2) csRx = slope;
+          else if (rot === 1) csRz = slope;
+          else csRz = -slope;
+        }
+        this.pushContactShadow(px, pyBase + 0.04, pz, csRx, csRy, csRz, csSx, 0.04, csSz);
       }
     }
 
@@ -3282,7 +3329,7 @@ export class RenderBatches {
         this.pushToolSword(false);
       }
       if (world.nGrounded[n]) {
-        this.pushContactShadow(px, py + 0.04, pz, yaw, 2.1, 0.04, 1.6);
+        this.pushContactShadow(px, py + 0.04, pz, 0, yaw, 0, 2.1, 0.04, 1.6);
       }
     }
 
@@ -3318,6 +3365,26 @@ export class RenderBatches {
         this.heads[ho + 22] = 0.0;
         this.heads[ho + 23] = 0.0;
         this.headCount++;
+        const owner = world.dOwnerSlot[i];
+        if (owner >= 0 && owner < MAX_PLAYERS) {
+          const look = world.pLook[owner];
+          const hatId = look && look.hideHat ? 0 : world.pAvatar[owner * AVATAR_BYTES + 7];
+          const hasHeadAcc = !!(look && look.acc.length > 0);
+          if (hatId > 0 || hasHeadAcc) {
+            const qx = world.dQuat[qo], qy = world.dQuat[qo + 1], qz = world.dQuat[qo + 2], qw = world.dQuat[qo + 3];
+            const rYaw = Math.atan2(2 * (qw * qy + qx * qz), 1 - 2 * (qy * qy + qz * qz));
+            const sxz = (world.dHalfX[i] * 2) / 1.18;
+            const sy = (world.dHalfY[i] * 2) / 1.18;
+            if (hatId > 0) {
+              const hs = this.headRGBScratch;
+              hs[0] = world.dColR[i]; hs[1] = world.dColG[i]; hs[2] = world.dColB[i];
+              this.pushHat(hatId, world.dPosX[i], world.dPosY[i], world.dPosZ[i], rYaw, Math.cos(rYaw), Math.sin(rYaw), sxz, sy, world.simTime, hs);
+            }
+            if (hasHeadAcc && look) {
+              this.pushPartAccessories(world, look.acc, 'head', world.dPosX[i], world.dPosY[i], world.dPosZ[i], rYaw, 0, 0, sxz, sy);
+            }
+          }
+        }
       } else {
         this.pushBrickQuat(
           world.dPosX[i], world.dPosY[i], world.dPosZ[i],
@@ -3326,6 +3393,24 @@ export class RenderBatches {
           world.dColR[i], world.dColG[i], world.dColB[i], 1.0,
           dMat, true, dMat === MAT_TSHIRT ? world.dParam[i] : undefined
         );
+        const owner = world.dOwnerSlot[i];
+        if (owner >= 0 && owner < MAX_PLAYERS) {
+          const look = world.pLook[owner];
+          const needCustomShirt = dMat === MAT_SMOOTH && world.dParam[i] === 255 && world.pHasCustomTShirt[owner] && !(look && look.hideShirt);
+          const hasTorsoAcc = !!(look && look.acc.length > 0);
+          if (needCustomShirt || hasTorsoAcc) {
+            const qx = world.dQuat[qo], qy = world.dQuat[qo + 1], qz = world.dQuat[qo + 2], qw = world.dQuat[qo + 3];
+            const rYaw = Math.atan2(2 * (qw * qy + qx * qz), 1 - 2 * (qy * qy + qz * qz));
+            const sxz = world.dHalfX[i];
+            const sy = world.dHalfY[i];
+            if (needCustomShirt) {
+              this.pushCustomTShirt(world.pCustomTShirt, owner * 256, world.dPosX[i], world.dPosY[i], world.dPosZ[i], rYaw, Math.cos(rYaw), Math.sin(rYaw), sxz, sy);
+            }
+            if (hasTorsoAcc && look) {
+              this.pushPartAccessories(world, look.acc, 'torso', world.dPosX[i], world.dPosY[i], world.dPosZ[i], rYaw, 0, 0, sxz, sy);
+            }
+          }
+        }
       }
     }
 
@@ -3484,26 +3569,14 @@ export class RenderBatches {
       this.lastTranspCwSortedPure = false;
     }
 
-    // Append grounded contact shadow discs AFTER static transparent sort so they never invalidate the static prefix
-    if (this.contactShadowCount > 0) {
-      const avail = MAX_TRANSP_INST - this.brickTranspCount;
-      const toCopy = this.contactShadowCount < avail ? this.contactShadowCount : avail;
-      if (toCopy > 0) {
-        const dstOff = this.brickTranspCount * INSTANCE_FLOATS;
-        const copyFloats = toCopy * INSTANCE_FLOATS;
-        const src = this.contactShadowBuf;
-        const dst = this.brickTransp;
-        for (let k = 0; k < copyFloats; k++) dst[dstOff + k] = src[k];
-        this.brickTranspCount += toCopy;
-      }
-    }
+    // Contact shadows render in their own dedicated pass before brickTransp so water/glass always sort over them.
 
     // Translucent dirty version tracking (enables zero-upload / tail-only upload on GPU)
     const brickPrefixUnchanged = staticHit && skipBrickSort && pureBrick;
     if (!brickPrefixUnchanged) {
       this.staticBrickTranspVersion = (this.staticBrickTranspVersion + 1) | 0;
     }
-    if (!(brickPrefixUnchanged && this.contactShadowCount === 0 && this.lastBrickTranspCount === this.brickTranspCount)) {
+    if (!(brickPrefixUnchanged && this.lastBrickTranspCount === this.brickTranspCount)) {
       this.brickTranspVersion = (this.brickTranspVersion + 1) | 0;
     }
     if (!(staticHit && skipWedgeSort && pureWedge && this.lastWedgeTranspCount === this.wedgeTranspCount)) {

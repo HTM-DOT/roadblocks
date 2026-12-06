@@ -669,3 +669,41 @@ test('Wave 4 #54 regression: playSampledBuffer, playMusicBuffer, and stopMusic s
     (globalThis as unknown as { AudioContext?: unknown }).AudioContext = prev;
   }
 });
+
+test('Playtest Audit #24: movementAudio suppresses double fall thud, emits metal steps while climbing, and splash preset plays cleanly', () => {
+  const w = {
+    pConnected: new Uint8Array(2),
+    pAlive: new Uint8Array(2),
+    pGrounded: new Uint8Array(2),
+    pVelX: new Float32Array(2),
+    pVelY: new Float32Array(2),
+    pVelZ: new Float32Array(2),
+    pAnimPhase: new Float32Array(2),
+    pStandingBrick: new Int32Array(2).fill(-1),
+    bMat: new Uint8Array(4),
+    pClimbing: new Uint8Array(2),
+    pHitFlash: new Float32Array(2),
+  };
+  const s = new MovementAudioState(2);
+  const events: Array<[number, number, number]> = [];
+  const emit = (k: number, slot: number, val: number) => events.push([k, slot, val]);
+
+  // Frame 1: falling fast
+  w.pConnected[0] = 1; w.pAlive[0] = 1; w.pGrounded[0] = 0; w.pVelY[0] = -55;
+  detectMovementSounds(w, s, 2, emit);
+  // Frame 2: land with fall damage (pHitFlash = 0.24) -> MOVE_LAND must be suppressed
+  w.pGrounded[0] = 1; w.pVelY[0] = 0; w.pHitFlash[0] = 0.24;
+  detectMovementSounds(w, s, 2, emit);
+  assert.equal(events.filter((e) => e[0] === MOVE_LAND).length, 0, 'MOVE_LAND must not double-fire with SFX_FALL_THUD');
+
+  // Frame 3-4: climbing truss -> emits MOVE_STEP with MAT_TRUSS (4)
+  w.pHitFlash[0] = 0;
+  w.pGrounded[0] = 0; w.pClimbing[0] = 1; w.pVelY[0] = 10; w.pAnimPhase[0] = 0.5;
+  detectMovementSounds(w, s, 2, emit);
+  w.pAnimPhase[0] = Math.PI + 0.5;
+  detectMovementSounds(w, s, 2, emit);
+  assert.ok(events.some((e) => e[0] === MOVE_STEP && e[2] === 4), 'climbing truss must emit metal step (mat 4)');
+
+  // Splash preset exists in TOY_KIT and plays cleanly
+  assert.ok(TOY_KIT.splash, 'splash preset must exist in TOY_KIT');
+});

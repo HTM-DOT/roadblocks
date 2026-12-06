@@ -19,6 +19,8 @@ export interface MovementAudioWorld {
   pAnimPhase: Float32Array;
   pStandingBrick: Int32Array;
   bMat: Uint8Array;
+  pClimbing?: Uint8Array;
+  pHitFlash?: Float32Array;
 }
 
 export class MovementAudioState {
@@ -59,13 +61,16 @@ export function detectMovementSounds(
       if (alive && !s.prevAlive[i]) {
         emit(MOVE_RESPAWN, i, 0);
       } else if (alive) {
-        if (grounded && !s.prevGrounded[i] && -s.prevVelY[i] > LAND_MIN_FALL) {
+        const tookFallDamage = !!(w.pHitFlash && w.pHitFlash[i] > 0.18);
+        if (grounded && !s.prevGrounded[i] && -s.prevVelY[i] > LAND_MIN_FALL && !tookFallDamage) {
           emit(MOVE_LAND, i, -s.prevVelY[i]);
         }
         const speed = Math.hypot(w.pVelX[i], w.pVelZ[i]);
         if (grounded && speed > STEP_MIN_SPEED && stride !== s.stepIndex[i]) {
           const b = w.pStandingBrick[i];
           emit(MOVE_STEP, i, b >= 0 ? w.bMat[b] : 0);
+        } else if (!grounded && w.pClimbing && w.pClimbing[i] && Math.abs(w.pVelY[i]) > 0.5 && stride !== s.stepIndex[i]) {
+          emit(MOVE_STEP, i, 4);
         }
       }
     }

@@ -589,3 +589,55 @@ test('P2 regression: updateBrickSize rebuilds Rapier collider so scaled bricks c
   assert.ok(world.bPosY[box] > 5.5 && world.bPosY[box] < 6.5, `Dynamic box must rest on resized floor top (~6.0), got Y=${world.bPosY[box]}`);
   backend.dispose();
 });
+
+test('Playtest Audit #3/#9/#10/#18: ragdoll respects charLook, syncWorld cleans ragdoll slots, client killPlayer skips WASM/debris, fallback preserves yaw', async () => {
+  await initRapierPhysics();
+  const w = new WorldState();
+  w.addBrick(0, 0, 0, 40, 2, 40, 0.5, 0.5, 0.5, 1, 1, 1, 0);
+  const backend = new RapierPhysicsBackend();
+  w.physicsBackend = backend;
+  w.pConnected[0] = 1; w.pAlive[0] = 1;
+  w.pPosX[0] = 0; w.pPosY[0] = 2; w.pPosZ[0] = 0;
+  w.pLook[0] = { colors: [21, 23, -1, -1, -1, -1], w: 1.5, h: 1.25, hideHat: false, hideShirt: true, anim: '', animSeq: 0, acc: [] };
+  w.pAvatar[8] = 3; // catalog tshirt should be hidden by hideShirt
+
+  // #10: client-predicted killPlayer must NOT spawn ragdoll or mutate debris
+  w.killPlayer(0, -1, undefined, true);
+  assert.equal(w.debrisActiveCount, 0, 'client-predicted killPlayer must not spawn debris/ragdoll');
+
+  // Authoritative killPlayer spawns ragdoll with charLook scale & hideShirt respected
+  w.pAlive[0] = 1; w.pHp[0] = 100;
+  w.killPlayer(0, -1, undefined, false);
+  assert.equal(w.debrisActiveCount, 6, 'authoritative killPlayer must spawn 6 ragdoll limbs');
+  let foundScaledTorso = false;
+  for (let i = 0; i < 6; i++) {
+    if (w.dActive[i] && w.dRagdollMask[i] && Math.abs(w.dHalfX[i] - 1.5) < 0.05) {
+      foundScaledTorso = true;
+      assert.equal(w.dMat[i], 1 /* MAT_SMOOTH */, 'hideShirt must hide catalog tshirt on ragdoll');
+      assert.equal(w.dOwnerSlot[i], 0);
+    }
+  }
+  assert.ok(foundScaledTorso, 'ragdoll torso must respect charLook w scale');
+
+  // #9: syncWorld() during active ragdoll must clean dRagdollMask & dActive
+  backend.syncWorld(w);
+  for (let i = 0; i < 6; i++) {
+    assert.equal(w.dRagdollMask[i], 0, 'syncWorld must clear dRagdollMask');
+    assert.equal(w.dActive[i], 0, 'syncWorld must deactivate abandoned ragdoll debris');
+  }
+  backend.dispose();
+
+  // #18: fallback ragdoll without Rapier initializes dQuat from player yaw (not identity)
+  w.physicsBackend = null;
+  w.pAlive[0] = 1; w.pHp[0] = 100;
+  w.pYaw[0] = Math.PI * 0.5;
+  w.killPlayer(0, -1, undefined, false);
+  let checkedYaw = false;
+  for (let i = 0; i < 32; i++) {
+    if (w.dActive[i] && w.dMat[i] === 3 /* MAT_HEAD */) {
+      assert.ok(Math.abs(w.dQuat[i * 4 + 1] - Math.sin(Math.PI * 0.25)) < 0.02, 'fallback head must inherit player yaw');
+      checkedYaw = true;
+    }
+  }
+  assert.ok(checkedYaw, 'fallback head debris must exist');
+});

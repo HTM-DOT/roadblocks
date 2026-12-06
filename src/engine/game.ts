@@ -248,6 +248,8 @@ export class BloxGameEngine {
   private hubWeatherIdx = 0;
   private roundStartMs = performance.now();
   private readonly lastSfxMs = new Float64Array(24);
+  private readonly lastLocalSfxMs = new Float64Array(24);
+  private smoothShoulderOff = 0;
 
   private canvas: HTMLCanvasElement;
   private renderer: IRenderer | null = null;
@@ -966,6 +968,10 @@ export class BloxGameEngine {
     if (f) {
       this.keys.clear();
       this.clearVirtualInputs();
+      this.rightDragging = false;
+      if (typeof document !== 'undefined' && document.pointerLockElement === this.canvas) {
+        document.exitPointerLock?.();
+      }
     }
   }
 
@@ -1081,7 +1087,7 @@ export class BloxGameEngine {
       }
       return;
     }
-    if (/^Digit[1-6]$/.test(e.code)) {
+    if (/^Digit[1-6]$/.test(e.code) && !e.repeat) {
       this.equipToolSlot(Number(e.code.slice(5)));
       return;
     }
@@ -1146,7 +1152,7 @@ export class BloxGameEngine {
     this.lastMouseClientX = e.clientX;
     this.lastMouseClientY = e.clientY;
     this.hasMousePos = true;
-    if (this.phase !== 'playing') return;
+    if (this.phase !== 'playing' || this.chatFocused) return;
     const locked = document.pointerLockElement === this.canvas;
     if (locked || this.rightDragging) {
       const dx = locked ? e.movementX : e.clientX - this.lastPointerX;
@@ -1456,11 +1462,18 @@ export class BloxGameEngine {
   }
 
   private simCallbacks = {
-    onSfx: (id: number, x: number, y: number, z: number) => {
+    onSfx: (id: number, x: number, y: number, z: number, ownerSlot = -1) => {
+      const isLocal = ownerSlot >= 0 && ownerSlot === this.net.localSlot;
+      if (!isLocal && id !== SFX_CHIME && (x !== 0 || y !== 0 || z !== 0)) {
+        const dx = x - this.camPosX, dy = y - this.camPosY, dz = z - this.camPosZ;
+        if (dx * dx + dy * dy + dz * dz > 115 * 115) return;
+      }
       if (id >= 0 && id < this.lastSfxMs.length && id !== SFX_CLATTER && id !== SFX_TILE_DROP) {
         const now = performance.now();
-        if (now - this.lastSfxMs[id] < 65) return;
-        this.lastSfxMs[id] = now;
+        const table = isLocal ? this.lastLocalSfxMs : this.lastSfxMs;
+        const minGap = isLocal ? 40 : 65;
+        if (now - table[id] < minGap) return;
+        table[id] = now;
       }
       switch (id) {
         case SFX_JUMP: this.sound.playJump(x, y, z); break;
@@ -1692,30 +1705,44 @@ export class BloxGameEngine {
 
       this.camDist += (this.targetCamDist - this.camDist) * Math.min(1, dt * 14);
       const effectiveCamDist = this.aiming ? Math.min(this.camDist, 9.5) : this.camDist;
-      const shoulderOff = this.aiming && effectiveCamDist >= 1.2 ? 1.65 : (this.shiftLock && effectiveCamDist >= 1.2 ? 1.5 : 0);
+      const wantShoulder = this.aiming && effectiveCamDist >= 1.2 ? 1.65 : (this.shiftLock && effectiveCamDist >= 1.2 ? 1.5 : 0);
       const cosY = Math.cos(this.camYaw);
       const sinY = Math.sin(this.camYaw);
       const cosP = Math.cos(this.camPitch);
       const sinP = Math.sin(this.camPitch);
 
-      const tx = px + cosY * shoulderOff;
       const ty = py + 4.0;
-      const tz = pz - sinY * shoulderOff;
+      let resolvedShoulder = wantShoulder;
+      if (wantShoulder > 0.05) {
+        const sSteps = 8;
+        for (let k = 1; k <= sSteps; k++) {
+          const sd = (wantShoulder * k) / sSteps;
+          if (this.pointHitsSolidBrick(px + cosY * sd, ty, pz - sinY * sd)) {
+            resolvedShoulder = (wantShoulder * (k - 1)) / sSteps;
+            break;
+          }
+        }
+      }
+      const shDamp = resolvedShoulder < this.smoothShoulderOff ? 1 - Math.exp(-28 * dt) : 1 - Math.exp(-16 * dt);
+      this.smoothShoulderOff += (resolvedShoulder - this.smoothShoulderOff) * shDamp;
+
+      const tx = px + cosY * this.smoothShoulderOff;
+      const tz = pz - sinY * this.smoothShoulderOff;
 
       let dist = effectiveCamDist;
       const dirX = sinY * cosP;
       const dirY = sinP;
       const dirZ = cosY * cosP;
 
-      if (dist > 1.5) {
-        const steps = 16;
+      if (dist > 1.2) {
+        const steps = Math.max(24, Math.ceil(dist / 0.35));
         for (let k = 1; k <= steps; k++) {
           const d = (dist * k) / steps;
           const cx = tx + dirX * d;
-          const cy = ty + dirY * d;
+          const cy = Math.max(ty - 3.5, ty + dirY * d);
           const cz = tz + dirZ * d;
           if (this.pointHitsSolidBrick(cx, cy, cz)) {
-            dist = Math.max(1.4, (dist * (k - 1)) / steps);
+            dist = Math.max(1.2, (dist * (k - 1)) / steps);
             break;
           }
         }
@@ -1729,7 +1756,7 @@ export class BloxGameEngine {
   private computeCameraMatrices(px: number, py: number, pz: number): void {
     const aspect = (this.canvas.width || 1280) / Math.max(1, this.canvas.height || 720);
     const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
-    mat4Perspective(this.projMat, (this.currentFovDeg * Math.PI) / 180, aspect, 0.6, 2400.0, z01);
+    mat4Perspective(this.projMat, (this.currentFovDeg * Math.PI) / 180, aspect, 0.25, 2400.0, z01);
 
     let ex = 0, ey = 16, ez = 36;
     let tx = 0, ty = 6, tz = 0;
@@ -1749,7 +1776,7 @@ export class BloxGameEngine {
     } else {
       const s = this.net.localSlot;
       const effectiveCamDist = this.aiming ? Math.min(this.camDist, 9.5) : this.camDist;
-      const shoulderOff = this.aiming && effectiveCamDist >= 1.2 ? 1.65 : (this.shiftLock && effectiveCamDist >= 1.2 ? 1.5 : 0);
+      const shoulderOff = effectiveCamDist >= 1.2 ? this.smoothShoulderOff : 0;
       const cosY = Math.cos(this.camYaw);
       const sinY = Math.sin(this.camYaw);
       const cosP = Math.cos(this.camPitch);
@@ -1813,9 +1840,10 @@ export class BloxGameEngine {
 
     // Directional Sun Shadow Matrix snapped in light-space texel increments around the active player
     const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
-    const tx = this.camTargetX;
-    const ty = this.camTargetY;
-    const tz = this.camTargetZ;
+    const isFirstPersonView = !this.fixedCamActive && this.phase !== 'title' && (this.aiming ? Math.min(this.camDist, 9.5) : this.camDist) < 1.2;
+    const tx = isFirstPersonView ? this.world.pPosX[s] : this.camTargetX;
+    const ty = isFirstPersonView ? (this.world.pPosY[s] + 2.5) : this.camTargetY;
+    const tz = isFirstPersonView ? this.world.pPosZ[s] : this.camTargetZ;
     const sd = this.atmosphere.sunDir;
     const sdx = sd ? sd[0] : 0.45;
     const sdy = sd ? sd[1] : 0.78;
@@ -1824,7 +1852,7 @@ export class BloxGameEngine {
     const lx = sdx / sunLen;
     const ly = sdy / sunLen;
     const lz = sdz / sunLen;
-    const sunDist = 140;
+    const sunDist = 260;
     const shadowRes = this.renderer ? this.renderer.shadowRes : 2048;
     const cascadeRes = Math.max(512, shadowRes >> 1);
     const focusY = clamp(ty, -500, 1000);
@@ -1849,14 +1877,14 @@ export class BloxGameEngine {
     const texelNear = (2 * orthoNear) / cascadeRes;
     this.lightViewMat[12] = Math.floor((baseLv12 + 0.5 * texelNear) / texelNear) * texelNear;
     this.lightViewMat[13] = Math.floor((baseLv13 + 0.5 * texelNear) / texelNear) * texelNear;
-    mat4Ortho(this.lightProjMat, -orthoNear, orthoNear, -orthoNear, orthoNear, 4, 280, z01);
+    mat4Ortho(this.lightProjMat, -orthoNear, orthoNear, -orthoNear, orthoNear, 4, 480, z01);
     mat4Multiply(this.lightViewProjMat, this.lightProjMat, this.lightViewMat);
     // Cascade 1 (Far): 165 studs (extended macro shadows)
     const orthoFar = 165;
     const texelFar = (2 * orthoFar) / cascadeRes;
     this.lightViewMat[12] = Math.floor((baseLv12 + 0.5 * texelFar) / texelFar) * texelFar;
     this.lightViewMat[13] = Math.floor((baseLv13 + 0.5 * texelFar) / texelFar) * texelFar;
-    mat4Ortho(this.lightProjFarMat, -orthoFar, orthoFar, -orthoFar, orthoFar, 4, 340, z01);
+    mat4Ortho(this.lightProjFarMat, -orthoFar, orthoFar, -orthoFar, orthoFar, 4, 540, z01);
     mat4Multiply(this.lightViewProjFarMat, this.lightProjFarMat, this.lightViewMat);
   }
 
@@ -1869,12 +1897,12 @@ export class BloxGameEngine {
       const whx = w.brickWorldHalfX(i);
       const whz = w.brickWorldHalfZ(i);
       if (
-        Math.abs(x - w.bPosX[i]) < whx + 0.35 &&
-        Math.abs(y - w.bPosY[i]) < w.bHalfY[i] + 0.35 &&
-        Math.abs(z - w.bPosZ[i]) < whz + 0.35
+        Math.abs(x - w.bPosX[i]) < whx + 0.50 &&
+        Math.abs(y - w.bPosY[i]) < w.bHalfY[i] + 0.50 &&
+        Math.abs(z - w.bPosZ[i]) < whz + 0.50
       ) {
         if (w.bShape[i] === SHAPE_WEDGE) {
-          if (y > getWedgeSurfaceY(w, i, x, z) + 0.35) continue;
+          if (y > getWedgeSurfaceY(w, i, x, z) + 0.50) continue;
         }
         return true;
       }
@@ -2013,7 +2041,7 @@ export class BloxGameEngine {
       this.opts.onCrosshairFrame(cp.x, cp.y, cp.freeCursor, this.aimOverEnemy, visible);
     }
 
-    const firstPerson = this.phase === 'playing' && !this.fixedCamActive && this.camDist < 1.2;
+    const firstPerson = this.phase !== 'title' && !this.fixedCamActive && this.camDist < 1.2;
     const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
     this.batches.buildFromWorld(
       this.world,
@@ -2039,6 +2067,7 @@ export class BloxGameEngine {
       if (nowSwim !== this.prevLocalSwimming) {
         this.prevLocalSwimming = nowSwim;
         const px = this.world.pPosX[ls], py = this.world.pWaterSurfaceY[ls] || (this.world.pPosY[ls] + 2.0), pz = this.world.pPosZ[ls];
+        this.sound.playSplash(px, py, pz);
         for (let sp = 0; sp < 10; sp++) {
           const ang = (sp / 10) * Math.PI * 2;
           const spd = 2.5 + (sp % 3) * 1.4;

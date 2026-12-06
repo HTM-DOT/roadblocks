@@ -99,7 +99,7 @@ function packVelInt16(vel: number): number {
 }
 const SNAP_RING_SIZE = 16;
 const MAX_SNAP_PROJ = 24;
-const MAX_SNAP_DEBRIS = 48;
+const MAX_SNAP_DEBRIS = 64;
 const MAX_BRICK_DELTAS = 160; // scalable delta list for up to 12,000 bricks!
 
 // Preallocated reusable wire buffers (zero per-tick allocations!)
@@ -213,6 +213,28 @@ export function decodeInputPacket(view: DataView): DecodedInput {
  * Encodes an authoritative WorldState snapshot into preallocated TX_SNAP_BUF.
  * Returns a zero-copy Uint8Array subarray ready for DataChannel/BroadcastChannel send.
  */
+function writeDebrisEntry(v: DataView, o: number, world: WorldState, i: number): number {
+  v.setUint8(o++, i & 255);
+  const ownerEnc = (world.dOwnerSlot[i] + 1) & 15;
+  v.setUint8(o++, ((i >>> 8) & 3) | (ownerEnc << 2) | (world.dRagdollMask[i] ? 64 : 0));
+  v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.dPosX[i] * 32))), true); o += 2;
+  v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.dPosY[i] * 32))), true); o += 2;
+  v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.dPosZ[i] * 32))), true); o += 2;
+  v.setUint8(o++, Math.min(255, Math.round(world.dHalfX[i] * 24)));
+  v.setUint8(o++, Math.min(255, Math.round(world.dHalfY[i] * 24)));
+  v.setUint8(o++, Math.min(255, Math.round(world.dHalfZ[i] * 24)));
+  v.setUint8(o++, Math.min(255, Math.round(world.dColR[i] * 255)));
+  v.setUint8(o++, Math.min(255, Math.round(world.dColG[i] * 255)));
+  v.setUint8(o++, Math.min(255, Math.round(world.dColB[i] * 255)));
+  const qo = i * 4;
+  const qx = world.dQuat[qo], qy = world.dQuat[qo + 1], qz = world.dQuat[qo + 2];
+  const qw = (qx === 0 && qy === 0 && qz === 0 && world.dQuat[qo + 3] === 0) ? 1 : world.dQuat[qo + 3];
+  o = packSmallestThreeQuat(v, o, qx, qy, qz, qw);
+  v.setUint8(o++, world.dMat[i] & 255);
+  v.setUint8(o++, world.dParam[i] & 255);
+  return o;
+}
+
 export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Array<ArrayBuffer> {
   const v = TX_SNAP_VIEW;
   let o = 0;
@@ -250,7 +272,7 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
   for (let i = 0; i < MAX_PLAYERS; i++) if (world.pConnected[i]) pCount++;
   v.setUint8(o++, pCount);
 
-  // Players (31 bytes each)
+  // Players (33 bytes each)
   for (let i = 0; i < MAX_PLAYERS; i++) {
     if (!world.pConnected[i]) continue;
     v.setUint8(o++, i);
@@ -276,6 +298,12 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
     v.setUint16(o, world.pWins[i], true); o += 2;
     v.setUint8(o++, Math.min(255, Math.round(world.pSwingTimer[i] * 200)));
     v.setUint8(o++, Math.min(255, Math.round(world.pLungeTimer[i] * 200)));
+    const flags2 =
+      (world.pClimbing[i] ? 1 : 0) |
+      (world.pSwimming[i] ? 2 : 0) |
+      (world.pHitFlash[i] > 0.01 ? 4 : 0);
+    v.setUint8(o++, flags2);
+    v.setInt8(o++, Math.max(-127, Math.min(127, Math.round(world.pPitch[i] * 80))));
   }
 
   // Active projectiles (up to MAX_SNAP_PROJ, 21 bytes each: id + type + owner + pos + vel)
@@ -302,30 +330,24 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
   cursors.proj = projNext;
   v.setUint8(projCountOffset, prCount);
 
-  // Active debris (up to MAX_SNAP_DEBRIS, 22 bytes each: id + pos + half + rgb + smallest-three quat)
+  // Active debris (up to MAX_SNAP_DEBRIS, 24 bytes each: id/owner/ragdoll + pos + half + rgb + smallest-three quat + mat + param)
   const debCountOffset = o++;
   let dCount = 0;
+  // Pass 1: prioritize ragdoll parts so dying avatars never flicker
+  for (let i = 0; i < MAX_DEBRIS && dCount < MAX_SNAP_DEBRIS && o + 24 <= TX_SNAP_BUF.byteLength; i++) {
+    if (world.dActive[i] && world.dRagdollMask[i]) {
+      o = writeDebrisEntry(v, o, world, i);
+      dCount++;
+    }
+  }
+  // Pass 2: round-robin remaining non-ragdoll debris
   const debStart = cursors.debris % MAX_DEBRIS;
   let debNext = debStart;
-  for (let step = 0; step < MAX_DEBRIS && dCount < MAX_SNAP_DEBRIS && o + 22 <= TX_SNAP_BUF.byteLength; step++) {
+  for (let step = 0; step < MAX_DEBRIS && dCount < MAX_SNAP_DEBRIS && o + 24 <= TX_SNAP_BUF.byteLength; step++) {
     const i = (debStart + step) % MAX_DEBRIS;
     debNext = (i + 1) % MAX_DEBRIS;
-    if (!world.dActive[i]) continue;
-    v.setUint8(o++, i & 255);
-    v.setUint8(o++, (i >>> 8) & 3);
-    v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.dPosX[i] * 32))), true); o += 2;
-    v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.dPosY[i] * 32))), true); o += 2;
-    v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.dPosZ[i] * 32))), true); o += 2;
-    v.setUint8(o++, Math.min(255, Math.round(world.dHalfX[i] * 24)));
-    v.setUint8(o++, Math.min(255, Math.round(world.dHalfY[i] * 24)));
-    v.setUint8(o++, Math.min(255, Math.round(world.dHalfZ[i] * 24)));
-    v.setUint8(o++, Math.min(255, Math.round(world.dColR[i] * 255)));
-    v.setUint8(o++, Math.min(255, Math.round(world.dColG[i] * 255)));
-    v.setUint8(o++, Math.min(255, Math.round(world.dColB[i] * 255)));
-    const qo = i * 4;
-    const qx = world.dQuat[qo], qy = world.dQuat[qo + 1], qz = world.dQuat[qo + 2];
-    const qw = (qx === 0 && qy === 0 && qz === 0 && world.dQuat[qo + 3] === 0) ? 1 : world.dQuat[qo + 3];
-    o = packSmallestThreeQuat(v, o, qx, qy, qz, qw);
+    if (!world.dActive[i] || world.dRagdollMask[i]) continue;
+    o = writeDebrisEntry(v, o, world, i);
     dCount++;
   }
   cursors.debris = debNext;
@@ -1107,6 +1129,7 @@ export class SnapshotInterpolator {
   private readonly pVz = new Float32Array(SNAP_RING_SIZE * MAX_PLAYERS);
   private readonly pYaw = new Float32Array(SNAP_RING_SIZE * MAX_PLAYERS);
   private readonly pPresent = new Uint8Array(SNAP_RING_SIZE * MAX_PLAYERS);
+  private readonly pAliveSnap = new Uint8Array(SNAP_RING_SIZE * MAX_PLAYERS);
   private head = 0;
   private count = 0;
   private lastArrivalMs = -1;
@@ -1152,6 +1175,7 @@ export class SnapshotInterpolator {
     const base = slot * MAX_PLAYERS;
     for (let i = 0; i < MAX_PLAYERS; i++) {
       this.pPresent[base + i] = world.pConnected[i];
+      this.pAliveSnap[base + i] = world.pAlive[i];
       this.pX[base + i] = world.pPosX[i];
       this.pY[base + i] = world.pPosY[i];
       this.pZ[base + i] = world.pPosZ[i];
@@ -1195,9 +1219,23 @@ export class SnapshotInterpolator {
       const baseB = idxB * MAX_PLAYERS;
       for (let i = 0; i < MAX_PLAYERS; i++) {
         if (i === localSlot || !this.pPresent[baseA + i] || !this.pPresent[baseB + i]) continue;
-        world.pPosX[i] = this.pX[baseA + i] + (this.pX[baseB + i] - this.pX[baseA + i]) * alpha;
-        world.pPosY[i] = this.pY[baseA + i] + (this.pY[baseB + i] - this.pY[baseA + i]) * alpha;
-        world.pPosZ[i] = this.pZ[baseA + i] + (this.pZ[baseB + i] - this.pZ[baseA + i]) * alpha;
+        const dxT = this.pX[baseB + i] - this.pX[baseA + i];
+        const dyT = this.pY[baseB + i] - this.pY[baseA + i];
+        const dzT = this.pZ[baseB + i] - this.pZ[baseA + i];
+        const respawned = this.pAliveSnap[baseA + i] === 0 && this.pAliveSnap[baseB + i] === 1;
+        if (respawned || dxT * dxT + dyT * dyT + dzT * dzT > 196) {
+          world.pPosX[i] = this.pX[baseB + i];
+          world.pPosY[i] = this.pY[baseB + i];
+          world.pPosZ[i] = this.pZ[baseB + i];
+          world.pVelX[i] = this.pVx[baseB + i];
+          world.pVelY[i] = this.pVy[baseB + i];
+          world.pVelZ[i] = this.pVz[baseB + i];
+          world.pYaw[i] = this.pYaw[baseB + i];
+          continue;
+        }
+        world.pPosX[i] = this.pX[baseA + i] + dxT * alpha;
+        world.pPosY[i] = this.pY[baseA + i] + dyT * alpha;
+        world.pPosZ[i] = this.pZ[baseA + i] + dzT * alpha;
         world.pYaw[i] = lerpAngle(this.pYaw[baseA + i], this.pYaw[baseB + i], alpha);
       }
       return;
@@ -1556,6 +1594,7 @@ export class DynamicBodyInterpolator {
 export class DebrisInterpolator {
   private readonly active = new Uint8Array(MAX_DEBRIS);
   private readonly seen = new Uint8Array(MAX_DEBRIS);
+  private readonly misses = new Uint8Array(MAX_DEBRIS);
   private readonly tPrev = new Float64Array(MAX_DEBRIS);
   private readonly tCurr = new Float64Array(MAX_DEBRIS);
   private readonly spanMs = new Float32Array(MAX_DEBRIS);
@@ -1649,10 +1688,14 @@ export class DebrisInterpolator {
     this.spanMs[id] = this.spanMs[id] > 0 ? this.spanMs[id] * 0.7 + clampedDt * 0.3 : clampedDt;
   }
 
-  public endSnapshot(): void {
+  public endSnapshot(isPartial = false): void {
     for (let i = 0; i < MAX_DEBRIS; i++) {
-      if (this.active[i] && !this.seen[i]) {
+      if (!this.active[i]) continue;
+      if (this.seen[i]) {
+        this.misses[i] = 0;
+      } else if (!isPartial || ++this.misses[i] >= 4) {
         this.active[i] = 0;
+        this.misses[i] = 0;
       }
     }
   }
@@ -2041,9 +2084,12 @@ export function applySnapshotPacket(
     const wins = view.getUint16(o, true); o += 2;
     const swing = view.getUint8(o++) / 200;
     const lunge = view.getUint8(o++) / 200;
+    const flags2 = view.getUint8(o++);
+    const pitch = view.getInt8(o++) / 80;
 
     if (slot >= MAX_PLAYERS) continue;
     const wasAlive = world.pAlive[slot];
+    const prevHp = world.pHp[slot];
     world.pConnected[slot] = 1;
     world.pAlive[slot] = (flags & 1) ? 1 : 0;
     world.pIsBot[slot] = (flags & 2) ? 1 : 0;
@@ -2059,6 +2105,14 @@ export function applySnapshotPacket(
     world.pWins[slot] = wins;
     world.pSwingTimer[slot] = swing;
     world.pLungeTimer[slot] = lunge;
+    if (slot !== localSlot) {
+      world.pClimbing[slot] = (flags2 & 1) ? 1 : 0;
+      world.pSwimming[slot] = (flags2 & 2) ? 1 : 0;
+      world.pPitch[slot] = pitch;
+    }
+    if ((wasAlive && world.pAlive[slot] && hp < prevHp) || (flags2 & 4)) {
+      if (world.pHitFlash[slot] < 0.18) world.pHitFlash[slot] = 0.18;
+    }
 
     if (slot === localSlot) {
       const srvGrounded = (flags & 128) ? 1 : 0;
@@ -2180,14 +2234,23 @@ export function applySnapshotPacket(
     }
   }
 
-  // Debris
+  // Debris (24 bytes each; preserve unseen slots for up to 4 snapshots when partial/capped to avoid 30 Hz flicker)
   const dCount = view.getUint8(o++);
-  world.dActive.fill(0);
-  world.debrisActiveCount = dCount;
-  for (let k = 0; k < dCount && o + 22 <= view.byteLength; k++) {
+  const isPartialDebris = dCount >= MAX_SNAP_DEBRIS;
+  if (!isPartialDebris) {
+    world.dActive.fill(0);
+    world.dSnapMisses.fill(0);
+  } else {
+    for (let i = 0; i < MAX_DEBRIS; i++) {
+      if (world.dActive[i]) world.dSnapMisses[i]++;
+    }
+  }
+  for (let k = 0; k < dCount && o + 24 <= view.byteLength; k++) {
     const lo = view.getUint8(o++);
     const hi = view.getUint8(o++);
-    const id = lo | (hi << 8);
+    const id = lo | ((hi & 3) << 8);
+    const ownerSlot = ((hi >>> 2) & 15) - 1;
+    const isRagdoll = (hi & 64) ? 1 : 0;
     const x = view.getInt16(o, true) / 32; o += 2;
     const y = view.getInt16(o, true) / 32; o += 2;
     const z = view.getInt16(o, true) / 32; o += 2;
@@ -2199,6 +2262,7 @@ export function applySnapshotPacket(
     const b = view.getUint8(o++) / 255;
     if (id < MAX_DEBRIS) {
       world.dActive[id] = 1;
+      world.dSnapMisses[id] = 0;
       world.dLife[id] = 2.0;
       world.dPosX[id] = x;
       world.dPosY[id] = y;
@@ -2211,10 +2275,29 @@ export function applySnapshotPacket(
       world.dColB[id] = b;
       const qo = id * 4;
       o = unpackSmallestThreeQuat(view, o, world.dQuat, qo);
+      world.dMat[id] = view.getUint8(o++);
+      world.dParam[id] = view.getUint8(o++);
+      world.dOwnerSlot[id] = ownerSlot;
+      world.dRagdollMask[id] = isRagdoll;
       onDebris?.(id, x, y, z, world.dQuat[qo], world.dQuat[qo + 1], world.dQuat[qo + 2], world.dQuat[qo + 3]);
     } else {
-      o += 6;
+      o += 8;
     }
+  }
+  if (isPartialDebris) {
+    let activeTotal = 0;
+    for (let i = 0; i < MAX_DEBRIS; i++) {
+      if (!world.dActive[i]) continue;
+      if (world.dSnapMisses[i] >= 4) {
+        world.dActive[i] = 0;
+        world.dSnapMisses[i] = 0;
+      } else {
+        activeTotal++;
+      }
+    }
+    world.debrisActiveCount = activeTotal;
+  } else {
+    world.debrisActiveCount = dCount;
   }
 
   // Scalable changed/destroyed brick delta sync (uint32 flags + RGBA visual + int16*32 position, 17 bytes each)
@@ -3639,7 +3722,7 @@ export class NetworkManager {
         this.onSnapDynBody,
         this.onSnapDebris
       );
-      this.debrisInterp.endSnapshot();
+      this.debrisInterp.endSnapshot(this.world.debrisActiveCount >= MAX_SNAP_DEBRIS);
       this.projInterp.onSnapshot(now, this.world, this.localSlot);
       if (this.localNeedsSnap || Number.isNaN(this.appliedCorrScratch[0])) {
         this.predSeq.fill(0);

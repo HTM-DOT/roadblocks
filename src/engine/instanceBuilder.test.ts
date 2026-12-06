@@ -1759,17 +1759,19 @@ test('17. (P1 #9) Grounded player/NPC contact shadows do NOT defeat static-camer
   const cam = makeCamera(0, 12, 35, 0, 2, 0);
   const batches = new RenderBatches();
 
-  // Frame 1: sorts the 4 static transparent bricks, appends 2 contact shadows at tail [4..6)
+  // Frame 1: sorts the 4 static transparent bricks; 2 contact shadows route to dedicated contactShadowBuf
   batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
   assert.equal(batches.staticBrickTranspCount, 4);
-  assert.equal(batches.brickTranspCount, 6);
+  assert.equal(batches.brickTranspCount, 4);
+  assert.equal(batches.contactShadowCount, 2);
   const ver1 = batches.staticBrickTranspVersion;
 
   // Frame 2: player moves slightly while grounded, camera stationary -> staticBrickTranspVersion MUST stay unchanged!
   w.pPosX[0] = 2.5;
   batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
   assert.equal(batches.staticBrickTranspCount, 4);
-  assert.equal(batches.brickTranspCount, 6);
+  assert.equal(batches.brickTranspCount, 4);
+  assert.equal(batches.contactShadowCount, 2);
   assert.equal(batches.staticBrickTranspVersion, ver1, 'grounded avatar contact shadows must not invalidate static transparent sort prefix');
 
   // Verify the 4 static transparent bricks remain sorted back-to-front at [0..4)
@@ -1961,4 +1963,70 @@ test('Track A #10 & #11: WebGL2 onContextRestored resets liveDecalVer, static sp
   assert.equal(glShadowFboBinds.length, 1, 'frame 1 should render shadow map once');
   glRenderer.render(cam.vp, cam.vp, cam.lvp, cam.camX, cam.camY, cam.camZ, 0.016, batches);
   assert.equal(glShadowFboBinds.length, 1, 'frame 2 with only static spheres must skip shadow pass');
+});
+
+test('Playtest Audit #1/#4/#8/#13/#14/#3/#25: contact shadows on wedges/swim/seat, ragdoll hat & custom shirt, 1st-person viewmodel, and shader parity', async () => {
+  const fs = await import('node:fs');
+  const gl2 = fs.readFileSync(new URL('./rendererWebGL2.ts', import.meta.url), 'utf8');
+  const gpu = fs.readFileSync(new URL('./rendererWebGPU.ts', import.meta.url), 'utf8');
+  // #1: Cascade 0 sampled without borderFade and blended smoothly into Cascade 1
+  assert.ok(gl2.includes('sampleShadowTile(p0, vec2(0.0, 0.0), vec2(0.5, 0.5), texel, 0.0010, false)'), 'WebGL2 Cascade 0 must skip borderFade');
+  assert.ok(gpu.includes('sampleShadowTile(uv0, p0.z, vec2<f32>(0.0, 0.0), vec2<f32>(0.5, 0.5), texel, 0.0010, false)'), 'WebGPU Cascade 0 must skip borderFade');
+  // #4: Smooth shadow distance fade instead of hard 170-stud cutoff
+  assert.ok(gl2.includes('smoothstep(185.0, 215.0, dist)') && !gl2.includes('dist > 170.0'), 'WebGL2 must smooth-fade shadows');
+  assert.ok(gpu.includes('smoothstep(185.0, 215.0, dist)') && !gpu.includes('dist <= 170.0'), 'WebGPU must smooth-fade shadows');
+  // #8: Skybox at z = 1.0 (not 0.9999)
+  assert.ok(gl2.includes('gl_Position = vec4(vNdc, 1.0, 1.0);') && gpu.includes('out.pos = vec4<f32>(p, 1.0, 1.0);'), 'Skybox z must be 1.0 in both backends');
+  // #13: Backface culling disabled for translucent pass + front-facing normal flip
+  assert.ok(gl2.includes('gl.disable(gl.CULL_FACE)') && gl2.includes('if (!gl_FrontFacing) N = -N;'), 'WebGL2 must render underwater water surface');
+  assert.ok(gpu.includes("cullMode: 'none'") && gpu.includes('if (!isFront) { N = -N; }'), 'WebGPU must render underwater water surface');
+
+  // #14: Contact shadow aligns to wedge ramp, respects scale, suppresses when swimming/seated
+  const w = new WorldState();
+  const wedgeIdx = w.addBrick(0, 2, 0, 6, 4, 8, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w.bShape[wedgeIdx] = SHAPE_WEDGE;
+  w.pConnected[0] = 1; w.pAlive[0] = 1; w.pGrounded[0] = 1;
+  w.pPosX[0] = 0; w.pPosY[0] = 4; w.pPosZ[0] = 0;
+  w.pStandingBrick[0] = wedgeIdx;
+  const cam = makeCamera(0, 10, 20, 0, 4, 0);
+  const b = new RenderBatches();
+  b.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(b.contactShadowCount, 1);
+  assert.equal(b.contactShadowBuf[20], 12, 'contact shadow must use MAT_CONTACT_SHADOW (12)');
+  assert.ok(Math.abs(b.contactShadowBuf[9]) > 0.1, 'contact shadow on wedge must be tilted along ramp slope');
+
+  // Suppress when swimming or seated
+  w.pSwimming[0] = 1;
+  b.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(b.contactShadowCount, 0, 'no contact shadow while swimming');
+  w.pSwimming[0] = 0;
+  w.pSeatedBrick[0] = wedgeIdx;
+  b.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(b.contactShadowCount, 0, 'no contact shadow while seated');
+  w.pSeatedBrick[0] = -1;
+
+  // #25: First-person viewmodel renders equipped tool when hideLocalSlot === 0
+  w.pToolSlot[0] = 1; // Sword
+  const bEmpty = new RenderBatches();
+  w.pToolSlot[0] = 0;
+  bEmpty.buildFromWorld(w, 0, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  const baseOpaque = bEmpty.brickOpaqueCount;
+  w.pToolSlot[0] = 1;
+  const bFp = new RenderBatches();
+  bFp.buildFromWorld(w, 0, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.ok(bFp.brickOpaqueCount > baseOpaque, '1st-person viewmodel must emit equipped tool geometry');
+
+  // #3: Ragdoll head debris with owner hat + torso debris with custom 16x16 shirt
+  w.pAlive[0] = 0;
+  w.pAvatar[7] = 1; // Crown / hat id 1
+  w.pHasCustomTShirt[0] = 1;
+  w.pCustomTShirt.fill(2); // solid non-transparent pixel color
+  const hIdx = w.spawnDebris(0, 5, 0, 0, 0, 0, 0.62, 0.62, 0.62, 1, 0.85, 0.2, 3 /* MAT_HEAD */, 3.0, 2);
+  w.dOwnerSlot[hIdx] = 0;
+  const tIdx = w.spawnDebris(0, 3, 0, 0, 0, 0, 1.0, 1.0, 0.5, 0.2, 0.4, 0.8, MAT_SMOOTH, 3.0, 255);
+  w.dOwnerSlot[tIdx] = 0;
+  const bRag = new RenderBatches();
+  bRag.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(bRag.headCount, 1, 'ragdoll head must route to head mesh');
+  assert.ok(bRag.brickOpaqueCount > 5, 'ragdoll hat and custom 16x16 shirt pixels must render');
 });

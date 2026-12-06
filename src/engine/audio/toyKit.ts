@@ -9,7 +9,7 @@ export type ToyKitId =
   | 'uiClick' | 'uiOpen' | 'uiClose' | 'uiNotify' | 'uiPurchase' | 'uiError'
   | 'bounce' | 'slash' | 'lunge' | 'rocket' | 'slingshot' | 'explosion'
   | 'clatter' | 'tileDrop' | 'checkpoint' | 'roundChime' | 'interact' | 'fallThud'
-  | 'impactPlastic' | 'impactSmooth' | 'impactMetal' | 'impactNeon';
+  | 'impactPlastic' | 'impactSmooth' | 'impactMetal' | 'impactNeon' | 'splash';
 
 const env = (decay: number, attack = 0.002) => ({ attack, decay, sustain: 0, release: 0 });
 /** Pitch curve gliding linearly in semitones from `a` to `b`. */
@@ -227,6 +227,14 @@ const RAW: Record<ToyKitId, unknown> = {
       { kind: 'body', material: 'plastic', baseFreq: 420, decay: 0.1, gain: 0.18 },
       { kind: 'tone', wave: 'sine', baseFreq: 1200, pitchCurve: glide(0, -5), gain: 0.04, env: env(0.08) },
       { kind: 'noise', filter: 'bandpass', cutoff: 2500, q: 2, gain: 0.1, env: env(0.04) },
+    ],
+  },
+  splash: {
+    duration: 0.34, volume: 0.72, variation: { pitch: 0.1, gain: 0.12 },
+    layers: [
+      { kind: 'noise', filter: 'bandpass', cutoff: 950, q: 1.3, gain: 0.24, env: env(0.28, 0.01) },
+      { kind: 'noise', filter: 'highpass', cutoff: 2400, q: 0.9, gain: 0.12, env: env(0.18, 0.006) },
+      { kind: 'tone', wave: 'sine', baseFreq: 340, pitchCurve: glide(-5, 9), gain: 0.10, env: env(0.16, 0.008) },
     ],
   },
 };

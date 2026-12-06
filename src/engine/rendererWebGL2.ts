@@ -1088,7 +1088,7 @@ vec3 evalTShirt(vec3 lp, vec3 ln, vec3 baseCol, int tid) {
   return baseCol;
 }
 
-float sampleShadowTile(vec3 proj, vec2 tileMin, vec2 tileScale, float texel, float bias) {
+float sampleShadowTile(vec3 proj, vec2 tileMin, vec2 tileScale, float texel, float bias, bool applyFade) {
   float depth = clamp(proj.z - bias, 0.0, 1.0);
   vec2 baseUv = tileMin + proj.xy * tileScale;
   vec2 uvLo = tileMin + vec2(texel);
@@ -1101,6 +1101,7 @@ float sampleShadowTile(vec3 proj, vec2 tileMin, vec2 tileScale, float texel, flo
     }
   }
   float rawShadow = sum / 9.0;
+  if (!applyFade) return rawShadow;
   float edgeDist = min(min(proj.x, 1.0 - proj.x), min(proj.y, 1.0 - proj.y));
   float borderFade = smoothstep(0.0, 0.06, edgeDist);
   return mix(1.0, rawShadow, borderFade);
@@ -1108,15 +1109,26 @@ float sampleShadowTile(vec3 proj, vec2 tileMin, vec2 tileScale, float texel, flo
 
 float sampleShadowCSM(vec4 lpNear, vec4 lpFar, float texel, float dist) {
   if (uCsmEnabled > 0.5) {
+    float distFade = smoothstep(185.0, 215.0, dist);
+    if (distFade >= 1.0) return 1.0;
     vec3 p0 = lpNear.xyz / lpNear.w * 0.5 + 0.5;
-    if (p0.x > 0.02 && p0.x < 0.98 && p0.y > 0.02 && p0.y < 0.98 && p0.z >= 0.0 && p0.z <= 1.0) {
-      return sampleShadowTile(p0, vec2(0.0, 0.0), vec2(0.5, 0.5), texel, 0.0010);
-    }
-    if (dist <= 170.0) {
+    float edge0 = min(min(p0.x, 1.0 - p0.x), min(p0.y, 1.0 - p0.y));
+    bool in0 = edge0 > 0.02 && p0.z >= 0.0 && p0.z <= 1.0;
+    if (in0) {
+      float s0 = sampleShadowTile(p0, vec2(0.0, 0.0), vec2(0.5, 0.5), texel, 0.0010, false);
+      if (edge0 >= 0.08) return mix(s0, 1.0, distFade);
       vec3 p1 = lpFar.xyz / lpFar.w * 0.5 + 0.5;
+      float s1 = 1.0;
       if (p1.x >= 0.0 && p1.x <= 1.0 && p1.y >= 0.0 && p1.y <= 1.0 && p1.z >= 0.0 && p1.z <= 1.0) {
-        return sampleShadowTile(p1, vec2(0.5, 0.0), vec2(0.5, 0.5), texel, 0.0022);
+        s1 = sampleShadowTile(p1, vec2(0.5, 0.0), vec2(0.5, 0.5), texel, 0.0022, true);
       }
+      float blend = smoothstep(0.02, 0.08, edge0);
+      return mix(mix(s1, s0, blend), 1.0, distFade);
+    }
+    vec3 p1 = lpFar.xyz / lpFar.w * 0.5 + 0.5;
+    if (p1.x >= 0.0 && p1.x <= 1.0 && p1.y >= 0.0 && p1.y <= 1.0 && p1.z >= 0.0 && p1.z <= 1.0) {
+      float s1 = sampleShadowTile(p1, vec2(0.5, 0.0), vec2(0.5, 0.5), texel, 0.0022, true);
+      return mix(s1, 1.0, distFade);
     }
     return 1.0;
   }
@@ -1125,7 +1137,7 @@ float sampleShadowCSM(vec4 lpNear, vec4 lpFar, float texel, float dist) {
   if (proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
     return 1.0;
   }
-  return sampleShadowTile(proj, vec2(0.0, 0.0), vec2(1.0, 1.0), texel, 0.0012);
+  return sampleShadowTile(proj, vec2(0.0, 0.0), vec2(1.0, 1.0), texel, 0.0012, true);
 }
 
 void main() {
@@ -1133,6 +1145,7 @@ void main() {
   vec3 sc = vParams.yzw;
   vec3 baseCol = vColor.rgb;
   vec3 N = normalize(vWorldNorm);
+  if (!gl_FrontFacing) N = -N;
   float specPow = 48.0;
   float specStr = 0.34;
   float emissive = 0.0;
@@ -1265,18 +1278,18 @@ void main() {
   vec3 skyAmb = mix(vec3(0.34, 0.43, 0.56), mix(uSkyHorizon.xyz, uSkyZenith.xyz, 0.50) * 0.54, 0.35);
   vec3 gndAmb = mix(vec3(0.18, 0.22, 0.30), uSkyHorizon.xyz * 0.24, 0.30);
   vec3 ambient = mix(gndAmb, skyAmb, hemi) * ambTint + vec3(flash * 0.45);
-  float shadow = (matType == 2 || ndotl <= 0.0 || dist > 170.0) ? 1.0 : sampleShadowCSM(vLightPos, vLightPosFar, uSunDir.w, dist);
+  float shadow = (matType == 2 || matType == 12 || ndotl <= 0.0 || dist > 220.0) ? 1.0 : sampleShadowCSM(vLightPos, vLightPosFar, uSunDir.w, dist);
   vec3 sunCol = uSunColor.xyz;
   float spec = pow(max(dot(N, H), 0.0), specPow) * specStr * shadow * step(0.01, ndotl);
   float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
 
-  vec3 lit = baseCol * (ambient + sunCol * ndotl * shadow * 0.88) + sunCol * spec;
+  vec3 lit = (matType == 12) ? baseCol : (baseCol * (ambient + sunCol * ndotl * shadow * 0.88) + sunCol * spec);
   if (matType == 11) {
     lit = mix(lit, uSkyHorizon.xyz * 0.95 + sunCol * 0.15, fresnel * 0.52);
   }
 
   // Distance LOD: skip point light loop beyond 220 studs
-  if (matType != 2 && uPointLightCount > 0 && dist < 220.0) {
+  if (matType != 2 && matType != 12 && uPointLightCount > 0 && dist < 220.0) {
     for (int pi = 0; pi < 16; pi++) {
       if (pi >= uPointLightCount) break;
       vec4 plP = uPointLightPos[pi];
@@ -1313,6 +1326,12 @@ void main() {
   vec3 softLit = lit / (vec3(1.0) + max(lit - vec3(1.0), vec3(0.0)) * 0.45);
   vec3 finalRgb = clamp(pow(clamp(softLit, 0.0, 1.35), vec3(0.96)), 0.0, 1.0);
   float outAlpha = (matType == 11) ? clamp(vColor.a + fresnel * 0.26, 0.35, 0.94) : vColor.a;
+  if (matType == 12) {
+    if (!gl_FrontFacing) discard;
+    float r2 = dot(vLocalPos.xz * 2.0, vLocalPos.xz * 2.0);
+    outAlpha *= 1.0 - smoothstep(0.30, 1.0, r2);
+    if (outAlpha <= 0.005) discard;
+  }
   fragColor = vec4(finalRgb, outAlpha);
 }
 `;
@@ -1323,7 +1342,7 @@ out vec2 vNdc;
 void main() {
   vec2 pts[3] = vec2[3](vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
   vNdc = pts[gl_VertexID];
-  gl_Position = vec4(vNdc, 0.9999, 1.0);
+  gl_Position = vec4(vNdc, 1.0, 1.0);
 }
 `;
 
@@ -1482,6 +1501,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
 
   private meshBrickOpaque!: GLMesh;
   private meshBrickTransp!: GLMesh;
+  private meshContactShadow!: GLMesh;
   private meshWedgeOpaque!: GLMesh;
   private meshWedgeTransp!: GLMesh;
   private meshHead!: GLMesh;
@@ -1610,6 +1630,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.meshSphereTransp = this.createMesh(sphere, MAX_SPHERE_TRANSP_INST);
     this.meshCylTransp = this.createMesh(propMeshes[PROP_CYL], MAX_CYL_TRANSP_INST);
     this.meshCwTransp = this.createMesh(propMeshes[PROP_CORNER_WEDGE], MAX_CW_TRANSP_INST);
+    this.meshContactShadow = this.createMesh(brick, 128);
 
     if (typeof gl.createFramebuffer === 'function' && typeof gl.createTexture === 'function') {
       const shadowTex = gl.createTexture();
@@ -2026,8 +2047,9 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.lastDrawCalls++;
     gl.depthFunc(gl.LESS);
 
-    // 4. Translucent bricks, wedges, spheres, cylinders, corner wedges & particles
+    // 4. Contact shadows & translucent bricks, wedges, spheres, cylinders, corner wedges & particles
     if (
+      batches.contactShadowCount > 0 ||
       batches.brickTranspCount > 0 ||
       batches.wedgeTranspCount > 0 ||
       batches.sphereTranspCount > 0 ||
@@ -2037,6 +2059,11 @@ export class WebGL2FallbackRenderer implements IRenderer {
       gl.useProgram(this.progMain);
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      if (batches.contactShadowCount > 0) {
+        this.uploadBatch(this.meshContactShadow, batches.contactShadowBuf, batches.contactShadowCount);
+        this.drawUploadedMesh(this.meshContactShadow, batches.contactShadowCount);
+      }
+      gl.disable(gl.CULL_FACE);
       if (batches.brickTranspCount > 0) {
         const brickTrPartial = sameBatches && batches.staticBrickTranspVersion === this.lastStaticBrickTranspVer;
         this.uploadStaticTrackedBatch(
@@ -2077,6 +2104,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
         }
         this.drawUploadedMesh(this.meshCwTransp, batches.cwTranspCount);
       }
+      gl.enable(gl.CULL_FACE);
       gl.disable(gl.BLEND);
     }
     gl.depthMask(true);
@@ -2085,6 +2113,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
     for (let k = 0; k < batches.propCount.length; k++) propTotal += batches.propCount[k];
     this.lastInstances =
       batches.brickOpaqueCount +
+      batches.contactShadowCount +
       batches.brickTranspCount +
       batches.wedgeOpaqueCount +
       batches.wedgeTranspCount +
@@ -2136,6 +2165,7 @@ export class WebGL2FallbackRenderer implements IRenderer {
         this.meshSphereTransp,
         this.meshCylTransp,
         this.meshCwTransp,
+        this.meshContactShadow,
         ...this.meshProps,
       ]) {
         gl.deleteVertexArray(m.vao);

@@ -146,6 +146,21 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
     this.waterBrickList.length = 0;
     this.jointEntries.length = 0;
     this.jointBrickSet.clear();
+    if (this.lastWorld && this.ragdolls.length > 0) {
+      const lw = this.lastWorld;
+      for (let r = 0; r < this.ragdolls.length; r++) {
+        const slots = this.ragdolls[r].debrisSlots;
+        for (let k = 0; k < slots.length; k++) {
+          const dIdx = slots[k];
+          lw.dRagdollMask[dIdx] = 0;
+          lw.dOwnerSlot[dIdx] = -1;
+          if (lw.dActive[dIdx]) {
+            lw.dActive[dIdx] = 0;
+            if (lw.debrisActiveCount > 0) lw.debrisActiveCount--;
+          }
+        }
+      }
+    }
     this.ragdolls.length = 0;
     this.staticColliderPresent.fill(0);
     this.hasStreamed.fill(0);
@@ -179,6 +194,7 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
   public spawnPlayerRagdoll(world: WorldState, slot: number): boolean {
     const R = RAPIER;
     if (!R || slot < 0 || slot >= MAX_PLAYERS) return false;
+    this.lastWorld = world;
     if (!this.rWorld) {
       this.rWorld = new R.World({ x: 0, y: -Math.abs(world.gravity || 38), z: 0 });
     }
@@ -199,28 +215,37 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
     );
 
     const avOff = slot * AVATAR_BYTES;
-    const headCol = getBrickRGB(world.pAvatar[avOff + 0]);
-    const torsoCol = getBrickRGB(world.pAvatar[avOff + 1]);
-    const lArmCol = getBrickRGB(world.pAvatar[avOff + 2]);
-    const rArmCol = getBrickRGB(world.pAvatar[avOff + 3]);
-    const lLegCol = getBrickRGB(world.pAvatar[avOff + 4]);
-    const rLegCol = getBrickRGB(world.pAvatar[avOff + 5]);
+    const look = world.pLook[slot];
+    const lc = look ? look.colors : null;
+    const ws = look ? look.w : 1;
+    const hs = look ? look.h : 1;
+    const headCol = getBrickRGB(lc && lc[0] >= 0 ? lc[0] : world.pAvatar[avOff + 0]);
+    const torsoCol = getBrickRGB(lc && lc[1] >= 0 ? lc[1] : world.pAvatar[avOff + 1]);
+    const lArmCol = getBrickRGB(lc && lc[2] >= 0 ? lc[2] : world.pAvatar[avOff + 2]);
+    const rArmCol = getBrickRGB(lc && lc[3] >= 0 ? lc[3] : world.pAvatar[avOff + 3]);
+    const lLegCol = getBrickRGB(lc && lc[4] >= 0 ? lc[4] : world.pAvatar[avOff + 4]);
+    const rLegCol = getBrickRGB(lc && lc[5] >= 0 ? lc[5] : world.pAvatar[avOff + 5]);
     const faceId = world.pAvatar[avOff + 6] || 0;
-    const tshirtId = world.pAvatar[avOff + 8] || 0;
+    const showCustomShirt = world.pHasCustomTShirt[slot] && !(look && look.hideShirt);
+    const tshirtId = world.pHasCustomTShirt[slot] || (look && look.hideShirt) ? 0 : (world.pAvatar[avOff + 8] || 0);
 
     const specs: Array<{
       ox: number; oy: number; hx: number; hy: number; hz: number;
       col: readonly [number, number, number]; mat: number; param: number;
       joint?: [number, number, number, number, number, number];
+      limits?: [number, number];
     }> = [
-      { ox: 0, oy: 3.0, hx: 1.0, hy: 1.0, hz: 0.5, col: torsoCol, mat: tshirtId > 0 ? MAT_TSHIRT : MAT_SMOOTH, param: tshirtId },
-      { ox: 0, oy: 4.55, hx: 0.62, hy: 0.62, hz: 0.62, col: headCol, mat: MAT_HEAD, param: faceId, joint: [0, 1.0, 0, 0, -0.62, 0] },
-      { ox: -1.5, oy: 3.0, hx: 0.48, hy: 0.98, hz: 0.48, col: lArmCol, mat: MAT_SMOOTH, param: 0, joint: [-1.0, 0.85, 0, 0.48, 0.85, 0] },
-      { ox: 1.5, oy: 3.0, hx: 0.48, hy: 0.98, hz: 0.48, col: rArmCol, mat: MAT_SMOOTH, param: 0, joint: [1.0, 0.85, 0, -0.48, 0.85, 0] },
-      { ox: -0.52, oy: 1.0, hx: 0.48, hy: 0.98, hz: 0.48, col: lLegCol, mat: MAT_SMOOTH, param: 0, joint: [-0.52, -1.0, 0, 0, 0.98, 0] },
-      { ox: 0.52, oy: 1.0, hx: 0.48, hy: 0.98, hz: 0.48, col: rLegCol, mat: MAT_SMOOTH, param: 0, joint: [0.52, -1.0, 0, 0, 0.98, 0] },
+      { ox: 0, oy: 3.0 * hs, hx: 1.0 * ws, hy: 1.0 * hs, hz: 0.5 * ws, col: torsoCol, mat: tshirtId > 0 ? MAT_TSHIRT : MAT_SMOOTH, param: showCustomShirt ? 255 : tshirtId },
+      { ox: 0, oy: 4.55 * hs, hx: 0.62 * ws, hy: 0.62 * hs, hz: 0.62 * ws, col: headCol, mat: MAT_HEAD, param: faceId, joint: [0, 1.0 * hs, 0, 0, -0.62 * hs, 0], limits: [-0.55, 0.55] },
+      { ox: -1.5 * ws, oy: 3.0 * hs, hx: 0.48 * ws, hy: 0.98 * hs, hz: 0.48 * ws, col: lArmCol, mat: MAT_SMOOTH, param: 0, joint: [-1.0 * ws, 0.85 * hs, 0, 0.48 * ws, 0.85 * hs, 0], limits: [-2.1, 1.2] },
+      { ox: 1.5 * ws, oy: 3.0 * hs, hx: 0.48 * ws, hy: 0.98 * hs, hz: 0.48 * ws, col: rArmCol, mat: MAT_SMOOTH, param: 0, joint: [1.0 * ws, 0.85 * hs, 0, -0.48 * ws, 0.85 * hs, 0], limits: [-2.1, 1.2] },
+      { ox: -0.52 * ws, oy: 1.0 * hs, hx: 0.48 * ws, hy: 0.98 * hs, hz: 0.48 * ws, col: lLegCol, mat: MAT_SMOOTH, param: 0, joint: [-0.52 * ws, -1.0 * hs, 0, 0, 0.98 * hs, 0], limits: [-1.1, 0.95] },
+      { ox: 0.52 * ws, oy: 1.0 * hs, hx: 0.48 * ws, hy: 0.98 * hs, hz: 0.48 * ws, col: rLegCol, mat: MAT_SMOOTH, param: 0, joint: [0.52 * ws, -1.0 * hs, 0, 0, 0.98 * hs, 0], limits: [-1.1, 0.95] },
     ];
 
+    const tipDir = world.rand() * Math.PI * 2;
+    const baseTipX = Math.cos(tipDir) * 3.5;
+    const baseTipZ = Math.sin(tipDir) * 3.5;
     const bodies: RAPIER_NS.RigidBody[] = [];
     const debrisSlots: number[] = [];
     for (let k = 0; k < specs.length; k++) {
@@ -230,13 +255,17 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       const rbDesc = R.RigidBodyDesc.dynamic()
         .setTranslation(wx, py + sp.oy, wz)
         .setRotation({ x: 0, y: qy, z: 0, w: qw })
-        .setLinearDamping(0.25)
-        .setAngularDamping(0.35);
+        .setLinearDamping(0.30)
+        .setAngularDamping(0.75);
       const rb = this.rWorld.createRigidBody(rbDesc);
-      this.scratchVec.x = vx;
-      this.scratchVec.y = vy + 3;
-      this.scratchVec.z = vz;
+      this.scratchVec.x = vx + (k === 0 ? baseTipX * 0.45 : (world.rand() - 0.5) * 2.5);
+      this.scratchVec.y = vy + 2.4 + (k === 1 ? 1.2 : 0);
+      this.scratchVec.z = vz + (k === 0 ? baseTipZ * 0.45 : (world.rand() - 0.5) * 2.5);
       rb.setLinvel(this.scratchVec, true);
+      this.scratchVec.x = baseTipX + (world.rand() - 0.5) * 3.2;
+      this.scratchVec.y = (world.rand() - 0.5) * 2.8;
+      this.scratchVec.z = baseTipZ + (world.rand() - 0.5) * 3.2;
+      rb.setAngvel(this.scratchVec, true);
       const col = R.ColliderDesc.cuboid(sp.hx, sp.hy, sp.hz).setDensity(1.0).setFriction(0.6);
       this.rWorld.createCollider(col, rb);
       bodies.push(rb);
@@ -248,15 +277,23 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
         this.scratchVec2.x = sp.joint[3];
         this.scratchVec2.y = sp.joint[4];
         this.scratchVec2.z = sp.joint[5];
-        const jData = R.JointData.spherical(this.scratchVec, this.scratchVec2);
-        const h = this.rWorld.createImpulseJoint(jData, bodies[0], rb, true);
-        h.setContactsEnabled(false);
+        if (sp.limits && typeof R.JointData.revolute === 'function') {
+          const jData = R.JointData.revolute(this.scratchVec, this.scratchVec2, { x: 1, y: 0, z: 0 });
+          const h = this.rWorld.createImpulseJoint(jData, bodies[0], rb, true) as RAPIER_NS.RevoluteImpulseJoint;
+          h.setLimits?.(sp.limits[0], sp.limits[1]);
+          h.setContactsEnabled(false);
+        } else {
+          const jData = R.JointData.spherical(this.scratchVec, this.scratchVec2);
+          const h = this.rWorld.createImpulseJoint(jData, bodies[0], rb, true);
+          h.setContactsEnabled(false);
+        }
       }
 
       const dIdx = world.spawnDebris(wx, py + sp.oy, wz, vx, vy, vz, sp.hx, sp.hy, sp.hz, sp.col[0], sp.col[1], sp.col[2], sp.mat, 3.0, sp.param);
       const qo = dIdx * 4;
       world.dQuat[qo] = 0; world.dQuat[qo + 1] = qy; world.dQuat[qo + 2] = 0; world.dQuat[qo + 3] = qw;
       world.dRagdollMask[dIdx] = 1;
+      if (k === 0 || k === 1) world.dOwnerSlot[dIdx] = slot;
       debrisSlots.push(dIdx);
     }
     this.ragdolls.push({ bodies, debrisSlots, life: 3.0, streamX: px, streamY: py, streamZ: pz });
@@ -466,6 +503,7 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
   public syncWorld(world: WorldState): void {
     const R = RAPIER;
     if (!rapierReady || !R) return;
+    this.lastWorld = world;
     this.dispose();
     this.lastWorld = world;
     world.physicsDirty = false;

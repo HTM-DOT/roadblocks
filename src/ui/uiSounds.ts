@@ -10,7 +10,7 @@ export function installUiSounds(root: HTMLElement): void {
   installed.add(root);
   const unlock = () => getSoundEngine().unlock();
   root.addEventListener('pointerdown', unlock, { capture: true });
-  root.addEventListener('keydown', unlock, { once: true, capture: true });
+  root.addEventListener('keydown', unlock, { capture: true });
   root.addEventListener('click', (e) => {
     const el = (e.target as Element | null)?.closest?.(CLICKABLE);
     if (!el || el.closest('[data-no-click-sound]')) return;
@@ -21,5 +21,7 @@ export function installUiSounds(root: HTMLElement): void {
 
 /** Cues share one cooldown key so chained cues (purchase → "Equipped" toast) play only the first. */
 export function uiSound(id: 'uiOpen' | 'uiClose' | 'uiNotify' | 'uiPurchase' | 'uiError'): void {
-  getSoundEngine().playPreset(id, undefined, undefined, undefined, { bus: 'ui', key: 'uiCue', cooldownMs: 300 });
+  const s = getSoundEngine();
+  s.unlock();
+  s.playPreset(id, undefined, undefined, undefined, { bus: 'ui', key: 'uiCue', cooldownMs: 300 });
 }

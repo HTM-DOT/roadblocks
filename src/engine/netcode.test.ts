@@ -1335,3 +1335,70 @@ test('Track B #11: BloxGameEngine.dispose() calls sound.stopAll() without dispos
   assert.match(disposeBody, /this\.sound\.stopAll\(\)/, 'dispose() must call this.sound.stopAll()');
   assert.doesNotMatch(disposeBody, /this\.sound\.dispose\(\)/, 'dispose() must NOT close the shared global SoundEngine singleton');
 });
+
+test('Playtest Audit #2/#5/#16/#17: ragdoll dMat/dParam/owner replication, remote climb/swim/pitch/hitFlash, partial debris non-flicker, and respawn/teleport snap', () => {
+  const srv = new WorldState();
+  const cli = new WorldState();
+  srv.pConnected[0] = 1; srv.pAlive[0] = 1;
+  srv.pConnected[1] = 1; srv.pAlive[1] = 1;
+  srv.pHp[1] = 80;
+  srv.pClimbing[1] = 1;
+  srv.pSwimming[1] = 1;
+  srv.pPitch[1] = -0.65;
+  srv.pHitFlash[1] = 0.22;
+
+  // Spawn ragdoll head & torso debris on server
+  const dHead = srv.spawnDebris(5, 6, 7, 0, 0, 0, 0.62, 0.62, 0.62, 1, 0.9, 0.2, 3 /* MAT_HEAD */, 3.0, 4);
+  srv.dRagdollMask[dHead] = 1;
+  srv.dOwnerSlot[dHead] = 1;
+  const dTorso = srv.spawnDebris(5, 4, 7, 0, 0, 0, 1.0, 1.0, 0.5, 0.1, 0.4, 0.9, 6 /* MAT_TSHIRT */, 3.0, 5);
+  srv.dRagdollMask[dTorso] = 1;
+  srv.dOwnerSlot[dTorso] = 1;
+
+  cli.pConnected[1] = 1; cli.pAlive[1] = 1; cli.pHp[1] = 100;
+  const pkt = encodeSnapshotPacket(srv, 1);
+  applySnapshotPacket(new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength), cli, 0);
+
+  // #2: dMat, dParam, dOwnerSlot, dRagdollMask replicated
+  assert.equal(cli.dActive[dHead], 1);
+  assert.equal(cli.dMat[dHead], 3);
+  assert.equal(cli.dParam[dHead], 4);
+  assert.equal(cli.dOwnerSlot[dHead], 1);
+  assert.equal(cli.dRagdollMask[dHead], 1);
+  assert.equal(cli.dMat[dTorso], 6);
+  assert.equal(cli.dParam[dTorso], 5);
+
+  // #5: pClimbing, pSwimming, pPitch, pHitFlash replicated
+  assert.equal(cli.pClimbing[1], 1);
+  assert.equal(cli.pSwimming[1], 1);
+  assert.ok(Math.abs(cli.pPitch[1] - (-0.65)) < 0.03);
+  assert.ok(cli.pHitFlash[1] >= 0.18, 'hitFlash must trigger on remote damage');
+
+  // #5: remote player climbing advances pAnimPhase during client stepWorld
+  cli.pGrounded[1] = 0;
+  cli.pVelY[1] = 12;
+  const phase0 = cli.pAnimPhase[1];
+  stepWorld(cli, 0.1, undefined, true, 0);
+  assert.ok(cli.pAnimPhase[1] > phase0, 'remote climbing player must advance pAnimPhase');
+
+  // #16: >64 active debris -> partial snapshot does NOT wipe unseen active debris immediately
+  for (let k = 0; k < 75; k++) {
+    srv.spawnDebris(k * 0.5, 3, 0, 0, 0, 0, 0.5, 0.5, 0.5, 1, 0, 0, 1, 5.0, 0);
+  }
+  const pkt1 = encodeSnapshotPacket(srv, 2);
+  applySnapshotPacket(new DataView(pkt1.buffer, pkt1.byteOffset, pkt1.byteLength), cli, 0);
+  const pkt2 = encodeSnapshotPacket(srv, 3);
+  applySnapshotPacket(new DataView(pkt2.buffer, pkt2.byteOffset, pkt2.byteLength), cli, 0);
+  assert.equal(cli.dActive[dHead], 1, 'ragdoll debris must be prioritized across partial snapshots');
+  assert.ok(cli.debrisActiveCount > 64, 'partial snapshots must retain unseen debris briefly to prevent 30Hz flicker');
+
+  // #17: SnapshotInterpolator snaps on teleport (>14 studs) and respawn (pAlive 0 -> 1)
+  const interp = new SnapshotInterpolator();
+  const wSnap = new WorldState();
+  wSnap.pConnected[1] = 1; wSnap.pAlive[1] = 1; wSnap.pPosX[1] = 0; wSnap.pPosY[1] = 2; wSnap.pPosZ[1] = 0;
+  interp.pushSnapshot(1000, wSnap);
+  wSnap.pPosX[1] = 50; // teleport > 14 studs
+  interp.pushSnapshot(1060, wSnap);
+  interp.sampleRemotePlayers(1080, 0, wSnap);
+  assert.equal(wSnap.pPosX[1], 50, 'teleport >14 studs must snap instead of sliding through walls');
+});

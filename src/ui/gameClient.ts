@@ -433,7 +433,7 @@ export class InPageGameClient implements HudBridge {
             <button id="gc-lb-toggle" type="button" tabindex="-1" class="sm:hidden classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer" aria-label="Toggle Players">Players</button>
             <button id="gc-shiftlock" type="button" tabindex="-1" class="hidden sm:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Shift-Lock</button>
             <button id="gc-audio" type="button" tabindex="-1" class="hidden sm:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">SFX On</button>
-            ${this.req.isStudioTest ? `<button id="gc-stop-test" type="button" tabindex="-1" class="rbx-btn-red text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer">Stop Testing</button><button id="gc-ds-toggle" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">DataStore</button><button id="gc-clear-test-data" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Clear Test Data</button>` : ""}<button id="gc-reset" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Reset [R]</button>
+            ${this.req.isStudioTest ? `<button id="gc-stop-test" type="button" tabindex="-1" class="rbx-btn-red text-white text-xs font-extrabold px-2.5 py-1 rounded cursor-pointer whitespace-nowrap">Stop Testing</button><button id="gc-ds-toggle" type="button" tabindex="-1" class="hidden md:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">DataStore</button><button id="gc-clear-test-data" type="button" tabindex="-1" class="hidden md:inline-flex items-center classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer whitespace-nowrap">Clear Test Data</button>` : ""}<button id="gc-reset" type="button" tabindex="-1" class="classic-btn text-white text-xs font-bold px-2 py-1 rounded cursor-pointer">Reset [R]</button>
           </div>
         </div>
 
@@ -444,7 +444,7 @@ export class InPageGameClient implements HudBridge {
         <div id="gc-disaster-card" class="fixed top-[108px] left-1/2 -translate-x-1/2 w-[340px] max-w-[calc(100vw-24px)] hud-card px-3.5 py-2.5 text-center hidden pointer-events-none z-30"></div>
 
         <!-- Spectator in Lobby Pill -->
-        <div id="gc-spectator-pill" class="fixed top-14 sm:top-auto sm:bottom-24 left-1/2 -translate-x-1/2 hud-card px-4 py-1 text-xs font-extrabold hidden pointer-events-none z-20"></div>
+        <div id="gc-spectator-pill" class="fixed bottom-24 left-1/2 -translate-x-1/2 max-w-[calc(100vw-24px)] truncate hud-card px-4 py-1 text-xs font-extrabold hidden pointer-events-none z-20"></div>
 
         <!-- Top-Left Classic Chat Box -->
         <div id="gc-chat-wrap" class="fixed top-12 left-3 w-[min(210px,54vw)] sm:w-80 z-20">
@@ -1080,6 +1080,9 @@ export class InPageGameClient implements HudBridge {
       this.resetTouchTracking();
     }
     if (this.disposed) return;
+    if (phase === 'playing' && this.pendingTeleportPlace) {
+      this.hideTeleportPrompt();
+    }
     const showMenu = phase === 'paused' && !this.pendingTeleportPlace;
     this.menuOverlay.classList.toggle('hidden', !showMenu);
     if (showMenu) this.renderMenuBody();
@@ -1245,12 +1248,25 @@ export class InPageGameClient implements HudBridge {
       if (!this.disasterAlertActive) this.disasterCardEl.classList.add('hidden');
     }
 
-    this.shiftBtn.textContent = shiftLock ? 'Shift-Lock: ON' : 'Shift-Lock';
+    // Creator Script HUD Stat pill (#gc-script-hud)
+    const hudLabel = world.customHudLabel ? world.customHudLabel.trim() : '';
+    if (hudLabel) {
+      const hudVal = world.customHudValue ? world.customHudValue.trim() : '';
+      this.scriptHudEl.textContent = hudVal ? `${hudLabel}: ${hudVal}` : hudLabel;
+      this.scriptHudEl.classList.remove('hidden');
+    } else {
+      this.scriptHudEl.classList.add('hidden');
+    }
 
-    // Health bar
+    this.shiftBtn.textContent = shiftLock ? 'Shift-Lock: ON' : 'Shift-Lock';
+    const audioOff = this.engine.sound.isMuted() || this.engine.sound.getVolume() <= 0.001;
+    this.audioBtn.textContent = audioOff ? 'SFX Off' : 'SFX On';
+
+    // Health bar (respects world.pMaxHp)
+    const maxHp = Math.max(1, Math.round(world.pMaxHp[localSlot] || 100));
     const hp = Math.max(0, Math.round(world.pHp[localSlot]));
-    const pct = Math.max(0, Math.min(100, hp));
-    this.hpTextEl.textContent = `${hp}`;
+    const pct = Math.max(0, Math.min(100, (hp / maxHp) * 100));
+    this.hpTextEl.textContent = maxHp !== 100 ? `${hp}/${maxHp}` : `${hp}`;
     this.hpFillEl.style.width = `${pct}%`;
     this.hpGhostEl.style.width = `${pct}%`;
     this.hpFillEl.style.backgroundColor = pct > 50 ? '#2ecc40' : pct > 25 ? '#f5c52b' : '#e03a2a';

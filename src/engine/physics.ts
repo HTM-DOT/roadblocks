@@ -57,6 +57,7 @@ export const MAT_WELD = 8;
 export const MAT_GLUE = 9;
 export const MAT_UNIVERSAL = 10;
 export const MAT_WATER = 11;
+export const MAT_CONTACT_SHADOW = 12;
 export const MAT_MAX = 11;
 
 // Brick flags (bitmask)
@@ -587,6 +588,8 @@ export class WorldState {
   public dActive = new Uint8Array(MAX_DEBRIS);
   public dSleeping = new Uint8Array(MAX_DEBRIS);
   public dRagdollMask = new Uint8Array(MAX_DEBRIS);
+  public dOwnerSlot = new Int8Array(MAX_DEBRIS).fill(-1);
+  public dSnapMisses = new Uint8Array(MAX_DEBRIS);
   public dPosX = new Float32Array(MAX_DEBRIS);
   public dPosY = new Float32Array(MAX_DEBRIS);
   public dPosZ = new Float32Array(MAX_DEBRIS);
@@ -930,6 +933,8 @@ export class WorldState {
     this.dParam.fill(0);
     this.dSleeping.fill(0);
     this.dRagdollMask.fill(0);
+    this.dOwnerSlot.fill(-1);
+    this.dSnapMisses.fill(0);
 
     this.projCursor = 0;
     this.prActive.fill(0);
@@ -2133,6 +2138,8 @@ export class WorldState {
     this.dActive[i] = 1;
     this.dSleeping[i] = 0;
     this.dRagdollMask[i] = 0;
+    this.dOwnerSlot[i] = -1;
+    this.dSnapMisses[i] = 0;
     this.dPosX[i] = x;
     this.dPosY[i] = y;
     this.dPosZ[i] = z;
@@ -2381,7 +2388,7 @@ export class WorldState {
     cb?.onPlayerSpawn?.(slot);
   }
 
-  public killPlayer(slot: number, attacker: number, cb?: SimCallbacks): void {
+  public killPlayer(slot: number, attacker: number, cb?: SimCallbacks, isClient = false): void {
     if (!this.pAlive[slot]) return;
     this.pAlive[slot] = 0;
     this.pHp[slot] = 0;
@@ -2414,49 +2421,61 @@ export class WorldState {
       }
     }
 
-    // 6-part R6 ragdoll (when Rapier backend is active) or classic brick-scatter death burst
-    const usedRagdoll = this.physicsBackend?.spawnPlayerRagdoll?.(this, slot) ?? false;
     const px = this.pPosX[slot];
     const py = this.pPosY[slot];
     const pz = this.pPosZ[slot];
-    if (!usedRagdoll) {
-      const parts: Array<[number, number, number, number, number, number]> = [
-        [0, 4.2, 0, 0.55, 0.55, 0.55], // head
-        [0, 2.7, 0, 0.95, 0.95, 0.48], // torso
-        [-1.3, 2.7, 0, 0.45, 0.95, 0.45], // L arm
-        [1.3, 2.7, 0, 0.45, 0.95, 0.45], // R arm
-        [-0.48, 0.95, 0, 0.45, 0.95, 0.45], // L leg
-        [0.48, 0.95, 0, 0.45, 0.95, 0.45], // R leg
-      ];
-      const avOff = slot * AVATAR_BYTES;
-      const limbCols = [
-        getBrickRGB(this.pAvatar[avOff + 0]),
-        getBrickRGB(this.pAvatar[avOff + 1]),
-        getBrickRGB(this.pAvatar[avOff + 2]),
-        getBrickRGB(this.pAvatar[avOff + 3]),
-        getBrickRGB(this.pAvatar[avOff + 4]),
-        getBrickRGB(this.pAvatar[avOff + 5]),
-      ];
-      const faceId = this.pAvatar[avOff + 6] || 0;
-      const tshirtId = this.pAvatar[avOff + 8] || 0;
-      const yaw = this.pYaw[slot] || 0;
-      const cy = Math.cos(yaw), sy = Math.sin(yaw);
-      for (let k = 0; k < 6; k++) {
-        const p = parts[k];
-        const ang = this.rand() * Math.PI * 2;
-        const spd = 6 + this.rand() * 10;
-        const col = limbCols[k];
-        const rx = p[0] * cy + p[2] * sy;
-        const rz = -p[0] * sy + p[2] * cy;
-        const mat = k === 0 ? MAT_HEAD : (k === 1 && tshirtId > 0 ? MAT_TSHIRT : MAT_SMOOTH);
-        const prm = k === 0 ? faceId : (k === 1 ? tshirtId : 0);
-        this.spawnDebris(
-          px + rx, py + p[1], pz + rz,
-          Math.cos(ang) * spd, 8 + this.rand() * 10, Math.sin(ang) * spd,
-          p[3], p[4], p[5],
-          col[0], col[1], col[2],
-          mat, 5.5, prm
-        );
+    // On online clients, do NOT spawn local Rapier bodies or mutate debris slots; the authoritative server replicates the ragdoll.
+    if (!isClient) {
+      // 6-part R6 ragdoll (when Rapier backend is active) or classic brick-scatter death burst
+      const usedRagdoll = this.physicsBackend?.spawnPlayerRagdoll?.(this, slot) ?? false;
+      if (!usedRagdoll) {
+        const look = this.pLook[slot];
+        const lc = look ? look.colors : null;
+        const ws = look ? look.w : 1;
+        const hs = look ? look.h : 1;
+        const parts: Array<[number, number, number, number, number, number]> = [
+          [0, 4.2 * hs, 0, 0.55 * ws, 0.55 * hs, 0.55 * ws], // head
+          [0, 2.7 * hs, 0, 0.95 * ws, 0.95 * hs, 0.48 * ws], // torso
+          [-1.3 * ws, 2.7 * hs, 0, 0.45 * ws, 0.95 * hs, 0.45 * ws], // L arm
+          [1.3 * ws, 2.7 * hs, 0, 0.45 * ws, 0.95 * hs, 0.45 * ws], // R arm
+          [-0.48 * ws, 0.95 * hs, 0, 0.45 * ws, 0.95 * hs, 0.45 * ws], // L leg
+          [0.48 * ws, 0.95 * hs, 0, 0.45 * ws, 0.95 * hs, 0.45 * ws], // R leg
+        ];
+        const avOff = slot * AVATAR_BYTES;
+        const limbCols = [
+          getBrickRGB(lc && lc[0] >= 0 ? lc[0] : this.pAvatar[avOff + 0]),
+          getBrickRGB(lc && lc[1] >= 0 ? lc[1] : this.pAvatar[avOff + 1]),
+          getBrickRGB(lc && lc[2] >= 0 ? lc[2] : this.pAvatar[avOff + 2]),
+          getBrickRGB(lc && lc[3] >= 0 ? lc[3] : this.pAvatar[avOff + 3]),
+          getBrickRGB(lc && lc[4] >= 0 ? lc[4] : this.pAvatar[avOff + 4]),
+          getBrickRGB(lc && lc[5] >= 0 ? lc[5] : this.pAvatar[avOff + 5]),
+        ];
+        const faceId = this.pAvatar[avOff + 6] || 0;
+        const showCustomShirt = this.pHasCustomTShirt[slot] && !(look && look.hideShirt);
+        const tshirtId = this.pHasCustomTShirt[slot] || (look && look.hideShirt) ? 0 : (this.pAvatar[avOff + 8] || 0);
+        const yaw = this.pYaw[slot] || 0;
+        const cy = Math.cos(yaw), sy = Math.sin(yaw);
+        const qy = Math.sin(yaw * 0.5), qw = Math.cos(yaw * 0.5);
+        for (let k = 0; k < 6; k++) {
+          const p = parts[k];
+          const ang = this.rand() * Math.PI * 2;
+          const spd = 6 + this.rand() * 10;
+          const col = limbCols[k];
+          const rx = p[0] * cy + p[2] * sy;
+          const rz = -p[0] * sy + p[2] * cy;
+          const mat = k === 0 ? MAT_HEAD : (k === 1 && tshirtId > 0 ? MAT_TSHIRT : MAT_SMOOTH);
+          const prm = k === 0 ? faceId : (k === 1 ? (showCustomShirt ? 255 : tshirtId) : 0);
+          const dIdx = this.spawnDebris(
+            px + rx, py + p[1], pz + rz,
+            Math.cos(ang) * spd, 8 + this.rand() * 10, Math.sin(ang) * spd,
+            p[3], p[4], p[5],
+            col[0], col[1], col[2],
+            mat, 5.5, prm
+          );
+          const qo = dIdx * 4;
+          this.dQuat[qo] = 0; this.dQuat[qo + 1] = qy; this.dQuat[qo + 2] = 0; this.dQuat[qo + 3] = qw;
+          if (k === 0 || k === 1) this.dOwnerSlot[dIdx] = slot;
+        }
       }
     }
     for (let p = 0; p < 14; p++) {
@@ -3215,6 +3234,10 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
         const rHoriz = Math.hypot(world.pVelX[i], world.pVelZ[i]);
         if (world.pGrounded[i] && rHoriz > 0.6) {
           world.pAnimPhase[i] += rHoriz * dt * 0.58;
+        } else if (world.pClimbing[i] && Math.abs(world.pVelY[i]) > 0.5) {
+          world.pAnimPhase[i] += Math.abs(world.pVelY[i]) * dt * 0.75;
+        } else if (world.pSwimming[i] && (rHoriz > 0.4 || Math.abs(world.pVelY[i]) > 0.4)) {
+          world.pAnimPhase[i] += Math.max(rHoriz, Math.abs(world.pVelY[i])) * dt * 0.55;
         }
       }
       continue;
@@ -3403,7 +3426,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
         if (!hit) continue;
         if (hasTag) cb?.onBrickTouch?.(i, b);
         if (flags & BF_KILL) {
-          world.killPlayer(i, -1, isClient ? undefined : cb);
+          world.killPlayer(i, -1, isClient ? undefined : cb, isClient);
           return;
         }
         if ((flags & BF_PORTAL) && world.mode === MODE_HUB && !world.pIsBot[i]) {
@@ -3421,7 +3444,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
         }
       }
       if (spy < world.killPlaneY) {
-        world.killPlayer(i, -1, isClient ? undefined : cb);
+        world.killPlayer(i, -1, isClient ? undefined : cb, isClient);
       }
       return;
     }
@@ -4037,7 +4060,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
       cb?.onSfx?.(SFX_FALL_THUD, px, py, pz, i);
       if (world.pHp[i] <= 0) {
         world.pPosX[i] = px; world.pPosY[i] = py; world.pPosZ[i] = pz;
-        world.killPlayer(i, -1, isClient ? undefined : cb);
+        world.killPlayer(i, -1, isClient ? undefined : cb, isClient);
         return;
       }
     }
@@ -4108,7 +4131,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     }
     if (flags & BF_KILL) {
       world.pPosX[i] = px; world.pPosY[i] = py; world.pPosZ[i] = pz;
-      world.killPlayer(i, -1, isClient ? undefined : cb);
+      world.killPlayer(i, -1, isClient ? undefined : cb, isClient);
       return;
     }
     if ((flags & BF_PORTAL) && world.mode === MODE_HUB && !world.pIsBot[i]) {
@@ -4129,7 +4152,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     world.pHitFlash[i] = 0.15;
     if (world.pHp[i] <= 0) {
       world.pPosX[i] = px; world.pPosY[i] = py; world.pPosZ[i] = pz;
-      world.killPlayer(i, -1, isClient ? undefined : cb);
+      world.killPlayer(i, -1, isClient ? undefined : cb, isClient);
       return;
     }
   }
@@ -4137,7 +4160,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
   // Void fall death
   if (py < world.killPlaneY) {
     world.pPosX[i] = px; world.pPosY[i] = py; world.pPosZ[i] = pz;
-    world.killPlayer(i, -1, isClient ? undefined : cb);
+    world.killPlayer(i, -1, isClient ? undefined : cb, isClient);
     return;
   }
 

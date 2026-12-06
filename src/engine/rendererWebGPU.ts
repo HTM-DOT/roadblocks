@@ -1132,7 +1132,7 @@ fn evalTShirt(lp: vec3<f32>, ln: vec3<f32>, baseCol: vec3<f32>, tid: i32) -> vec
   return baseCol;
 }
 
-fn sampleShadowTile(uv: vec2<f32>, pz: f32, tileMin: vec2<f32>, tileScale: vec2<f32>, texel: f32, bias: f32) -> f32 {
+fn sampleShadowTile(uv: vec2<f32>, pz: f32, tileMin: vec2<f32>, tileScale: vec2<f32>, texel: f32, bias: f32, applyFade: bool) -> f32 {
   let depth = clamp(pz - bias, 0.0, 1.0);
   let baseUv = tileMin + uv * tileScale;
   let uvLo = tileMin + vec2<f32>(texel, texel);
@@ -1145,6 +1145,7 @@ fn sampleShadowTile(uv: vec2<f32>, pz: f32, tileMin: vec2<f32>, tileScale: vec2<
     }
   }
   let pcfVis = sum / 9.0;
+  if (!applyFade) { return pcfVis; }
   let edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5));
   let fade = smoothstep(0.44, 0.50, edge);
   return mix(pcfVis, 1.0, fade);
@@ -1152,17 +1153,28 @@ fn sampleShadowTile(uv: vec2<f32>, pz: f32, tileMin: vec2<f32>, tileScale: vec2<
 
 fn sampleShadowCSM(lpNear: vec4<f32>, lpFar: vec4<f32>, texel: f32, dist: f32) -> f32 {
   if (frame.pointLightInfo.y > 0.5) {
+    let distFade = smoothstep(185.0, 215.0, dist);
+    if (distFade >= 1.0) { return 1.0; }
     let p0 = lpNear.xyz / lpNear.w;
     let uv0 = vec2<f32>(p0.x * 0.5 + 0.5, 0.5 - p0.y * 0.5);
-    if (uv0.x > 0.02 && uv0.x < 0.98 && uv0.y > 0.02 && uv0.y < 0.98 && p0.z >= 0.0 && p0.z <= 1.0) {
-      return sampleShadowTile(uv0, p0.z, vec2<f32>(0.0, 0.0), vec2<f32>(0.5, 0.5), texel, 0.0010);
-    }
-    if (dist <= 170.0) {
+    let edge0 = min(min(uv0.x, 1.0 - uv0.x), min(uv0.y, 1.0 - uv0.y));
+    if (edge0 > 0.02 && p0.z >= 0.0 && p0.z <= 1.0) {
+      let s0 = sampleShadowTile(uv0, p0.z, vec2<f32>(0.0, 0.0), vec2<f32>(0.5, 0.5), texel, 0.0010, false);
+      if (edge0 >= 0.08) { return mix(s0, 1.0, distFade); }
       let p1 = lpFar.xyz / lpFar.w;
       let uv1 = vec2<f32>(p1.x * 0.5 + 0.5, 0.5 - p1.y * 0.5);
+      var s1 = 1.0;
       if (uv1.x >= 0.0 && uv1.x <= 1.0 && uv1.y >= 0.0 && uv1.y <= 1.0 && p1.z >= 0.0 && p1.z <= 1.0) {
-        return sampleShadowTile(uv1, p1.z, vec2<f32>(0.5, 0.0), vec2<f32>(0.5, 0.5), texel, 0.0022);
+        s1 = sampleShadowTile(uv1, p1.z, vec2<f32>(0.5, 0.0), vec2<f32>(0.5, 0.5), texel, 0.0022, true);
       }
+      let blend = smoothstep(0.02, 0.08, edge0);
+      return mix(mix(s1, s0, blend), 1.0, distFade);
+    }
+    let p1 = lpFar.xyz / lpFar.w;
+    let uv1 = vec2<f32>(p1.x * 0.5 + 0.5, 0.5 - p1.y * 0.5);
+    if (uv1.x >= 0.0 && uv1.x <= 1.0 && uv1.y >= 0.0 && uv1.y <= 1.0 && p1.z >= 0.0 && p1.z <= 1.0) {
+      let s1 = sampleShadowTile(uv1, p1.z, vec2<f32>(0.5, 0.0), vec2<f32>(0.5, 0.5), texel, 0.0022, true);
+      return mix(s1, 1.0, distFade);
     }
     return 1.0;
   }
@@ -1172,15 +1184,16 @@ fn sampleShadowCSM(lpNear: vec4<f32>, lpFar: vec4<f32>, texel: f32, dist: f32) -
   if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || proj.z < 0.0 || proj.z > 1.0) {
     return 1.0;
   }
-  return sampleShadowTile(uv, proj.z, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), texel, 0.0012);
+  return sampleShadowTile(uv, proj.z, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0), texel, 0.0012, true);
 }
 
 @fragment
-fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
+fn fs_main(in: VSOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4<f32> {
   let matType = i32(in.params.x + 0.5);
   let scale = in.params.yzw;
   var baseCol = in.color.rgb;
   var N = normalize(in.worldNorm);
+  if (!isFront) { N = -N; }
   var specPower = 48.0;
   var specStrength = 0.34;
   var emissive = 0.0;
@@ -1325,7 +1338,7 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   let ndotl = max(dot(N, L), 0.0);
   var shadow = 1.0;
   // Distance LOD: skip 9-tap PCF beyond shadow frustum (95 studs)
-  if (matType != 2 && ndotl > 0.0 && dist <= 170.0) {
+  if (matType != 2 && matType != 12 && ndotl > 0.0 && dist <= 220.0) {
     shadow = sampleShadowCSM(in.lightPos, in.lightPosFar, frame.sunDir.w, dist);
   }
 
@@ -1340,14 +1353,14 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   let spec = pow(max(dot(N, H), 0.0), specPower) * specStrength * shadow * step(0.01, ndotl);
   let fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0);
 
-  var lit = baseCol * (ambient + sunCol * ndotl * shadow * 0.88) + sunCol * spec;
+  var lit = select(baseCol * (ambient + sunCol * ndotl * shadow * 0.88) + sunCol * spec, baseCol, matType == 12);
   if (matType == 11) {
     lit = mix(lit, frame.skyHorizon.xyz * 0.95 + sunCol * 0.15, fresnel * 0.52);
   }
 
   // Distance LOD: skip point light loop beyond 220 studs
   let plCount = i32(frame.pointLightInfo.x + 0.5);
-  if (matType != 2 && plCount > 0 && dist < 220.0) {
+  if (matType != 2 && matType != 12 && plCount > 0 && dist < 220.0) {
     for (var pi: i32 = 0; pi < 16; pi = pi + 1) {
       if (pi >= plCount) { break; }
       let plP = frame.pointLightPos[pi];
@@ -1383,7 +1396,13 @@ fn fs_main(in: VSOut) -> @location(0) vec4<f32> {
   // Crisp BrickColor response with gentle HDR highlight rolloff only above 1.0
   let softLit = lit / (vec3<f32>(1.0) + max(lit - vec3<f32>(1.0), vec3<f32>(0.0)) * 0.45);
   let finalRgb = clamp(pow(clamp(softLit, vec3<f32>(0.0), vec3<f32>(1.35)), vec3<f32>(0.96)), vec3<f32>(0.0), vec3<f32>(1.0));
-  let outAlpha = select(in.color.a, clamp(in.color.a + fresnel * 0.26, 0.35, 0.94), matType == 11);
+  var outAlpha = select(in.color.a, clamp(in.color.a + fresnel * 0.26, 0.35, 0.94), matType == 11);
+  if (matType == 12) {
+    if (!isFront) { discard; }
+    let r2 = dot(in.localPos.xz * 2.0, in.localPos.xz * 2.0);
+    outAlpha *= 1.0 - smoothstep(0.30, 1.0, r2);
+    if (outAlpha <= 0.005) { discard; }
+  }
   return vec4<f32>(finalRgb, outAlpha);
 }
 `;
@@ -1407,7 +1426,7 @@ fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
   );
   let p = pts[vid];
   var out: SkyOut;
-  out.pos = vec4<f32>(p, 0.9999, 1.0);
+  out.pos = vec4<f32>(p, 1.0, 1.0);
   out.ndc = p;
   return out;
 }
@@ -1555,6 +1574,7 @@ export class WebGPURenderer implements IRenderer {
 
   private instBrickOpaqueBuf: GPUBuffer;
   private instBrickTranspBuf: GPUBuffer;
+  private instContactShadowBuf: GPUBuffer;
   private instWedgeOpaqueBuf: GPUBuffer;
   private instWedgeTranspBuf: GPUBuffer;
   private instHeadBuf: GPUBuffer;
@@ -1584,6 +1604,7 @@ export class WebGPURenderer implements IRenderer {
   private shadowBG_Sphere: GPUBindGroup;
   private mainBG_Brick: GPUBindGroup;
   private mainBG_Transp: GPUBindGroup;
+  private mainBG_ContactShadow: GPUBindGroup;
   private mainBG_Wedge: GPUBindGroup;
   private mainBG_WedgeTransp: GPUBindGroup;
   private mainBG_Head: GPUBindGroup;
@@ -1700,6 +1721,7 @@ export class WebGPURenderer implements IRenderer {
     this.instSphereTranspBuf = mkInst(MAX_SPHERE_TRANSP_INST);
     this.instCylTranspBuf = mkInst(MAX_CYL_TRANSP_INST);
     this.instCwTranspBuf = mkInst(MAX_CW_TRANSP_INST);
+    this.instContactShadowBuf = mkInst(128);
 
     this.meshBrick = this.uploadMesh(buildBeveledBrickMesh());
     this.meshWedge = this.uploadMesh(buildWedgeMesh());
@@ -1756,6 +1778,7 @@ export class WebGPURenderer implements IRenderer {
     this.shadowBG_Props = this.instPropBufs.map((b) => mkShadowBG(b));
     this.mainBG_Brick = this.mkMainBG(this.opaquePipe, this.instBrickOpaqueBuf);
     this.mainBG_Transp = this.mkMainBG(this.transpPipe, this.instBrickTranspBuf);
+    this.mainBG_ContactShadow = this.mkMainBG(this.transpPipe, this.instContactShadowBuf);
     this.mainBG_Wedge = this.mkMainBG(this.opaquePipe, this.instWedgeOpaqueBuf);
     this.mainBG_WedgeTransp = this.mkMainBG(this.transpPipe, this.instWedgeTranspBuf);
     this.mainBG_Head = this.mkMainBG(this.opaquePipe, this.instHeadBuf);
@@ -1946,7 +1969,7 @@ export class WebGPURenderer implements IRenderer {
           },
         }],
       },
-      primitive: { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'back' },
+      primitive: { topology: 'triangle-list', frontFace: 'ccw', cullMode: 'none' },
       depthStencil: { format: 'depth24plus', depthWriteEnabled: false, depthCompare: 'less' },
       multisample: { count: sampleCount },
     });
@@ -2129,6 +2152,7 @@ export class WebGPURenderer implements IRenderer {
   private rebuildMainBindGroups(): void {
     this.mainBG_Brick = this.mkMainBG(this.opaquePipe, this.instBrickOpaqueBuf);
     this.mainBG_Transp = this.mkMainBG(this.transpPipe, this.instBrickTranspBuf);
+    this.mainBG_ContactShadow = this.mkMainBG(this.transpPipe, this.instContactShadowBuf);
     this.mainBG_Wedge = this.mkMainBG(this.opaquePipe, this.instWedgeOpaqueBuf);
     this.mainBG_WedgeTransp = this.mkMainBG(this.transpPipe, this.instWedgeTranspBuf);
     this.mainBG_Head = this.mkMainBG(this.opaquePipe, this.instHeadBuf);
@@ -2273,6 +2297,13 @@ export class WebGPURenderer implements IRenderer {
         );
       }
       this.lastStaticBrickVer = batches.staticBrickOpaqueVersion;
+    }
+    if (batches.contactShadowCount > 0) {
+      this.device.queue.writeBuffer(
+        this.instContactShadowBuf, 0,
+        batches.contactShadowBuf.buffer, batches.contactShadowBuf.byteOffset,
+        batches.contactShadowCount * INSTANCE_BYTES
+      );
     }
     if (sameBatches && batches.staticBrickTranspVersion === this.lastStaticBrickTranspVer) {
       const staticCount = batches.staticBrickTranspCount;
@@ -2538,6 +2569,7 @@ export class WebGPURenderer implements IRenderer {
 
     // Translucent neon portals, acid flood, wedges, spheres, cylinders, corner wedges, & particles
     if (
+      batches.contactShadowCount > 0 ||
       batches.brickTranspCount > 0 ||
       batches.wedgeTranspCount > 0 ||
       batches.sphereTranspCount > 0 ||
@@ -2545,6 +2577,13 @@ export class WebGPURenderer implements IRenderer {
       batches.cwTranspCount > 0
     ) {
       rp.setPipeline(this.transpPipe);
+      if (batches.contactShadowCount > 0) {
+        rp.setBindGroup(0, this.mainBG_ContactShadow);
+        rp.setVertexBuffer(0, this.meshBrick.vb);
+        rp.setIndexBuffer(this.meshBrick.ib, 'uint16');
+        rp.drawIndexed(this.meshBrick.indexCount, batches.contactShadowCount);
+        draws++;
+      }
       if (batches.brickTranspCount > 0) {
         rp.setBindGroup(0, this.mainBG_Transp);
         rp.setVertexBuffer(0, this.meshBrick.vb);
@@ -2611,6 +2650,7 @@ export class WebGPURenderer implements IRenderer {
     for (let k = 0; k < batches.propCount.length; k++) propTotal += batches.propCount[k];
     this.lastInstances =
       batches.brickOpaqueCount +
+      batches.contactShadowCount +
       batches.brickTranspCount +
       batches.wedgeOpaqueCount +
       batches.wedgeTranspCount +
@@ -2641,6 +2681,7 @@ export class WebGPURenderer implements IRenderer {
     this.frameUniformBuf.destroy();
     this.instBrickOpaqueBuf.destroy();
     this.instBrickTranspBuf.destroy();
+    this.instContactShadowBuf.destroy();
     this.instWedgeOpaqueBuf.destroy();
     this.instWedgeTranspBuf.destroy();
     this.instHeadBuf.destroy();

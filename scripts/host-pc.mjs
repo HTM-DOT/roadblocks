@@ -1,4 +1,5 @@
-// Roadblocks Self-Hosted PC Launcher (Local Node Server + Cloudflare Tunnel + GitHub Discovery).
+// Roadblocks Self-Hosted PC Launcher (Local Node Server + Tailscale Funnel or Cloudflare Tunnel + GitHub Discovery).
+// Tailscale Funnel (stable *.ts.net URL, but routed via New York) is opt-in: ROADBLOCKS_TUNNEL=tailscale.
 // Named Tunnel (optional fixed domain): set CLOUDFLARED_TUNNEL_TOKEN=<token> and ROADBLOCKS_PUBLIC_URL=https://api.yourdomain.com
 // before running `npm run host:pc`. Default mode uses a free Quick Tunnel (no account or credit card required).
 
@@ -13,19 +14,39 @@ const BACKUP_DIR = path.join(ROOT, 'data', 'backups');
 const MAX_BACKUPS = 10;
 const DISCOVERY_BRANCH = 'server-endpoint';
 
-function findCloudflared() {
-  const candidates = [
-    'cloudflared',
-    path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Links', 'cloudflared.exe'),
-    'C:\\Program Files (x86)\\cloudflared\\cloudflared.exe',
-    'C:\\Program Files\\cloudflared\\cloudflared.exe',
-  ];
+function findBin(candidates) {
   for (const bin of candidates) {
     if (!bin) continue;
     const probe = spawnSync(bin, ['--version'], { encoding: 'utf8', windowsHide: true });
     if (probe.status === 0) return bin;
   }
   return null;
+}
+
+function findCloudflared() {
+  return findBin([
+    'cloudflared',
+    path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Links', 'cloudflared.exe'),
+    'C:\\Program Files (x86)\\cloudflared\\cloudflared.exe',
+    'C:\\Program Files\\cloudflared\\cloudflared.exe',
+  ]);
+}
+
+// Tailscale Funnel gives a stable https://<machine>.<tailnet>.ts.net URL that networks blocking
+// *.trycloudflare.com still reach. Returns { bin, url } when installed and logged in, else null.
+function findTailscaleFunnel() {
+  const bin = findBin(['tailscale', 'C:\\Program Files\\Tailscale\\tailscale.exe']);
+  if (!bin) return null;
+  const res = spawnSync(bin, ['status', '--json'], { encoding: 'utf8', windowsHide: true });
+  if (res.status !== 0) return null;
+  try {
+    const status = JSON.parse(res.stdout);
+    const dnsName = String(status?.Self?.DNSName || '').replace(/\.$/, '');
+    if (status?.BackendState !== 'Running' || !dnsName) return null;
+    return { bin, url: `https://${dnsName}` };
+  } catch {
+    return null;
+  }
 }
 
 function backupDatabase() {
@@ -88,10 +109,18 @@ async function waitForHealth(url, attempts = 25, delayMs = 1000) {
 }
 
 async function main() {
-  const cloudflaredBin = findCloudflared();
-  if (!cloudflaredBin) {
-    console.error('[host-pc] cloudflared not found. Install it with:');
+  const namedToken = process.env.CLOUDFLARED_TUNNEL_TOKEN?.trim();
+  const namedPublicUrl = process.env.ROADBLOCKS_PUBLIC_URL?.trim().replace(/\/$/, '');
+  // Cloudflare first: its edge is in-country (~20 ms), while Funnel ingress is in New York (~75 ms each way,
+  // measured 2026-12-04), which made external players lag. Funnel only with ROADBLOCKS_TUNNEL=tailscale or no cloudflared.
+  const wantFunnel = !namedToken && process.env.ROADBLOCKS_TUNNEL === 'tailscale';
+  const cloudflaredBin = wantFunnel ? null : findCloudflared();
+  const funnel = !cloudflaredBin && !namedToken ? findTailscaleFunnel() : null;
+  if (!funnel && !cloudflaredBin) {
+    console.error('[host-pc] No tunnel available. Install cloudflared (recommended, lowest latency):');
     console.error('  winget install --id Cloudflare.cloudflared -e');
+    console.error('or install and log in to Tailscale (Funnel fallback):');
+    console.error('  winget install --id Tailscale.Tailscale -e');
     process.exit(1);
   }
 
@@ -162,24 +191,6 @@ async function main() {
     `[host-pc] Local server healthy: storage=${localHealth.storage} users=${localHealth.users} places=${localHealth.communityPlaces}`
   );
 
-  const namedToken = process.env.CLOUDFLARED_TUNNEL_TOKEN?.trim();
-  const namedPublicUrl = process.env.ROADBLOCKS_PUBLIC_URL?.trim().replace(/\/$/, '');
-  const cfArgs = namedToken
-    ? ['tunnel', '--no-autoupdate', 'run', '--token', namedToken]
-    : ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${PORT}`];
-
-  console.log(
-    namedToken
-      ? '[host-pc] Opening Named Cloudflare Tunnel...'
-      : '[host-pc] Opening free Cloudflare Quick Tunnel...'
-  );
-
-  tunnelProc = spawn(cloudflaredBin, cfArgs, {
-    cwd: ROOT,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: true,
-  });
-
   let publishedUrl = '';
   const onTunnelReady = async (url) => {
     if (publishedUrl) return;
@@ -205,6 +216,34 @@ async function main() {
     console.log('============================================================');
     console.log('');
   };
+
+  if (funnel) {
+    // Foreground funnel: stops with this process. Inherit stdio so a "enable Funnel" link is visible.
+    console.log(`[host-pc] Opening Tailscale Funnel (${funnel.url})...`);
+    tunnelProc = spawn(funnel.bin, ['funnel', String(PORT)], { cwd: ROOT, stdio: 'inherit', windowsHide: true });
+    tunnelProc.on('exit', (code) => {
+      console.error(`[host-pc] tailscale funnel exited with code ${code ?? 0}`);
+      shutdown(code || 0);
+    });
+    setTimeout(() => { onTunnelReady(funnel.url); }, 2500);
+    return;
+  }
+
+  const cfArgs = namedToken
+    ? ['tunnel', '--no-autoupdate', 'run', '--token', namedToken]
+    : ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${PORT}`];
+
+  console.log(
+    namedToken
+      ? '[host-pc] Opening Named Cloudflare Tunnel...'
+      : '[host-pc] Opening free Cloudflare Quick Tunnel...'
+  );
+
+  tunnelProc = spawn(cloudflaredBin, cfArgs, {
+    cwd: ROOT,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
 
   if (namedToken && namedPublicUrl) {
     setTimeout(() => { onTunnelReady(namedPublicUrl); }, 2500);

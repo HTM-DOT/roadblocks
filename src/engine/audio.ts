@@ -542,6 +542,8 @@ export class SoundEngine {
   private ambientNodes = new Map<string, { src: AudioScheduledSourceNode; gain: GainNode; filter: BiquadFilterNode }>();
   private desiredAmbient = new Map<'wind' | 'rain' | 'water' | 'neon' | 'cave', number>();
 
+  public playSplash(x?: number, y?: number, z?: number): void { this.playPreset('splash', x, y, z, { maxDist: 70 }); }
+
   public playFallThud(x?: number, y?: number, z?: number, pitch = 1, gainScale = 1): void {
     this.playPreset('fallThud', x, y, z, { maxDist: 90, pitchMul: pitch, gain: gainScale });
   }
