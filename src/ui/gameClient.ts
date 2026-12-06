@@ -42,6 +42,63 @@ import { store } from '../platform/store';
 import type { DiscoveredServer, ServerDiscovery } from '../platform/discovery';
 import { BRICK_PALETTE } from '../engine/avatar';
 import { uiIcon, type UiIconName } from './uiIcons';
+import { rbConfirm } from './rbDialog';
+import type { BusName } from '../engine/audio';
+
+interface HudAdvancedPrefs {
+  fov: number;
+  invertY: boolean;
+  shadowQuality: 'off' | 'low' | 'medium' | 'high';
+  busVolumes: Record<BusName, number>;
+}
+
+const HUD_PREFS_KEY = 'roadblocks_hud_advanced_prefs_v1';
+
+function readHudPrefs(): HudAdvancedPrefs {
+  const def: HudAdvancedPrefs = {
+    fov: 70,
+    invertY: false,
+    shadowQuality: 'high',
+    busVolumes: { sfx: 1, ui: 1, music: 1, ambient: 1 },
+  };
+  try {
+    const raw = localStorage.getItem(HUD_PREFS_KEY);
+    if (!raw) return def;
+    const p = JSON.parse(raw);
+    return {
+      fov: typeof p.fov === 'number' && Number.isFinite(p.fov) ? Math.max(55, Math.min(100, Math.round(p.fov))) : 70,
+      invertY: !!p.invertY,
+      shadowQuality: p.shadowQuality === 'off' || p.shadowQuality === 'low' || p.shadowQuality === 'medium' || p.shadowQuality === 'high' ? p.shadowQuality : 'high',
+      busVolumes: {
+        sfx: typeof p.busVolumes?.sfx === 'number' ? Math.max(0, Math.min(1, p.busVolumes.sfx)) : 1,
+        ui: typeof p.busVolumes?.ui === 'number' ? Math.max(0, Math.min(1, p.busVolumes.ui)) : 1,
+        music: typeof p.busVolumes?.music === 'number' ? Math.max(0, Math.min(1, p.busVolumes.music)) : 1,
+        ambient: typeof p.busVolumes?.ambient === 'number' ? Math.max(0, Math.min(1, p.busVolumes.ambient)) : 1,
+      },
+    };
+  } catch {
+    return def;
+  }
+}
+
+function writeHudPrefs(prefs: HudAdvancedPrefs): void {
+  try { localStorage.setItem(HUD_PREFS_KEY, JSON.stringify(prefs)); } catch { /* ignore */ }
+}
+
+type Bloco1EngineHooks = {
+  setFov?: (deg: number) => void;
+  fov?: number;
+  setInvertY?: (inv: boolean) => void;
+  invertY?: boolean;
+  setShadowQuality?: (q: 'off' | 'low' | 'medium' | 'high') => void;
+  shadowQuality?: 'off' | 'low' | 'medium' | 'high';
+  adjustCameraZoom?: (delta: number) => void;
+  cycleSpectatorTarget?: (dir: -1 | 1) => void;
+  getSpectatorTargetName?: () => string | null;
+  spectatorTargetSlot?: number;
+  kickPlayer?: (slot: number, name: string) => void;
+  isHost?: boolean;
+};
 
 export interface LaunchRequest {
   placeId: string;
@@ -193,6 +250,14 @@ export class InPageGameClient implements HudBridge {
   private camTouchId: number | null = null;
   private camTouchLastX = 0;
   private camTouchLastY = 0;
+  private pinchDist = 0;
+  private chatCollapsed = false;
+  private mutedChatPlayers = new Set<string>();
+  private hudPrefs: HudAdvancedPrefs = readHudPrefs();
+  private lastCooldownRatio = 0;
+  private lastCooldownPeak = 0;
+  private localSpectatorSlot = -1;
+  private lastLocalSlot = 0;
   private joyCenterX = 0;
   private joyCenterY = 0;
   private joyKnobEl: HTMLElement | null = null;
@@ -282,6 +347,7 @@ export class InPageGameClient implements HudBridge {
     }
     this.lastPersistedShiftLock = this.engine.shiftLock;
     this.lastPersistedMuted = this.engine.sound.isMuted();
+    this.applyAdvancedPrefs();
 
     this.globalKeyHandler = (e: KeyboardEvent) => {
       if (this.disposed) return;
@@ -479,17 +545,27 @@ export class InPageGameClient implements HudBridge {
         <div id="gc-disaster-card" class="fixed top-[108px] left-1/2 -translate-x-1/2 w-[340px] max-w-[calc(100vw-24px)] hud-card px-3.5 py-2.5 text-center hidden pointer-events-none z-30"></div>
 
         <!-- Spectator in Lobby Pill -->
-        <div id="gc-spectator-pill" class="fixed bottom-24 left-1/2 -translate-x-1/2 max-w-[calc(100vw-24px)] truncate hud-card px-4 py-1 text-xs font-extrabold hidden pointer-events-none z-20"></div>
+        <div id="gc-spectator-pill" class="fixed bottom-24 left-1/2 -translate-x-1/2 max-w-[calc(100vw-24px)] hud-card px-3 py-1 text-xs font-extrabold hidden pointer-events-auto z-20 flex items-center gap-2">
+          <button id="gc-spec-prev" type="button" tabindex="-1" aria-label="Previous spectator target" class="hidden px-1.5 py-0.5 rounded bg-black/25 hover:bg-black/45 text-white cursor-pointer">&larr;</button>
+          <span id="gc-spec-text" class="truncate"></span>
+          <button id="gc-spec-next" type="button" tabindex="-1" aria-label="Next spectator target" class="hidden px-1.5 py-0.5 rounded bg-black/25 hover:bg-black/45 text-white cursor-pointer">&rarr;</button>
+        </div>
 
         <!-- Top-Left Classic Chat Box -->
         <div id="gc-chat-wrap" class="fixed top-12 left-3 w-[min(210px,54vw)] sm:w-80 z-20">
           <div class="hud-panel overflow-hidden">
+          <div class="px-2.5 py-1 hud-panel-cap flex items-center justify-between text-[11px] font-bold text-white hud-text-shadow">
+            <span>Chat</span>
+            <button id="gc-chat-toggle" type="button" tabindex="-1" aria-expanded="true" title="Collapse or expand chat" class="px-1.5 py-0.5 rounded bg-white/15 hover:bg-white/25 text-white text-[10px] font-extrabold cursor-pointer">Hide</button>
+          </div>
+          <div id="gc-chat-body">
           <div id="gc-chat-list" class="px-2.5 py-2 h-24 sm:h-32 overflow-y-auto text-xs space-y-1 hud-text-shadow"></div>
           <form id="gc-chat-form" class="flex bg-[#09264a]/70 border-t border-[#09264a]">
             <input id="gc-chat-input" type="text" maxlength="120" placeholder="Press / to chat..."
               class="flex-1 min-w-0 bg-transparent px-2.5 py-1.5 text-xs text-white placeholder-white/60 focus-visible:ring-2 focus-visible:ring-[#ffdf33] focus-visible:ring-inset outline-none" />
             <button type="submit" tabindex="-1" class="px-2.5 py-1 text-xs font-bold text-[#ffdf33] hover:text-white cursor-pointer">Send</button>
           </form>
+          </div>
           </div>
         </div>
 
@@ -547,7 +623,9 @@ export class InPageGameClient implements HudBridge {
           </div>
           <!-- Bottom-Right Tactile Action Buttons -->
           <div class="pointer-events-auto fixed bottom-20 right-5 flex flex-col items-end gap-2.5 touch-none select-none">
-            <div class="flex items-center gap-2">
+            <div class="flex items-center gap-1.5">
+              <button id="gc-touch-zoom-out" type="button" aria-label="Zoom out" class="w-8 h-8 rounded-full bg-black/50 border-2 border-white/50 text-white text-sm font-black shadow-lg active:translate-y-px">&minus;</button>
+              <button id="gc-touch-zoom-in" type="button" aria-label="Zoom in" class="w-8 h-8 rounded-full bg-black/50 border-2 border-white/50 text-white text-sm font-black shadow-lg active:translate-y-px">+</button>
               <button id="gc-touch-shiftlock" type="button" class="px-2.5 py-1.5 rounded-full bg-black/50 border-2 border-white/50 text-white text-[11px] font-black shadow-lg active:translate-y-px">SHIFT</button>
               <button id="gc-touch-aim" type="button" class="px-2.5 py-1.5 rounded-full bg-black/50 border-2 border-white/50 text-white text-[11px] font-black shadow-lg active:translate-y-px">AIM</button>
             </div>
@@ -822,10 +900,37 @@ export class InPageGameClient implements HudBridge {
     joyZone.addEventListener('touchend', endJoy);
     joyZone.addEventListener('touchcancel', endJoy);
 
-    // Canvas right-side touch-drag camera orbit (re-bound cleanly if GraphicsLayer swaps canvas)
+    // Desktop & mobile chat collapse toggle
+    const chatToggleBtn = this.container.querySelector('#gc-chat-toggle') as HTMLButtonElement | null;
+    const chatBodyEl = this.container.querySelector('#gc-chat-body') as HTMLElement | null;
+    chatToggleBtn?.addEventListener('click', () => {
+      this.chatCollapsed = !this.chatCollapsed;
+      chatBodyEl?.classList.toggle('hidden', this.chatCollapsed);
+      chatToggleBtn.textContent = this.chatCollapsed ? 'Show' : 'Hide';
+      chatToggleBtn.setAttribute('aria-expanded', String(!this.chatCollapsed));
+    });
+
+    // Spectator prev/next target buttons
+    this.container.querySelector('#gc-spec-prev')?.addEventListener('click', () => this.cycleSpectator(-1));
+    this.container.querySelector('#gc-spec-next')?.addEventListener('click', () => this.cycleSpectator(1));
+
+    // Canvas right-side touch-drag camera orbit + two-finger pinch zoom (re-bound cleanly if GraphicsLayer swaps canvas)
+    const getCamTouches = (list: TouchList) => {
+      const out: Touch[] = [];
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].identifier !== this.joyTouchId) out.push(list[i]);
+      }
+      return out;
+    };
     this.onCanvasTouchStart = (e: TouchEvent) => {
       if (!this.touchEnabled || this.engine.phase !== 'playing') return;
       this.engine.sound.unlock();
+      const cams = getCamTouches(e.touches);
+      if (cams.length >= 2) {
+        this.pinchDist = Math.hypot(cams[1].clientX - cams[0].clientX, cams[1].clientY - cams[0].clientY);
+        this.camTouchId = null;
+        return;
+      }
       for (let i = 0; i < e.changedTouches.length; i++) {
         const t = e.changedTouches[i];
         if (this.camTouchId === null && t.identifier !== this.joyTouchId) {
@@ -837,6 +942,21 @@ export class InPageGameClient implements HudBridge {
       }
     };
     this.onCanvasTouchMove = (e: TouchEvent) => {
+      const cams = getCamTouches(e.touches);
+      if (cams.length >= 2) {
+        e.preventDefault();
+        const dist = Math.hypot(cams[1].clientX - cams[0].clientX, cams[1].clientY - cams[0].clientY);
+        if (this.pinchDist > 0) {
+          const delta = this.pinchDist - dist;
+          if (Math.abs(delta) > 2) {
+            this.nudgeTouchZoom(delta * 2.2);
+            this.pinchDist = dist;
+          }
+        } else {
+          this.pinchDist = dist;
+        }
+        return;
+      }
       if (this.camTouchId === null) return;
       for (let i = 0; i < e.changedTouches.length; i++) {
         const t = e.changedTouches[i];
@@ -846,12 +966,16 @@ export class InPageGameClient implements HudBridge {
           const dy = t.clientY - this.camTouchLastY;
           this.camTouchLastX = t.clientX;
           this.camTouchLastY = t.clientY;
-          this.engine.applyCameraDelta(dx, dy);
+          const engHooks = this.engine as unknown as Bloco1EngineHooks;
+          const engineHandlesInvertY = typeof engHooks.setInvertY === 'function' || 'invertY' in engHooks;
+          this.engine.applyCameraDelta(dx, !engineHandlesInvertY && this.hudPrefs.invertY ? -dy : dy);
           break;
         }
       }
     };
     this.onCanvasTouchEnd = (e: TouchEvent) => {
+      const cams = getCamTouches(e.touches);
+      if (cams.length < 2) this.pinchDist = 0;
       for (let i = 0; i < e.changedTouches.length; i++) {
         if (e.changedTouches[i].identifier === this.camTouchId) {
           this.camTouchId = null;
@@ -882,8 +1006,58 @@ export class InPageGameClient implements HudBridge {
     });
     this.touchAimBtn?.addEventListener('pointerdown', (e) => {
       e.preventDefault();
+      if (this.touchAimBtn?.disabled) return;
       window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyV', key: 'v', bubbles: true }));
     });
+    this.container.querySelector('#gc-touch-zoom-in')?.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      this.nudgeTouchZoom(-120);
+    });
+    this.container.querySelector('#gc-touch-zoom-out')?.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      this.nudgeTouchZoom(120);
+    });
+  }
+
+  private applyAdvancedPrefs(): void {
+    const p = this.hudPrefs;
+    const hooks = this.engine as unknown as Bloco1EngineHooks;
+    if (typeof hooks.setFov === 'function') hooks.setFov(p.fov);
+    else if ('fov' in hooks) hooks.fov = p.fov;
+    if (typeof hooks.setInvertY === 'function') hooks.setInvertY(p.invertY);
+    else if ('invertY' in hooks) hooks.invertY = p.invertY;
+    if (typeof hooks.setShadowQuality === 'function') hooks.setShadowQuality(p.shadowQuality);
+    else if ('shadowQuality' in hooks) hooks.shadowQuality = p.shadowQuality;
+    (['sfx', 'ui', 'music', 'ambient'] as const).forEach((bus) => {
+      this.engine.sound.setBusVolume(bus, p.busVolumes[bus]);
+    });
+  }
+
+  private nudgeTouchZoom(deltaY: number): void {
+    const hooks = this.engine as unknown as Bloco1EngineHooks;
+    if (typeof hooks.adjustCameraZoom === 'function') {
+      hooks.adjustCameraZoom(deltaY);
+      return;
+    }
+    this.canvas.dispatchEvent(new WheelEvent('wheel', { deltaY, bubbles: true, cancelable: true }));
+  }
+
+  private cycleSpectator(dir: -1 | 1): void {
+    const hooks = this.engine as unknown as Bloco1EngineHooks;
+    if (typeof hooks.cycleSpectatorTarget === 'function') {
+      hooks.cycleSpectatorTarget(dir);
+      return;
+    }
+    const world = this.engine.world;
+    const localSlot = this.lastLocalSlot;
+    const alive: number[] = [];
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      if (i !== localSlot && world.pConnected[i] && world.pAlive[i]) alive.push(i);
+    }
+    if (alive.length === 0) return;
+    const curIdx = alive.indexOf(this.localSpectatorSlot);
+    const nextIdx = curIdx < 0 ? 0 : (curIdx + dir + alive.length) % alive.length;
+    this.localSpectatorSlot = alive[nextIdx];
   }
 
   private persistShiftLock(next: boolean): void {
@@ -1045,17 +1219,37 @@ export class InPageGameClient implements HudBridge {
       this.menuBodyEl.querySelector('#m-leave')?.addEventListener('click', () => this.leaveGame());
     } else if (this.menuTab === 'players') {
       const roster = this.engine.getRosterPlayers();
+      const localName = platformApi.getActiveUsername().toLowerCase();
+      const hooks = this.engine as unknown as Bloco1EngineHooks;
+      const isHost = this.req.mode === 'host' || this.req.mode === 'ws-host' || !!hooks.isHost;
+      const world = this.engine.world;
       const rows = roster.map((p) => {
         const headHex = BRICK_PALETTE[p.avatar?.head]?.hex || '#f5cd30';
         const torsoHex = BRICK_PALETTE[p.avatar?.torso]?.hex || '#1d6ce0';
         const initial = (p.name.trim()[0] || '?').toUpperCase();
+        const isSelfRow = !p.isBot && p.name.toLowerCase() === localName;
+        const muted = this.mutedChatPlayers.has(p.name.toLowerCase());
+        let worldSlot = -1;
+        for (let s = 0; s < MAX_PLAYERS; s++) {
+          if (world.pConnected[s] && world.pNames[s] === p.name) {
+            worldSlot = s;
+            break;
+          }
+        }
         return `
-          <div class="flex items-center justify-between rbx-subpanel px-2.5 py-1.5">
-            <div class="flex items-center gap-2">
+          <div class="flex items-center justify-between gap-2 rbx-subpanel px-2.5 py-1.5">
+            <div class="flex items-center gap-2 min-w-0">
               <span class="w-7 h-7 rounded border border-rb-border flex items-center justify-center text-[11px] font-black text-white shrink-0" style="background:linear-gradient(180deg, ${headHex} 0% 48%, ${torsoHex} 48% 100%);text-shadow:0 1px 2px rgba(0,0,0,0.75);">${escapeHtml(initial)}</span>
-              <span class="text-xs font-bold text-rb-text">${escapeHtml(p.name)}</span>
+              <span class="text-xs font-bold text-rb-text truncate">${escapeHtml(p.name)}</span>
               ${p.isBot ? '<span class="text-rb-sm px-1.5 py-0.5 rounded bg-[#e2e8f0] text-rb-text-2 font-bold">BOT</span>' : '<span class="text-rb-sm px-1.5 py-0.5 rounded bg-[#dcfce7] text-rb-success font-bold">PLAYER</span>'}
             </div>
+            ${!p.isBot && !isSelfRow ? `
+              <div class="flex items-center gap-1 shrink-0">
+                <button data-pl-mute="${escapeHtml(p.name)}" type="button" class="rbx-btn-grey text-[11px] font-bold px-2 py-0.5 rounded cursor-pointer">${muted ? 'Unmute' : 'Mute Chat'}</button>
+                <button data-pl-profile="${escapeHtml(p.name)}" type="button" class="rbx-btn-blue text-[11px] font-bold px-2 py-0.5 rounded cursor-pointer">Profile</button>
+                ${isHost && worldSlot >= 0 ? `<button data-pl-kick="${worldSlot}" data-pl-name="${escapeHtml(p.name)}" type="button" class="rbx-btn-red text-[11px] font-bold px-2 py-0.5 rounded cursor-pointer">Kick</button>` : ''}
+              </div>
+            ` : ''}
           </div>
         `;
       }).join('');
@@ -1067,6 +1261,41 @@ export class InPageGameClient implements HudBridge {
           <button id="m-reset2" type="button" class="rbx-btn-grey text-xs font-bold px-3 py-1.5 rounded cursor-pointer">Reset Character</button>
         </div>
       `;
+      this.menuBodyEl.querySelectorAll<HTMLButtonElement>('[data-pl-mute]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const key = (btn.dataset.plMute || '').toLowerCase();
+          if (!key) return;
+          if (this.mutedChatPlayers.has(key)) this.mutedChatPlayers.delete(key);
+          else this.mutedChatPlayers.add(key);
+          this.renderMenuBody();
+        });
+      });
+      this.menuBodyEl.querySelectorAll<HTMLButtonElement>('[data-pl-profile]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const uname = btn.dataset.plProfile;
+          if (!uname) return;
+          window.open(`#/user/${encodeURIComponent(uname)}`, '_blank', 'noopener');
+        });
+      });
+      this.menuBodyEl.querySelectorAll<HTMLButtonElement>('[data-pl-kick]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const slot = Number(btn.dataset.plKick);
+          const uname = btn.dataset.plName || 'Player';
+          if (!(await rbConfirm('Kick Player', `Remove ${uname} from this server?`, 'Kick', true))) return;
+          const engHooks = this.engine as unknown as Bloco1EngineHooks;
+          const netHooks = this.engine.net as unknown as { kickPlayer?: (slot: number, name: string) => void };
+          if (typeof engHooks.kickPlayer === 'function') {
+            engHooks.kickPlayer(slot, uname);
+            this.onAnnouncement(`Kicked ${uname} from the room.`);
+          } else if (typeof netHooks.kickPlayer === 'function') {
+            netHooks.kickPlayer(slot, uname);
+            this.onAnnouncement(`Kicked ${uname} from the room.`);
+          } else {
+            this.onAnnouncement('Kick is not available on this server.');
+          }
+          this.renderMenuBody();
+        });
+      });
       this.menuBodyEl.querySelector('#m-copy-code')?.addEventListener('click', (e) => {
         navigator.clipboard?.writeText(this.roomCode || 'SOLO').catch(() => {});
         (e.currentTarget as HTMLButtonElement).textContent = 'Copied!';
@@ -1084,8 +1313,15 @@ export class InPageGameClient implements HudBridge {
       });
     } else {
       const s = store.get().settings;
+      const p = this.hudPrefs;
+      const busRows: Array<[BusName, string]> = [
+        ['sfx', 'SFX'],
+        ['ui', 'UI'],
+        ['music', 'Music'],
+        ['ambient', 'Ambient'],
+      ];
       this.menuBodyEl.innerHTML = `
-        <div class="space-y-3 text-xs">
+        <div class="space-y-3 text-xs max-h-[min(65vh,460px)] overflow-y-auto pr-1">
           <div class="flex items-center justify-between">
             <label class="font-bold text-rb-text">Graphics Resolution Scale</label>
             <select id="set-quality" class="rb-input font-bold">
@@ -1096,8 +1332,37 @@ export class InPageGameClient implements HudBridge {
             </select>
           </div>
           <div class="flex items-center justify-between">
-            <label id="set-vol-label" class="font-bold text-rb-text">Audio Volume${this.engine.sound.isMuted() ? ' (Muted)' : ''}</label>
+            <label class="font-bold text-rb-text">Shadows / Renderer Quality</label>
+            <select id="set-shadows" class="rb-input font-bold">
+              <option value="off" ${p.shadowQuality === 'off' ? 'selected' : ''}>Off</option>
+              <option value="low" ${p.shadowQuality === 'low' ? 'selected' : ''}>Low</option>
+              <option value="medium" ${p.shadowQuality === 'medium' ? 'selected' : ''}>Medium</option>
+              <option value="high" ${p.shadowQuality === 'high' ? 'selected' : ''}>High</option>
+            </select>
+          </div>
+          <div class="flex items-center justify-between">
+            <label class="font-bold text-rb-text">Field of View (FOV)</label>
+            <div class="flex items-center gap-2">
+              <input id="set-fov" type="range" min="55" max="100" step="1" value="${p.fov}" class="w-36 accent-[#5bb6ff]" />
+              <span id="set-fov-val" class="font-bold tabular-nums w-10 text-right">${p.fov}&deg;</span>
+            </div>
+          </div>
+          <div class="flex items-center justify-between">
+            <label id="set-vol-label" class="font-bold text-rb-text">Master Volume${this.engine.sound.isMuted() ? ' (Muted)' : ''}</label>
             <input id="set-vol" type="range" min="0" max="1" step="0.05" value="${this.engine.sound.isMuted() ? 0 : s.volume}" class="w-36 accent-[#5bb6ff]" />
+          </div>
+          <div class="rbx-subpanel p-2.5 space-y-1.5">
+            <div class="text-[11px] font-extrabold text-rb-navy">Audio Mixer Channels</div>
+            ${busRows.map(([bus, lbl]) => {
+              const cur = Math.round((this.engine.sound.getBusVolume(bus) ?? p.busVolumes[bus]) * 100);
+              return `
+                <div class="flex items-center justify-between gap-2">
+                  <label class="font-bold text-rb-text-2 w-16">${lbl}</label>
+                  <input data-bus-vol="${bus}" type="range" min="0" max="1" step="0.05" value="${(cur / 100).toFixed(2)}" class="flex-1 accent-[#5bb6ff]" />
+                  <span data-bus-val="${bus}" class="font-mono font-bold tabular-nums w-10 text-right">${cur}%</span>
+                </div>
+              `;
+            }).join('')}
           </div>
           <div class="flex items-center justify-between">
             <label class="font-bold text-rb-text">Mouse Sensitivity</label>
@@ -1106,6 +1371,10 @@ export class InPageGameClient implements HudBridge {
               <span id="set-sens-val" class="font-bold tabular-nums w-10 text-right">${(s.mouseSensitivity ?? 1).toFixed(2)}x</span>
             </div>
           </div>
+          <label class="flex items-center justify-between cursor-pointer">
+            <span class="font-bold text-rb-text">Invert Y-Axis</span>
+            <input id="set-inverty" type="checkbox" ${p.invertY ? 'checked' : ''} class="w-4 h-4 accent-[#5bb6ff]" />
+          </label>
           <label class="flex items-center justify-between cursor-pointer">
             <span class="font-bold text-rb-text">Shift-Lock Mode</span>
             <input id="set-shift" type="checkbox" ${this.engine.shiftLock ? 'checked' : ''} class="w-4 h-4 accent-[#5bb6ff]" />
@@ -1125,6 +1394,20 @@ export class InPageGameClient implements HudBridge {
         store.updateSettings({ qualityScale: val });
         this.engine.setQualityScale(val);
       });
+      this.menuBodyEl.querySelector('#set-shadows')?.addEventListener('change', (e) => {
+        const val = (e.target as HTMLSelectElement).value as HudAdvancedPrefs['shadowQuality'];
+        this.hudPrefs.shadowQuality = val;
+        writeHudPrefs(this.hudPrefs);
+        this.applyAdvancedPrefs();
+      });
+      this.menuBodyEl.querySelector('#set-fov')?.addEventListener('input', (e) => {
+        const val = Math.max(55, Math.min(100, Math.round(Number((e.target as HTMLInputElement).value) || 70)));
+        this.hudPrefs.fov = val;
+        writeHudPrefs(this.hudPrefs);
+        this.applyAdvancedPrefs();
+        const lbl = this.menuBodyEl.querySelector('#set-fov-val');
+        if (lbl) lbl.textContent = `${val}°`;
+      });
       this.menuBodyEl.querySelector('#set-vol')?.addEventListener('input', (e) => {
         const val = Number((e.target as HTMLInputElement).value);
         store.updateSettings({ volume: val });
@@ -1133,7 +1416,18 @@ export class InPageGameClient implements HudBridge {
         this.persistMuted(mutedNow);
         this.audioBtn.textContent = mutedNow ? 'SFX Off' : 'SFX On';
         const volLbl = this.menuBodyEl.querySelector('#set-vol-label');
-        if (volLbl) volLbl.textContent = mutedNow ? 'Audio Volume (Muted)' : 'Audio Volume';
+        if (volLbl) volLbl.textContent = mutedNow ? 'Master Volume (Muted)' : 'Master Volume';
+      });
+      this.menuBodyEl.querySelectorAll<HTMLInputElement>('[data-bus-vol]').forEach((inp) => {
+        inp.addEventListener('input', () => {
+          const bus = inp.dataset.busVol as BusName;
+          const val = Math.max(0, Math.min(1, Number(inp.value) || 0));
+          this.hudPrefs.busVolumes[bus] = val;
+          writeHudPrefs(this.hudPrefs);
+          this.engine.sound.setBusVolume(bus, val);
+          const lbl = this.menuBodyEl.querySelector(`[data-bus-val="${bus}"]`);
+          if (lbl) lbl.textContent = `${Math.round(val * 100)}%`;
+        });
       });
       this.menuBodyEl.querySelector('#set-sens')?.addEventListener('input', (e) => {
         const val = Number((e.target as HTMLInputElement).value);
@@ -1141,6 +1435,11 @@ export class InPageGameClient implements HudBridge {
         this.engine.mouseSensitivity = val;
         const label = this.menuBodyEl.querySelector('#set-sens-val');
         if (label) label.textContent = `${val.toFixed(2)}x`;
+      });
+      this.menuBodyEl.querySelector('#set-inverty')?.addEventListener('change', (e) => {
+        this.hudPrefs.invertY = (e.target as HTMLInputElement).checked;
+        writeHudPrefs(this.hudPrefs);
+        this.applyAdvancedPrefs();
       });
       this.menuBodyEl.querySelector('#set-shift')?.addEventListener('change', (e) => {
         const checked = (e.target as HTMLInputElement).checked;
@@ -1250,6 +1549,7 @@ export class InPageGameClient implements HudBridge {
   }
 
   public onChat(msg: ChatMessage): void {
+    if (!msg.system && this.mutedChatPlayers.has(msg.sender.toLowerCase())) return;
     this.chatMessages.push(msg);
     if (this.chatMessages.length > 40) this.chatMessages.shift();
     const row = document.createElement('div');
@@ -1402,6 +1702,7 @@ export class InPageGameClient implements HudBridge {
     }
 
     // Unified death / respawn / elimination indicator across ALL game modes
+    this.lastLocalSlot = localSlot;
     const localAlive = world.pAlive[localSlot] === 1;
     const localElim = world.pEliminated[localSlot] === 1;
     if (!localAlive && this.lastLocalAlive === 1) {
@@ -1411,17 +1712,44 @@ export class InPageGameClient implements HudBridge {
     }
     this.lastLocalAlive = localAlive ? 1 : 0;
 
+    const specTextEl = this.spectatorPillEl.querySelector('#gc-spec-text') as HTMLElement | null;
+    const specPrevEl = this.spectatorPillEl.querySelector('#gc-spec-prev') as HTMLElement | null;
+    const specNextEl = this.spectatorPillEl.querySelector('#gc-spec-next') as HTMLElement | null;
+    const hooks = this.engine as unknown as Bloco1EngineHooks;
+    const getSpecTargetName = (): string | null => {
+      if (typeof hooks.getSpectatorTargetName === 'function') return hooks.getSpectatorTargetName();
+      if (typeof hooks.spectatorTargetSlot === 'number' && world.pConnected[hooks.spectatorTargetSlot]) {
+        return world.pNames[hooks.spectatorTargetSlot] || null;
+      }
+      if (this.localSpectatorSlot >= 0 && world.pConnected[this.localSpectatorSlot] && world.pAlive[this.localSpectatorSlot]) {
+        return world.pNames[this.localSpectatorSlot] || null;
+      }
+      for (let i = 0; i < MAX_PLAYERS; i++) {
+        if (i !== localSlot && world.pConnected[i] && world.pAlive[i]) return world.pNames[i] || null;
+      }
+      return null;
+    };
+    const isSpectating = localElim;
+    const specTarget = isSpectating ? getSpecTargetName() : null;
+    specPrevEl?.classList.toggle('hidden', !isSpectating);
+    specNextEl?.classList.toggle('hidden', !isSpectating);
+
     if ((world.mode === MODE_DISASTER || world.disasterModeEnabled) && world.roundPhase === 'active' && localElim) {
-      this.spectatorPillEl.textContent = `Spectating from Lobby · Next round in ${sec}s`;
+      const label = specTarget
+        ? `Spectating: ${specTarget} · Next round in ${sec}s`
+        : `Spectating from Lobby · Next round in ${sec}s`;
+      if (specTextEl) specTextEl.textContent = label;
       this.spectatorPillEl.classList.remove('hidden');
     } else if (localElim) {
-      this.spectatorPillEl.textContent = sec > 0 ? `Eliminated — Spectating · Next round in ${sec}s` : 'Eliminated — Spectating';
+      const base = specTarget ? `Spectating: ${specTarget}` : 'Eliminated — Spectating';
+      const label = sec > 0 ? `${base} · Next round in ${sec}s` : base;
+      if (specTextEl) specTextEl.textContent = label;
       this.spectatorPillEl.classList.remove('hidden');
     } else if (!localAlive) {
       const respawnLeft = world.pRespawn[localSlot] > 0
         ? Math.max(1, Math.ceil(world.pRespawn[localSlot]))
         : Math.max(1, Math.ceil(3 - (performance.now() - this.localDeathStartMs) / 1000));
-      this.spectatorPillEl.textContent = `Respawning in ${respawnLeft}s`;
+      if (specTextEl) specTextEl.textContent = `Respawning in ${respawnLeft}s`;
       this.spectatorPillEl.classList.remove('hidden');
     } else {
       this.spectatorPillEl.classList.add('hidden');
@@ -1458,8 +1786,16 @@ export class InPageGameClient implements HudBridge {
       this.touchShiftBtn.classList.toggle('bg-black/50', !shiftLock);
       this.touchShiftBtn.classList.toggle('border-white/50', !shiftLock);
     }
+    const eqNow = world.pToolSlot[localSlot];
+    const activeToolId = eqNow > 0
+      ? (world.customTools ? world.customTools[eqNow - 1] : (MODE_TOOLS[world.mode]?.[eqNow - 1]?.id ?? 0))
+      : 0;
+    const isRangedTool = activeToolId === TOOL_ROCKET || activeToolId === TOOL_SLINGSHOT || activeToolId === TOOL_SNOWBALL ||
+      (activeToolId >= TOOL_CUSTOM_BASE && ['blaster', 'launcher', 'wand', 'staff'].includes(world.getCustomToolDef(activeToolId)?.shape || 'blaster'));
     if (this.touchAimBtn) {
-      const aimOn = this.engine.aiming;
+      this.touchAimBtn.disabled = !isRangedTool;
+      this.touchAimBtn.classList.toggle('hidden', !isRangedTool);
+      const aimOn = isRangedTool && this.engine.aiming;
       this.touchAimBtn.classList.toggle('bg-[#134a8ae6]', aimOn);
       this.touchAimBtn.classList.toggle('border-[#ffdf33]', aimOn);
       this.touchAimBtn.classList.toggle('bg-black/50', !aimOn);
@@ -1502,10 +1838,11 @@ export class InPageGameClient implements HudBridge {
           }
           return `
             <button data-slot="${t.key}" type="button" tabindex="-1"
-              class="${active ? 'classic-slot-active' : 'classic-slot'} w-12 h-12 sm:w-16 sm:h-16 rounded flex flex-col items-center justify-center relative cursor-pointer">
-              <span class="hud-slot-key absolute top-0.5 left-1.5 text-rb-sm font-mono font-bold text-white/80">${t.key}</span>
+              class="${active ? 'classic-slot-active' : 'classic-slot'} w-12 h-12 sm:w-16 sm:h-16 rounded flex flex-col items-center justify-center relative overflow-hidden cursor-pointer">
+              <span class="hud-slot-key absolute top-0.5 left-1.5 text-rb-sm font-mono font-bold text-white/80 z-[2]">${t.key}</span>
               ${iconHtml}
-              <span class="hud-slot-label text-rb-sm font-bold text-white hud-text-shadow truncate max-w-[44px] sm:max-w-[58px] mt-0.5">${escapeHtml(t.name.split(' ')[0])}</span>
+              <span class="hud-slot-label text-rb-sm font-bold text-white hud-text-shadow truncate max-w-[44px] sm:max-w-[58px] mt-0.5 z-[2]">${escapeHtml(t.name.split(' ')[0])}</span>
+              <span data-cd-overlay="${t.key}" class="pointer-events-none absolute inset-x-0 bottom-0 bg-black/55 border-t border-[#ffdf33]/80 z-[1]" style="height:0%;opacity:0"></span>
             </button>
           `;
         })
@@ -1514,6 +1851,26 @@ export class InPageGameClient implements HudBridge {
         b.addEventListener('click', () => this.engine.equipToolSlot(Number(b.dataset.slot)));
       });
     }
+
+    // Update hotbar cooldown overlay from world.pCooldown
+    const cd = Math.max(0, world.pCooldown[localSlot] || 0);
+    if (cd <= 0.01) {
+      this.lastCooldownPeak = 0;
+      this.lastCooldownRatio = 0;
+    } else {
+      if (cd > this.lastCooldownPeak) this.lastCooldownPeak = cd;
+      this.lastCooldownRatio = Math.max(0, Math.min(1, cd / Math.max(0.1, this.lastCooldownPeak)));
+    }
+    this.hotbarEl.querySelectorAll<HTMLElement>('[data-cd-overlay]').forEach((ov) => {
+      const slot = Number(ov.dataset.cdOverlay);
+      if (slot === eq && this.lastCooldownRatio > 0.01) {
+        ov.style.height = `${Math.round(this.lastCooldownRatio * 100)}%`;
+        ov.style.opacity = '1';
+      } else if (ov.style.opacity !== '0') {
+        ov.style.height = '0%';
+        ov.style.opacity = '0';
+      }
+    });
 
     // Leaderboard (grouped by team when world.teamDefs.length > 0)
     const rows: Array<{ slot: number; name: string; wins: number; kos: number; team: number }> = [];
@@ -1597,8 +1954,10 @@ export class InPageGameClient implements HudBridge {
     if (visible) {
       this.crosshairEl.style.left = `${Math.round(x)}px`;
       this.crosshairEl.style.top = `${Math.round(y)}px`;
-      this.crosshairEl.style.color = overEnemy ? '#ff4757' : (this.engine.aiming ? '#ffdf33' : '#ffffff');
-      this.crosshairEl.style.transform = `translate(-50%, -50%) scale(${this.engine.aiming ? 0.8 : 1.0})`;
+      const onCd = this.lastCooldownRatio > 0.02;
+      this.crosshairEl.style.color = onCd ? '#f59e0b' : (overEnemy ? '#ff4757' : (this.engine.aiming ? '#ffdf33' : '#ffffff'));
+      this.crosshairEl.style.opacity = onCd ? '0.55' : '1';
+      this.crosshairEl.style.transform = `translate(-50%, -50%) scale(${this.engine.aiming ? 0.8 : (onCd ? 1.12 : 1.0)})`;
     }
   }
 

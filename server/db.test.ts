@@ -840,3 +840,283 @@ test('neon-function readBoundedBody enforces 16MB proxy cap and source guards ve
   assert.match(neonSrc, /requireVerifiedSession:\s*true/);
   assert.match(neonSrc, /bootPromise\s*=\s*null/);
 });
+
+test('Bloco 2 #1/#3/#4/#6: vehicles motor+driveRole, private inviteCode/friends, real hostName, password/block/deletes/global DataStore', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rb-bloco2-'));
+  const dbPath = path.join(tmpDir, 'roadblocks.json');
+  const dsPath = path.join(tmpDir, 'datastore.json');
+  const prevDbPath = process.env.ROADBLOCKS_DB_PATH;
+  const prevDsPath = process.env.ROADBLOCKS_DATASTORE_PATH;
+  const prevDbUrl = process.env.DATABASE_URL;
+  const prevOfficialPw = process.env.OFFICIAL_ADMIN_PASSWORD;
+  process.env.ROADBLOCKS_DB_PATH = dbPath;
+  process.env.ROADBLOCKS_DATASTORE_PATH = dsPath;
+  process.env.OFFICIAL_ADMIN_PASSWORD = 'bloco2-official-pw';
+  delete process.env.DATABASE_URL;
+
+  const { startServer } = await import('./index');
+  const { WebSocket } = await import('ws');
+  const srv = await startServer(0, { host: '127.0.0.1', attachWs: true, disableRateLimit: true });
+  const baseUrl = `http://127.0.0.1:${srv.port}`;
+  const wsUrl = `ws://127.0.0.1:${srv.port}/ws`;
+
+  const reqJson = async (method: string, urlPath: string, opts?: { token?: string; body?: unknown }) => {
+    const headers: Record<string, string> = {};
+    if (opts?.token) headers.Authorization = `Bearer ${opts.token}`;
+    if (opts?.body !== undefined) headers['Content-Type'] = 'application/json';
+    const r = await fetch(`${baseUrl}${urlPath}`, {
+      method,
+      headers,
+      body: opts?.body !== undefined ? JSON.stringify(opts.body) : undefined,
+    });
+    const text = await r.text();
+    let data: any = null;
+    try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+    return { status: r.status, data };
+  };
+
+  const openWs = (token?: string): Promise<{ ws: InstanceType<typeof WebSocket>; nextJson: (pred: (m: any) => boolean) => Promise<any> }> =>
+    new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl);
+      const queue: any[] = [];
+      const waiters: Array<{ pred: (m: any) => boolean; res: (m: any) => void }> = [];
+      ws.on('message', (raw, isBinary) => {
+        if (isBinary) return;
+        let m: any;
+        try { m = JSON.parse(raw.toString('utf8')); } catch { return; }
+        const idx = waiters.findIndex((w) => w.pred(m));
+        if (idx >= 0) {
+          const w = waiters.splice(idx, 1)[0];
+          w.res(m);
+        } else {
+          queue.push(m);
+        }
+      });
+      const nextJson = (pred: (m: any) => boolean) =>
+        new Promise<any>((res, rej) => {
+          const idx = queue.findIndex(pred);
+          if (idx >= 0) { res(queue.splice(idx, 1)[0]); return; }
+          const t = setTimeout(() => rej(new Error('WS json timeout')), 3000);
+          waiters.push({ pred, res: (m) => { clearTimeout(t); res(m); } });
+        });
+      ws.once('error', reject);
+      ws.once('open', async () => {
+        if (token) {
+          ws.send(JSON.stringify({ type: 'auth', token }));
+          await nextJson((m) => m.type === 'auth_ok');
+        }
+        resolve({ ws, nextJson });
+      });
+    });
+
+  const sockets: Array<InstanceType<typeof WebSocket>> = [];
+  try {
+    const alice = (await reqJson('POST', '/api/auth/signup', { body: { username: 'B2Alice', password: 'password123' } })).data;
+    const bob = (await reqJson('POST', '/api/auth/signup', { body: { username: 'B2Bob', password: 'password123' } })).data;
+    const carol = (await reqJson('POST', '/api/auth/signup', { body: { username: 'B2Carol', password: 'password123' } })).data;
+
+    // #1: Vehicle joints ('motor' + driveRole) preserved on POST /api/places
+    const pubRes = await reqJson('POST', '/api/places', {
+      token: alice.token,
+      body: {
+        title: 'Vehicle Garage',
+        genre: 'Social',
+        copyLocked: false,
+        bricks: [
+          { x: 0, y: 1, z: 0, sx: 4, sy: 1, sz: 6, colorIdx: 0, mat: 0, flags: 0 },
+          { x: -2, y: 1, z: 2, sx: 1, sy: 1, sz: 1, colorIdx: 1, mat: 0, flags: 0 },
+        ],
+        joints: [
+          {
+            id: 'wheel-fl',
+            type: 'motor',
+            brickA: 0,
+            brickB: 1,
+            axis: [1, 0, 0],
+            motorSpeed: 12,
+            motorMaxTorque: 5000,
+            driveRole: 'drive_steer',
+            invertDrive: true,
+            maxSteerAngle: 0.6,
+          },
+          {
+            type: 'motor',
+            brickA: 0,
+            brickB: 1,
+            driveRole: 'invalid_role',
+          },
+        ],
+      },
+    });
+    assert.equal(pubRes.status, 201);
+    const placeId = pubRes.data.place.id;
+    assert.equal(pubRes.data.place.joints.length, 2);
+    assert.equal(pubRes.data.place.joints[0].type, 'motor');
+    assert.equal(pubRes.data.place.joints[0].driveRole, 'drive_steer');
+    assert.equal(pubRes.data.place.joints[0].motorMaxTorque, 5000);
+    assert.equal(pubRes.data.place.joints[0].invertDrive, true);
+    assert.equal(pubRes.data.place.joints[0].maxSteerAngle, 0.6);
+    assert.equal(pubRes.data.place.joints[1].type, 'motor');
+    assert.equal(pubRes.data.place.joints[1].driveRole, undefined);
+
+    // #6-a: Cancel outgoing friend request
+    const fr1 = await reqJson('POST', '/api/friends/request', { token: alice.token, body: { username: 'B2Bob' } });
+    assert.equal(fr1.status, 201);
+    const cancelRes = await reqJson('DELETE', `/api/friends/requests/${bob.user.id}`, { token: alice.token });
+    assert.equal(cancelRes.status, 200);
+    assert.equal((await reqJson('DELETE', `/api/friends/requests/${bob.user.id}`, { token: alice.token })).status, 404);
+
+    // Re-send & accept friendship between Alice and Bob for private room test
+    const fr2 = await reqJson('POST', '/api/friends/request', { token: alice.token, body: { username: 'B2Bob' } });
+    assert.equal(fr2.status, 201);
+    assert.equal(
+      (await reqJson('POST', '/api/friends/respond', { token: bob.token, body: { requestId: fr2.data.requestId, action: 'accept' } })).status,
+      200
+    );
+
+    // #3 & #4: Authoritative room hostName + private room inviteCode & accepted friend access
+    const wsAlice = await openWs(alice.token);
+    const wsBob = await openWs(bob.token);
+    const wsCarol = await openWs(carol.token);
+    sockets.push(wsAlice.ws, wsBob.ws, wsCarol.ws);
+
+    // Public room -> hostName resolves to 'B2Alice' (not 'Host')
+    wsAlice.ws.send(JSON.stringify({ type: 'create_room', placeId, serverName: 'Public Track', isPrivate: false }));
+    const pubJoined = await wsAlice.nextJson((m) => m.type === 'room_joined');
+    assert.equal(pubJoined.inviteCode, undefined);
+    const publicList = srv.hub.getPublicServers();
+    const pubSrv = publicList.find((s) => s.serverId === pubJoined.serverId);
+    assert.ok(pubSrv);
+    assert.equal(pubSrv!.hostName, 'B2Alice');
+    assert.equal('inviteCode' in (pubSrv as any), false);
+
+    wsAlice.ws.send(JSON.stringify({ type: 'leave_room' }));
+    await new Promise((r) => setTimeout(r, 30));
+    // Private room -> creator gets inviteCode, public list never leaks it
+    const wsAlicePriv = await openWs(alice.token);
+    sockets.push(wsAlicePriv.ws);
+    wsAlicePriv.ws.send(JSON.stringify({ type: 'create_room', placeId, serverName: 'Private Track', isPrivate: true }));
+    const privJoined = await wsAlicePriv.nextJson((m) => m.type === 'room_joined');
+    assert.equal(typeof privJoined.inviteCode, 'string');
+    assert.ok(privJoined.inviteCode.length >= 8);
+    assert.equal(srv.hub.getPublicServers().some((s) => s.serverId === privJoined.serverId), false);
+    assert.equal(srv.hub.getUserPresence(alice.user.id).roomId, undefined);
+
+    // Stranger Carol without inviteCode -> rejected
+    wsCarol.ws.send(JSON.stringify({ type: 'join_room', serverId: privJoined.serverId }));
+    const carolDenied = await wsCarol.nextJson((m) => m.type === 'room_error');
+    assert.match(String(carolDenied.error), /private/i);
+
+    // Stranger Carol with wrong inviteCode -> rejected
+    wsCarol.ws.send(JSON.stringify({ type: 'join_room', serverId: privJoined.serverId, inviteCode: 'wrongcode123' }));
+    const carolWrong = await wsCarol.nextJson((m) => m.type === 'room_error');
+    assert.match(String(carolWrong.error), /private/i);
+
+    // Accepted friend Bob without inviteCode -> allowed!
+    wsBob.ws.send(JSON.stringify({ type: 'join_room', serverId: privJoined.serverId }));
+    const bobJoined = await wsBob.nextJson((m) => m.type === 'room_joined');
+    assert.equal(bobJoined.serverId, privJoined.serverId);
+    assert.equal(bobJoined.inviteCode, privJoined.inviteCode);
+
+    // Stranger Carol WITH valid inviteCode -> allowed!
+    wsCarol.ws.send(JSON.stringify({ type: 'join_room', serverId: privJoined.serverId, inviteCode: privJoined.inviteCode }));
+    const carolJoined = await wsCarol.nextJson((m) => m.type === 'room_joined');
+    assert.equal(carolJoined.serverId, privJoined.serverId);
+    assert.equal(carolJoined.inviteCode, privJoined.inviteCode);
+
+    // #6-b: Delete own PM, place guestbook comment, catalog item comment, feed post (with 403 non-owner checks)
+    const pmRes = await reqJson('POST', '/api/messages', { token: alice.token, body: { toUsername: 'B2Bob', subject: 'Hi', body: 'Hello Bob' } });
+    assert.equal(pmRes.status, 201);
+    assert.equal((await reqJson('DELETE', `/api/messages/${pmRes.data.message.id}`, { token: carol.token })).status, 403);
+    assert.equal((await reqJson('DELETE', `/api/messages/${pmRes.data.message.id}`, { token: alice.token })).status, 200);
+
+    const gbRes = await reqJson('POST', `/api/places/${placeId}/guestbook`, { token: alice.token, body: { text: 'Nice garage' } });
+    assert.equal(gbRes.status, 201);
+    assert.equal((await reqJson('DELETE', `/api/places/${placeId}/guestbook/${gbRes.data.comment.id}`, { token: bob.token })).status, 403);
+    assert.equal((await reqJson('DELETE', `/api/places/${placeId}/guestbook/${gbRes.data.comment.id}`, { token: alice.token })).status, 200);
+
+    const icRes = await reqJson('POST', '/api/catalog/hat:1/comments', { token: alice.token, body: { text: 'Classic hat' } });
+    assert.equal(icRes.status, 201);
+    assert.equal((await reqJson('DELETE', `/api/catalog/hat:1/comments/${icRes.data.comment.id}`, { token: bob.token })).status, 403);
+    assert.equal((await reqJson('DELETE', `/api/catalog/hat:1/comments/${icRes.data.comment.id}`, { token: alice.token })).status, 200);
+
+    const feedRes = await reqJson('POST', '/api/feed', { token: alice.token, body: { text: 'Building cars!' } });
+    assert.equal(feedRes.status, 201);
+    assert.equal((await reqJson('DELETE', `/api/feed/${feedRes.data.post.id}`, { token: bob.token })).status, 403);
+    assert.equal((await reqJson('DELETE', `/api/feed/${feedRes.data.post.id}`, { token: alice.token })).status, 200);
+
+    // #6-c: Block / unblock user (filters PMs & friend requests, never leaks in public summary)
+    const preBlockPm = await reqJson('POST', '/api/messages', { token: bob.token, body: { toUsername: 'B2Alice', subject: 'Before', body: 'Before block' } });
+    assert.equal(preBlockPm.status, 201);
+    const blockRes = await reqJson('POST', '/api/me/blocked', { token: alice.token, body: { username: 'B2Bob' } });
+    assert.equal(blockRes.status, 200);
+    assert.deepEqual(blockRes.data.blockedUserIds, [bob.user.id]);
+    // Public profile must never leak blockedUsers
+    const pubAlice = await reqJson('GET', '/api/users/B2Alice');
+    assert.equal('blockedUsers' in pubAlice.data.user, false);
+    // Blocked sender's prior PM hidden from Alice's inbox
+    const aliceMsgs = await reqJson('GET', '/api/messages', { token: alice.token });
+    assert.equal(aliceMsgs.data.inbox.some((m: any) => m.id === preBlockPm.data.message.id), false);
+    // Blocked PM & friend request rejected with 403
+    assert.equal((await reqJson('POST', '/api/messages', { token: bob.token, body: { toUsername: 'B2Alice', subject: 'Blocked', body: 'Ping' } })).status, 403);
+    assert.equal((await reqJson('POST', '/api/friends/request', { token: bob.token, body: { username: 'B2Alice' } })).status, 403);
+    // Unblock restores ability to send friend request
+    const unblockRes = await reqJson('DELETE', `/api/me/blocked/${bob.user.id}`, { token: alice.token });
+    assert.equal(unblockRes.status, 200);
+    assert.deepEqual(unblockRes.data.blockedUserIds, []);
+    assert.equal((await reqJson('POST', '/api/friends/request', { token: bob.token, body: { username: 'B2Alice' } })).status, 201);
+
+    // #6-d: Change password (128-char cap, wrong current password 403, revokeOtherSessions)
+    const aliceSecondLogin = await reqJson('POST', '/api/auth/login', { body: { username: 'B2Alice', password: 'password123' } });
+    assert.equal(aliceSecondLogin.status, 200);
+    assert.equal(
+      (await reqJson('POST', '/api/auth/password', { token: alice.token, body: { currentPassword: 'wrong', newPassword: 'newpassword456' } })).status,
+      403
+    );
+    assert.equal(
+      (await reqJson('POST', '/api/auth/password', { token: alice.token, body: { currentPassword: 'password123', newPassword: 'a'.repeat(129) } })).status,
+      400
+    );
+    const pwRes = await reqJson('POST', '/api/auth/password', {
+      token: alice.token,
+      body: { currentPassword: 'password123', newPassword: 'newpassword456', revokeOtherSessions: true },
+    });
+    assert.equal(pwRes.status, 200);
+    assert.equal(pwRes.data.revokedSessions, 1);
+    // Current session still works, second session revoked
+    assert.equal((await reqJson('GET', '/api/auth/me', { token: alice.token })).data.user.username, 'B2Alice');
+    assert.equal((await reqJson('GET', '/api/auth/me', { token: aliceSecondLogin.data.token })).data.user, null);
+    // Old password fails, new password works
+    assert.equal((await reqJson('POST', '/api/auth/login', { body: { username: 'B2Alice', password: 'password123' } })).status, 401);
+    assert.equal((await reqJson('POST', '/api/auth/login', { body: { username: 'B2Alice', password: 'newpassword456' } })).status, 200);
+
+    // #6-e: Global DataStore PUT/DELETE + hub.invalidatePlaceDataStore
+    const invalidated: Array<{ placeId: string; opts: any }> = [];
+    const origInvalidate = srv.hub.invalidatePlaceDataStore.bind(srv.hub);
+    srv.hub.invalidatePlaceDataStore = (pid: string, opts: any) => {
+      invalidated.push({ placeId: pid, opts });
+      origInvalidate(pid, opts);
+    };
+    assert.equal((await reqJson('PUT', `/api/places/${placeId}/datastore/global`, { token: bob.token, body: { key: 'season', value: 2 } })).status, 403);
+    const putGlob = await reqJson('PUT', `/api/places/${placeId}/datastore/global`, { token: alice.token, body: { key: 'season', value: 2 } });
+    assert.equal(putGlob.status, 200);
+    const dsAfterPut = await reqJson('GET', `/api/places/${placeId}/datastore`, { token: alice.token });
+    assert.equal(dsAfterPut.data.globals.season, 2);
+    assert.deepEqual(invalidated[0], { placeId, opts: { globalKey: 'season', globalVal: 2 } });
+
+    const delGlob = await reqJson('DELETE', `/api/places/${placeId}/datastore/global/season`, { token: alice.token });
+    assert.equal(delGlob.status, 200);
+    const dsAfterDel = await reqJson('GET', `/api/places/${placeId}/datastore`, { token: alice.token });
+    assert.equal('season' in dsAfterDel.data.globals, false);
+    assert.deepEqual(invalidated[1], { placeId, opts: { globalKey: 'season', globalVal: null } });
+  } finally {
+    for (const s of sockets) { try { s.close(); } catch { /* ignore */ } }
+    srv.hub.dispose();
+    await new Promise<void>((resolve) => srv.httpServer.close(() => resolve()));
+    if (prevDbPath === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDbPath;
+    if (prevDsPath === undefined) delete process.env.ROADBLOCKS_DATASTORE_PATH; else process.env.ROADBLOCKS_DATASTORE_PATH = prevDsPath;
+    if (prevDbUrl === undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL = prevDbUrl;
+    if (prevOfficialPw === undefined) delete process.env.OFFICIAL_ADMIN_PASSWORD; else process.env.OFFICIAL_ADMIN_PASSWORD = prevOfficialPw;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

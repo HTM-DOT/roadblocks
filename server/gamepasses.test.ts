@@ -21,9 +21,11 @@ async function createTestServer(): Promise<TestServerCtx> {
   const prevDbPath = process.env.ROADBLOCKS_DB_PATH;
   const prevDsPath = process.env.ROADBLOCKS_DATASTORE_PATH;
   const prevDbUrl = process.env.DATABASE_URL;
+  const prevOfficialPw = process.env.OFFICIAL_ADMIN_PASSWORD;
 
   process.env.ROADBLOCKS_DB_PATH = dbPath;
   process.env.ROADBLOCKS_DATASTORE_PATH = dsPath;
+  process.env.OFFICIAL_ADMIN_PASSWORD = 'test-official-admin-pass';
   delete process.env.DATABASE_URL;
 
   const srv = await startServer(0, { host: '127.0.0.1', attachWs: false, disableRateLimit: true });
@@ -38,6 +40,8 @@ async function createTestServer(): Promise<TestServerCtx> {
     else process.env.ROADBLOCKS_DATASTORE_PATH = prevDsPath;
     if (prevDbUrl === undefined) delete process.env.DATABASE_URL;
     else process.env.DATABASE_URL = prevDbUrl;
+    if (prevOfficialPw === undefined) delete process.env.OFFICIAL_ADMIN_PASSWORD;
+    else process.env.OFFICIAL_ADMIN_PASSWORD = prevOfficialPw;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   };
 
@@ -389,5 +393,64 @@ test('WsRoomHub multi-instance sync: notifyGamepassGrant updates in-memory user 
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Bloco 2 #10: DELETE /api/gamepasses/:passId enforces auth, official guard, ownership, and sales === 0', async () => {
+  const srv = await createTestServer();
+  try {
+    const owner = await signup(srv.baseUrl, 'gpDelOwner');
+    const buyer = await signup(srv.baseUrl, 'gpDelBuyer');
+    const other = await signup(srv.baseUrl, 'gpDelOther');
+    srv.repo.findUserById(buyer.user.id)!.roadbux = 200;
+    await srv.repo.flushNow();
+
+    const place = await publishPlace(srv.baseUrl, owner.token, 'Delete Pass Park');
+    const gpZero = (await apiJson(srv.baseUrl, 'POST', `/api/places/${place.id}/gamepasses`, {
+      token: owner.token,
+      body: { name: 'Unsold Pass', priceBux: 25 },
+    })).data.gamepass;
+    const gpSold = (await apiJson(srv.baseUrl, 'POST', `/api/places/${place.id}/gamepasses`, {
+      token: owner.token,
+      body: { name: 'Sold Pass', priceBux: 25 },
+    })).data.gamepass;
+
+    // 401 unauthenticated
+    assert.equal((await apiJson(srv.baseUrl, 'DELETE', `/api/gamepasses/${gpZero.id}`)).status, 401);
+
+    // 403 official account
+    const officialUser = srv.repo.findUserByUsername('Roadblocks')!;
+    const officialToken = srv.repo.createSession(officialUser.id);
+    assert.equal(
+      (await apiJson(srv.baseUrl, 'DELETE', `/api/gamepasses/${gpZero.id}`, { token: officialToken })).status,
+      403
+    );
+
+    // 403 non-owner
+    assert.equal(
+      (await apiJson(srv.baseUrl, 'DELETE', `/api/gamepasses/${gpZero.id}`, { token: other.token })).status,
+      403
+    );
+
+    // 200 owner deletes unsold pass
+    const delOk = await apiJson(srv.baseUrl, 'DELETE', `/api/gamepasses/${gpZero.id}`, { token: owner.token });
+    assert.equal(delOk.status, 200);
+    assert.equal(delOk.data.deletedId, gpZero.id);
+
+    // 404 deleting again
+    assert.equal(
+      (await apiJson(srv.baseUrl, 'DELETE', `/api/gamepasses/${gpZero.id}`, { token: owner.token })).status,
+      404
+    );
+
+    // Buy gpSold -> sales becomes 1 -> DELETE must return 409
+    assert.equal(
+      (await apiJson(srv.baseUrl, 'POST', `/api/gamepasses/${gpSold.id}/buy`, { token: buyer.token })).status,
+      200
+    );
+    const delSold = await apiJson(srv.baseUrl, 'DELETE', `/api/gamepasses/${gpSold.id}`, { token: owner.token });
+    assert.equal(delSold.status, 409);
+  } finally {
+    await srv.close();
   }
 });

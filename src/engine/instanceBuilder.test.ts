@@ -2201,3 +2201,69 @@ test('Mega Fun Obby fix: >16 MAT_NEON bricks produce 0 flips when orbiting camer
     `Expected 16th light near 17th evicted distance (29.8 vs 30.0) to fade near 0, got ${bCross.pointLightCol[idx16 * 4 + 3]}`
   );
 });
+
+test('Bloco 1 #3/#12/#21: 1st-person viewmodel projects in front & right of camera, ForceField renders translucent sphere, and emotes pose limbs', async () => {
+  const { EMOTE_WAVE, EMOTE_DANCE } = await import('./physics.ts');
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  w.pAlive[0] = 1;
+  w.pGrounded[0] = 1;
+  w.pPosX[0] = 0;
+  w.pPosY[0] = 0;
+  w.pPosZ[0] = 0;
+  w.pYaw[0] = 0; // facing +Z, right is -X
+  w.pPitch[0] = 0;
+  w.pToolSlot[0] = 1; // Sword
+
+  // 1. First-person viewmodel must appear strictly in front (+Z) and to the right (-X) of the eye
+  const bFlat = new RenderBatches();
+  bFlat.buildFromWorld(w, 0);
+  assert.ok(bFlat.brickOpaqueCount > 0, '1st-person viewmodel must emit sword geometry');
+  // First brick emitted by pushToolSword is the blade at (0, 0, 3.25) in tool frame
+  const bladeX = bFlat.brickOpaque[12];
+  const bladeY = bFlat.brickOpaque[13];
+  const bladeZ = bFlat.brickOpaque[14];
+  assert.ok(bladeZ > 3.5, `1st-person blade must be strictly in front of eye (+Z), got z=${bladeZ}`);
+  assert.ok(bladeX < -0.3, `1st-person blade must be on the right (-X when yaw=0), got x=${bladeX}`);
+
+  // Looking upward (pPitch = +0.5) must raise the viewmodel in +Y (not invert downward!)
+  w.pPitch[0] = 0.5;
+  const bUp = new RenderBatches();
+  bUp.buildFromWorld(w, 0);
+  const bladeYUp = bUp.brickOpaque[13];
+  assert.ok(bladeYUp > bladeY + 1.0, `Looking up must raise 1st-person blade (+Y): flat=${bladeY}, up=${bladeYUp}`);
+
+  // 2. ForceField renders discrete translucent sphere in sphereTransp (WebGL2 + WebGPU parity) and hides in 1st-person
+  w.pPitch[0] = 0;
+  w.pSpawnProtect[0] = 2.5;
+  const bTp = new RenderBatches();
+  bTp.buildFromWorld(w, -1);
+  assert.equal(bTp.sphereTranspCount, 1, '3rd-person ForceField must emit 1 translucent sphere');
+  assert.ok(bTp.sphereTransp[19] > 0.05 && bTp.sphereTransp[19] < 0.35, `ForceField alpha must be subtle, got ${bTp.sphereTransp[19]}`);
+  assert.equal(bTp.sphereTransp[20], MAT_NEON, 'ForceField sphere must use MAT_NEON');
+
+  const bFpShield = new RenderBatches();
+  bFpShield.buildFromWorld(w, 0);
+  assert.equal(bFpShield.sphereTranspCount, 0, '1st-person hideLocalSlot must not emit self-obscuring ForceField sphere');
+
+  // 3. Emotes pose limbs visibly in 3rd-person
+  w.pSpawnProtect[0] = 0;
+  w.pToolSlot[0] = 0;
+  w.simTime = 1.2;
+  const bIdle = new RenderBatches();
+  bIdle.buildFromWorld(w, -1);
+  const idleSnapshot = Array.from(bIdle.brickOpaque.subarray(0, bIdle.brickOpaqueCount * 24));
+
+  w.pEmote[0] = EMOTE_WAVE;
+  w.pEmoteTimer[0] = 2.5;
+  const bWave = new RenderBatches();
+  bWave.buildFromWorld(w, -1);
+  const waveSnapshot = Array.from(bWave.brickOpaque.subarray(0, bWave.brickOpaqueCount * 24));
+  assert.notDeepEqual(waveSnapshot, idleSnapshot, 'EMOTE_WAVE must animate avatar pose');
+
+  w.pEmote[0] = EMOTE_DANCE;
+  const bDance = new RenderBatches();
+  bDance.buildFromWorld(w, -1);
+  const danceSnapshot = Array.from(bDance.brickOpaque.subarray(0, bDance.brickOpaqueCount * 24));
+  assert.notDeepEqual(danceSnapshot, idleSnapshot, 'EMOTE_DANCE must animate avatar pose');
+});

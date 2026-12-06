@@ -1514,3 +1514,230 @@ test('Bloco 1 #1 & #4: BloxGameEngine pause zeros inputs & throttles netcode to 
     else (globalThis as unknown as { cancelAnimationFrame: unknown }).cancelAnimationFrame = origCancelRaf;
   }
 });
+
+test('Bloco 1 #12/#21: snapshot flags2 round-trips pSpawnProtect and pEmote compactly', async () => {
+  const { EMOTE_DANCE, EMOTE_NONE } = await import('./physics.ts');
+  const srv = new WorldState();
+  srv.pConnected[0] = 1; srv.pAlive[0] = 1;
+  srv.pConnected[1] = 1; srv.pAlive[1] = 1;
+  srv.pSpawnProtect[1] = 2.8;
+  srv.pEmote[1] = EMOTE_DANCE;
+  srv.pEmoteTimer[1] = 5.0;
+
+  const cli = new WorldState();
+  const pkt = encodeSnapshotPacket(srv, 10);
+  applySnapshotPacket(new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength), cli, 0);
+  assert.ok(cli.pSpawnProtect[1] >= 0.6, 'Client ForceField floor must be >= 0.6 for steady full opacity');
+  assert.equal(cli.pEmote[1], EMOTE_DANCE, 'Client must receive active emote from flags2');
+
+  srv.pSpawnProtect[1] = 0;
+  srv.pEmote[1] = EMOTE_NONE;
+  const pkt2 = encodeSnapshotPacket(srv, 11);
+  applySnapshotPacket(new DataView(pkt2.buffer, pkt2.byteOffset, pkt2.byteLength), cli, 0);
+  assert.equal(cli.pSpawnProtect[1], 0, 'Client must clear ForceField immediately when bit clears');
+  assert.equal(cli.pEmote[1], EMOTE_NONE, 'Client must clear emote immediately when bits clear');
+});
+
+test('Bloco 1 #4/#11/#21/#14/#15: BloxGameEngine Shift+R vs Shift-Lock, Spectate, Chat commands, I/O zoom, FOV, Invert Y, and reducedMotion', async () => {
+  const { BloxGameEngine } = await import('./game.ts');
+  const { EMOTE_DANCE, EMOTE_WAVE, BTN_RESET } = await import('./physics.ts');
+
+  const winListeners = new Map<string, Set<(e: unknown) => void>>();
+  const addW = (ev: string, fn: (e: unknown) => void) => {
+    let set = winListeners.get(ev);
+    if (!set) { set = new Set(); winListeners.set(ev, set); }
+    set.add(fn);
+  };
+  const remW = (ev: string, fn: (e: unknown) => void) => { winListeners.get(ev)?.delete(fn); };
+  const fireWin = (ev: string, payload: unknown) => {
+    for (const fn of winListeners.get(ev) ?? []) fn(payload);
+  };
+
+  const origWin = (globalThis as unknown as { window?: unknown }).window;
+  const origDoc = (globalThis as unknown as { document?: unknown }).document;
+  const origRaf = (globalThis as unknown as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+  const origCancelRaf = (globalThis as unknown as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+
+  (globalThis as unknown as { window: unknown }).window = {
+    location: { search: '' },
+    innerWidth: 1280,
+    innerHeight: 720,
+    devicePixelRatio: 1,
+    matchMedia: (q: string) => ({ matches: q.includes('prefers-reduced-motion') }),
+    addEventListener: addW,
+    removeEventListener: remW,
+  };
+  (globalThis as unknown as { document: unknown }).document = {
+    body: { dataset: {} },
+    hidden: false,
+    pointerLockElement: null,
+    activeElement: null,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    exitPointerLock: () => {},
+  };
+  (globalThis as unknown as { requestAnimationFrame: unknown }).requestAnimationFrame = () => 1;
+  (globalThis as unknown as { cancelAnimationFrame: unknown }).cancelAnimationFrame = () => {};
+
+  const fakeCanvas = {
+    width: 1280,
+    height: 720,
+    style: { cursor: '' },
+    parentElement: null,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    focus: () => {},
+  } as unknown as HTMLCanvasElement;
+
+  const chats: Array<{ sender: string; text: string; system?: boolean }> = [];
+  let clearedCount = 0;
+
+  const engine = new BloxGameEngine(fakeCanvas, {
+    onPhaseChange: () => {},
+    onChat: (msg) => { chats.push({ sender: msg.sender, text: msg.text, system: msg.system }); },
+    onClearChat: () => { clearedCount++; },
+    onAnnouncement: () => {},
+    onSyncHud: () => {},
+    onProjectLabels: () => {},
+  }, { fov: 80, invertY: true, botCount: 0 });
+
+  try {
+    engine.setPhase('playing');
+
+    // 1. reducedMotion auto-detected from matchMedia + setter
+    assert.equal(engine.getReducedMotion(), true, 'reducedMotion must detect prefers-reduced-motion: reduce');
+    assert.equal(engine.getFov(), 80, 'EngineOptions.fov must initialize baseFovDeg');
+    assert.equal(engine.getInvertY(), true, 'EngineOptions.invertY must initialize invertY');
+
+    // Trauma shake suppressed when reducedMotion === true
+    const s = engine.net.localSlot;
+    engine.world.pPosX[s] = 0; engine.world.pPosY[s] = 0; engine.world.pPosZ[s] = 0;
+    engine.world.cameraTrauma = 1.0;
+    engine.world.simTime = 0.5;
+    (engine as unknown as { computeCameraMatrices: (x: number, y: number, z: number) => void }).computeCameraMatrices(0, 0, 0);
+    const camXReduced = (engine as unknown as { camPosX: number }).camPosX;
+    engine.setReducedMotion(false);
+    (engine as unknown as { computeCameraMatrices: (x: number, y: number, z: number) => void }).computeCameraMatrices(0, 0, 0);
+    const camXShake = (engine as unknown as { camPosX: number }).camPosX;
+    assert.notEqual(camXReduced, camXShake, 'Disabling reducedMotion must restore trauma camera shake');
+
+    // 2. Invert Y flips pitch delta sign
+    engine.camPitch = 0;
+    engine.setInvertY(true);
+    engine.applyCameraDelta(0, 100);
+    assert.ok(engine.camPitch < 0, 'invertY=true must invert positive dy to negative pitch');
+    engine.camPitch = 0;
+    engine.setInvertY(false);
+    engine.applyCameraDelta(0, 100);
+    assert.ok(engine.camPitch > 0, 'invertY=false must map positive dy to positive pitch');
+
+    // 3. Custom FOV clamped [50, 100] and applied in advanceCameraState
+    engine.setFov(95);
+    assert.equal(engine.getFov(), 95);
+    (engine as unknown as { advanceCameraState: (dt: number) => void }).advanceCameraState(1.0);
+    assert.equal((engine as unknown as { currentFovDeg: number }).currentFovDeg, 95, 'advanceCameraState must converge to custom FOV');
+
+    // 4. Keyboard I / O zoom
+    engine.targetCamDist = 14.0;
+    fireWin('keydown', { code: 'KeyI', repeat: false, shiftKey: false, preventDefault: () => {} });
+    assert.equal(engine.targetCamDist, 12.0, 'KeyI must zoom in');
+    fireWin('keydown', { code: 'KeyO', repeat: false, shiftKey: false, preventDefault: () => {} });
+    assert.equal(engine.targetCamDist, 14.0, 'KeyO must zoom out');
+
+    // 5. #4 Shift+R must reset character WITHOUT toggling Shift-Lock; standalone Shift tap DOES toggle
+    assert.equal(engine.shiftLock, false);
+    fireWin('keydown', { code: 'ShiftLeft', repeat: false, shiftKey: true, preventDefault: () => {} });
+    fireWin('keydown', { code: 'KeyR', repeat: false, shiftKey: true, preventDefault: () => {} });
+    fireWin('keyup', { code: 'KeyR', shiftKey: true });
+    fireWin('keyup', { code: 'ShiftLeft', shiftKey: false });
+    assert.equal(engine.shiftLock, false, 'Shift+R must NOT toggle Shift-Lock');
+    (engine as unknown as { gatherLocalInput: () => void }).gatherLocalInput();
+    assert.ok((engine.world.inButtons[s] & BTN_RESET) !== 0, 'Shift+R must set BTN_RESET');
+
+    // Standalone Shift tap toggles Shift-Lock on keyup
+    fireWin('keydown', { code: 'ShiftLeft', repeat: false, shiftKey: true, preventDefault: () => {} });
+    fireWin('keyup', { code: 'ShiftLeft', shiftKey: false });
+    assert.equal(engine.shiftLock, true, 'Standalone Shift tap must toggle Shift-Lock on keyup');
+
+    // 6. #11 Spectating camera when local player is eliminated
+    engine.world.pConnected[0] = 1; engine.world.pAlive[0] = 0; engine.world.pEliminated[0] = 1; engine.world.pNames[0] = 'Local';
+    engine.world.pConnected[1] = 1; engine.world.pAlive[1] = 1; engine.world.pEliminated[1] = 0; engine.world.pNames[1] = 'Alice';
+    engine.world.pConnected[2] = 1; engine.world.pAlive[2] = 1; engine.world.pEliminated[2] = 0; engine.world.pNames[2] = 'Bob';
+    engine.world.pPosX[1] = 50; engine.world.pPosY[1] = 0; engine.world.pPosZ[1] = 0;
+    engine.world.pPosX[2] = -50; engine.world.pPosY[2] = 0; engine.world.pPosZ[2] = 0;
+
+    assert.equal(engine.getSpectateTargetName(), 'Alice', 'Eliminated player must auto-focus first living player');
+    fireWin('keydown', { code: 'BracketRight', repeat: false, shiftKey: false, preventDefault: () => {} });
+    assert.equal(engine.getSpectateTargetName(), 'Bob', 'BracketRight must cycle spectate target forward');
+    engine.cycleSpectateTarget(-1);
+    assert.equal(engine.getSpectateTargetName(), 'Alice', 'cycleSpectateTarget(-1) must cycle backward');
+
+    // Target dies -> clean fallback to remaining living player, then null if none left
+    engine.world.pAlive[1] = 0;
+    assert.equal(engine.getSpectateTargetName(), 'Bob', 'Must cleanly fall back when spectated target dies');
+    engine.world.pAlive[2] = 0;
+    assert.equal(engine.getSpectateTargetName(), null, 'Must return null when no living targets remain');
+
+    // 7. #21 Chat commands (/e dance, /e wave, /w <user> <msg>, /clear) without breaking normal chat
+    engine.world.pConnected[1] = 1; engine.world.pNames[1] = 'Alice';
+    engine.world.pSpeech[s] = '';
+    engine.sendChat('/e dance');
+    assert.equal(engine.world.pEmote[s], EMOTE_DANCE, '/e dance must trigger EMOTE_DANCE');
+    assert.equal(engine.world.pSpeech[s], '', '/e dance must not overwrite speech bubble');
+
+    engine.sendChat('/e wave');
+    assert.equal(engine.world.pEmote[s], EMOTE_WAVE, '/e wave must trigger EMOTE_WAVE');
+
+    chats.length = 0;
+    engine.sendChat('/w Alice secret hi');
+    assert.equal(chats.length, 1);
+    assert.equal(chats[0].sender, 'To Alice');
+    assert.equal(chats[0].text, 'secret hi');
+    assert.equal(engine.world.pSpeech[s], '', '/w must never leak whisper into public speech bubble');
+
+    engine.sendChat('/clear');
+    assert.equal(clearedCount, 1, '/clear must invoke hud.onClearChat');
+
+    engine.sendChat('Hello world!');
+    assert.equal(engine.world.pSpeech[s], 'Hello world!', 'Normal chat must still populate speech bubble');
+
+    // 8. Harsh Critic regressions: host anti-spoofing, out-of-bounds toSlot rejection, long UTF-8 whisper safety, and client rate-limit on /w & /e
+    const netCb = (engine.net as unknown as { cb: { onRemoteEvent?: (slot: number, name: string, payload: string) => void } }).cb;
+    (engine.net as unknown as { role: string }).role = 'host';
+    const relayed: Array<{ to: number; name: string; payload: string }> = [];
+    engine.net.broadcastRemoteEvent = (to, name, payload) => { relayed.push({ to, name, payload }); };
+    engine.world.pConnected[2] = 1; engine.world.pNames[2] = 'Bob';
+    // Spoofed sender slot (99) must be replaced by authoritative senderSlot (1); invalid toSlot (255) must be dropped
+    netCb.onRemoteEvent?.(1, '__whisper', '255\n99\nspoof broadcast');
+    assert.equal(relayed.length, 0, 'Host must reject out-of-bounds toSlot (e.g. 255)');
+    const { encodeRemoteEventPacket } = await import('./netcode.ts');
+    const longEmoji = 'a' + '😀'.repeat(50); // 201 UTF-8 bytes (>160)
+    const pktLong = encodeRemoteEventPacket(1, '__whisper', `2\n99\n${longEmoji}`);
+    (engine.net as unknown as { peers: Array<{ id: string; slot: number }> }).peers = [{ id: 'p1', slot: 1 }];
+    (engine.net as unknown as { handleHostPacket: (peerId: string, data: Uint8Array) => void }).handleHostPacket('p1', pktLong);
+    assert.equal(relayed.length, 1, 'Host must decode and relay >160-byte UTF-8 whisper cleanly');
+    assert.ok(relayed[0].payload.startsWith('2\n1\n'), 'Host must overwrite declared sender slot with authoritative senderSlot');
+    assert.ok(!relayed[0].payload.includes('\uFFFD'), 'Host must never corrupt multi-byte UTF-8 codepoints');
+    assert.ok(relayed[0].payload.endsWith(longEmoji), 'Host must preserve full >160-byte UTF-8 whisper payload');
+    // Client 800ms rate-limit applies to /w and /e
+    (engine.net as unknown as { role: string }).role = 'client';
+    (engine as unknown as { lastChatSendMs: number }).lastChatSendMs = performance.now();
+    chats.length = 0;
+    engine.sendChat('/e dance');
+    assert.ok(chats.some((c) => c.system && c.text.includes('Slow down')), 'Client /e must obey 800ms rate-limit');
+    chats.length = 0;
+    engine.sendChat('/w Alice hi');
+    assert.ok(chats.some((c) => c.system && c.text.includes('Slow down')), 'Client /w must obey 800ms rate-limit');
+  } finally {
+    engine.dispose();
+    if (origWin === undefined) delete (globalThis as unknown as { window?: unknown }).window;
+    else (globalThis as unknown as { window: unknown }).window = origWin;
+    if (origDoc === undefined) delete (globalThis as unknown as { document?: unknown }).document;
+    else (globalThis as unknown as { document: unknown }).document = origDoc;
+    if (origRaf === undefined) delete (globalThis as unknown as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+    else (globalThis as unknown as { requestAnimationFrame: unknown }).requestAnimationFrame = origRaf;
+    if (origCancelRaf === undefined) delete (globalThis as unknown as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+    else (globalThis as unknown as { cancelAnimationFrame: unknown }).cancelAnimationFrame = origCancelRaf;
+  }
+});

@@ -60,6 +60,11 @@ export const MAT_WATER = 11;
 export const MAT_CONTACT_SHADOW = 12;
 export const MAT_MAX = 11;
 
+export const SPAWN_PROTECT_DURATION = 3.0;
+export const EMOTE_NONE = 0;
+export const EMOTE_DANCE = 1;
+export const EMOTE_WAVE = 2;
+
 // Brick flags (bitmask)
 export const BF_SOLID = 1 << 0;
 export const BF_KILL = 1 << 1;
@@ -681,6 +686,9 @@ export class WorldState {
   public pHasCustomTShirt = new Uint8Array(MAX_PLAYERS);
   public pCustomTShirt = new Uint8Array(MAX_PLAYERS * 256);
   public pHitFlash = new Float32Array(MAX_PLAYERS);
+  public pSpawnProtect = new Float32Array(MAX_PLAYERS);
+  public pEmote = new Uint8Array(MAX_PLAYERS);
+  public pEmoteTimer = new Float32Array(MAX_PLAYERS);
   // Place-scripted character look (runtime only; null = the player's own avatar untouched)
   public pLook: (CharLook | null)[] = new Array(MAX_PLAYERS).fill(null);
   public pLookAnimStart = new Float32Array(MAX_PLAYERS);
@@ -2238,6 +2246,9 @@ export class WorldState {
     this.pJumpBuf[slot] = 0;
     this.pRespawn[slot] = 0;
     this.pHitFlash[slot] = 0;
+    this.pSpawnProtect[slot] = 0;
+    this.pEmote[slot] = EMOTE_NONE;
+    this.pEmoteTimer[slot] = 0;
     this.pSquashY[slot] = 1;
     this.pSwingTimer[slot] = 0;
     this.pLungeTimer[slot] = 0;
@@ -2371,6 +2382,9 @@ export class WorldState {
     this.pJumpBuf[slot] = 0;
     this.pRespawn[slot] = 0;
     this.pHitFlash[slot] = 0;
+    this.pSpawnProtect[slot] = (this.mode === MODE_SFOTH || this.mode === MODE_DOOMSPIRE) ? SPAWN_PROTECT_DURATION : 0;
+    this.pEmote[slot] = EMOTE_NONE;
+    this.pEmoteTimer[slot] = 0;
     this.pSquashY[slot] = 1;
     this.pSwingTimer[slot] = 0;
     this.pLungeTimer[slot] = 0;
@@ -2401,6 +2415,9 @@ export class WorldState {
     this.pSeatCooldown[slot] = 0.5;
     this.pSwimming[slot] = 0;
     this.pWaterSurfaceY[slot] = 0;
+    this.pSpawnProtect[slot] = 0;
+    this.pEmote[slot] = EMOTE_NONE;
+    this.pEmoteTimer[slot] = 0;
 
     // Credit KO if recent attacker
     const killer = attacker >= 0 ? attacker : (this.simTime - this.pLastHitTime[slot] < 5.0 ? this.pLastAttacker[slot] : -1);
@@ -2813,7 +2830,7 @@ export class WorldState {
     // Blast nearby players
     for (let i = 0; i < MAX_PLAYERS; i++) {
       if (!this.pConnected[i] || !this.pAlive[i]) continue;
-      if (this.isPlayerDisasterImmune(i)) continue;
+      if (this.isPlayerDisasterImmune(i) || this.pSpawnProtect[i] > 0) continue;
       const dx = this.pPosX[i] - ex;
       const dy = (this.pPosY[i] + 2.2) - ey;
       const dz = this.pPosZ[i] - ez;
@@ -2853,6 +2870,11 @@ export class WorldState {
     if (!this.pAlive[slot] || this.pCooldown[slot] > 0) return;
     const tool = this.getEquippedToolId(slot);
     if (tool === TOOL_NONE) return;
+    if (this.pSpawnProtect[slot] > 0) this.pSpawnProtect[slot] = 0;
+    if (this.pEmote[slot] !== EMOTE_NONE) {
+      this.pEmote[slot] = EMOTE_NONE;
+      this.pEmoteTimer[slot] = 0;
+    }
     cb?.onPlayerToolUse?.(slot, tool);
 
     const px = this.pPosX[slot];
@@ -2891,7 +2913,7 @@ export class WorldState {
         this.hitNpcsInSphere(hx, hy, hz, reach, dmg, yaw, isLunge ? 18 : 11, cb);
         for (let j = 0; j < MAX_PLAYERS; j++) {
           if (this.mode === MODE_DISASTER || this.pvpDisabled) break;
-          if (j === slot || !this.pConnected[j] || !this.pAlive[j]) continue;
+          if (j === slot || !this.pConnected[j] || !this.pAlive[j] || this.pSpawnProtect[j] > 0) continue;
           if ((this.mode === MODE_DOOMSPIRE || this.teamDamageDisabled) && this.pTeam[j] === this.pTeam[slot]) continue;
           const dx = this.pPosX[j] - hx;
           const dy = (this.pPosY[j] + 2.2) - hy;
@@ -2994,7 +3016,7 @@ export class WorldState {
           this.hitNpcsInSphere(hx, hy, hz, reach, dmg, yaw, 14, cb);
           for (let j = 0; j < MAX_PLAYERS; j++) {
             if (this.mode === MODE_DISASTER || this.pvpDisabled) break;
-            if (j === slot || !this.pConnected[j] || !this.pAlive[j]) continue;
+            if (j === slot || !this.pConnected[j] || !this.pAlive[j] || this.pSpawnProtect[j] > 0) continue;
             if ((this.mode === MODE_DOOMSPIRE || this.teamDamageDisabled) && this.pTeam[j] === this.pTeam[slot]) continue;
             const dx = this.pPosX[j] - hx, dy = (this.pPosY[j] + 2.2) - hy, dz = this.pPosZ[j] - hz;
             if (dx * dx + dy * dy + dz * dz <= reach * reach) {
@@ -3050,7 +3072,7 @@ export class WorldState {
         if (!isClient) {
           if (hitN >= 0) {
             if (dmg > 0) this.damageNpc(hitN, dmg, fx * 8, 4, fz * 8, cb);
-          } else if (hitP >= 0 && dmg > 0 && (this.mode !== MODE_HUB || this.standalonePlace) && !this.pvpDisabled) {
+          } else if (hitP >= 0 && this.pSpawnProtect[hitP] <= 0 && dmg > 0 && (this.mode !== MODE_HUB || this.standalonePlace) && !this.pvpDisabled) {
             this.pHitFlash[hitP] = 0.2;
             this.pLastAttacker[hitP] = slot;
             this.pLastHitTime[hitP] = this.simTime;
@@ -3223,6 +3245,15 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
       world.pSpeechTimer[i] = Math.max(0, world.pSpeechTimer[i] - dt);
     }
     if (world.pHitFlash[i] > 0) world.pHitFlash[i] = Math.max(0, world.pHitFlash[i] - dt);
+    if (world.pSpawnProtect[i] > 0) world.pSpawnProtect[i] = Math.max(0, world.pSpawnProtect[i] - dt);
+    if (world.pEmoteTimer[i] > 0) {
+      world.pEmoteTimer[i] = Math.max(0, world.pEmoteTimer[i] - dt);
+      if (world.pEmoteTimer[i] <= 0) world.pEmote[i] = EMOTE_NONE;
+    }
+    if (world.pEmote[i] !== EMOTE_NONE && (Math.abs(world.inMoveX[i]) > 0.1 || Math.abs(world.inMoveZ[i]) > 0.1 || (world.inButtons[i] & BTN_JUMP) !== 0)) {
+      world.pEmote[i] = EMOTE_NONE;
+      world.pEmoteTimer[i] = 0;
+    }
     if (world.pCooldown[i] > 0) world.pCooldown[i] = Math.max(0, world.pCooldown[i] - dt);
     if (world.pSwingTimer[i] > 0) world.pSwingTimer[i] = Math.max(0, world.pSwingTimer[i] - dt);
     if (world.pLungeTimer[i] > 0) world.pLungeTimer[i] = Math.max(0, world.pLungeTimer[i] - dt);
@@ -4952,7 +4983,7 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
         if (hitBrick >= 0 && (world.bFlags[hitBrick] & BF_SPLEEF)) {
           world.bTimer[hitBrick] = 0.05; // break tile almost immediately!
         }
-        if (hitPlayer >= 0) {
+        if (hitPlayer >= 0 && world.pSpawnProtect[hitPlayer] <= 0) {
           world.pVelX[hitPlayer] += world.prVelX[i] * 0.25;
           world.pVelY[hitPlayer] += 6.0;
           world.pVelZ[hitPlayer] += world.prVelZ[i] * 0.25;
@@ -4965,7 +4996,7 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
             owner !== hitPlayer &&
             (world.mode === MODE_DOOMSPIRE || world.teamDamageDisabled) &&
             world.pTeam[hitPlayer] === world.pTeam[owner];
-          if (!ffBlocked && !world.pvpDisabled && world.mode !== MODE_DISASTER) {
+          if (!ffBlocked && !world.pvpDisabled && world.mode !== MODE_DISASTER && world.pSpawnProtect[hitPlayer] <= 0) {
             world.pHitFlash[hitPlayer] = 0.14;
             world.pLastAttacker[hitPlayer] = owner;
             world.pLastHitTime[hitPlayer] = world.simTime;

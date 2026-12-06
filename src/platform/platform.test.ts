@@ -1525,3 +1525,200 @@ test('PlatformClient pendingInboundTradesCount tracks refreshSocial, fetchTrades
     if (prevStorage !== undefined) (globalThis as unknown as { localStorage: Storage }).localStorage = prevStorage;
   }
 });
+
+test('Bloco 2 #5/#6: publishPlace copyLocked, listPlaceGamepasses apiFetch, importOfflinePlaceToOnline gamepasses, and offline parity', async () => {
+  const mem = new Map<string, string>();
+  const prevStorage = (globalThis as unknown as { localStorage?: Storage }).localStorage;
+  const prevWindow = (globalThis as unknown as { window?: unknown }).window;
+  const prevFetch = globalThis.fetch;
+  (globalThis as unknown as { localStorage: Storage }).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, String(v)); },
+    removeItem: (k: string) => { mem.delete(k); },
+    clear: () => { mem.clear(); },
+    key: (i: number) => Array.from(mem.keys())[i] ?? null,
+    get length() { return mem.size; },
+  } as Storage;
+  (globalThis as unknown as { window: unknown }).window = {
+    location: { origin: 'http://localhost:3000', protocol: 'http:', host: 'localhost:3000', hostname: 'localhost', search: '' },
+  };
+  try {
+    const { PlatformClient } = await import('./api');
+    const { store } = await import('./store');
+
+    const client = new PlatformClient();
+    client.appMode = 'offline';
+    client.mode = 'offline';
+
+    // Offline publishPlace defaults copyLocked to true and respects copyLocked: false
+    const defaultPlace = await client.publishPlace({
+      title: 'Locked Offline',
+      description: 'Default locked',
+      genre: 'Social',
+      maxPlayers: 8,
+      tools: [1],
+      bricks: [{ x: 0, y: 0, z: 0, sx: 4, sy: 1, sz: 4, colorIdx: 0, mat: 0, flags: 0 }],
+      thumbCamera: { eye: [10, 10, 10], target: [0, 0, 0] },
+      thumbDataUrl: '',
+    });
+    assert.equal(defaultPlace.copyLocked, true);
+
+    const openPlace = await client.publishPlace({
+      title: 'Open Offline',
+      description: 'Copyable',
+      genre: 'Social',
+      maxPlayers: 8,
+      tools: [1],
+      bricks: [{ x: 0, y: 0, z: 0, sx: 4, sy: 1, sz: 4, colorIdx: 0, mat: 0, flags: 0 }],
+      copyLocked: false,
+      thumbCamera: { eye: [10, 10, 10], target: [0, 0, 0] },
+      thumbDataUrl: '',
+    });
+    assert.equal(openPlace.copyLocked, false);
+
+    // Offline DataStore global key set/delete
+    await client.setPlaceGlobalDataKey(openPlace.id, 'round', 3);
+    let dsSnap = await client.fetchPlaceDataStore(openPlace.id);
+    assert.equal(dsSnap.globals.round, 3);
+    await client.deletePlaceGlobalDataKey(openPlace.id, 'round');
+    dsSnap = await client.fetchPlaceDataStore(openPlace.id);
+    assert.equal('round' in dsSnap.globals, false);
+
+    // Offline guestbook delete parity
+    store.addGuestbookComment(openPlace.id, 'Hello local');
+    const cid = store.get().guestbook[openPlace.id][0].id;
+    await client.deletePlaceGuestbookComment(openPlace.id, cid);
+    assert.equal(store.get().guestbook[openPlace.id].length, 0);
+
+    // Offline gamepass create, delete (sales === 0), and prepare pass for import
+    const tempPass = await client.createPlaceGamepass(openPlace.id, { name: 'Temp Pass', priceBux: 10 });
+    await client.deletePlaceGamepass(tempPass.id);
+    assert.equal((await client.listPlaceGamepasses(openPlace.id)).length, 0);
+
+    const importPass = await client.createPlaceGamepass(openPlace.id, { name: 'Import VIP', description: 'Offline VIP', priceBux: 50, iconColorIdx: 4 });
+    await client.updatePlaceGamepass(importPass.id, { active: false });
+
+    // Switch to Online mode and mock fetch to verify copyLocked, importOfflinePlaceToOnline gamepasses, and listPlaceGamepasses via apiFetch
+    client.appMode = 'online';
+    client.mode = 'online';
+    client.serverUrl = 'http://localhost:3000';
+    client.token = 'tok-b2';
+    client.currentUser = {
+      id: 'usr-b2',
+      username: 'B2Tester',
+      createdAt: Date.now(),
+      tix: 20,
+      roadbux: 15,
+      bio: '',
+      statusBlurb: '',
+      avatar: store.get().avatar,
+      customTShirtId: null,
+      customTShirtPixels: null,
+      ownedHats: [0],
+      ownedFaces: [0],
+      ownedTShirts: [0],
+      ownedCustomTShirts: [],
+      ownedGamepasses: [],
+      badges: {},
+      favorites: [],
+      votes: {},
+      stats: { totalWins: 0, totalKos: 0, roundsPlayed: 0, obbyBestSec: null, visitsByPlace: {}, recentlyPlayed: [] },
+    };
+
+    const calls: Array<{ url: string; method: string; body: any }> = [];
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method || 'GET';
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url, method, body });
+      if (url.endsWith('/api/places') && method === 'POST') {
+        return new Response(JSON.stringify({
+          place: {
+            id: 'comm-imported1',
+            creatorId: 'usr-b2',
+            creatorName: 'B2Tester',
+            title: body.title,
+            description: body.description,
+            genre: body.genre,
+            maxPlayers: body.maxPlayers,
+            tools: body.tools,
+            brickCount: 1,
+            copyLocked: body.copyLocked,
+            thumbCamera: body.thumbCamera,
+            thumbDataUrl: '',
+            visits: 0,
+            likes: 0,
+            dislikes: 0,
+            favorites: 0,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          },
+        }), { status: 201 });
+      }
+      if (url.endsWith('/api/places/comm-imported1/gamepasses') && method === 'POST') {
+        return new Response(JSON.stringify({
+          gamepass: {
+            id: 'gp-online1',
+            placeId: 'comm-imported1',
+            creatorId: 'usr-b2',
+            creatorName: 'B2Tester',
+            name: body.name,
+            description: body.description || '',
+            priceBux: body.priceBux,
+            iconColorIdx: body.iconColorIdx || 0,
+            active: true,
+            sales: 0,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          },
+        }), { status: 201 });
+      }
+      if (url.endsWith('/api/gamepasses/gp-online1') && method === 'PATCH') {
+        return new Response(JSON.stringify({
+          gamepass: {
+            id: 'gp-online1',
+            placeId: 'comm-imported1',
+            creatorId: 'usr-b2',
+            creatorName: 'B2Tester',
+            name: 'Import VIP',
+            description: 'Offline VIP',
+            priceBux: 50,
+            iconColorIdx: 4,
+            active: body.active,
+            sales: 0,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+          },
+        }), { status: 200 });
+      }
+      if (url.endsWith('/api/places/comm-missing/gamepasses') && method === 'GET') {
+        return new Response(JSON.stringify({ error: 'Place not found.' }), { status: 404 });
+      }
+      if (url.endsWith('/api/places/comm-expired/gamepasses') && method === 'GET') {
+        return new Response(JSON.stringify({ error: 'Invalid or expired session.' }), { status: 401 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const imported = await client.importOfflinePlaceToOnline(openPlace.id);
+    assert.equal(imported.id, 'comm-imported1');
+    assert.equal(imported.copyLocked, false);
+    const pubCall = calls.find((c) => c.url.endsWith('/api/places') && c.method === 'POST');
+    assert.equal(pubCall?.body.copyLocked, false);
+    const gpCreateCall = calls.find((c) => c.url.endsWith('/api/places/comm-imported1/gamepasses') && c.method === 'POST');
+    assert.equal(gpCreateCall?.body.name, 'Import VIP');
+    assert.equal(gpCreateCall?.body.priceBux, 50);
+    const gpPatchCall = calls.find((c) => c.url.endsWith('/api/gamepasses/gp-online1') && c.method === 'PATCH');
+    assert.equal(gpPatchCall?.body.active, false);
+
+    // listPlaceGamepasses uses apiFetch: 404 -> [], 401 -> clears expired session
+    assert.deepEqual(await client.listPlaceGamepasses('comm-missing'), []);
+    await assert.rejects(() => client.listPlaceGamepasses('comm-expired'), /expired session/i);
+    assert.equal(client.token, null);
+    assert.equal(client.currentUser, null);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevWindow !== undefined) (globalThis as unknown as { window: unknown }).window = prevWindow;
+    if (prevStorage !== undefined) (globalThis as unknown as { localStorage: Storage }).localStorage = prevStorage;
+  }
+});

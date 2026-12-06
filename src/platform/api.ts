@@ -119,6 +119,7 @@ export interface OnlineUserSelf {
   badges: Record<string, boolean>;
   favorites: string[];
   votes: Record<string, 'up' | 'down'>;
+  blockedUsers?: string[];
   stats: {
     totalWins: number;
     totalKos: number;
@@ -582,7 +583,9 @@ export class PlatformClient {
       ) {
         this.handleExpiredSession(errMsg);
       }
-      throw new Error(errMsg);
+      const err = new Error(errMsg) as Error & { status?: number };
+      err.status = res.status;
+      throw err;
     }
     return json as T;
   }
@@ -880,7 +883,7 @@ export class PlatformClient {
     action: 'create_room' | 'join_room',
     params: Record<string, unknown>,
     timeoutMs = 6000
-  ): Promise<{ serverId: string; placeId: string; isHost: boolean; authoritativeServer?: boolean; slot: number; serverName: string; sessionToken?: string }> {
+  ): Promise<{ serverId: string; placeId: string; isHost: boolean; authoritativeServer?: boolean; slot: number; serverName: string; sessionToken?: string; inviteCode?: string }> {
     await this.waitForWebSocket(5000);
     return new Promise((resolve, reject) => {
       const ws = this.getWebSocket();
@@ -890,7 +893,7 @@ export class PlatformClient {
         if (ev.type === 'room_joined') {
           globalThis.clearTimeout(timer);
           if (this.roomEventHandler === wrappedHandler) this.roomEventHandler = prevHandler;
-          resolve(ev as unknown as { serverId: string; placeId: string; isHost: boolean; authoritativeServer?: boolean; slot: number; serverName: string; sessionToken?: string });
+          resolve(ev as unknown as { serverId: string; placeId: string; isHost: boolean; authoritativeServer?: boolean; slot: number; serverName: string; sessionToken?: string; inviteCode?: string });
         } else if (ev.type === 'room_error') {
           globalThis.clearTimeout(timer);
           if (this.roomEventHandler === wrappedHandler) this.roomEventHandler = prevHandler;
@@ -969,6 +972,20 @@ export class PlatformClient {
       this.sendWsJson({ type: 'auth', token: null, username: this.guestName, avatar: store.get().avatar });
     }
     this.emit();
+  }
+
+  public async changePassword(
+    currentPassword: string,
+    newPassword: string,
+    revokeOtherSessions = false
+  ): Promise<{ ok: boolean; revokedSessions: number }> {
+    if (this.isOfflineMode() || !this.isOnline() || !this.currentUser) {
+      throw new Error('Sign in to Roadblocks Online to change your password.');
+    }
+    return this.apiFetch<{ ok: boolean; revokedSessions: number }>('/api/auth/password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword, revokeOtherSessions }),
+    });
   }
 
   // --- Profile, Friends, Feed, Notifications ---
@@ -1073,6 +1090,50 @@ export class PlatformClient {
     await this.refreshSocial();
   }
 
+  public async cancelFriendRequest(targetUserId: string): Promise<void> {
+    if (this.isOfflineMode() || !this.isOnline() || !this.currentUser) {
+      throw new Error('Sign in to Roadblocks Online to cancel friend requests.');
+    }
+    await this.apiFetch(`/api/friends/requests/${encodeURIComponent(targetUserId)}`, { method: 'DELETE' });
+    await this.refreshSocial();
+  }
+
+  public async fetchBlockedUsers(): Promise<{ blockedUsers: UserPublicSummary[]; blockedUserIds: string[] }> {
+    if (this.isOfflineMode() || !this.isOnline() || !this.currentUser) {
+      return { blockedUsers: [], blockedUserIds: [] };
+    }
+    return this.apiFetch<{ blockedUsers: UserPublicSummary[]; blockedUserIds: string[] }>('/api/me/blocked');
+  }
+
+  public async blockUser(usernameOrId: string): Promise<string[]> {
+    if (this.isOfflineMode() || !this.isOnline() || !this.currentUser) {
+      throw new Error('Sign in to Roadblocks Online to block users.');
+    }
+    const target = usernameOrId.trim();
+    const body = target.startsWith('usr-') ? { userId: target } : { username: target };
+    const res = await this.apiFetch<{ blockedUserIds: string[]; user: OnlineUserSelf }>('/api/me/blocked', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+    this.currentUser = res.user;
+    await this.refreshSocial();
+    this.emit();
+    return res.blockedUserIds;
+  }
+
+  public async unblockUser(userIdOrUsername: string): Promise<string[]> {
+    if (this.isOfflineMode() || !this.isOnline() || !this.currentUser) {
+      throw new Error('Sign in to Roadblocks Online to unblock users.');
+    }
+    const res = await this.apiFetch<{ blockedUserIds: string[]; user: OnlineUserSelf }>(
+      `/api/me/blocked/${encodeURIComponent(userIdOrUsername.trim())}`,
+      { method: 'DELETE' }
+    );
+    this.currentUser = res.user;
+    this.emit();
+    return res.blockedUserIds;
+  }
+
   public async postFeed(text: string): Promise<void> {
     const res = await this.apiFetch<{ post: FeedPostRecord }>('/api/feed', {
       method: 'POST',
@@ -1080,6 +1141,15 @@ export class PlatformClient {
     });
     this.feed.unshift(res.post);
     if (this.currentUser) this.currentUser.statusBlurb = text.slice(0, 140);
+    this.emit();
+  }
+
+  public async deleteFeedPost(postId: string): Promise<void> {
+    if (this.isOfflineMode() || !this.isOnline() || !this.currentUser) {
+      throw new Error('Sign in to Roadblocks Online to delete feed posts.');
+    }
+    await this.apiFetch(`/api/feed/${encodeURIComponent(postId)}`, { method: 'DELETE' });
+    this.feed = this.feed.filter((p) => p.id !== postId);
     this.emit();
   }
 
@@ -1135,6 +1205,7 @@ export class PlatformClient {
     bricks: SerializedBrick[];
     scripts?: BlockScriptDoc[];
     killPlaneY?: number;
+    copyLocked?: boolean;
     persistentWorld?: boolean;
     skybox?: string;
     customSfx?: CustomSfxAsset[];
@@ -1180,6 +1251,7 @@ export class PlatformClient {
           joints: cleanJoints,
           teams: cleanTeams,
           killPlaneY: payload.killPlaneY ?? -28,
+          copyLocked: payload.copyLocked === false ? false : true,
           persistentWorld: payload.persistentWorld,
           skybox: payload.skybox,
           thumbCamera: payload.thumbCamera,
@@ -1199,6 +1271,8 @@ export class PlatformClient {
         tools: full.tools,
         brickCount: cleanBricks.length,
         scriptCount: cleanScripts.length,
+        copyLocked: full.copyLocked !== false,
+        persistentWorld: Boolean(full.persistentWorld),
         thumbDataUrl: full.thumbDataUrl,
         visits: full.visits,
         likes: full.likes,
@@ -1236,6 +1310,7 @@ export class PlatformClient {
       joints: cleanJoints,
       teams: cleanTeams !== undefined ? cleanTeams : existing?.teams,
       killPlaneY: payload.killPlaneY ?? existing?.killPlaneY ?? -28,
+      copyLocked: payload.copyLocked === false ? false : true,
       persistentWorld: payload.persistentWorld !== undefined ? payload.persistentWorld : (existing?.persistentWorld ?? false),
       skybox: payload.skybox ?? existing?.skybox ?? 'classic',
       thumbCamera: payload.thumbCamera,
@@ -1271,7 +1346,7 @@ export class PlatformClient {
     }
     const draft = this.offlinePlaces.find((p) => p.id === offlinePlaceId);
     if (!draft) throw new Error('Offline draft not found');
-    return this.publishPlace({
+    const published = await this.publishPlace({
       title: draft.title,
       description: draft.description,
       genre: draft.genre,
@@ -1286,11 +1361,31 @@ export class PlatformClient {
       joints: draft.joints || [],
       teams: draft.teams,
       killPlaneY: draft.killPlaneY ?? -28,
+      copyLocked: draft.copyLocked,
       persistentWorld: draft.persistentWorld,
       skybox: draft.skybox,
       thumbCamera: draft.thumbCamera,
       thumbDataUrl: draft.thumbDataUrl,
     });
+    const offlinePasses = this.readOfflineGamepasses()
+      .filter((gp) => gp && gp.placeId === offlinePlaceId)
+      .sort((a, b) => a.createdAt - b.createdAt);
+    for (const gp of offlinePasses) {
+      try {
+        const created = await this.createPlaceGamepass(published.id, {
+          name: gp.name,
+          description: gp.description,
+          priceBux: gp.priceBux,
+          iconColorIdx: gp.iconColorIdx,
+        });
+        if (gp.active === false) {
+          await this.updatePlaceGamepass(created.id, { active: false });
+        }
+      } catch (err) {
+        console.warn(`[PlatformClient] Failed to import offline gamepass "${gp.name}":`, err);
+      }
+    }
+    return published;
   }
 
   public async resetPlaceWorld(placeId: string): Promise<{ ok: boolean; version: number }> {
@@ -1437,6 +1532,44 @@ export class PlatformClient {
     }
   }
 
+  public async setPlaceGlobalDataKey(
+    placeId: string,
+    key: string,
+    value: DataStorePrimitive
+  ): Promise<void> {
+    const k = key.trim();
+    if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') {
+      throw new Error('Invalid DataStore key.');
+    }
+    if (this.isOnlineMode()) {
+      await this.apiFetch<{ ok: boolean }>(
+        `/api/places/${encodeURIComponent(placeId)}/datastore/global`,
+        { method: 'PUT', body: JSON.stringify({ key: k, value }) }
+      );
+      return;
+    }
+    const raw = this.readOfflineDataStoreRaw(placeId);
+    Object.defineProperty(raw.globals, k, { value, enumerable: true, writable: true, configurable: true });
+    this.writeOfflineDataStoreRaw(placeId, raw);
+  }
+
+  public async deletePlaceGlobalDataKey(placeId: string, key: string): Promise<void> {
+    const k = key.trim();
+    if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') return;
+    if (this.isOnlineMode()) {
+      await this.apiFetch<{ ok: boolean }>(
+        `/api/places/${encodeURIComponent(placeId)}/datastore/global/${encodeURIComponent(k)}`,
+        { method: 'DELETE' }
+      );
+      return;
+    }
+    const raw = this.readOfflineDataStoreRaw(placeId);
+    if (Object.prototype.hasOwnProperty.call(raw.globals, k)) {
+      delete raw.globals[k];
+      this.writeOfflineDataStoreRaw(placeId, raw);
+    }
+  }
+
   public async visitPlace(placeId: string): Promise<void> {
     if (this.isOnline()) {
       this.apiFetch(`/api/places/${encodeURIComponent(placeId)}/visit`, { method: 'POST' }).catch(() => {});
@@ -1507,6 +1640,17 @@ export class PlatformClient {
     return res.comment;
   }
 
+  public async deletePlaceGuestbookComment(placeId: string, commentId: string): Promise<void> {
+    if (this.isOfflineMode()) {
+      store.deleteGuestbookComment(placeId, commentId);
+      this.emit();
+      return;
+    }
+    await this.apiFetch(`/api/places/${encodeURIComponent(placeId)}/guestbook/${encodeURIComponent(commentId)}`, {
+      method: 'DELETE',
+    });
+  }
+
   // --- Place Gamepasses (Online & Offline Sandbox) ---
   private readOfflineGamepasses(): PlaceGamepassRecord[] {
     try {
@@ -1571,20 +1715,14 @@ export class PlatformClient {
         .map((gp) => ({ ...gp, owned: ownedSet.has(gp.id) }));
     }
     if (!this.isOnline() || !this.serverUrl) return [];
-    const headers: Record<string, string> = {};
-    if (this.token) headers['Authorization'] = `Bearer ${this.token}`;
-    const res = await fetch(`${this.serverUrl}/api/places/${encodeURIComponent(placeId)}/gamepasses`, {
-      headers,
-      credentials: 'include',
-    });
-    if (res.status === 404) return [];
-    const text = await res.text();
-    let json: Record<string, unknown> = {};
-    try { json = text ? JSON.parse(text) : {}; } catch { /* ignore */ }
-    if (!res.ok) {
-      throw new Error(String(json.error || `Request failed (${res.status})`));
+    let json: { gamepasses?: PlaceGamepassView[] };
+    try {
+      json = await this.apiFetch<{ gamepasses?: PlaceGamepassView[] }>(`/api/places/${encodeURIComponent(placeId)}/gamepasses`);
+    } catch (err) {
+      if ((err as { status?: number })?.status === 404) return [];
+      throw err;
     }
-    const list = Array.isArray(json.gamepasses) ? (json.gamepasses as PlaceGamepassView[]) : [];
+    const list = Array.isArray(json.gamepasses) ? json.gamepasses : [];
     this.placeGamepassIdsCache.set(placeId, list.map((gp) => gp.id));
     this.placeGamepassesCache.set(placeId, list);
     return list;
@@ -1696,6 +1834,39 @@ export class PlatformClient {
     this.cacheOnlinePlaceGamepass(res.gamepass);
     this.emit();
     return res.gamepass;
+  }
+
+  public async deletePlaceGamepass(passId: string): Promise<void> {
+    if (this.isOfflineMode()) {
+      const all = this.readOfflineGamepasses();
+      const idx = all.findIndex((gp) => gp && gp.id === passId);
+      if (idx < 0) throw new Error('Gamepass not found.');
+      if (all[idx].sales !== 0) {
+        throw new Error('Cannot delete a gamepass that already has sales. Set it off-sale instead.');
+      }
+      all.splice(idx, 1);
+      this.writeOfflineGamepasses(all);
+      const owned = this.readOfflineOwnedGamepasses();
+      if (owned.includes(passId)) {
+        this.writeOfflineOwnedGamepasses(owned.filter((id) => id !== passId));
+      }
+      this.emit();
+      return;
+    }
+    await this.apiFetch<{ ok: boolean; deletedId: string }>(`/api/gamepasses/${encodeURIComponent(passId)}`, {
+      method: 'DELETE',
+    });
+    for (const [pid, ids] of this.placeGamepassIdsCache.entries()) {
+      if (ids.includes(passId)) {
+        this.placeGamepassIdsCache.set(pid, ids.filter((id) => id !== passId));
+      }
+    }
+    for (const [pid, passes] of this.placeGamepassesCache.entries()) {
+      if (passes.some((gp) => gp.id === passId)) {
+        this.placeGamepassesCache.set(pid, passes.filter((gp) => gp.id !== passId));
+      }
+    }
+    this.emit();
   }
 
   public async buyPlaceGamepass(
@@ -2040,6 +2211,12 @@ export class PlatformClient {
     return res.comment;
   }
 
+  public async deleteItemComment(itemId: string, commentId: string): Promise<void> {
+    await this.apiFetch(`/api/catalog/${encodeURIComponent(itemId)}/comments/${encodeURIComponent(commentId)}`, {
+      method: 'DELETE',
+    });
+  }
+
   // --- Trade Currency (Online & Offline) ---
   public async exchangeCurrency(
     direction: 'tix_to_bux' | 'bux_to_tix',
@@ -2197,6 +2374,10 @@ export class PlatformClient {
       this.currentUser.unreadMessages = Math.max(0, (this.currentUser.unreadMessages || 0) - 1);
       this.emit();
     }
+  }
+
+  public async deleteMessage(msgId: string): Promise<void> {
+    await this.apiFetch(`/api/messages/${encodeURIComponent(msgId)}`, { method: 'DELETE' });
   }
 
   // --- Global Leaderboards ---

@@ -301,7 +301,9 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
     const flags2 =
       (world.pClimbing[i] ? 1 : 0) |
       (world.pSwimming[i] ? 2 : 0) |
-      (world.pHitFlash[i] > 0.01 ? 4 : 0);
+      (world.pHitFlash[i] > 0.01 ? 4 : 0) |
+      (world.pSpawnProtect[i] > 0.01 ? 8 : 0) |
+      ((world.pEmote[i] & 3) << 4);
     v.setUint8(o++, flags2);
     v.setInt8(o++, Math.max(-127, Math.min(127, Math.round(world.pPitch[i] * 80))));
   }
@@ -2109,6 +2111,18 @@ export function applySnapshotPacket(
       world.pClimbing[slot] = (flags2 & 1) ? 1 : 0;
       world.pSwimming[slot] = (flags2 & 2) ? 1 : 0;
       world.pPitch[slot] = pitch;
+      const remoteEmote = (flags2 >>> 4) & 3;
+      world.pEmote[slot] = remoteEmote;
+      if (remoteEmote !== 0) {
+        if (world.pEmoteTimer[slot] < 0.25) world.pEmoteTimer[slot] = 0.25;
+      } else {
+        world.pEmoteTimer[slot] = 0;
+      }
+    }
+    if (flags2 & 8) {
+      if (world.pSpawnProtect[slot] < 0.6) world.pSpawnProtect[slot] = 0.6;
+    } else {
+      world.pSpawnProtect[slot] = 0;
     }
     if ((wasAlive && world.pAlive[slot] && hp < prevHp) || (flags2 & 4)) {
       if (world.pHitFlash[slot] < 0.18) world.pHitFlash[slot] = 0.18;
@@ -3613,7 +3627,7 @@ export class NetworkManager {
       if (o + nLen > u8.length) return;
       const evName = nLen > 0 ? TEXT_DEC.decode(u8.subarray(o, o + nLen)) : '';
       o += nLen;
-      const pLen = o < u8.length ? Math.min(160, view.getUint8(o++)) : 0;
+      const pLen = o < u8.length ? view.getUint8(o++) : 0;
       if (o + pLen > u8.length) return;
       const payload = pLen > 0 ? TEXT_DEC.decode(u8.subarray(o, o + pLen)) : '';
       if (evName) this.cb.onRemoteEvent?.(slot, evName, payload);

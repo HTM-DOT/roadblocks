@@ -1,4 +1,4 @@
-import { installUiSounds, uiSound } from './uiSounds';
+import { installUiSounds, uiSound, isPortalSoundMuted, setPortalSoundMuted } from './uiSounds';
 import { rbConfirm, trapModalFocus } from './rbDialog';
 // Roadblocks Platform Web Portal Shell.
 // Unmistakable Online Platform Mode (Cobalt Blue) vs. Offline Sandbox Mode (Charcoal + Amber),
@@ -170,6 +170,7 @@ export class BloxPortalApp {
   private genreFilter: 'All' | PlaceGenre = 'All';
   private sortBy: 'popular' | 'active' | 'rated' | 'newest' = 'popular';
   private serversPlaceFilter = 'all';
+  private serversHideFull = false;
 
   // Marketplace Catalog filters
   private catalogFilter: CatalogFilterState = {
@@ -371,9 +372,10 @@ export class BloxPortalApp {
       b.addEventListener('click', () => { this.navigate(b.dataset.footNav as PortalPage); window.scrollTo(0, 0); }));
   }
 
-  private showToast(msg: string): void {
-    const icon = /fail|could not|not found|no longer|error|invalid/i.test(msg) ? 'close' : /\+\d/.test(msg) ? 'star' : 'check';
-    uiSound(icon === 'close' ? 'uiError' : 'uiNotify');
+  private showToast(msg: string, kind?: 'success' | 'error' | 'info'): void {
+    const resolved = kind ?? (/fail|could not|not found|no longer|error|invalid/i.test(msg) ? 'error' : 'success');
+    const icon = resolved === 'error' ? 'close' : resolved === 'info' ? 'bell' : (/\+\d/.test(msg) ? 'star' : 'check');
+    uiSound(resolved === 'error' ? 'uiError' : 'uiNotify');
     this.toastEl.innerHTML = `${uiIcon(icon, 'w-5 h-5')}<span>${esc(msg)}</span>`;
     this.toastEl.classList.remove('hidden');
     window.clearTimeout(this.toastTimer);
@@ -392,17 +394,20 @@ export class BloxPortalApp {
     }
   }
 
-  private clearModal(): void {
+  private clearModal(silent = false): void {
     this.modalSeq++;
+    const hadModal = this.modalHostEl.innerHTML.trim().length > 0;
     if (this.activeModalCleanup) {
       const fn = this.activeModalCleanup;
       this.activeModalCleanup = null;
       fn();
     }
     this.modalHostEl.innerHTML = '';
+    if (hadModal && !silent) uiSound('uiClose');
   }
 
   private bindDismissibleModal(backdropSelector: string, onClose: () => void, restoreFocusTo?: HTMLElement | null): void {
+    uiSound('uiOpen');
     const backdrop = this.modalHostEl.querySelector<HTMLElement>(backdropSelector);
     const dialogEl = backdrop?.querySelector<HTMLElement>('[role="dialog"]') || backdrop;
     if (dialogEl) {
@@ -739,6 +744,8 @@ export class BloxPortalApp {
             </button>
           ` : ''}
 
+          <button id="nav-sound-toggle" type="button" data-no-click-sound aria-pressed="${isPortalSoundMuted()}" title="${isPortalSoundMuted() ? 'Unmute Portal UI Sounds' : 'Mute Portal UI Sounds'}" class="hidden sm:inline-flex items-center gap-1 ${pillBg} ${isOffline ? 'hover:bg-[#2a3240]' : 'hover:bg-[#11407a]'} border border-white/20 rounded px-2 py-1 text-[11px] font-bold text-white cursor-pointer">${isPortalSoundMuted() ? 'SFX Off' : 'SFX On'}</button>
+
           <button id="nav-currency-btn" type="button" title="Trade Currency (Tix -> R$)" class="flex items-center gap-1 sm:gap-2 ${pillBg} ${isOffline ? 'hover:bg-[#2a3240]' : 'hover:bg-[#11407a]'} border border-white/20 rounded px-1.5 sm:px-2.5 py-1 text-[11px] sm:text-xs font-bold text-white cursor-pointer">
             <span class="text-[#ffdf33] tabular-nums" id="nav-tix">Tix: ${fmtNum(tix)}</span>
             <span class="text-white/30">|</span>
@@ -774,6 +781,8 @@ export class BloxPortalApp {
             ${isOffline
               ? `<button type="button" class="js-go-online sm:hidden rbx-btn-blue px-2.5 py-1 rounded text-[11px]">Go Online</button>`
               : `<button type="button" class="js-switch-mode rbx-nav-tab">Switch Mode</button>`}
+            <button type="button" class="js-open-conn rbx-nav-tab">Server / LAN Settings</button>
+            <button type="button" data-no-click-sound class="js-sound-toggle sm:hidden rbx-nav-tab">${isPortalSoundMuted() ? 'SFX Off' : 'SFX On'}</button>
             ${!isOffline && user ? `<button type="button" class="js-ntf sm:hidden rbx-nav-tab">Notifications${unreadNtf > 0 ? ` (${unreadNtf})` : ''}</button>
             <button type="button" class="js-logout xl:hidden rbx-nav-tab">Log Out</button>` : ''}
           </div>
@@ -919,6 +928,19 @@ export class BloxPortalApp {
       }, 0);
     }
     this.topbarEl.querySelector('#nav-conn-pill')?.addEventListener('click', () => this.openConnectionModal());
+    this.topbarEl.querySelectorAll('.js-open-conn').forEach((b) => b.addEventListener('click', () => {
+      this.mobileMenuOpen = false;
+      this.renderTopbar();
+      this.openConnectionModal();
+    }));
+    const togglePortalSound = () => {
+      const next = !isPortalSoundMuted();
+      setPortalSoundMuted(next);
+      this.renderTopbar();
+      this.showToast(next ? 'Portal UI sounds muted.' : 'Portal UI sounds enabled.', 'info');
+    };
+    this.topbarEl.querySelector('#nav-sound-toggle')?.addEventListener('click', togglePortalSound);
+    this.topbarEl.querySelectorAll('.js-sound-toggle').forEach((b) => b.addEventListener('click', togglePortalSound));
     this.topbarEl.querySelectorAll('.js-switch-mode').forEach((b) => b.addEventListener('click', () => platformApi.openModeChooser()));
     this.topbarEl.querySelectorAll('.js-go-online').forEach((b) => b.addEventListener('click', async () => {
       await platformApi.chooseMode('online');
@@ -1106,11 +1128,11 @@ export class BloxPortalApp {
           onOpenUser: (username) => this.navigate('user-profile', { username }),
           onToast: (m) => this.showToast(m),
           onChanged: () => this.renderTopbar(),
-          onCounterTrade: (toUsername, onCreated) => {
+          onCounterTrade: (toUsername, onCreated, prefill) => {
             this.openTradeModal(toUsername, () => {
               this.renderTopbar();
               if (onCreated) onCreated();
-            });
+            }, prefill);
           },
         }, isStale);
       });
@@ -1159,7 +1181,11 @@ export class BloxPortalApp {
     };
   }
 
-  private openTradeModal(toUsername: string, onCreated: () => void): void {
+  private openTradeModal(
+    toUsername: string,
+    onCreated: () => void,
+    prefill?: { offerInstanceIds?: string[]; requestInstanceIds?: string[]; offerBux?: number; requestBux?: number }
+  ): void {
     this.clearModal();
     const modalGen = ++this.modalSeq;
     void import('./tradeViews').then(({ openTradeComposerModal }) => {
@@ -1167,7 +1193,7 @@ export class BloxPortalApp {
       return openTradeComposerModal(this.modalHostEl, toUsername, {
         onCreated,
         onToast: (m) => this.showToast(m),
-      }, () => modalGen !== this.modalSeq);
+      }, () => modalGen !== this.modalSeq, prefill);
     }).then((cleanup) => {
       if (!cleanup) return;
       if (modalGen !== this.modalSeq) { cleanup(); return; }
@@ -1221,7 +1247,7 @@ export class BloxPortalApp {
     transport: 'online' | 'lan' | 'local-tab';
     maxPlayers: number;
     players: Array<{ name: string; avatar: AvatarConfig; customTShirtPixels?: number[] | null }>;
-    pingMs: number;
+    pingMs: number | null;
     roomCode?: string;
     rawLocal?: DiscoveredServer;
   }> {
@@ -1233,13 +1259,14 @@ export class BloxPortalApp {
       transport: 'online' | 'lan' | 'local-tab';
       maxPlayers: number;
       players: Array<{ name: string; avatar: AvatarConfig; customTShirtPixels?: number[] | null }>;
-      pingMs: number;
+      pingMs: number | null;
       roomCode?: string;
       rawLocal?: DiscoveredServer;
     }> = [];
 
     if (platformApi.isOnlineMode()) for (const ws of platformApi.wsServers) {
       if (placeId && ws.placeId !== placeId) continue;
+      const measured = (ws as { pingMs?: number }).pingMs;
       out.push({
         serverId: ws.serverId,
         placeId: ws.placeId,
@@ -1248,7 +1275,7 @@ export class BloxPortalApp {
         transport: 'online',
         maxPlayers: ws.maxPlayers,
         players: ws.players,
-        pingMs: 24,
+        pingMs: typeof measured === 'number' && Number.isFinite(measured) && measured > 0 ? Math.round(measured) : null,
       });
     }
     for (const loc of this.discovery.getAllServers()) {
@@ -1469,7 +1496,7 @@ export class BloxPortalApp {
                 </div>
               </div>
             </section>` : `<section class="rbx-panel overflow-hidden border-[#f59e0b]">
-              <div class="rbx-panel-header px-4 py-2 text-sm bg-[#fffbeb] text-[#92400e]">Offline Sandbox Mode</div>
+              <div class="rbx-panel-header px-4 py-2 text-sm text-[#92400e]">Offline Sandbox Mode</div>
               <div class="p-3.5 text-xs text-[#334155] space-y-2">
                 <p>You are running locally with isolated storage. Build up to <strong>60,000 bricks</strong> with visual block scripts, play with AI Bots, or host LAN/Tab games.</p>
                 <button id="home-go-online" type="button" class="rbx-btn-blue w-full py-1.5 rounded text-xs">Switch to Roadblocks Online</button>
@@ -1490,7 +1517,9 @@ export class BloxPortalApp {
                           <div class="font-extrabold text-[#134a8a] truncate">${esc(s.serverName)}</div>
                           <div class="text-[11px] text-[#556375]">${s.players.length}/${s.maxPlayers} · ${s.transport === 'online' ? 'Online' : s.transport === 'lan' ? 'LAN' : 'Local Tab'}</div>
                         </div>
-                        <button data-join-unified="${esc(s.serverId)}" type="button" class="rbx-btn-play px-3 py-1 rounded text-xs">Join</button>
+                        ${s.players.length >= s.maxPlayers
+                          ? `<button type="button" disabled class="rbx-btn-grey opacity-60 cursor-not-allowed px-3 py-1 rounded text-xs">Full</button>`
+                          : `<button data-join-unified="${esc(s.serverId)}" type="button" class="rbx-btn-play px-3 py-1 rounded text-xs">Join</button>`}
                       </div>
                     `).join('')
                 }
@@ -1619,7 +1648,7 @@ export class BloxPortalApp {
           <div class="rbx-tab-strip">
             ${([
               ['all', 'All Places'],
-              ['official', 'Official Places (6)'],
+              ['official', `Official Places (${PLACES.length})`],
               ['community', `${isOffline ? 'Offline Studio Places' : 'Community Places'} (${visibleComm.length})`],
               ['favorites', `Favorites (${favCount})`],
               ['mine', `My Places (${mineCount})`],
@@ -2463,7 +2492,7 @@ export class BloxPortalApp {
                             <div class="flex items-center justify-between gap-2">
                               <span class="font-extrabold text-[#143d70] text-sm truncate">${esc(gp.name)}</span>
                               <div class="flex items-center gap-1 shrink-0">
-                                ${!gp.active ? `<span class="rb-badge">Disabled</span>` : ''}
+                                ${!gp.active ? `<span class="rb-badge rb-badge-slate">Disabled</span>` : ''}
                                 ${owned ? `<span class="rb-badge rb-badge-green">Owned</span>` : ''}
                               </div>
                             </div>
@@ -2473,7 +2502,7 @@ export class BloxPortalApp {
                             <div class="font-bold text-[#15803d] tabular-nums">${fmtNum(gp.priceBux)} R$${isOwner ? ` <span class="text-[#556375] font-normal">· ${fmtNum(gp.sales)} sold</span>` : ''}</div>
                             <div class="flex items-center gap-1.5">
                               ${isOwner
-                                ? `<button data-gp-toggle="${esc(gp.id)}" data-gp-active="${gp.active ? '1' : '0'}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs font-bold">${gp.active ? 'Disable' : 'Enable'}</button>`
+                                ? `<button data-gp-toggle="${esc(gp.id)}" data-gp-active="${gp.active ? '1' : '0'}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs font-bold">${gp.active ? 'Disable' : 'Enable'}</button>${gp.sales === 0 ? `<button data-gp-del="${esc(gp.id)}" data-gp-name="${esc(gp.name)}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs font-bold text-[#b91c1c]">Delete</button>` : ''}`
                                 : (!owned && gp.active
                                     ? `<button data-gp-buy="${esc(gp.id)}" type="button" class="rbx-btn-play px-3 py-1 rounded text-xs">Buy</button>`
                                     : '')}
@@ -2516,7 +2545,8 @@ export class BloxPortalApp {
               btn.textContent = 'Buying...';
               try {
                 await platformApi.buyPlaceGamepass(gp.id);
-                this.showToast(`Purchased "${gp.name}"!`);
+                uiSound('uiPurchase');
+                this.showToast(`Purchased "${gp.name}"!`, 'success');
                 this.renderTopbar();
                 void loadPasses();
               } catch (err) {
@@ -2537,11 +2567,33 @@ export class BloxPortalApp {
               btn.disabled = true;
               try {
                 await platformApi.updatePlaceGamepass(passId, { active: !wasActive });
-                this.showToast(wasActive ? 'Gamepass disabled.' : 'Gamepass enabled.');
+                this.showToast(wasActive ? 'Gamepass disabled.' : 'Gamepass enabled.', 'info');
                 void loadPasses();
               } catch (err) {
                 if (btn.isConnected) btn.disabled = false;
-                this.showToast((err as Error).message || 'Failed to update gamepass.');
+                this.showToast((err as Error).message || 'Failed to update gamepass.', 'error');
+              }
+            });
+          });
+          body.querySelectorAll<HTMLButtonElement>('[data-gp-del]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              if (btn.disabled) return;
+              const passId = btn.dataset.gpDel!;
+              const gpName = btn.dataset.gpName || 'this gamepass';
+              if (!(await rbConfirm('Delete Gamepass', `Permanently delete "${gpName}"?`, 'Delete', true))) return;
+              const apiExt = platformApi as unknown as { deletePlaceGamepass?: (id: string) => Promise<void> };
+              if (typeof apiExt.deletePlaceGamepass !== 'function') {
+                this.showToast('Deleting gamepasses requires the updated online server.', 'error');
+                return;
+              }
+              btn.disabled = true;
+              try {
+                await apiExt.deletePlaceGamepass(passId);
+                this.showToast(`Deleted gamepass "${gpName}".`, 'success');
+                void loadPasses();
+              } catch (err) {
+                if (btn.isConnected) btn.disabled = false;
+                this.showToast((err as Error).message || 'Failed to delete gamepass.', 'error');
               }
             });
           });
@@ -2625,10 +2677,12 @@ export class BloxPortalApp {
             </div>
             <div class="space-y-2.5">
               <h2 class="text-sm font-bold text-[#16202c]">Guestbook Comments</h2>
-              <form id="gb-form" class="flex gap-2">
-                <input id="gb-input" type="text" maxlength="200" placeholder="Leave a comment..." class="flex-1 rb-input px-2 py-1" />
-                <button type="submit" class="rbx-btn-blue px-3 py-1 rounded">Post</button>
-              </form>
+              ${(!platformApi.isOnlineMode() && !official)
+                ? `<div class="rbx-subpanel p-2.5 text-[11px] text-[#556375]">Guestbook comments are only available for published Online places.</div>`
+                : `<form id="gb-form" class="flex gap-2">
+                     <input id="gb-input" type="text" maxlength="200" placeholder="Leave a comment..." class="flex-1 rb-input px-2 py-1" />
+                     <button type="submit" class="rbx-btn-blue px-3 py-1 rounded">Post</button>
+                   </form>`}
               <div class="space-y-2 max-h-56 overflow-y-auto">
                 ${(() => {
                   const gbSpecs = new Map<string, AvatarHydrationSpec>();
@@ -2642,9 +2696,14 @@ export class BloxPortalApp {
                   <div class="rbx-subpanel p-2 flex items-start gap-2">
                     <img ${cached ? '' : `data-avatar-key="${k}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-8 h-8 rounded-xs border border-[#b6bec9] bg-[#9ec5eb]" />
                     <div class="min-w-0 flex-1">
-                      <div class="flex items-center gap-2">
-                        <button data-open-user="${esc(c.author)}" class="font-extrabold text-[#196ec7] hover:underline cursor-pointer">${esc(c.author)}</button>
-                        ${dateStr ? `<span class="text-[10px] text-[#556375]">${esc(dateStr)}</span>` : ''}
+                      <div class="flex items-center justify-between gap-2">
+                        <div class="flex items-center gap-2">
+                          <button data-open-user="${esc(c.author)}" class="font-extrabold text-[#196ec7] hover:underline cursor-pointer">${esc(c.author)}</button>
+                          ${dateStr ? `<span class="text-[10px] text-[#556375]">${esc(dateStr)}</span>` : ''}
+                        </div>
+                        ${(c as { id?: string }).id && platformApi.currentUser && c.author.toLowerCase() === platformApi.currentUser.username.toLowerCase()
+                          ? `<button data-del-gb-comment="${esc((c as { id?: string }).id || '')}" type="button" class="text-[11px] font-bold text-[#b91c1c] hover:underline cursor-pointer">Delete</button>`
+                          : ''}
                       </div>
                       <p class="text-[#243040] break-words">${esc(c.text)}</p>
                     </div>
@@ -2666,6 +2725,23 @@ export class BloxPortalApp {
         `;
         body.querySelectorAll<HTMLElement>('[data-open-user]').forEach((el) => {
           el.addEventListener('click', () => this.navigate('user-profile', { username: el.dataset.openUser! }));
+        });
+        body.querySelectorAll<HTMLButtonElement>('[data-del-gb-comment]').forEach((btn) => {
+          btn.addEventListener('click', async () => {
+            const cid = btn.dataset.delGbComment!;
+            if (!(await rbConfirm('Delete Comment', 'Remove your guestbook comment?', 'Delete', true))) return;
+            const apiExt = platformApi as unknown as { deleteGuestbookComment?: (placeId: string, commentId: string) => Promise<void> };
+            if (typeof apiExt.deleteGuestbookComment !== 'function') {
+              this.showToast('Deleting comments requires the updated online server.', 'error');
+              return;
+            }
+            try {
+              await apiExt.deleteGuestbookComment(pid, cid);
+              if (!isStale()) void loadGb();
+            } catch (err) {
+              this.showToast((err as Error).message || 'Failed to delete comment.', 'error');
+            }
+          });
         });
         const gbForm = body.querySelector<HTMLFormElement>('#gb-form');
         gbForm?.addEventListener('submit', async (e) => {
@@ -2730,11 +2806,13 @@ export class BloxPortalApp {
           </div>
           <div class="flex items-center gap-2">
             <span class="text-[11px] font-bold text-[#243040] tabular-nums">${s.players.length} of ${s.maxPlayers} players</span>
-            <span class="text-[11px] text-[#1c822f] font-bold tabular-nums">· ${s.pingMs} ms</span>
+            <span class="text-[11px] text-[#1c822f] font-bold tabular-nums">· ${s.pingMs !== null && s.pingMs > 0 ? `${s.pingMs} ms` : 'Live'}</span>
             <div class="flex items-center gap-1 ml-1">${portraits}</div>
           </div>
         </div>
-        <button data-join-unified="${esc(s.serverId)}" type="button" class="rbx-btn-play px-5 py-2 rounded text-xs shrink-0">Join</button>
+        ${s.players.length >= s.maxPlayers
+          ? `<button type="button" disabled class="rbx-btn-grey opacity-60 cursor-not-allowed px-5 py-2 rounded text-xs shrink-0">Full</button>`
+          : `<button data-join-unified="${esc(s.serverId)}" type="button" class="rbx-btn-play px-5 py-2 rounded text-xs shrink-0">Join</button>`}
       </div>
     `;
   }
@@ -2783,7 +2861,7 @@ export class BloxPortalApp {
               <canvas id="avatar-3d-canvas" class="block w-full h-full cursor-grab active:cursor-grabbing"></canvas>
               <div class="absolute bottom-2 left-2 right-2 flex justify-center gap-1.5">
                 ${(['idle', 'wave', 'sword'] as AvatarPose[]).map((p) => `
-                  <button data-pose="${p}" type="button" class="px-2.5 py-1 rounded text-[11px] font-bold border cursor-pointer ${this.avatarPose === p ? 'bg-[#196ec7] text-white' : 'bg-white/90 text-[#1d2430]'}">${p === 'idle' ? 'Idle' : p === 'wave' ? 'Wave' : 'Sword Ready'}</button>
+                  <button data-pose="${p}" type="button" class="${this.avatarPose === p ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-2.5 py-1 rounded text-[11px]">${p === 'idle' ? 'Idle' : p === 'wave' ? 'Wave' : 'Sword Ready'}</button>
                 `).join('')}
               </div>
             </div>
@@ -2852,7 +2930,7 @@ export class BloxPortalApp {
         vp?.setPose(this.avatarPose);
         this.mainEl.querySelectorAll<HTMLButtonElement>('[data-pose]').forEach((x) => {
           const active = x.dataset.pose === this.avatarPose;
-          x.className = `px-2.5 py-1 rounded text-[11px] font-bold border cursor-pointer ${active ? 'bg-[#196ec7] text-white' : 'bg-white/90 text-[#1d2430]'}`;
+          x.className = `${active ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-2.5 py-1 rounded text-[11px]`;
         });
       });
     });
@@ -2946,17 +3024,29 @@ export class BloxPortalApp {
             const prevAv = platformApi.getActiveAvatar();
             const prevCustomId = platformApi.isOfflineMode() ? store.get().customTShirtId : (platformApi.currentUser?.customTShirtId ?? null);
             const needSwap = JSON.stringify(prevAv) !== JSON.stringify(found.avatar) || prevCustomId !== (found.customTShirtId ?? null);
+            const apiExt = platformApi as unknown as { renameSavedOutfit?: (id: string, name: string) => Promise<void> };
+            let swappedAvatar = false;
             try {
-              if (needSwap) {
-                await platformApi.updateProfile({ avatar: { ...found.avatar }, customTShirtId: found.customTShirtId ?? null });
+              if (typeof apiExt.renameSavedOutfit === 'function') {
+                await apiExt.renameSavedOutfit(found.id, nextName);
+              } else {
+                if (needSwap) {
+                  await platformApi.updateProfile({ avatar: { ...found.avatar }, customTShirtId: found.customTShirtId ?? null });
+                  swappedAvatar = true;
+                }
+                const savedNew = await platformApi.saveCurrentOutfit(nextName);
+                try {
+                  await platformApi.deleteSavedOutfit(found.id);
+                } catch (delErr) {
+                  await platformApi.deleteSavedOutfit(savedNew.id).catch(() => {});
+                  throw delErr;
+                }
               }
-              await platformApi.deleteSavedOutfit(found.id);
-              await platformApi.saveCurrentOutfit(nextName);
-              this.showToast(`Renamed outfit to "${nextName}".`);
+              this.showToast(`Renamed outfit to "${nextName}".`, 'success');
             } catch (err) {
-              this.showToast((err as Error).message || 'Failed to rename outfit.');
+              this.showToast((err as Error).message || 'Failed to rename outfit.', 'error');
             } finally {
-              if (needSwap) {
+              if (swappedAvatar) {
                 await platformApi.updateProfile({ avatar: prevAv, customTShirtId: prevCustomId }).catch(() => {});
               }
               close();
@@ -3166,26 +3256,41 @@ export class BloxPortalApp {
 
   // ==================== 5. GLOBAL SERVERS PAGE ====================
   private renderGlobalServersPage(): void {
-    const all = this.getUnifiedServers(this.serversPlaceFilter === 'all' ? undefined : this.serversPlaceFilter);
+    const rawAll = this.getUnifiedServers(this.serversPlaceFilter === 'all' ? undefined : this.serversPlaceFilter);
+    const all = this.serversHideFull ? rawAll.filter((s) => s.players.length < s.maxPlayers) : rawAll;
     this.mainEl.innerHTML = `
       <div class="space-y-4">
-        <div class="rbx-panel p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <h1 class="text-xl font-bold text-[#16202c]">Live Servers Browser</h1>
-            <p class="text-xs text-[#556375]">Shows live Online WebSocket servers, Local Tabs (BroadcastChannel), and LAN Directory rooms.</p>
+        <div class="rbx-panel p-4 space-y-3">
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h1 class="text-xl font-bold text-[#16202c]">Live Servers Browser</h1>
+              <p class="text-xs text-[#556375]">Shows live Online WebSocket servers, Local Tabs (BroadcastChannel), and LAN Directory rooms.</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <select id="gs-filter" class="rb-input px-2.5 py-1.5 text-xs font-bold">
+                <option value="all" ${this.serversPlaceFilter === 'all' ? 'selected' : ''}>All Places</option>
+                ${PLACES.map((p) => `<option value="${p.id}" ${this.serversPlaceFilter === p.id ? 'selected' : ''}>${esc(p.title)}</option>`).join('')}
+                ${platformApi.getVisibleCommunityPlaces().map((p) => `<option value="${esc(p.id)}" ${this.serversPlaceFilter === p.id ? 'selected' : ''}>[Community] ${esc(p.title)}</option>`).join('')}
+              </select>
+              <button id="gs-refresh" type="button" class="rbx-btn-grey px-3 py-1.5 rounded text-xs">Refresh</button>
+              <button id="gs-host" type="button" class="rbx-btn-play px-3 py-1.5 rounded text-xs">Host Server</button>
+              <button id="gs-conn" type="button" class="rbx-btn-grey px-3 py-1.5 rounded text-xs">Server / LAN Config</button>
+            </div>
           </div>
-          <div class="flex gap-2">
-            <select id="gs-filter" class="rb-input px-2.5 py-1.5 text-xs font-bold">
-              <option value="all" ${this.serversPlaceFilter === 'all' ? 'selected' : ''}>All Places</option>
-              ${PLACES.map((p) => `<option value="${p.id}" ${this.serversPlaceFilter === p.id ? 'selected' : ''}>${esc(p.title)}</option>`).join('')}
-              ${platformApi.getVisibleCommunityPlaces().map((p) => `<option value="${esc(p.id)}" ${this.serversPlaceFilter === p.id ? 'selected' : ''}>[Community] ${esc(p.title)}</option>`).join('')}
-            </select>
-            <button id="gs-conn" type="button" class="rbx-btn-grey px-3 py-1.5 rounded text-xs">Server / LAN Config</button>
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#d8e0eb] text-xs">
+            <label class="inline-flex items-center gap-1.5 font-bold text-[#354354] cursor-pointer">
+              <input id="gs-hide-full" type="checkbox" ${this.serversHideFull ? 'checked' : ''} />
+              <span>Hide Full Servers</span>
+            </label>
+            <form id="gs-room-code-form" class="flex items-center gap-1.5">
+              <input id="gs-room-code-in" type="text" maxlength="48" placeholder="Enter Room Code or Server ID..." class="rb-input px-2.5 py-1 text-xs w-48 sm:w-56 font-mono" />
+              <button type="submit" class="rbx-btn-blue px-3 py-1 rounded text-xs">Join Code</button>
+            </form>
           </div>
         </div>
         <div class="rbx-panel p-4 space-y-2.5">
           ${all.length === 0
-            ? `<div class="rbx-subpanel p-6 text-center text-xs text-[#556375]">No live servers running right now. Click Play on any Place to start one!</div>`
+            ? `<div class="rbx-subpanel p-6 text-center text-xs text-[#556375]">${this.serversHideFull && rawAll.length > 0 ? 'All active servers are currently full.' : 'No live servers running right now. Click Host Server or Play on any Place to start one.'}</div>`
             : all.map((s) => this.renderUnifiedServerRowHtml(s)).join('')
           }
         </div>
@@ -3194,6 +3299,48 @@ export class BloxPortalApp {
     this.mainEl.querySelector('#gs-filter')?.addEventListener('change', (e) => {
       this.serversPlaceFilter = (e.target as HTMLSelectElement).value;
       this.renderGlobalServersPage();
+    });
+    this.mainEl.querySelector('#gs-hide-full')?.addEventListener('change', (e) => {
+      this.serversHideFull = (e.target as HTMLInputElement).checked;
+      this.renderGlobalServersPage();
+    });
+    this.mainEl.querySelector('#gs-refresh')?.addEventListener('click', async () => {
+      await platformApi.hydrateOnlineState().catch(() => {});
+      this.renderGlobalServersPage();
+      this.showToast('Server list refreshed.', 'info');
+    });
+    this.mainEl.querySelector('#gs-host')?.addEventListener('click', () => {
+      const targetPlace = this.serversPlaceFilter !== 'all' ? this.serversPlaceFilter : 'crossroads';
+      this.openHostModal(targetPlace);
+    });
+    this.mainEl.querySelector('#gs-room-code-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const raw = ((this.mainEl.querySelector('#gs-room-code-in') as HTMLInputElement | null)?.value || '').trim();
+      if (!raw) return;
+      const needle = raw.toLowerCase();
+      const match = this.getUnifiedServers().find(
+        (s) => s.serverId.toLowerCase() === needle || (s.roomCode && s.roomCode.toLowerCase() === needle)
+      );
+      if (match) {
+        if (match.players.length >= match.maxPlayers) {
+          this.showToast('That server is currently full.', 'error');
+          return;
+        }
+        const comm = PLACE_BY_ID[match.placeId as PlaceId] ? null : await platformApi.fetchPlaceFull(match.placeId);
+        if (match.transport === 'online') {
+          this.launchGame({ placeId: match.placeId, mode: 'ws-join', wsServerId: match.serverId, customPlace: comm || undefined });
+        } else if (match.rawLocal) {
+          this.launchGame({ placeId: match.placeId, mode: match.transport === 'local-tab' ? 'join-tab' : 'join-lan', targetServer: match.rawLocal, customPlace: comm || undefined });
+        }
+        return;
+      }
+      if (platformApi.isOnlineMode()) {
+        const placeId = this.serversPlaceFilter !== 'all' ? this.serversPlaceFilter : 'crossroads';
+        const comm = PLACE_BY_ID[placeId as PlaceId] ? null : await platformApi.fetchPlaceFull(placeId);
+        this.launchGame({ placeId, mode: 'ws-join', wsServerId: raw, customPlace: comm || undefined });
+        return;
+      }
+      this.showToast(`No active room found for code "${raw}".`, 'error');
     });
     this.mainEl.querySelector('#gs-conn')?.addEventListener('click', () => this.openConnectionModal());
     this.wireUnifiedJoinButtons(this.mainEl);
@@ -3503,7 +3650,19 @@ export class BloxPortalApp {
         const qr = this.modalHostEl.querySelector('#p2p-qr') as HTMLCanvasElement | null;
         if (qr) {
           qr.classList.remove('hidden');
-          drawQRToCanvas(qr, offer.slice(0, 120));
+          const roomShareUrl = `${window.location.origin}${window.location.pathname}#/place/${encodeURIComponent(placeId)}`;
+          const qrPayload = offer.length <= 420 ? offer : roomShareUrl;
+          drawQRToCanvas(qr, qrPayload);
+          let note = this.modalHostEl.querySelector('#p2p-qr-note') as HTMLElement | null;
+          if (!note) {
+            note = document.createElement('div');
+            note.id = 'p2p-qr-note';
+            note.className = 'text-[11px] text-[#556375] mt-1';
+            qr.insertAdjacentElement('afterend', note);
+          }
+          note.textContent = offer.length <= 420
+            ? 'Scan QR to import the full P2P offer.'
+            : 'SDP offer exceeds QR capacity — QR links to this Place; copy the full offer code above to connect.';
         }
       } catch (err) {
         this.showToast((err as Error).message || 'Failed to generate WebRTC offer.');

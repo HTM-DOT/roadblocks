@@ -70,6 +70,8 @@ import {
   type RaycastHit,
   SHAPE_WEDGE,
   getWedgeSurfaceY,
+  EMOTE_DANCE,
+  EMOTE_WAVE,
 } from './physics';
 import { loadMap, loadCustomPlace, DISASTER_MAPS } from './maps';
 import { buildCorridorRound } from '../platform/obbyCorridor';
@@ -119,6 +121,9 @@ export interface EngineOptions {
   volume?: number;
   shiftLock?: boolean;
   mouseSensitivity?: number;
+  fov?: number;
+  invertY?: boolean;
+  reducedMotion?: boolean;
   /** Studio playtest only: local in-memory DataStore + ev_world_loaded. Online clients never set this. */
   playtestDataStore?: boolean;
   playtestPersistPlaceId?: string | null;
@@ -160,6 +165,7 @@ export interface PerfReport {
 export interface HudBridge {
   onPhaseChange(phase: AppPhase): void;
   onChat(msg: ChatMessage): void;
+  onClearChat?(): void;
   onAnnouncement(text: string): void;
   onDisasterAlert?(primary: number, secondary: number, event: number, mapName: string): void;
   onSyncHud(world: WorldState, localSlot: number, shiftLock: boolean, netStatus: string, peerCount: number): void;
@@ -219,6 +225,12 @@ export class BloxGameEngine {
   public shiftLock = false;
   /** Camera look multiplier from Settings (1 = default). */
   public mouseSensitivity = 1;
+  public baseFovDeg = 65;
+  public invertY = false;
+  public reducedMotion = false;
+  private spectateSlot = -1;
+  private shiftHeld = false;
+  private shiftUsedAsModifier = false;
   public aiming = false;
   private aimToggled = false;
   public aimOverEnemy = false;
@@ -352,6 +364,16 @@ export class BloxGameEngine {
     if (typeof opts.qualityScale === 'number') this.qualityScale = clamp(opts.qualityScale, 0.5, 2.0);
     if (typeof opts.shiftLock === 'boolean') this.shiftLock = opts.shiftLock;
     if (typeof opts.mouseSensitivity === 'number') this.mouseSensitivity = clamp(opts.mouseSensitivity, 0.1, 5);
+    if (typeof opts.fov === 'number') {
+      this.baseFovDeg = clamp(opts.fov, 50, 100);
+      this.currentFovDeg = this.baseFovDeg;
+    }
+    if (typeof opts.invertY === 'boolean') this.invertY = opts.invertY;
+    if (typeof opts.reducedMotion === 'boolean') {
+      this.reducedMotion = opts.reducedMotion;
+    } else if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      this.reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    }
     if (typeof opts.volume === 'number') {
       this.sound.applyInitialVolume(opts.volume);
     }
@@ -527,6 +549,43 @@ export class BloxGameEngine {
         }
       },
       onRemoteEvent: (senderSlot, name, payload) => {
+        if (name === '__whisper') {
+          const nl1 = payload.indexOf('\n');
+          if (nl1 <= 0) return;
+          const nl2 = payload.indexOf('\n', nl1 + 1);
+          if (nl2 < 0) return;
+          const toSlot = Number(payload.slice(0, nl1));
+          const declaredFrom = Number(payload.slice(nl1 + 1, nl2));
+          const msgText = payload.slice(nl2 + 1).trim().slice(0, 120);
+          if (!msgText || !Number.isInteger(toSlot) || toSlot < 0 || toSlot >= MAX_PLAYERS || this.world.pConnected[toSlot] !== 1) {
+            return;
+          }
+          if (this.net.role === 'host') {
+            if (senderSlot < 0 || senderSlot >= MAX_PLAYERS || toSlot === senderSlot) return;
+            const authPayload = `${toSlot}\n${senderSlot}\n${msgText}`;
+            if (toSlot === this.net.localSlot) {
+              const fromName = this.world.pNames[senderSlot] || `Player ${10000 + senderSlot}`;
+              this.hud.onChat({ id: this.chatMsgId++, sender: `From ${fromName}`, text: msgText, system: true });
+            } else {
+              this.net.broadcastRemoteEvent(toSlot, '__whisper', authPayload);
+            }
+          } else if (toSlot === this.net.localSlot) {
+            const fromSlot = Number.isInteger(declaredFrom) && declaredFrom >= 0 && declaredFrom < MAX_PLAYERS ? declaredFrom : senderSlot;
+            const fromName = this.world.pNames[fromSlot] || `Player ${10000 + fromSlot}`;
+            this.hud.onChat({ id: this.chatMsgId++, sender: `From ${fromName}`, text: msgText, system: true });
+          }
+          return;
+        }
+        if (name === '__emote' && this.net.role === 'host' && senderSlot >= 0 && senderSlot < MAX_PLAYERS) {
+          if (payload === 'dance') {
+            this.world.pEmote[senderSlot] = EMOTE_DANCE;
+            this.world.pEmoteTimer[senderSlot] = 6.0;
+          } else if (payload === 'wave') {
+            this.world.pEmote[senderSlot] = EMOTE_WAVE;
+            this.world.pEmoteTimer[senderSlot] = 3.0;
+          }
+          return;
+        }
         if (this.net.role === 'client') {
           this.scriptRuntime.triggerClientEvent(this.net.localSlot, name, payload);
         } else {
@@ -758,6 +817,87 @@ export class BloxGameEngine {
     this.resizeCanvas();
   }
 
+  public setFov(deg: number): void {
+    this.baseFovDeg = clamp(deg, 50, 100);
+  }
+
+  public getFov(): number {
+    return this.baseFovDeg;
+  }
+
+  public setInvertY(invert: boolean): void {
+    this.invertY = !!invert;
+  }
+
+  public getInvertY(): boolean {
+    return this.invertY;
+  }
+
+  public setReducedMotion(enabled: boolean): void {
+    this.reducedMotion = !!enabled;
+  }
+
+  public getReducedMotion(): boolean {
+    return this.reducedMotion;
+  }
+
+  private isValidSpectateSlot(slot: number, localSlot: number): boolean {
+    return (
+      slot >= 0 &&
+      slot < MAX_PLAYERS &&
+      slot !== localSlot &&
+      this.world.pConnected[slot] === 1 &&
+      this.world.pAlive[slot] === 1 &&
+      this.world.pEliminated[slot] === 0
+    );
+  }
+
+  private resolveSpectateSlot(): number {
+    const localSlot = this.net.localSlot;
+    if (localSlot < 0 || localSlot >= MAX_PLAYERS || this.world.pEliminated[localSlot] !== 1) {
+      this.spectateSlot = -1;
+      return localSlot;
+    }
+    if (this.isValidSpectateSlot(this.spectateSlot, localSlot)) {
+      return this.spectateSlot;
+    }
+    const start = this.spectateSlot >= 0 ? this.spectateSlot : 0;
+    for (let step = 0; step < MAX_PLAYERS; step++) {
+      const cand = (start + step) % MAX_PLAYERS;
+      if (this.isValidSpectateSlot(cand, localSlot)) {
+        this.spectateSlot = cand;
+        return cand;
+      }
+    }
+    this.spectateSlot = -1;
+    return localSlot;
+  }
+
+  public cycleSpectateTarget(dir: -1 | 1): void {
+    const localSlot = this.net.localSlot;
+    if (localSlot < 0 || localSlot >= MAX_PLAYERS || this.world.pEliminated[localSlot] !== 1) {
+      this.spectateSlot = -1;
+      return;
+    }
+    const base = this.isValidSpectateSlot(this.spectateSlot, localSlot) ? this.spectateSlot : localSlot;
+    for (let step = 1; step <= MAX_PLAYERS; step++) {
+      const cand = (base + dir * step + MAX_PLAYERS * 2) % MAX_PLAYERS;
+      if (this.isValidSpectateSlot(cand, localSlot)) {
+        this.spectateSlot = cand;
+        this.syncHudNow();
+        return;
+      }
+    }
+    this.spectateSlot = -1;
+  }
+
+  public getSpectateTargetName(): string | null {
+    const localSlot = this.net.localSlot;
+    const target = this.resolveSpectateSlot();
+    if (target < 0 || target === localSlot || this.spectateSlot < 0) return null;
+    return this.world.pNames[target] || `Player${target + 1}`;
+  }
+
   public getRosterPlayers(): Array<{ name: string; avatar: AvatarConfig; isBot: boolean }> {
     const list: Array<{ name: string; avatar: AvatarConfig; isBot: boolean }> = [];
     for (let i = 0; i < MAX_PLAYERS; i++) {
@@ -908,13 +1048,82 @@ export class BloxGameEngine {
   public sendChat(raw: string): void {
     const text = raw.trim().slice(0, 120);
     if (!text) return;
+    const s = this.net.localSlot;
+    if (text.toLowerCase() === '/clear') {
+      if (this.hud.onClearChat) {
+        this.hud.onClearChat();
+      } else {
+        this.hud.onChat({ id: this.chatMsgId++, sender: 'System', text: 'Chat cleared.', system: true });
+      }
+      return;
+    }
     const now = performance.now();
     if (this.net.role === 'client' && now - this.lastChatSendMs < 800) {
       this.hud.onChat({ id: this.chatMsgId++, sender: 'System', text: 'Slow down — wait a moment before sending another message.', system: true });
       return;
     }
+    if (text.startsWith('/')) {
+      const lower = text.toLowerCase();
+      if (lower === '/e' || lower.startsWith('/e ')) {
+        const emoteName = lower.slice(2).trim();
+        const playerName = this.world.pNames[s] || this.localName;
+        if (emoteName === 'dance') {
+          this.lastChatSendMs = now;
+          this.world.pEmote[s] = EMOTE_DANCE;
+          this.world.pEmoteTimer[s] = 6.0;
+          if (this.net.role === 'client') this.net.sendRemoteEvent('__emote', 'dance');
+          this.hud.onChat({ id: this.chatMsgId++, sender: 'System', text: `${playerName} starts dancing.`, system: true });
+        } else if (emoteName === 'wave') {
+          this.lastChatSendMs = now;
+          this.world.pEmote[s] = EMOTE_WAVE;
+          this.world.pEmoteTimer[s] = 3.0;
+          if (this.net.role === 'client') this.net.sendRemoteEvent('__emote', 'wave');
+          this.hud.onChat({ id: this.chatMsgId++, sender: 'System', text: `${playerName} waves.`, system: true });
+        } else {
+          this.hud.onChat({ id: this.chatMsgId++, sender: 'System', text: 'Unknown emote. Try /e dance or /e wave.', system: true });
+        }
+        return;
+      }
+      if (lower === '/w' || lower.startsWith('/w ') || lower === '/whisper' || lower.startsWith('/whisper ')) {
+        const match = text.match(/^\/(?:w|whisper)\s+(\S+)\s+([\s\S]+)$/i);
+        if (!match) {
+          this.hud.onChat({ id: this.chatMsgId++, sender: 'System', text: 'Usage: /w <player> <message>', system: true });
+          return;
+        }
+        const targetQuery = match[1].toLowerCase();
+        const whisperMsg = match[2].trim();
+        let targetSlot = -1;
+        for (let i = 0; i < MAX_PLAYERS; i++) {
+          if (!this.world.pConnected[i]) continue;
+          const candidateName = (this.world.pNames[i] || '').toLowerCase();
+          if (candidateName === targetQuery) {
+            targetSlot = i;
+            break;
+          }
+          if (targetSlot < 0 && candidateName.startsWith(targetQuery)) {
+            targetSlot = i;
+          }
+        }
+        if (targetSlot < 0) {
+          this.hud.onChat({ id: this.chatMsgId++, sender: 'System', text: `Player "${match[1]}" not found.`, system: true });
+          return;
+        }
+        if (targetSlot === s) {
+          this.hud.onChat({ id: this.chatMsgId++, sender: 'System', text: 'You cannot whisper to yourself.', system: true });
+          return;
+        }
+        this.lastChatSendMs = now;
+        const targetName = this.world.pNames[targetSlot] || `Player ${10000 + targetSlot}`;
+        this.hud.onChat({ id: this.chatMsgId++, sender: `To ${targetName}`, text: whisperMsg, system: true });
+        if (this.net.role !== 'solo') {
+          const payload = `${targetSlot}\n${s}\n${whisperMsg}`;
+          if (this.net.role === 'host') this.net.broadcastRemoteEvent(targetSlot, '__whisper', payload);
+          else this.net.sendRemoteEvent('__whisper', payload);
+        }
+        return;
+      }
+    }
     this.lastChatSendMs = now;
-    const s = this.net.localSlot;
     if (this.net.role !== 'client') {
       this.world.pSpeech[s] = text;
       this.world.pSpeechTimer[s] = 5.0;
@@ -987,8 +1196,9 @@ export class BloxGameEngine {
   public applyCameraDelta(dx: number, dy: number): void {
     if (this.phase !== 'playing') return;
     this.sound.unlock();
+    const ySign = this.invertY ? -1 : 1;
     this.camYaw -= dx * 0.0065 * this.mouseSensitivity;
-    this.camPitch = clamp(this.camPitch + dy * 0.0052 * this.mouseSensitivity, -1.15, 1.25);
+    this.camPitch = clamp(this.camPitch + dy * ySign * 0.0052 * this.mouseSensitivity, -1.15, 1.25);
   }
 
   public triggerResetCharacter(): void {
@@ -999,6 +1209,8 @@ export class BloxGameEngine {
     this.chatFocused = f;
     if (f) {
       this.keys.clear();
+      this.shiftHeld = false;
+      this.shiftUsedAsModifier = false;
       this.clearVirtualInputs();
       this.rightDragging = false;
       if (typeof document !== 'undefined' && document.pointerLockElement === this.canvas) {
@@ -1068,6 +1280,8 @@ export class BloxGameEngine {
 
   private onWindowBlur = (): void => {
     this.keys.clear();
+    this.shiftHeld = false;
+    this.shiftUsedAsModifier = false;
     this.mouseLeftDown = false;
     this.pendingUse = false;
     this.rightDragging = false;
@@ -1119,12 +1333,33 @@ export class BloxGameEngine {
       this.pendingJump = true;
     }
     if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
-      if (!e.repeat) this.toggleShiftLock();
+      if (!e.repeat) {
+        this.shiftHeld = true;
+        this.shiftUsedAsModifier = false;
+      }
       return;
     }
+    if (e.code === 'KeyI') {
+      this.adjustZoom(-2.0);
+      return;
+    }
+    if (e.code === 'KeyO') {
+      this.adjustZoom(2.0);
+      return;
+    }
+    const localSlot = this.net.localSlot;
+    if (localSlot >= 0 && this.world.pEliminated[localSlot] === 1 && !e.repeat) {
+      if (e.code === 'BracketLeft' || e.code === 'ArrowLeft') {
+        this.cycleSpectateTarget(-1);
+        return;
+      }
+      if (e.code === 'BracketRight' || e.code === 'ArrowRight') {
+        this.cycleSpectateTarget(1);
+        return;
+      }
+    }
     if (e.code === 'KeyV' && !e.repeat) {
-      const s = this.net.localSlot;
-      if (this.world.isRangedTool(this.world.getEquippedToolId(s))) {
+      if (this.world.isRangedTool(this.world.getEquippedToolId(localSlot))) {
         this.aimToggled = !this.aimToggled;
         this.aiming = this.aimToggled || this.rightDragging;
         this.syncHudNow();
@@ -1135,7 +1370,11 @@ export class BloxGameEngine {
       this.equipToolSlot(Number(e.code.slice(5)));
       return;
     }
-    if (e.code === 'KeyR' && e.shiftKey && !e.repeat) { this.triggerResetCharacter(); return; }
+    if (e.code === 'KeyR' && e.shiftKey && !e.repeat) {
+      this.shiftUsedAsModifier = true;
+      this.triggerResetCharacter();
+      return;
+    }
     if (e.code === 'KeyM' && !e.repeat) {
       this.sound.setMuted(!this.sound.isMuted());
       this.syncHudNow();
@@ -1147,6 +1386,14 @@ export class BloxGameEngine {
 
   private onKeyUp = (e: KeyboardEvent): void => {
     this.keys.delete(e.code);
+    if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
+      if (this.shiftHeld) {
+        const shouldToggle = !this.shiftUsedAsModifier && this.phase === 'playing' && !this.chatFocused;
+        this.shiftHeld = false;
+        this.shiftUsedAsModifier = false;
+        if (shouldToggle) this.toggleShiftLock();
+      }
+    }
   };
 
   private onMouseDown = (e: MouseEvent): void => {
@@ -1206,19 +1453,24 @@ export class BloxGameEngine {
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
       const sens = (this.aiming ? 0.62 : 1.0) * this.mouseSensitivity;
+      const ySign = this.invertY ? -1 : 1;
       this.camYaw -= dx * 0.0055 * sens;
-      this.camPitch = clamp(this.camPitch + dy * 0.0045 * sens, -1.15, 1.25);
+      this.camPitch = clamp(this.camPitch + dy * ySign * 0.0045 * sens, -1.15, 1.25);
     }
   };
 
-  private onWheel = (e: WheelEvent): void => {
-    if (this.phase !== 'playing') return;
-    e.preventDefault();
-    this.targetCamDist = clamp(this.targetCamDist + e.deltaY * 0.012, 0.4, 28.0);
+  private adjustZoom(delta: number): void {
+    this.targetCamDist = clamp(this.targetCamDist + delta, 0.4, 28.0);
     if (this.targetCamDist >= 1.2 && !this.shiftLock && typeof document !== 'undefined' && document.pointerLockElement === this.canvas) {
       this.wasPointerLocked = false;
       document.exitPointerLock?.();
     }
+  }
+
+  private onWheel = (e: WheelEvent): void => {
+    if (this.phase !== 'playing') return;
+    e.preventDefault();
+    this.adjustZoom(e.deltaY * 0.012);
   };
 
   private gatherLocalInput(): void {
@@ -1737,24 +1989,28 @@ export class BloxGameEngine {
         const rx = Math.abs(gp.axes[2] || 0) > 0.15 ? gp.axes[2] : 0;
         const ry = Math.abs(gp.axes[3] || 0) > 0.15 ? gp.axes[3] : 0;
         if (rx !== 0 || ry !== 0) {
+          const ySign = this.invertY ? -1 : 1;
           this.camYaw -= rx * dt * 2.6;
-          this.camPitch = clamp(this.camPitch + ry * dt * 1.9, -1.15, 1.25);
+          this.camPitch = clamp(this.camPitch + ry * ySign * dt * 1.9, -1.15, 1.25);
         }
         break;
       }
     }
 
-    const targetFov = this.aiming && this.phase === 'playing' ? 46 : 65;
+    const aimFov = Math.max(36, this.baseFovDeg - 19);
+    const targetFov = this.aiming && this.phase === 'playing' ? aimFov : this.baseFovDeg;
     this.currentFovDeg += (targetFov - this.currentFovDeg) * Math.min(1, dt * 14);
 
     if (!this.fixedCamActive && this.phase !== 'title') {
-      const s = this.net.localSlot;
+      const s = this.resolveSpectateSlot();
+      const isSpectating = s !== this.net.localSlot;
       const px = this.world.pPosX[s];
       const py = this.world.pPosY[s];
       const pz = this.world.pPosZ[s];
 
       this.camDist += (this.targetCamDist - this.camDist) * Math.min(1, dt * 14);
-      const effectiveCamDist = this.aiming ? Math.min(this.camDist, 9.5) : this.camDist;
+      const baseCamDist = this.aiming ? Math.min(this.camDist, 9.5) : this.camDist;
+      const effectiveCamDist = isSpectating ? Math.max(baseCamDist, 4.0) : baseCamDist;
       const wantShoulder = this.aiming && effectiveCamDist >= 1.2 ? 1.65 : (this.shiftLock && effectiveCamDist >= 1.2 ? 1.5 : 0);
       const cosY = Math.cos(this.camYaw);
       const sinY = Math.sin(this.camYaw);
@@ -1836,8 +2092,10 @@ export class BloxGameEngine {
       ty = 7.5;
       tz = -6;
     } else {
-      const s = this.net.localSlot;
-      const effectiveCamDist = this.aiming ? Math.min(this.camDist, 9.5) : this.camDist;
+      const s = this.resolveSpectateSlot();
+      const isSpectating = s !== this.net.localSlot;
+      const baseCamDist = this.aiming ? Math.min(this.camDist, 9.5) : this.camDist;
+      const effectiveCamDist = isSpectating ? Math.max(baseCamDist, 4.0) : baseCamDist;
       const shoulderOff = effectiveCamDist >= 1.2 ? this.smoothShoulderOff : 0;
       const cosY = Math.cos(this.camYaw);
       const sinY = Math.sin(this.camYaw);
@@ -1860,8 +2118,8 @@ export class BloxGameEngine {
       this.smoothCamY = desiredY;
       this.smoothCamZ = desiredZ;
 
-      // Trauma-squared impact shake
-      const shake = this.world.cameraTrauma * this.world.cameraTrauma * 0.9;
+      // Trauma-squared impact shake (suppressed when reducedMotion is enabled)
+      const shake = this.reducedMotion ? 0 : this.world.cameraTrauma * this.world.cameraTrauma * 0.9;
       const sx = shake > 0.002 ? Math.sin(this.world.simTime * 57) * shake : 0;
       const sy = shake > 0.002 ? Math.cos(this.world.simTime * 63) * shake : 0;
 
@@ -1894,7 +2152,7 @@ export class BloxGameEngine {
   }
 
   private updateCameraForRender(): void {
-    const s = this.net.localSlot;
+    const s = this.resolveSpectateSlot();
     this.computeCameraMatrices(this.world.pPosX[s], this.world.pPosY[s], this.world.pPosZ[s]);
     this.sound.setListener(this.camPosX, this.camPosY, this.camPosZ, this.camYaw);
     detectMovementSounds(this.world, this.moveAudio, MAX_PLAYERS, this.onMoveSound);
@@ -2116,12 +2374,14 @@ export class BloxGameEngine {
       this.opts.onCrosshairFrame(cp.x, cp.y, cp.freeCursor, this.aimOverEnemy, visible);
     }
 
-    const firstPerson = this.phase !== 'title' && !this.fixedCamActive && (this.camDist < 1.2 || this.wallFirstPerson);
+    const camSlot = this.resolveSpectateSlot();
+    const isSpectating = camSlot !== this.net.localSlot;
+    const firstPerson = !isSpectating && this.phase !== 'title' && !this.fixedCamActive && (this.camDist < 1.2 || this.wallFirstPerson);
     const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
-    const anchorLightsToPlayer = !this.fixedCamActive && this.phase !== 'title' && this.net.localSlot >= 0;
-    const lightAnchorX = anchorLightsToPlayer ? this.world.pPosX[this.net.localSlot] : this.camPosX;
-    const lightAnchorY = anchorLightsToPlayer ? (this.world.pPosY[this.net.localSlot] + 2.5) : this.camPosY;
-    const lightAnchorZ = anchorLightsToPlayer ? this.world.pPosZ[this.net.localSlot] : this.camPosZ;
+    const anchorLightsToPlayer = !this.fixedCamActive && this.phase !== 'title' && camSlot >= 0;
+    const lightAnchorX = anchorLightsToPlayer ? this.world.pPosX[camSlot] : this.camPosX;
+    const lightAnchorY = anchorLightsToPlayer ? (this.world.pPosY[camSlot] + 2.5) : this.camPosY;
+    const lightAnchorZ = anchorLightsToPlayer ? this.world.pPosZ[camSlot] : this.camPosZ;
     this.batches.buildFromWorld(
       this.world,
       firstPerson ? this.net.localSlot : -1,

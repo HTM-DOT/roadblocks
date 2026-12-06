@@ -20,7 +20,7 @@ import {
 import type { AvatarHydrationSpec } from '../engine/thumbnails';
 import type { SavedOutfitRecord } from '../../server/types';
 import { uiIcon } from './uiIcons';
-import { trapModalFocus } from './rbDialog';
+import { rbConfirm, trapModalFocus } from './rbDialog';
 
 const AVATAR_PLACEHOLDER_SVG =
   'data:image/svg+xml,' +
@@ -499,6 +499,7 @@ export async function renderMessagesView(
                           <div class="flex gap-2 pt-1">
                             ${!m.read ? `<button data-mark-read="${esc(m.id)}" type="button" class="rbx-btn-grey px-3 py-1.5 rounded text-[11px]">Mark Read</button>` : ''}
                             <button data-reply-to="${esc(m.fromUsername)}" data-reply-subj="${esc(m.subject)}" type="button" class="rbx-btn-blue px-3 py-1.5 rounded text-[11px]">Reply</button>
+                            <button data-del-msg="${esc(m.id)}" type="button" class="rbx-btn-grey px-3 py-1.5 rounded text-[11px] text-[#b91c1c]">Delete</button>
                           </div>
                         </div>
                       `).join('')}
@@ -519,6 +520,9 @@ export async function renderMessagesView(
                             </div>
                           </div>
                           <p class="text-xs text-[#243040] whitespace-pre-wrap">${esc(m.body)}</p>
+                          <div class="flex justify-end pt-1">
+                            <button data-del-msg="${esc(m.id)}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-[11px] text-[#b91c1c]">Delete</button>
+                          </div>
                         </div>
                       `).join('')}
                     </div>`)
@@ -564,6 +568,29 @@ export async function renderMessagesView(
     });
     container.querySelectorAll<HTMLElement>('[data-open-user]').forEach((el) => {
       el.addEventListener('click', () => cb.onOpenUser(el.dataset.openUser!));
+    });
+    container.querySelectorAll<HTMLButtonElement>('[data-del-msg]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        if (b.disabled) return;
+        const msgId = b.dataset.delMsg!;
+        if (!(await rbConfirm('Delete Message', 'Permanently delete this private message?', 'Delete', true))) return;
+        const apiExt = platformApi as unknown as { deleteMessage?: (id: string) => Promise<void> };
+        if (typeof apiExt.deleteMessage !== 'function') {
+          cb.onToast('Deleting messages requires the updated online server.');
+          return;
+        }
+        b.disabled = true;
+        try {
+          await apiExt.deleteMessage(msgId);
+          if (isStale?.() || mySeq !== innerSeq) return;
+          cb.onRefreshTopbar();
+          cb.onToast('Message deleted.');
+          void load();
+        } catch (err) {
+          if (b.isConnected) b.disabled = false;
+          cb.onToast((err as Error).message || 'Failed to delete message.');
+        }
+      });
     });
     container.querySelectorAll<HTMLButtonElement>('[data-mark-read]').forEach((b) => {
       b.addEventListener('click', async () => {

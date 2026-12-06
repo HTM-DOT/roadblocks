@@ -45,6 +45,8 @@ function drawPixels16(canvas: HTMLCanvasElement, pixels: number[]): void {
   }
 }
 import { uiIcon } from './uiIcons';
+import { rbConfirm } from './rbDialog';
+import type { AvatarPose } from './avatarViewport';
 import type { LimitedItemMeta } from '../../server/types';
 
 function esc(s: string): string {
@@ -359,7 +361,7 @@ export interface CatalogCallbacks {
 export interface CatalogFilterState {
   category: CatalogCategory;
   search: string;
-  sort: 'popular' | 'price-asc' | 'price-desc' | 'newest';
+  sort: 'popular' | 'price-asc' | 'price-desc' | 'rap-desc' | 'newest';
   currency: 'all' | 'free' | 'tix' | 'bux';
   ownership?: 'all' | 'owned' | 'unowned';
 }
@@ -369,7 +371,7 @@ function renderLimitedBadge(item: UnifiedCatalogItem): string {
   if (!m) {
     if (item.bundleStockMeta) {
       const left = Math.max(0, item.bundleStockMeta.stock - item.bundleStockMeta.minted);
-      return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-extrabold bg-rb-warning text-white inline-flex items-center gap-1 tabular-nums">${uiIcon('sparkle', 'w-3 h-3')}LIMITED U · ${left > 0 ? `${left}/${item.bundleStockMeta.stock}` : 'SOLD OUT'}</span>`;
+      return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-extrabold bg-rb-warning text-white inline-flex items-center gap-1 tabular-nums">LIMITED U · ${left > 0 ? `${left}/${item.bundleStockMeta.stock}` : 'SOLD OUT'}</span>`;
     }
     if (item.offSale) return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#475569] text-white">OFF SALE</span>`;
     if (item.kind === 'custom-tshirt') return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-rb-navy text-white">Community</span>`;
@@ -377,10 +379,10 @@ function renderLimitedBadge(item: UnifiedCatalogItem): string {
   }
   if (m.status === 'limited-u') {
     const left = Math.max(0, (m.stock ?? 0) - m.minted);
-    return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-extrabold bg-rb-warning text-white inline-flex items-center gap-1 tabular-nums">${uiIcon('sparkle', 'w-3 h-3')}LIMITED U · ${left > 0 ? `${left}/${m.stock}` : 'SOLD OUT'}</span>`;
+    return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-extrabold bg-rb-warning text-white inline-flex items-center gap-1 tabular-nums">LIMITED U · ${left > 0 ? `${left}/${m.stock}` : 'SOLD OUT'}</span>`;
   }
   if (m.status === 'limited') {
-    return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-extrabold bg-[#15803d] text-white inline-flex items-center gap-1">${uiIcon('sparkle', 'w-3 h-3')}LIMITED</span>`;
+    return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-extrabold bg-[#15803d] text-white inline-flex items-center gap-1">LIMITED</span>`;
   }
   if (m.status === 'scheduled' && m.scheduledLimitedAt !== undefined) {
     const rem = m.scheduledLimitedAt - Date.now();
@@ -393,8 +395,8 @@ function renderLimitedBadge(item: UnifiedCatalogItem): string {
 }
 
 function sortPriceValue(item: UnifiedCatalogItem): number {
-  if (item.offSale && item.bestResaleBux !== null) return item.bestResaleBux * 10;
-  if (item.currency === 'bux') return item.price * 10;
+  if (item.offSale && item.bestResaleBux !== null) return item.bestResaleBux * 20;
+  if (item.currency === 'bux') return item.price * 20;
   return item.price;
 }
 
@@ -442,6 +444,7 @@ export function renderCatalogBrowseView(
             <option value="popular" ${state.sort === 'popular' ? 'selected' : ''}>Popular</option>
             <option value="price-asc" ${state.sort === 'price-asc' ? 'selected' : ''}>Price: Low to High</option>
             <option value="price-desc" ${state.sort === 'price-desc' ? 'selected' : ''}>Price: High to Low</option>
+            <option value="rap-desc" ${state.sort === 'rap-desc' ? 'selected' : ''}>RAP: High to Low</option>
             <option value="newest" ${state.sort === 'newest' ? 'selected' : ''}>Newest</option>
           </select>
           <button id="catm-make-tsh" type="button" class="rbx-btn-blue px-3 py-1.5 rounded text-xs">+ Design T-Shirt</button>
@@ -486,6 +489,7 @@ export function renderCatalogBrowseView(
     }).sort((a, b) => {
       if (state.sort === 'price-asc') return sortPriceValue(a) - sortPriceValue(b);
       if (state.sort === 'price-desc') return sortPriceValue(b) - sortPriceValue(a);
+      if (state.sort === 'rap-desc') return (b.rapBux ?? -1) - (a.rapBux ?? -1) || sortPriceValue(b) - sortPriceValue(a);
       if (state.sort === 'newest') return b.createdAt - a.createdAt;
       return b.sales - a.sales;
     });
@@ -691,9 +695,20 @@ export function mountCatalogItemDetailView(
         <div class="lg:col-span-5 flex flex-col items-center gap-3">
           <div class="w-full aspect-square max-w-[360px] rounded border border-[#aeb7c4] overflow-hidden bg-[#7eb8ee] relative">
             <canvas id="cid-3d-canvas" class="block w-full h-full cursor-grab active:cursor-grabbing"></canvas>
-            <button id="cid-tryon" type="button" class="absolute bottom-2.5 right-2.5 rbx-btn-blue px-3 py-1 rounded text-xs">
-              Try On My Avatar
-            </button>
+            <div class="absolute top-2 right-2 flex items-center gap-1">
+              <button id="cid-vp-spin" type="button" aria-pressed="true" class="rbx-btn-blue px-2 py-0.5 rounded text-[11px]">Spin: On</button>
+              <button id="cid-vp-reset" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[11px]">Reset</button>
+            </div>
+            <div class="absolute bottom-2 left-2 right-2 flex flex-wrap items-center justify-between gap-1">
+              <div class="flex items-center gap-1">
+                ${(['idle', 'wave', 'sword'] as AvatarPose[]).map((p) => `
+                  <button data-cid-pose="${p}" type="button" class="${p === 'idle' ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-2 py-0.5 rounded text-[11px]">${p === 'idle' ? 'Idle' : p === 'wave' ? 'Wave' : 'Sword'}</button>
+                `).join('')}
+              </div>
+              <button id="cid-tryon" type="button" class="rbx-btn-blue px-2.5 py-0.5 rounded text-[11px]">
+                Try On My Avatar
+              </button>
+            </div>
           </div>
           ${item.customPixels ? `<div class="flex items-center gap-2 text-xs text-[#556375]"><span>16×16 Pixel Art Decal:</span><canvas id="cid-px" width="48" height="48" class="border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas></div>` : ''}
         </div>
@@ -880,6 +895,31 @@ export function mountCatalogItemDetailView(
     const next = getPreviewConfig();
     vp.setAvatar(next.cfg, next.px);
   });
+  const spinBtn = container.querySelector<HTMLButtonElement>('#cid-vp-spin');
+  spinBtn?.addEventListener('click', () => {
+    const next = !vp.isAutoSpin();
+    vp.setAutoSpin(next);
+    spinBtn.textContent = next ? 'Spin: On' : 'Spin: Off';
+    spinBtn.setAttribute('aria-pressed', String(next));
+    spinBtn.className = `${next ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-2 py-0.5 rounded text-[11px]`;
+  });
+  container.querySelector('#cid-vp-reset')?.addEventListener('click', () => {
+    vp.resetView();
+    if (spinBtn) {
+      spinBtn.textContent = 'Spin: On';
+      spinBtn.setAttribute('aria-pressed', 'true');
+      spinBtn.className = 'rbx-btn-blue px-2 py-0.5 rounded text-[11px]';
+    }
+  });
+  container.querySelectorAll<HTMLButtonElement>('[data-cid-pose]').forEach((b) => {
+    b.addEventListener('click', () => {
+      const pose = b.dataset.cidPose as AvatarPose;
+      vp.setPose(pose);
+      container.querySelectorAll<HTMLButtonElement>('[data-cid-pose]').forEach((x) => {
+        x.className = `${x.dataset.cidPose === pose ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-2 py-0.5 rounded text-[11px]`;
+      });
+    });
+  });
 
   let disposed = false;
 
@@ -920,6 +960,8 @@ export function mountCatalogItemDetailView(
       cb.onRequireAuth();
       return;
     }
+    const priceDesc = isItemFree(item) ? 'Free' : (item.currency === 'bux' ? `${item.price.toLocaleString('en-US')} R$` : `${item.price.toLocaleString('en-US')} Tix`);
+    if (!(await rbConfirm('Confirm Purchase', `Buy "${item.name}" for ${priceDesc}?`, 'Buy'))) return;
     const origLabel = buyBtn.textContent || 'Buy Now';
     buyBtn.disabled = true;
     buyBtn.setAttribute('aria-busy', 'true');
@@ -1050,6 +1092,7 @@ export function mountCatalogItemDetailView(
       if (btn.disabled) return;
       if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
       const origLabel = btn.textContent || 'Buy';
+      if (!(await rbConfirm('Confirm Resale Purchase', `Buy Limited "${item.name}" (${origLabel}) from reseller?`, 'Buy'))) return;
       btn.disabled = true;
       btn.setAttribute('aria-busy', 'true');
       btn.textContent = 'Buying...';
@@ -1099,20 +1142,39 @@ export function mountCatalogItemDetailView(
       }
       if (cancelCommentsHydrate) { cancelCommentsHydrate(); cancelCommentsHydrate = null; }
       const commentSpecs = new Map<string, AvatarHydrationSpec>();
+      const selfName = platformApi.currentUser?.username?.toLowerCase() || '';
+      const delHook = (platformApi as unknown as { deleteItemComment?: (key: string, commentId: string) => Promise<void> }).deleteItemComment;
       listEl.innerHTML = comments.map((c, idx) => {
         const cKey = `comment-${idx}`;
         const cached = getCachedAvatarPortrait(c.avatar, 'bust');
         if (!cached) commentSpecs.set(cKey, { cfg: c.avatar, mode: 'bust' });
+        const cid = (c as { id?: string }).id || '';
+        const canDel = !!cid && !!selfName && c.author.toLowerCase() === selfName && typeof delHook === 'function';
         return `
-        <div class="rbx-subpanel p-2 flex items-start gap-2">
-          <img ${cached ? '' : `data-avatar-key="${cKey}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-7 h-7 rounded-xs border border-[#b6bec9] bg-[#9ec5eb]" />
-          <div>
-            <strong class="text-[#196ec7]">${esc(c.author)}</strong>
-            <p class="text-[#243040]">${esc(c.text)}</p>
+        <div class="rbx-subpanel p-2 flex items-start justify-between gap-2">
+          <div class="flex items-start gap-2 min-w-0">
+            <img ${cached ? '' : `data-avatar-key="${cKey}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-7 h-7 rounded-xs border border-[#b6bec9] bg-[#9ec5eb] shrink-0" />
+            <div class="min-w-0">
+              <strong class="text-[#196ec7]">${esc(c.author)}</strong>
+              <p class="text-[#243040] break-words">${esc(c.text)}</p>
+            </div>
           </div>
+          ${canDel ? `<button data-del-item-comment="${esc(cid)}" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[11px] text-[#b91c1c] shrink-0">Delete</button>` : ''}
         </div>
       `;
       }).join('');
+      listEl.querySelectorAll<HTMLButtonElement>('[data-del-item-comment]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const cid = btn.dataset.delItemComment!;
+          if (!(await rbConfirm('Delete Comment', 'Remove your comment from this item?', 'Delete', true))) return;
+          try {
+            await delHook?.call(platformApi, item.key, cid);
+            if (!disposed) void renderComments();
+          } catch (err) {
+            cb.onToast((err as Error).message || 'Failed to delete comment.');
+          }
+        });
+      });
       if (commentSpecs.size > 0 && !disposed) {
         cancelCommentsHydrate = hydrateAvatarImages(listEl, commentSpecs);
       }

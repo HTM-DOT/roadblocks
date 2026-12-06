@@ -53,6 +53,7 @@ export function hashPassword(password: string, salt?: string): { salt: string; h
 }
 
 export const MAX_PASSWORD_LENGTH = 128;
+export const MAX_BLOCKED_USERS = 200;
 
 export function verifyPassword(password: string, salt: string, expectedHash: string): boolean {
   if (!salt || !expectedHash || password.length > MAX_PASSWORD_LENGTH) return false;
@@ -584,6 +585,7 @@ export class RoadblocksRepository {
         visitsByPlace: {},
         recentlyPlayed: [],
       },
+      blockedUsers: [],
     };
     this.state.users[id] = user;
     this.addNotification(id, 'stipend', 'Welcome to Roadblocks! Play matches and complete Daily Quests to earn Tix and Roadbux.');
@@ -637,6 +639,81 @@ export class RoadblocksRepository {
       delete this.state.sessions[token];
       this.scheduleSave();
     }
+  }
+
+  public changeUserPassword(
+    user: UserRecord,
+    currentPassword: string,
+    newPassword: string,
+    currentToken?: string,
+    revokeOtherSessions = false
+  ): { ok: true; revokedSessions: number } | { ok: false; status: number; error: string } {
+    if (user.isOfficial) {
+      return { ok: false, status: 403, error: 'Official system accounts cannot change password via API.' };
+    }
+    if (currentPassword.length > MAX_PASSWORD_LENGTH || !verifyPassword(currentPassword, user.salt, user.passwordHash)) {
+      return { ok: false, status: 403, error: 'Current password is incorrect.' };
+    }
+    if (newPassword.length < 4) {
+      return { ok: false, status: 400, error: 'New password must be at least 4 characters.' };
+    }
+    if (newPassword.length > MAX_PASSWORD_LENGTH) {
+      return { ok: false, status: 400, error: `New password must be at most ${MAX_PASSWORD_LENGTH} characters.` };
+    }
+    if (newPassword === currentPassword) {
+      return { ok: false, status: 400, error: 'New password must be different from current password.' };
+    }
+    const { salt, hash } = hashPassword(newPassword);
+    user.salt = salt;
+    user.passwordHash = hash;
+    let revokedSessions = 0;
+    if (revokeOtherSessions) {
+      for (const [tok, sess] of Object.entries(this.state.sessions)) {
+        if (sess && sess.userId === user.id && tok !== currentToken) {
+          delete this.state.sessions[tok];
+          revokedSessions++;
+        }
+      }
+    }
+    this.scheduleSave();
+    return { ok: true, revokedSessions };
+  }
+
+  public ensureBlockedUsers(user: UserRecord): string[] {
+    if (!Array.isArray(user.blockedUsers)) {
+      user.blockedUsers = [];
+    }
+    return user.blockedUsers;
+  }
+
+  public isBlockedBetween(userA: UserRecord | undefined, userB: UserRecord | undefined): boolean {
+    if (!userA || !userB) return false;
+    const aBlocked = Array.isArray(userA.blockedUsers) ? userA.blockedUsers : [];
+    const bBlocked = Array.isArray(userB.blockedUsers) ? userB.blockedUsers : [];
+    return aBlocked.includes(userB.id) || bBlocked.includes(userA.id);
+  }
+
+  public blockUser(user: UserRecord, targetUserId: string): { ok: true; blockedUsers: string[] } | { ok: false; status: number; error: string } {
+    const list = this.ensureBlockedUsers(user);
+    if (!list.includes(targetUserId)) {
+      if (list.length >= MAX_BLOCKED_USERS) {
+        return { ok: false, status: 400, error: `Maximum of ${MAX_BLOCKED_USERS} blocked users reached.` };
+      }
+      list.push(targetUserId);
+    }
+    this.removeFriendship(user.id, targetUserId);
+    this.scheduleSave();
+    return { ok: true, blockedUsers: [...list] };
+  }
+
+  public unblockUser(user: UserRecord, targetUserId: string): string[] {
+    const list = this.ensureBlockedUsers(user);
+    const next = list.filter((id) => id !== targetUserId);
+    if (next.length !== list.length) {
+      user.blockedUsers = next;
+      this.scheduleSave();
+    }
+    return [...user.blockedUsers!];
   }
 
   public ensureUserQuests(user: UserRecord) {
@@ -713,6 +790,17 @@ export class RoadblocksRepository {
     return post;
   }
 
+  public deleteFeedPost(postId: string, user: UserRecord): { ok: true } | { ok: false; status: number; error: string } {
+    const idx = this.state.feed.findIndex((p) => p.id === postId);
+    if (idx < 0) return { ok: false, status: 404, error: 'Feed post not found.' };
+    if (this.state.feed[idx].userId !== user.id) {
+      return { ok: false, status: 403, error: 'You can only delete your own feed posts.' };
+    }
+    this.state.feed.splice(idx, 1);
+    this.scheduleSave();
+    return { ok: true };
+  }
+
   public getFriendshipsFor(userId: string): FriendshipRecord[] {
     return this.state.friendships.filter((f) => f.fromUserId === userId || f.toUserId === userId);
   }
@@ -775,6 +863,16 @@ export class RoadblocksRepository {
     return false;
   }
 
+  public cancelOutgoingFriendRequest(userId: string, targetOrRequestId: string): boolean {
+    const idx = this.state.friendships.findIndex(
+      (f) => f.status === 'pending' && f.fromUserId === userId && (f.toUserId === targetOrRequestId || f.id === targetOrRequestId)
+    );
+    if (idx < 0) return false;
+    this.state.friendships.splice(idx, 1);
+    this.scheduleSave();
+    return true;
+  }
+
   public addMessage(fromUser: UserRecord, toUser: UserRecord, subject: string, body: string): PrivateMessageRecord {
     if (!Array.isArray(this.state.messages)) this.state.messages = [];
     const msg: PrivateMessageRecord = {
@@ -801,10 +899,27 @@ export class RoadblocksRepository {
 
   public getMessagesFor(userId: string): { inbox: PrivateMessageRecord[]; sent: PrivateMessageRecord[]; unread: number } {
     const all = Array.isArray(this.state.messages) ? this.state.messages : [];
-    const inbox = all.filter((m) => m.toUserId === userId).slice(0, 50);
+    const user = this.state.users[userId];
+    const blocked = new Set(Array.isArray(user?.blockedUsers) ? user.blockedUsers : []);
+    const inbox = all.filter((m) => m.toUserId === userId && !blocked.has(m.fromUserId)).slice(0, 50);
     const sent = all.filter((m) => m.fromUserId === userId).slice(0, 50);
     const unread = inbox.filter((m) => !m.read).length;
     return { inbox, sent, unread };
+  }
+
+  public deleteMessage(userId: string, msgId: string): { ok: true } | { ok: false; status: number; error: string } {
+    if (!Array.isArray(this.state.messages)) {
+      return { ok: false, status: 404, error: 'Message not found.' };
+    }
+    const idx = this.state.messages.findIndex((m) => m.id === msgId);
+    if (idx < 0) return { ok: false, status: 404, error: 'Message not found.' };
+    const msg = this.state.messages[idx];
+    if (msg.fromUserId !== userId && msg.toUserId !== userId) {
+      return { ok: false, status: 403, error: 'You can only delete your own messages.' };
+    }
+    this.state.messages.splice(idx, 1);
+    this.scheduleSave();
+    return { ok: true };
   }
 
   public markMessageRead(userId: string, msgId: string): boolean {
@@ -824,9 +939,10 @@ export class RoadblocksRepository {
     return item;
   }
 
-  public addGuestbookEntry(placeId: string, author: string, avatar: AvatarConfig, text: string): GuestbookRecord {
+  public addGuestbookEntry(placeId: string, author: string, avatar: AvatarConfig, text: string, authorId?: string): GuestbookRecord {
     const entry: GuestbookRecord = {
       id: 'gb-' + crypto.randomBytes(5).toString('hex'),
+      ...(authorId ? { authorId } : {}),
       author,
       avatar: { ...avatar },
       text: text.trim().slice(0, 220),
@@ -839,10 +955,24 @@ export class RoadblocksRepository {
     return entry;
   }
 
-  public addItemComment(itemId: string, author: string, avatar: AvatarConfig, text: string): ItemCommentRecord {
+  public deleteGuestbookEntry(placeId: string, commentId: string, user: UserRecord): { ok: true } | { ok: false; status: number; error: string } {
+    const list = this.state.guestbook[placeId];
+    if (!Array.isArray(list)) return { ok: false, status: 404, error: 'Comment not found.' };
+    const idx = list.findIndex((c) => c.id === commentId);
+    if (idx < 0) return { ok: false, status: 404, error: 'Comment not found.' };
+    const entry = list[idx];
+    const isAuthor = entry.authorId ? entry.authorId === user.id : entry.author.toLowerCase() === user.usernameLower;
+    if (!isAuthor) return { ok: false, status: 403, error: 'You can only delete your own comments.' };
+    list.splice(idx, 1);
+    this.scheduleSave();
+    return { ok: true };
+  }
+
+  public addItemComment(itemId: string, author: string, avatar: AvatarConfig, text: string, authorId?: string): ItemCommentRecord {
     const entry: ItemCommentRecord = {
       id: 'ic-' + crypto.randomBytes(5).toString('hex'),
       itemId,
+      ...(authorId ? { authorId } : {}),
       author,
       avatar: { ...avatar },
       text: text.trim().slice(0, 220),
@@ -853,6 +983,19 @@ export class RoadblocksRepository {
     this.state.itemComments[itemId] = list.slice(0, 30);
     this.scheduleSave();
     return entry;
+  }
+
+  public deleteItemComment(itemId: string, commentId: string, user: UserRecord): { ok: true } | { ok: false; status: number; error: string } {
+    const list = this.state.itemComments[itemId];
+    if (!Array.isArray(list)) return { ok: false, status: 404, error: 'Comment not found.' };
+    const idx = list.findIndex((c) => c.id === commentId);
+    if (idx < 0) return { ok: false, status: 404, error: 'Comment not found.' };
+    const entry = list[idx];
+    const isAuthor = entry.authorId ? entry.authorId === user.id : entry.author.toLowerCase() === user.usernameLower;
+    if (!isAuthor) return { ok: false, status: 403, error: 'You can only delete your own comments.' };
+    list.splice(idx, 1);
+    this.scheduleSave();
+    return { ok: true };
   }
 
   public addHighScore(placeId: string, name: string, scoreLabel: string, value: number, lowerIsBetter: boolean): void {

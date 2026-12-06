@@ -141,6 +141,17 @@ export class AvatarViewport {
     this.requestRender();
   }
 
+  public isAutoSpin(): boolean {
+    return this.autoSpin;
+  }
+
+  public resetView(): void {
+    this.yaw = 0.32;
+    this.pitch = 0.14;
+    this.autoSpin = true;
+    this.requestRender();
+  }
+
   private bindEvents(): void {
     this.canvas.style.touchAction = 'none';
     this.canvas.addEventListener('pointerdown', this.onDown);

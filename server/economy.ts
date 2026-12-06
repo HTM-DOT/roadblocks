@@ -963,6 +963,35 @@ export function updatePlaceGamepass(
   return { ok: true, gamepass: pass };
 }
 
+export function deletePlaceGamepass(
+  state: DbStateSnapshot,
+  user: UserRecord,
+  passId: string
+): { ok: true; deletedId: string; placeId: string } | { ok: false; status: number; error: string } {
+  if (user.isOfficial) {
+    return { ok: false, status: 403, error: 'Official accounts cannot manage or purchase gamepasses.' };
+  }
+  const gamepasses = ensureGamepasses(state);
+  const pass = gamepasses[passId];
+  if (!pass) return { ok: false, status: 404, error: 'Gamepass not found.' };
+  const place = state.places[pass.placeId];
+  if (!place) return { ok: false, status: 404, error: 'Place not found.' };
+  if (place.creatorId !== user.id) {
+    return { ok: false, status: 403, error: 'Only the place creator can delete gamepasses.' };
+  }
+  if (pass.sales !== 0) {
+    return { ok: false, status: 409, error: 'Cannot delete a gamepass that already has sales. Set it off-sale instead.' };
+  }
+  const placeId = pass.placeId;
+  delete gamepasses[passId];
+  for (const u of Object.values(state.users)) {
+    if (Array.isArray(u.ownedGamepasses) && u.ownedGamepasses.includes(passId)) {
+      u.ownedGamepasses = u.ownedGamepasses.filter((id) => id !== passId);
+    }
+  }
+  return { ok: true, deletedId: passId, placeId };
+}
+
 export function buyPlaceGamepass(
   state: DbStateSnapshot,
   buyer: UserRecord,

@@ -130,7 +130,10 @@ export async function renderPeopleDirectoryView(
                       ${req.user.statusBlurb ? `<div class="text-[11px] text-[#556375] truncate">${esc(req.user.statusBlurb)}</div>` : ''}
                     </div>
                   </button>
-                  <span class="rb-badge rb-badge-slate shrink-0">Pending</span>
+                  <div class="flex items-center gap-1.5 shrink-0">
+                    <span class="rb-badge rb-badge-slate">Pending</span>
+                    <button data-fr-cancel="${esc(req.requestId)}" data-fr-user="${esc(req.user.username)}" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[11px] text-[#b91c1c]">Cancel</button>
+                  </div>
                 </div>
               `).join('')}
             </div>
@@ -138,9 +141,11 @@ export async function renderPeopleDirectoryView(
         ` : ''}
 
         <section class="rbx-panel p-4">
-          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
-            ${users.map((u) => renderPersonCard(u, selfId, friendIds.has(u.id))).join('')}
-          </div>
+          ${users.length === 0
+            ? `<div class="rbx-subpanel p-6 text-center text-xs text-[#556375]">No players found${query ? ` matching "${esc(query)}"` : ''}.</div>`
+            : `<div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                ${users.map((u) => renderPersonCard(u, selfId, friendIds.has(u.id))).join('')}
+              </div>`}
         </section>
       </div>
     `;
@@ -195,6 +200,26 @@ export async function renderPeopleDirectoryView(
           load();
         } catch (err) {
           cb.onToast((err as Error).message);
+        }
+      });
+    });
+    container.querySelectorAll<HTMLButtonElement>('[data-fr-cancel]').forEach((b) => {
+      b.addEventListener('click', async () => {
+        const reqId = b.dataset.frCancel!;
+        const uname = b.dataset.frUser || 'this player';
+        if (!(await rbConfirm('Cancel Friend Request', `Cancel your pending friend request to ${uname}?`, 'Cancel Request', true))) return;
+        const apiExt = platformApi as unknown as { cancelFriendRequest?: (id: string) => Promise<void> };
+        try {
+          if (typeof apiExt.cancelFriendRequest === 'function') {
+            await apiExt.cancelFriendRequest(reqId);
+          } else {
+            await platformApi.respondFriendRequest(reqId, 'decline');
+          }
+          if (isStale?.() || mySeq !== innerSeq) return;
+          cb.onToast(`Cancelled friend request to ${uname}.`);
+          load();
+        } catch (err) {
+          cb.onToast((err as Error).message || 'Failed to cancel friend request.');
         }
       });
     });
@@ -404,12 +429,13 @@ export async function renderUserProfileView(
                 ${statusHtml}
                 ${!user.isOfficial && !isSelf && !isFriend && platformApi.isOnline()
                   ? (isOutgoing
-                      ? `<button type="button" disabled class="rbx-btn-grey px-3.5 py-1 rounded text-xs opacity-60 cursor-not-allowed">Request Sent</button>`
+                      ? `<button id="up-cancel-fr" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs text-[#b91c1c]">Cancel Request</button>`
                       : `<button id="up-add-fr" type="button" class="rbx-btn-blue px-3.5 py-1 rounded text-xs">+ Add Friend</button>`)
                   : ''}
                 ${isFriend ? `<span class="text-xs font-bold text-rb-success px-2 inline-flex items-center gap-1">Friends ${uiIcon('check', 'w-3.5 h-3.5')}</span><button id="up-unfriend" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs text-[#b91c1c]">Unfriend</button>` : ''}
                 ${!user.isOfficial && !isSelf && platformApi.isOnline() ? `<button id="up-msg-user" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs inline-flex items-center gap-1">${uiIcon('mail')} Message</button>` : ''}
                 ${!user.isOfficial && !isSelf && platformApi.isOnline() ? `<button id="up-trade-user" type="button" class="rbx-btn-play px-3 py-1 rounded text-xs">Trade</button>` : ''}
+                ${!user.isOfficial && !isSelf && platformApi.isOnline() && platformApi.currentUser ? `<button id="up-block-user" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs text-[#b91c1c]">Block</button>` : ''}
               </div>
             </div>
 
@@ -429,7 +455,15 @@ export async function renderUserProfileView(
                        <input id="up-status-in" type="text" maxlength="140" value="${esc(user.statusBlurb)}" placeholder="Status Blurb..." class="w-full rb-input px-2 py-1" />
                        <textarea id="up-bio-in" rows="2" maxlength="300" class="w-full rb-input px-2 py-1">${esc(user.bio)}</textarea>
                        <button type="submit" class="rbx-btn-blue px-3 py-1 rounded text-xs">Save Profile</button>
-                     </form>`
+                     </form>
+                     <details class="pt-2 border-t border-[#d8e0eb]">
+                       <summary class="font-bold text-[#134a8a] cursor-pointer select-none">Change Password</summary>
+                       <form id="up-pass-form" class="mt-2 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                         <input id="up-pass-cur" type="password" required minlength="6" autocomplete="current-password" placeholder="Current password" class="rb-input px-2 py-1 text-xs" />
+                         <input id="up-pass-new" type="password" required minlength="6" autocomplete="new-password" placeholder="New password (6+ chars)" class="rb-input px-2 py-1 text-xs" />
+                         <button type="submit" class="rbx-btn-grey px-3 py-1 rounded text-xs font-bold">Update Password</button>
+                       </form>
+                     </details>`
                   : `<p class="text-[#354354] leading-relaxed">${esc(user.bio)}</p>`
               }
             </div>
@@ -620,6 +654,63 @@ export async function renderUserProfileView(
   container.querySelector('#up-msg-user')?.addEventListener('click', () => {
     if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
     cb.onOpenMessages?.(user!.username);
+  });
+  container.querySelector('#up-cancel-fr')?.addEventListener('click', async () => {
+    if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
+    const outReq = platformApi.friendsData.outgoing.find((o) => o.user.username.toLowerCase() === user!.username.toLowerCase());
+    if (!outReq) return;
+    if (!(await rbConfirm('Cancel Friend Request', `Cancel your pending friend request to ${user!.username}?`, 'Cancel Request', true))) return;
+    const apiExt = platformApi as unknown as { cancelFriendRequest?: (id: string) => Promise<void> };
+    try {
+      if (typeof apiExt.cancelFriendRequest === 'function') await apiExt.cancelFriendRequest(outReq.requestId);
+      else await platformApi.respondFriendRequest(outReq.requestId, 'decline');
+      if (isStale?.()) return;
+      cb.onToast(`Cancelled friend request to ${user!.username}.`);
+      renderUserProfileView(container, username, cb, isStale);
+    } catch (err) {
+      cb.onToast((err as Error).message || 'Failed to cancel friend request.');
+    }
+  });
+  container.querySelector('#up-block-user')?.addEventListener('click', async () => {
+    if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
+    if (!(await rbConfirm('Block User', `Block ${user!.username}? They will no longer be able to message or send requests to you.`, 'Block', true))) return;
+    const apiExt = platformApi as unknown as { blockUser?: (username: string) => Promise<void> };
+    try {
+      if (typeof apiExt.blockUser === 'function') {
+        await apiExt.blockUser(user!.username);
+        if (isStale?.()) return;
+        cb.onToast(`Blocked ${user!.username}.`);
+        renderUserProfileView(container, username, cb, isStale);
+      } else {
+        cb.onToast('Blocking requires the updated online server.');
+      }
+    } catch (err) {
+      cb.onToast((err as Error).message || 'Failed to block user.');
+    }
+  });
+  container.querySelector('#up-pass-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const curEl = container.querySelector('#up-pass-cur') as HTMLInputElement | null;
+    const newEl = container.querySelector('#up-pass-new') as HTMLInputElement | null;
+    const curPass = curEl?.value || '';
+    const newPass = newEl?.value || '';
+    if (newPass.length < 6) {
+      cb.onToast('New password must be at least 6 characters.');
+      return;
+    }
+    const apiExt = platformApi as unknown as { changePassword?: (cur: string, next: string) => Promise<void> };
+    try {
+      if (typeof apiExt.changePassword === 'function') {
+        await apiExt.changePassword(curPass, newPass);
+        if (curEl) curEl.value = '';
+        if (newEl) newEl.value = '';
+        cb.onToast('Password updated successfully.');
+      } else {
+        cb.onToast('Password change requires the updated online server.');
+      }
+    } catch (err) {
+      cb.onToast((err as Error).message || 'Failed to update password.');
+    }
   });
   container.querySelector('#up-trade-user')?.addEventListener('click', () => {
     if (!platformApi.currentUser) { cb.onRequireAuth(); return; }

@@ -14,6 +14,10 @@ import {
   MODE_DOOMSPIRE,
   MODE_DISASTER,
   MODE_SPLEEF,
+  SPAWN_PROTECT_DURATION,
+  EMOTE_NONE,
+  EMOTE_DANCE,
+  EMOTE_WAVE,
   BTN_JUMP,
   BTN_USE,
   BTN_LUNGE,
@@ -163,6 +167,7 @@ test('SFOTH Linked Sword lunge damages & KOs rival player', () => {
   w.pPosX[1] = 0; w.pPosY[1] = 2; w.pPosZ[1] = 2.6;
   w.pToolSlot[0] = 1;
   w.pHp[1] = 40;
+  w.pSpawnProtect[1] = 0; // clear spawn ForceField for combat KO test
 
   w.inButtons[0] = BTN_LUNGE;
   stepWorld(w, 1 / 30);
@@ -2006,4 +2011,65 @@ test('Workstream A (Shared Contract + P1 #13): dynamicBrickList tracking and upd
   w.resetPools();
   assert.equal(w.dynamicBrickCount, 0);
   assert.equal(w.dynamicBrickFlag[d0], 0);
+});
+
+test('Bloco 1 #12 & #21: ForceField spawn protection blocks SFOTH/Doomspire damage, decays after 3s, cancels on attack, and emotes decay/cancel', () => {
+  // 1. SFOTH grants 3s ForceField on spawnPlayerAtMapSpawn; Hub does not
+  const w = new WorldState();
+  w.pConnected[0] = 1;
+  w.pConnected[1] = 1;
+  loadMap(w, MODE_HUB);
+  assert.equal(w.pSpawnProtect[0], 0, 'MODE_HUB must not grant combat ForceField');
+
+  loadMap(w, MODE_SFOTH);
+  assert.equal(w.pSpawnProtect[0], SPAWN_PROTECT_DURATION, 'MODE_SFOTH must grant 3s ForceField on spawn');
+  assert.equal(w.pSpawnProtect[1], SPAWN_PROTECT_DURATION, 'MODE_SFOTH must grant 3s ForceField to slot 1');
+
+  // Position players face-to-face; clear attacker ForceField only
+  w.pPosX[0] = 0; w.pPosY[0] = 2; w.pPosZ[0] = 0; w.pYaw[0] = 0;
+  w.pPosX[1] = 0; w.pPosY[1] = 2; w.pPosZ[1] = 2.6;
+  w.pToolSlot[0] = 1;
+  w.pHp[1] = 100;
+
+  // 2. Sword lunge blocked while defender has ForceField; attacker's ForceField cancels on attack
+  w.inButtons[0] = BTN_LUNGE;
+  stepWorld(w, 1 / 30);
+  assert.equal(w.pSpawnProtect[0], 0, 'Attacking must cancel attacker ForceField immediately');
+  assert.equal(w.pHp[1], 100, 'Sword lunge must deal 0 damage while target ForceField is active');
+
+  // 3. Explosion and slingshot pellet blocked in Doomspire while ForceField is active
+  loadMap(w, MODE_DOOMSPIRE);
+  w.pTeam[0] = 0;
+  w.pTeam[1] = 1;
+  w.spawnPlayerAtMapSpawn(1);
+  assert.equal(w.pSpawnProtect[1], SPAWN_PROTECT_DURATION, 'MODE_DOOMSPIRE must grant ForceField on respawn');
+  w.pPosX[1] = 10; w.pPosY[1] = 2; w.pPosZ[1] = 10;
+  w.pHp[1] = 100;
+  w.pVelX[1] = 0; w.pVelY[1] = 0; w.pVelZ[1] = 0;
+  w.triggerExplosion(10, 2, 10, 8, 0);
+  assert.equal(w.pHp[1], 100, 'Explosion must deal 0 damage while ForceField is active');
+  assert.equal(w.pVelY[1], 0, 'Explosion must not apply knockback while ForceField is active');
+
+  w.spawnProjectile(PROJ_PELLET, 0, 10, 4.2, 8.5, 0, 0, 60, 2.0);
+  stepWorld(w, 1 / 30);
+  assert.equal(w.pHp[1], 100, 'Slingshot pellet must deal 0 damage while ForceField is active');
+
+  // 4. After 3.1s, ForceField expires and damage lands normally
+  for (let i = 0; i < 95; i++) stepWorld(w, 1 / 30);
+  assert.equal(w.pSpawnProtect[1], 0, 'ForceField must expire after 3s');
+  w.triggerExplosion(w.pPosX[1], w.pPosY[1], w.pPosZ[1], 8, 0);
+  assert.ok(w.pHp[1] < 100, 'Damage must apply once ForceField has expired');
+
+  // 5. Emotes decay and cancel on movement
+  w.pEmote[0] = EMOTE_DANCE;
+  w.pEmoteTimer[0] = 0.2;
+  w.inMoveX[0] = 0; w.inMoveZ[0] = 0; w.inButtons[0] = 0;
+  for (let i = 0; i < 10; i++) stepWorld(w, 1 / 30);
+  assert.equal(w.pEmote[0], EMOTE_NONE, 'Emote must expire when timer reaches 0');
+
+  w.pEmote[0] = EMOTE_WAVE;
+  w.pEmoteTimer[0] = 3.0;
+  w.inMoveX[0] = 1;
+  stepWorld(w, 1 / 30);
+  assert.equal(w.pEmote[0], EMOTE_NONE, 'Moving must cancel active emote');
 });

@@ -18,6 +18,7 @@ import {
   isUserBanned,
   type UserRecord,
   type UserPublicSummary,
+  type JointDef,
   type PlaceTeamDef,
   type PublishedPlaceRecord,
   type CustomCatalogItem,
@@ -54,6 +55,7 @@ import {
   listPlaceGamepasses,
   createPlaceGamepass,
   updatePlaceGamepass,
+  deletePlaceGamepass,
   buyPlaceGamepass,
   applySessionRewards,
   applyCurrencyExchange,
@@ -129,6 +131,7 @@ function sanitizeUserForSelf(user: UserRecord, repo: RoadblocksRepository) {
     favorites: user.favorites,
     votes: user.votes,
     stats: user.stats,
+    blockedUsers: Array.isArray(user.blockedUsers) ? [...user.blockedUsers] : [],
   };
 }
 
@@ -420,6 +423,26 @@ export async function startServer(
     res.json({ user: sanitizeUserForSelf(user, repo), dailyStipendAwarded });
   });
 
+  app.post('/api/auth/password', rateLimit('auth', 10, 60_000), (req, res) => {
+    const token = extractToken(req);
+    const user = repo.getUserByToken(token);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const { currentPassword, newPassword, revokeOtherSessions } = req.body || {};
+    if (typeof currentPassword !== 'string' || typeof newPassword !== 'string') {
+      res.status(400).json({ error: 'Current password and new password are required.' });
+      return;
+    }
+    const out = repo.changeUserPassword(
+      user,
+      currentPassword,
+      newPassword,
+      token,
+      revokeOtherSessions === true
+    );
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    res.json({ ok: true, revokedSessions: out.revokedSessions });
+  });
+
   // --- Profile & Session Results ---
   app.patch('/api/me/profile', rateLimit('profile', 30, 60_000), (req, res) => {
     const user = authUser(req);
@@ -632,10 +655,12 @@ export async function startServer(
     const friends: UserPublicSummary[] = [];
     const incoming: Array<{ requestId: string; user: UserPublicSummary }> = [];
     const outgoing: Array<{ requestId: string; user: UserPublicSummary }> = [];
+    const blockedSet = new Set(Array.isArray(user.blockedUsers) ? user.blockedUsers : []);
     for (const f of frs) {
       const otherId = f.fromUserId === user.id ? f.toUserId : f.fromUserId;
       const other = repo.findUserById(otherId);
       if (!other) continue;
+      if (f.status === 'pending' && f.toUserId === user.id && blockedSet.has(otherId)) continue;
       const pub = toPublicSummary(other, repo, hub);
       if (f.status === 'accepted') friends.push(pub);
       else if (f.toUserId === user.id) incoming.push({ requestId: f.id, user: pub });
@@ -651,6 +676,10 @@ export async function startServer(
     if (!target) { res.status(404).json({ error: 'User not found.' }); return; }
     if (target.id === user.id || target.isOfficial) {
       res.status(400).json({ error: target.isOfficial ? 'Official system accounts do not accept friend requests.' : 'Cannot friend yourself.' });
+      return;
+    }
+    if (repo.isBlockedBetween(user, target)) {
+      res.status(403).json({ error: 'Cannot send a friend request to this user.' });
       return;
     }
     const existing = repo.state.friendships.find(
@@ -673,6 +702,13 @@ export async function startServer(
     if (idx < 0) { res.status(404).json({ error: 'Friend request not found.' }); return; }
     const fr = repo.state.friendships[idx];
     if (action === 'accept') {
+      const sender = repo.findUserById(fr.fromUserId);
+      if (repo.isBlockedBetween(user, sender)) {
+        repo.state.friendships.splice(idx, 1);
+        repo.scheduleSave();
+        res.status(403).json({ error: 'Cannot accept friend request from a blocked user.' });
+        return;
+      }
       fr.status = 'accepted';
       const n = repo.addNotification(fr.fromUserId, 'friend_accept', `${user.username} accepted your Friend Request!`, user.username, `#/user/${encodeURIComponent(user.username)}`);
       hub.notifyUser(fr.fromUserId, n);
@@ -681,6 +717,55 @@ export async function startServer(
     }
     repo.scheduleSave();
     res.json({ ok: true });
+  });
+
+  app.delete('/api/friends/requests/:targetUserId', rateLimit('social', 20, 60_000), (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const targetParam = String(req.params.targetUserId || '').trim();
+    if (!targetParam) { res.status(400).json({ error: 'Invalid target user ID.' }); return; }
+    const cancelled = repo.cancelOutgoingFriendRequest(user.id, targetParam);
+    if (!cancelled) { res.status(404).json({ error: 'Outgoing friend request not found.' }); return; }
+    res.json({ ok: true });
+  });
+
+  // --- Blocked Users ---
+  app.get('/api/me/blocked', (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const ids = Array.isArray(user.blockedUsers) ? user.blockedUsers : [];
+    const blockedUsers = ids
+      .map((id) => repo.findUserById(id))
+      .filter((u): u is UserRecord => !!u)
+      .map((u) => toPublicSummary(u, repo, hub));
+    res.json({ blockedUsers, blockedUserIds: [...ids] });
+  });
+
+  app.post('/api/me/blocked', rateLimit('social', 20, 60_000), (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const rawUserId = typeof req.body?.userId === 'string' ? req.body.userId.trim() : '';
+    const rawUsername = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    const target = (rawUserId ? (repo.findUserById(rawUserId) ?? repo.findUserByUsername(rawUserId)) : undefined) ?? repo.findUserByUsername(rawUsername);
+    if (!target) { res.status(404).json({ error: 'User not found.' }); return; }
+    if (target.id === user.id || target.isOfficial) {
+      res.status(400).json({ error: target.isOfficial ? 'Cannot block official system accounts.' : 'Cannot block yourself.' });
+      return;
+    }
+    const out = repo.blockUser(user, target.id);
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    res.json({ ok: true, blockedUserIds: out.blockedUsers, user: sanitizeUserForSelf(user, repo) });
+  });
+
+  app.delete('/api/me/blocked/:target', rateLimit('social', 20, 60_000), (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const rawTarget = String(req.params.target || '').trim();
+    if (!rawTarget) { res.status(400).json({ error: 'Invalid user.' }); return; }
+    const resolved = repo.findUserById(rawTarget) ?? repo.findUserByUsername(rawTarget);
+    const targetId = resolved ? resolved.id : rawTarget;
+    const blockedUserIds = repo.unblockUser(user, targetId);
+    res.json({ ok: true, blockedUserIds, user: sanitizeUserForSelf(user, repo) });
   });
 
   // --- Feed & Notifications ---
@@ -694,6 +779,14 @@ export async function startServer(
     user.statusBlurb = text.slice(0, 140);
     const post = repo.addFeedPost(user, text);
     res.status(201).json({ post });
+  });
+
+  app.delete('/api/feed/:postId', rateLimit('social', 30, 60_000), (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const out = repo.deleteFeedPost(req.params.postId, user);
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    res.json({ ok: true });
   });
 
   app.get('/api/notifications', (req, res) => {
@@ -901,7 +994,8 @@ export async function startServer(
       joints: (() => {
         if (!Array.isArray(body.joints)) return [];
         const maxB = packed.rows.length;
-        const validTypes = new Set(['weld', 'hinge', 'spring', 'rope']);
+        const validTypes = new Set(['weld', 'hinge', 'spring', 'rope', 'motor']);
+        const validDriveRoles = new Set(['none', 'drive', 'steer', 'drive_steer']);
         const vec3 = (v: unknown): [number, number, number] | undefined =>
           Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === 'number' && Number.isFinite(n))
             ? [Math.max(-500, Math.min(500, v[0])), Math.max(-500, Math.min(500, v[1])), Math.max(-500, Math.min(500, v[2]))]
@@ -909,8 +1003,9 @@ export async function startServer(
         return body.joints
           .slice(0, 256)
           .filter((j: any) => j && validTypes.has(j.type) && Number.isInteger(j.brickA) && Number.isInteger(j.brickB) && j.brickA >= 0 && j.brickA < maxB && j.brickB >= 0 && j.brickB < maxB)
-          .map((j: any) => ({
-            type: j.type as 'weld' | 'hinge' | 'spring' | 'rope',
+          .map((j: any): JointDef => ({
+            ...(typeof j.id === 'string' && j.id.trim() ? { id: j.id.trim().slice(0, 32) } : {}),
+            type: j.type as JointDef['type'],
             brickA: j.brickA as number,
             brickB: j.brickB as number,
             ...(vec3(j.anchorA) ? { anchorA: vec3(j.anchorA) } : {}),
@@ -918,6 +1013,10 @@ export async function startServer(
             ...(vec3(j.axis) ? { axis: vec3(j.axis) } : {}),
             ...(typeof j.breakForce === 'number' && Number.isFinite(j.breakForce) ? { breakForce: Math.max(0, Math.min(100000, j.breakForce)) } : {}),
             ...(typeof j.motorSpeed === 'number' && Number.isFinite(j.motorSpeed) ? { motorSpeed: Math.max(-50, Math.min(50, j.motorSpeed)) } : {}),
+            ...(typeof j.motorMaxTorque === 'number' && Number.isFinite(j.motorMaxTorque) ? { motorMaxTorque: Math.max(0, Math.min(100000, j.motorMaxTorque)) } : {}),
+            ...(typeof j.driveRole === 'string' && validDriveRoles.has(j.driveRole) ? { driveRole: j.driveRole as JointDef['driveRole'] } : {}),
+            ...(typeof j.invertDrive === 'boolean' ? { invertDrive: j.invertDrive } : {}),
+            ...(typeof j.maxSteerAngle === 'number' && Number.isFinite(j.maxSteerAngle) ? { maxSteerAngle: Math.max(0, Math.min(Math.PI, j.maxSteerAngle)) } : {}),
             ...(typeof j.stiffness === 'number' && Number.isFinite(j.stiffness) ? { stiffness: Math.max(0, Math.min(5000, j.stiffness)) } : {}),
             ...(typeof j.damping === 'number' && Number.isFinite(j.damping) ? { damping: Math.max(0, Math.min(500, j.damping)) } : {}),
             ...(typeof j.restLength === 'number' && Number.isFinite(j.restLength) ? { restLength: Math.max(0.1, Math.min(200, j.restLength)) } : {}),
@@ -1070,6 +1169,44 @@ export async function startServer(
     }
   });
 
+  app.put('/api/places/:id/datastore/global', rateLimit('dswrite', 30, 60_000), async (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in to edit DataStore.' }); return; }
+    const place = repo.state.places[req.params.id];
+    if (!place) { res.status(404).json({ error: 'Place not found.' }); return; }
+    if (place.creatorId !== user.id) { res.status(403).json({ error: 'Only the creator can edit this Place DataStore.' }); return; }
+    const key = sanitizeDataStoreKey(req.body?.key);
+    const val = sanitizeDataStoreValue(req.body?.value);
+    if (!key) { res.status(400).json({ error: 'Invalid key.' }); return; }
+    if (val === null) { res.status(400).json({ error: 'Value must be a string, finite number, or boolean.' }); return; }
+    try {
+      await datastore.saveGlobalKey(place.id, key, val);
+      hub.invalidatePlaceDataStore(place.id, { globalKey: key, globalVal: val });
+      res.json({ ok: true, key, value: val });
+    } catch (err) {
+      console.error(`[datastore] update global key failed (${place.id}):`, err);
+      res.status(500).json({ error: 'Could not update global DataStore key.' });
+    }
+  });
+
+  app.delete('/api/places/:id/datastore/global/:key', rateLimit('dswrite', 30, 60_000), async (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in to edit DataStore.' }); return; }
+    const place = repo.state.places[req.params.id];
+    if (!place) { res.status(404).json({ error: 'Place not found.' }); return; }
+    if (place.creatorId !== user.id) { res.status(403).json({ error: 'Only the creator can edit this Place DataStore.' }); return; }
+    const key = sanitizeDataStoreKey(req.params.key);
+    if (!key) { res.status(400).json({ error: 'Invalid key.' }); return; }
+    try {
+      await datastore.saveGlobalKey(place.id, key, null);
+      hub.invalidatePlaceDataStore(place.id, { globalKey: key, globalVal: null });
+      res.json({ ok: true });
+    } catch (err) {
+      console.error(`[datastore] delete global key failed (${place.id}):`, err);
+      res.status(500).json({ error: 'Could not delete global DataStore key.' });
+    }
+  });
+
   app.post('/api/places/:id/visit', rateLimit('visit', 20, 60_000), async (req, res) => {
     const pid = req.params.id;
     const auth = authUser(req);
@@ -1190,8 +1327,16 @@ export async function startServer(
     }
     const text = String(req.body?.text || '').trim();
     if (!text) { res.status(400).json({ error: 'Comment cannot be empty.' }); return; }
-    const entry = repo.addGuestbookEntry(pid, user.username, user.avatar, text);
+    const entry = repo.addGuestbookEntry(pid, user.username, user.avatar, text, user.id);
     res.status(201).json({ comment: entry });
+  });
+
+  app.delete('/api/places/:id/guestbook/:commentId', rateLimit('social', 30, 60_000), (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const out = repo.deleteGuestbookEntry(req.params.id, req.params.commentId, user);
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    res.json({ ok: true });
   });
 
   // --- Place Gamepasses ---
@@ -1226,6 +1371,18 @@ export async function startServer(
     });
     if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
     res.json({ gamepass: out.gamepass });
+  });
+
+  app.delete('/api/gamepasses/:passId', rateLimit('gamepass', 20, 60_000), async (req, res) => {
+    const auth = authUser(req);
+    if (!auth) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const out = await repo.withEconomyLock(() => {
+      const user = repo.findUserById(auth.id);
+      if (!user) return { ok: false as const, status: 401, error: 'Sign in required.' };
+      return deletePlaceGamepass(repo.state, user, req.params.passId);
+    });
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    res.json({ ok: true, deletedId: out.deletedId });
   });
 
   app.post('/api/gamepasses/:passId/buy', rateLimit('economy', 30, 60_000), async (req, res) => {
@@ -1569,8 +1726,16 @@ export async function startServer(
     if (!isValidCatalogItemId(itemId)) { res.status(404).json({ error: 'Catalog item not found.' }); return; }
     const text = String(req.body?.text || '').trim();
     if (!text) { res.status(400).json({ error: 'Comment cannot be empty.' }); return; }
-    const comment = repo.addItemComment(itemId, user.username, user.avatar, text);
+    const comment = repo.addItemComment(itemId, user.username, user.avatar, text, user.id);
     res.status(201).json({ comment });
+  });
+
+  app.delete('/api/catalog/:id/comments/:commentId', rateLimit('social', 30, 60_000), (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const out = repo.deleteItemComment(req.params.id, req.params.commentId, user);
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    res.json({ ok: true });
   });
 
   // --- Live Servers ---
@@ -1731,6 +1896,10 @@ export async function startServer(
       res.status(400).json({ error: target.isOfficial ? 'Cannot message official system accounts.' : 'Cannot message yourself.' });
       return;
     }
+    if (repo.isBlockedBetween(user, target)) {
+      res.status(403).json({ error: 'Cannot send a message to this user.' });
+      return;
+    }
     const msg = repo.addMessage(user, target, subject, body);
     const n = repo.addNotification(
       target.id,
@@ -1753,6 +1922,14 @@ export async function startServer(
     const changed = !existing.read;
     repo.markMessageRead(user.id, req.params.id);
     res.json({ ok: true, changed });
+  });
+
+  app.delete('/api/messages/:id', rateLimit('social', 30, 60_000), (req, res) => {
+    const user = authUser(req);
+    if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const out = repo.deleteMessage(user.id, req.params.id);
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    res.json({ ok: true });
   });
 
   // --- Global Leaderboards (100% real data, zero fake/seeded scores) ---

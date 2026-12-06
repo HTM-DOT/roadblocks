@@ -529,6 +529,16 @@ export class OfflineSandboxStore {
     this.save();
   }
 
+  public deleteGuestbookComment(placeId: string, commentId: string): boolean {
+    const list = this.profile.guestbook[placeId];
+    if (!Array.isArray(list)) return false;
+    const next = list.filter((c) => c.id !== commentId);
+    if (next.length === list.length) return false;
+    this.profile.guestbook[placeId] = next;
+    this.save();
+    return true;
+  }
+
   public updateSettings(patch: Partial<OfflineProfile['settings']>): void {
     this.profile.settings = { ...this.profile.settings, ...patch };
     this.save();

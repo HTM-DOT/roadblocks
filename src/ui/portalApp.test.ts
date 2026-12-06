@@ -207,3 +207,109 @@ test('Wave 2 UI-1 #4: Zero native browser dialogs (confirm/alert/prompt) or OS e
   assert.doesNotMatch(portal, /\bwindow\.(confirm|alert|prompt)\b/);
   assert.doesNotMatch(portal, /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u);
 });
+
+test('Bloco 3 #1 Studio: publish skybox & copyLocked, Split mode shortcuts, autosave/beforeunload, explorer search & 1-8 legend', () => {
+  const studioViews = readSrc('studioViews.ts');
+  const studio = readSrc('../studio/studio.ts');
+  assert.match(studioViews, /id="st-uncopylocked"/);
+  assert.match(studioViews, /Allow Copying \(Uncopylocked\)/);
+  assert.match(studioViews, /skybox: draft\.skybox/);
+  assert.match(studioViews, /copyLocked: draft\.copyLocked/);
+  assert.match(studioViews, /studio\.setViewportActive\(viewMode === '3d' \|\| viewMode === 'split'\)/);
+  assert.match(studio, /el\.isContentEditable/);
+  assert.match(studioViews, /roadblocks_studio_autosave_/);
+  assert.match(studioViews, /id="st-autosave-banner"/);
+  assert.match(studioViews, /window\.addEventListener\('beforeunload', onBeforeUnload\)/);
+  assert.match(studioViews, /id="st-explorer-search"/);
+  assert.match(studioViews, /id="st-explorer-show-all"/);
+  assert.match(studioViews, /<kbd>1<\/kbd>–<kbd>8<\/kbd>/);
+  assert.match(studioViews, /Rotate 3D/);
+});
+
+test('Bloco 3 #2 HUD & Settings: cooldown overlay, touch aim/zoom, FOV/InvertY/Shadows/mixer, spectator nav, chat toggle, players actions', () => {
+  const gc = readSrc('gameClient.ts');
+  assert.match(gc, /world\.pCooldown\[localSlot\]/);
+  assert.match(gc, /data-cd-overlay=/);
+  assert.match(gc, /this\.touchAimBtn\.disabled = !isRangedTool/);
+  assert.match(gc, /id="gc-touch-zoom-in"/);
+  assert.match(gc, /id="gc-touch-zoom-out"/);
+  assert.match(gc, /this\.pinchDist/);
+  assert.match(gc, /id="set-fov"/);
+  assert.match(gc, /id="set-inverty"/);
+  assert.match(gc, /id="set-shadows"/);
+  assert.match(gc, /data-bus-vol=/);
+  assert.match(gc, /setBusVolume/);
+  assert.match(gc, /id="gc-spec-prev"/);
+  assert.match(gc, /id="gc-spec-next"/);
+  assert.match(gc, /id="gc-chat-toggle"/);
+  assert.match(gc, /data-pl-mute=/);
+  assert.match(gc, /data-pl-profile=/);
+  assert.match(gc, /data-pl-kick=/);
+});
+
+test('Bloco 3 #3 Portal, Catalog, Social, Servers & Unslop polish', () => {
+  const portal = readSrc('portalApp.ts');
+  const cat = readSrc('catalogViews.ts');
+  const social = readSrc('socialViews.ts');
+  const plat = readSrc('platformViews.ts');
+  const trade = readSrc('tradeViews.ts');
+  const css = readSrc('../index.css');
+  const sounds = readSrc('uiSounds.ts');
+
+  // Gamepasses Disabled contrast + delete 0-sales + uiPurchase
+  assert.match(css, /\.rb-badge\s*\{[^}]*background:\s*var\(--color-rb-text-2\)/);
+  assert.match(portal, /rb-badge rb-badge-slate">Disabled</);
+  assert.match(portal, /data-gp-del=/);
+  assert.match(portal, /uiSound\('uiPurchase'\)/);
+
+  // Catalog & Resale rbConfirm + 20:1 + RAP sort + AvatarViewport Reset/Spin/Pose + no sparkle
+  assert.match(cat, /rbConfirm\('Confirm Purchase'/);
+  assert.match(cat, /rbConfirm\('Confirm Resale Purchase'/);
+  assert.match(cat, /item\.bestResaleBux \* 20/);
+  assert.match(cat, /item\.price \* 20/);
+  assert.match(cat, /value="rap-desc"/);
+  assert.match(cat, /id="cid-vp-spin"/);
+  assert.match(cat, /id="cid-vp-reset"/);
+  assert.match(cat, /data-cid-pose=/);
+  assert.doesNotMatch(cat, /uiIcon\('sparkle'/);
+
+  // P2P QR fix (no .slice(0, 120))
+  assert.doesNotMatch(portal, /offer\.slice\(0,\s*120\)/);
+
+  // Block 2 controls: cancel friend request, delete PM, delete comments, block user, change password, portal sound mute
+  assert.match(social, /data-fr-cancel=/);
+  assert.match(social, /id="up-block-user"/);
+  assert.match(social, /id="up-pass-form"/);
+  assert.match(social, /No players found/);
+  assert.match(plat, /data-del-msg=/);
+  assert.match(portal, /data-del-gb-comment=/);
+  assert.match(cat, /data-del-item-comment=/);
+  assert.match(sounds, /export function isPortalSoundMuted/);
+  assert.match(portal, /id="nav-sound-toggle"/);
+
+  // Server browser: no fake 24ms, Full disabled, Refresh/HideFull/Host/RoomCode
+  assert.doesNotMatch(portal, /pingMs:\s*24/);
+  assert.match(portal, /'Live'/);
+  assert.match(portal, /id="gs-refresh"/);
+  assert.match(portal, /id="gs-hide-full"/);
+  assert.match(portal, /id="gs-host"/);
+  assert.match(portal, /id="gs-room-code-form"/);
+
+  // Safe outfit rename (save before delete), explicit showToast kind, Offline guestbook, mobile LAN button, Counter prefill, Unslop
+  assert.match(portal, /const savedNew = await platformApi\.saveCurrentOutfit\(nextName\)/);
+  assert.match(portal, /private showToast\(msg: string, kind\?: 'success' \| 'error' \| 'info'\)/);
+  assert.match(portal, /Guestbook comments are only available for published Online places\./);
+  assert.match(portal, /class="js-open-conn rbx-nav-tab">Server \/ LAN Settings</);
+  assert.match(trade, /data-tr-counter-id=/);
+  assert.doesNotMatch(portal, /bg-\[#fffbeb\]/);
+  assert.doesNotMatch(portal, /Official Places \(6\)/);
+  assert.match(portal, /Official Places \(\$\{PLACES\.length\}\)/);
+  assert.match(portal, /this\.avatarPose === p \? 'rbx-btn-blue' : 'rbx-btn-grey'/);
+
+  // Zero native dialogs or OS emojis across all modified UI files
+  for (const rel of ['portalApp.ts', 'catalogViews.ts', 'socialViews.ts', 'platformViews.ts', 'tradeViews.ts', 'gameClient.ts', 'studioViews.ts']) {
+    const src = readSrc(rel);
+    assert.doesNotMatch(src, /\bwindow\.(confirm|alert|prompt)\b/, `${rel} must not use window dialogs`);
+    assert.doesNotMatch(src, /[\u{1F300}-\u{1FAFF}\u{2600}-\u{26FF}\u{2728}]/u, `${rel} must not use OS emojis`);
+  }
+});

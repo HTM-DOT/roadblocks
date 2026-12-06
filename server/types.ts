@@ -394,6 +394,7 @@ export interface UserRecord {
   favorites: string[];
   votes: Record<string, 'up' | 'down'>;
   stats: UserStats;
+  blockedUsers?: string[];
   /** Set by the admin portal. until=null means permanent. */
   ban?: { reason: string; until: number | null; at: number };
 }
@@ -518,6 +519,7 @@ export interface HighScoreRecord {
 
 export interface GuestbookRecord {
   id: string;
+  authorId?: string;
   author: string;
   avatar: AvatarConfig;
   text: string;
@@ -527,6 +529,7 @@ export interface GuestbookRecord {
 export interface ItemCommentRecord {
   id: string;
   itemId: string;
+  authorId?: string;
   author: string;
   avatar: AvatarConfig;
   text: string;

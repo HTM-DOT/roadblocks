@@ -56,9 +56,11 @@ export interface SharedRoom {
   hostClientId: string;
   creatorUserId?: string | null;
   creatorClientId?: string;
+  creatorUsername?: string;
   authoritativeIsolateId?: string;
   maxPlayers: number;
   isPrivate: boolean;
+  inviteCode?: string;
   members: Record<string, SharedMember>;
   createdAt: number;
 }
@@ -1249,6 +1251,7 @@ export class WsRoomHub {
       const serverName = String(msg.serverName || `${client.username}'s ${placeTitle}`).slice(0, 48);
       const maxPlayers = Math.min(MAX_PLAYERS, Math.max(2, Number(msg.maxPlayers) || MAX_PLAYERS));
       const isPrivate = Boolean(msg.isPrivate);
+      const inviteCode = isPrivate ? crypto.randomBytes(6).toString('hex') : undefined;
       const serverId = 'wsrv-' + crypto.randomBytes(6).toString('hex');
       const sessionToken = this.signRoomToken(serverId, 0, client.userId);
 
@@ -1263,9 +1266,11 @@ export class WsRoomHub {
         hostClientId: 'server',
         creatorUserId: client.userId,
         creatorClientId: client.id,
+        creatorUsername: client.username,
         authoritativeIsolateId: this.isolateId,
         maxPlayers,
         isPrivate,
+        ...(inviteCode ? { inviteCode } : {}),
         members: { [client.id]: this.toSharedMember(client) },
         createdAt: Date.now(),
       };
@@ -1300,6 +1305,7 @@ export class WsRoomHub {
         slot: 0,
         serverName,
         sessionToken,
+        ...(inviteCode ? { inviteCode } : {}),
       });
       this.addLocalPlayer(gameRoom, client, 0);
       this.broadcastRooms();
@@ -1311,6 +1317,7 @@ export class WsRoomHub {
       await this.leaveRoom(client);
       if (!this.isClientConnected(client)) return;
       const serverId = String(msg.serverId || '');
+      const suppliedInviteCode = typeof msg.inviteCode === 'string' ? msg.inviteCode.trim() : '';
       const joinRes = await this.mutateRoomAtomically<
         | { ok: true; room: SharedRoom; freeSlot: number; member: SharedMember; sessionToken: string }
         | { ok: false; error: string }
@@ -1324,7 +1331,28 @@ export class WsRoomHub {
           const isExistingMember =
             Boolean(room.members[client.id]) ||
             (client.userId !== null && Object.values(room.members).some((m) => m.userId !== null && m.userId === client.userId));
-          if (!isCreator && !isExistingMember) {
+          let isAcceptedFriend = false;
+          if (client.userId && room.creatorUserId) {
+            const creatorRec = this.repo.findUserById(room.creatorUserId);
+            const clientRec = this.repo.findUserById(client.userId);
+            if (!this.repo.isBlockedBetween(creatorRec, clientRec)) {
+              isAcceptedFriend = this.repo.state.friendships.some(
+                (f) =>
+                  f.status === 'accepted' &&
+                  ((f.fromUserId === room.creatorUserId && f.toUserId === client.userId) ||
+                    (f.fromUserId === client.userId && f.toUserId === room.creatorUserId))
+              );
+            }
+          }
+          let hasValidInviteCode = false;
+          if (room.inviteCode && suppliedInviteCode) {
+            const a = Buffer.from(suppliedInviteCode, 'utf8');
+            const b = Buffer.from(room.inviteCode, 'utf8');
+            if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
+              hasValidInviteCode = true;
+            }
+          }
+          if (!isCreator && !isExistingMember && !isAcceptedFriend && !hasValidInviteCode) {
             return { action: 'noop', result: { ok: false, error: 'This server is private.' } };
           }
         }
@@ -1380,6 +1408,7 @@ export class WsRoomHub {
         slot: freeSlot,
         serverName: room.serverName,
         sessionToken,
+        ...(room.isPrivate && room.inviteCode ? { inviteCode: room.inviteCode } : {}),
       });
 
       const localGameRoom = this.gameRooms.get(room.serverId);
@@ -1481,6 +1510,7 @@ export class WsRoomHub {
         slot,
         serverName: room.serverName,
         sessionToken: tok,
+        ...(room.isPrivate && room.inviteCode ? { inviteCode: room.inviteCode } : {}),
       });
 
       const localGameRoom = this.gameRooms.get(room.serverId);
@@ -1778,12 +1808,17 @@ export class WsRoomHub {
     for (const r of this.rooms.values()) {
       if (r.isPrivate) continue;
       if (Object.keys(r.members).length === 0) continue;
-      const host = r.members[r.hostClientId];
+      const host =
+        (r.hostClientId && r.hostClientId !== 'server' ? r.members[r.hostClientId] : undefined) ??
+        (r.creatorClientId ? r.members[r.creatorClientId] : undefined) ??
+        (r.creatorUserId ? Object.values(r.members).find((m) => m.userId === r.creatorUserId) : undefined);
+      const creatorFromRepo = !host && r.creatorUserId ? this.repo.findUserById(r.creatorUserId)?.username : undefined;
+      const hostName = host?.username || r.creatorUsername || creatorFromRepo || Object.values(r.members)[0]?.username || 'Host';
       list.push({
         serverId: r.serverId,
         placeId: r.placeId,
         serverName: r.serverName,
-        hostName: host?.username || 'Host',
+        hostName,
         maxPlayers: r.maxPlayers,
         isPrivate: r.isPrivate,
         players: Object.values(r.members).map((m) => ({

@@ -547,6 +547,15 @@ export function mountBloxStudioView(
   let customToolsList: CustomToolDef[] = existingPlace?.customTools ? existingPlace.customTools.map((t) => ({ ...t })) : [];
   let customGuiList: GuiElement[] = existingPlace?.customGui ? existingPlace.customGui.map((e) => ({ ...e })) : [];
   let persistentWorld = existingPlace?.persistentWorld ?? false;
+  let copyLocked = existingPlace?.copyLocked ?? true;
+  let explorerQuery = '';
+  let explorerShowAll = false;
+  let isDirty = false;
+  let studioReady = false;
+  let markDirtyRef: (() => void) | null = null;
+  let lastMutationSig = '';
+  let autosaveTimer: number | null = null;
+  const autosaveKey = `roadblocks_studio_autosave_${existingPlace?.id || 'new'}`;
   const initialSkybox: SkyboxPresetName = (existingPlace?.skybox && existingPlace.skybox in SKYBOX_PRESETS) ? (existingPlace.skybox as SkyboxPresetName) : 'classic';
 
   container.innerHTML = `
@@ -632,6 +641,15 @@ export function mountBloxStudioView(
         </div>
       </div>
 
+      <!-- Autosave Recovery Banner -->
+      <div id="st-autosave-banner" class="hidden rbx-subpanel border-[#f59e0b] bg-[#fffbeb] px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs shrink-0">
+        <span id="st-autosave-msg" class="font-bold text-[#92400e]">Unsaved local draft found.</span>
+        <div class="flex items-center gap-1.5">
+          <button id="st-autosave-restore" type="button" class="rbx-btn-blue px-2.5 py-0.5 rounded text-[11px] font-bold">Restore Draft</button>
+          <button id="st-autosave-discard" type="button" class="rbx-btn-grey px-2.5 py-0.5 rounded text-[11px] font-bold">Discard</button>
+        </div>
+      </div>
+
       <!-- Main Studio Body -->
       <div id="st-main-grid" class="grid grid-cols-1 lg:grid-cols-12 gap-2 lg:flex-1 lg:min-h-0 lg:grid-rows-[minmax(0,1fr)]">
         <!-- Left 2 Cols: Part Palette & BrickColor -->
@@ -677,7 +695,7 @@ export function mountBloxStudioView(
             <div id="st-keys" class="aero-keys hidden absolute top-2 right-2 p-3 text-[11px] text-white z-10 w-[250px]">
               <div class="font-extrabold mb-1.5 text-[#9fd4ff]">Shortcuts</div>
               <div class="grid grid-cols-[auto_1fr] gap-x-2 gap-y-1 items-center">
-                <span><kbd>1</kbd>–<kbd>7</kbd></span><span>Select · Move · Scale · Place · Paint · Fill · Delete</span>
+                <span><kbd>1</kbd>–<kbd>8</kbd></span><span>Select · Move · Scale · Rotate 3D · Place · Paint · Fill · Delete</span>
                 <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></span><span>Fly · <kbd>Q</kbd>/<kbd>E</kbd> down / up</span>
                 <span>Right-drag</span><span>Look around</span>
                 <span>Wheel</span><span>Zoom · Shift+Wheel fly speed</span>
@@ -752,6 +770,8 @@ export function mountBloxStudioView(
               <span class="font-extrabold text-[#134a8a]">Scene Explorer</span>
               <span class="text-rb-sm text-[#556375]">Workspace tree</span>
             </div>
+            <input id="st-explorer-search" type="search" placeholder="Filter parts, tags, #id..."
+              class="w-full rb-input-sm px-2 py-1 text-[11px]" />
             <div id="st-tags-list" class="space-y-1.5 text-[11px] max-h-56 overflow-y-auto pr-0.5"></div>
           </div>
 
@@ -839,6 +859,10 @@ export function mountBloxStudioView(
                 <input id="st-persistent-world" type="checkbox" ${persistentWorld ? 'checked' : ''} />
                 <span title="Shared world state saved on the server and kept between sessions">Persistent World (Online)</span>
               </label>
+              <label class="flex items-center gap-1.5 text-xs font-bold text-[#354354] cursor-pointer">
+                <input id="st-uncopylocked" type="checkbox" ${!copyLocked ? 'checked' : ''} />
+                <span title="Let other creators open and fork a copy of this Place in Studio">Allow Copying (Uncopylocked)</span>
+              </label>
               ${existingPlace?.persistentWorld === true && !isOffline ? `<button id="st-reset-world" type="button" class="rbx-btn-red w-full py-1 rounded text-[11px]">Reset World</button>` : ''}
             </div>
             <div id="st-thumb-preview" class="${thumbDataUrl ? '' : 'hidden'}">
@@ -889,30 +913,42 @@ export function mountBloxStudioView(
   };
 
   const updateTagExplorer = () => {
-    const tags = studio.getTagCounts();
+    const q = explorerQuery.trim().toLowerCase();
+    const qNum = q.startsWith('#') ? q.slice(1) : q;
+    const tags = studio.getTagCounts().filter((t) => !q || t.tag.toLowerCase().includes(q));
     const untagged: number[] = [];
     const specials: Array<{ idx: number; label: string }> = [];
     for (let i = 0; i < studio.bricks.length; i++) {
       const br = studio.bricks[i];
-      if (!br.tag) untagged.push(i);
-      if (br.flags & BF_SEAT) specials.push({ idx: i, label: `VehicleSeat #${i + 1}` });
-      else if (br.mat === MAT_SPAWN) specials.push({ idx: i, label: `Spawn #${i + 1}` });
+      const partLabel = `part #${i + 1}`;
+      const matchPart = !q || partLabel.includes(q) || String(i + 1) === qNum || (br.tag || '').toLowerCase().includes(q);
+      if (!br.tag && matchPart) untagged.push(i);
+      if (br.flags & BF_SEAT) {
+        const lbl = `VehicleSeat #${i + 1}`;
+        if (!q || lbl.toLowerCase().includes(q) || String(i + 1) === qNum) specials.push({ idx: i, label: lbl });
+      } else if (br.mat === MAT_SPAWN) {
+        const lbl = `Spawn #${i + 1}`;
+        if (!q || lbl.toLowerCase().includes(q) || String(i + 1) === qNum) specials.push({ idx: i, label: lbl });
+      }
     }
-    const maxListed = 40;
+    const maxListed = q || explorerShowAll ? untagged.length : 40;
+    const shownUntagged = untagged.slice(0, maxListed);
     tagsListEl.innerHTML = `
       <details open class="border border-[#d0d7e0] rounded bg-white/70 px-1.5 py-1">
         <summary class="font-bold text-[#143d70] cursor-pointer select-none">Models &amp; Tags (${tags.length})</summary>
         <div class="flex flex-wrap gap-1 pt-1">
           ${tags.length === 0
-            ? `<span class="text-[#556375]">No tagged models yet.</span>`
+            ? `<span class="text-[#556375]">${q ? 'No matching tags.' : 'No tagged models yet.'}</span>`
             : tags.map((t) => `<button data-seltag="${esc(t.tag)}" type="button" class="px-1.5 py-0.5 rounded bg-[#eef3fa] hover:bg-[#d8e6f8] border border-[#b4c4d8] text-[#143d70] font-bold cursor-pointer">${esc(t.tag)} <span class="text-[#556375] font-normal">(${t.count})</span></button>`).join('')}
         </div>
       </details>
-      <details class="border border-[#d0d7e0] rounded bg-white/70 px-1.5 py-1">
+      <details ${q ? 'open' : ''} class="border border-[#d0d7e0] rounded bg-white/70 px-1.5 py-1">
         <summary class="font-bold text-[#354354] cursor-pointer select-none">Untagged Parts (${untagged.length})</summary>
         <div class="flex flex-wrap gap-1 pt-1">
-          ${untagged.slice(0, maxListed).map((idx) => `<button data-selidx="${idx}" type="button" class="px-1.5 py-0.5 rounded ${studio.selectedIndices.has(idx) ? 'bg-[#134a8a] text-white' : 'bg-[#f3f5f8] hover:bg-[#e2e8f0] text-[#243040]'} border border-[#c5ced9] cursor-pointer tabular-nums">Part #${idx + 1}</button>`).join('')}
-          ${untagged.length > maxListed ? `<span class="text-[#556375]">+${untagged.length - maxListed} more</span>` : ''}
+          ${shownUntagged.length === 0
+            ? `<span class="text-[#556375]">${q ? 'No matching parts.' : 'No untagged parts.'}</span>`
+            : shownUntagged.map((idx) => `<button data-selidx="${idx}" type="button" class="px-1.5 py-0.5 rounded ${studio.selectedIndices.has(idx) ? 'bg-[#134a8a] text-white' : 'bg-[#f3f5f8] hover:bg-[#e2e8f0] text-[#243040]'} border border-[#c5ced9] cursor-pointer tabular-nums">Part #${idx + 1}</button>`).join('')}
+          ${untagged.length > maxListed ? `<button id="st-explorer-show-all" type="button" class="px-1.5 py-0.5 rounded bg-[#eef3fa] hover:bg-[#d8e6f8] border border-[#b4c4d8] text-[#143d70] font-bold cursor-pointer">Show all (+${untagged.length - maxListed})</button>` : ''}
         </div>
       </details>
       ${specials.length > 0 ? `
@@ -942,6 +978,10 @@ export function mountBloxStudioView(
         studio.focusSelected();
       });
     });
+    tagsListEl.querySelector('#st-explorer-show-all')?.addEventListener('click', () => {
+      explorerShowAll = true;
+      updateTagExplorer();
+    });
     tagsListEl.querySelectorAll<HTMLButtonElement>('[data-selidx]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
         const idx = Number(btn.dataset.selidx);
@@ -969,7 +1009,26 @@ export function mountBloxStudioView(
     });
   };
 
+  const computeMutationSig = () => {
+    const n = studio.bricks.length;
+    const first = n > 0 ? studio.bricks[0] : null;
+    const last = n > 0 ? studio.bricks[n - 1] : null;
+    const selIdx = studio.selectedIndices.size === 1 ? Array.from(studio.selectedIndices)[0] : -1;
+    const sel = selIdx >= 0 ? studio.bricks[selIdx] : null;
+    const bSig = (b: typeof first) => b ? `${b.x},${b.y},${b.z},${b.sx},${b.sy},${b.sz},${b.colorIdx},${b.mat},${b.flags},${b.rotY},${b.tag || ''}` : '';
+    return `${n}|${studio.joints.length}|${studio.scripts.length}|${studio.teams.length}|${studio.skybox}|${studio.killPlaneY}|${bSig(first)}|${bSig(last)}|${sel ? `${selIdx}:${bSig(sel)}` : ''}`;
+  };
+
   const updateInspector = () => {
+    if (studioReady) {
+      const nextSig = computeMutationSig();
+      // Ignore pure selection changes (only differing in which brick is selected, not world state)
+      const worldPart = (s: string) => s.slice(0, s.lastIndexOf('|'));
+      if (lastMutationSig && (worldPart(nextSig) !== worldPart(lastMutationSig) || (nextSig.split('|').pop()?.split(':')[0] === lastMutationSig.split('|').pop()?.split(':')[0] && nextSig !== lastMutationSig))) {
+        markDirtyRef?.();
+      }
+      lastMutationSig = nextSig;
+    }
     syncToolUi();
     countEl.textContent = `${studio.bricks.length.toLocaleString()} / ${MAX_STUDIO_BRICKS.toLocaleString()} bricks · ${studio.scripts.length} script${studio.scripts.length === 1 ? '' : 's'}`;
     updateTagExplorer();
@@ -1493,7 +1552,7 @@ export function mountBloxStudioView(
 
   const setViewMode = (mode: '3d' | 'scripts' | 'tools' | 'sfx' | 'split' | 'gui' | 'anims') => {
     viewMode = mode;
-    studio.setViewportActive(viewMode === '3d');
+    studio.setViewportActive(viewMode === '3d' || viewMode === 'split');
     paneGui.classList.add('hidden');
     paneAnims.classList.add('hidden');
     container.querySelectorAll<HTMLButtonElement>('[data-vmode]').forEach((b) => {
@@ -1582,6 +1641,8 @@ export function mountBloxStudioView(
     const kp = Number((container.querySelector('#st-killplane') as HTMLInputElement | null)?.value);
     if (Number.isFinite(kp)) studio.killPlaneY = Math.max(-256, Math.min(256, kp));
     persistentWorld = (container.querySelector('#st-persistent-world') as HTMLInputElement | null)?.checked ?? persistentWorld;
+    const uncopyEl = container.querySelector('#st-uncopylocked') as HTMLInputElement | null;
+    if (uncopyEl) copyLocked = !uncopyEl.checked;
     tools = Array.from(container.querySelectorAll<HTMLInputElement>('input[data-sttool]:checked'))
       .map((el) => Number(el.dataset.sttool))
       .slice(0, 3);
@@ -1613,6 +1674,7 @@ export function mountBloxStudioView(
       killPlaneY: studio.killPlaneY,
       skybox: studio.skybox,
       persistentWorld,
+      copyLocked,
       thumbCamera: studio.thumbCamera,
       thumbDataUrl,
       visits: existingPlace?.visits || 0,
@@ -1938,10 +2000,14 @@ export function mountBloxStudioView(
         joints: draft.joints,
         teams: draft.teams,
         killPlaneY: draft.killPlaneY,
+        skybox: draft.skybox,
         persistentWorld: draft.persistentWorld,
+        copyLocked: draft.copyLocked,
         thumbCamera: draft.thumbCamera,
         thumbDataUrl: draft.thumbDataUrl,
-      });
+      } as Parameters<typeof platformApi.publishPlace>[0]);
+      isDirty = false;
+      clearAutosave();
       cb.onToast(isOffline ? `Saved "${saved.title}" locally in Offline Sandbox!` : `Published "${saved.title}" online!`);
       cb.onOpenPlaceDetail(saved.id);
     } catch (err) {
@@ -1949,9 +2015,149 @@ export function mountBloxStudioView(
     }
   });
 
+  const clearAutosave = () => {
+    if (autosaveTimer !== null) {
+      window.clearTimeout(autosaveTimer);
+      autosaveTimer = null;
+    }
+    try { localStorage.removeItem(autosaveKey); } catch { /* ignore */ }
+  };
+
+  const writeAutosaveNow = () => {
+    try {
+      readConfig();
+      const payload = {
+        savedAt: Date.now(),
+        title,
+        description,
+        genre,
+        maxPlayers,
+        tools,
+        killPlaneY: studio.killPlaneY,
+        skybox: studio.skybox,
+        persistentWorld,
+        copyLocked,
+        bricks: studio.bricks,
+        scripts: studio.scripts,
+        joints: studio.joints,
+        teams: studio.teams,
+      };
+      localStorage.setItem(autosaveKey, JSON.stringify(payload));
+    } catch { /* quota or storage disabled */ }
+  };
+
+  const markDirty = () => {
+    isDirty = true;
+    if (autosaveTimer !== null) window.clearTimeout(autosaveTimer);
+    autosaveTimer = window.setTimeout(() => {
+      autosaveTimer = null;
+      if (isDirty) writeAutosaveNow();
+    }, 2000);
+  };
+
+  markDirtyRef = markDirty;
+  lastMutationSig = computeMutationSig();
+  studioReady = true;
+
+  ['#st-title', '#st-desc', '#st-genre', '#st-maxp', '#st-killplane', '#st-skybox', '#st-persistent-world', '#st-uncopylocked'].forEach((sel) => {
+    container.querySelector(sel)?.addEventListener('change', markDirty);
+  });
+  container.querySelector('#st-explorer-search')?.addEventListener('input', (e) => {
+    explorerQuery = (e.target as HTMLInputElement).value;
+    updateTagExplorer();
+  });
+
+  // Check for existing autosave draft and show recovery banner
+  try {
+    const rawSaved = localStorage.getItem(autosaveKey);
+    if (rawSaved) {
+      const parsed = JSON.parse(rawSaved);
+      if (parsed && Array.isArray(parsed.bricks) && parsed.bricks.length > 0) {
+        const banner = container.querySelector('#st-autosave-banner') as HTMLElement | null;
+        const msgEl = container.querySelector('#st-autosave-msg') as HTMLElement | null;
+        if (banner && msgEl) {
+          const when = parsed.savedAt ? new Date(parsed.savedAt).toLocaleTimeString() : 'earlier';
+          msgEl.textContent = `Unsaved local draft found (${parsed.bricks.length} bricks, saved ${when}).`;
+          banner.classList.remove('hidden');
+          container.querySelector('#st-autosave-restore')?.addEventListener('click', () => {
+            studio.replaceAllBricks(parsed.bricks, Array.isArray(parsed.joints) ? parsed.joints : []);
+            if (Array.isArray(parsed.scripts)) studio.scripts = parsed.scripts;
+            if (Array.isArray(parsed.teams)) studio.teams = parsed.teams;
+            if (typeof parsed.killPlaneY === 'number') studio.killPlaneY = parsed.killPlaneY;
+            if (parsed.skybox && parsed.skybox in SKYBOX_PRESETS) {
+              studio.setSkybox(parsed.skybox as SkyboxPresetName);
+              const skySel = container.querySelector('#st-skybox') as HTMLSelectElement | null;
+              if (skySel) skySel.value = parsed.skybox;
+            }
+            if (typeof parsed.title === 'string') {
+              const el = container.querySelector('#st-title') as HTMLInputElement | null;
+              if (el) el.value = parsed.title;
+            }
+            if (typeof parsed.description === 'string') {
+              const el = container.querySelector('#st-desc') as HTMLTextAreaElement | null;
+              if (el) el.value = parsed.description;
+            }
+            if (typeof parsed.genre === 'string') {
+              const el = container.querySelector('#st-genre') as HTMLSelectElement | null;
+              if (el) el.value = parsed.genre;
+            }
+            if (typeof parsed.maxPlayers === 'number') {
+              const el = container.querySelector('#st-maxp') as HTMLInputElement | null;
+              if (el) el.value = String(parsed.maxPlayers);
+            }
+            if (typeof parsed.killPlaneY === 'number') {
+              const el = container.querySelector('#st-killplane') as HTMLInputElement | null;
+              if (el) el.value = String(parsed.killPlaneY);
+            }
+            if (Array.isArray(parsed.tools)) {
+              const tSet = new Set(parsed.tools.map(Number));
+              container.querySelectorAll<HTMLInputElement>('input[data-sttool]').forEach((el) => {
+                el.checked = tSet.has(Number(el.dataset.sttool));
+              });
+            }
+            if (typeof parsed.persistentWorld === 'boolean') {
+              persistentWorld = parsed.persistentWorld;
+              const el = container.querySelector('#st-persistent-world') as HTMLInputElement | null;
+              if (el) el.checked = persistentWorld;
+            }
+            if (typeof parsed.copyLocked === 'boolean') {
+              copyLocked = parsed.copyLocked;
+              const el = container.querySelector('#st-uncopylocked') as HTMLInputElement | null;
+              if (el) el.checked = !copyLocked;
+            }
+            renderTeamsList();
+            updateInspector();
+            blockEditor?.render();
+            banner.classList.add('hidden');
+            isDirty = true;
+            cb.onToast(`Restored autosaved draft (${parsed.bricks.length} bricks).`);
+          });
+          container.querySelector('#st-autosave-discard')?.addEventListener('click', () => {
+            clearAutosave();
+            banner.classList.add('hidden');
+            cb.onToast('Discarded local autosave draft.');
+          });
+        }
+      }
+    }
+  } catch { /* ignore invalid autosave */ }
+
+  const onBeforeUnload = (e: BeforeUnloadEvent) => {
+    if (!isDirty) return;
+    writeAutosaveNow();
+    e.preventDefault();
+    e.returnValue = '';
+  };
+  window.addEventListener('beforeunload', onBeforeUnload);
+
   return {
     studio,
     dispose: () => {
+      if (autosaveTimer !== null) {
+        window.clearTimeout(autosaveTimer);
+        autosaveTimer = null;
+      }
+      window.removeEventListener('beforeunload', onBeforeUnload);
       document.removeEventListener('pointerdown', closeFileMenu);
       window.removeEventListener('keydown', onGlobalCmdKey);
       guiEditor.destroy();

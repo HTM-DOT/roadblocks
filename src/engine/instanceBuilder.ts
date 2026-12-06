@@ -23,6 +23,8 @@ import {
   MAT_HEAD,
   MAT_TSHIRT,
   MAT_CONTACT_SHADOW,
+  EMOTE_DANCE,
+  EMOTE_WAVE,
   BF_VANISHING,
   BF_SPLEEF,
   BF_BURNING,
@@ -2931,8 +2933,8 @@ export class RenderBatches {
           const pitch = clamp(world.pPitch[i], -1.15, 1.25);
           const cy = Math.cos(yaw), siny = Math.sin(yaw);
           const cp = Math.cos(pitch), sp = Math.sin(pitch);
-          const fx = -siny * cp, fy = -sp, fz = -cy * cp;
-          const rx = cy, rz = -siny;
+          const fx = siny * cp, fy = sp, fz = cy * cp;
+          const rx = -cy, rz = siny;
           const seatDrop = world.pSeatedBrick[i] >= 0 ? 1.35 : 0;
           const eyeX = world.pPosX[i], eyeY = world.pPosY[i] + 4.45 - seatDrop, eyeZ = world.pPosZ[i];
           const lungeBoost = world.pLungeTimer[i] > 0 ? 0.55 : 0;
@@ -3054,6 +3056,25 @@ export class RenderBatches {
         }
       }
 
+      if (!animOn && !isSeated && !world.pClimbing[i] && !world.pSwimming[i] && world.pGrounded[i]) {
+        const emote = world.pEmote[i];
+        if (emote === EMOTE_WAVE) {
+          const wv = world.simTime * 8.0;
+          rightArmRot = -2.85;
+          rArmR = 0.28 + Math.sin(wv) * 0.35;
+          headYaw = Math.sin(wv * 0.5) * 0.12;
+        } else if (emote === EMOTE_DANCE) {
+          const dn = world.simTime * 7.5;
+          leftArmRot = -1.35 + Math.sin(dn) * 0.85;
+          rightArmRot = -1.35 - Math.sin(dn) * 0.85;
+          lArmR = -0.35 - Math.abs(Math.sin(dn)) * 0.25;
+          rArmR = 0.35 + Math.abs(Math.sin(dn)) * 0.25;
+          lLegA = Math.sin(dn) * 0.32;
+          rLegA = -Math.sin(dn) * 0.32;
+          headYaw = Math.sin(dn * 0.5) * 0.22;
+        }
+      }
+
       // Custom animation replaces the procedural pose (ANIM_CHANNELS order; swing + = forward, raise + = outward)
       if (animOn) {
         const D = Math.PI / 180;
@@ -3139,6 +3160,20 @@ export class RenderBatches {
         }
       }
       if (look) this.pushPartAccessories(world, look.acc, 'rightArm', this.limbCx, this.limbCy, this.limbCz, yaw, rightArmRot, rArmR, sxz, sy);
+
+      // Spawn protection ForceField aura (translucent sphere -> shared sphereTransp batch for WebGL2 + WebGPU parity)
+      if (world.pSpawnProtect[i] > 0) {
+        const spPulse = 0.5 + 0.5 * Math.sin(world.simTime * 6.0);
+        const spFade = Math.min(1, world.pSpawnProtect[i] * 2.0);
+        const spAlpha = (0.16 + 0.06 * spPulse) * spFade;
+        const spScale = 1.0 + 0.025 * spPulse;
+        this.pushSphere(
+          px, py + 2.85 * sy, pz,
+          4.8 * sxz * spScale, 6.2 * sy * spScale, 4.8 * sxz * spScale,
+          0.38, 0.78, 1.0, spAlpha,
+          MAT_NEON
+        );
+      }
 
       // Soft contact shadow disc (isolated batch rendered before water/glass; aligns to ramps & scale)
       if (world.pGrounded[i] && !world.pSwimming[i] && world.pSeatedBrick[i] < 0) {

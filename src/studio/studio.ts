@@ -2477,8 +2477,11 @@ export class RoadblocksStudioEngine {
 
   private onKeyDown = (e: KeyboardEvent) => {
     if (!this.viewportActive) return;
-    const tag = (e.target as HTMLElement | null)?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    const target = e.target as HTMLElement | null;
+    const active = (typeof document !== 'undefined' ? document.activeElement : null) as HTMLElement | null;
+    const isEditing = (el: HTMLElement | null) =>
+      !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
+    if (isEditing(target) || isEditing(active)) return;
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') { e.preventDefault(); this.undo(); return; }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyY') { e.preventDefault(); this.redo(); return; }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyC') { e.preventDefault(); this.copySelected(); return; }

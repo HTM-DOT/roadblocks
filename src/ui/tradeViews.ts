@@ -84,7 +84,11 @@ export async function renderTradesPageView(
     onOpenUser: (username: string) => void;
     onToast: (msg: string) => void;
     onChanged: () => void;
-    onCounterTrade?: (username: string, onCreated?: () => void) => void;
+    onCounterTrade?: (
+    username: string,
+    onCreated?: () => void,
+    prefill?: { offerInstanceIds: string[]; requestInstanceIds: string[]; offerBux: number; requestBux: number }
+  ) => void;
   },
   isStale?: () => boolean
 ): Promise<void> {
@@ -157,7 +161,7 @@ export async function renderTradesPageView(
                         ${statusBadge(tr.status)}
                         ${tr.status === 'pending' && isInbound ? `
                           <button type="button" data-tr-act="accept" data-tr-id="${esc(tr.id)}" class="rbx-btn-play px-3 py-1 rounded text-xs">Accept</button>
-                          <button type="button" data-tr-counter="${esc(fromName)}" class="rbx-btn-blue px-3 py-1 rounded text-xs">Counter</button>
+                          <button type="button" data-tr-counter="${esc(fromName)}" data-tr-counter-id="${esc(tr.id)}" class="rbx-btn-blue px-3 py-1 rounded text-xs">Counter</button>
                           <button type="button" data-tr-act="decline" data-tr-id="${esc(tr.id)}" class="rbx-btn-grey px-3 py-1 rounded text-xs text-[#b91c1c]">Decline</button>
                         ` : ''}
                         ${tr.status === 'pending' && !isInbound ? `
@@ -218,11 +222,20 @@ export async function renderTradesPageView(
         if (btn.disabled) return;
         const target = btn.dataset.trCounter;
         if (!target) return;
+        const origTrade = data.trades.find((x) => x.id === btn.dataset.trCounterId);
+        const prefill = origTrade
+          ? {
+              offerInstanceIds: [...origTrade.requestInstanceIds],
+              requestInstanceIds: [...origTrade.offerInstanceIds],
+              offerBux: origTrade.requestBux,
+              requestBux: origTrade.offerBux,
+            }
+          : undefined;
         if (cb.onCounterTrade) {
           cb.onCounterTrade(target, () => {
             cb.onChanged();
             void fetchAndDraw();
-          });
+          }, prefill);
           return;
         }
         if (!modalHost) return;
@@ -234,7 +247,7 @@ export async function renderTradesPageView(
             void fetchAndDraw();
           },
           onToast: cb.onToast,
-        }, isStale).then((cleanup) => {
+        }, isStale, prefill).then((cleanup) => {
           btn.disabled = false;
           if (!cleanup) return;
           if (isStale && isStale()) { cleanup(); return; }
@@ -303,7 +316,8 @@ export async function openTradeComposerModal(
   host: HTMLElement,
   targetUsername: string,
   cb: { onCreated: () => void; onToast: (msg: string) => void },
-  isStale?: () => boolean
+  isStale?: () => boolean,
+  prefill?: { offerInstanceIds?: string[]; requestInstanceIds?: string[]; offerBux?: number; requestBux?: number }
 ): Promise<(() => void) | void> {
   if (!platformApi.isOnline() || !platformApi.currentUser) {
     cb.onToast('Sign in to Roadblocks Online to trade.');
@@ -331,10 +345,12 @@ export async function openTradeComposerModal(
   for (const inst of myTradable) instById[inst.id] = inst;
   for (const inst of theirTradable) instById[inst.id] = inst;
 
-  const selectedMine = new Set<string>();
-  const selectedTheirs = new Set<string>();
-  let offerBux = 0;
-  let requestBux = 0;
+  const myTradableIds = new Set(myTradable.map((i) => i.id));
+  const theirTradableIds = new Set(theirTradable.map((i) => i.id));
+  const selectedMine = new Set<string>((prefill?.offerInstanceIds || []).filter((id) => myTradableIds.has(id)));
+  const selectedTheirs = new Set<string>((prefill?.requestInstanceIds || []).filter((id) => theirTradableIds.has(id)));
+  let offerBux = Math.max(0, Math.floor(prefill?.offerBux || 0));
+  let requestBux = Math.max(0, Math.floor(prefill?.requestBux || 0));
 
   let releaseFocusTrap: (() => void) | null = null;
   const cleanup = () => {
