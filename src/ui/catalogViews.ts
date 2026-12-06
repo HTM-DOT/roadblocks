@@ -4,6 +4,7 @@ import { uiSound } from './uiSounds';
 
 import {
   BRICK_PALETTE,
+  shirtRes,
   HAT_DEFS,
   FACE_DEFS,
   TSHIRT_DEFS,
@@ -32,11 +33,12 @@ function drawPixels16(canvas: HTMLCanvasElement, pixels: number[]): void {
   const w = canvas.width;
   const h = canvas.height;
   ctx.clearRect(0, 0, w, h);
-  const cw = w / 16;
-  const ch = h / 16;
-  for (let r = 0; r < 16; r++) {
-    for (let c = 0; c < 16; c++) {
-      const v = pixels[r * 16 + c] || 0;
+  const n = shirtRes(pixels.length) || 16;
+  const cw = w / n;
+  const ch = h / n;
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      const v = pixels[r * n + c] || 0;
       if (v > 0 && v <= BRICK_PALETTE.length) {
         ctx.fillStyle = BRICK_PALETTE[v - 1].hex;
         ctx.fillRect(Math.floor(c * cw), Math.floor(r * ch), Math.ceil(cw), Math.ceil(ch));

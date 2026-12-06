@@ -13,6 +13,12 @@ export interface BrickSwatch {
   hex: string;
 }
 
+/** Custom T-shirts are palette grids: 256 = legacy 16×16, 1024 = 32×32. */
+export const SHIRT_MAX_PX = 1024;
+export function shirtRes(pixelCount: number): 0 | 16 | 32 {
+  return pixelCount === 1024 ? 32 : pixelCount === 256 ? 16 : 0;
+}
+
 export const BRICK_PALETTE: readonly BrickSwatch[] = [
   { id: 0,  name: 'Bright Yellow',       rgb: [0.96, 0.80, 0.19], hex: '#f5cd30' },
   { id: 1,  name: 'Bright Blue',         rgb: [0.05, 0.41, 0.67], hex: '#0d69ac' },

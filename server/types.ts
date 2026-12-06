@@ -324,7 +324,7 @@ export interface CustomCatalogItem {
   name: string;
   description: string;
   priceTix: number;
-  pixels16: number[]; // 256 ints: 0 = transparent, 1..24 = BRICK_PALETTE[idx - 1]
+  pixels16: number[]; // 256 (16×16 legacy) or 1024 (32×32) ints: 0 = transparent, 1..24 = BRICK_PALETTE[idx - 1]
   sales: number;
   createdAt: number;
 }

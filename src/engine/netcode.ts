@@ -57,7 +57,7 @@ export {
   TAG_OP_ROTATE,
 };
 import { lerpAngle } from './math';
-import { AVATAR_BYTES, type AvatarConfig, defaultAvatar, packAvatarBytes, unpackAvatarBytes } from './avatar';
+import { AVATAR_BYTES, type AvatarConfig, defaultAvatar, packAvatarBytes, unpackAvatarBytes, SHIRT_MAX_PX, shirtRes } from './avatar';
 import { GUI_LIMITS, type GuiOp, type GuiResolved } from './gui';
 import { sanitizeLook, type CharLook } from './charLook';
 
@@ -667,19 +667,21 @@ export function encodeJoinPacket(name: string, preset: number, avatar?: AvatarCo
   return TX_EVENT_U8.subarray(0, o);
 }
 
-const TX_TSHIRT_BUF = new ArrayBuffer(264);
+const TX_TSHIRT_BUF = new ArrayBuffer(2 + SHIRT_MAX_PX);
 const TX_TSHIRT_U8 = new Uint8Array(TX_TSHIRT_BUF);
-const TX_WS_UNICAST_BUF = new ArrayBuffer(520);
+// [0xFD, slot, ...reply]: must fit the largest reply (a 32×32 shirt packet)
+const TX_WS_UNICAST_BUF = new ArrayBuffer(Math.max(520, 4 + SHIRT_MAX_PX));
 const TX_WS_UNICAST_U8 = new Uint8Array(TX_WS_UNICAST_BUF);
 
 export function encodeCustomTShirtPacket(slot: number, pixels: ArrayLike<number> | null): Uint8Array<ArrayBuffer> {
   TX_TSHIRT_U8[0] = PKT_CUSTOM_TSHIRT;
   TX_TSHIRT_U8[1] = slot;
-  if (pixels && pixels.length >= 256) {
-    for (let i = 0; i < 256; i++) TX_TSHIRT_U8[2 + i] = pixels[i] | 0;
-  } else {
-    TX_TSHIRT_U8.fill(0, 2, 258);
+  const res = pixels ? shirtRes(pixels.length) : 0;
+  if (pixels && res) {
+    for (let i = 0; i < res * res; i++) TX_TSHIRT_U8[2 + i] = pixels[i] | 0;
+    return TX_TSHIRT_U8.subarray(0, 2 + res * res);
   }
+  TX_TSHIRT_U8.fill(0, 2, 258);
   return TX_TSHIRT_U8.subarray(0, 258);
 }
 
@@ -3551,7 +3553,7 @@ export class NetworkManager {
         reply(encodeWelcomePacket(peer.slot, this.world.mode, this.world.disasterType, this.world.pNames, this.world.pAvatar, this.world.disasterMapId, this.world.roundId));
         for (let i = 0; i < MAX_PLAYERS; i++) {
           if (this.world.pConnected[i] && this.world.pHasCustomTShirt[i]) {
-            reply(encodeCustomTShirtPacket(i, this.world.pCustomTShirt.subarray(i * 256, (i + 1) * 256)));
+            reply(encodeCustomTShirtPacket(i, this.world.getPlayerCustomTShirt(i)));
           }
         }
         if (!already) {
@@ -3580,8 +3582,8 @@ export class NetworkManager {
       const peer = this.peers.find((p) => p.id === peerId);
       if (!peer) return;
       const slot = peer.slot;
-      if (slot >= 0 && slot < MAX_PLAYERS && u8.length >= 258) {
-        const px = u8.subarray(2, 258);
+      if (slot >= 0 && slot < MAX_PLAYERS && shirtRes(u8.length - 2)) {
+        const px = u8.subarray(2);
         this.world.setPlayerCustomTShirt(slot, px);
         this.broadcastRaw(encodeCustomTShirtPacket(slot, px));
       }
@@ -3794,8 +3796,8 @@ export class NetworkManager {
       }
     } else if (kind === PKT_CUSTOM_TSHIRT) {
       const slot = view.getUint8(1);
-      if (slot >= 0 && slot < MAX_PLAYERS && u8.length >= 258) {
-        this.world.setPlayerCustomTShirt(slot, u8.subarray(2, 258));
+      if (slot >= 0 && slot < MAX_PLAYERS && shirtRes(u8.length - 2)) {
+        this.world.setPlayerCustomTShirt(slot, u8.subarray(2));
       }
     } else if (kind === PKT_ROUND) {
       const mode = view.getUint8(1);

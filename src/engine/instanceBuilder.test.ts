@@ -2488,3 +2488,46 @@ test('CSM cascade culling: chunk hysteresis avoids per-frame re-packs and re-pac
     'game.ts must pass both lightViewProjFarMat (Far) and lightViewProjMat (Near) to buildFromWorld'
   );
 });
+
+test('32×32 custom T-shirt: stores native res, renders one run per row, round-trips the packet', async () => {
+  const { encodeCustomTShirtPacket } = await import('./netcode');
+  const w = new WorldState();
+  w.pConnected[0] = 1; w.pAlive[0] = 1; w.pGrounded[0] = 1;
+  w.pPosX[0] = 0; w.pPosY[0] = 2; w.pPosZ[0] = 0;
+  const cam = makeCamera(0, 4, 12, 0, 3, 0);
+  const count = () => {
+    const b = new RenderBatches();
+    b.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+    return b.brickOpaqueCount;
+  };
+  const bare = count();
+  w.setPlayerCustomTShirt(0, new Array(1024).fill(3));
+  assert.equal(w.pShirtRes[0], 32);
+  assert.equal(w.getPlayerCustomTShirt(0).length, 1024);
+  assert.equal(count() - bare, 32, 'solid 32×32 shirt = one merged run per row');
+  const pkt = encodeCustomTShirtPacket(0, w.getPlayerCustomTShirt(0));
+  assert.equal(pkt.length, 2 + 1024);
+  w.setPlayerCustomTShirt(0, new Array(256).fill(5));
+  assert.equal(w.pShirtRes[0], 16, 'legacy 16×16 still accepted');
+  assert.equal(count() - bare, 16);
+  assert.equal(encodeCustomTShirtPacket(0, w.getPlayerCustomTShirt(0)).length, 258);
+  w.setPlayerCustomTShirt(0, new Array(300).fill(1));
+  assert.equal(w.pHasCustomTShirt[0], 0, 'bad sizes are rejected');
+});
+
+test('32×32 shirt LOD: far camera samples at 16×16', () => {
+  const w = new WorldState();
+  w.pConnected[0] = 1; w.pAlive[0] = 1; w.pGrounded[0] = 1;
+  w.pPosX[0] = 0; w.pPosY[0] = 2; w.pPosZ[0] = 0;
+  const px = new Array(1024).fill(0);
+  for (let i = 0; i < 1024; i++) px[i] = (i % 32) % 4 < 2 ? 3 : 0; // 8 runs per row at 32 and at 16
+  const count = (z: number, shirt: boolean) => {
+    w.setPlayerCustomTShirt(0, shirt ? px : null);
+    const cam = makeCamera(0, 4, z, 0, 3, 0);
+    const b = new RenderBatches();
+    b.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+    return b.brickOpaqueCount;
+  };
+  assert.equal(count(12, true) - count(12, false), 32 * 8, 'near: full 32 rows');
+  assert.equal(count(60, true) - count(60, false), 16 * 8, 'far: 16 rows of every-other-column samples');
+});

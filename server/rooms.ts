@@ -9,7 +9,7 @@ import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { Pool, Client as PgClient } from 'pg';
 import { pgSslOption, type RoadblocksRepository } from './db';
 import type { DataStoreBackend, DataStorePrimitive, LiveWsServerInfo, WorldStateDelta } from './types';
-import { defaultAvatar, type AvatarConfig } from '../src/engine/avatar';
+import { defaultAvatar, shirtRes, type AvatarConfig } from '../src/engine/avatar';
 import { MAX_PLAYERS } from '../src/engine/physics';
 import { PLACE_BY_ID, type PlaceId } from '../src/platform/places';
 import { ServerGameRoom, enforceOwnedAvatar, resolveOwnedCustomTShirt, type PlayerRoomSessionSummary } from './gameRoom';
@@ -1214,7 +1214,7 @@ export class WsRoomHub {
       if (msg.avatar && typeof msg.avatar === 'object') {
         client.avatar = enforceOwnedAvatar(this.repo, client.userId, msg.avatar as AvatarConfig);
       }
-      if (Array.isArray(msg.customTShirtPixels) && msg.customTShirtPixels.length === 256) {
+      if (Array.isArray(msg.customTShirtPixels) && shirtRes(msg.customTShirtPixels.length)) {
         client.customTShirtPixels = resolveOwnedCustomTShirt(this.repo, client.userId, msg.customTShirtPixels as number[]);
       } else if (msg.customTShirtPixels === null) {
         client.customTShirtPixels = null;

@@ -4,14 +4,39 @@
     {
       "name": "client",
       "runtimeExecutable": "npm.cmd",
-      "runtimeArgs": ["run", "dev"],
+      "runtimeArgs": [
+        "run",
+        "dev"
+      ],
       "port": 3000
     },
     {
       "name": "gui-worktree",
       "runtimeExecutable": "npm.cmd",
-      "runtimeArgs": ["--prefix", "C:\\Users\\gabri\\Documents\\roadblocks-gui", "run", "dev", "--", "--port", "3007", "--strictPort"],
+      "runtimeArgs": [
+        "--prefix",
+        "C:\\Users\\gabri\\Documents\\roadblocks-gui",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "3007",
+        "--strictPort"
+      ],
       "port": 3007
+    },
+    {
+      "name": "client-dev",
+      "runtimeExecutable": "npm.cmd",
+      "runtimeArgs": [
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "3005",
+        "--strictPort"
+      ],
+      "port": 3005
     }
   ]
 }

@@ -89,6 +89,7 @@ import {
   TSHIRT_DEFS,
   sanitizeAvatar,
   unpackAvatarBytes,
+  shirtRes,
   type AvatarConfig,
 } from '../src/engine/avatar';
 import { ALL_BADGES, PLACE_BY_ID, type PlaceId } from '../src/platform/places';
@@ -309,7 +310,7 @@ export function resolveOwnedCustomTShirt(
   userId: string | null,
   requestedPixels?: number[] | null
 ): number[] | null {
-  if (!userId || !Array.isArray(requestedPixels) || requestedPixels.length !== 256) return null;
+  if (!userId || !Array.isArray(requestedPixels) || !shirtRes(requestedPixels.length)) return null;
   const user = repo.findUserById(userId);
   if (!user) return null;
   const candidateIds = new Set<string>();
@@ -319,9 +320,9 @@ export function resolveOwnedCustomTShirt(
   }
   for (const id of candidateIds) {
     const item = repo.state.customCatalog[id];
-    if (!item || !Array.isArray(item.pixels16) || item.pixels16.length !== 256) continue;
+    if (!item || !Array.isArray(item.pixels16) || item.pixels16.length !== requestedPixels.length) continue;
     let match = true;
-    for (let i = 0; i < 256; i++) {
+    for (let i = 0; i < requestedPixels.length; i++) {
       if (item.pixels16[i] !== Math.max(0, Math.min(24, Math.floor(Number(requestedPixels[i]) || 0)))) {
         match = false;
         break;
@@ -1142,7 +1143,7 @@ export class ServerGameRoom {
     this.transport.sendBinaryToClient(clientId, welcome);
     for (let i = 0; i < MAX_PLAYERS; i++) {
       if (this.world.pConnected[i] && this.world.pHasCustomTShirt[i]) {
-        const tp = Buffer.from(encodeCustomTShirtPacket(i, this.world.pCustomTShirt.subarray(i * 256, (i + 1) * 256)));
+        const tp = Buffer.from(encodeCustomTShirtPacket(i, this.world.getPlayerCustomTShirt(i)));
         this.transport.sendBinaryToClient(clientId, tp);
       }
     }
@@ -1880,7 +1881,7 @@ export class ServerGameRoom {
       if (p.userId) {
         const user = this.repo.findUserById(p.userId);
         const item = user?.customTShirtId ? this.repo.state.customCatalog[user.customTShirtId] : null;
-        if (!item || !Array.isArray(item.pixels16) || item.pixels16.length !== 256) return;
+        if (!item || !Array.isArray(item.pixels16) || !shirtRes(item.pixels16.length)) return;
         this.world.setPlayerCustomTShirt(s, item.pixels16);
         this.transport.broadcastBinaryToRoom(Buffer.from(encodeCustomTShirtPacket(s, item.pixels16)));
       }

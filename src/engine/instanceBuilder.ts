@@ -8,7 +8,7 @@
 import { mat4FromPosEulerScale, mat4FromPosQuatScale, clamp } from './math';
 import { BRICK_COLOR } from './colors';
 import { resolveSkyboxId } from './atmosphere';
-import { AVATAR_BYTES, getBrickRGB, LIVE_HAT_MIN_ID, LIVE_HAT_PARTS } from './avatar';
+import { AVATAR_BYTES, getBrickRGB, LIVE_HAT_MIN_ID, LIVE_HAT_PARTS, SHIRT_MAX_PX } from './avatar';
 import { ANIM_CH_COUNT, MAX_ACCESSORY_BRICKS, findAnimation, sampleAnimation, type CharAccessory, type CharPart, type CharLook, type CustomAnimation } from './charLook';
 import type { CustomToolDef } from '../../server/types';
 import {
@@ -60,6 +60,7 @@ export const INSTANCE_FLOATS = 24;
 export const INSTANCE_BYTES = INSTANCE_FLOATS * 4;
 
 export const MAX_BRICK_INST = 70000;
+const SHIRT_LOD_DIST_SQ = 30 * 30;
 export const MAX_TRANSP_INST = 16384;
 export const MAX_HEAD_INST = 48; // 8 players + 32 NPCs (MAX_NPCS) + margin
 export const MAX_SPHERE_INST = 2048;
@@ -1897,28 +1898,39 @@ export class RenderBatches {
   private pushCustomTShirt(
     pixels: Uint8Array,
     baseOff: number,
+    srcRes: number,
     px: number, torsoY: number, pz: number,
     yaw: number, cy: number, siny: number,
     sxz: number, sy: number
   ): void {
-    const decalW = 1.56;
-    const decalH = 1.56;
-    const cellW = decalW / 16;
-    const cellH = decalH / 16;
+    // LOD: far 32×32 shirts sample every other cell (same instance cost as 16×16)
+    let step = 1;
+    if (srcRes > 16 && this.shirtCamX === this.shirtCamX) {
+      const dx = px - this.shirtCamX, dy = torsoY - this.shirtCamY, dz = pz - this.shirtCamZ;
+      if (dx * dx + dy * dy + dz * dz > SHIRT_LOD_DIST_SQ) step = 2;
+    }
+    const res = srcRes / step;
+    const rowStride = srcRes * step;
+    // covers the whole 2×2 torso front
+    const decalW = 2.0;
+    const decalH = 2.0;
+    const cellW = decalW / res;
+    const cellH = decalH / res;
+    const half = res * 0.5;
     const frontZ = 0.525;
     const fzSin = frontZ * siny;
     const fzCos = frontZ * cy;
 
-    for (let row = 0; row < 16; row++) {
+    for (let row = 0; row < res; row++) {
       let col = 0;
-      const ly = torsoY + ((7.5 - row) * cellH) * sy;
-      while (col < 16) {
-        const val = pixels[baseOff + row * 16 + col];
+      const ly = torsoY + ((half - 0.5 - row) * cellH) * sy;
+      while (col < res) {
+        const val = pixels[baseOff + row * rowStride + col * step];
         if (val === 0) { col++; continue; }
         let runEnd = col + 1;
-        while (runEnd < 16 && pixels[baseOff + row * 16 + runEnd] === val) runEnd++;
+        while (runEnd < res && pixels[baseOff + row * rowStride + runEnd * step] === val) runEnd++;
         const runLen = runEnd - col;
-        const centerCol = (col + runEnd) * 0.5 - 8.0;
+        const centerCol = (col + runEnd) * 0.5 - half;
         const lx = centerCol * cellW;
         const rgb = getBrickRGB(val - 1);
         this.pushBrick(
@@ -1933,6 +1945,10 @@ export class RenderBatches {
       }
     }
   }
+
+  private shirtCamX = NaN;
+  private shirtCamY = 0;
+  private shirtCamZ = 0;
 
   private sortBatchBackToFront(buf: Float32Array, count: number, camX: number, camY: number, camZ: number, startIdx = 0): void {
     if (count <= 1) return;
@@ -2514,6 +2530,9 @@ export class RenderBatches {
     this.lastCulledCount = 0;
     this.skyboxId = resolveSkyboxId(world);
 
+    this.shirtCamX = camX ?? NaN;
+    this.shirtCamY = camY ?? 0;
+    this.shirtCamZ = camZ ?? 0;
     const lightRefX = lightRefXArg ?? camX ?? 0;
     const lightRefY = lightRefYArg ?? camY ?? 12;
     const lightRefZ = lightRefZArg ?? camZ ?? 0;
@@ -3285,9 +3304,9 @@ export class RenderBatches {
         tshirtId > 0 ? tshirtId : 2.0 * sxz
       );
 
-      // Custom 16x16 Pixel-Art T-Shirt on front chest
+      // Custom 16×16 / 32×32 pixel-art T-Shirt over the whole chest
       if (showCustomShirt) {
-        this.pushCustomTShirt(world.pCustomTShirt, i * 256, px, torsoY, pz, yaw, cy, siny, sxz, sy);
+        this.pushCustomTShirt(world.pCustomTShirt, i * SHIRT_MAX_PX, world.pShirtRes[i], px, torsoY, pz, yaw, cy, siny, sxz, sy);
       }
 
       // Head
@@ -3501,7 +3520,7 @@ export class RenderBatches {
             const sxz = world.dHalfX[i];
             const sy = world.dHalfY[i];
             if (needCustomShirt) {
-              this.pushCustomTShirt(world.pCustomTShirt, owner * 256, world.dPosX[i], world.dPosY[i], world.dPosZ[i], rYaw, Math.cos(rYaw), Math.sin(rYaw), sxz, sy);
+              this.pushCustomTShirt(world.pCustomTShirt, owner * SHIRT_MAX_PX, world.pShirtRes[owner], world.dPosX[i], world.dPosY[i], world.dPosZ[i], rYaw, Math.cos(rYaw), Math.sin(rYaw), sxz, sy);
             }
             if (hasTorsoAcc && look) {
               this.pushPartAccessories(world, look.acc, 'torso', world.dPosX[i], world.dPosY[i], world.dPosZ[i], rYaw, 0, 0, sxz, sy);

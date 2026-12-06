@@ -3,7 +3,7 @@
 
 import { clamp, quatIntegrate } from './math';
 import { BRICK_COLOR, BOT_NAMES } from './colors';
-import { AVATAR_BYTES, BRICK_PALETTE, CLASSIC_AVATAR_PRESETS, packAvatarBytes, unpackAvatarBytes, getBrickRGB, type AvatarConfig } from './avatar';
+import { AVATAR_BYTES, BRICK_PALETTE, CLASSIC_AVATAR_PRESETS, packAvatarBytes, unpackAvatarBytes, getBrickRGB, SHIRT_MAX_PX, shirtRes, type AvatarConfig } from './avatar';
 import type { CustomToolDef, PlaceTeamDef } from '../../server/types';
 import type { CharLook, CustomAnimation } from './charLook';
 
@@ -684,7 +684,8 @@ export class WorldState {
   public pPreset = new Uint8Array(MAX_PLAYERS);
   public pAvatar = new Uint8Array(MAX_PLAYERS * AVATAR_BYTES);
   public pHasCustomTShirt = new Uint8Array(MAX_PLAYERS);
-  public pCustomTShirt = new Uint8Array(MAX_PLAYERS * 256);
+  public pCustomTShirt = new Uint8Array(MAX_PLAYERS * SHIRT_MAX_PX);
+  public pShirtRes = new Uint8Array(MAX_PLAYERS).fill(16);
   public pHitFlash = new Float32Array(MAX_PLAYERS);
   public pSpawnProtect = new Float32Array(MAX_PLAYERS);
   public pEmote = new Uint8Array(MAX_PLAYERS);
@@ -826,18 +827,26 @@ export class WorldState {
 
   public setPlayerCustomTShirt(slot: number, pixels: ArrayLike<number> | null): void {
     if (slot < 0 || slot >= MAX_PLAYERS) return;
-    if (!pixels || pixels.length < 256) {
+    const res = pixels ? shirtRes(pixels.length) : 0;
+    if (!pixels || !res) {
       this.pHasCustomTShirt[slot] = 0;
       return;
     }
-    const base = slot * 256;
+    const base = slot * SHIRT_MAX_PX;
     let hasAny = 0;
-    for (let i = 0; i < 256; i++) {
+    this.pShirtRes[slot] = res;
+    for (let i = 0; i < res * res; i++) {
       const v = pixels[i] | 0;
       this.pCustomTShirt[base + i] = v;
       if (v > 0) hasAny = 1;
     }
     this.pHasCustomTShirt[slot] = hasAny;
+  }
+
+  /** View of the slot's shirt pixels at its native resolution (256 or 1024 entries). */
+  public getPlayerCustomTShirt(slot: number): Uint8Array {
+    const base = slot * SHIRT_MAX_PX;
+    return this.pCustomTShirt.subarray(base, base + this.pShirtRes[slot] * this.pShirtRes[slot]);
   }
 
   public getPlayerAvatar(slot: number): AvatarConfig {

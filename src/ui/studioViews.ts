@@ -2,7 +2,7 @@
 // & 16x16 Pixel-Art T-Shirt Publisher Views.
 
 import { rbConfirm } from './rbDialog';
-import { BRICK_PALETTE } from '../engine/avatar';
+import { BRICK_PALETTE, shirtRes } from '../engine/avatar';
 import {
   TOOL_SWORD,
   TOOL_ROCKET,
@@ -50,6 +50,7 @@ import { sanitizeAnimations } from '../engine/charLook';
 import { RPG_HUD_GUI } from '../studio/rpgHudTemplate';
 import type { GuiElement } from '../engine/gui';
 import { AvatarViewport } from './avatarViewport';
+import { TS, floodFill, flipH, flipV, shift, quantizeRGBA } from './tshirtTools';
 import { platformApi } from '../platform/api';
 import { unpackBricks, type PublishedPlaceRecord, type CustomSfxAsset, type CustomToolDef, type JointDef } from '../../server/types';
 
@@ -494,11 +495,12 @@ export function drawPixels16(canvas: HTMLCanvasElement, pixels: number[]): void 
   const w = canvas.width;
   const h = canvas.height;
   ctx.clearRect(0, 0, w, h);
-  const cw = w / 16;
-  const ch = h / 16;
-  for (let r = 0; r < 16; r++) {
-    for (let c = 0; c < 16; c++) {
-      const v = pixels[r * 16 + c] || 0;
+  const n = shirtRes(pixels.length) || 16;
+  const cw = w / n;
+  const ch = h / n;
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      const v = pixels[r * n + c] || 0;
       if (v > 0 && v <= BRICK_PALETTE.length) {
         ctx.fillStyle = BRICK_PALETTE[v - 1].hex;
         ctx.fillRect(Math.floor(c * cw), Math.floor(r * ch), Math.ceil(cw), Math.ceil(ch));
@@ -2305,45 +2307,88 @@ export function mountTShirtMakerView(
   container: HTMLElement,
   cb: StudioHostCallbacks
 ): { dispose: () => void; setPixels: (px: number[]) => void } {
-  const pixels = new Array<number>(256).fill(0);
-  for (let i = 2; i < 14; i++) {
-    pixels[2 * 16 + i] = 4;
-    pixels[13 * 16 + i] = 4;
-    pixels[i * 16 + 2] = 4;
-    pixels[i * 16 + 13] = 4;
+  const N = TS * TS;
+  const CELL = 512 / TS;
+  const pixels = new Array<number>(N).fill(0);
+  for (let i = 4; i < 28; i++) {
+    for (const k of [4, 5, 26, 27]) {
+      pixels[k * TS + i] = 4;
+      pixels[i * TS + k] = 4;
+    }
   }
-  for (let r = 4; r < 12; r++) {
-    for (let c = 4; c < 12; c++) {
-      if (r === c || r + c === 15) pixels[r * 16 + c] = 1;
+  for (let r = 9; r < 23; r++) {
+    for (let c = 9; c < 23; c++) {
+      if (Math.abs(r - c) <= 1 || Math.abs(r + c - 31) <= 1) pixels[r * TS + c] = 1;
     }
   }
 
+  type Tool = 'pencil' | 'eraser' | 'fill' | 'picker';
+  const TOOLS: { id: Tool; label: string; key: string }[] = [
+    { id: 'pencil', label: 'Pencil', key: 'B' },
+    { id: 'eraser', label: 'Eraser', key: 'E' },
+    { id: 'fill', label: 'Fill', key: 'G' },
+    { id: 'picker', label: 'Picker', key: 'I' },
+  ];
+  let tool: Tool = 'pencil';
   let activeColor = 4;
+  let mirror = false;
+  let showGrid = true;
   let painting = false;
+  let strokeColor = 0;
+  let hoverCell = -1;
+  const undoStack: number[][] = [];
+  const redoStack: number[][] = [];
   const isOffline = platformApi.isOfflineMode();
+  const checker = 'repeating-conic-gradient(#cbd5e1 0 25%,#fff 0 50%) 0 0/10px 10px';
+  const btn = 'rbx-btn-grey px-2.5 py-1 rounded text-xs font-bold disabled:opacity-40';
 
   container.innerHTML = `
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
       <section class="lg:col-span-7 rbx-panel p-4 space-y-3 self-start">
-        <div class="flex items-center justify-between">
-          <div>
-            <h1 class="text-lg font-bold text-[#16202c]">16×16 T-Shirt Designer</h1>
-            <p class="text-xs text-[#556375]">Paint your own pixel-art chest decal and ${isOffline ? 'save it to your Offline Sandbox wardrobe.' : 'publish it to the Roadblocks Catalog (70% Tix creator share).'}</p>
-          </div>
-          <button id="tm-clear" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs">Clear</button>
+        <div>
+          <h1 class="text-lg font-bold text-[#16202c]">32×32 T-Shirt Designer</h1>
+          <p class="text-xs text-[#556375]">Paint pixel art that covers the whole chest and ${isOffline ? 'save it to your Offline Sandbox wardrobe.' : 'publish it to the Roadblocks Catalog (70% Tix creator share).'}</p>
+        </div>
+
+        <div class="flex flex-wrap items-center gap-1.5" role="toolbar" aria-label="Drawing tools">
+          ${TOOLS.map((t) => `<button data-tool="${t.id}" type="button" title="${t.label} (${t.key})" aria-pressed="${t.id === tool}" class="${btn}">${t.label}</button>`).join('')}
+          <span class="w-px h-5 bg-[#aeb7c4]"></span>
+          <button id="tm-mirror" type="button" title="Mirror left/right (M)" aria-pressed="false" class="${btn}">Mirror</button>
+          <button id="tm-gridt" type="button" title="Show grid lines" aria-pressed="true" class="${btn}">Grid</button>
+          <span class="w-px h-5 bg-[#aeb7c4]"></span>
+          <button id="tm-undo" type="button" title="Undo (Ctrl+Z)" class="${btn}" disabled>Undo</button>
+          <button id="tm-redo" type="button" title="Redo (Ctrl+Y)" class="${btn}" disabled>Redo</button>
         </div>
 
         <div class="flex flex-col sm:flex-row gap-4 items-start">
-          <canvas id="tm-grid" width="320" height="320" class="w-full max-w-[320px] aspect-square touch-none border-2 border-[#134a8a] bg-white cursor-crosshair shrink-0" style="image-rendering:pixelated"></canvas>
+          <canvas id="tm-grid" width="512" height="512" class="w-full max-w-[384px] aspect-square touch-none border-2 border-[#134a8a] bg-white cursor-crosshair shrink-0" style="image-rendering:pixelated" aria-label="32 by 32 paint canvas. Right-click erases."></canvas>
           <div class="space-y-2.5 flex-1">
-            <div class="text-xs font-extrabold text-[#16202c]">Palette (Click to Paint)</div>
+            <div class="flex items-center gap-2 text-xs">
+              <span id="tm-swatch" class="inline-block w-5 h-5 rounded-xs border border-black/40"></span>
+              <span id="tm-colname" class="font-extrabold text-[#16202c]"></span>
+            </div>
             <div class="grid grid-cols-5 gap-1.5">
-              <button data-tcol="0" type="button" aria-label="Eraser (Transparent)" title="Eraser (Transparent)" class="h-8 rounded-xs border-2 border-black/40 bg-white text-rb-sm font-bold text-[#c4281c] cursor-pointer">CLR</button>
+              <button data-tcol="0" type="button" aria-label="Transparent" title="Transparent" class="h-8 rounded-xs border border-black/25 cursor-pointer" style="background:${checker}"></button>
               ${BRICK_PALETTE.map((sw) => `
                 <button data-tcol="${sw.id + 1}" type="button" aria-label="${esc(sw.name)}" title="${esc(sw.name)}" style="background:${sw.hex}"
-                  class="h-8 rounded-xs border cursor-pointer ${sw.id + 1 === activeColor ? 'border-2 border-black ring-2 ring-[#196ec7]' : 'border-black/25'}"></button>
+                  class="h-8 rounded-xs border border-black/25 cursor-pointer"></button>
               `).join('')}
             </div>
+            <div class="text-xs font-extrabold text-[#16202c] pt-1">Transform</div>
+            <div class="flex flex-wrap gap-1.5">
+              <button data-tx="fliph" type="button" class="${btn}" title="Flip horizontally">Flip ↔</button>
+              <button data-tx="flipv" type="button" class="${btn}" title="Flip vertically">Flip ↕</button>
+              <button data-tx="left" type="button" class="${btn}" title="Shift left" aria-label="Shift left">←</button>
+              <button data-tx="up" type="button" class="${btn}" title="Shift up" aria-label="Shift up">↑</button>
+              <button data-tx="down" type="button" class="${btn}" title="Shift down" aria-label="Shift down">↓</button>
+              <button data-tx="right" type="button" class="${btn}" title="Shift right" aria-label="Shift right">→</button>
+            </div>
+            <div class="flex flex-wrap gap-1.5">
+              <button id="tm-import" type="button" class="${btn}" title="Shrink any picture to 32×32 using the brick palette">Import Image…</button>
+              <button id="tm-clear" type="button" class="${btn}">Clear</button>
+              <input id="tm-file" type="file" accept="image/*" class="hidden" />
+            </div>
+            <p class="text-rb-sm text-[#556375]">Right-click erases. Keys: B E G I switch tools, M mirror, Ctrl+Z / Ctrl+Y.</p>
           </div>
         </div>
       </section>
@@ -2354,11 +2399,11 @@ export function mountTShirtMakerView(
           <canvas id="tm-3d" class="block w-full h-full"></canvas>
         </div>
         <div>
-          <label class="block font-bold text-[#243040] mb-1">T-Shirt Name</label>
+          <label for="tm-name" class="block font-bold text-[#243040] mb-1">T-Shirt Name</label>
           <input id="tm-name" type="text" maxlength="36" value="${esc(`${platformApi.getActiveUsername()}'s Pixel Tee`)}" class="w-full rb-input px-2.5 py-1.5" />
         </div>
         <div>
-          <label class="block font-bold text-[#243040] mb-1">Price in Tix (0–100 Tix)</label>
+          <label for="tm-price" class="block font-bold text-[#243040] mb-1">Price in Tix (0–100 Tix)</label>
           <input id="tm-price" type="number" min="0" max="100" value="20" class="w-full rb-input px-2.5 py-1.5 tabular-nums" />
         </div>
         <button id="tm-publish" type="button" class="rbx-btn-play w-full py-2.5 rounded text-sm">${isOffline ? 'Save Local T-Shirt' : 'Publish to Catalog'}</button>
@@ -2366,83 +2411,255 @@ export function mountTShirtMakerView(
     </div>
   `;
 
-  const grid = container.querySelector('#tm-grid') as HTMLCanvasElement;
+  const $ = <T extends HTMLElement>(sel: string) => container.querySelector(sel) as T;
+  const grid = $<HTMLCanvasElement>('#tm-grid');
   const gctx = grid.getContext('2d')!;
-  const avCanvas = container.querySelector('#tm-3d') as HTMLCanvasElement;
+  const avCanvas = $<HTMLCanvasElement>('#tm-3d');
+  const fileInput = $<HTMLInputElement>('#tm-file');
   const previewAv = { ...platformApi.getActiveAvatar(), tshirt: 0 };
   const vp = new AvatarViewport(avCanvas, previewAv, pixels);
 
-  const redrawGrid = () => {
-    gctx.fillStyle = '#f1f5f9';
-    gctx.fillRect(0, 0, 320, 320);
-    for (let r = 0; r < 16; r++) {
-      for (let c = 0; c < 16; c++) {
-        const v = pixels[r * 16 + c];
-        if (v > 0) {
-          gctx.fillStyle = BRICK_PALETTE[v - 1].hex;
-          gctx.fillRect(c * 20, r * 20, 20, 20);
-        }
+  const mirrorOf = (i: number) => i - (i % TS) + (TS - 1 - (i % TS));
+  const redrawGrid = (syncPreview = true) => {
+    for (let i = 0; i < N; i++) {
+      const r = Math.floor(i / TS);
+      const c = i % TS;
+      const v = pixels[i];
+      // checkerboard shows transparency
+      gctx.fillStyle = v > 0 ? BRICK_PALETTE[v - 1].hex : (r + c) % 2 ? '#e2e8f0' : '#f8fafc';
+      gctx.fillRect(c * CELL, r * CELL, CELL, CELL);
+      if (showGrid) {
         gctx.strokeStyle = 'rgba(0,0,0,0.10)';
-        gctx.strokeRect(c * 20, r * 20, 20, 20);
+        gctx.strokeRect(c * CELL + 0.5, r * CELL + 0.5, CELL - 1, CELL - 1);
       }
     }
-    vp.setAvatar(previewAv, pixels);
-  };
-  redrawGrid();
-
-  const paintAt = (e: PointerEvent) => {
-    const rect = grid.getBoundingClientRect();
-    const c = Math.floor(((e.clientX - rect.left) / rect.width) * 16);
-    const r = Math.floor(((e.clientY - rect.top) / rect.height) * 16);
-    if (c >= 0 && c < 16 && r >= 0 && r < 16) {
-      pixels[r * 16 + c] = activeColor;
-      redrawGrid();
+    if (showGrid) {
+      gctx.strokeStyle = 'rgba(19,74,138,0.35)';
+      gctx.beginPath();
+      gctx.moveTo(256, 0); gctx.lineTo(256, 512);
+      gctx.moveTo(0, 256); gctx.lineTo(512, 256);
+      gctx.stroke();
     }
+    if (hoverCell >= 0) {
+      gctx.lineWidth = 2;
+      gctx.strokeStyle = '#196ec7';
+      for (const i of mirror ? [hoverCell, mirrorOf(hoverCell)] : [hoverCell]) {
+        gctx.strokeRect((i % TS) * CELL + 1, Math.floor(i / TS) * CELL + 1, CELL - 2, CELL - 2);
+      }
+      gctx.lineWidth = 1;
+    }
+    if (syncPreview) vp.setAvatar(previewAv, pixels);
   };
+
+  const syncUi = () => {
+    container.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.tool === tool)));
+    $('#tm-mirror').setAttribute('aria-pressed', String(mirror));
+    $('#tm-gridt').setAttribute('aria-pressed', String(showGrid));
+    $<HTMLButtonElement>('#tm-undo').disabled = undoStack.length === 0;
+    $<HTMLButtonElement>('#tm-redo').disabled = redoStack.length === 0;
+    container.querySelectorAll<HTMLButtonElement>('[data-tcol]').forEach((x) => {
+      const on = Number(x.dataset.tcol) === activeColor;
+      x.classList.toggle('ring-2', on);
+      x.classList.toggle('ring-[#196ec7]', on);
+      x.classList.toggle('border-black', on);
+      x.setAttribute('aria-pressed', String(on));
+    });
+    const sw = activeColor > 0 ? BRICK_PALETTE[activeColor - 1] : null;
+    $('#tm-swatch').style.background = sw ? sw.hex : checker;
+    $('#tm-colname').textContent = sw ? sw.name : 'Transparent';
+  };
+
+  // pixels is mutated in place: AvatarViewport keeps a reference to it
+  const replacePixels = (next: number[]) => {
+    pixels.splice(0, N, ...next);
+    redrawGrid();
+    syncUi();
+  };
+  const pushUndo = () => {
+    undoStack.push([...pixels]);
+    if (undoStack.length > 100) undoStack.shift();
+    redoStack.length = 0;
+  };
+  const commit = (next: number[]) => {
+    pushUndo();
+    replacePixels(next);
+  };
+  const undo = () => {
+    const prev = undoStack.pop();
+    if (!prev) return;
+    redoStack.push([...pixels]);
+    replacePixels(prev);
+  };
+  const redo = () => {
+    const next = redoStack.pop();
+    if (!next) return;
+    undoStack.push([...pixels]);
+    replacePixels(next);
+  };
+
+  const cellAt = (e: PointerEvent) => {
+    const rect = grid.getBoundingClientRect();
+    const c = Math.floor(((e.clientX - rect.left) / rect.width) * TS);
+    const r = Math.floor(((e.clientY - rect.top) / rect.height) * TS);
+    return c >= 0 && c < TS && r >= 0 && r < TS ? r * TS + c : -1;
+  };
+  const setCell = (i: number, v: number) => {
+    const targets = mirror ? [i, mirrorOf(i)] : [i];
+    let changed = false;
+    for (const t of targets) {
+      if (pixels[t] !== v) { pixels[t] = v; changed = true; }
+    }
+    return changed;
+  };
+
   const onPointerDown = (e: PointerEvent) => {
+    const i = cellAt(e);
+    if (i < 0) return;
+    const erase = e.button === 2 || tool === 'eraser';
+    if (tool === 'picker' && !erase) {
+      activeColor = pixels[i];
+      tool = activeColor > 0 ? 'pencil' : 'eraser';
+      syncUi();
+      return;
+    }
+    if (tool === 'fill' && !erase) {
+      const next = [...pixels];
+      const a = floodFill(next, i, activeColor);
+      const b = mirror && floodFill(next, mirrorOf(i), activeColor);
+      if (a || b) commit(next);
+      return;
+    }
+    pushUndo();
+    syncUi();
     painting = true;
+    strokeColor = erase ? 0 : activeColor;
     try {
       grid.setPointerCapture(e.pointerId);
     } catch {
       // Ignore synthetic events without an active pointer
     }
-    paintAt(e);
+    if (setCell(i, strokeColor)) redrawGrid();
   };
   const onPointerMove = (e: PointerEvent) => {
-    if (painting) paintAt(e);
+    const i = cellAt(e);
+    const hoverChanged = i !== hoverCell;
+    hoverCell = i;
+    if (painting && i >= 0 && setCell(i, strokeColor)) redrawGrid();
+    else if (hoverChanged) redrawGrid(false);
   };
   const onPointerUp = () => {
     painting = false;
   };
+  const onPointerLeave = () => {
+    hoverCell = -1;
+    redrawGrid(false);
+  };
+  const onContextMenu = (e: Event) => e.preventDefault();
   grid.addEventListener('pointerdown', onPointerDown);
   grid.addEventListener('pointermove', onPointerMove);
+  grid.addEventListener('pointerleave', onPointerLeave);
   grid.addEventListener('pointerup', onPointerUp);
   grid.addEventListener('pointercancel', onPointerUp);
+  grid.addEventListener('contextmenu', onContextMenu);
   window.addEventListener('pointerup', onPointerUp);
   window.addEventListener('pointercancel', onPointerUp);
 
+  const toolKeys: Record<string, Tool> = { b: 'pencil', e: 'eraser', g: 'fill', i: 'picker' };
+  const onKey = (e: KeyboardEvent) => {
+    const t = e.target as HTMLElement | null;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+    const k = e.key.toLowerCase();
+    const plain = !e.ctrlKey && !e.metaKey && !e.altKey;
+    if ((e.ctrlKey || e.metaKey) && (k === 'z' || k === 'y')) {
+      e.preventDefault();
+      if (k === 'y' || e.shiftKey) redo();
+      else undo();
+    } else if (plain && toolKeys[k]) {
+      tool = toolKeys[k];
+      syncUi();
+    } else if (plain && k === 'm') {
+      mirror = !mirror;
+      syncUi();
+      redrawGrid(false);
+    }
+  };
+  window.addEventListener('keydown', onKey);
+
+  container.querySelectorAll<HTMLButtonElement>('[data-tool]').forEach((b) => {
+    b.addEventListener('click', () => {
+      tool = b.dataset.tool as Tool;
+      syncUi();
+    });
+  });
   container.querySelectorAll<HTMLButtonElement>('[data-tcol]').forEach((b) => {
     b.addEventListener('click', () => {
       activeColor = Number(b.dataset.tcol);
-      container.querySelectorAll<HTMLButtonElement>('[data-tcol]').forEach((x) => {
-        x.classList.toggle('ring-2', Number(x.dataset.tcol) === activeColor);
-        x.classList.toggle('ring-[#196ec7]', Number(x.dataset.tcol) === activeColor);
-      });
+      if (activeColor === 0) tool = 'eraser';
+      else if (tool === 'eraser' || tool === 'picker') tool = 'pencil';
+      syncUi();
     });
   });
-  container.querySelector('#tm-clear')?.addEventListener('click', () => {
-    pixels.fill(0);
-    redrawGrid();
+  $('#tm-mirror').addEventListener('click', () => {
+    mirror = !mirror;
+    syncUi();
   });
-  container.querySelector('#tm-publish')?.addEventListener('click', async () => {
+  $('#tm-gridt').addEventListener('click', () => {
+    showGrid = !showGrid;
+    syncUi();
+    redrawGrid(false);
+  });
+  $('#tm-undo').addEventListener('click', undo);
+  $('#tm-redo').addEventListener('click', redo);
+  const transforms: Record<string, (px: number[]) => number[]> = {
+    fliph: flipH,
+    flipv: flipV,
+    left: (px) => shift(px, -1, 0),
+    right: (px) => shift(px, 1, 0),
+    up: (px) => shift(px, 0, -1),
+    down: (px) => shift(px, 0, 1),
+  };
+  container.querySelectorAll<HTMLButtonElement>('[data-tx]').forEach((b) => {
+    b.addEventListener('click', () => commit(transforms[b.dataset.tx!](pixels)));
+  });
+  $('#tm-clear').addEventListener('click', () => commit(new Array<number>(N).fill(0)));
+  $('#tm-import').addEventListener('click', () => fileInput.click());
+  fileInput.addEventListener('change', () => {
+    const file = fileInput.files?.[0];
+    fileInput.value = '';
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const off = document.createElement('canvas');
+      off.width = TS;
+      off.height = TS;
+      const octx = off.getContext('2d')!;
+      octx.imageSmoothingQuality = 'high';
+      // contain-fit so non-square pictures keep their aspect ratio
+      const s = Math.min(TS / img.width, TS / img.height);
+      const w = img.width * s;
+      const h = img.height * s;
+      octx.drawImage(img, (TS - w) / 2, (TS - h) / 2, w, h);
+      commit(quantizeRGBA(octx.getImageData(0, 0, TS, TS).data));
+      cb.onToast('Image imported. Touch it up with the Pencil.');
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      cb.onToast('Could not read that image.');
+    };
+    img.src = url;
+  });
+
+  $('#tm-publish').addEventListener('click', async () => {
     if (platformApi.isOnlineMode() && !platformApi.currentUser) {
       cb.onRequireAuth();
       return;
     }
-    const name = (container.querySelector('#tm-name') as HTMLInputElement).value.trim() || 'Custom Pixel Tee';
-    const price = Math.max(0, Math.min(100, Number((container.querySelector('#tm-price') as HTMLInputElement).value) || 0));
+    const name = $<HTMLInputElement>('#tm-name').value.trim() || 'Custom Pixel Tee';
+    const price = Math.max(0, Math.min(100, Number($<HTMLInputElement>('#tm-price').value) || 0));
     try {
-      const item = await platformApi.publishCustomTShirt(name, 'Custom 16×16 pixel-art T-Shirt.', price, [...pixels]);
+      const item = await platformApi.publishCustomTShirt(name, 'Custom 32×32 pixel-art T-Shirt.', price, [...pixels]);
       cb.onToast(`Saved "${item.name}"!`);
       cb.onOpenCatalogItem(`custom-tshirt:${item.id}`);
     } catch (err) {
@@ -2450,18 +2667,26 @@ export function mountTShirtMakerView(
     }
   });
 
+  redrawGrid();
+  syncUi();
+
   return {
     dispose: () => {
       grid.removeEventListener('pointerdown', onPointerDown);
       grid.removeEventListener('pointermove', onPointerMove);
+      grid.removeEventListener('pointerleave', onPointerLeave);
       grid.removeEventListener('pointerup', onPointerUp);
       grid.removeEventListener('pointercancel', onPointerUp);
+      grid.removeEventListener('contextmenu', onContextMenu);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerUp);
+      window.removeEventListener('keydown', onKey);
       vp.dispose();
     },
     setPixels: (px: number[]) => {
-      for (let i = 0; i < 256; i++) pixels[i] = px[i] || 0;
+      // legacy 16×16 shirts are upscaled 2×
+      const src = shirtRes(px.length) === 16 ? 16 : TS;
+      for (let i = 0; i < N; i++) pixels[i] = px[Math.floor(Math.floor(i / TS) * src / TS) * src + Math.floor((i % TS) * src / TS)] || 0;
       redrawGrid();
     },
   };

@@ -40,6 +40,7 @@ import {
   isItemFree,
   formatItemPrice,
   getOfficialItemDef,
+  shirtRes,
 } from '../src/engine/avatar';
 import { computeRap } from '../src/platform/economy';
 import {
@@ -1453,8 +1454,8 @@ export async function startServer(
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to publish T-Shirts.' }); return; }
     const { name, description, priceTix, pixels16 } = req.body || {};
-    if (!Array.isArray(pixels16) || pixels16.length !== 256) {
-      res.status(400).json({ error: 'T-Shirt must be a 16x16 (256 pixel) palette array.' });
+    if (!Array.isArray(pixels16) || !shirtRes(pixels16.length)) {
+      res.status(400).json({ error: 'T-Shirt must be a 16x16 (256) or 32x32 (1024 pixel) palette array.' });
       return;
     }
     const cleanPixels = pixels16.map((v: unknown) => {
