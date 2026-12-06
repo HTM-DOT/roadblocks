@@ -71,6 +71,145 @@ export interface StudioHostCallbacks {
   onRequireAuth: () => void;
 }
 
+function downloadPlaceJson(place: PublishedPlaceRecord): number {
+  const bricks = place.packedBricks ? unpackBricks(place.packedBricks) : (place.bricks || []);
+  const payload = {
+    format: 'roadblocks-place-v1',
+    title: place.title,
+    description: place.description,
+    genre: place.genre,
+    maxPlayers: place.maxPlayers,
+    tools: place.tools,
+    killPlaneY: place.killPlaneY ?? -28,
+    skybox: place.skybox || 'classic',
+    persistentWorld: !!place.persistentWorld,
+    teams: place.teams || [],
+    bricks,
+    scripts: place.scripts || [],
+    customSfx: place.customSfx || [],
+    customTools: place.customTools || [],
+    customGui: place.customGui || [],
+    customAnimations: place.customAnimations || [],
+    joints: place.joints || [],
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${(place.title || 'roadblocks-place').replace(/[^a-z0-9_-]+/gi, '-').toLowerCase()}.json`;
+  a.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return bricks.length;
+}
+
+function parseCreateHubPlaceJson(text: string): PublishedPlaceRecord {
+  const parsed = JSON.parse(text);
+  const rawBricks =
+    parsed && Array.isArray(parsed.bricks) && parsed.bricks.length > 0
+      ? parsed.bricks
+      : (parsed?.packedBricks && Array.isArray(parsed.packedBricks.rows) && parsed.packedBricks.rows.length > 0
+          ? unpackBricks(parsed.packedBricks)
+          : null);
+  if (!rawBricks || rawBricks.length === 0) {
+    throw new Error('Invalid Place JSON: missing non-empty bricks or packedBricks.');
+  }
+  const slicedRaw = rawBricks.slice(0, MAX_STUDIO_BRICKS);
+  const oldToNew = new Map<number, number>();
+  const cleanBricks: ReturnType<typeof unpackBricks> = [];
+  for (let i = 0; i < slicedRaw.length; i++) {
+    const b = slicedRaw[i];
+    if (
+      !b || !Number.isFinite(b.x) || !Number.isFinite(b.y) || !Number.isFinite(b.z) ||
+      !Number.isFinite(b.sx) || !Number.isFinite(b.sy) || !Number.isFinite(b.sz) ||
+      b.sx <= 0 || b.sy <= 0 || b.sz <= 0
+    ) continue;
+    oldToNew.set(i, cleanBricks.length);
+    cleanBricks.push({
+      x: Math.max(-512, Math.min(512, Number(b.x))),
+      y: Math.max(-64, Math.min(512, Number(b.y))),
+      z: Math.max(-512, Math.min(512, Number(b.z))),
+      sx: Math.max(0.25, Math.min(256, Number(b.sx))),
+      sy: Math.max(0.1, Math.min(256, Number(b.sy))),
+      sz: Math.max(0.25, Math.min(256, Number(b.sz))),
+      colorIdx: Math.max(0, Math.min(23, Math.floor(Number(b.colorIdx) || 0))),
+      mat: Math.max(0, Math.min(MAT_MAX, Math.floor(Number(b.mat) || 0))),
+      flags: Number.isFinite(Number(b.flags)) ? Math.max(0, Math.floor(Number(b.flags))) : 1,
+      alpha: typeof b.alpha === 'number' && Number.isFinite(b.alpha) ? Math.max(0.1, Math.min(1, b.alpha)) : undefined,
+      param: typeof b.param === 'number' && Number.isFinite(b.param) ? Math.floor(b.param) : undefined,
+      shape: typeof b.shape === 'number' ? Math.max(0, Math.min(4, Math.floor(b.shape))) : 0,
+      rotY: ((Math.floor(Number(b.rotY) || 0) % 4) + 4) & 3,
+      anchored: b.anchored === false ? false : undefined,
+      quat: Array.isArray(b.quat) && b.quat.length === 4 && b.quat.every((n: unknown) => typeof n === 'number' && Number.isFinite(n))
+        ? [b.quat[0], b.quat[1], b.quat[2], b.quat[3]] as [number, number, number, number]
+        : undefined,
+      density: typeof b.density === 'number' && Number.isFinite(b.density) ? Math.max(0.1, b.density) : undefined,
+      friction: typeof b.friction === 'number' && Number.isFinite(b.friction) ? Math.max(0.02, b.friction) : undefined,
+      restitution: typeof b.restitution === 'number' && Number.isFinite(b.restitution) ? Math.max(0, Math.min(0.95, b.restitution)) : undefined,
+      tag: typeof b.tag === 'string' && b.tag.trim() ? b.tag.trim().slice(0, 32) : undefined,
+      prompt: typeof b.prompt === 'string' && b.prompt.trim() ? b.prompt.trim().slice(0, 48) : undefined,
+      clickDist: typeof b.clickDist === 'number' && Number.isFinite(b.clickDist) ? Math.max(2, Math.min(256, b.clickDist)) : undefined,
+      moveAxis: typeof b.moveAxis === 'number' ? Math.max(0, Math.min(3, Math.floor(b.moveAxis))) : undefined,
+      moveAmp: typeof b.moveAmp === 'number' && Number.isFinite(b.moveAmp) ? b.moveAmp : undefined,
+      moveFreq: typeof b.moveFreq === 'number' && Number.isFinite(b.moveFreq) ? b.moveFreq : undefined,
+      movePhase: typeof b.movePhase === 'number' && Number.isFinite(b.movePhase) ? b.movePhase : undefined,
+    });
+  }
+  if (cleanBricks.length === 0) throw new Error('No valid bricks found in JSON.');
+  const remappedJoints: JointDef[] = [];
+  if (Array.isArray(parsed.joints)) {
+    for (const j of parsed.joints.slice(0, 256)) {
+      if (!j || typeof j !== 'object') continue;
+      const na = oldToNew.get(Number(j.brickA));
+      const nb = oldToNew.get(Number(j.brickB));
+      if (na !== undefined && nb !== undefined) {
+        remappedJoints.push({ ...j, brickA: na, brickB: nb });
+      }
+    }
+  }
+  const genre: PublishedPlaceRecord['genre'] =
+    typeof parsed.genre === 'string' && ['Social', 'Obby', 'Fighting', 'Destruction', 'Survival'].includes(parsed.genre)
+      ? parsed.genre
+      : 'Social';
+  const now = Date.now();
+  return {
+    id: '',
+    creatorId: platformApi.isOfflineMode() ? 'offline-local' : (platformApi.currentUser?.id || 'offline-local'),
+    creatorName: platformApi.getActiveUsername(),
+    title: typeof parsed.title === 'string' && parsed.title.trim() ? parsed.title.trim().slice(0, 48) : 'Imported Place',
+    description: typeof parsed.description === 'string' ? parsed.description.trim().slice(0, 400) : '',
+    genre,
+    maxPlayers: typeof parsed.maxPlayers === 'number' && Number.isFinite(parsed.maxPlayers) ? Math.min(8, Math.max(2, Math.floor(parsed.maxPlayers))) : 8,
+    tools: Array.isArray(parsed.tools) ? parsed.tools.slice(0, 6).map(Number) : [TOOL_SWORD],
+    brickCount: cleanBricks.length,
+    bricks: cleanBricks,
+    scripts: Array.isArray(parsed.scripts)
+      ? parsed.scripts.filter((sc: any) => sc && typeof sc.id === 'string' && typeof sc.name === 'string' && Array.isArray(sc.stacks)).slice(0, 24)
+      : [],
+    customSfx: Array.isArray(parsed.customSfx) ? parsed.customSfx.slice(0, 32) : [],
+    customTools: Array.isArray(parsed.customTools) ? parsed.customTools.slice(0, 16) : [],
+    customGui: Array.isArray(parsed.customGui) ? parsed.customGui : [],
+    customAnimations: Array.isArray(parsed.customAnimations) ? sanitizeAnimations(parsed.customAnimations) : [],
+    joints: remappedJoints,
+    teams: Array.isArray(parsed.teams)
+      ? parsed.teams.slice(0, 16).map((t: any) => {
+          const sw = BRICK_PALETTE[Number(t?.colorIdx)] || BRICK_PALETTE[0];
+          return { ...t, hex: sanitizeHexColor(t?.hex, sw.hex) };
+        })
+      : [],
+    killPlaneY: typeof parsed.killPlaneY === 'number' && Number.isFinite(parsed.killPlaneY) ? Math.max(-256, Math.min(256, parsed.killPlaneY)) : -28,
+    persistentWorld: typeof parsed.persistentWorld === 'boolean' ? parsed.persistentWorld : false,
+    skybox: typeof parsed.skybox === 'string' ? parsed.skybox : 'classic',
+    thumbCamera: { eye: [28, 20, 28], target: [0, 4, 0] },
+    thumbDataUrl: '',
+    visits: 0,
+    likes: 0,
+    dislikes: 0,
+    favorites: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
 export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallbacks): void {
   const isOffline = platformApi.isOfflineMode();
   const user = platformApi.currentUser;
@@ -79,6 +218,7 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
   const myPlaces = visiblePlaces.filter((p) => (isOffline ? p.creatorId === 'offline-local' : (user ? p.creatorId === user.id : false)));
   const myTShirts = platformApi.getVisibleCustomCatalog().filter((t) => (isOffline ? t.creatorId === 'offline-local' : (user ? t.creatorId === user.id : false)));
   const offlineDrafts = !isOffline ? platformApi.offlinePlaces : [];
+  const offlineTShirts = !isOffline && user ? platformApi.offlineTShirts : [];
 
   container.innerHTML = `
     <div class="space-y-5">
@@ -90,6 +230,7 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
         <div class="flex flex-col gap-2 sm:w-60 shrink-0">
           <button id="cr-new-place" type="button" class="rbx-btn-play px-4 py-2 rounded text-xs">+ Open Roadblocks Studio</button>
           <button id="cr-new-tshirt" type="button" class="rbx-btn-blue px-4 py-2 rounded text-xs">+ Create 16×16 T-Shirt</button>
+          <label class="rbx-btn-grey px-4 py-1.5 rounded text-xs text-center cursor-pointer">Import JSON<input id="cr-import-json" type="file" accept=".json,application/json" class="hidden" /></label>
         </div>
       </section>
 
@@ -115,9 +256,11 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
                     <div class="p-3 space-y-2">
                       <div class="font-extrabold text-sm text-[#143d70] truncate">${esc(p.title)}</div>
                       <div class="text-[11px] text-[#556375] tabular-nums">${p.genre} · ${p.brickCount} bricks · ${p.scriptCount} scripts · ${p.visits} visits</div>
-                      <div class="flex gap-2">
+                      <div class="flex flex-wrap gap-1.5">
                         <button data-edit-place="${esc(p.id)}" type="button" class="rbx-btn-blue flex-1 py-1 rounded text-xs">Edit in Studio</button>
                         <button data-view-place="${esc(p.id)}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs">Page</button>
+                        <button data-dup-place="${esc(p.id)}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs" title="Duplicate Place">Duplicate</button>
+                        <button data-exp-place="${esc(p.id)}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs" title="Export JSON">Export</button>
                         <button data-del-place="${esc(p.id)}" data-del-title="${esc(p.title)}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs text-[#b91c1c]" title="Delete Place">Delete</button>
                       </div>
                     </div>
@@ -161,18 +304,53 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
                     <canvas data-px-preview="${esc(t.id)}" width="64" height="64" class="w-16 h-16 border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas>
                     <div class="text-xs font-extrabold text-[#16202c] truncate w-full text-center">${esc(t.name)}</div>
                     <div class="text-[11px] font-bold text-[#854d0e] tabular-nums">${t.priceTix} Tix · ${t.sales} sales</div>
+                    <button data-del-tsh="${esc(t.id)}" data-del-tsh-name="${esc(t.name)}" type="button" class="rbx-btn-grey w-full py-1 rounded text-[11px] text-[#b91c1c]">Delete</button>
                   </div>
                 `).join('')}
               </div>`
           }
         </div>
       </section>
+
+      ${offlineTShirts.length > 0 ? `
+        <!-- Explicit Offline-to-Online T-Shirt Bridge -->
+        <section class="rbx-panel overflow-hidden border-[#f59e0b]">
+          <div class="rbx-panel-header px-4 py-2 text-sm flex items-center justify-between bg-[#fffbeb]">
+            <span class="text-[#92400e]">Offline Local T-Shirts (${offlineTShirts.length})</span>
+            <span class="text-[11px] text-[#92400e]">Publish local Offline Sandbox T-Shirts to your Online account</span>
+          </div>
+          <div class="p-4 grid grid-cols-2 sm:grid-cols-4 gap-3">
+            ${offlineTShirts.map((t) => `
+              <div class="rbx-subpanel p-3 flex flex-col items-center justify-between gap-2">
+                <canvas data-off-px-preview="${esc(t.id)}" width="64" height="64" class="w-16 h-16 border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas>
+                <div class="text-xs font-extrabold text-[#16202c] truncate w-full text-center">${esc(t.name)}</div>
+                <div class="text-[11px] font-bold text-[#854d0e] tabular-nums">${t.priceTix} Tix</div>
+                <button data-pub-off-tsh="${esc(t.id)}" type="button" class="rbx-btn-play w-full py-1.5 rounded text-xs">Publish to Online</button>
+              </div>
+            `).join('')}
+          </div>
+        </section>
+      ` : ''}
     </div>
   `;
 
   container.querySelector('#cr-new-place')?.addEventListener('click', () => cb.onOpenStudio());
   container.querySelector('#cr-empty-studio')?.addEventListener('click', () => cb.onOpenStudio());
   container.querySelector('#cr-new-tshirt')?.addEventListener('click', () => cb.onOpenTShirtMaker());
+  container.querySelector<HTMLInputElement>('#cr-import-json')?.addEventListener('change', async (e) => {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      const imported = parseCreateHubPlaceJson(await file.text());
+      cb.onToast(`Imported "${imported.title}" (${(imported.bricks || []).length} bricks) into Studio!`);
+      cb.onOpenStudio(imported);
+    } catch (err) {
+      cb.onToast((err as Error).message || 'Failed to import JSON.');
+    } finally {
+      input.value = '';
+    }
+  });
   container.querySelectorAll<HTMLButtonElement>('[data-edit-place]').forEach((b) => {
     b.addEventListener('click', async () => {
       const full = await platformApi.fetchPlaceFull(b.dataset.editPlace!);
@@ -181,6 +359,57 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
   });
   container.querySelectorAll<HTMLButtonElement>('[data-view-place]').forEach((b) => {
     b.addEventListener('click', () => cb.onOpenPlaceDetail(b.dataset.viewPlace!));
+  });
+  container.querySelectorAll<HTMLButtonElement>('[data-dup-place]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      if (b.disabled) return;
+      if (!platformApi.isOfflineMode() && !platformApi.currentUser) { cb.onRequireAuth(); return; }
+      b.disabled = true;
+      try {
+        const full = await platformApi.fetchPlaceFull(b.dataset.dupPlace!);
+        if (!full) { cb.onToast('Place not found.'); return; }
+        const bricks = full.packedBricks ? unpackBricks(full.packedBricks) : (full.bricks || []);
+        const copyTitle = `${(full.title || 'Untitled').slice(0, 41)} (Copy)`;
+        const saved = await platformApi.publishPlace({
+          title: copyTitle,
+          description: full.description,
+          genre: full.genre,
+          maxPlayers: full.maxPlayers,
+          tools: full.tools,
+          bricks,
+          scripts: full.scripts,
+          killPlaneY: full.killPlaneY,
+          persistentWorld: full.persistentWorld,
+          skybox: full.skybox,
+          customSfx: full.customSfx,
+          customTools: full.customTools,
+          customGui: full.customGui,
+          customAnimations: full.customAnimations,
+          joints: full.joints,
+          teams: full.teams,
+          thumbCamera: full.thumbCamera,
+          thumbDataUrl: full.thumbDataUrl,
+        });
+        cb.onToast(`Duplicated "${saved.title}"!`);
+        renderCreateHubView(container, cb);
+      } catch (err) {
+        cb.onToast((err as Error).message || 'Failed to duplicate Place.');
+      } finally {
+        b.disabled = false;
+      }
+    });
+  });
+  container.querySelectorAll<HTMLButtonElement>('[data-exp-place]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      try {
+        const full = await platformApi.fetchPlaceFull(b.dataset.expPlace!);
+        if (!full) { cb.onToast('Place not found.'); return; }
+        const count = downloadPlaceJson(full);
+        cb.onToast(`Exported "${full.title}" (${count} bricks).`);
+      } catch (err) {
+        cb.onToast((err as Error).message || 'Failed to export Place.');
+      }
+    });
   });
   container.querySelectorAll<HTMLButtonElement>('[data-del-place]').forEach((b) => {
     b.addEventListener('click', async () => {
@@ -217,8 +446,44 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
       }
     });
   });
+  container.querySelectorAll<HTMLButtonElement>('[data-del-tsh]').forEach((b) => {
+    b.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const name = b.dataset.delTshName || 'this T-Shirt';
+      if (!(await rbConfirm('Delete T-Shirt', `Permanently delete "${name}"? This cannot be undone.`, 'Delete', true))) return;
+      try {
+        await platformApi.deleteCustomTShirt(b.dataset.delTsh!);
+        cb.onToast(`Deleted "${name}".`);
+        renderCreateHubView(container, cb);
+      } catch (err) {
+        cb.onToast((err as Error).message || 'Failed to delete T-Shirt.');
+      }
+    });
+  });
+  container.querySelectorAll<HTMLButtonElement>('[data-pub-off-tsh]').forEach((b) => {
+    b.addEventListener('click', async () => {
+      if (b.disabled) return;
+      if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
+      const item = offlineTShirts.find((x) => x.id === b.dataset.pubOffTsh);
+      if (!item) return;
+      b.disabled = true;
+      try {
+        const saved = await platformApi.publishOfflineTShirt(item);
+        cb.onToast(`Published "${saved.name}" online!`);
+        renderCreateHubView(container, cb);
+      } catch (err) {
+        cb.onToast((err as Error).message || 'Failed to publish T-Shirt.');
+      } finally {
+        b.disabled = false;
+      }
+    });
+  });
   container.querySelectorAll<HTMLCanvasElement>('canvas[data-px-preview]').forEach((c) => {
     const item = myTShirts.find((x) => x.id === c.dataset.pxPreview);
+    if (item) drawPixels16(c, item.pixels16);
+  });
+  container.querySelectorAll<HTMLCanvasElement>('canvas[data-off-px-preview]').forEach((c) => {
+    const item = offlineTShirts.find((x) => x.id === c.dataset.offPxPreview);
     if (item) drawPixels16(c, item.pixels16);
   });
 }

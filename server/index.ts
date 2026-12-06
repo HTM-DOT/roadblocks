@@ -1329,6 +1329,38 @@ export async function startServer(
     res.status(201).json({ item, user: sanitizeUserForSelf(user, repo) });
   });
 
+  app.delete('/api/catalog/tshirt/:id', rateLimit('delete', 20, 60_000), async (req, res) => {
+    const auth = authUser(req);
+    if (!auth) { res.status(401).json({ error: 'Sign in required.' }); return; }
+    const id = req.params.id;
+    const out = await repo.withEconomyLock(() => {
+      const user = repo.findUserById(auth.id);
+      if (!user) return { ok: false as const, status: 401, error: 'Sign in required.' };
+      const item = repo.state.customCatalog[id];
+      if (!item) return { ok: false as const, status: 404, error: 'Custom T-Shirt not found.' };
+      if (item.creatorId !== user.id) {
+        return { ok: false as const, status: 403, error: 'You can only delete your own T-Shirt.' };
+      }
+      delete repo.state.customCatalog[id];
+      for (const u of Object.values(repo.state.users)) {
+        if (Array.isArray(u.ownedCustomTShirts)) {
+          u.ownedCustomTShirts = u.ownedCustomTShirts.filter((tid) => tid !== id);
+        }
+        if (u.customTShirtId === id) {
+          u.customTShirtId = null;
+        }
+        if (Array.isArray(u.savedOutfits)) {
+          for (const outfit of u.savedOutfits) {
+            if (outfit.customTShirtId === id) outfit.customTShirtId = null;
+          }
+        }
+      }
+      return { ok: true as const, id };
+    });
+    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    res.json({ ok: true, id: out.id });
+  });
+
   app.post('/api/catalog/buy', rateLimit('economy', 30, 60_000), async (req, res) => {
     const auth = authUser(req);
     if (!auth) { res.status(401).json({ error: 'Sign in to purchase items.' }); return; }

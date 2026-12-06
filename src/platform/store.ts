@@ -309,6 +309,20 @@ export class OfflineSandboxStore {
     this.save();
   }
 
+  public removeOwnedCustomTShirt(id: string): void {
+    this.profile.ownedCustomTShirts = this.profile.ownedCustomTShirts.filter((tid) => tid !== id);
+    if (this.profile.customTShirtId === id) {
+      this.profile.customTShirtId = null;
+      this.profile.customTShirtPixels = null;
+    }
+    if (Array.isArray(this.profile.savedOutfits)) {
+      for (const outfit of this.profile.savedOutfits) {
+        if (outfit.customTShirtId === id) outfit.customTShirtId = null;
+      }
+    }
+    this.save();
+  }
+
   public isFaceUnlocked(faceId: number): boolean {
     const def = FACE_DEFS.find((f) => f.id === faceId);
     if (!def || isItemFree(def)) return true;

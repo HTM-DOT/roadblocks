@@ -1306,3 +1306,222 @@ test('Bloco 3 #1/#2/#3: PlatformClient waits for auth_ok, restores prevHandler o
     if (prevStorage !== undefined) (globalThis as unknown as { localStorage: Storage }).localStorage = prevStorage;
   }
 });
+
+test('Offline fetchLeaderboards().topPlaces resolves official and offline places from store.recordVisit', async () => {
+  const mem = new Map<string, string>();
+  const prevStorage = (globalThis as unknown as { localStorage?: Storage }).localStorage;
+  const prevWindow = (globalThis as unknown as { window?: unknown }).window;
+  (globalThis as unknown as { localStorage: Storage }).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, String(v)); },
+    removeItem: (k: string) => { mem.delete(k); },
+    clear: () => { mem.clear(); },
+    key: (i: number) => Array.from(mem.keys())[i] ?? null,
+    get length() { return mem.size; },
+  } as Storage;
+  (globalThis as unknown as { window: unknown }).window = {
+    location: { origin: 'http://localhost:3000', protocol: 'http:', host: 'localhost:3000', hostname: 'localhost', search: '' },
+  };
+  try {
+    const { PlatformClient } = await import('./api');
+    const { store } = await import('./store');
+
+    const client = new PlatformClient();
+    client.appMode = 'offline';
+    client.mode = 'offline';
+
+    // Reset visitsByPlace cleanly for this test
+    store.get().stats.visitsByPlace = {};
+
+    const localPlace = await client.publishPlace({
+      title: 'My Offline Tower',
+      description: 'Local build',
+      genre: 'Obby',
+      maxPlayers: 8,
+      tools: [],
+      bricks: [{ x: 0, y: 1, z: 0, sx: 4, sy: 2, sz: 4, colorIdx: 0, mat: 0, flags: 1 }],
+      thumbCamera: { eye: [10, 10, 10], target: [0, 0, 0] },
+      thumbDataUrl: '',
+    });
+
+    store.recordVisit('crossroads');
+    store.recordVisit('crossroads');
+    store.recordVisit('crossroads');
+    store.recordVisit(localPlace.id);
+    store.recordVisit(localPlace.id);
+    store.recordVisit('doomspire');
+    store.recordVisit('deleted-unknown-place');
+    store.get().stats.visitsByPlace['sfoth'] = 0;
+
+    const lb = await client.fetchLeaderboards();
+    assert.equal(lb.topPlaces.length, 3);
+    assert.deepEqual(lb.topPlaces[0], {
+      id: 'crossroads',
+      title: 'Crossroads',
+      creatorName: 'Roadblocks',
+      visits: 3,
+      isOfficial: true,
+    });
+    assert.deepEqual(lb.topPlaces[1], {
+      id: localPlace.id,
+      title: 'My Offline Tower',
+      creatorName: store.get().username,
+      visits: 2,
+      isOfficial: false,
+    });
+    assert.equal(lb.topPlaces[2].id, 'doomspire');
+    assert.equal(lb.topPlaces[2].visits, 1);
+    assert.equal(lb.topPlaces[2].isOfficial, true);
+  } finally {
+    if (prevWindow !== undefined) (globalThis as unknown as { window: unknown }).window = prevWindow;
+    if (prevStorage !== undefined) (globalThis as unknown as { localStorage: Storage }).localStorage = prevStorage;
+  }
+});
+
+test('Offline deleteCustomTShirt removes from offlineTShirts, persists, and clears active customTShirtId', async () => {
+  const mem = new Map<string, string>();
+  const prevStorage = (globalThis as unknown as { localStorage?: Storage }).localStorage;
+  const prevWindow = (globalThis as unknown as { window?: unknown }).window;
+  (globalThis as unknown as { localStorage: Storage }).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, String(v)); },
+    removeItem: (k: string) => { mem.delete(k); },
+    clear: () => { mem.clear(); },
+    key: (i: number) => Array.from(mem.keys())[i] ?? null,
+    get length() { return mem.size; },
+  } as Storage;
+  (globalThis as unknown as { window: unknown }).window = {
+    location: { origin: 'http://localhost:3000', protocol: 'http:', host: 'localhost:3000', hostname: 'localhost', search: '' },
+  };
+  try {
+    const { PlatformClient } = await import('./api');
+    const { store } = await import('./store');
+
+    const client = new PlatformClient();
+    client.appMode = 'offline';
+    client.mode = 'offline';
+
+    const pixels = new Array(256).fill(3);
+    const created = await client.publishCustomTShirt('Retro Star', 'Local pixel tee', 10, pixels);
+    assert.ok(client.offlineTShirts.some((t) => t.id === created.id));
+    assert.equal(store.get().customTShirtId, created.id);
+    assert.ok(store.get().ownedCustomTShirts.includes(created.id));
+
+    let emitted = 0;
+    const unsub = client.subscribe(() => { emitted++; });
+    await client.deleteCustomTShirt(created.id);
+    unsub();
+
+    assert.equal(client.offlineTShirts.some((t) => t.id === created.id), false);
+    assert.equal(store.get().ownedCustomTShirts.includes(created.id), false);
+    assert.equal(store.get().customTShirtId, null);
+    assert.equal(store.get().customTShirtPixels, null);
+    const saved = JSON.parse(mem.get('roadblocks_offline_tshirts_v1') || '[]') as Array<{ id: string }>;
+    assert.equal(saved.some((t) => t.id === created.id), false);
+    assert.ok(emitted >= 1);
+  } finally {
+    if (prevWindow !== undefined) (globalThis as unknown as { window: unknown }).window = prevWindow;
+    if (prevStorage !== undefined) (globalThis as unknown as { localStorage: Storage }).localStorage = prevStorage;
+  }
+});
+
+test('PlatformClient pendingInboundTradesCount tracks refreshSocial, fetchTrades, respondToTrade, logout, and offline switch', async () => {
+  const mem = new Map<string, string>();
+  const prevStorage = (globalThis as unknown as { localStorage?: Storage }).localStorage;
+  const prevWindow = (globalThis as unknown as { window?: unknown }).window;
+  const prevFetch = globalThis.fetch;
+  (globalThis as unknown as { localStorage: Storage }).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, String(v)); },
+    removeItem: (k: string) => { mem.delete(k); },
+    clear: () => { mem.clear(); },
+    key: (i: number) => Array.from(mem.keys())[i] ?? null,
+    get length() { return mem.size; },
+  } as Storage;
+  (globalThis as unknown as { window: unknown }).window = {
+    location: { origin: 'http://localhost:3000', protocol: 'http:', host: 'localhost:3000', hostname: 'localhost', search: '' },
+  };
+  try {
+    const { PlatformClient } = await import('./api');
+    const { store } = await import('./store');
+
+    const client = new PlatformClient();
+    client.appMode = 'online';
+    client.mode = 'online';
+    client.serverUrl = 'http://127.0.0.1:9999';
+    const user = {
+      id: 'u-me',
+      username: 'TraderMe',
+      createdAt: 1,
+      tix: 50,
+      roadbux: 50,
+      bio: '',
+      statusBlurb: '',
+      avatar: store.get().avatar,
+      customTShirtId: null,
+      customTShirtPixels: null,
+      ownedHats: [],
+      ownedFaces: [],
+      ownedTShirts: [],
+      ownedCustomTShirts: [],
+      badges: {},
+      favorites: [],
+      votes: {},
+      stats: { totalWins: 0, totalKos: 0, roundsPlayed: 0, obbyBestSec: null, visitsByPlace: {}, recentlyPlayed: [] },
+    };
+    client.currentUser = user;
+
+    let tradesPayload = [
+      { id: 't1', fromUserId: 'u-other', toUserId: 'u-me', status: 'pending', offerInstanceIds: [], offerBux: 10, requestInstanceIds: [], requestBux: 0, createdAt: 1 },
+      { id: 't2', fromUserId: 'u-other', toUserId: 'u-me', status: 'pending', offerInstanceIds: [], offerBux: 20, requestInstanceIds: [], requestBux: 0, createdAt: 2 },
+      { id: 't3', fromUserId: 'u-me', toUserId: 'u-other', status: 'pending', offerInstanceIds: [], offerBux: 5, requestInstanceIds: [], requestBux: 0, createdAt: 3 },
+      { id: 't4', fromUserId: 'u-other', toUserId: 'u-me', status: 'declined', offerInstanceIds: [], offerBux: 5, requestInstanceIds: [], requestBux: 0, createdAt: 4 },
+    ];
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/friends')) {
+        return new Response(JSON.stringify({ friends: [], incoming: [], outgoing: [] }), { status: 200 });
+      }
+      if (url.endsWith('/api/notifications')) {
+        return new Response(JSON.stringify({ notifications: [], unread: 0 }), { status: 200 });
+      }
+      if (url.endsWith('/api/trades')) {
+        return new Response(JSON.stringify({ trades: tradesPayload, usersById: {}, instancesById: {} }), { status: 200 });
+      }
+      if (url.includes('/api/trades/t1/decline')) {
+        tradesPayload = tradesPayload.map((t) => (t.id === 't1' ? { ...t, status: 'declined' } : t));
+        return new Response(JSON.stringify({ trade: tradesPayload[0], user }), { status: 200 });
+      }
+      if (url.endsWith('/api/catalog')) {
+        return new Response(JSON.stringify({ customItems: [], sales: {} }), { status: 200 });
+      }
+      if (url.endsWith('/api/auth/logout')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    }) as typeof fetch;
+
+    await client.refreshSocial();
+    assert.equal(client.pendingInboundTradesCount, 2);
+
+    await client.respondToTrade('t1', 'decline');
+    assert.equal(client.pendingInboundTradesCount, 1);
+
+    tradesPayload = [];
+    await client.fetchTrades();
+    assert.equal(client.pendingInboundTradesCount, 0);
+
+    client.pendingInboundTradesCount = 3;
+    await client.logout();
+    assert.equal(client.pendingInboundTradesCount, 0);
+
+    client.pendingInboundTradesCount = 4;
+    await client.chooseMode('offline');
+    assert.equal(client.pendingInboundTradesCount, 0);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevWindow !== undefined) (globalThis as unknown as { window: unknown }).window = prevWindow;
+    if (prevStorage !== undefined) (globalThis as unknown as { localStorage: Storage }).localStorage = prevStorage;
+  }
+});

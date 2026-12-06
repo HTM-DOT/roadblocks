@@ -184,7 +184,11 @@ export class InPageGameClient implements HudBridge {
   private clickBadgeTextEl!: HTMLElement;
   private touchHudEl!: HTMLElement;
   private touchInteractBtn!: HTMLButtonElement;
+  private touchShiftBtn: HTMLButtonElement | null = null;
+  private touchAimBtn: HTMLButtonElement | null = null;
   private touchEnabled = false;
+  private lastPersistedShiftLock = false;
+  private lastPersistedMuted = false;
   private joyTouchId: number | null = null;
   private camTouchId: number | null = null;
   private camTouchLastX = 0;
@@ -267,9 +271,17 @@ export class InPageGameClient implements HudBridge {
         } else if (ev.type === 'round') this.sessionRounds++;
         else if (ev.type === 'chat') this.sessionChat = true;
       },
+      onHasGamepass: (passId: string) => platformApi.ownsGamepass(passId, this.currentPlaceId),
       onPlayersChanged: () => this.syncHostBeacon(),
       onCanvasReplaced: (nextCanvas) => this.rebindCanvasTouch(nextCanvas),
     });
+
+    if (prof.settings.muted === true) {
+      this.engine.sound.setMuted(true);
+      this.audioBtn.textContent = 'SFX Off';
+    }
+    this.lastPersistedShiftLock = this.engine.shiftLock;
+    this.lastPersistedMuted = this.engine.sound.isMuted();
 
     this.globalKeyHandler = (e: KeyboardEvent) => {
       if (this.disposed) return;
@@ -304,7 +316,7 @@ export class InPageGameClient implements HudBridge {
     const uname = platformApi.getActiveUsername();
     const uav = platformApi.getActiveAvatar();
     const uCustom = platformApi.getActiveCustomTShirtPixels();
-    if (place) store.recordVisit(place.id);
+    if (place || platformApi.isOfflineMode()) store.recordVisit(this.currentPlaceId);
     platformApi.visitPlace(this.currentPlaceId);
 
     this.roomCode = (this.req.roomCode || Math.random().toString(36).slice(2, 6)).toUpperCase();
@@ -535,6 +547,10 @@ export class InPageGameClient implements HudBridge {
           </div>
           <!-- Bottom-Right Tactile Action Buttons -->
           <div class="pointer-events-auto fixed bottom-20 right-5 flex flex-col items-end gap-2.5 touch-none select-none">
+            <div class="flex items-center gap-2">
+              <button id="gc-touch-shiftlock" type="button" class="px-2.5 py-1.5 rounded-full bg-black/50 border-2 border-white/50 text-white text-[11px] font-black shadow-lg active:translate-y-px">SHIFT</button>
+              <button id="gc-touch-aim" type="button" class="px-2.5 py-1.5 rounded-full bg-black/50 border-2 border-white/50 text-white text-[11px] font-black shadow-lg active:translate-y-px">AIM</button>
+            </div>
             <button id="gc-t-interact" type="button" class="hidden px-3.5 py-2 rounded-full bg-[#ffd426] border-2 border-[#7a4b00] text-[#3d2600] text-xs font-black shadow-lg active:translate-y-px">E · INTERACT</button>
             <div class="flex items-center gap-2.5">
               <button id="gc-t-lunge" type="button" class="w-14 h-14 rounded-full bg-[#853d04e6] border-2 border-white/50 text-white text-[11px] font-black shadow-lg active:translate-y-px">LUNGE</button>
@@ -590,6 +606,8 @@ export class InPageGameClient implements HudBridge {
     this.clickBadgeTextEl = this.container.querySelector('#gc-click-text') as HTMLElement;
     this.touchHudEl = this.container.querySelector('#gc-touch-hud') as HTMLElement;
     this.touchInteractBtn = this.container.querySelector('#gc-t-interact') as HTMLButtonElement;
+    this.touchShiftBtn = this.container.querySelector('#gc-touch-shiftlock');
+    this.touchAimBtn = this.container.querySelector('#gc-touch-aim');
     const savedTouch = store.get().settings.touchControls;
     this.touchEnabled = typeof savedTouch === 'boolean'
       ? savedTouch
@@ -673,10 +691,15 @@ export class InPageGameClient implements HudBridge {
       this.lbVisible = !this.lbVisible;
       this.syncLeaderboardVisibility();
     });
-    this.shiftBtn.addEventListener('click', () => this.engine.toggleShiftLock());
+    this.shiftBtn.addEventListener('click', () => {
+      this.engine.toggleShiftLock();
+      this.persistShiftLock(this.engine.shiftLock);
+    });
     this.audioBtn.addEventListener('click', () => {
-      this.engine.sound.setMuted(!this.engine.sound.isMuted());
-      this.audioBtn.textContent = this.engine.sound.isMuted() ? 'SFX Off' : 'SFX On';
+      const nextMuted = !this.engine.sound.isMuted();
+      this.engine.sound.setMuted(nextMuted);
+      this.persistMuted(nextMuted);
+      this.audioBtn.textContent = nextMuted ? 'SFX Off' : 'SFX On';
     });
     this.container.querySelector('#gc-stop-test')?.addEventListener('click', () => this.leaveGame());
     this.dsPanelEl = this.container.querySelector('#gc-ds-panel');
@@ -852,6 +875,27 @@ export class InPageGameClient implements HudBridge {
     bindTouchHold('#gc-t-use', BTN_USE);
     bindTouchHold('#gc-t-lunge', BTN_LUNGE);
     bindTouchHold('#gc-t-interact', BTN_INTERACT);
+    this.touchShiftBtn?.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      this.engine.toggleShiftLock();
+      this.persistShiftLock(this.engine.shiftLock);
+    });
+    this.touchAimBtn?.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyV', key: 'v', bubbles: true }));
+    });
+  }
+
+  private persistShiftLock(next: boolean): void {
+    if (next === this.lastPersistedShiftLock) return;
+    this.lastPersistedShiftLock = next;
+    store.updateSettings({ shiftLock: next });
+  }
+
+  private persistMuted(next: boolean): void {
+    if (next === this.lastPersistedMuted) return;
+    this.lastPersistedMuted = next;
+    store.updateSettings({ muted: next });
   }
 
   private bindCanvasTouch(c: HTMLCanvasElement): void {
@@ -924,6 +968,12 @@ export class InPageGameClient implements HudBridge {
 
     if (this.menuTab === 'main') {
       const status = this.engine.net.statusText;
+      const isOffline = platformApi.isOfflineMode();
+      const myVote = isOffline ? store.get().votes[this.currentPlaceId] : platformApi.currentUser?.votes[this.currentPlaceId];
+      const isLiked = myVote === 'up';
+      const isFav = isOffline
+        ? store.get().favorites.includes(this.currentPlaceId)
+        : Boolean(platformApi.currentUser?.favorites.includes(this.currentPlaceId));
       this.menuBodyEl.innerHTML = `
         <div class="flex flex-col gap-2.5">
           <div class="rbx-subpanel px-3 py-2 flex items-center justify-between text-xs">
@@ -931,14 +981,66 @@ export class InPageGameClient implements HudBridge {
             ${this.roomCode ? `<span class="font-mono text-rb-warning font-bold">Room: ${escapeHtml(this.roomCode)}</span>` : ''}
           </div>
           <button id="m-resume" type="button" class="rbx-btn-play font-extrabold py-2.5 rounded cursor-pointer text-sm">Resume Game</button>
-          <button id="m-reset" type="button" class="rbx-btn-grey font-bold py-2 rounded cursor-pointer text-sm">Reset Character (Shift+R)</button>
-          <button id="m-leave" type="button" class="rbx-btn-red py-2.5 rounded cursor-pointer text-sm font-extrabold mt-2">Leave Game & Return to Place Page</button>
+          <div class="grid grid-cols-2 gap-2">
+            <button id="m-reset" type="button" class="rbx-btn-grey font-bold py-2 rounded cursor-pointer text-xs">Reset Character (Shift+R)</button>
+            <button id="m-rejoin" type="button" class="rbx-btn-blue font-bold py-2 rounded cursor-pointer text-xs">Rejoin / Switch Server</button>
+          </div>
+          <div class="grid grid-cols-2 gap-2">
+            <button id="m-like" type="button" class="${isLiked ? 'rbx-btn-blue' : 'rbx-btn-grey'} font-bold py-1.5 rounded cursor-pointer text-xs inline-flex items-center justify-center gap-1.5">${uiIcon('thumbUp', 'w-3.5 h-3.5')}<span>${isLiked ? 'Liked' : 'Like Place'}</span></button>
+            <button id="m-fav" type="button" class="${isFav ? 'rbx-btn-blue' : 'rbx-btn-grey'} font-bold py-1.5 rounded cursor-pointer text-xs inline-flex items-center justify-center gap-1.5">${uiIcon('star', 'w-3.5 h-3.5')}<span>${isFav ? 'Favorited' : 'Favorite'}</span></button>
+          </div>
+          <div class="rbx-subpanel px-3 py-2 text-[11px]">
+            <div class="font-extrabold text-rb-text mb-1 uppercase tracking-wide text-[10px]">Controls</div>
+            <div class="grid grid-cols-2 gap-x-3 gap-y-1 text-rb-text-2">
+              <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">WASD</kbd> Move</div>
+              <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">Space</kbd> Jump</div>
+              <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">Shift</kbd> Shift-Lock</div>
+              <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">1–6</kbd> Tools</div>
+              <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">E</kbd> Interact</div>
+              <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">V</kbd> Aim</div>
+              <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">M</kbd> Mute</div>
+              <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">Esc</kbd> Menu</div>
+            </div>
+          </div>
+          <button id="m-leave" type="button" class="rbx-btn-red py-2.5 rounded cursor-pointer text-sm font-extrabold mt-1">Leave Game & Return to Place Page</button>
         </div>
       `;
       this.menuBodyEl.querySelector('#m-resume')?.addEventListener('click', () => this.engine.setPhase('playing'));
       this.menuBodyEl.querySelector('#m-reset')?.addEventListener('click', () => {
         this.engine.triggerResetCharacter();
         this.engine.setPhase('playing');
+      });
+      this.menuBodyEl.querySelector('#m-rejoin')?.addEventListener('click', () => {
+        this.leaveAndSwitch(this.currentPlaceId);
+      });
+      this.menuBodyEl.querySelector('#m-like')?.addEventListener('click', async () => {
+        if (!platformApi.isOfflineMode() && !platformApi.currentUser) {
+          this.onAnnouncement('Sign in to like places.');
+          return;
+        }
+        try {
+          await platformApi.votePlace(this.currentPlaceId, 'up');
+          const nowLiked = platformApi.isOfflineMode()
+            ? store.get().votes[this.currentPlaceId] === 'up'
+            : platformApi.currentUser?.votes[this.currentPlaceId] === 'up';
+          this.onAnnouncement(nowLiked ? 'Liked this Place!' : 'Removed like.');
+          this.renderMenuBody();
+        } catch (err) {
+          this.onAnnouncement((err as Error).message || 'Could not update vote.');
+        }
+      });
+      this.menuBodyEl.querySelector('#m-fav')?.addEventListener('click', async () => {
+        if (!platformApi.isOfflineMode() && !platformApi.currentUser) {
+          this.onAnnouncement('Sign in to favorite places.');
+          return;
+        }
+        try {
+          const fav = await platformApi.favoritePlace(this.currentPlaceId);
+          this.onAnnouncement(fav ? 'Added to Favorites!' : 'Removed from Favorites.');
+          this.renderMenuBody();
+        } catch (err) {
+          this.onAnnouncement((err as Error).message || 'Could not update favorite.');
+        }
       });
       this.menuBodyEl.querySelector('#m-leave')?.addEventListener('click', () => this.leaveGame());
     } else if (this.menuTab === 'players') {
@@ -970,8 +1072,10 @@ export class InPageGameClient implements HudBridge {
         (e.currentTarget as HTMLButtonElement).textContent = 'Copied!';
       });
       this.menuBodyEl.querySelector('#m-mute-sfx')?.addEventListener('click', () => {
-        this.engine.sound.setMuted(!this.engine.sound.isMuted());
-        this.audioBtn.textContent = this.engine.sound.isMuted() ? 'SFX Off' : 'SFX On';
+        const nextMuted = !this.engine.sound.isMuted();
+        this.engine.sound.setMuted(nextMuted);
+        this.persistMuted(nextMuted);
+        this.audioBtn.textContent = nextMuted ? 'SFX Off' : 'SFX On';
         this.renderMenuBody();
       });
       this.menuBodyEl.querySelector('#m-reset2')?.addEventListener('click', () => {
@@ -1026,6 +1130,7 @@ export class InPageGameClient implements HudBridge {
         store.updateSettings({ volume: val });
         this.engine.sound.setVolume(val);
         const mutedNow = this.engine.sound.isMuted();
+        this.persistMuted(mutedNow);
         this.audioBtn.textContent = mutedNow ? 'SFX Off' : 'SFX On';
         const volLbl = this.menuBodyEl.querySelector('#set-vol-label');
         if (volLbl) volLbl.textContent = mutedNow ? 'Audio Volume (Muted)' : 'Audio Volume';
@@ -1039,6 +1144,7 @@ export class InPageGameClient implements HudBridge {
       });
       this.menuBodyEl.querySelector('#set-shift')?.addEventListener('change', (e) => {
         const checked = (e.target as HTMLInputElement).checked;
+        this.lastPersistedShiftLock = checked;
         store.updateSettings({ shiftLock: checked });
         if (this.engine.shiftLock !== checked) this.engine.toggleShiftLock();
       });
@@ -1341,9 +1447,24 @@ export class InPageGameClient implements HudBridge {
       this.scriptHudEl.classList.add('hidden');
     }
 
+    this.persistShiftLock(shiftLock);
+    this.persistMuted(this.engine.sound.isMuted());
     this.shiftBtn.textContent = shiftLock ? 'Shift-Lock: ON' : 'Shift-Lock';
     const audioOff = this.engine.sound.isMuted() || this.engine.sound.getVolume() <= 0.001;
     this.audioBtn.textContent = audioOff ? 'SFX Off' : 'SFX On';
+    if (this.touchShiftBtn) {
+      this.touchShiftBtn.classList.toggle('bg-[#134a8ae6]', shiftLock);
+      this.touchShiftBtn.classList.toggle('border-[#ffdf33]', shiftLock);
+      this.touchShiftBtn.classList.toggle('bg-black/50', !shiftLock);
+      this.touchShiftBtn.classList.toggle('border-white/50', !shiftLock);
+    }
+    if (this.touchAimBtn) {
+      const aimOn = this.engine.aiming;
+      this.touchAimBtn.classList.toggle('bg-[#134a8ae6]', aimOn);
+      this.touchAimBtn.classList.toggle('border-[#ffdf33]', aimOn);
+      this.touchAimBtn.classList.toggle('bg-black/50', !aimOn);
+      this.touchAimBtn.classList.toggle('border-white/50', !aimOn);
+    }
 
     // Health bar (respects world.pMaxHp)
     const maxHp = Math.max(1, Math.round(world.pMaxHp[localSlot] || 100));

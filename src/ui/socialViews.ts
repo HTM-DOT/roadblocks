@@ -4,17 +4,21 @@
 import { rbConfirm } from './rbDialog';
 import { renderAvatarPortrait, generateBadgeIcon, getCachedPlaceThumb } from '../engine/thumbnails';
 import { OFFICIAL_ACCOUNTS, HAT_DEFS, formatItemPrice, FACE_DEFS, TSHIRT_DEFS, BUNDLE_DEFS, defaultAvatar } from '../engine/avatar';
-import { ALL_BADGES, PLACES } from '../platform/places';
+import { ALL_BADGES, PLACES, PLACE_BY_ID } from '../platform/places';
 import { platformApi } from '../platform/api';
+import { store } from '../platform/store';
 import { drawPixels16 } from './studioViews';
 import type { UserPublicSummary, PublishedPlaceSummary, CustomCatalogItem } from '../../server/types';
 import { uiIcon } from './uiIcons';
+
+const OFFICIAL_FOUNDING_TS = Date.UTC(2025, 0, 1);
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
 function bindKeyActivate(el: HTMLElement, handler: () => void): void {
+  if (el.tagName === 'BUTTON' || el.tagName === 'A') return;
   el.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
     if (e.target !== el && (e.target as HTMLElement).closest('button, a, input, select, textarea')) return;
@@ -32,6 +36,7 @@ export interface SocialCallbacks {
   onRequireAuth: () => void;
   onOpenMessages?: (toUsername: string) => void;
   onOpenTrade?: (toUsername: string) => void;
+  onRefresh?: () => void;
 }
 
 export async function renderPeopleDirectoryView(
@@ -71,7 +76,7 @@ export async function renderPeopleDirectoryView(
     }
     if (isStale?.() || mySeq !== innerSeq) return;
 
-    const { friends, incoming } = platformApi.friendsData;
+    const { friends, incoming, outgoing } = platformApi.friendsData;
     const friendIds = new Set(friends.map((f) => f.id));
     const selfId = platformApi.currentUser?.id;
 
@@ -95,17 +100,37 @@ export async function renderPeopleDirectoryView(
             <div class="p-3.5 space-y-2">
               ${incoming.map((req) => `
                 <div class="rbx-subpanel p-2.5 flex items-center justify-between gap-3">
-                  <div class="flex items-center gap-2.5 cursor-pointer" role="button" tabindex="0" data-open-user="${esc(req.user.username)}">
-                    <img src="${renderAvatarPortrait(req.user.avatar, 'bust', req.user.customTShirtPixels)}" alt="" class="w-10 h-10 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb]" />
-                    <div>
-                      <div class="text-xs font-extrabold text-[#196ec7]">${esc(req.user.username)}</div>
-                      <div class="text-[11px] text-[#556375]">${esc(req.user.statusBlurb)}</div>
+                  <button type="button" class="flex items-center gap-2.5 min-w-0 text-left cursor-pointer group" data-open-user="${esc(req.user.username)}">
+                    <img src="${renderAvatarPortrait(req.user.avatar, 'bust', req.user.customTShirtPixels)}" alt="" class="w-10 h-10 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
+                    <div class="min-w-0">
+                      <div class="text-xs font-extrabold text-[#196ec7] group-hover:underline truncate">${esc(req.user.username)}</div>
+                      <div class="text-[11px] text-[#556375] truncate">${esc(req.user.statusBlurb)}</div>
                     </div>
-                  </div>
-                  <div class="flex gap-1.5">
+                  </button>
+                  <div class="flex gap-1.5 shrink-0">
                     <button data-fr-acc="${esc(req.requestId)}" type="button" class="rbx-btn-play px-3 py-1 rounded text-xs">Accept</button>
                     <button data-fr-dec="${esc(req.requestId)}" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs">Decline</button>
                   </div>
+                </div>
+              `).join('')}
+            </div>
+          </section>
+        ` : ''}
+
+        ${outgoing.length > 0 ? `
+          <section class="rbx-panel overflow-hidden">
+            <div class="rbx-panel-header px-4 py-2 text-sm">Sent Friend Requests (${outgoing.length})</div>
+            <div class="p-3.5 space-y-2">
+              ${outgoing.map((req) => `
+                <div class="rbx-subpanel p-2.5 flex items-center justify-between gap-3">
+                  <button type="button" class="flex items-center gap-2.5 min-w-0 text-left cursor-pointer group" data-open-user="${esc(req.user.username)}">
+                    <img src="${renderAvatarPortrait(req.user.avatar, 'bust', req.user.customTShirtPixels)}" alt="" class="w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
+                    <div class="min-w-0">
+                      <div class="text-xs font-extrabold text-[#196ec7] group-hover:underline truncate">${esc(req.user.username)}</div>
+                      ${req.user.statusBlurb ? `<div class="text-[11px] text-[#556375] truncate">${esc(req.user.statusBlurb)}</div>` : ''}
+                    </div>
+                  </button>
+                  <span class="rb-badge rb-badge-slate shrink-0">Pending</span>
                 </div>
               `).join('')}
             </div>
@@ -179,6 +204,9 @@ export async function renderPeopleDirectoryView(
 
 function renderPersonCard(u: UserPublicSummary, selfId: string | undefined, isFriend: boolean): string {
   const img = renderAvatarPortrait(u.avatar, 'bust', u.customTShirtPixels);
+  const isOutgoing = platformApi.friendsData.outgoing.some(
+    (o) => o.user.username.toLowerCase() === u.username.toLowerCase()
+  );
   const badge = u.isOfficial
     ? `<span class="text-rb-sm font-bold text-[#134a8a]">Official Account</span>`
     : u.presence.status === 'playing'
@@ -188,25 +216,27 @@ function renderPersonCard(u: UserPublicSummary, selfId: string | undefined, isFr
         : `<span class="text-rb-sm font-bold text-rb-text-3 inline-flex items-center gap-1"><span class="rb-dot rb-dot-hollow"></span>Offline</span>`;
 
   return `
-    <div class="rbx-subpanel p-3 flex items-center justify-between gap-2.5 cursor-pointer hover:border-[#196ec7]" role="button" tabindex="0" data-open-user="${esc(u.username)}">
-      <div class="flex items-center gap-2.5 min-w-0">
+    <div class="rbx-subpanel p-3 flex items-center justify-between gap-2.5 hover:border-[#196ec7]">
+      <button type="button" data-open-user="${esc(u.username)}" class="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer group">
         <img src="${img}" alt="" class="w-12 h-12 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
         <div class="min-w-0">
           <div class="text-xs font-extrabold text-[#143d70] truncate flex items-center gap-1">
-            <span>${esc(u.username)}</span>
+            <span class="group-hover:underline truncate">${esc(u.username)}</span>
             ${u.isOfficial ? '<span class="rb-official-pill">OFFICIAL</span>' : ''}
           </div>
           <div>${badge}</div>
           <div class="text-[11px] text-[#556375] truncate tabular-nums">${u.isOfficial ? esc(u.statusBlurb) : `${u.stats.totalWins} Wins · ${u.stats.totalKos} KOs`}</div>
         </div>
-      </div>
+      </button>
       <div class="flex flex-col gap-1 shrink-0">
         ${u.presence.status === 'playing' && u.presence.roomId
           ? `<button data-join-friend="${esc(u.presence.roomId)}" data-join-place="${esc(u.presence.placeId || 'crossroads')}" type="button" class="rbx-btn-play px-2.5 py-1 rounded text-[11px]">Join</button>`
           : ''
         }
         ${!u.isOfficial && selfId !== u.id && !isFriend
-          ? `<button data-add-friend="${esc(u.username)}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-[11px]">+ Friend</button>`
+          ? (isOutgoing
+              ? `<button type="button" disabled class="rbx-btn-grey px-2.5 py-1 rounded text-[11px] opacity-60 cursor-not-allowed">Request Sent</button>`
+              : `<button data-add-friend="${esc(u.username)}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-[11px]">+ Friend</button>`)
           : isFriend ? `<span class="text-rb-sm font-bold text-rb-success text-center inline-flex items-center justify-center gap-1">Friends ${uiIcon('check', 'w-3.5 h-3.5')}</span>` : ''
         }
       </div>
@@ -224,6 +254,8 @@ export async function renderUserProfileView(
   let createdPlaces: PublishedPlaceSummary[] = [];
   let createdItems: CustomCatalogItem[] = [];
   let friends: UserPublicSummary[] = [];
+  let favoriteIds: string[] = [];
+  let isOfflineSelf = false;
 
   if (platformApi.isOnline()) {
     const data = await platformApi.fetchUserProfile(username);
@@ -233,9 +265,42 @@ export async function renderUserProfileView(
       createdPlaces = data.createdPlaces;
       createdItems = data.createdItems;
       friends = data.friends;
+      const profileFavs = (data as { favorites?: string[] }).favorites
+        ?? (data.user as { favorites?: string[] }).favorites;
+      if (Array.isArray(profileFavs)) {
+        favoriteIds = profileFavs;
+      } else if (platformApi.currentUser?.id === data.user.id) {
+        favoriteIds = platformApi.currentUser.favorites || [];
+      }
     }
   }
   if (isStale?.()) return;
+
+  // Offline Sandbox self-profile support
+  if (!user && platformApi.isOfflineMode()) {
+    const local = store.get();
+    if (local.username.toLowerCase() === username.toLowerCase()) {
+      isOfflineSelf = true;
+      const localCreatedAt = (local as { createdAt?: number }).createdAt || OFFICIAL_FOUNDING_TS;
+      user = {
+        id: 'offline-self',
+        username: local.username,
+        isOfficial: false,
+        createdAt: localCreatedAt,
+        bio: 'Local Offline Sandbox profile.',
+        statusBlurb: 'Playing in Offline Sandbox',
+        avatar: local.avatar,
+        customTShirtId: local.customTShirtId,
+        customTShirtPixels: local.customTShirtPixels,
+        badges: local.badges,
+        stats: local.stats,
+        presence: { status: 'online' },
+      };
+      createdPlaces = platformApi.getVisibleCommunityPlaces();
+      createdItems = platformApi.getVisibleCustomCatalog();
+      favoriteIds = local.favorites || [];
+    }
+  }
 
   // Fallback for official accounts (Roadblocks, Klautthe, Jemni) so their profiles work in Offline Sandbox too!
   if (!user) {
@@ -245,7 +310,7 @@ export async function renderUserProfileView(
         id: off.id,
         username: off.username,
         isOfficial: true,
-        createdAt: Date.now(),
+        createdAt: OFFICIAL_FOUNDING_TS,
         bio: off.bio,
         statusBlurb: off.statusBlurb,
         avatar: off.avatar,
@@ -263,11 +328,32 @@ export async function renderUserProfileView(
     return;
   }
 
-  const isSelf = platformApi.currentUser?.id === user.id;
-  const isFriend = platformApi.friendsData.friends.some((f) => f.id === user!.id);
+  const isSelf = isOfflineSelf || platformApi.currentUser?.id === user.id;
+  const isFriend = !isOfflineSelf && platformApi.friendsData.friends.some((f) => f.id === user!.id);
+  const isOutgoing = !isOfflineSelf && platformApi.friendsData.outgoing.some(
+    (o) => o.user.username.toLowerCase() === user!.username.toLowerCase()
+  );
   const fullPortrait = renderAvatarPortrait(user.avatar, 'full', user.customTShirtPixels);
   const totalVisits = Object.values(user.stats.visitsByPlace || {}).reduce((a, b) => a + b, 0);
   const unlockedBadges = ALL_BADGES.filter((b) => user!.badges[b.id]);
+
+  // Resolve Favorite Places against official + visible community/offline places
+  const visibleCommunity = platformApi.getVisibleCommunityPlaces();
+  const favoritePlaces: Array<{ id: string; title: string; genre: string; thumb: string | null }> = [];
+  const seenFav = new Set<string>();
+  for (const id of favoriteIds) {
+    if (seenFav.has(id)) continue;
+    seenFav.add(id);
+    const official = (PLACE_BY_ID as Record<string, (typeof PLACES)[number] | undefined>)[id];
+    if (official) {
+      favoritePlaces.push({ id: official.id, title: official.title, genre: official.genre, thumb: getCachedPlaceThumb(official.id, 0) });
+      continue;
+    }
+    const comm = visibleCommunity.find((p) => p.id === id);
+    if (comm) {
+      favoritePlaces.push({ id: comm.id, title: comm.title, genre: comm.genre, thumb: comm.thumbDataUrl || null });
+    }
+  }
 
   // Official owned catalogs for Roadblocks / Klautthe / Jemni
   const lower = user.username.toLowerCase();
@@ -284,14 +370,18 @@ export async function renderUserProfileView(
 
   const statusHtml = user.isOfficial
     ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#dbeafe] border border-[#2563eb] text-[#1e40af] text-xs font-extrabold">OFFICIAL ROADBLOCKS ACCOUNT</span>`
-    : user.presence.status === 'playing'
-      ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#dcfce7] border border-[#22c55e] text-[#15803d] text-xs font-extrabold">
-           <span class="rb-dot"></span>Playing ${esc(user.presence.placeTitle || user.presence.placeId || 'Place')}
-         </span>
-         ${user.presence.roomId ? `<button id="up-join-game" type="button" class="rbx-btn-play px-4 py-1 rounded text-xs">Join Game</button>` : ''}`
-      : user.presence.status === 'online'
-        ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#dbeafe] border border-[#3b82f6] text-[#1d4ed8] text-xs font-bold"><span class="rb-dot"></span>Online</span>`
-        : `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#e2e8f0] text-[#475569] text-xs font-bold"><span class="rb-dot rb-dot-hollow"></span>Offline</span>`;
+    : isOfflineSelf
+      ? `<span class="rb-badge rb-badge-slate">Offline Sandbox</span>`
+      : user.presence.status === 'playing'
+        ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#dcfce7] border border-[#22c55e] text-[#15803d] text-xs font-extrabold">
+             <span class="rb-dot"></span>Playing ${esc(user.presence.placeTitle || user.presence.placeId || 'Place')}
+           </span>
+           ${user.presence.roomId ? `<button id="up-join-game" type="button" class="rbx-btn-play px-4 py-1 rounded text-xs">Join Game</button>` : ''}`
+        : user.presence.status === 'online'
+          ? `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#dbeafe] border border-[#3b82f6] text-[#1d4ed8] text-xs font-bold"><span class="rb-dot"></span>Online</span>`
+          : `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-[#e2e8f0] text-[#475569] text-xs font-bold"><span class="rb-dot rb-dot-hollow"></span>Offline</span>`;
+
+  const obbyPbLabel = user.stats.obbyBestSec != null ? `${user.stats.obbyBestSec.toFixed(1)}s` : '—';
 
   container.innerHTML = `
     <div class="space-y-4">
@@ -312,7 +402,11 @@ export async function renderUserProfileView(
               </div>
               <div class="flex flex-wrap items-center gap-2">
                 ${statusHtml}
-                ${!user.isOfficial && !isSelf && !isFriend && platformApi.isOnline() ? `<button id="up-add-fr" type="button" class="rbx-btn-blue px-3.5 py-1 rounded text-xs">+ Add Friend</button>` : ''}
+                ${!user.isOfficial && !isSelf && !isFriend && platformApi.isOnline()
+                  ? (isOutgoing
+                      ? `<button type="button" disabled class="rbx-btn-grey px-3.5 py-1 rounded text-xs opacity-60 cursor-not-allowed">Request Sent</button>`
+                      : `<button id="up-add-fr" type="button" class="rbx-btn-blue px-3.5 py-1 rounded text-xs">+ Add Friend</button>`)
+                  : ''}
                 ${isFriend ? `<span class="text-xs font-bold text-rb-success px-2 inline-flex items-center gap-1">Friends ${uiIcon('check', 'w-3.5 h-3.5')}</span><button id="up-unfriend" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs text-[#b91c1c]">Unfriend</button>` : ''}
                 ${!user.isOfficial && !isSelf && platformApi.isOnline() ? `<button id="up-msg-user" type="button" class="rbx-btn-grey px-3 py-1 rounded text-xs inline-flex items-center gap-1">${uiIcon('mail')} Message</button>` : ''}
                 ${!user.isOfficial && !isSelf && platformApi.isOnline() ? `<button id="up-trade-user" type="button" class="rbx-btn-play px-3 py-1 rounded text-xs">Trade</button>` : ''}
@@ -321,22 +415,33 @@ export async function renderUserProfileView(
 
             <div class="rbx-subpanel p-3 text-xs space-y-2">
               <div class="font-extrabold text-[#134a8a]">About ${esc(user.username)}</div>
-              ${isSelf
-                ? `<form id="up-bio-form" class="space-y-2">
-                     <input id="up-status-in" type="text" maxlength="140" value="${esc(user.statusBlurb)}" placeholder="Status Blurb..." class="w-full rb-input px-2 py-1" />
-                     <textarea id="up-bio-in" rows="2" maxlength="300" class="w-full rb-input px-2 py-1">${esc(user.bio)}</textarea>
-                     <button type="submit" class="rbx-btn-blue px-3 py-1 rounded text-xs">Save Profile</button>
+              ${isOfflineSelf
+                ? `<form id="prof-offline-rename-form" class="space-y-2">
+                     <label for="prof-offline-name-in" class="block text-[11px] font-bold text-[#354354]">Edit Username</label>
+                     <div class="flex flex-wrap items-center gap-2">
+                       <input id="prof-offline-name-in" type="text" minlength="2" maxlength="20" required value="${esc(user.username)}" placeholder="Enter username..." class="rb-input px-2.5 py-1 text-xs flex-1 min-w-[160px]" />
+                       <button type="submit" class="rbx-btn-blue px-3 py-1 rounded text-xs">Save Name</button>
+                     </div>
+                     <div class="text-[11px] text-[#556375]">2-20 characters. Saved locally for Offline Sandbox.</div>
                    </form>`
-                : `<p class="text-[#354354] leading-relaxed">${esc(user.bio)}</p>`
+                : isSelf
+                  ? `<form id="up-bio-form" class="space-y-2">
+                       <input id="up-status-in" type="text" maxlength="140" value="${esc(user.statusBlurb)}" placeholder="Status Blurb..." class="w-full rb-input px-2 py-1" />
+                       <textarea id="up-bio-in" rows="2" maxlength="300" class="w-full rb-input px-2 py-1">${esc(user.bio)}</textarea>
+                       <button type="submit" class="rbx-btn-blue px-3 py-1 rounded text-xs">Save Profile</button>
+                     </form>`
+                  : `<p class="text-[#354354] leading-relaxed">${esc(user.bio)}</p>`
               }
             </div>
           </div>
 
-          <div class="grid grid-cols-4 border-t border-[#cfd6e0] pt-3 text-center">
-            <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Joined</div><div class="text-xs font-extrabold">${new Date(user.createdAt).toLocaleDateString()}</div></div>
+          <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-y-2.5 border-t border-[#cfd6e0] pt-3 text-center">
+            <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Joined</div><div class="text-xs font-extrabold tabular-nums">${new Date(user.createdAt).toLocaleDateString()}</div></div>
             <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Place Visits</div><div class="text-xs font-extrabold tabular-nums">${totalVisits}</div></div>
+            <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Rounds</div><div class="text-xs font-extrabold tabular-nums">${user.stats.roundsPlayed}</div></div>
             <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Total Wins</div><div class="text-xs font-extrabold text-[#134a8a] tabular-nums">${user.stats.totalWins}</div></div>
             <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Total KOs</div><div class="text-xs font-extrabold text-[#c4281c] tabular-nums">${user.stats.totalKos}</div></div>
+            <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Obby PB</div><div class="text-xs font-extrabold text-[#15803d] tabular-nums">${esc(obbyPbLabel)}</div></div>
           </div>
         </div>
       </section>
@@ -397,19 +502,45 @@ export async function renderUserProfileView(
 
           <section class="rbx-panel overflow-hidden">
             <div class="rbx-panel-header px-4 py-2 text-sm">Badges (${unlockedBadges.length})</div>
-            <div class="p-3.5 grid grid-cols-3 sm:grid-cols-4 gap-2.5">
+            <div class="p-3.5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
               ${unlockedBadges.length === 0
                 ? `<div class="col-span-full text-xs text-[#556375]">No badges unlocked yet.</div>`
-                : unlockedBadges.map((b) => `
-                    <div class="rbx-subpanel p-2 text-center">
-                      <img src="${generateBadgeIcon(b, true)}" alt="${esc(b.name)}" class="w-11 h-11 mx-auto" />
-                      <div class="text-rb-sm font-bold text-[#16202c] truncate mt-1">${esc(b.name)}</div>
-                    </div>
-                  `).join('')
+                : unlockedBadges.map((b) => (
+                    b.placeId
+                      ? `<button type="button" data-open-place="${esc(b.placeId)}" title="${esc(b.desc)}" class="rbx-subpanel p-2 text-center cursor-pointer hover:border-[#196ec7] w-full group">
+                           <img src="${generateBadgeIcon(b, true)}" alt="${esc(b.name)}" class="w-11 h-11 mx-auto" />
+                           <div class="text-rb-sm font-bold text-[#143d70] group-hover:underline truncate mt-1">${esc(b.name)}</div>
+                           <div class="text-[10px] text-[#556375] truncate mt-0.5">${esc(b.desc)}</div>
+                         </button>`
+                      : `<div title="${esc(b.desc)}" class="rbx-subpanel p-2 text-center">
+                           <img src="${generateBadgeIcon(b, true)}" alt="${esc(b.name)}" class="w-11 h-11 mx-auto" />
+                           <div class="text-rb-sm font-bold text-[#16202c] truncate mt-1">${esc(b.name)}</div>
+                           <div class="text-[10px] text-[#556375] truncate mt-0.5">${esc(b.desc)}</div>
+                         </div>`
+                  )).join('')
               }
             </div>
           </section>
         </div>
+
+        ${favoritePlaces.length > 0 ? `
+          <section class="rbx-panel overflow-hidden">
+            <div class="rbx-panel-header px-4 py-2 text-sm">Favorite Places (${favoritePlaces.length})</div>
+            <div class="p-3.5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              ${favoritePlaces.map((p) => `
+                <button type="button" data-open-place="${esc(p.id)}" class="rbx-subpanel overflow-hidden text-left cursor-pointer hover:border-[#196ec7] group">
+                  <div class="aspect-video bg-[#cdd6e0] border-b border-[#c3cbd6] overflow-hidden">
+                    ${p.thumb ? `<img src="${esc(p.thumb)}" alt="${esc(p.title)}" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-xs text-[#556375]">${esc(p.title)}</div>`}
+                  </div>
+                  <div class="p-2.5">
+                    <div class="text-xs font-extrabold text-[#143d70] group-hover:underline truncate">${esc(p.title)}</div>
+                    <div class="text-[11px] text-[#556375]">${esc(p.genre)}</div>
+                  </div>
+                </button>
+              `).join('')}
+            </div>
+          </section>
+        ` : ''}
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <section class="rbx-panel overflow-hidden">
@@ -493,6 +624,19 @@ export async function renderUserProfileView(
   container.querySelector('#up-trade-user')?.addEventListener('click', () => {
     if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
     cb.onOpenTrade?.(user!.username);
+  });
+  container.querySelector('#prof-offline-rename-form')?.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const raw = (container.querySelector('#prof-offline-name-in') as HTMLInputElement).value.trim();
+    if (raw.length < 2 || raw.length > 20) {
+      cb.onToast('Username must be 2 to 20 characters.');
+      return;
+    }
+    store.setUsername(raw);
+    const updated = store.get().username;
+    cb.onToast(`Username updated to ${updated}.`);
+    cb.onRefresh?.();
+    cb.onOpenUser(updated);
   });
   container.querySelector('#up-bio-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();

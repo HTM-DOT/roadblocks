@@ -63,7 +63,7 @@ type PortalPage =
   | 'trades'
   | 'leaderboards';
 
-type DetailTab = 'about' | 'servers' | 'leaderboard';
+type DetailTab = 'about' | 'servers' | 'gamepasses' | 'leaderboard';
 type AvatarTab = 'colors' | 'faces' | 'hats' | 'tshirts';
 type BodyPartKey = 'head' | 'torso' | 'leftArm' | 'rightArm' | 'leftLeg' | 'rightLeg';
 
@@ -159,13 +159,13 @@ export class BloxPortalApp {
   private desktopSearchOpen = false;
   private desktopSearchOutsideHandler: ((ev: MouseEvent) => void) | null = null;
   private desktopSearchTimer = 0;
-  private globalSearchTimer = 0;
+  private unsubSessionExpired: (() => void) | null = null;
   private editingStudioPlace: PublishedPlaceRecord | undefined = undefined;
   private detailTab: DetailTab = 'about';
   private galleryIdx = 0;
 
   // Games Catalog filters
-  private gamesSourceTab: 'all' | 'official' | 'community' = 'all';
+  private gamesSourceTab: 'all' | 'official' | 'community' | 'favorites' | 'mine' = 'all';
   private searchQuery = '';
   private genreFilter: 'All' | PlaceGenre = 'All';
   private sortBy: 'popular' | 'active' | 'rated' | 'newest' = 'popular';
@@ -181,6 +181,7 @@ export class BloxPortalApp {
 
   // Avatar Customizer state
   private avatarTab: AvatarTab = 'colors';
+  private avatarSearch = '';
   /** Per-visit random picks (3 per item category) so re-renders on Wear don't reshuffle them. */
   private avatarRecommend = new Map<string, number[]>();
   private selectedPart: BodyPartKey = 'torso';
@@ -254,6 +255,12 @@ export class BloxPortalApp {
         !this.isSearchInputFocused() &&
         (this.page === 'home' || this.page === 'games' || this.page === 'servers' || this.page === 'create' || this.page === 'catalog' || this.page === 'trades' || (this.page === 'game-detail' && this.detailTab === 'servers'));
       this.scheduleSync({ modeChooser: true, topbar: true, coldBanner: true, page: shouldRenderPage });
+    });
+
+    this.unsubSessionExpired = platformApi.onSessionExpired((msg) => {
+      this.showToast(msg || 'Your session expired. Please sign in again.');
+      this.renderTopbar();
+      this.renderPage();
     });
 
     this.exposePlatformAPI();
@@ -375,7 +382,14 @@ export class BloxPortalApp {
 
   private isSearchInputFocused(): boolean {
     const id = (document.activeElement as HTMLElement | null)?.id;
-    return id === 'cat-search' || id === 'catm-search';
+    return id === 'cat-search' || id === 'catm-search' || id === 'av-wardrobe-search';
+  }
+
+  private consumeDailyStipendBanner(): void {
+    if (platformApi.dailyStipendBanner) {
+      platformApi.dailyStipendBanner = false;
+      this.showToast('Daily login stipend credited!');
+    }
   }
 
   private clearModal(): void {
@@ -452,7 +466,7 @@ export class BloxPortalApp {
                 </div>
                 <ul class="p-4 space-y-1.5 text-xs text-[#334155] list-disc pl-8">
                   <li>Play all 6 Official Places solo with AI Bots</li>
-                  <li>12,000-brick Studio &amp; visual block scripting locally</li>
+                  <li>60,000-brick Studio &amp; visual block scripting locally</li>
                   <li>Local Tab &amp; LAN P2P multiplayer</li>
                   <li>Separate local storage (import drafts online later)</li>
                 </ul>
@@ -641,7 +655,9 @@ export class BloxPortalApp {
     const tix = platformApi.getActiveTix();
     const bux = platformApi.getActiveRoadbux();
     const isOffline = platformApi.isOfflineMode();
+    this.consumeDailyStipendBanner();
     const pendingFr = isOffline ? 0 : platformApi.friendsData.incoming.length;
+    const pendingTrades = isOffline ? 0 : platformApi.pendingInboundTradesCount;
     const unreadNtf = isOffline ? 0 : platformApi.unreadNotifications;
     const unreadMsg = isOffline ? 0 : (user?.unreadMessages || 0);
 
@@ -676,7 +692,7 @@ export class BloxPortalApp {
             ${navBtn('home', 'Home')}
             ${navBtn('games', 'Games')}
             ${navBtn('catalog', 'Catalog')}
-            ${!isOffline && user ? navBtn('trades', 'Trades') : ''}
+            ${!isOffline && user ? navBtn('trades', 'Trades', pendingTrades) : ''}
             ${navBtn('create', 'Create')}
             ${!isOffline ? navBtn('people', 'People', pendingFr) : ''}
             ${navBtn('leaderboards', 'Ranks')}
@@ -694,7 +710,7 @@ export class BloxPortalApp {
             ` : ''}
           </div>
           ${isOffline ? `<div class="relative hidden xl:block ml-1">
-            <input id="nav-global-search" type="search" placeholder="Search games"
+            <input id="nav-global-search" type="search" placeholder="Search games & catalog"
               class="w-36 2xl:w-52 bg-black/25 border border-white/25 rounded px-2.5 py-1 text-[11px] text-white placeholder-white/65 focus-visible:outline-2 focus-visible:outline-[#f59e0b] focus-visible:outline-offset-1 focus:bg-black/40 focus:border-[#f59e0b]" />
             <div id="nav-search-results" class="hidden absolute left-0 top-full mt-1 w-72 bg-white text-[#16202c] border-2 ${isOffline ? 'border-[#343d4b]' : 'border-[#134a8a]'} rounded shadow-2xl z-50 max-h-80 overflow-y-auto text-xs"></div>
           </div>` : ''}
@@ -705,6 +721,7 @@ export class BloxPortalApp {
             ? `<span id="nav-mode-badge" class="hidden 2xl:inline-flex items-center gap-1.5 bg-[#451a03] border border-[#f59e0b] rounded-full px-2.5 py-0.5 text-rb-sm font-extrabold text-[#fde68a]">
                  <span class="w-2 h-2 rounded-full bg-[#f59e0b]"></span>OFFLINE SANDBOX
                </span>
+               <button id="nav-conn-pill" type="button" title="LAN &amp; Server Settings" class="hidden md:inline-flex items-center gap-1 bg-[#1a2029] hover:bg-[#2a3240] border border-white/25 rounded px-2 py-1 text-[11px] font-bold text-amber-200 cursor-pointer">LAN / Server</button>
                <button id="nav-go-online" type="button" class="js-go-online hidden sm:inline-block rbx-btn-blue px-2.5 py-1 rounded text-[11px]">Go Online</button>`
             : `<button id="nav-conn-pill" type="button" title="Mode & Server Settings"
                  class="hidden md:inline-flex items-center gap-1.5 bg-[#0b2a52] hover:bg-[#0e3568] border border-white/25 rounded-full px-2.5 py-0.5 text-rb-sm font-extrabold text-rb-bux cursor-pointer">
@@ -722,7 +739,7 @@ export class BloxPortalApp {
             </button>
           ` : ''}
 
-          <button id="nav-currency-btn" type="button" title="Open Trade Currency (Tix <-> R$)" class="flex items-center gap-1 sm:gap-2 ${pillBg} ${isOffline ? 'hover:bg-[#2a3240]' : 'hover:bg-[#11407a]'} border border-white/20 rounded px-1.5 sm:px-2.5 py-1 text-[11px] sm:text-xs font-bold text-white cursor-pointer">
+          <button id="nav-currency-btn" type="button" title="Trade Currency (Tix -> R$)" class="flex items-center gap-1 sm:gap-2 ${pillBg} ${isOffline ? 'hover:bg-[#2a3240]' : 'hover:bg-[#11407a]'} border border-white/20 rounded px-1.5 sm:px-2.5 py-1 text-[11px] sm:text-xs font-bold text-white cursor-pointer">
             <span class="text-[#ffdf33] tabular-nums" id="nav-tix">Tix: ${fmtNum(tix)}</span>
             <span class="text-white/30">|</span>
             <span class="text-[#5ee872] tabular-nums" id="nav-bux">R$: ${fmtNum(bux)}</span>
@@ -731,7 +748,7 @@ export class BloxPortalApp {
           ${isOffline
             ? `<div class="flex items-center gap-1.5 ${pillBg} border border-white/20 rounded pl-1 pr-2 py-0.5">
                  <img id="nav-headshot" ${cachedHeadshot ? '' : 'data-avatar-key="nav-self"'} src="${headshot}" alt="Avatar" role="button" tabindex="0" class="w-7 h-7 rounded-xs bg-[#8ec2f0] border border-white/30 object-cover cursor-pointer" />
-                 <span class="hidden sm:inline text-xs font-bold text-amber-200 max-w-[110px] truncate">${esc(uname)}</span>
+                 <button id="nav-user-link" type="button" class="hidden sm:inline-block text-xs font-bold text-amber-200 hover:underline cursor-pointer max-w-[110px] truncate">${esc(uname)}</button>
                </div>`
             : user
               ? `<div class="flex items-center gap-1.5 ${pillBg} border border-white/20 rounded pl-1 pr-2 py-0.5">
@@ -764,7 +781,7 @@ export class BloxPortalApp {
             ${navBtn('home', 'Home')}
             ${navBtn('games', 'Games')}
             ${navBtn('catalog', 'Catalog')}
-            ${!isOffline && user ? navBtn('trades', 'Trades') : ''}
+            ${!isOffline && user ? navBtn('trades', 'Trades', pendingTrades) : ''}
             ${navBtn('create', 'Create')}
             ${!isOffline ? navBtn('people', 'People', pendingFr) : ''}
             ${!isOffline && user ? navBtn('messages', 'Messages', unreadMsg) : ''}
@@ -915,7 +932,8 @@ export class BloxPortalApp {
       bindKeyActivate(navHeadshot, openAv);
     }
     this.topbarEl.querySelector('#nav-user-link')?.addEventListener('click', () => {
-      if (user) this.navigate('user-profile', { username: user.username });
+      const targetUser = isOffline ? uname : user?.username;
+      if (targetUser) this.navigate('user-profile', { username: targetUser });
     });
     this.topbarEl.querySelectorAll('.js-logout').forEach((b) => b.addEventListener('click', async () => {
       await platformApi.logout();
@@ -1088,6 +1106,12 @@ export class BloxPortalApp {
           onOpenUser: (username) => this.navigate('user-profile', { username }),
           onToast: (m) => this.showToast(m),
           onChanged: () => this.renderTopbar(),
+          onCounterTrade: (toUsername, onCreated) => {
+            this.openTradeModal(toUsername, () => {
+              this.renderTopbar();
+              if (onCreated) onCreated();
+            });
+          },
         }, isStale);
       });
     } else if (this.page === 'leaderboards') {
@@ -1135,6 +1159,22 @@ export class BloxPortalApp {
     };
   }
 
+  private openTradeModal(toUsername: string, onCreated: () => void): void {
+    this.clearModal();
+    const modalGen = ++this.modalSeq;
+    void import('./tradeViews').then(({ openTradeComposerModal }) => {
+      if (modalGen !== this.modalSeq) return;
+      return openTradeComposerModal(this.modalHostEl, toUsername, {
+        onCreated,
+        onToast: (m) => this.showToast(m),
+      }, () => modalGen !== this.modalSeq);
+    }).then((cleanup) => {
+      if (!cleanup) return;
+      if (modalGen !== this.modalSeq) { cleanup(); return; }
+      this.activeModalCleanup = cleanup;
+    });
+  }
+
   private socialCallbacks() {
     return {
       onOpenMessages: (toUsername: string) => {
@@ -1168,6 +1208,7 @@ export class BloxPortalApp {
       },
       onToast: (m: string) => this.showToast(m),
       onRequireAuth: () => this.openAuthModal(),
+      onRefresh: () => { this.renderTopbar(); this.renderPage(); },
     };
   }
 
@@ -1247,13 +1288,53 @@ export class BloxPortalApp {
     const stats = user ? user.stats : store.get().stats;
     const badgesMap = user ? user.badges : store.get().badges;
     const unlockedBadges = Object.values(badgesMap).filter(Boolean).length;
+    this.consumeDailyStipendBanner();
     const friends = platformApi.friendsData.friends;
-    const recentIds = (stats.recentlyPlayed || ['crossroads', 'doomspire', 'sfoth']).slice(0, 4);
     const liveServers = this.getUnifiedServers();
     const isOffline = platformApi.isOfflineMode();
     const quests = platformApi.getActiveDailyQuests();
     const streak = platformApi.getActiveLoginStreak();
-    const commPlaces = platformApi.getVisibleCommunityPlaces().slice(0, 3);
+    const allCommPlaces = platformApi.getVisibleCommunityPlaces();
+    const commPlaces = allCommPlaces.slice(0, 3);
+
+    type ResolvedHomePlace = { kind: 'official'; place: PlaceDef } | { kind: 'community'; place: PublishedPlaceSummary };
+    const resolveHomePlace = (id: string): ResolvedHomePlace | null => {
+      const off = PLACE_BY_ID[id as PlaceId];
+      if (off) return { kind: 'official', place: off };
+      const comm = allCommPlaces.find((p) => p.id === id);
+      if (comm) return { kind: 'community', place: comm };
+      return null;
+    };
+    const recentIds = Array.isArray(stats.recentlyPlayed) ? stats.recentlyPlayed : [];
+    const recentPlaces: ResolvedHomePlace[] = [];
+    const seenRecent = new Set<string>();
+    for (const id of recentIds) {
+      if (seenRecent.has(id)) continue;
+      const resolved = resolveHomePlace(id);
+      if (resolved) {
+        seenRecent.add(id);
+        recentPlaces.push(resolved);
+        if (recentPlaces.length >= 4) break;
+      }
+    }
+    const continuePlaces: ResolvedHomePlace[] = recentPlaces.length > 0
+      ? recentPlaces
+      : (['crossroads', 'doomspire', 'sfoth'] as const).map((id) => ({ kind: 'official' as const, place: PLACE_BY_ID[id] }));
+    const quickPlayId = recentPlaces[0]?.place.id || 'crossroads';
+    const quickPlayTitle = recentPlaces[0]?.place.title || PLACE_BY_ID.crossroads.title;
+
+    const activeFavIds = user ? user.favorites : store.get().favorites;
+    const favoritePlaces: ResolvedHomePlace[] = [];
+    const seenFav = new Set<string>();
+    for (const id of activeFavIds || []) {
+      if (seenFav.has(id)) continue;
+      const resolved = resolveHomePlace(id);
+      if (resolved) {
+        seenFav.add(id);
+        favoritePlaces.push(resolved);
+        if (favoritePlaces.length >= 4) break;
+      }
+    }
 
     this.mainEl.innerHTML = `
       <div class="space-y-5">
@@ -1268,7 +1349,7 @@ export class BloxPortalApp {
               <h1 class="text-2xl font-bold text-[#16202c]">${esc(uname)}</h1>
               <div class="text-xs text-[#4b5a6b] mt-0.5">${isOffline ? 'Offline Sandbox · Local Mode' : 'Roadblocks Home'}</div>
               <div class="mt-2 grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:justify-start">
-                <button id="home-play-xr" type="button" class="rbx-btn-play px-4 py-1.5 rounded text-xs inline-flex items-center justify-center gap-1.5 whitespace-nowrap col-span-2">${uiIcon('play', 'w-3.5 h-3.5 shrink-0')}<span>${isOffline ? 'Play Offline (Bots)' : 'Play Online'}</span></button>
+                <button id="home-play-xr" type="button" class="rbx-btn-play px-4 py-1.5 rounded text-xs inline-flex items-center justify-center gap-1.5 whitespace-nowrap col-span-2">${uiIcon('play', 'w-3.5 h-3.5 shrink-0')}<span>Play ${esc(quickPlayTitle)}${isOffline ? ' (Bots)' : ''}</span></button>
                 <button id="home-open-studio" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs">Open Studio 3D</button>
                 <button id="home-open-cat" type="button" class="rbx-btn-grey px-3 py-1.5 rounded text-xs">Shop Catalog</button>
               </div>
@@ -1311,8 +1392,28 @@ export class BloxPortalApp {
         </section>` : ''}
 
         <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <!-- Left 8 Cols: Continue Playing + Official + Community Places -->
+          <!-- Left 8 Cols: Continue Playing + Favorites + Official + Community Places -->
           <div class="lg:col-span-8 space-y-5">
+            <section class="rbx-panel overflow-hidden">
+              <div class="rbx-panel-header px-4 py-2 text-sm flex items-center justify-between">
+                <span>Continue Playing</span>
+                <button data-goto-games type="button" class="text-xs text-[#196ec7] hover:underline cursor-pointer whitespace-nowrap">Browse All &raquo;</button>
+              </div>
+              <div class="p-3.5 grid grid-cols-1 sm:grid-cols-2 ${continuePlaces.length >= 4 ? 'md:grid-cols-4' : 'md:grid-cols-3'} gap-3">
+                ${continuePlaces.map((item) => item.kind === 'official' ? this.renderOfficialCardHtml(item.place, true) : this.renderCommunityCardHtml(item.place, true)).join('')}
+              </div>
+            </section>
+
+            ${favoritePlaces.length > 0 ? `<section class="rbx-panel overflow-hidden">
+              <div class="rbx-panel-header px-4 py-2 text-sm flex items-center justify-between">
+                <span>Favorite Places</span>
+                <button id="home-see-favorites" type="button" class="text-xs text-[#196ec7] hover:underline cursor-pointer whitespace-nowrap">See All &raquo;</button>
+              </div>
+              <div class="p-3.5 grid grid-cols-1 sm:grid-cols-2 ${favoritePlaces.length >= 4 ? 'md:grid-cols-4' : 'md:grid-cols-3'} gap-3">
+                ${favoritePlaces.map((item) => item.kind === 'official' ? this.renderOfficialCardHtml(item.place, true) : this.renderCommunityCardHtml(item.place, true)).join('')}
+              </div>
+            </section>` : ''}
+
             <section class="rbx-panel overflow-hidden">
               <div class="rbx-panel-header px-4 py-2 text-sm flex items-center justify-between">
                 <span>Official Places by Roadblocks</span>
@@ -1370,7 +1471,7 @@ export class BloxPortalApp {
             </section>` : `<section class="rbx-panel overflow-hidden border-[#f59e0b]">
               <div class="rbx-panel-header px-4 py-2 text-sm bg-[#fffbeb] text-[#92400e]">Offline Sandbox Mode</div>
               <div class="p-3.5 text-xs text-[#334155] space-y-2">
-                <p>You are running locally with isolated storage. Build up to <strong>12,000 bricks</strong> with visual block scripts, play with AI Bots, or host LAN/Tab games.</p>
+                <p>You are running locally with isolated storage. Build up to <strong>60,000 bricks</strong> with visual block scripts, play with AI Bots, or host LAN/Tab games.</p>
                 <button id="home-go-online" type="button" class="rbx-btn-blue w-full py-1.5 rounded text-xs">Switch to Roadblocks Online</button>
               </div>
             </section>`}
@@ -1418,13 +1519,17 @@ export class BloxPortalApp {
       () => { this.renderTopbar(); this.renderHomePage(); },
       (m) => this.showToast(m)
     );
-    this.mainEl.querySelector('#home-play-xr')?.addEventListener('click', () => this.playBestServer('crossroads'));
+    this.mainEl.querySelector('#home-play-xr')?.addEventListener('click', () => this.playBestServer(quickPlayId));
     this.mainEl.querySelector('#home-open-studio')?.addEventListener('click', () => this.navigate('studio', { studioPlace: undefined }));
     this.mainEl.querySelector('#home-open-cat')?.addEventListener('click', () => this.navigate('catalog'));
     this.mainEl.querySelector('#home-go-online')?.addEventListener('click', () => platformApi.chooseMode('online'));
     this.mainEl.querySelector('#home-see-people')?.addEventListener('click', () => this.navigate('people'));
+    this.mainEl.querySelector('#home-see-favorites')?.addEventListener('click', () => {
+      this.gamesSourceTab = 'favorites';
+      this.navigate('games');
+    });
     this.mainEl.querySelector('#home-build-btn')?.addEventListener('click', () => this.navigate('studio', { studioPlace: undefined }));
-    this.mainEl.querySelector('[data-goto-games]')?.addEventListener('click', () => this.navigate('games'));
+    this.mainEl.querySelectorAll('[data-goto-games]').forEach((b) => b.addEventListener('click', () => this.navigate('games')));
 
     const feedForm = this.mainEl.querySelector<HTMLFormElement>('#home-feed-form');
     feedForm?.addEventListener('submit', async (e) => {
@@ -1483,6 +1588,12 @@ export class BloxPortalApp {
   private renderGamesCatalogPage(): void {
     const genres: Array<'All' | PlaceGenre> = ['All', 'Social', 'Obby', 'Fighting', 'Destruction', 'Survival'];
     const visibleComm = platformApi.getVisibleCommunityPlaces();
+    const isOffline = platformApi.isOfflineMode();
+    const activeFavIds = isOffline ? store.get().favorites : (platformApi.currentUser?.favorites || []);
+    const favCount = PLACES.filter((p) => activeFavIds.includes(p.id)).length + visibleComm.filter((p) => activeFavIds.includes(p.id)).length;
+    const mineCount = isOffline
+      ? visibleComm.length
+      : visibleComm.filter((p) => !!platformApi.currentUser && p.creatorId === platformApi.currentUser.id).length;
 
     this.mainEl.innerHTML = `
       <div class="space-y-4">
@@ -1506,7 +1617,13 @@ export class BloxPortalApp {
 
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div class="rbx-tab-strip">
-            ${([['all', 'All Places'], ['official', 'Official Places (6)'], ['community', `${platformApi.isOfflineMode() ? 'Offline Studio Places' : 'Community Places'} (${visibleComm.length})`]] as const).map(([id, lbl]) => `
+            ${([
+              ['all', 'All Places'],
+              ['official', 'Official Places (6)'],
+              ['community', `${isOffline ? 'Offline Studio Places' : 'Community Places'} (${visibleComm.length})`],
+              ['favorites', `Favorites (${favCount})`],
+              ['mine', `My Places (${mineCount})`],
+            ] as const).map(([id, lbl]) => `
               <button data-gsource="${id}" type="button" class="rbx-tab-btn ${this.gamesSourceTab === id ? 'rbx-tab-btn-active' : ''}">${lbl}</button>
             `).join('')}
           </div>
@@ -1524,14 +1641,23 @@ export class BloxPortalApp {
     const gridEl = this.mainEl.querySelector('#catalog-grid') as HTMLElement;
     const renderGamesGrid = () => {
       const q = this.searchQuery.toLowerCase();
-      const officialList = this.gamesSourceTab === 'community' ? [] : PLACES.filter((p) => {
+      const favSet = new Set(platformApi.isOfflineMode() ? store.get().favorites : (platformApi.currentUser?.favorites || []));
+      const isOffNow = platformApi.isOfflineMode();
+      const curUserId = platformApi.currentUser?.id || '';
+
+      const includeOfficial = this.gamesSourceTab === 'all' || this.gamesSourceTab === 'official' || this.gamesSourceTab === 'favorites';
+      const officialList = !includeOfficial ? [] : PLACES.filter((p) => {
+        if (this.gamesSourceTab === 'favorites' && !favSet.has(p.id)) return false;
         if (this.genreFilter !== 'All' && p.genre !== this.genreFilter) return false;
         if (q && !p.title.toLowerCase().includes(q) && !p.creator.toLowerCase().includes(q)) return false;
         return true;
       });
 
       const currentComm = platformApi.getVisibleCommunityPlaces();
-      const communityList = this.gamesSourceTab === 'official' ? [] : currentComm.filter((p) => {
+      const includeComm = this.gamesSourceTab !== 'official';
+      const communityList = !includeComm ? [] : currentComm.filter((p) => {
+        if (this.gamesSourceTab === 'favorites' && !favSet.has(p.id)) return false;
+        if (this.gamesSourceTab === 'mine' && !isOffNow && (!curUserId || p.creatorId !== curUserId)) return false;
         if (this.genreFilter !== 'All' && p.genre !== this.genreFilter) return false;
         if (q && !p.title.toLowerCase().includes(q) && !p.creatorName.toLowerCase().includes(q)) return false;
         return true;
@@ -1541,37 +1667,72 @@ export class BloxPortalApp {
         this.getUnifiedServers().filter((s) => s.placeId === pid).reduce((acc, s) => acc + s.players.length, 0);
       const visitsOfOfficial = (pid: PlaceId) =>
         platformApi.isOnline() ? (platformApi.officialCounters[pid]?.visits || 0) : store.getPlaceVisits(pid);
-      const approvalOfOfficial = (pid: PlaceId) => {
+      const votesOfOfficial = (pid: PlaceId) => {
         if (platformApi.isOnline()) {
           const c = platformApi.officialCounters[pid];
-          if (!c || (c.likes + c.dislikes) === 0) return -1;
-          return c.likes / (c.likes + c.dislikes);
+          const likes = c?.likes || 0;
+          const dislikes = c?.dislikes || 0;
+          const total = likes + dislikes;
+          return { ratio: total > 0 ? likes / total : -1, total };
         }
         const a = store.getApproval(pid);
-        return a.pct === null ? -1 : a.pct / 100;
+        const total = a.likes + a.dislikes;
+        return { ratio: a.pct === null ? -1 : a.pct / 100, total };
       };
+      const votesOfComm = (p: PublishedPlaceSummary) => {
+        if (isOffNow) {
+          const a = store.getApproval(p.id);
+          const total = a.likes + a.dislikes;
+          return { ratio: a.pct === null ? -1 : a.pct / 100, total };
+        }
+        const total = p.likes + p.dislikes;
+        return { ratio: total > 0 ? p.likes / total : -1, total };
+      };
+
+      type UnifiedEntry =
+        | { kind: 'official'; place: PlaceDef; visits: number; active: number; ratio: number; totalVotes: number; createdAt: number }
+        | { kind: 'community'; place: PublishedPlaceSummary; visits: number; active: number; ratio: number; totalVotes: number; createdAt: number };
+
+      const unified: UnifiedEntry[] = [
+        ...officialList.map((p) => {
+          const v = votesOfOfficial(p.id);
+          return {
+            kind: 'official' as const,
+            place: p,
+            visits: visitsOfOfficial(p.id),
+            active: activePlayersOf(p.id),
+            ratio: v.ratio,
+            totalVotes: v.total,
+            createdAt: 0,
+          };
+        }),
+        ...communityList.map((p) => {
+          const v = votesOfComm(p);
+          return {
+            kind: 'community' as const,
+            place: p,
+            visits: isOffNow ? store.getPlaceVisits(p.id) : p.visits,
+            active: activePlayersOf(p.id),
+            ratio: v.ratio,
+            totalVotes: v.total,
+            createdAt: p.createdAt || p.updatedAt || 0,
+          };
+        }),
+      ];
+
       if (this.sortBy === 'popular') {
-        officialList.sort((a, b) => visitsOfOfficial(b.id) - visitsOfOfficial(a.id));
-        communityList.sort((a, b) => b.visits - a.visits);
+        unified.sort((a, b) => b.visits - a.visits);
       } else if (this.sortBy === 'active') {
-        officialList.sort((a, b) => activePlayersOf(b.id) - activePlayersOf(a.id));
-        communityList.sort((a, b) => activePlayersOf(b.id) - activePlayersOf(a.id));
+        unified.sort((a, b) => (b.active - a.active) || (b.visits - a.visits));
       } else if (this.sortBy === 'rated') {
-        officialList.sort((a, b) => approvalOfOfficial(b.id) - approvalOfOfficial(a.id));
-        communityList.sort((a, b) => {
-          const ra = (a.likes + a.dislikes) > 0 ? a.likes / (a.likes + a.dislikes) : -1;
-          const rb = (b.likes + b.dislikes) > 0 ? b.likes / (b.likes + b.dislikes) : -1;
-          return rb - ra;
-        });
+        unified.sort((a, b) => (b.ratio - a.ratio) || (b.totalVotes - a.totalVotes));
       } else if (this.sortBy === 'newest') {
-        communityList.sort((a, b) => b.updatedAt - a.updatedAt);
+        unified.sort((a, b) => b.createdAt - a.createdAt);
       }
 
-      gridEl.innerHTML = `
-        ${communityList.map((p) => this.renderCommunityCardHtml(p, false)).join('')}
-        ${officialList.map((p) => this.renderOfficialCardHtml(p, false)).join('')}
-        ${officialList.length === 0 && communityList.length === 0 ? `<div class="col-span-full rbx-panel p-8 text-center text-xs text-[#556375]">No Places match your filters.</div>` : ''}
-      `;
+      gridEl.innerHTML = unified.length === 0
+        ? `<div class="col-span-full rbx-panel p-8 text-center text-xs text-[#556375]">No Places match your filters.</div>`
+        : unified.map((e) => e.kind === 'official' ? this.renderOfficialCardHtml(e.place, false) : this.renderCommunityCardHtml(e.place, false)).join('');
       this.wireGameCards(gridEl);
       this.hydrateVisibleThumbnails(gridEl);
     };
@@ -1659,8 +1820,11 @@ export class BloxPortalApp {
 
   private renderCommunityCardHtml(p: PublishedPlaceSummary, compact: boolean): string {
     const activePlayers = this.getActivePlayersCount(p.id);
-    const totalVotes = p.likes + p.dislikes;
-    const pct = totalVotes > 0 ? Math.round((p.likes / totalVotes) * 100) : null;
+    const isOff = platformApi.isOfflineMode();
+    const likes = isOff ? store.getApproval(p.id).likes : p.likes;
+    const dislikes = isOff ? store.getApproval(p.id).dislikes : p.dislikes;
+    const totalVotes = likes + dislikes;
+    const pct = totalVotes > 0 ? Math.round((likes / totalVotes) * 100) : null;
 
     return `
       <article class="rbx-card overflow-hidden flex flex-col group cursor-pointer border-[#7aa9e0]" data-open-place="${esc(p.id)}">
@@ -1767,11 +1931,19 @@ export class BloxPortalApp {
     const heroImg = gallery[this.galleryIdx % gallery.length] || '';
 
     const isOffline = platformApi.isOfflineMode();
-    const visits = official ? (isOffline ? store.getPlaceVisits(official.id) : (platformApi.officialCounters[official.id]?.visits || 0)) : community!.visits;
-    const likes = official ? (isOffline ? store.getApprovalPct(official.id).likes : (platformApi.officialCounters[official.id]?.likes || 0)) : community!.likes;
-    const dislikes = official ? (isOffline ? store.getApprovalPct(official.id).dislikes : (platformApi.officialCounters[official.id]?.dislikes || 0)) : community!.dislikes;
+    const isOwner = !!community && (isOffline ? community.creatorId === 'offline-local' : (!!platformApi.currentUser && community.creatorId === platformApi.currentUser.id));
+    const canFork = !!official || (!!community && !community.copyLocked);
+    const visits = official ? (isOffline ? store.getPlaceVisits(official.id) : (platformApi.officialCounters[official.id]?.visits || 0)) : (isOffline ? store.getPlaceVisits(community!.id) : community!.visits);
+    const likes = isOffline ? store.getApproval(this.activePlaceId).likes : (official ? (platformApi.officialCounters[official.id]?.likes || 0) : community!.likes);
+    const dislikes = isOffline ? store.getApproval(this.activePlaceId).dislikes : (official ? (platformApi.officialCounters[official.id]?.dislikes || 0) : community!.dislikes);
     const totalVotes = likes + dislikes;
     const pct = totalVotes > 0 ? Math.round((likes / totalVotes) * 100) : null;
+    const curVote = isOffline ? store.get().votes[this.activePlaceId] : platformApi.currentUser?.votes?.[this.activePlaceId];
+    const userFavs = isOffline ? store.get().favorites : (platformApi.currentUser?.favorites || []);
+    const isFav = userFavs.includes(this.activePlaceId);
+    const favCount = isOffline
+      ? store.getPlaceFavorites(this.activePlaceId)
+      : (official ? (platformApi.officialCounters[official.id]?.favorites || 0) : (community!.favorites || 0));
 
     this.mainEl.innerHTML = `
       <div class="space-y-4">
@@ -1807,17 +1979,20 @@ export class BloxPortalApp {
               <div class="space-y-2">
                 <button id="gd-play" type="button" class="rbx-btn-play w-full py-3.5 rounded text-lg flex items-center justify-center gap-2">${uiIcon('play', 'w-5 h-5')}<span>${isOffline ? "Play Offline (Bots)" : "Play Online"}</span></button>
                 <button id="gd-host" type="button" class="rbx-btn-blue w-full py-2 rounded text-xs">Host Server (${!isOffline && platformApi.isOnline() ? 'Online WebSocket' : 'Local Tabs / LAN'})</button>
-                ${official ? `<button id="gd-fork-studio" type="button" class="rbx-btn-grey w-full py-2 rounded text-xs font-bold">Fork in Studio</button>` : ''}
-                ${community && (isOffline ? community.creatorId === 'offline-local' : (!!platformApi.currentUser && community.creatorId === platformApi.currentUser.id))
-                  ? `<button id="gd-manage-ds" type="button" class="rbx-btn-grey w-full py-2 rounded text-xs font-bold">Manage DataStore</button>`
+                ${canFork ? `<button id="gd-fork-studio" type="button" class="rbx-btn-grey w-full py-2 rounded text-xs font-bold">Fork in Studio</button>` : ''}
+                ${isOwner
+                  ? `<div class="grid grid-cols-2 gap-1.5">
+                       <button id="gd-edit-studio" type="button" class="rbx-btn-blue py-2 rounded text-xs font-bold">Edit in Studio</button>
+                       <button id="gd-manage-ds" type="button" class="rbx-btn-grey py-2 rounded text-xs font-bold">Manage DataStore</button>
+                     </div>`
                   : ''}
               </div>
 
               <div class="rbx-subpanel p-3 space-y-2">
                 <div class="flex items-center justify-between text-xs font-bold">
                   <div class="flex gap-1.5">
-                    <button id="gd-like" type="button" class="rbx-btn-grey px-2 py-0.5 rounded inline-flex items-center gap-1 tabular-nums" aria-label="Like">${uiIcon('thumbUp')} ${fmtNum(likes)}</button>
-                    <button id="gd-dislike" type="button" class="rbx-btn-grey px-2 py-0.5 rounded inline-flex items-center gap-1 tabular-nums" aria-label="Dislike">${uiIcon('thumbDown')} ${fmtNum(dislikes)}</button>
+                    <button id="gd-like" type="button" aria-pressed="${curVote === 'up'}" class="${curVote === 'up' ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-2 py-0.5 rounded inline-flex items-center gap-1 tabular-nums" aria-label="Like">${uiIcon('thumbUp')} ${fmtNum(likes)}</button>
+                    <button id="gd-dislike" type="button" aria-pressed="${curVote === 'down'}" class="${curVote === 'down' ? 'rbx-btn-red' : 'rbx-btn-grey'} px-2 py-0.5 rounded inline-flex items-center gap-1 tabular-nums" aria-label="Dislike">${uiIcon('thumbDown')} ${fmtNum(dislikes)}</button>
                   </div>
                   <span class="tabular-nums ${pct === null ? 'text-[#556375]' : 'text-[#1c822f]'}">${pct === null ? 'No ratings yet' : `${pct}% Approval`}</span>
                 </div>
@@ -1825,6 +2000,10 @@ export class BloxPortalApp {
                   ? `<div class="h-2 bg-[#cbd5e1] rounded-full overflow-hidden"></div>`
                   : `<div class="h-2 bg-[#d9483b] rounded-full overflow-hidden"><div class="h-full bg-[#2eb848]" style="width:${pct}%"></div></div>`
                 }
+                <div class="flex items-center gap-1.5 pt-1">
+                  <button id="gd-favorite" type="button" aria-pressed="${isFav}" class="${isFav ? 'rbx-btn-blue' : 'rbx-btn-grey'} flex-1 px-2.5 py-1 rounded inline-flex items-center justify-center gap-1.5 text-xs font-bold tabular-nums">${uiIcon('star', 'w-3.5 h-3.5 shrink-0')}<span>Favorites (${fmtNum(favCount)})</span></button>
+                  <button id="gd-copy-link" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs font-bold whitespace-nowrap">Copy Link</button>
+                </div>
               </div>
             </div>
 
@@ -1849,9 +2028,10 @@ export class BloxPortalApp {
         </section>
 
         <section class="rbx-panel overflow-hidden">
-          <div class="flex border-b border-[#c3cbd6] bg-[#eef2f6]">
+          <div class="flex flex-wrap border-b border-[#c3cbd6] bg-[#eef2f6]">
             <button data-dtab="about" type="button" class="rbx-tab-btn ${this.detailTab === 'about' ? 'rbx-tab-btn-active' : ''}">About & Badges</button>
             <button data-dtab="servers" type="button" class="rbx-tab-btn ${this.detailTab === 'servers' ? 'rbx-tab-btn-active' : ''}">Servers (${servers.length})</button>
+            <button data-dtab="gamepasses" type="button" class="rbx-tab-btn ${this.detailTab === 'gamepasses' ? 'rbx-tab-btn-active' : ''}">Gamepasses</button>
             <button data-dtab="leaderboard" type="button" class="rbx-tab-btn ${this.detailTab === 'leaderboard' ? 'rbx-tab-btn-active' : ''}">Leaderboard & Guestbook</button>
           </div>
           <div class="p-4" id="gd-tab-body"></div>
@@ -1863,20 +2043,71 @@ export class BloxPortalApp {
     this.mainEl.querySelector('#gd-creator')?.addEventListener('click', () => this.navigate('user-profile', { username: creator }));
     this.mainEl.querySelector('#gd-play')?.addEventListener('click', () => this.playBestServer(this.activePlaceId));
     this.mainEl.querySelector('#gd-host')?.addEventListener('click', () => this.openHostModal(this.activePlaceId));
-    if (official) {
+    if (canFork) {
       this.mainEl.querySelector('#gd-fork-studio')?.addEventListener('click', async () => {
-        const rec = await loadOfficialPlaceRecord(official.id);
-        if (!rec) return;
-        const remixDraft: PublishedPlaceRecord = {
-          ...rec,
-          id: '',
-          title: `${official.title} (Remix)`,
-          bricks: unpackBricks(rec.packedBricks),
-          packedBricks: undefined,
-        };
-        this.navigate('studio', { studioPlace: remixDraft });
+        if (official) {
+          const rec = await loadOfficialPlaceRecord(official.id);
+          if (!rec) return;
+          const remixDraft: PublishedPlaceRecord = {
+            ...rec,
+            id: '',
+            title: `${official.title} (Remix)`,
+            bricks: unpackBricks(rec.packedBricks),
+            packedBricks: undefined,
+          };
+          this.navigate('studio', { studioPlace: remixDraft });
+        } else if (community && !community.copyLocked) {
+          const full = await platformApi.fetchPlaceFull(community.id);
+          if (!full) {
+            this.showToast('Could not load place data to fork.');
+            return;
+          }
+          const remixDraft: PublishedPlaceRecord = {
+            ...full,
+            id: '',
+            title: `${community.title} (Remix)`,
+            bricks: full.bricks || (full.packedBricks ? unpackBricks(full.packedBricks) : []),
+            packedBricks: undefined,
+          };
+          this.navigate('studio', { studioPlace: remixDraft });
+        }
       });
     }
+    if (isOwner && community) {
+      this.mainEl.querySelector('#gd-edit-studio')?.addEventListener('click', async () => {
+        const full = await platformApi.fetchPlaceFull(community.id);
+        if (!full) {
+          this.showToast('Could not load place for editing.');
+          return;
+        }
+        this.navigate('studio', { studioPlace: full });
+      });
+    }
+    const favBtn = this.mainEl.querySelector<HTMLButtonElement>('#gd-favorite');
+    favBtn?.addEventListener('click', async () => {
+      if (favBtn.disabled) return;
+      if (!isOffline) {
+        if (!platformApi.isOnline()) { this.showToast('Connect to Roadblocks Online to favorite places.'); return; }
+        if (!platformApi.currentUser) { this.showToast('Sign in to favorite places.'); this.openAuthModal(); return; }
+      }
+      favBtn.disabled = true;
+      try {
+        const nowFav = await platformApi.favoritePlace(this.activePlaceId);
+        this.showToast(nowFav ? `Added "${title}" to Favorites.` : `Removed "${title}" from Favorites.`);
+        this.renderGameDetailPage();
+      } catch (err) {
+        if (favBtn.isConnected) favBtn.disabled = false;
+        this.showToast((err as Error).message || 'Failed to update favorite.');
+      }
+    });
+    this.mainEl.querySelector('#gd-copy-link')?.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(window.location.href);
+        this.showToast('Place link copied to clipboard.');
+      } catch {
+        this.showToast('Could not copy link.');
+      }
+    });
     if (community) {
       const dsSec = this.mainEl.querySelector('#gd-ds-section') as HTMLElement | null;
       const dsContent = this.mainEl.querySelector('#gd-ds-content') as HTMLElement | null;
@@ -2054,11 +2285,8 @@ export class BloxPortalApp {
           this.showToast((err as Error).message || 'Failed to submit vote.');
         }
         return;
-      } else if (official) {
-        store.setVote(official.id, dir);
       } else {
-        this.showToast('Voting is only available for published Online places.');
-        return;
+        await platformApi.votePlace(this.activePlaceId, dir);
       }
       this.renderGameDetailPage();
     };
@@ -2209,6 +2437,153 @@ export class BloxPortalApp {
         else this.showToast(`Room code "${code}" not found.`);
       });
       this.wireUnifiedJoinButtons(body);
+    } else if (this.detailTab === 'gamepasses') {
+      const isOff = platformApi.isOfflineMode();
+      const isOwner = !!community && (isOff ? community.creatorId === 'offline-local' : (!!platformApi.currentUser && community.creatorId === platformApi.currentUser.id));
+      body.innerHTML = `<div class="text-xs text-[#556375]">Loading gamepasses...</div>`;
+      const isStale = () => tabSeq !== this.detailTabSeq || renderSeq !== this.renderSeq || this.detailTab !== 'gamepasses' || !body.isConnected;
+      const loadPasses = async () => {
+        try {
+          const passes = await platformApi.listPlaceGamepasses(pid);
+          if (isStale()) return;
+          const visiblePasses = isOwner ? passes : passes.filter((gp) => gp.active);
+          body.innerHTML = `
+            <div class="space-y-4 text-xs">
+              <div class="flex items-center justify-between">
+                <h2 class="text-sm font-bold text-[#16202c]">Place Gamepasses (${visiblePasses.length})</h2>
+              </div>
+              ${visiblePasses.length === 0
+                ? `<div class="rbx-subpanel p-4 text-center text-[#556375]">${isOwner ? 'No gamepasses created for this place yet.' : 'This place has no active gamepasses right now.'}</div>`
+                : `<div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    ${visiblePasses.map((gp) => {
+                      const owned = gp.owned || platformApi.ownsGamepass(gp.id, pid);
+                      return `
+                        <div class="rbx-subpanel p-3 flex flex-col justify-between gap-2 ${gp.active ? '' : 'opacity-70'}">
+                          <div class="space-y-1">
+                            <div class="flex items-center justify-between gap-2">
+                              <span class="font-extrabold text-[#143d70] text-sm truncate">${esc(gp.name)}</span>
+                              <div class="flex items-center gap-1 shrink-0">
+                                ${!gp.active ? `<span class="rb-badge">Disabled</span>` : ''}
+                                ${owned ? `<span class="rb-badge rb-badge-green">Owned</span>` : ''}
+                              </div>
+                            </div>
+                            ${gp.description ? `<p class="text-[#354354] leading-snug">${esc(gp.description)}</p>` : ''}
+                          </div>
+                          <div class="flex items-center justify-between gap-2 pt-2 border-t border-[#e2e7ee]">
+                            <div class="font-bold text-[#15803d] tabular-nums">${fmtNum(gp.priceBux)} R$${isOwner ? ` <span class="text-[#556375] font-normal">· ${fmtNum(gp.sales)} sold</span>` : ''}</div>
+                            <div class="flex items-center gap-1.5">
+                              ${isOwner
+                                ? `<button data-gp-toggle="${esc(gp.id)}" data-gp-active="${gp.active ? '1' : '0'}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs font-bold">${gp.active ? 'Disable' : 'Enable'}</button>`
+                                : (!owned && gp.active
+                                    ? `<button data-gp-buy="${esc(gp.id)}" type="button" class="rbx-btn-play px-3 py-1 rounded text-xs">Buy</button>`
+                                    : '')}
+                            </div>
+                          </div>
+                        </div>
+                      `;
+                    }).join('')}
+                  </div>`
+              }
+              ${isOwner ? `
+                <form id="gd-gp-form" class="rbx-subpanel p-3.5 space-y-2.5">
+                  <div class="font-extrabold text-[#134a8a]">+ Create Gamepass</div>
+                  <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input id="gd-gp-name" type="text" required minlength="2" maxlength="40" placeholder="Gamepass name" class="rb-input px-2 py-1.5 text-xs" />
+                    <input id="gd-gp-desc" type="text" maxlength="240" placeholder="Description (optional)" class="rb-input px-2 py-1.5 text-xs" />
+                    <div class="flex items-center gap-1.5">
+                      <input id="gd-gp-price" type="number" required min="1" max="100000" step="1" value="25" placeholder="Price (R$)" class="flex-1 rb-input px-2 py-1.5 text-xs tabular-nums" />
+                      <span class="font-bold text-[#15803d] shrink-0">R$</span>
+                    </div>
+                  </div>
+                  <button type="submit" class="rbx-btn-blue px-3.5 py-1.5 rounded text-xs font-bold">Create Gamepass</button>
+                </form>
+              ` : ''}
+            </div>
+          `;
+
+          body.querySelectorAll<HTMLButtonElement>('[data-gp-buy]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              if (btn.disabled) return;
+              if (!isOff && !platformApi.currentUser) {
+                this.showToast('Sign in to buy gamepasses.');
+                this.openAuthModal();
+                return;
+              }
+              const gp = visiblePasses.find((x) => x.id === btn.dataset.gpBuy);
+              if (!gp) return;
+              if (!(await rbConfirm('Buy Gamepass', `Buy "${gp.name}" for ${fmtNum(gp.priceBux)} R$?`, 'Buy'))) return;
+              btn.disabled = true;
+              btn.textContent = 'Buying...';
+              try {
+                await platformApi.buyPlaceGamepass(gp.id);
+                this.showToast(`Purchased "${gp.name}"!`);
+                this.renderTopbar();
+                void loadPasses();
+              } catch (err) {
+                if (btn.isConnected) {
+                  btn.disabled = false;
+                  btn.textContent = 'Buy';
+                }
+                this.showToast((err as Error).message || 'Failed to buy gamepass.');
+              }
+            });
+          });
+
+          body.querySelectorAll<HTMLButtonElement>('[data-gp-toggle]').forEach((btn) => {
+            btn.addEventListener('click', async () => {
+              if (btn.disabled) return;
+              const passId = btn.dataset.gpToggle!;
+              const wasActive = btn.dataset.gpActive === '1';
+              btn.disabled = true;
+              try {
+                await platformApi.updatePlaceGamepass(passId, { active: !wasActive });
+                this.showToast(wasActive ? 'Gamepass disabled.' : 'Gamepass enabled.');
+                void loadPasses();
+              } catch (err) {
+                if (btn.isConnected) btn.disabled = false;
+                this.showToast((err as Error).message || 'Failed to update gamepass.');
+              }
+            });
+          });
+
+          const gpForm = body.querySelector<HTMLFormElement>('#gd-gp-form');
+          gpForm?.addEventListener('submit', async (ev) => {
+            ev.preventDefault();
+            const submitBtn = gpForm.querySelector<HTMLButtonElement>('button[type="submit"]');
+            if (submitBtn?.disabled) return;
+            const name = (gpForm.querySelector('#gd-gp-name') as HTMLInputElement).value.trim();
+            const description = (gpForm.querySelector('#gd-gp-desc') as HTMLInputElement).value.trim();
+            const priceBux = Math.floor(Number((gpForm.querySelector('#gd-gp-price') as HTMLInputElement).value));
+            if (!name || !Number.isInteger(priceBux) || priceBux < 1) {
+              this.showToast('Enter a valid name and whole-number R$ price.');
+              return;
+            }
+            if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = 'Creating...'; }
+            try {
+              const created = await platformApi.createPlaceGamepass(pid, { name, description, priceBux });
+              this.showToast(`Created gamepass "${created.name}"!`);
+              void loadPasses();
+            } catch (err) {
+              if (submitBtn && submitBtn.isConnected) { submitBtn.disabled = false; submitBtn.textContent = 'Create Gamepass'; }
+              this.showToast((err as Error).message || 'Failed to create gamepass.');
+            }
+          });
+        } catch (err) {
+          if (isStale()) return;
+          body.innerHTML = `
+            <div class="rbx-subpanel p-4 text-center space-y-2.5 text-xs">
+              <div class="font-extrabold text-[#b91c1c]">Failed to load gamepasses</div>
+              <p class="text-[#556375]">${esc((err as Error)?.message || 'Unexpected error.')}</p>
+              <button id="gp-retry" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs">Retry</button>
+            </div>
+          `;
+          body.querySelector('#gp-retry')?.addEventListener('click', () => {
+            body.innerHTML = `<div class="text-xs text-[#556375]">Loading gamepasses...</div>`;
+            void loadPasses();
+          });
+        }
+      };
+      void loadPasses();
     } else {
       body.innerHTML = `<div class="text-xs text-[#556375]">Loading leaderboard & guestbook...</div>`;
       const isStale = () => tabSeq !== this.detailTabSeq || renderSeq !== this.renderSeq || this.detailTab !== 'leaderboard' || !body.isConnected;
@@ -2261,12 +2636,17 @@ export class BloxPortalApp {
                     const k = `gb-c-${idx}`;
                     const cached = getCachedAvatarPortraitSync(c.avatar, 'bust');
                     if (!cached) gbSpecs.set(k, { cfg: c.avatar, mode: 'bust' });
+                    const tsVal = (c as { ts?: number; createdAt?: number }).ts ?? (c as { createdAt?: number }).createdAt;
+                    const dateStr = tsVal ? new Date(tsVal).toLocaleDateString() : '';
                     return `
                   <div class="rbx-subpanel p-2 flex items-start gap-2">
                     <img ${cached ? '' : `data-avatar-key="${k}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-8 h-8 rounded-xs border border-[#b6bec9] bg-[#9ec5eb]" />
-                    <div>
-                      <button data-open-user="${esc(c.author)}" class="font-extrabold text-[#196ec7] hover:underline cursor-pointer">${esc(c.author)}</button>
-                      <p class="text-[#243040]">${esc(c.text)}</p>
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-2">
+                        <button data-open-user="${esc(c.author)}" class="font-extrabold text-[#196ec7] hover:underline cursor-pointer">${esc(c.author)}</button>
+                        ${dateStr ? `<span class="text-[10px] text-[#556375]">${esc(dateStr)}</span>` : ''}
+                      </div>
+                      <p class="text-[#243040] break-words">${esc(c.text)}</p>
                     </div>
                   </div>
                 `;
@@ -2418,11 +2798,14 @@ export class BloxPortalApp {
         </section>
 
         <section class="lg:col-span-7 rbx-panel overflow-hidden flex flex-col">
-          <div class="flex border-b border-[#c3cbd6] bg-[#eef2f6]">
+          <div class="flex flex-wrap border-b border-[#c3cbd6] bg-[#eef2f6]">
             <button data-atab="colors" type="button" class="rbx-tab-btn ${this.avatarTab === 'colors' ? 'rbx-tab-btn-active' : ''}">Body Colors</button>
-            <button data-atab="faces" type="button" class="rbx-tab-btn ${this.avatarTab === 'faces' ? 'rbx-tab-btn-active' : ''}">Faces (${FACE_DEFS.length})</button>
-            <button data-atab="hats" type="button" class="rbx-tab-btn ${this.avatarTab === 'hats' ? 'rbx-tab-btn-active' : ''}">Hats (${HAT_DEFS.length - 1})</button>
-            <button data-atab="tshirts" type="button" class="rbx-tab-btn ${this.avatarTab === 'tshirts' ? 'rbx-tab-btn-active' : ''}">T-Shirts</button>
+            <button data-atab="faces" type="button" class="rbx-tab-btn ${this.avatarTab === 'faces' ? 'rbx-tab-btn-active' : ''}">Faces (${FACE_DEFS.filter((f) => isItemFree(f) || (platformApi.isOfflineMode() ? store.isFaceUnlocked(f.id) : (platformApi.currentUser ? platformApi.currentUser.ownedFaces.includes(f.id) : false))).length})</button>
+            <button data-atab="hats" type="button" class="rbx-tab-btn ${this.avatarTab === 'hats' ? 'rbx-tab-btn-active' : ''}">Hats (${HAT_DEFS.filter((h) => isItemFree(h) || (platformApi.isOfflineMode() ? store.isHatUnlocked(h.id) : (platformApi.currentUser ? (platformApi.currentUser.ownedHats.includes(h.id) || (!!h.badgeReq && !!platformApi.currentUser.badges?.[h.badgeReq])) : false))).length})</button>
+            <button data-atab="tshirts" type="button" class="rbx-tab-btn ${this.avatarTab === 'tshirts' ? 'rbx-tab-btn-active' : ''}">T-Shirts (${platformApi.getVisibleCustomCatalog().filter((c) => platformApi.isOfflineMode() ? true : (!!platformApi.currentUser && (platformApi.currentUser.ownedCustomTShirts.includes(c.id) || c.creatorId === platformApi.currentUser.id))).length + TSHIRT_DEFS.filter((t) => isItemFree(t) || (platformApi.isOfflineMode() ? store.isTShirtUnlocked(t.id) : (platformApi.currentUser ? platformApi.currentUser.ownedTShirts.includes(t.id) : false))).length})</button>
+          </div>
+          <div id="av-search-bar" class="px-4 pt-3 ${this.avatarTab === 'colors' ? 'hidden' : ''}">
+            <input id="av-wardrobe-search" type="search" value="${esc(this.avatarSearch)}" placeholder="Filter wardrobe items..." class="w-full rb-input px-2.5 py-1.5 text-xs" />
           </div>
           <div id="avatar-tab-body" class="p-4 flex-1"></div>
         </section>
@@ -2447,6 +2830,11 @@ export class BloxPortalApp {
     });
 
     const applyAvatar = async (next: AvatarConfig, customId?: string | null) => {
+      if (!platformApi.isOfflineMode() && !platformApi.currentUser) {
+        this.showToast('Sign in to customize your avatar.');
+        this.openAuthModal();
+        return;
+      }
       try {
         await platformApi.updateProfile({ avatar: next, ...(customId !== undefined ? { customTShirtId: customId } : {}) });
         if (avatarDisposed) return;
@@ -2482,8 +2870,13 @@ export class BloxPortalApp {
         this.mainEl.querySelectorAll<HTMLButtonElement>('[data-atab]').forEach((x) => {
           x.className = `rbx-tab-btn ${x.dataset.atab === this.avatarTab ? 'rbx-tab-btn-active' : ''}`;
         });
+        this.mainEl.querySelector('#av-search-bar')?.classList.toggle('hidden', this.avatarTab === 'colors');
         this.renderAvatarTabBody(applyAvatar);
       });
+    });
+    this.mainEl.querySelector('#av-wardrobe-search')?.addEventListener('input', (e) => {
+      this.avatarSearch = (e.target as HTMLInputElement).value;
+      this.renderAvatarTabBody(applyAvatar);
     });
 
     const wireOutfits = () => {
@@ -2512,6 +2905,82 @@ export class BloxPortalApp {
           await applyAvatar({ ...found.avatar }, found.customTShirtId ?? null);
           this.renderAvatarTabBody(applyAvatar);
           this.showToast(`Equipped "${found.name}"!`);
+        });
+      });
+      host.querySelectorAll<HTMLButtonElement>('[data-rename-outfit]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          if (!platformApi.isOfflineMode() && !platformApi.currentUser) { this.openAuthModal(); return; }
+          const found = platformApi.getActiveOutfits().find((o) => o.id === btn.dataset.renameOutfit);
+          if (!found) return;
+          this.clearModal();
+          this.modalHostEl.innerHTML = `
+            <div id="ro-backdrop" class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
+              <div role="dialog" aria-modal="true" aria-label="Rename Outfit" class="w-full max-w-sm rbx-panel overflow-hidden text-xs">
+                <div class="rbx-modal-header px-4 py-2.5 flex items-center justify-between font-bold text-sm">
+                  <span>Rename Outfit</span>
+                  <button id="ro-close" type="button" class="text-xs text-blue-100 cursor-pointer">Close</button>
+                </div>
+                <form id="ro-form" class="p-4 space-y-3">
+                  <div>
+                    <label for="ro-name" class="block font-bold mb-1">Outfit Name</label>
+                    <input id="ro-name" type="text" required maxlength="28" value="${esc(found.name)}" class="w-full rb-input px-2.5 py-1.5" />
+                  </div>
+                  <div class="flex justify-end gap-2">
+                    <button id="ro-cancel" type="button" class="rbx-btn-grey px-3 py-1.5 rounded">Cancel</button>
+                    <button type="submit" class="rbx-btn-blue px-4 py-1.5 rounded font-bold">Save</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          `;
+          const close = () => this.clearModal();
+          this.bindDismissibleModal('#ro-backdrop', close);
+          this.modalHostEl.querySelector('#ro-close')?.addEventListener('click', close);
+          this.modalHostEl.querySelector('#ro-cancel')?.addEventListener('click', close);
+          const nameIn = this.modalHostEl.querySelector('#ro-name') as HTMLInputElement | null;
+          nameIn?.select();
+          this.modalHostEl.querySelector('#ro-form')?.addEventListener('submit', async (ev) => {
+            ev.preventDefault();
+            const nextName = (nameIn?.value || '').trim().slice(0, 28);
+            if (!nextName || nextName === found.name) { close(); return; }
+            const prevAv = platformApi.getActiveAvatar();
+            const prevCustomId = platformApi.isOfflineMode() ? store.get().customTShirtId : (platformApi.currentUser?.customTShirtId ?? null);
+            const needSwap = JSON.stringify(prevAv) !== JSON.stringify(found.avatar) || prevCustomId !== (found.customTShirtId ?? null);
+            try {
+              if (needSwap) {
+                await platformApi.updateProfile({ avatar: { ...found.avatar }, customTShirtId: found.customTShirtId ?? null });
+              }
+              await platformApi.deleteSavedOutfit(found.id);
+              await platformApi.saveCurrentOutfit(nextName);
+              this.showToast(`Renamed outfit to "${nextName}".`);
+            } catch (err) {
+              this.showToast((err as Error).message || 'Failed to rename outfit.');
+            } finally {
+              if (needSwap) {
+                await platformApi.updateProfile({ avatar: prevAv, customTShirtId: prevCustomId }).catch(() => {});
+              }
+              close();
+              wireOutfits();
+            }
+          });
+        });
+      });
+      host.querySelectorAll<HTMLButtonElement>('[data-update-outfit]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          if (!platformApi.isOfflineMode() && !platformApi.currentUser) { this.openAuthModal(); return; }
+          const found = platformApi.getActiveOutfits().find((o) => o.id === btn.dataset.updateOutfit);
+          if (!found) return;
+          if (!(await rbConfirm('Update Outfit', `Overwrite "${found.name}" with your current avatar?`, 'Update'))) return;
+          btn.disabled = true;
+          try {
+            await platformApi.deleteSavedOutfit(found.id);
+            await platformApi.saveCurrentOutfit(found.name);
+            this.showToast(`Updated outfit "${found.name}".`);
+            wireOutfits();
+          } catch (err) {
+            this.showToast((err as Error).message || 'Failed to update outfit.');
+            wireOutfits();
+          }
         });
       });
       host.querySelectorAll<HTMLButtonElement>('[data-del-outfit]').forEach((btn) => {
@@ -2624,8 +3093,10 @@ export class BloxPortalApp {
         this.renderAvatarTabBody(applyAvatar);
       }));
     } else if (this.avatarTab === 'faces') {
-      const owned = FACE_DEFS.filter((f) => isItemFree(f) || (platformApi.isOfflineMode() ? store.isFaceUnlocked(f.id) : (u ? u.ownedFaces.includes(f.id) : false)));
-      const pool = FACE_DEFS.filter((f) => !owned.includes(f) && !f.bundleOnly);
+      const q = this.avatarSearch.trim().toLowerCase();
+      const allOwned = FACE_DEFS.filter((f) => isItemFree(f) || (platformApi.isOfflineMode() ? store.isFaceUnlocked(f.id) : (u ? u.ownedFaces.includes(f.id) : false)));
+      const owned = q ? allOwned.filter((f) => f.name.toLowerCase().includes(q)) : allOwned;
+      const pool = FACE_DEFS.filter((f) => !allOwned.includes(f) && !f.bundleOnly);
       body.innerHTML = this.avatarItemsHtml(
         owned.map((f) => {
           const pv = itemPreview(`face:${f.id}`, { ...baseMannequin, face: f.id }, 'bust');
@@ -2635,13 +3106,15 @@ export class BloxPortalApp {
           const pv = itemPreview(`face:${f.id}`, { ...baseMannequin, face: f.id }, 'bust');
           return this.avatarItemTile({ name: f.name, ...pv, shopAttr: `data-shop-item="face:${f.id}"`, price: formatItemPrice(f) });
         }),
-        "You don't own any faces yet.",
+        q ? 'No owned faces match your search.' : "You don't own any faces yet.",
       );
       body.querySelectorAll<HTMLButtonElement>('[data-wear-face]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), face: Number(b.dataset.wearFace) }); this.renderAvatarTabBody(applyAvatar); }));
       body.querySelectorAll<HTMLButtonElement>('[data-shop-item]').forEach((b) => b.addEventListener('click', () => this.navigate('catalog-item', { itemKey: b.dataset.shopItem! })));
     } else if (this.avatarTab === 'hats') {
-      const owned = HAT_DEFS.filter((h) => isItemFree(h) || (platformApi.isOfflineMode() ? store.isHatUnlocked(h.id) : (u ? u.ownedHats.includes(h.id) : false)));
-      const pool = HAT_DEFS.filter((h) => !owned.includes(h) && !h.bundleOnly);
+      const q = this.avatarSearch.trim().toLowerCase();
+      const allOwned = HAT_DEFS.filter((h) => isItemFree(h) || (platformApi.isOfflineMode() ? store.isHatUnlocked(h.id) : (u ? (u.ownedHats.includes(h.id) || (!!h.badgeReq && !!u.badges?.[h.badgeReq])) : false)));
+      const owned = q ? allOwned.filter((h) => h.name.toLowerCase().includes(q)) : allOwned;
+      const pool = HAT_DEFS.filter((h) => !allOwned.includes(h) && !h.bundleOnly);
       body.innerHTML = this.avatarItemsHtml(
         owned.map((h) => {
           const pv = itemPreview(`hat:${h.id}`, { ...baseMannequin, hat: h.id }, h.portraitMode ?? 'bust');
@@ -2651,16 +3124,19 @@ export class BloxPortalApp {
           const pv = itemPreview(`hat:${h.id}`, { ...baseMannequin, hat: h.id }, h.portraitMode ?? 'bust');
           return this.avatarItemTile({ name: h.name, ...pv, shopAttr: `data-shop-item="hat:${h.id}"`, price: hatPriceLabel(h) });
         }),
-        "You don't own any hats yet.",
+        q ? 'No owned hats match your search.' : "You don't own any hats yet.",
       );
       body.querySelectorAll<HTMLButtonElement>('[data-wear-hat]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), hat: Number(b.dataset.wearHat) }); this.renderAvatarTabBody(applyAvatar); }));
       body.querySelectorAll<HTMLButtonElement>('[data-shop-item]').forEach((b) => b.addEventListener('click', () => this.navigate('catalog-item', { itemKey: b.dataset.shopItem! })));
     } else {
+      const q = this.avatarSearch.trim().toLowerCase();
       const isOff = platformApi.isOfflineMode();
       const activeCustomTShirtId = isOff ? store.get().customTShirtId : (u?.customTShirtId ?? null);
-      const myCustom = platformApi.getVisibleCustomCatalog().filter((c) => isOff ? true : (!!u && (u.ownedCustomTShirts.includes(c.id) || c.creatorId === u.id)));
-      const ownedTs = TSHIRT_DEFS.filter((t) => isItemFree(t) || (isOff ? store.isTShirtUnlocked(t.id) : (u ? u.ownedTShirts.includes(t.id) : false)));
-      const poolTs = TSHIRT_DEFS.filter((t) => !ownedTs.includes(t) && !t.bundleOnly);
+      const allMyCustom = platformApi.getVisibleCustomCatalog().filter((c) => isOff ? true : (!!u && (u.ownedCustomTShirts.includes(c.id) || c.creatorId === u.id)));
+      const allOwnedTs = TSHIRT_DEFS.filter((t) => isItemFree(t) || (isOff ? store.isTShirtUnlocked(t.id) : (u ? u.ownedTShirts.includes(t.id) : false)));
+      const myCustom = q ? allMyCustom.filter((c) => c.name.toLowerCase().includes(q)) : allMyCustom;
+      const ownedTs = q ? allOwnedTs.filter((t) => t.name.toLowerCase().includes(q)) : allOwnedTs;
+      const poolTs = TSHIRT_DEFS.filter((t) => !allOwnedTs.includes(t) && !t.bundleOnly);
       body.innerHTML = this.avatarItemsHtml(
         [
           ...myCustom.map((c) => {
@@ -2676,7 +3152,7 @@ export class BloxPortalApp {
           const pv = itemPreview(`tshirt:${t.id}`, { ...baseMannequin, tshirt: t.id }, 'full');
           return this.avatarItemTile({ name: t.name, ...pv, shopAttr: `data-shop-item="tshirt:${t.id}"`, price: formatItemPrice(t) });
         }),
-        "You don't own any T-shirts yet.",
+        q ? 'No owned T-shirts match your search.' : "You don't own any T-shirts yet.",
       );
       body.querySelectorAll<HTMLButtonElement>('[data-wear-custom]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), tshirt: 0 }, b.dataset.wearCustom!); this.renderAvatarTabBody(applyAvatar); }));
       body.querySelectorAll<HTMLButtonElement>('[data-wear-tsh]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), tshirt: Number(b.dataset.wearTsh) }, null); this.renderAvatarTabBody(applyAvatar); }));

@@ -156,3 +156,54 @@ test('Bloco 2 #10: contrastTextForHex picks WCAG-compliant text, disposed check 
   const trade = readSrc('tradeViews.ts');
   assert.match(trade, /if \(cachedData\) renderView\(cachedData, mySeq\);/);
 });
+
+test('Wave 2 UI-1 #1: Home renders Continue Playing shelf with live recentIds, Favorite Places, and Quick-Play', () => {
+  const portal = readSrc('portalApp.ts');
+  assert.match(portal, /<span>Continue Playing<\/span>/);
+  assert.match(portal, /for \(const id of recentIds\)/);
+  assert.match(portal, /<span>Favorite Places<\/span>/);
+  assert.match(portal, /id="home-see-favorites"/);
+  assert.match(portal, /const quickPlayId = recentPlaces\[0\]\?\.place\.id \|\| 'crossroads';/);
+  assert.match(portal, /Play \$\{esc\(quickPlayTitle\)\}/);
+  assert.match(portal, /this\.playBestServer\(quickPlayId\)/);
+});
+
+test('Wave 2 UI-1 #2: Game Detail has Favorites toggle, Gamepasses tab, Copy Link, vote aria-pressed, Edit & Fork in Studio', () => {
+  const portal = readSrc('portalApp.ts');
+  assert.match(portal, /id="gd-favorite"[^>]*aria-pressed="\$\{isFav\}"/);
+  assert.match(portal, /platformApi\.favoritePlace\(this\.activePlaceId\)/);
+  assert.match(portal, /data-dtab="gamepasses"[^>]*>Gamepasses<\/button>/);
+  assert.match(portal, /platformApi\.listPlaceGamepasses\(pid\)/);
+  assert.match(portal, /platformApi\.buyPlaceGamepass\(/);
+  assert.match(portal, /platformApi\.createPlaceGamepass\(/);
+  assert.match(portal, /platformApi\.updatePlaceGamepass\(/);
+  assert.match(portal, /id="gd-copy-link"/);
+  assert.match(portal, /id="gd-like"[^>]*aria-pressed="\$\{curVote === 'up'\}"/);
+  assert.match(portal, /id="gd-dislike"[^>]*aria-pressed="\$\{curVote === 'down'\}"/);
+  assert.match(portal, /id="gd-edit-studio"/);
+  assert.match(portal, /const canFork = !!official \|\| \(!!community && !community\.copyLocked\);/);
+  assert.match(portal, /id="gd-fork-studio"/);
+});
+
+test('Wave 2 UI-1 #3: Session expiration hook, pending trades badge, offline LAN/user link, daily stipend, and copy updates', () => {
+  const portal = readSrc('portalApp.ts');
+  assert.match(portal, /platformApi\.onSessionExpired\(/);
+  assert.match(portal, /platformApi\.pendingInboundTradesCount/);
+  assert.match(portal, /navBtn\('trades', 'Trades', pendingTrades\)/);
+  assert.match(portal, /placeholder="Search games & catalog"/);
+  assert.match(portal, /title="Trade Currency \(Tix -> R\$\)"/);
+  assert.match(portal, /60,000 bricks/);
+  assert.doesNotMatch(portal, /12,000 bricks/);
+  assert.match(portal, /platformApi\.dailyStipendBanner/);
+  assert.doesNotMatch(portal, /globalSearchTimer/);
+  assert.match(portal, /u\.badges\?\.\[h\.badgeReq\]/);
+  assert.match(portal, /id="av-wardrobe-search"/);
+  assert.match(portal, /\[data-rename-outfit\]/);
+  assert.match(portal, /\[data-update-outfit\]/);
+});
+
+test('Wave 2 UI-1 #4: Zero native browser dialogs (confirm/alert/prompt) or OS emojis in portalApp.ts', () => {
+  const portal = readSrc('portalApp.ts');
+  assert.doesNotMatch(portal, /\bwindow\.(confirm|alert|prompt)\b/);
+  assert.doesNotMatch(portal, /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u);
+});

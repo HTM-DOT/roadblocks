@@ -2,12 +2,20 @@
 // Classic Trade Currency Modal, Daily Quests Widget, and Avatar Outfits Panel.
 
 import { platformApi } from '../platform/api';
+import { store } from '../platform/store';
 import {
   DAILY_QUEST_DEFS,
   TIX_PER_ROADBUX,
   MAX_DAILY_EXCHANGE_BUX,
   MAX_SAVED_OUTFITS,
+  SESSION_DAILY_TIX_CAP,
+  SESSION_DAILY_BUX_CAP,
+  CREATOR_DAILY_VISIT_BUX_CAP,
+  SCRIPT_TIX_DAILY_CAP,
+  ensureDailyEconomyState,
+  todayUtcStr,
   type DailyQuestState,
+  type UserDailyEconomyState,
 } from '../platform/quests';
 import type { AvatarHydrationSpec } from '../engine/thumbnails';
 import type { SavedOutfitRecord } from '../../server/types';
@@ -38,12 +46,58 @@ function esc(s: string): string {
 }
 
 function bindKeyActivate(el: HTMLElement, handler: () => void): void {
+  if (el.tagName === 'BUTTON' || el.tagName === 'A') return;
   el.addEventListener('keydown', (e) => {
     if (e.key !== 'Enter' && e.key !== ' ') return;
     if (e.target !== el && (e.target as HTMLElement).closest('button, a, input, select, textarea')) return;
     e.preventDefault();
     handler();
   });
+}
+
+function getActiveDailyEconomy(): UserDailyEconomyState {
+  const raw = platformApi.isOfflineMode()
+    ? store.get().dailyEconomy
+    : platformApi.currentUser?.dailyEconomy;
+  return ensureDailyEconomyState(raw, todayUtcStr());
+}
+
+function renderDailyCapsStripHtml(econ: UserDailyEconomyState): string {
+  const items: Array<{ label: string; value: string; capped: boolean }> = [
+    {
+      label: 'Session Tix',
+      value: `${econ.sessionTix}/${SESSION_DAILY_TIX_CAP}`,
+      capped: econ.sessionTix >= SESSION_DAILY_TIX_CAP,
+    },
+    {
+      label: 'Session R$',
+      value: `${econ.sessionBux}/${SESSION_DAILY_BUX_CAP}`,
+      capped: econ.sessionBux >= SESSION_DAILY_BUX_CAP,
+    },
+    {
+      label: 'Creator Visits',
+      value: `${econ.creatorVisitBux}/${CREATOR_DAILY_VISIT_BUX_CAP} R$`,
+      capped: econ.creatorVisitBux >= CREATOR_DAILY_VISIT_BUX_CAP,
+    },
+    {
+      label: 'Script Tix',
+      value: `${econ.scriptTix}/${SCRIPT_TIX_DAILY_CAP}`,
+      capped: econ.scriptTix >= SCRIPT_TIX_DAILY_CAP,
+    },
+  ];
+  return `
+    <div class="rbx-subpanel px-2.5 py-2 space-y-1.5">
+      <div class="text-rb-sm font-bold uppercase text-[#556375]">Daily Earning Caps</div>
+      <div class="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
+        ${items.map((it) => `
+          <div class="flex items-center justify-between gap-1.5">
+            <span class="text-[#556375] truncate">${esc(it.label)}</span>
+            <span class="font-mono font-bold tabular-nums shrink-0 ${it.capped ? 'text-[#b45309]' : 'text-[#16202c]'}">${esc(it.value)}</span>
+          </div>
+        `).join('')}
+      </div>
+    </div>
+  `;
 }
 
 export interface PlatformViewCallbacks {
@@ -58,6 +112,8 @@ export interface PlatformViewCallbacks {
  * Daily Login Streak + 3 Daily Quests widget for the Home page (Online & Offline).
  */
 export function renderDailyQuestsCardHtml(quests: DailyQuestState, streak: number, isOffline: boolean): string {
+  const showTracker = isOffline || Boolean(platformApi.currentUser);
+  const dailyEcon = showTracker ? getActiveDailyEconomy() : null;
   const rows = DAILY_QUEST_DEFS.map((q) => {
     const cur = Math.min(q.target, quests.progress[q.id] || 0);
     const pct = Math.round((cur / q.target) * 100);
@@ -67,7 +123,7 @@ export function renderDailyQuestsCardHtml(quests: DailyQuestState, streak: numbe
       <div class="rbx-subpanel px-2 py-1.5 space-y-1">
         <div class="flex items-center justify-between gap-2 text-[11px]">
           <span class="font-extrabold text-[#16202c] truncate" title="${esc(q.description)}">${esc(q.title)}</span>
-          <span class="font-mono text-rb-sm font-bold text-[#134a8a] shrink-0">${cur}/${q.target}</span>
+          <span class="font-mono text-rb-sm font-bold text-[#134a8a] shrink-0 tabular-nums">${cur}/${q.target}</span>
         </div>
         <div class="flex items-center gap-2">
           <div class="h-1 flex-1 bg-[#dbe2eb] rounded-full overflow-hidden">
@@ -99,8 +155,8 @@ export function renderDailyQuestsCardHtml(quests: DailyQuestState, streak: numbe
         </div>
       </div>
       <div class="p-2.5 space-y-1.5">
-        ${isOffline || platformApi.currentUser
-          ? rows
+        ${showTracker
+          ? `${rows}${dailyEcon ? renderDailyCapsStripHtml(dailyEcon) : ''}`
           : `<div class="text-[11px] text-[#556375] p-1.5 text-center">Sign in to track Daily Quests &amp; earn bonus Tix/R$.</div>`
         }
       </div>
@@ -174,6 +230,7 @@ export function openTradeCurrencyModal(
     const bux = platformApi.getActiveRoadbux();
     const remaining = platformApi.getRemainingDailyExchangeBux();
     const limitReached = remaining <= 0;
+    const dailyEcon = getActiveDailyEconomy();
     modalHost.innerHTML = `
       <div class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4" id="tc-backdrop">
         <div role="dialog" aria-modal="true" aria-label="Trade Currency" class="w-full max-w-md rbx-panel overflow-hidden text-[#16202c]">
@@ -194,7 +251,7 @@ export function openTradeCurrencyModal(
             </div>
             <div class="bg-[#eff6ff] border border-[#93c5fd] rounded px-3 py-2 text-[11px] text-[#1e3a8a] font-bold text-center space-y-0.5">
               <div>Fixed Rate: ${TIX_PER_ROADBUX} Tix &rarr; 1 R$ (zero fees)</div>
-              <div class="text-[#354354] font-semibold">Daily Limit: ${remaining} / ${MAX_DAILY_EXCHANGE_BUX} R$ left today</div>
+              <div class="text-[#354354] font-semibold tabular-nums">Daily Limit: ${remaining} / ${MAX_DAILY_EXCHANGE_BUX} R$ left today</div>
             </div>
             <form id="tc-form" class="space-y-2.5">
               <div>
@@ -206,6 +263,7 @@ export function openTradeCurrencyModal(
               <div id="tc-err" class="text-xs font-bold text-[#dc2626] hidden"></div>
               <button type="submit" ${limitReached ? 'disabled' : ''} class="rbx-btn-play w-full py-2 rounded text-xs font-extrabold ${limitReached ? 'opacity-50 cursor-not-allowed' : ''}">Convert Tix to Roadbux</button>
             </form>
+            ${renderDailyCapsStripHtml(dailyEcon)}
           </div>
         </div>
       </div>
@@ -295,13 +353,19 @@ export function renderSavedOutfitsPanelHtml(outfits: readonly SavedOutfitRecord[
               const key = `outfit-${o.id}`;
               return `
               <div class="rbx-subpanel p-2 flex flex-col justify-between gap-1.5">
-                <div class="flex items-center gap-2">
+                <div class="flex items-center gap-2 min-w-0">
                   <img ${cached ? '' : `data-avatar-key="${esc(key)}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0" />
                   <div class="font-bold text-[#16202c] truncate text-[11px]">${esc(o.name)}</div>
                 </div>
-                <div class="flex gap-1">
-                  <button data-wear-outfit="${esc(o.id)}" type="button" class="rbx-btn-play flex-1 py-1.5 rounded text-rb-sm">Wear</button>
-                  <button data-del-outfit="${esc(o.id)}" type="button" aria-label="Delete outfit ${esc(o.name)}" class="rbx-btn-grey px-2.5 py-1.5 min-w-[32px] rounded text-rb-sm text-[#b91c1c]">&times;</button>
+                <div class="space-y-1">
+                  <div class="flex gap-1">
+                    <button data-wear-outfit="${esc(o.id)}" type="button" class="rbx-btn-play flex-1 py-1 rounded text-rb-sm">Wear</button>
+                    <button data-del-outfit="${esc(o.id)}" type="button" aria-label="Delete outfit ${esc(o.name)}" class="rbx-btn-grey px-2 py-1 min-w-[28px] rounded text-rb-sm text-[#b91c1c]">&times;</button>
+                  </div>
+                  <div class="flex gap-1">
+                    <button data-update-outfit="${esc(o.id)}" type="button" title="Overwrite slot with current avatar" class="rbx-btn-grey flex-1 py-1 rounded text-rb-sm">Update</button>
+                    <button data-rename-outfit="${esc(o.id)}" type="button" title="Rename outfit" class="rbx-btn-grey flex-1 py-1 rounded text-rb-sm">Rename</button>
+                  </div>
                 </div>
               </div>
             `;
@@ -372,6 +436,7 @@ export async function renderMessagesView(
   let cachedData: Awaited<ReturnType<typeof platformApi.fetchMessages>> | null = null;
 
   const renderView = (data: Awaited<ReturnType<typeof platformApi.fetchMessages>>, mySeq: number) => {
+    const unreadCount = data.inbox.filter((m) => !m.read).length;
     container.innerHTML = `
       <div class="space-y-4">
         <div class="rbx-panel p-4 flex flex-wrap items-center justify-between gap-2">
@@ -389,6 +454,9 @@ export async function renderMessagesView(
             <button data-mtab="compose" type="button" class="${activeTab === 'compose' ? 'rbx-btn-play' : 'rbx-btn-grey'} px-3 py-1.5 rounded">
               + Compose
             </button>
+            ${activeTab === 'inbox' && unreadCount > 0
+              ? `<button id="msg-mark-all-read" type="button" class="rbx-btn-grey px-3 py-1.5 rounded">Mark All Read</button>`
+              : ''}
             <button id="pm-refresh" type="button" class="rbx-btn-grey px-3 py-1.5 rounded">Refresh</button>
           </div>
         </div>
@@ -445,7 +513,10 @@ export async function renderMessagesView(
                               <span class="font-extrabold text-[#16202c]">${esc(m.subject)}</span>
                               <span class="text-[#556375]"> to <button data-open-user="${esc(m.toUsername)}" type="button" class="font-bold text-[#196ec7] hover:underline cursor-pointer">${esc(m.toUsername)}</button></span>
                             </div>
-                            <span class="text-[11px] text-rb-text-3">${new Date(m.createdAt).toLocaleString()}</span>
+                            <div class="flex items-center gap-2">
+                              <span class="rb-badge ${m.read ? 'rb-badge-green' : 'rb-badge-slate'}">${m.read ? 'Read' : 'Unread'}</span>
+                              <span class="text-[11px] text-rb-text-3">${new Date(m.createdAt).toLocaleString()}</span>
+                            </div>
                           </div>
                           <p class="text-xs text-[#243040] whitespace-pre-wrap">${esc(m.body)}</p>
                         </div>
@@ -457,6 +528,33 @@ export async function renderMessagesView(
     `;
 
     container.querySelector('#pm-refresh')?.addEventListener('click', () => { void load(); });
+    const markAllBtn = container.querySelector<HTMLButtonElement>('#msg-mark-all-read');
+    markAllBtn?.addEventListener('click', async () => {
+      if (markAllBtn.disabled) return;
+      const unreadMsgs = data.inbox.filter((m) => !m.read);
+      if (unreadMsgs.length === 0) return;
+      const origLabel = markAllBtn.textContent || 'Mark All Read';
+      markAllBtn.disabled = true;
+      markAllBtn.setAttribute('aria-busy', 'true');
+      markAllBtn.textContent = 'Marking...';
+      let succeeded = false;
+      try {
+        await Promise.all(unreadMsgs.map((m) => platformApi.markMessageRead(m.id)));
+        succeeded = true;
+        if (isStale?.() || mySeq !== innerSeq) return;
+        cb.onRefreshTopbar();
+        cb.onToast(`Marked ${unreadMsgs.length} message${unreadMsgs.length === 1 ? '' : 's'} as read.`);
+        void load();
+      } catch (err) {
+        cb.onToast((err as Error).message || 'Failed to mark messages read.');
+      } finally {
+        if (!succeeded && markAllBtn.isConnected) {
+          markAllBtn.disabled = false;
+          markAllBtn.removeAttribute('aria-busy');
+          markAllBtn.textContent = origLabel;
+        }
+      }
+    });
     container.querySelectorAll<HTMLButtonElement>('[data-mtab]').forEach((b) => {
       b.addEventListener('click', () => {
         activeTab = b.dataset.mtab as 'inbox' | 'sent' | 'compose';

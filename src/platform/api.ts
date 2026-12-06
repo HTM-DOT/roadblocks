@@ -203,6 +203,7 @@ export class PlatformClient {
   public friendsData: FriendsData = { friends: [], incoming: [], outgoing: [] };
   public notifications: NotificationRecord[] = [];
   public unreadNotifications = 0;
+  public pendingInboundTradesCount = 0;
 
   // Offline-only isolated state (never mixed into Online state unless explicitly imported!)
   public offlinePlaces: PublishedPlaceRecord[] = [];
@@ -319,6 +320,7 @@ export class PlatformClient {
     this.friendsData = { friends: [], incoming: [], outgoing: [] };
     this.notifications = [];
     this.unreadNotifications = 0;
+    this.pendingInboundTradesCount = 0;
     this.sessionExpiredMessage = reason;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.wsAuthReady = false;
@@ -352,6 +354,7 @@ export class PlatformClient {
     if (target === 'offline') {
       this.mode = 'offline';
       this.lastConnectError = '';
+      this.pendingInboundTradesCount = 0;
       this.closeWebSocket();
       this.emit();
       return true;
@@ -431,10 +434,6 @@ export class PlatformClient {
     if (this.appMode === 'online') {
       this.connect();
     }
-  }
-
-  public switchToOfflineMode(): void {
-    this.chooseMode('offline');
   }
 
   private async fetchDiscoveryJson(url: string, headers?: Record<string, string>): Promise<string | null> {
@@ -644,16 +643,26 @@ export class PlatformClient {
     }
   }
 
+  private countPendingInboundTrades(trades: TradeRecord[] | undefined): number {
+    const myId = this.currentUser?.id;
+    if (!myId || !Array.isArray(trades)) return 0;
+    return trades.filter((t) => t.status === 'pending' && t.toUserId === myId).length;
+  }
+
   public async refreshSocial(): Promise<void> {
     if (!this.isOnline() || !this.currentUser) return;
     try {
-      const [fr, ntf] = await Promise.all([
+      const [fr, ntf, tr] = await Promise.all([
         this.apiFetch<FriendsData>('/api/friends'),
         this.apiFetch<{ notifications: NotificationRecord[]; unread: number }>('/api/notifications'),
+        this.apiFetch<TradesResponse>('/api/trades').catch(() => null),
       ]);
       this.friendsData = fr;
       this.notifications = ntf.notifications || [];
       this.unreadNotifications = ntf.unread || 0;
+      if (tr) {
+        this.pendingInboundTradesCount = this.countPendingInboundTrades(tr.trades);
+      }
       this.emit();
     } catch { /* ignore */ }
   }
@@ -952,6 +961,7 @@ export class PlatformClient {
     this.friendsData = { friends: [], incoming: [], outgoing: [] };
     this.notifications = [];
     this.unreadNotifications = 0;
+    this.pendingInboundTradesCount = 0;
     this.sessionExpiredMessage = '';
     this.wsBlockedByKick = false;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -1787,6 +1797,50 @@ export class PlatformClient {
     return localItem;
   }
 
+  public async deleteCustomTShirt(id: string): Promise<void> {
+    if (this.isOfflineMode()) {
+      this.offlineTShirts = this.offlineTShirts.filter((c) => c.id !== id);
+      this.saveOfflineTShirts();
+      store.removeOwnedCustomTShirt(id);
+      this.emit();
+      return;
+    }
+    await this.apiFetch(`/api/catalog/tshirt/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    this.customCatalog = this.customCatalog.filter((c) => c.id !== id);
+    if (this.currentUser) {
+      this.currentUser.ownedCustomTShirts = this.currentUser.ownedCustomTShirts.filter((tid) => tid !== id);
+      if (this.currentUser.customTShirtId === id) {
+        this.currentUser.customTShirtId = null;
+        this.currentUser.customTShirtPixels = null;
+        this.sendWsJson({
+          type: 'avatar_update',
+          avatar: this.currentUser.avatar,
+          customTShirtPixels: null,
+        });
+      }
+    }
+    this.emit();
+  }
+
+  public async publishOfflineTShirt(item: CustomCatalogItem): Promise<CustomCatalogItem> {
+    if (!this.isOnline() || !this.currentUser) {
+      throw new Error('Sign in to publish T-Shirts online.');
+    }
+    const res = await this.apiFetch<{ item: CustomCatalogItem; user: OnlineUserSelf }>('/api/catalog/tshirt', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: item.name,
+        description: item.description,
+        priceTix: item.priceTix,
+        pixels16: item.pixels16,
+      }),
+    });
+    this.currentUser = res.user;
+    this.customCatalog.unshift(res.item);
+    this.emit();
+    return res.item;
+  }
+
   public async refreshCatalog(): Promise<void> {
     if (!this.isOnline()) return;
     const c = await this.apiFetch<{
@@ -1915,9 +1969,16 @@ export class PlatformClient {
 
   public async fetchTrades(): Promise<TradesResponse> {
     if (!this.isOnline() || !this.currentUser) {
+      this.pendingInboundTradesCount = 0;
       return { trades: [], usersById: {}, instancesById: {} };
     }
-    return this.apiFetch<TradesResponse>('/api/trades');
+    const res = await this.apiFetch<TradesResponse>('/api/trades');
+    const nextCount = this.countPendingInboundTrades(res.trades);
+    if (nextCount !== this.pendingInboundTradesCount) {
+      this.pendingInboundTradesCount = nextCount;
+      this.emit();
+    }
+    return res;
   }
 
   public async fetchUserLimiteds(username: string): Promise<{ userId: string; username: string; instances: LimitedInstanceRecord[] }> {
@@ -1949,7 +2010,16 @@ export class PlatformClient {
       avatar: res.user.avatar,
       customTShirtPixels: res.user.customTShirtPixels,
     });
-    await this.refreshCatalog().catch(() => {});
+    await Promise.all([
+      this.refreshCatalog().catch(() => {}),
+      this.apiFetch<TradesResponse>('/api/trades')
+        .then((tr) => { this.pendingInboundTradesCount = this.countPendingInboundTrades(tr.trades); })
+        .catch(() => {
+          if (action === 'accept' || action === 'decline') {
+            this.pendingInboundTradesCount = Math.max(0, this.pendingInboundTradesCount - 1);
+          }
+        }),
+    ]);
     this.emit();
     return res.trade;
   }
@@ -2133,11 +2203,38 @@ export class PlatformClient {
   public async fetchLeaderboards(): Promise<GlobalLeaderboardsResponse> {
     if (!this.isOnline()) {
       const p = store.get();
+      const topPlaces: GlobalLeaderboardsResponse['topPlaces'] = [];
+      for (const [id, rawVisits] of Object.entries(p.stats.visitsByPlace || {})) {
+        const visits = Number(rawVisits) || 0;
+        if (visits <= 0) continue;
+        const official = PLACE_BY_ID[id as PlaceId];
+        if (official) {
+          topPlaces.push({
+            id: official.id,
+            title: official.title,
+            creatorName: 'Roadblocks',
+            visits,
+            isOfficial: true,
+          });
+          continue;
+        }
+        const local = this.offlinePlaces.find((pl) => pl.id === id);
+        if (local) {
+          topPlaces.push({
+            id: local.id,
+            title: local.title,
+            creatorName: p.username,
+            visits,
+            isOfficial: false,
+          });
+        }
+      }
+      topPlaces.sort((a, b) => b.visits - a.visits);
       return {
         topWins: p.stats.totalWins > 0 ? [{ username: p.username, value: p.stats.totalWins, avatar: p.avatar, customTShirtPixels: p.customTShirtPixels }] : [],
         topKos: p.stats.totalKos > 0 ? [{ username: p.username, value: p.stats.totalKos, avatar: p.avatar, customTShirtPixels: p.customTShirtPixels }] : [],
         topObby: p.stats.obbyBestSec ? [{ username: p.username, value: p.stats.obbyBestSec, label: `${p.stats.obbyBestSec.toFixed(1)}s`, avatar: p.avatar, customTShirtPixels: p.customTShirtPixels }] : [],
-        topPlaces: [],
+        topPlaces: topPlaces.slice(0, 10),
       };
     }
     return this.apiFetch<GlobalLeaderboardsResponse>('/api/leaderboards');

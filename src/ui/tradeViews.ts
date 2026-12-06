@@ -63,6 +63,20 @@ function sumRap(ids: readonly string[], byId: Record<string, LimitedInstanceReco
   return total;
 }
 
+function formatTradeExpiry(expiresAt: number): { label: string; expired: boolean } {
+  const rem = expiresAt - Date.now();
+  if (rem <= 0) return { label: 'Expired', expired: true };
+  const mins = Math.floor(rem / 60000);
+  const hrs = Math.floor(mins / 60);
+  if (hrs >= 24) {
+    const days = Math.floor(hrs / 24);
+    const remHrs = hrs % 24;
+    return { label: remHrs > 0 ? `Expires in ${days}d ${remHrs}h` : `Expires in ${days}d`, expired: false };
+  }
+  if (hrs >= 1) return { label: `Expires in ${hrs}h`, expired: false };
+  return { label: `Expires in ${Math.max(1, mins)}m`, expired: false };
+}
+
 export async function renderTradesPageView(
   container: HTMLElement,
   cb: {
@@ -70,6 +84,7 @@ export async function renderTradesPageView(
     onOpenUser: (username: string) => void;
     onToast: (msg: string) => void;
     onChanged: () => void;
+    onCounterTrade?: (username: string, onCreated?: () => void) => void;
   },
   isStale?: () => boolean
 ): Promise<void> {
@@ -127,6 +142,7 @@ export async function renderTradesPageView(
                 const isInbound = tr.toUserId === myId;
                 const offerRap = sumRap(tr.offerInstanceIds, data.instancesById);
                 const reqRap = sumRap(tr.requestInstanceIds, data.instancesById);
+                const expiry = tr.status === 'pending' && typeof tr.expiresAt === 'number' ? formatTradeExpiry(tr.expiresAt) : null;
                 return `
                   <article class="rbx-panel p-4 space-y-3">
                     <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#d0d7e0] pb-2">
@@ -135,11 +151,13 @@ export async function renderTradesPageView(
                         <span class="mx-1">&rarr;</span>
                         <button type="button" data-trade-user="${esc(toName)}" class="text-[#196ec7] hover:underline cursor-pointer">${esc(toName)}</button>
                         <span class="text-rb-text-3 font-normal ml-2">${new Date(tr.createdAt).toLocaleString()}</span>
+                        ${expiry ? `<span class="ml-2 text-rb-sm font-bold tabular-nums ${expiry.expired ? 'text-[#b91c1c]' : 'text-[#556375]'}">${esc(expiry.label)}</span>` : ''}
                       </div>
                       <div class="flex items-center gap-2" data-tr-actions="${esc(tr.id)}">
                         ${statusBadge(tr.status)}
                         ${tr.status === 'pending' && isInbound ? `
                           <button type="button" data-tr-act="accept" data-tr-id="${esc(tr.id)}" class="rbx-btn-play px-3 py-1 rounded text-xs">Accept</button>
+                          <button type="button" data-tr-counter="${esc(fromName)}" class="rbx-btn-blue px-3 py-1 rounded text-xs">Counter</button>
                           <button type="button" data-tr-act="decline" data-tr-id="${esc(tr.id)}" class="rbx-btn-grey px-3 py-1 rounded text-xs text-[#b91c1c]">Decline</button>
                         ` : ''}
                         ${tr.status === 'pending' && !isInbound ? `
@@ -174,6 +192,7 @@ export async function renderTradesPageView(
             </div>`
         }
       </div>
+      <div id="tr-modal-host"></div>
     `;
 
     container.querySelector('#tr-refresh')?.addEventListener('click', () => { void fetchAndDraw(); });
@@ -191,6 +210,37 @@ export async function renderTradesPageView(
     });
     container.querySelectorAll<HTMLElement>('[data-trade-user]').forEach((el) => {
       el.addEventListener('click', () => cb.onOpenUser(el.dataset.tradeUser!));
+    });
+    let activeCounterCleanup: (() => void) | null = null;
+    const modalHost = container.querySelector<HTMLElement>('#tr-modal-host');
+    container.querySelectorAll<HTMLButtonElement>('[data-tr-counter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.disabled) return;
+        const target = btn.dataset.trCounter;
+        if (!target) return;
+        if (cb.onCounterTrade) {
+          cb.onCounterTrade(target, () => {
+            cb.onChanged();
+            void fetchAndDraw();
+          });
+          return;
+        }
+        if (!modalHost) return;
+        if (activeCounterCleanup) { activeCounterCleanup(); activeCounterCleanup = null; }
+        btn.disabled = true;
+        void openTradeComposerModal(modalHost, target, {
+          onCreated: () => {
+            cb.onChanged();
+            void fetchAndDraw();
+          },
+          onToast: cb.onToast,
+        }, isStale).then((cleanup) => {
+          btn.disabled = false;
+          if (!cleanup) return;
+          if (isStale && isStale()) { cleanup(); return; }
+          activeCounterCleanup = cleanup;
+        });
+      });
     });
     container.querySelectorAll<HTMLButtonElement>('[data-tr-act]').forEach((b) => {
       b.addEventListener('click', async () => {
@@ -260,11 +310,14 @@ export async function openTradeComposerModal(
     return;
   }
 
-  const myTradable = (platformApi.currentUser.limitedInstances || []).filter((i) => i.resalePriceBux === null);
+  const myAll = platformApi.currentUser.limitedInstances || [];
+  const myTradable = myAll.filter((i) => i.resalePriceBux === null);
   let theirTradable: LimitedInstanceRecord[] = [];
+  let theirAllCount = 0;
   try {
     const res = await platformApi.fetchUserLimiteds(targetUsername);
     if (isStale?.()) return;
+    theirAllCount = res.instances.length;
     theirTradable = res.instances.filter((i) => i.resalePriceBux === null);
   } catch (err) {
     if (isStale?.()) return;
@@ -272,6 +325,11 @@ export async function openTradeComposerModal(
     return;
   }
   if (isStale?.() || !platformApi.currentUser) return;
+
+  const hasHiddenListed = myTradable.length < myAll.length || theirTradable.length < theirAllCount;
+  const instById: Record<string, LimitedInstanceRecord> = {};
+  for (const inst of myTradable) instById[inst.id] = inst;
+  for (const inst of theirTradable) instById[inst.id] = inst;
 
   const selectedMine = new Set<string>();
   const selectedTheirs = new Set<string>();
@@ -322,9 +380,14 @@ export async function openTradeComposerModal(
         </div>
         <div class="p-5 space-y-4 overflow-y-auto">
 
+        ${hasHiddenListed ? `<p class="text-[11px] text-[#556375]">Items currently listed for sale are hidden until unlisted.</p>` : ''}
+
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div class="space-y-2">
-            <div id="trc-mine-count" class="text-xs font-extrabold text-[#134a8a] tabular-nums">Your Offer (${selectedMine.size}/${MAX_TRADE_ITEMS_PER_SIDE})</div>
+            <div class="flex items-center justify-between gap-2">
+              <div id="trc-mine-count" class="text-xs font-extrabold text-[#134a8a] tabular-nums">Your Offer (${selectedMine.size}/${MAX_TRADE_ITEMS_PER_SIDE})</div>
+              <div id="trc-mine-rap" class="text-[11px] font-bold text-[#0f766e] tabular-nums">RAP: 0 R$</div>
+            </div>
             ${pickGrid(myTradable, selectedMine, 'mine')}
             <label class="block text-xs font-bold text-[#334155]">
               Add R$ (you have ${platformApi.currentUser!.roadbux} R$):
@@ -335,7 +398,10 @@ export async function openTradeComposerModal(
           </div>
 
           <div class="space-y-2">
-            <div id="trc-theirs-count" class="text-xs font-extrabold text-[#134a8a] tabular-nums">${esc(targetUsername)}'s Items (${selectedTheirs.size}/${MAX_TRADE_ITEMS_PER_SIDE})</div>
+            <div class="flex items-center justify-between gap-2">
+              <div id="trc-theirs-count" class="text-xs font-extrabold text-[#134a8a] tabular-nums">Requesting (${selectedTheirs.size}/${MAX_TRADE_ITEMS_PER_SIDE})</div>
+              <div id="trc-theirs-rap" class="text-[11px] font-bold text-[#0f766e] tabular-nums">RAP: 0 R$</div>
+            </div>
             ${pickGrid(theirTradable, selectedTheirs, 'theirs')}
             <label class="block text-xs font-bold text-[#334155]">
               Request R$:
@@ -365,6 +431,8 @@ export async function openTradeComposerModal(
 
   const mineCountEl = host.querySelector('#trc-mine-count');
   const theirsCountEl = host.querySelector('#trc-theirs-count');
+  const mineRapEl = host.querySelector('#trc-mine-rap');
+  const theirsRapEl = host.querySelector('#trc-theirs-rap');
   host.querySelectorAll<HTMLButtonElement>('[data-pick-id]').forEach((b) => {
     b.addEventListener('click', () => {
       const isMine = b.dataset.pickSide === 'mine';
@@ -375,6 +443,7 @@ export async function openTradeComposerModal(
       } else if (set.size < MAX_TRADE_ITEMS_PER_SIDE) {
         set.add(id);
       } else {
+        cb.onToast(`Max ${MAX_TRADE_ITEMS_PER_SIDE} items per side.`);
         return;
       }
       const active = set.has(id);
@@ -382,10 +451,12 @@ export async function openTradeComposerModal(
       b.classList.toggle('border-2', active);
       b.classList.toggle('border-[#196ec7]', active);
       b.classList.toggle('bg-[#eef5ff]', active);
-      if (isMine && mineCountEl) {
-        mineCountEl.textContent = `Your Offer (${selectedMine.size}/${MAX_TRADE_ITEMS_PER_SIDE})`;
-      } else if (!isMine && theirsCountEl) {
-        theirsCountEl.textContent = `${targetUsername}'s Items (${selectedTheirs.size}/${MAX_TRADE_ITEMS_PER_SIDE})`;
+      if (isMine) {
+        if (mineCountEl) mineCountEl.textContent = `Your Offer (${selectedMine.size}/${MAX_TRADE_ITEMS_PER_SIDE})`;
+        if (mineRapEl) mineRapEl.textContent = `RAP: ${sumRap(Array.from(selectedMine), instById).toLocaleString('en-US')} R$`;
+      } else {
+        if (theirsCountEl) theirsCountEl.textContent = `Requesting (${selectedTheirs.size}/${MAX_TRADE_ITEMS_PER_SIDE})`;
+        if (theirsRapEl) theirsRapEl.textContent = `RAP: ${sumRap(Array.from(selectedTheirs), instById).toLocaleString('en-US')} R$`;
       }
     });
   });
@@ -412,6 +483,19 @@ export async function openTradeComposerModal(
   const sendBtn = host.querySelector<HTMLButtonElement>('#trc-send');
   sendBtn?.addEventListener('click', async () => {
     if (sendBtn.disabled) return;
+    if (selectedMine.size === 0 && offerBux <= 0) {
+      cb.onToast('Offer at least 1 item or some R$.');
+      return;
+    }
+    if (selectedTheirs.size === 0 && requestBux <= 0) {
+      cb.onToast('Request at least 1 item or some R$.');
+      return;
+    }
+    const myRoadbux = platformApi.currentUser?.roadbux ?? 0;
+    if (offerBux > myRoadbux) {
+      cb.onToast(`You only have ${myRoadbux.toLocaleString('en-US')} R$ available.`);
+      return;
+    }
     const origLabel = sendBtn.textContent || 'Send Trade Offer';
     sendBtn.disabled = true;
     sendBtn.setAttribute('aria-busy', 'true');

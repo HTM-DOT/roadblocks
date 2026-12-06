@@ -24,6 +24,7 @@ import {
 import { AvatarViewport } from './avatarViewport';
 import { platformApi } from '../platform/api';
 import { store } from '../platform/store';
+import { ALL_BADGES } from '../platform/places';
 
 function drawPixels16(canvas: HTMLCanvasElement, pixels: number[]): void {
   const ctx = canvas.getContext('2d');
@@ -79,6 +80,7 @@ export interface UnifiedCatalogItem {
   portraitMode?: 'bust' | 'full';
   customPixels?: number[] | null;
   limitedMeta?: LimitedItemMeta;
+  badgeReq?: string;
   bundleOnly?: string;
   bundleStockMeta?: { minted: number; stock: number };
   bestResaleBux: number | null;
@@ -153,6 +155,7 @@ export function getAllCatalogItems(): UnifiedCatalogItem[] {
       previewAvatar: { ...baseMannequin, hat: h.id },
       portraitMode: h.portraitMode,
       limitedMeta,
+      badgeReq: h.badgeReq,
       bundleOnly: h.bundleOnly,
       bestResaleBux: bestByKey[key] ?? null,
       rapBux: rapMap[key] ?? null,
@@ -291,7 +294,11 @@ export function isItemOwned(item: UnifiedCatalogItem): boolean {
   if (platformApi.isOnlineMode()) {
     const u = platformApi.currentUser;
     if (!u) return isItemFree(item);
-    if (item.kind === 'hat') return isItemFree(item) || u.ownedHats.includes(Number(item.rawId));
+    if (item.kind === 'hat') {
+      const def = HAT_DEFS.find((x) => x.id === Number(item.rawId));
+      const hasBadge = def?.badgeReq ? Boolean(u.badges?.[def.badgeReq]) : false;
+      return isItemFree(item) || u.ownedHats.includes(Number(item.rawId)) || hasBadge;
+    }
     if (item.kind === 'face') return isItemFree(item) || u.ownedFaces.includes(Number(item.rawId));
     if (item.kind === 'tshirt') return isItemFree(item) || u.ownedTShirts.includes(Number(item.rawId));
     if (item.kind === 'bundle') {
@@ -322,6 +329,24 @@ export function isItemOwned(item: UnifiedCatalogItem): boolean {
   return false;
 }
 
+export function isItemEquipped(item: UnifiedCatalogItem): boolean {
+  if (!platformApi.isOfflineMode() && !platformApi.currentUser) return false;
+  const av = platformApi.getActiveAvatar();
+  const activeCustomId = platformApi.isOnlineMode()
+    ? (platformApi.currentUser?.customTShirtId ?? null)
+    : store.get().customTShirtId;
+  if (item.kind === 'hat') return av.hat === Number(item.rawId);
+  if (item.kind === 'face') return av.face === Number(item.rawId);
+  if (item.kind === 'tshirt') return !activeCustomId && av.tshirt === Number(item.rawId);
+  if (item.kind === 'custom-tshirt') return activeCustomId === String(item.rawId);
+  if (item.kind === 'bundle') {
+    const b = BUNDLE_DEFS.find((x) => x.id === String(item.rawId));
+    if (!b) return false;
+    return av.hat === b.hatId && av.face === b.faceId && av.tshirt === b.tshirtId && !activeCustomId;
+  }
+  return false;
+}
+
 export interface CatalogCallbacks {
   onOpenItem: (itemKey: string) => void;
   onOpenUser: (username: string) => void;
@@ -336,6 +361,7 @@ export interface CatalogFilterState {
   search: string;
   sort: 'popular' | 'price-asc' | 'price-desc' | 'newest';
   currency: 'all' | 'free' | 'tix' | 'bux';
+  ownership?: 'all' | 'owned' | 'unowned';
 }
 
 function renderLimitedBadge(item: UnifiedCatalogItem): string {
@@ -407,6 +433,11 @@ export function renderCatalogBrowseView(
             <option value="tix" ${state.currency === 'tix' ? 'selected' : ''}>Tix</option>
             <option value="bux" ${state.currency === 'bux' ? 'selected' : ''}>R$ (Roadbux)</option>
           </select>
+          <select id="catm-own" class="rb-input px-2 py-1.5 text-xs font-bold">
+            <option value="all" ${(state.ownership ?? 'all') === 'all' ? 'selected' : ''}>All Items</option>
+            <option value="owned" ${state.ownership === 'owned' ? 'selected' : ''}>Owned</option>
+            <option value="unowned" ${state.ownership === 'unowned' ? 'selected' : ''}>Unowned</option>
+          </select>
           <select id="catm-sort" class="rb-input px-2 py-1.5 text-xs font-bold">
             <option value="popular" ${state.sort === 'popular' ? 'selected' : ''}>Popular</option>
             <option value="price-asc" ${state.sort === 'price-asc' ? 'selected' : ''}>Price: Low to High</option>
@@ -444,6 +475,9 @@ export function renderCatalogBrowseView(
       if (state.currency === 'free' && !isItemFree(item)) return false;
       if (state.currency === 'tix' && item.currency !== 'tix') return false;
       if (state.currency === 'bux' && item.currency !== 'bux') return false;
+      const ownFilter = state.ownership ?? 'all';
+      if (ownFilter === 'owned' && !isItemOwned(item)) return false;
+      if (ownFilter === 'unowned' && isItemOwned(item)) return false;
       if (state.search) {
         const q = state.search.toLowerCase();
         if (!item.name.toLowerCase().includes(q) && !item.creator.toLowerCase().includes(q)) return false;
@@ -461,6 +495,7 @@ export function renderCatalogBrowseView(
       ? `<div class="col-span-full rbx-panel p-8 text-center text-xs text-[#556375]">No Catalog items match your filter.</div>`
       : filtered.map((item) => {
           const owned = isItemOwned(item);
+          const equipped = isItemEquipped(item);
           const mode: 'bust' | 'full' = item.portraitMode ?? (item.kind === 'bundle' || item.kind === 'tshirt' || item.kind === 'custom-tshirt' ? 'full' : 'bust');
           const cacheKey = `catalog:${item.key}`;
           const cached = getCachedAvatarPortrait(item.previewAvatar, mode, item.customPixels, cacheKey);
@@ -487,7 +522,7 @@ export function renderCatalogBrowseView(
             <article class="rbx-card overflow-hidden flex flex-col cursor-pointer" role="button" tabindex="0" data-open-item="${esc(item.key)}">
               <div class="relative aspect-square bg-gradient-to-b from-[#98c8f2] to-[#d9ebfa] border-b border-[#c4ccd6] overflow-hidden">
                 <img ${cached ? '' : `data-avatar-key="${esc(item.key)}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="${esc(item.name)}" class="w-full h-full object-cover" />
-                ${owned ? `<span class="absolute top-2 right-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-rb-success text-white">Owned</span>` : ''}
+                ${equipped ? `<span class="absolute top-2 right-2 rb-badge rb-badge-green">Equipped</span>` : (owned ? `<span class="absolute top-2 right-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-rb-success text-white">Owned</span>` : '')}
                 ${renderLimitedBadge(item)}
               </div>
               <div class="p-2.5 flex-1 flex flex-col justify-between gap-1">
@@ -531,6 +566,10 @@ export function renderCatalogBrowseView(
     state.currency = (e.target as HTMLSelectElement).value as CatalogFilterState['currency'];
     renderGrid();
   });
+  container.querySelector('#catm-own')?.addEventListener('change', (e) => {
+    state.ownership = (e.target as HTMLSelectElement).value as NonNullable<CatalogFilterState['ownership']>;
+    renderGrid();
+  });
   container.querySelector('#catm-sort')?.addEventListener('change', (e) => {
     state.sort = (e.target as HTMLSelectElement).value as CatalogFilterState['sort'];
     renderGrid();
@@ -571,6 +610,12 @@ export function mountCatalogItemDetailView(
 
   let tryOnMine = false;
   const owned = isItemOwned(item);
+  let equipped = isItemEquipped(item);
+  const badgeReq = item.badgeReq;
+  const badgeName = badgeReq ? (ALL_BADGES.find((b) => b.id === badgeReq)?.name || badgeReq) : null;
+  const hasReqBadge = badgeReq
+    ? (platformApi.isOnlineMode() ? Boolean(platformApi.currentUser?.badges?.[badgeReq]) : Boolean(store.get().badges?.[badgeReq]))
+    : false;
   const moreItems = getAllCatalogItems().filter((x) => x.creator === item.creator && x.key !== item.key).slice(0, 6);
   const isOffline = platformApi.isOfflineMode();
   const meta = item.limitedMeta;
@@ -591,7 +636,10 @@ export function mountCatalogItemDetailView(
     const base = tryOnMine ? { ...platformApi.getActiveAvatar() } : { ...item.previewAvatar };
     if (item.kind === 'hat') base.hat = Number(item.rawId);
     if (item.kind === 'face') base.face = Number(item.rawId);
-    if (item.kind === 'tshirt') base.tshirt = Number(item.rawId);
+    if (item.kind === 'tshirt') {
+      base.tshirt = Number(item.rawId);
+      return { cfg: base, px: null };
+    }
     if (item.kind === 'bundle') {
       if (!tryOnMine) return { cfg: { ...item.previewAvatar }, px: null };
       const b = BUNDLE_DEFS.find((x) => x.id === String(item.rawId));
@@ -653,8 +701,9 @@ export function mountCatalogItemDetailView(
         <div class="lg:col-span-7 flex flex-col gap-4">
           <div class="space-y-3">
             <div>
-              <div class="flex flex-wrap items-center gap-1.5">
+              <div id="cid-badge-strip" class="flex flex-wrap items-center gap-1.5">
                 <span class="px-2 py-0.5 rounded-xs text-rb-sm font-bold uppercase bg-[#e2e8f0] text-[#334155]">${esc(item.kind.replace('-', ' '))}</span>
+                ${equipped ? `<span id="cid-equipped-pill" class="rb-badge rb-badge-green">Equipped</span>` : ''}
                 ${statusPillHtml}
               </div>
               <h1 class="text-2xl font-bold text-[#16202c] mt-1">${esc(item.name)}</h1>
@@ -666,6 +715,7 @@ export function mountCatalogItemDetailView(
               </div>
             </div>
             <p class="text-xs leading-relaxed text-[#354354] rbx-subpanel p-3">${esc(item.desc)}</p>
+            ${badgeName ? `<div class="rbx-subpanel px-3 py-2 text-xs font-bold flex items-center gap-1.5 ${hasReqBadge ? 'text-[#15803d]' : 'text-[#143d70]'}">${uiIcon(hasReqBadge ? 'check' : 'star', 'w-3.5 h-3.5')}${hasReqBadge ? `Unlocked via badge (${esc(badgeName)})` : `Unlocks free with the ${esc(badgeName)} badge`}</div>` : ''}
 
             <div class="rbx-subpanel p-4 flex flex-wrap items-center justify-between gap-3">
               <div>
@@ -673,7 +723,7 @@ export function mountCatalogItemDetailView(
                 <div class="flex flex-wrap items-center gap-2 mt-0.5">${priceBlockHtml}</div>
               </div>
               <div class="flex flex-wrap gap-2">
-                ${owned ? `<button id="cid-wear" type="button" class="rbx-btn-blue px-5 py-2 rounded text-sm">Wear Now</button>` : ''}
+                ${owned ? `<button id="cid-wear" type="button" ${equipped ? 'disabled' : ''} class="${equipped ? 'rbx-btn-grey opacity-75 cursor-default' : 'rbx-btn-blue'} px-5 py-2 rounded text-sm">${equipped ? 'Equipped' : 'Wear Now'}</button>` : ''}
                 ${item.bundleOnly
                   ? (!item.offSale
                       ? `<button id="cid-view-bundle" type="button" class="rbx-btn-play px-5 py-2 rounded text-sm">View Bundle</button>`
@@ -834,6 +884,10 @@ export function mountCatalogItemDetailView(
   let disposed = false;
 
   const equipItem = async (): Promise<boolean> => {
+    if (!platformApi.isOfflineMode() && !platformApi.currentUser) {
+      cb.onRequireAuth();
+      return false;
+    }
     try {
       const av = { ...platformApi.getActiveAvatar() };
       if (item.kind === 'hat') av.hat = Number(item.rawId);
@@ -846,6 +900,8 @@ export function mountCatalogItemDetailView(
       if (item.kind === 'custom-tshirt') {
         av.tshirt = 0;
         await platformApi.updateProfile({ avatar: av, customTShirtId: String(item.rawId), customTShirtPixels: item.customPixels || null });
+      } else if (item.kind === 'tshirt' || item.kind === 'bundle') {
+        await platformApi.updateProfile({ avatar: av, customTShirtId: null, customTShirtPixels: null });
       } else {
         await platformApi.updateProfile({ avatar: av });
       }
@@ -889,17 +945,37 @@ export function mountCatalogItemDetailView(
   const wearBtn = container.querySelector<HTMLButtonElement>('#cid-wear');
   wearBtn?.addEventListener('click', async () => {
     if (wearBtn.disabled) return;
-    const origLabel = wearBtn.textContent || 'Wear Item';
+    if (!platformApi.isOfflineMode() && !platformApi.currentUser) {
+      cb.onRequireAuth();
+      return;
+    }
+    const origLabel = wearBtn.textContent || 'Wear Now';
     wearBtn.disabled = true;
     wearBtn.setAttribute('aria-busy', 'true');
     wearBtn.textContent = 'Equipping...';
+    let ok = false;
     try {
-      await equipItem();
+      ok = await equipItem();
     } finally {
       if (wearBtn.isConnected) {
-        wearBtn.disabled = false;
         wearBtn.removeAttribute('aria-busy');
-        wearBtn.textContent = origLabel;
+        if (ok) {
+          equipped = true;
+          wearBtn.disabled = true;
+          wearBtn.className = 'rbx-btn-grey opacity-75 cursor-default px-5 py-2 rounded text-sm';
+          wearBtn.textContent = 'Equipped';
+          const strip = container.querySelector('#cid-badge-strip');
+          if (strip && !container.querySelector('#cid-equipped-pill')) {
+            const pill = document.createElement('span');
+            pill.id = 'cid-equipped-pill';
+            pill.className = 'rb-badge rb-badge-green';
+            pill.textContent = 'Equipped';
+            strip.insertBefore(pill, strip.children[1] || null);
+          }
+        } else {
+          wearBtn.disabled = false;
+          wearBtn.textContent = origLabel;
+        }
       }
     }
   });
