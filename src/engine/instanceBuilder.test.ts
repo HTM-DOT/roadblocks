@@ -135,6 +135,7 @@ function buildReferenceBricks(
   camZ?: number,
   lightViewProj?: Float32Array
 ): RefBrickOutput {
+  let evictedDistSq = Infinity;
   const out: RefBrickOutput = {
     brickOpaque: [],
     brickTransp: [],
@@ -223,7 +224,12 @@ function buildReferenceBricks(
             for (let k = 1; k < MAX_POINT_LIGHTS; k++) {
               if (out.pointLights[k].d2 > out.pointLights[farIdx].d2) farIdx = k;
             }
-            if (d2 < out.pointLights[farIdx].d2) out.pointLights[farIdx] = entry;
+            if (d2 < out.pointLights[farIdx].d2) {
+              if (out.pointLights[farIdx].d2 < evictedDistSq) evictedDistSq = out.pointLights[farIdx].d2;
+              out.pointLights[farIdx] = entry;
+            } else if (d2 < evictedDistSq) {
+              evictedDistSq = d2;
+            }
           }
         }
       }
@@ -294,6 +300,20 @@ function buildReferenceBricks(
         tmp[12] = cx; tmp[13] = cy; tmp[14] = cz; tmp[15] = 1;
       }
       pushMat(opaque ? out.brickOpaque : out.brickTransp, opaque ? MAX_BRICK_INST : MAX_TRANSP_INST, a);
+    }
+  }
+  if (out.pointLights.length === MAX_POINT_LIGHTS && evictedDistSq < Infinity) {
+    const cutDist = Math.sqrt(evictedDistSq);
+    const band = Math.min(18, Math.max(6, cutDist * 0.25));
+    const fadeStart = Math.max(0, cutDist - band);
+    const fadeStartSq = fadeStart * fadeStart;
+    const invBand = 1 / band;
+    for (let k = 0; k < MAX_POINT_LIGHTS; k++) {
+      const ld2 = out.pointLights[k].d2;
+      if (ld2 > fadeStartSq) {
+        const t = Math.max(0, Math.min(1, (cutDist - Math.sqrt(ld2)) * invBand));
+        out.pointLights[k].col[3] *= t * t * (3 - 2 * t);
+      }
     }
   }
   return out;
@@ -2118,5 +2138,66 @@ test('Camera flicker fix: MAT_NEON point lights are frustum-independent (0 flips
   assert.ok(
     bFade.pointLightCol[3] > 0 && bFade.pointLightCol[3] < fullIntensity * 0.75,
     `Expected smooth distance rolloff at d=141 (fadeStart=128.5, maxDist=153.5), got ${bFade.pointLightCol[3]} vs full ${fullIntensity}`
+  );
+});
+
+test('Mega Fun Obby fix: >16 MAT_NEON bricks produce 0 flips when orbiting camera around player anchor and smooth fade across 16th/17th crossover', () => {
+  const w = new WorldState();
+  // > 64 bricks + 40 MAT_NEON bricks scattered around player (simulating neon-dense Obby)
+  for (let i = 0; i < 70; i++) {
+    w.addBrick((i % 10) * 8 - 36, 0, Math.floor(i / 10) * 8 - 28, 6, 1, 6, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID, 1.0);
+  }
+  for (let i = 0; i < 40; i++) {
+    const ang = (i / 40) * Math.PI * 2;
+    const rad = 12 + (i % 7) * 5;
+    w.addBrick(Math.cos(ang) * rad, 4 + (i % 3) * 2, Math.sin(ang) * rad, 3, 3, 3, 0.0, 0.95, 1.0, MAT_NEON, BF_SOLID, 1.0);
+  }
+
+  const batches = new RenderBatches();
+  const proj = new Float32Array(16);
+  const view = new Float32Array(16);
+  const vp = new Float32Array(16);
+  mat4Perspective(proj, (65 * Math.PI) / 180, 16 / 9, 0.45, 2400, false);
+
+  // Orbit 3rd-person camera (camDist = 14) 360 deg around stationary player at (0, 2.5, 0)
+  let baseSnapshot = '';
+  for (let deg = 0; deg < 360; deg += 15) {
+    const yaw = (deg * Math.PI) / 180;
+    const camX = Math.sin(yaw) * 14;
+    const camY = 7;
+    const camZ = Math.cos(yaw) * 14;
+    mat4LookAt(view, camX, camY, camZ, 0, 2.5, 0, 0, 1, 0);
+    mat4Multiply(vp, proj, view);
+    batches.buildFromWorld(w, -1, vp, camX, camY, camZ, undefined, false, 0, 2.5, 0);
+    assert.equal(batches.pointLightCount, MAX_POINT_LIGHTS);
+    const entries: string[] = [];
+    for (let k = 0; k < batches.pointLightCount; k++) {
+      const o = k * 4;
+      entries.push(`${batches.pointLightPos[o].toFixed(2)},${batches.pointLightPos[o + 2].toFixed(2)}:${batches.pointLightCol[o + 3].toFixed(4)}`);
+    }
+    entries.sort();
+    const sig = entries.join('|');
+    if (deg === 0) baseSnapshot = sig;
+    else assert.equal(sig, baseSnapshot, `Point lights changed while orbiting camera at yaw=${deg}°`);
+  }
+
+  // Verify 17th-light boundary fade: a 16th light right next to the 17th evicted light fades near 0
+  const wCross = new WorldState();
+  for (let i = 0; i < 15; i++) {
+    wCross.addBrick(i * 0.5, 2, 0, 2, 2, 2, 1, 1, 1, MAT_NEON, BF_SOLID, 1.0);
+  }
+  // 16th light at x = 29.8, 17th light at x = 30.0 (player at origin)
+  wCross.addBrick(29.8, 2, 0, 2, 2, 2, 0, 1, 1, MAT_NEON, BF_SOLID, 1.0);
+  wCross.addBrick(30.0, 2, 0, 2, 2, 2, 1, 0, 1, MAT_NEON, BF_SOLID, 1.0);
+  const bCross = new RenderBatches();
+  bCross.buildFromWorld(wCross, -1, undefined, 0, 2, 0, undefined, false, 0, 2, 0);
+  let idx16 = -1;
+  for (let k = 0; k < bCross.pointLightCount; k++) {
+    if (Math.abs(bCross.pointLightPos[k * 4] - 29.8) < 0.05) idx16 = k;
+  }
+  assert.ok(idx16 >= 0, 'Expected 16th light at x=29.8 to be selected');
+  assert.ok(
+    bCross.pointLightCol[idx16 * 4 + 3] < 0.05,
+    `Expected 16th light near 17th evicted distance (29.8 vs 30.0) to fade near 0, got ${bCross.pointLightCol[idx16 * 4 + 3]}`
   );
 });

@@ -2652,6 +2652,9 @@ export class RoadblocksStudioEngine {
       mat4Ortho(this.lightProjMat, -studioShadowOrtho, studioShadowOrtho, -studioShadowOrtho, studioShadowOrtho, 5, 360, this.renderer.zeroToOneDepth);
       mat4Multiply(this.lightViewProjMat, this.lightProjMat, this.lightViewMat);
 
+      const lightRefX = this.orbitTarget ? this.orbitTarget[0] : this.camX;
+      const lightRefY = this.orbitTarget ? this.orbitTarget[1] : this.camY;
+      const lightRefZ = this.orbitTarget ? this.orbitTarget[2] : this.camZ;
       this.batches.buildFromWorld(
         this.world,
         -1,
@@ -2660,7 +2663,10 @@ export class RoadblocksStudioEngine {
         this.camY,
         this.camZ,
         this.lightViewProjMat,
-        this.renderer.zeroToOneDepth
+        this.renderer.zeroToOneDepth,
+        lightRefX,
+        lightRefY,
+        lightRefZ
       );
 
       // SelectionBox wireframe around selected brick(s) (cap wireframe overlays at 24 for speed)

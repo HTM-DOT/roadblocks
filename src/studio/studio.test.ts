@@ -1052,7 +1052,7 @@ test('Camera flicker fix: Studio passes camera pos, lightViewProjMat and zeroToO
   const studioSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/studio/studio.ts'), 'utf8');
   assert.match(
     studioSrc,
-    /this\.batches\.buildFromWorld\(\s*this\.world,\s*-1,\s*this\.viewProjMat,\s*this\.camX,\s*this\.camY,\s*this\.camZ,\s*this\.lightViewProjMat,\s*this\.renderer\.zeroToOneDepth\s*\)/,
+    /this\.batches\.buildFromWorld\(\s*this\.world,\s*-1,\s*this\.viewProjMat,\s*this\.camX,\s*this\.camY,\s*this\.camZ,\s*this\.lightViewProjMat,\s*this\.renderer\.zeroToOneDepth,\s*lightRefX,\s*lightRefY,\s*lightRefZ\s*\)/,
     'Studio must pass camera position, lightViewProjMat, and zeroToOneDepth to buildFromWorld'
   );
   const glSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/engine/rendererWebGL2.ts'), 'utf8');

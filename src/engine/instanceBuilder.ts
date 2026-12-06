@@ -298,6 +298,7 @@ export class RenderBatches {
   public readonly pointLightCol = new Float32Array(MAX_POINT_LIGHTS * 4); // [r, g, b, intensity]
   public pointLightCount = 0;
   private readonly pointLightDistSq = new Float32Array(MAX_POINT_LIGHTS);
+  private pointLightEvictedDistSq = Infinity;
 
   // 6 frustum planes * 7 floats [a, b, c, d, |a|, |b|, |c|] (zero allocations, zero Math.abs in hot loop)
   private readonly frustumPlanes = new Float32Array(42);
@@ -520,6 +521,7 @@ export class RenderBatches {
         }
       }
       if (d2 < farD2) {
+        if (farD2 < this.pointLightEvictedDistSq) this.pointLightEvictedDistSq = farD2;
         const lo = farSlot * 4;
         this.pointLightPos[lo] = cx;
         this.pointLightPos[lo + 1] = cy;
@@ -530,6 +532,8 @@ export class RenderBatches {
         this.pointLightCol[lo + 2] = b;
         this.pointLightCol[lo + 3] = effIntensity;
         this.pointLightDistSq[farSlot] = d2;
+      } else if (d2 < this.pointLightEvictedDistSq) {
+        this.pointLightEvictedDistSq = d2;
       }
     }
   }
@@ -2450,7 +2454,10 @@ export class RenderBatches {
     camY?: number,
     camZ?: number,
     lightViewProj?: Float32Array,
-    zeroToOneDepth = false
+    zeroToOneDepth = false,
+    lightRefXArg?: number,
+    lightRefYArg?: number,
+    lightRefZArg?: number
   ): void {
     this.brickOpaqueCount = 0;
     this.brickTranspCount = 0;
@@ -2464,12 +2471,13 @@ export class RenderBatches {
     this.contactShadowCount = 0;
     this.propCount.fill(0);
     this.pointLightCount = 0;
+    this.pointLightEvictedDistSq = Infinity;
     this.lastCulledCount = 0;
     this.skyboxId = resolveSkyboxId(world);
 
-    const lightRefX = camX ?? 0;
-    const lightRefY = camY ?? 12;
-    const lightRefZ = camZ ?? 0;
+    const lightRefX = lightRefXArg ?? camX ?? 0;
+    const lightRefY = lightRefYArg ?? camY ?? 12;
+    const lightRefZ = lightRefZArg ?? camZ ?? 0;
 
     const hasFrustum = !!viewProj;
     const doCull = hasFrustum && world.brickCount > 64;
@@ -2848,6 +2856,23 @@ export class RenderBatches {
         const bi = dynIds[d];
         if (!bActive[bi]) continue;
         this.emitSingleBrickLinear(world, bi, doCull, hasShadowFrustum, 0, 0, lightRefX, lightRefY, lightRefZ);
+      }
+
+      // Smoothly fade lights near the 17th-closest (evicted) distance so moving through
+      // neon-dense maps (>16 MAT_NEON bricks) never hard-pops point lights on/off.
+      if (this.pointLightCount === MAX_POINT_LIGHTS && this.pointLightEvictedDistSq < Infinity) {
+        const cutDist = Math.sqrt(this.pointLightEvictedDistSq);
+        const band = Math.min(18, Math.max(6, cutDist * 0.25));
+        const fadeStart = Math.max(0, cutDist - band);
+        const fadeStartSq = fadeStart * fadeStart;
+        const invBand = 1 / band;
+        for (let k = 0; k < MAX_POINT_LIGHTS; k++) {
+          const ld2 = this.pointLightDistSq[k];
+          if (ld2 > fadeStartSq) {
+            const t = Math.max(0, Math.min(1, (cutDist - Math.sqrt(ld2)) * invBand));
+            this.pointLightCol[k * 4 + 3] *= t * t * (3 - 2 * t);
+          }
+        }
       }
     }
 

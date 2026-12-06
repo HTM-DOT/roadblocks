@@ -2118,6 +2118,10 @@ export class BloxGameEngine {
 
     const firstPerson = this.phase !== 'title' && !this.fixedCamActive && (this.camDist < 1.2 || this.wallFirstPerson);
     const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
+    const anchorLightsToPlayer = !this.fixedCamActive && this.phase !== 'title' && this.net.localSlot >= 0;
+    const lightAnchorX = anchorLightsToPlayer ? this.world.pPosX[this.net.localSlot] : this.camPosX;
+    const lightAnchorY = anchorLightsToPlayer ? (this.world.pPosY[this.net.localSlot] + 2.5) : this.camPosY;
+    const lightAnchorZ = anchorLightsToPlayer ? this.world.pPosZ[this.net.localSlot] : this.camPosZ;
     this.batches.buildFromWorld(
       this.world,
       firstPerson ? this.net.localSlot : -1,
@@ -2126,7 +2130,10 @@ export class BloxGameEngine {
       this.camPosY,
       this.camPosZ,
       this.renderer ? this.lightViewProjFarMat : undefined,
-      z01
+      z01,
+      lightAnchorX,
+      lightAnchorY,
+      lightAnchorZ
     );
 
     // Smoothly interpolate dynamic sky/fog/lighting atmosphere toward active preset
