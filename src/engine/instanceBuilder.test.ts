@@ -180,20 +180,6 @@ function buildReferenceBricks(
     const is90Y = Math.abs(qy) <= 1e-4 || Math.abs(Math.abs(qy) - Math.SQRT1_2) <= 1e-3 || Math.abs(Math.abs(qy) - 1) <= 1e-3;
     const hasQuat = isDyn || Math.abs(qx) > 1e-4 || Math.abs(qz) > 1e-4 || (!is90Y && Math.abs(qy) > 1e-4);
     const a = world.bAlpha[i];
-
-    if (doCull && frustumPlanes) {
-      const ex = (hasQuat ? Math.hypot(hx, hy, hz) : whx) + 0.25;
-      const ey = (hasQuat ? Math.hypot(hx, hy, hz) : hy) + 0.25;
-      const ez = (hasQuat ? Math.hypot(hx, hy, hz) : whz) + 0.25;
-      if (!refAabbInFrustum(cx, cy, cz, ex, ey, ez, frustumPlanes)) {
-        const castsVisibleShadow = a >= 0.99 && !!shadowPlanes && refAabbInFrustum(cx, cy, cz, ex, ey, ez, shadowPlanes);
-        if (!castsVisibleShadow) {
-          out.culledCount++;
-          continue;
-        }
-      }
-    }
-
     let r = world.bColR[i];
     let g = world.bColG[i];
     let b = world.bColB[i];
@@ -221,16 +207,37 @@ function buildReferenceBricks(
       const d2 = dx * dx + dy * dy + dz * dz;
       const maxDist = radius + 140;
       if (d2 <= maxDist * maxDist) {
-        const intensity = Math.min(1.4, 0.72 + maxH * 0.08);
-        const entry = { pos: [cx, cy, cz, radius], col: [r, g, b, intensity], d2 };
-        if (out.pointLights.length < MAX_POINT_LIGHTS) {
-          out.pointLights.push(entry);
-        } else {
-          let farIdx = 0;
-          for (let k = 1; k < MAX_POINT_LIGHTS; k++) {
-            if (out.pointLights[k].d2 > out.pointLights[farIdx].d2) farIdx = k;
+        const baseIntensity = Math.min(1.4, 0.72 + maxH * 0.08);
+        const fadeStart = maxDist - 25;
+        let intensity = baseIntensity;
+        if (d2 > fadeStart * fadeStart) {
+          const t = Math.max(0, (maxDist - Math.sqrt(d2)) / 25);
+          intensity = baseIntensity * (t * t * (3 - 2 * t));
+        }
+        if (intensity > 1e-4) {
+          const entry = { pos: [cx, cy, cz, radius], col: [r, g, b, intensity], d2 };
+          if (out.pointLights.length < MAX_POINT_LIGHTS) {
+            out.pointLights.push(entry);
+          } else {
+            let farIdx = 0;
+            for (let k = 1; k < MAX_POINT_LIGHTS; k++) {
+              if (out.pointLights[k].d2 > out.pointLights[farIdx].d2) farIdx = k;
+            }
+            if (d2 < out.pointLights[farIdx].d2) out.pointLights[farIdx] = entry;
           }
-          if (d2 < out.pointLights[farIdx].d2) out.pointLights[farIdx] = entry;
+        }
+      }
+    }
+
+    if (doCull && frustumPlanes) {
+      const ex = (hasQuat ? Math.hypot(hx, hy, hz) : whx) + 0.25;
+      const ey = (hasQuat ? Math.hypot(hx, hy, hz) : hy) + 0.25;
+      const ez = (hasQuat ? Math.hypot(hx, hy, hz) : whz) + 0.25;
+      if (!refAabbInFrustum(cx, cy, cz, ex, ey, ez, frustumPlanes)) {
+        const castsVisibleShadow = a >= 0.99 && !!shadowPlanes && refAabbInFrustum(cx, cy, cz, ex, ey, ez, shadowPlanes);
+        if (!castsVisibleShadow) {
+          out.culledCount++;
+          continue;
         }
       }
     }
@@ -2053,4 +2060,63 @@ test('Bloco 1 #14: WebGL2 and WebGPU shadow dirty checks track propsStaticVersio
   assert.ok(glSrc.includes('batches.quakeOffsetX !== this.lastShadowQuakeX'), 'WebGL2 shadow check must track quakeOffset');
   assert.ok(gpuSrc.includes('batches.quakeOffsetX !== this.lastShadowQuakeX'), 'WebGPU shadow check must track quakeOffset');
   assert.ok(gpuSrc.includes('this.emptyDecalPixel'), 'WebGPU syncLiveDecalAtlas must clear liveDecalTex with 1x1 transparent pixel when null');
+});
+
+test('Camera flicker fix: MAT_NEON point lights are frustum-independent (0 flips on 360° sweep, incl. translucent & dynamic behind camera)', () => {
+  const w = new WorldState();
+  // > 64 bricks so frustum culling (doCull) is active
+  for (let x = -40; x <= 40; x += 10) {
+    for (let z = -40; z <= 40; z += 10) {
+      w.addBrick(x, 0, z, 10, 1, 10, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID, 1.0);
+    }
+  }
+  // 4 opaque neon lamps in 4 separate chunks
+  w.addBrick(-22, 14, -22, 4, 1, 4, 1.0, 0.9, 0.5, MAT_NEON, BF_SOLID, 1.0);
+  w.addBrick(22, 14, -22, 4, 1, 4, 0.3, 0.9, 1.0, MAT_NEON, BF_SOLID, 1.0);
+  w.addBrick(-22, 14, 22, 4, 1, 4, 1.0, 0.4, 0.8, MAT_NEON, BF_SOLID, 1.0);
+  w.addBrick(22, 14, 22, 4, 1, 4, 0.5, 1.0, 0.4, MAT_NEON, BF_SOLID, 1.0);
+  // Translucent neon sconce behind camera at z = +24
+  w.addBrick(0, 10, 24, 3, 4, 0.6, 1.0, 0.55, 0.15, MAT_NEON, BF_SOLID, 0.7);
+  // Dynamic neon brick behind camera at z = +28
+  w.addBrick(4, 6, 28, 2, 2, 2, 0.9, 0.2, 1.0, MAT_NEON, BF_SOLID | BF_DYNAMIC, 1.0);
+
+  const batches = new RenderBatches();
+  const proj = new Float32Array(16);
+  const view = new Float32Array(16);
+  const vp = new Float32Array(16);
+  mat4Perspective(proj, (65 * Math.PI) / 180, 16 / 9, 0.45, 2400, false);
+
+  let prevSig = '';
+  for (let deg = 0; deg < 360; deg += 15) {
+    const yaw = (deg * Math.PI) / 180;
+    mat4LookAt(view, 0, 6, 0, -Math.sin(yaw) * 10, 5, -Math.cos(yaw) * 10, 0, 1, 0);
+    mat4Multiply(vp, proj, view);
+    // Intentionally omit lightViewProj (Studio-like / no shadow frustum) to prove full frustum independence
+    batches.buildFromWorld(w, -1, vp, 0, 6, 0, undefined, false);
+    assert.equal(batches.pointLightCount, 6, `Expected all 6 nearby neon lights at yaw=${deg}°, got ${batches.pointLightCount}`);
+    const keys: string[] = [];
+    for (let i = 0; i < batches.pointLightCount; i++) {
+      const o = i * 4;
+      keys.push(`${Math.round(batches.pointLightPos[o])},${Math.round(batches.pointLightPos[o + 1])},${Math.round(batches.pointLightPos[o + 2])}`);
+    }
+    keys.sort();
+    const sig = keys.join('|');
+    if (prevSig) assert.equal(sig, prevSig, `Point light set flipped at yaw=${deg}°`);
+    prevSig = sig;
+  }
+
+  // Smooth distance rolloff in outer 25 studs before maxDist (radius + 140)
+  const wFade = new WorldState();
+  // Small neon brick: maxH = 1, radius = 13.5, maxDist = 153.5, fadeStart = 128.5
+  wFade.addBrick(0, 6, -141, 2, 2, 2, 1.0, 0.8, 0.2, MAT_NEON, BF_SOLID, 1.0);
+  const bNear = new RenderBatches();
+  bNear.buildFromWorld(wFade, -1, undefined, 0, 6, -141);
+  const fullIntensity = bNear.pointLightCol[3];
+  const bFade = new RenderBatches();
+  bFade.buildFromWorld(wFade, -1, undefined, 0, 6, 0);
+  assert.equal(bFade.pointLightCount, 1);
+  assert.ok(
+    bFade.pointLightCol[3] > 0 && bFade.pointLightCol[3] < fullIntensity * 0.75,
+    `Expected smooth distance rolloff at d=141 (fadeStart=128.5, maxDist=153.5), got ${bFade.pointLightCol[3]} vs full ${fullIntensity}`
+  );
 });

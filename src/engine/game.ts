@@ -250,6 +250,7 @@ export class BloxGameEngine {
   private readonly lastSfxMs = new Float64Array(24);
   private readonly lastLocalSfxMs = new Float64Array(24);
   private smoothShoulderOff = 0;
+  private wallFirstPerson = false;
 
   private canvas: HTMLCanvasElement;
   private renderer: IRenderer | null = null;
@@ -1788,7 +1789,7 @@ export class BloxGameEngine {
         for (let k = 1; k <= steps; k++) {
           const d = (dist * k) / steps;
           const cx = tx + dirX * d;
-          const cy = Math.max(ty - 3.5, ty + dirY * d);
+          const cy = Math.max(ty - 3.35, ty + dirY * d);
           const cz = tz + dirZ * d;
           if (this.pointHitsSolidBrick(cx, cy, cz)) {
             dist = Math.max(0.5, (dist * (k - 1)) / steps);
@@ -1803,13 +1804,21 @@ export class BloxGameEngine {
         const distDamp = 1 - Math.exp(-14 * dt);
         this.smoothWallDist += (dist - this.smoothWallDist) * distDamp;
       }
+      if (this.smoothWallDist < 1.15) this.wallFirstPerson = true;
+      else if (this.smoothWallDist > 1.50) this.wallFirstPerson = false;
+    } else {
+      this.wallFirstPerson = false;
     }
   }
 
   private computeCameraMatrices(px: number, py: number, pz: number): void {
     const aspect = (this.canvas.width || 1280) / Math.max(1, this.canvas.height || 720);
     const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
-    mat4Perspective(this.projMat, (this.currentFovDeg * Math.PI) / 180, aspect, 0.25, 2400.0, z01);
+    const nearPlane =
+      !this.fixedCamActive && this.phase !== 'title' && (this.camDist < 1.8 || this.smoothWallDist < 2.0)
+        ? 0.25
+        : 0.45;
+    mat4Perspective(this.projMat, (this.currentFovDeg * Math.PI) / 180, aspect, nearPlane, 2400.0, z01);
 
     let ex = 0, ey = 16, ez = 36;
     let tx = 0, ty = 6, tz = 0;
@@ -1845,7 +1854,7 @@ export class BloxGameEngine {
       const effDist = this.smoothWallDist;
 
       const desiredX = tx + dirX * effDist;
-      const desiredY = Math.max(ty - 3.5, ty + dirY * effDist);
+      const desiredY = Math.max(ty - 3.35, ty + dirY * effDist);
       const desiredZ = tz + dirZ * effDist;
       this.smoothCamX = desiredX;
       this.smoothCamY = desiredY;
@@ -1893,10 +1902,10 @@ export class BloxGameEngine {
 
     // Directional Sun Shadow Matrix snapped in light-space texel increments around the active player
     const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
-    const isFirstPersonView = !this.fixedCamActive && this.phase !== 'title' && (this.aiming ? Math.min(this.camDist, 9.5) : this.camDist) < 1.2;
-    const tx = isFirstPersonView ? this.world.pPosX[s] : this.camTargetX;
-    const ty = isFirstPersonView ? (this.world.pPosY[s] + 2.5) : this.camTargetY;
-    const tz = isFirstPersonView ? this.world.pPosZ[s] : this.camTargetZ;
+    const usePlayerShadowAnchor = !this.fixedCamActive && this.phase !== 'title';
+    const tx = usePlayerShadowAnchor ? this.world.pPosX[s] : this.camTargetX;
+    const ty = usePlayerShadowAnchor ? (this.world.pPosY[s] + 2.5) : this.camTargetY;
+    const tz = usePlayerShadowAnchor ? this.world.pPosZ[s] : this.camTargetZ;
     const sd = this.atmosphere.sunDir;
     const sdx = sd ? sd[0] : 0.45;
     const sdy = sd ? sd[1] : 0.78;
@@ -2107,7 +2116,7 @@ export class BloxGameEngine {
       this.opts.onCrosshairFrame(cp.x, cp.y, cp.freeCursor, this.aimOverEnemy, visible);
     }
 
-    const firstPerson = this.phase !== 'title' && !this.fixedCamActive && (this.camDist < 1.2 || this.smoothWallDist < 1.2);
+    const firstPerson = this.phase !== 'title' && !this.fixedCamActive && (this.camDist < 1.2 || this.wallFirstPerson);
     const z01 = this.renderer ? this.renderer.zeroToOneDepth : true;
     this.batches.buildFromWorld(
       this.world,

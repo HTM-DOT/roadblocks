@@ -1047,3 +1047,18 @@ test('Track C #19 (Studio): animEditor and toolEditor delete buttons include ari
     'toolEditor delete button must include aria-label="Delete tool"'
   );
 });
+
+test('Camera flicker fix: Studio passes camera pos, lightViewProjMat and zeroToOneDepth to buildFromWorld, and WebGL2/WebGPU share MAT_WATER back-face discard', () => {
+  const studioSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/studio/studio.ts'), 'utf8');
+  assert.match(
+    studioSrc,
+    /this\.batches\.buildFromWorld\(\s*this\.world,\s*-1,\s*this\.viewProjMat,\s*this\.camX,\s*this\.camY,\s*this\.camZ,\s*this\.lightViewProjMat,\s*this\.renderer\.zeroToOneDepth\s*\)/,
+    'Studio must pass camera position, lightViewProjMat, and zeroToOneDepth to buildFromWorld'
+  );
+  const glSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/engine/rendererWebGL2.ts'), 'utf8');
+  const gpuSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/engine/rendererWebGPU.ts'), 'utf8');
+  assert.ok(glSrc.includes('cross(vTanZ, vTanX)') && glSrc.includes('sc.x * 0.5 + 0.45'), 'WebGL2 MAT_WATER exterior back-face discard missing');
+  assert.ok(gpuSrc.includes('cross(in.tanZ, in.tanX)') && gpuSrc.includes('scale.x * 0.5 + 0.45'), 'WebGPU MAT_WATER exterior back-face discard missing');
+  // Ensure WGSL discard appears AFTER fwidth(lx)/fwidth(lz) (uniform control flow)
+  assert.ok(gpuSrc.indexOf('fwidth(lx)') < gpuSrc.indexOf('cross(in.tanZ, in.tanX)'), 'WGSL MAT_WATER discard must occur after fwidth');
+});

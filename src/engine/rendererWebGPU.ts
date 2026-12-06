@@ -1314,6 +1314,17 @@ fn fs_main(in: VSOut, @builtin(front_facing) isFront: bool) -> @location(0) vec4
       baseCol = mix(baseCol, vec3<f32>(0.98, 0.99, 1.0), decal * 0.88);
     }
   } else if (matType == 11) {
+    // Discard exterior back-faces of water volumes (eliminates interior bottom/wall sky-fresnel
+    // shimmer & seam double-blending) while keeping underwater back-faces visible (+0.45 margin).
+    if (!isFront) {
+      let ry = cross(in.tanZ, in.tanX);
+      let boxCenter = in.worldPos - (in.tanX * (in.localPos.x * scale.x) + ry * (in.localPos.y * scale.y) + in.tanZ * (in.localPos.z * scale.z));
+      let camRel = frame.camPos.xyz - boxCenter;
+      let camLocal = vec3<f32>(dot(camRel, in.tanX), dot(camRel, ry), dot(camRel, in.tanZ));
+      if (abs(camLocal.x) > scale.x * 0.5 + 0.45 || abs(camLocal.y) > scale.y * 0.5 + 0.45 || abs(camLocal.z) > scale.z * 0.5 + 0.45) {
+        discard;
+      }
+    }
     // Animated Water (MAT_WATER): dual-layer ripples, caustics & edge foam
     let wt = frame.camPos.w;
     let wp = in.worldPos.xz;

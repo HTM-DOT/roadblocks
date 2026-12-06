@@ -57,6 +57,9 @@ export type StudioTool = 'select' | 'move' | 'resize' | 'rotate' | 'place' | 'pa
 
 /** Number-key order for tool shortcuts (1..7). */
 export const STUDIO_TOOL_KEYS: readonly StudioTool[] = ['select', 'move', 'resize', 'rotate', 'place', 'paint', 'boxfill', 'delete'];
+const SEL_EDGE_COL: [number, number, number] = [0.10, 0.92, 1.0];
+const DEL_EDGE_COL: [number, number, number] = [1.0, 0.25, 0.2];
+const HOV_EDGE_COL: [number, number, number] = [0.95, 0.97, 1.0];
 
 interface GizmoHandle { axis: 0 | 1 | 2; sign: 1 | -1 }
 interface StudioRay { ox: number; oy: number; oz: number; dx: number; dy: number; dz: number }
@@ -2622,7 +2625,43 @@ export class RoadblocksStudioEngine {
       mat4Multiply(this.viewProjMat, this.projMat, this.viewMat);
       mat4Invert(this.invViewProjMat, this.viewProjMat);
 
-      this.batches.buildFromWorld(this.world, -1, this.viewProjMat);
+      // Anchor & texel-snap Studio shadow frustum around camera focus BEFORE buildFromWorld so
+      // roofs/walls behind the camera stay in Segment C and never flicker shadows in enclosed rooms.
+      const sFx = this.orbitTarget ? this.orbitTarget[0] : (this.camX + fX * 20);
+      const sFy = Math.max(-500, Math.min(1000, this.orbitTarget ? this.orbitTarget[1] : (this.camY + fY * 20)));
+      const sFz = this.orbitTarget ? this.orbitTarget[2] : (this.camZ + fZ * 20);
+      const sunLen = Math.hypot(55, 95, 50);
+      const sunDist = 180;
+      mat4LookAt(
+        this.lightViewMat,
+        sFx + (55 / sunLen) * sunDist,
+        sFy + (95 / sunLen) * sunDist,
+        sFz + (50 / sunLen) * sunDist,
+        sFx,
+        sFy,
+        sFz,
+        0,
+        1,
+        0
+      );
+      const studioShadowOrtho = 90;
+      const studioShadowRes = Math.max(512, this.renderer.shadowRes || 2048);
+      const studioTexel = (2 * studioShadowOrtho) / studioShadowRes;
+      this.lightViewMat[12] = Math.floor((this.lightViewMat[12] + 0.5 * studioTexel) / studioTexel) * studioTexel;
+      this.lightViewMat[13] = Math.floor((this.lightViewMat[13] + 0.5 * studioTexel) / studioTexel) * studioTexel;
+      mat4Ortho(this.lightProjMat, -studioShadowOrtho, studioShadowOrtho, -studioShadowOrtho, studioShadowOrtho, 5, 360, this.renderer.zeroToOneDepth);
+      mat4Multiply(this.lightViewProjMat, this.lightProjMat, this.lightViewMat);
+
+      this.batches.buildFromWorld(
+        this.world,
+        -1,
+        this.viewProjMat,
+        this.camX,
+        this.camY,
+        this.camZ,
+        this.lightViewProjMat,
+        this.renderer.zeroToOneDepth
+      );
 
       // SelectionBox wireframe around selected brick(s) (cap wireframe overlays at 24 for speed)
       let shownSel = 0;
@@ -2631,12 +2670,12 @@ export class RoadblocksStudioEngine {
         const sb = this.bricks[idx];
         if (!sb) continue;
         shownSel++;
-        this.drawBoxEdges(sb, [0.10, 0.92, 1.0], 0.2, 0.14);
+        this.drawBoxEdges(sb, SEL_EDGE_COL, 0.2, 0.14);
       }
       // hover highlight: tool-tinted outline of the part under the cursor
       const hb = this.hoverIdx >= 0 && !this.drag && !this.selectedIndices.has(this.hoverIdx) ? this.bricks[this.hoverIdx] : undefined;
       if (hb) {
-        const tint = this.tool === 'delete' ? [1.0, 0.25, 0.2] : this.tool === 'paint' ? getBrickRGB(this.colorIdx) : [0.95, 0.97, 1.0];
+        const tint = this.tool === 'delete' ? DEL_EDGE_COL : this.tool === 'paint' ? getBrickRGB(this.colorIdx) : HOV_EDGE_COL;
         this.drawBoxEdges(hb, tint, 0.1, 0.08);
       }
       this.drawGizmo();
@@ -2694,10 +2733,6 @@ export class RoadblocksStudioEngine {
           }
         }
       }
-
-      mat4LookAt(this.lightViewMat, 55, 95, 50, 0, 4, 0, 0, 1, 0);
-      mat4Ortho(this.lightProjMat, -90, 90, -90, 90, 5, 240, this.renderer.zeroToOneDepth);
-      mat4Multiply(this.lightViewProjMat, this.lightProjMat, this.lightViewMat);
 
       const skyMeta = SKYBOX_PRESETS[this.skybox] || SKYBOX_PRESETS.classic;
       const atmo = ATMOSPHERE_PRESETS[skyMeta.atmosphere] || ATMOSPHERE_PRESETS.day;

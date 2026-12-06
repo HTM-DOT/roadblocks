@@ -194,10 +194,6 @@ interface StaticChunk {
   counts: Int32Array;
   views: (Float32Array | null)[];
   bounds: (Float32Array | null)[];
-  neonOpaqueCount: number;
-  neonOpaqueData: Float32Array | null;
-  neonTranspCount: number;
-  neonTranspData: Float32Array | null;
 }
 
 function writeRotYMat4(
@@ -343,10 +339,8 @@ export class RenderBatches {
   private cacheFullViews: (Float32Array | null)[] = new Array(SB_COUNT).fill(null);
   private cacheBoundsBufs: (Float32Array | null)[] = new Array(SB_COUNT).fill(null);
   private cacheTotalCounts = new Int32Array(SB_COUNT);
-  private cacheNeonOpaqueBuf: Float32Array | null = null;
-  private cacheNeonOpaqueCount = 0;
-  private cacheNeonTranspBuf: Float32Array | null = null;
-  private cacheNeonTranspCount = 0;
+  private cacheNeonBuf: Float32Array | null = null;
+  private cacheNeonCount = 0;
   private dynamicBrickIds = new Int32Array(0);
   private dynamicBrickCount = 0;
 
@@ -381,8 +375,7 @@ export class RenderBatches {
   private chunkShadowState = new Uint8Array(0);
   private chunkTmpCamCls = new Uint8Array(0);
   private chunkTmpShCls = new Uint8Array(0);
-  private staticVisibleNeon: Float32Array | null = null;
-  private staticVisibleNeonCount = 0;
+
   private lastSortCamX = NaN;
   private lastSortCamY = NaN;
   private lastSortCamZ = NaN;
@@ -498,6 +491,13 @@ export class RenderBatches {
     const d2 = dx * dx + dy * dy + dz * dz;
     const maxDist = radius + 140;
     if (d2 > maxDist * maxDist) return;
+    const fadeStart = maxDist - 25;
+    let effIntensity = intensity;
+    if (d2 > fadeStart * fadeStart) {
+      const t = Math.max(0, (maxDist - Math.sqrt(d2)) / 25);
+      effIntensity = intensity * (t * t * (3 - 2 * t));
+      if (effIntensity <= 1e-4) return;
+    }
     if (this.pointLightCount < MAX_POINT_LIGHTS) {
       const slot = this.pointLightCount++;
       const lo = slot * 4;
@@ -508,7 +508,7 @@ export class RenderBatches {
       this.pointLightCol[lo] = r;
       this.pointLightCol[lo + 1] = g;
       this.pointLightCol[lo + 2] = b;
-      this.pointLightCol[lo + 3] = intensity;
+      this.pointLightCol[lo + 3] = effIntensity;
       this.pointLightDistSq[slot] = d2;
     } else {
       let farSlot = 0;
@@ -528,48 +528,9 @@ export class RenderBatches {
         this.pointLightCol[lo] = r;
         this.pointLightCol[lo + 1] = g;
         this.pointLightCol[lo + 2] = b;
-        this.pointLightCol[lo + 3] = intensity;
+        this.pointLightCol[lo + 3] = effIntensity;
         this.pointLightDistSq[farSlot] = d2;
       }
-    }
-  }
-
-  private appendVisibleNeon(
-    cx: number, cy: number, cz: number, radius: number,
-    r: number, g: number, b: number, intensity: number
-  ): void {
-    const idx = this.staticVisibleNeonCount;
-    const needed = (idx + 1) * 8;
-    if (!this.staticVisibleNeon || this.staticVisibleNeon.length < needed) {
-      const next = new Float32Array(Math.max(128 * 8, needed * 2));
-      if (this.staticVisibleNeon) next.set(this.staticVisibleNeon);
-      this.staticVisibleNeon = next;
-    }
-    const o = idx * 8;
-    const buf = this.staticVisibleNeon;
-    buf[o] = cx; buf[o + 1] = cy; buf[o + 2] = cz; buf[o + 3] = radius;
-    buf[o + 4] = r; buf[o + 5] = g; buf[o + 6] = b; buf[o + 7] = intensity;
-    this.staticVisibleNeonCount = idx + 1;
-  }
-
-  private appendVisibleNeonBlock(src: Float32Array, count: number, lightRefX: number, lightRefY: number, lightRefZ: number): void {
-    if (count <= 0) return;
-    const start = this.staticVisibleNeonCount;
-    const needed = (start + count) * 8;
-    if (!this.staticVisibleNeon || this.staticVisibleNeon.length < needed) {
-      const next = new Float32Array(Math.max(128 * 8, needed * 2));
-      if (this.staticVisibleNeon) next.set(this.staticVisibleNeon);
-      this.staticVisibleNeon = next;
-    }
-    this.staticVisibleNeon.set(src, start * 8);
-    this.staticVisibleNeonCount = start + count;
-    for (let i = 0; i < count; i++) {
-      const o = i * 8;
-      this.registerPointLight(
-        src[o], src[o + 1], src[o + 2], src[o + 3],
-        src[o + 4], src[o + 5], src[o + 6], src[o + 7],
-        lightRefX, lightRefY, lightRefZ
-      );
     }
   }
 
@@ -938,21 +899,15 @@ export class RenderBatches {
     if (cnts[SB_CWT] > 0) this.cwTranspCount = safeBulkCopy(this.cwTransp, this.cwTranspCount, MAX_CW_TRANSP_INST, views[SB_CWT]!, cnts[SB_CWT]);
   }
 
-  private cullChunkTranspSubBatches(
-    ch: StaticChunk,
-    lightRefX: number,
-    lightRefY: number,
-    lightRefZ: number
-  ): void {
+  private cullChunkTranspSubBatches(ch: StaticChunk): void {
     const cnts = ch.counts;
     const views = ch.views;
     const bnds = ch.bounds;
-    const hasTrNeon = ch.neonTranspCount > 0;
-    if (cnts[SB_BT] > 0) this.brickTranspCount = this.cullSubBatch(views[SB_BT]!, bnds[SB_BT]!, cnts[SB_BT], this.brickTransp, this.brickTranspCount, MAX_TRANSP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
-    if (cnts[SB_WT] > 0) this.wedgeTranspCount = this.cullSubBatch(views[SB_WT]!, bnds[SB_WT]!, cnts[SB_WT], this.wedgeTransp, this.wedgeTranspCount, MAX_WEDGE_TRANSP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
-    if (cnts[SB_ST] > 0) this.sphereTranspCount = this.cullSubBatch(views[SB_ST]!, bnds[SB_ST]!, cnts[SB_ST], this.sphereTransp, this.sphereTranspCount, MAX_SPHERE_TRANSP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
-    if (cnts[SB_CT] > 0) this.cylTranspCount = this.cullSubBatch(views[SB_CT]!, bnds[SB_CT]!, cnts[SB_CT], this.cylTransp, this.cylTranspCount, MAX_CYL_TRANSP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
-    if (cnts[SB_CWT] > 0) this.cwTranspCount = this.cullSubBatch(views[SB_CWT]!, bnds[SB_CWT]!, cnts[SB_CWT], this.cwTransp, this.cwTranspCount, MAX_CW_TRANSP_INST, false, true, false, hasTrNeon, lightRefX, lightRefY, lightRefZ);
+    if (cnts[SB_BT] > 0) this.brickTranspCount = this.cullSubBatch(views[SB_BT]!, bnds[SB_BT]!, cnts[SB_BT], this.brickTransp, this.brickTranspCount, MAX_TRANSP_INST, false, true, false);
+    if (cnts[SB_WT] > 0) this.wedgeTranspCount = this.cullSubBatch(views[SB_WT]!, bnds[SB_WT]!, cnts[SB_WT], this.wedgeTransp, this.wedgeTranspCount, MAX_WEDGE_TRANSP_INST, false, true, false);
+    if (cnts[SB_ST] > 0) this.sphereTranspCount = this.cullSubBatch(views[SB_ST]!, bnds[SB_ST]!, cnts[SB_ST], this.sphereTransp, this.sphereTranspCount, MAX_SPHERE_TRANSP_INST, false, true, false);
+    if (cnts[SB_CT] > 0) this.cylTranspCount = this.cullSubBatch(views[SB_CT]!, bnds[SB_CT]!, cnts[SB_CT], this.cylTransp, this.cylTranspCount, MAX_CYL_TRANSP_INST, false, true, false);
+    if (cnts[SB_CWT] > 0) this.cwTranspCount = this.cullSubBatch(views[SB_CWT]!, bnds[SB_CWT]!, cnts[SB_CWT], this.cwTransp, this.cwTranspCount, MAX_CW_TRANSP_INST, false, true, false);
   }
 
   // ---- Held tools: multi-part models built in the fist's frame (no per-frame allocation) ----
@@ -2084,8 +2039,7 @@ export class RenderBatches {
     const chunks: StaticChunk[] = [];
     const totalCounts = this.cacheTotalCounts;
     totalCounts.fill(0);
-    let totalNeonOpaque = 0;
-    let totalNeonTransp = 0;
+    let totalNeon = 0;
 
     // Temporary flat arrays for Pass 1 -> Pass 2 (allocated only on static cache rebuild)
     let staticCount = 0;
@@ -2120,8 +2074,6 @@ export class RenderBatches {
           counts: new Int32Array(SB_COUNT),
           views: new Array<Float32Array | null>(SB_COUNT).fill(null),
           bounds: new Array<Float32Array | null>(SB_COUNT).fill(null),
-          neonOpaqueCount: 0, neonOpaqueData: null,
-          neonTranspCount: 0, neonTranspData: null,
         };
         chunks.push(chunk);
       } else {
@@ -2144,8 +2096,7 @@ export class RenderBatches {
       totalCounts[kind]++;
 
       if (bMat[i] === MAT_NEON) {
-        if (opaque) { chunk.neonOpaqueCount++; totalNeonOpaque++; }
-        else { chunk.neonTranspCount++; totalNeonTransp++; }
+        totalNeon++;
       }
 
       staticIdxArr[staticCount] = i;
@@ -2172,23 +2123,16 @@ export class RenderBatches {
       }
     }
 
-    if (totalNeonOpaque > 0 && (!this.cacheNeonOpaqueBuf || this.cacheNeonOpaqueBuf.length < totalNeonOpaque * 8)) {
-      this.cacheNeonOpaqueBuf = new Float32Array(totalNeonOpaque * 8);
+    if (totalNeon > 0 && (!this.cacheNeonBuf || this.cacheNeonBuf.length < totalNeon * 8)) {
+      this.cacheNeonBuf = new Float32Array(totalNeon * 8);
     }
-    if (totalNeonTransp > 0 && (!this.cacheNeonTranspBuf || this.cacheNeonTranspBuf.length < totalNeonTransp * 8)) {
-      this.cacheNeonTranspBuf = new Float32Array(totalNeonTransp * 8);
-    }
-    this.cacheNeonOpaqueCount = totalNeonOpaque;
-    this.cacheNeonTranspCount = totalNeonTransp;
+    this.cacheNeonCount = totalNeon;
 
     // Assign pre-sliced per-chunk views once (zero .subarray() in hot frame loop)
     const numChunks = chunks.length;
     const cursors = new Int32Array(numChunks * SB_COUNT);
-    const neonOpCursors = new Int32Array(numChunks);
-    const neonTrCursors = new Int32Array(numChunks);
     const runningOff = new Int32Array(SB_COUNT);
-    let runNeonOp = 0;
-    let runNeonTr = 0;
+    let neonCursor = 0;
 
     // Per-chunk min/max bounds accumulators
     const minX = new Float64Array(numChunks); const maxX = new Float64Array(numChunks);
@@ -2215,16 +2159,7 @@ export class RenderBatches {
           runningOff[k] = start + cnt;
         }
       }
-      if (ch.neonOpaqueCount > 0) {
-        neonOpCursors[c] = runNeonOp;
-        ch.neonOpaqueData = this.cacheNeonOpaqueBuf!.subarray(runNeonOp * 8, (runNeonOp + ch.neonOpaqueCount) * 8);
-        runNeonOp += ch.neonOpaqueCount;
-      }
-      if (ch.neonTranspCount > 0) {
-        neonTrCursors[c] = runNeonTr;
-        ch.neonTranspData = this.cacheNeonTranspBuf!.subarray(runNeonTr * 8, (runNeonTr + ch.neonTranspCount) * 8);
-        runNeonTr += ch.neonTranspCount;
-      }
+
     }
 
     // Pass 2: Precompute exact 24-float records, conservative bounds (+0.25), and neon records
@@ -2303,17 +2238,10 @@ export class RenderBatches {
         const maxH = hx > hy ? (hx > hz ? hx : hz) : (hy > hz ? hy : hz);
         const radius = Math.min(36, Math.max(10, maxH * 3.5 + 10));
         const intensity = Math.min(1.4, 0.72 + maxH * 0.08);
-        if (opaque) {
-          const no = (neonOpCursors[c]++) * 8;
-          const nb = this.cacheNeonOpaqueBuf!;
-          nb[no] = cx; nb[no + 1] = cy; nb[no + 2] = cz; nb[no + 3] = radius;
-          nb[no + 4] = r; nb[no + 5] = g; nb[no + 6] = b; nb[no + 7] = intensity;
-        } else {
-          const no = (neonTrCursors[c]++) * 8;
-          const nb = this.cacheNeonTranspBuf!;
-          nb[no] = cx; nb[no + 1] = cy; nb[no + 2] = cz; nb[no + 3] = radius;
-          nb[no + 4] = r; nb[no + 5] = g; nb[no + 6] = b; nb[no + 7] = intensity;
-        }
+        const no = (neonCursor++) * 8;
+        const nb = this.cacheNeonBuf!;
+        nb[no] = cx; nb[no + 1] = cy; nb[no + 2] = cz; nb[no + 3] = radius;
+        nb[no + 4] = r; nb[no + 5] = g; nb[no + 6] = b; nb[no + 7] = intensity;
       }
     }
 
@@ -2393,24 +2321,6 @@ export class RenderBatches {
     const is90Y = aqY <= 1e-4 || Math.abs(aqY - Math.SQRT1_2) <= 1e-3 || Math.abs(aqY - 1) <= 1e-3;
     const hasQuat = isDyn || Math.abs(qx) > 1e-4 || Math.abs(qz) > 1e-4 || (!is90Y && aqY > 1e-4);
     const a = world.bAlpha[i];
-
-    if (doCull) {
-      let ex: number, ey: number, ez: number;
-      if (hasQuat) {
-        const rad = Math.hypot(hx, hy, hz) + 0.25;
-        ex = rad; ey = rad; ez = rad;
-      } else {
-        ex = whx + 0.25; ey = hy + 0.25; ez = whz + 0.25;
-      }
-      if (!this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, this.frustumPlanes)) {
-        const castsVisibleShadow = a >= 0.99 && hasShadowFrustum && this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, this.shadowFrustumPlanes);
-        if (!castsVisibleShadow) {
-          this.lastCulledCount++;
-          return;
-        }
-      }
-    }
-
     let r = world.bColR[i];
     let g = world.bColG[i];
     let b = world.bColB[i];
@@ -2430,11 +2340,29 @@ export class RenderBatches {
       mat = MAT_NEON;
     }
 
+    // Register dynamic neon point lights before frustum culling so lights behind the camera stay stable
     if (mat === MAT_NEON) {
       const maxH = hx > hy ? (hx > hz ? hx : hz) : (hy > hz ? hy : hz);
       const radius = Math.min(36, Math.max(10, maxH * 3.5 + 10));
       const intensity = Math.min(1.4, 0.72 + maxH * 0.08);
       this.registerPointLight(cx, cy, cz, radius, r, g, b, intensity, lightRefX, lightRefY, lightRefZ);
+    }
+
+    if (doCull) {
+      let ex: number, ey: number, ez: number;
+      if (hasQuat) {
+        const rad = Math.hypot(hx, hy, hz) + 0.25;
+        ex = rad; ey = rad; ez = rad;
+      } else {
+        ex = whx + 0.25; ey = hy + 0.25; ez = whz + 0.25;
+      }
+      if (!this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, this.frustumPlanes)) {
+        const castsVisibleShadow = a >= 0.99 && hasShadowFrustum && this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, this.shadowFrustumPlanes);
+        if (!castsVisibleShadow) {
+          this.lastCulledCount++;
+          return;
+        }
+      }
     }
 
     const isStaticBrick = (flags & STATIC_EXCL_FLAGS) === 0;
@@ -2483,11 +2411,7 @@ export class RenderBatches {
     maxInst: number,
     isOpaque: boolean,
     checkCam: boolean,
-    checkShadow: boolean,
-    hasNeon: boolean,
-    lightRefX: number,
-    lightRefY: number,
-    lightRefZ: number
+    checkShadow: boolean
   ): number {
     const camP = this.frustumPlanes;
     const shP = this.shadowFrustumPlanes;
@@ -2509,18 +2433,8 @@ export class RenderBatches {
         culled++;
         continue;
       }
-      const so = i * INSTANCE_FLOATS;
-      if (hasNeon && srcView[so + 20] === MAT_NEON) {
-        const sx = srcView[so + 21], sy = srcView[so + 22], sz = srcView[so + 23];
-        const maxH = (sx > sy ? (sx > sz ? sx : sz) : (sy > sz ? sy : sz)) * 0.5;
-        const radius = Math.min(36, Math.max(10, maxH * 3.5 + 10));
-        const intensity = Math.min(1.4, 0.72 + maxH * 0.08);
-        const r = srcView[so + 16], g = srcView[so + 17], b = srcView[so + 18];
-        this.appendVisibleNeon(cx, cy, cz, radius, r, g, b, intensity);
-        this.registerPointLight(cx, cy, cz, radius, r, g, b, intensity, lightRefX, lightRefY, lightRefZ);
-      }
       if (dstCount < maxInst) {
-        copyOneRecord(dst, dstCount, srcView, so);
+        copyOneRecord(dst, dstCount, srcView, i * INSTANCE_FLOATS);
         dstCount++;
       }
     }
@@ -2661,22 +2575,8 @@ export class RenderBatches {
           for (let k = 0; k < fl; k++) dst[k] = src[k];
         }
 
-        // Re-evaluate visible static neon lights against current lightRef
-        const nCount = this.staticVisibleNeonCount;
-        if (nCount > 0 && this.staticVisibleNeon) {
-          const nb = this.staticVisibleNeon;
-          for (let k = 0; k < nCount; k++) {
-            const o = k * 8;
-            this.registerPointLight(
-              nb[o], nb[o + 1], nb[o + 2], nb[o + 3],
-              nb[o + 4], nb[o + 5], nb[o + 6], nb[o + 7],
-              lightRefX, lightRefY, lightRefZ
-            );
-          }
-        }
       } else {
         // Cache miss: check chunk-level opaque residency on moving camera before re-packing static opaques
-        this.staticVisibleNeonCount = 0;
         let opaqueBuffersUpdated = true;
 
         if (!doCull) {
@@ -2692,12 +2592,7 @@ export class RenderBatches {
           if (tc[SB_CT] > 0) this.cylTranspCount = safeBulkCopy(this.cylTransp, this.cylTranspCount, MAX_CYL_TRANSP_INST, fv[SB_CT]!, tc[SB_CT]);
           if (tc[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = safeBulkCopy(this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_STATIC_PROP_INST, fv[SB_CWO]!, tc[SB_CWO]);
           if (tc[SB_CWT] > 0) this.cwTranspCount = safeBulkCopy(this.cwTransp, this.cwTranspCount, MAX_CW_TRANSP_INST, fv[SB_CWT]!, tc[SB_CWT]);
-          if (this.cacheNeonOpaqueCount > 0 && this.cacheNeonOpaqueBuf) {
-            this.appendVisibleNeonBlock(this.cacheNeonOpaqueBuf.subarray(0, this.cacheNeonOpaqueCount * 8), this.cacheNeonOpaqueCount, lightRefX, lightRefY, lightRefZ);
-          }
-          if (this.cacheNeonTranspCount > 0 && this.cacheNeonTranspBuf) {
-            this.appendVisibleNeonBlock(this.cacheNeonTranspBuf.subarray(0, this.cacheNeonTranspCount * 8), this.cacheNeonTranspCount, lightRefX, lightRefY, lightRefZ);
-          }
+
           this.staticBrickShadowStart = 0;
           this.staticBrickMainEnd = this.brickOpaqueCount;
           this.staticWedgeShadowStart = 0;
@@ -2745,27 +2640,15 @@ export class RenderBatches {
             this.sphereCount = this.spheresStaticCount;
             for (let p = 0; p < PROP_MESH_COUNT; p++) this.propCount[p] = this.propsStaticCount[p];
 
-            // Still cull static transparents & visible neon point lights accurately for the new camera
+            // Still cull static transparents accurately for the new camera
             for (let c = 0; c < numChunks; c++) {
               const ch = chunks[c];
               const cls = tmpCam[c];
               if (cls === 2) {
                 if (ch.transpCount > 0) this.emitChunkTranspSubBatchesFull(ch);
-                if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
-                  this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
-                }
-                if (ch.neonTranspCount > 0 && ch.neonTranspData) {
-                  this.appendVisibleNeonBlock(ch.neonTranspData, ch.neonTranspCount, lightRefX, lightRefY, lightRefZ);
-                }
               } else if (cls === 1) {
-                if (ch.transpCount > 0) this.cullChunkTranspSubBatches(ch, lightRefX, lightRefY, lightRefZ);
-                if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
-                  this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
-                }
+                if (ch.transpCount > 0) this.cullChunkTranspSubBatches(ch);
               } else if (hasShadowFrustum && tmpSh[c] > 0) {
-                if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
-                  this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
-                }
                 this.lastCulledCount += ch.transpCount;
               } else {
                 this.lastCulledCount += ch.totalCount;
@@ -2808,27 +2691,15 @@ export class RenderBatches {
                 if (camSt[c] === 0 && shSt[c] === 2) this.emitChunkOpaqueSubBatches(chunks[c]);
               }
             }
-            // Exact transparent culling & neon point lights
+            // Exact transparent culling
             for (let c = 0; c < numChunks; c++) {
               const ch = chunks[c];
               const cls = tmpCam[c];
               if (cls === 2) {
                 if (ch.transpCount > 0) this.emitChunkTranspSubBatchesFull(ch);
-                if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
-                  this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
-                }
-                if (ch.neonTranspCount > 0 && ch.neonTranspData) {
-                  this.appendVisibleNeonBlock(ch.neonTranspData, ch.neonTranspCount, lightRefX, lightRefY, lightRefZ);
-                }
               } else if (cls === 1) {
-                if (ch.transpCount > 0) this.cullChunkTranspSubBatches(ch, lightRefX, lightRefY, lightRefZ);
-                if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
-                  this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
-                }
+                if (ch.transpCount > 0) this.cullChunkTranspSubBatches(ch);
               } else if (hasShadowFrustum && tmpSh[c] > 0) {
-                if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
-                  this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
-                }
                 this.lastCulledCount += ch.transpCount;
               } else {
                 this.lastCulledCount += ch.totalCount;
@@ -2862,23 +2733,16 @@ export class RenderBatches {
                   shSt[c] = hasShadowFrustum && ch.opaqueCount > 0 ? 2 : 0;
                 }
                 if (ch.transpCount > 0) this.emitChunkTranspSubBatchesFull(ch);
-                if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
-                  this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
-                }
-                if (ch.neonTranspCount > 0 && ch.neonTranspData) {
-                  this.appendVisibleNeonBlock(ch.neonTranspData, ch.neonTranspCount, lightRefX, lightRefY, lightRefZ);
-                }
               } else if (cls === 1) {
                 const cnts = ch.counts;
                 const views = ch.views;
                 const bnds = ch.bounds;
-                const hasOpNeon = ch.neonOpaqueCount > 0;
-                if (cnts[SB_BO] > 0) this.brickOpaqueCount = this.cullSubBatch(views[SB_BO]!, bnds[SB_BO]!, cnts[SB_BO], this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
-                if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = this.cullSubBatch(views[SB_WO]!, bnds[SB_WO]!, cnts[SB_WO], this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
-                if (cnts[SB_SO] > 0) this.sphereCount = this.cullSubBatch(views[SB_SO]!, bnds[SB_SO]!, cnts[SB_SO], this.spheres, this.sphereCount, MAX_STATIC_SPHERE_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
-                if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = this.cullSubBatch(views[SB_CO]!, bnds[SB_CO]!, cnts[SB_CO], this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_STATIC_PROP_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
-                if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = this.cullSubBatch(views[SB_CWO]!, bnds[SB_CWO]!, cnts[SB_CWO], this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_STATIC_PROP_INST, true, true, hasShadowFrustum, hasOpNeon, lightRefX, lightRefY, lightRefZ);
-                if (ch.transpCount > 0) this.cullChunkTranspSubBatches(ch, lightRefX, lightRefY, lightRefZ);
+                if (cnts[SB_BO] > 0) this.brickOpaqueCount = this.cullSubBatch(views[SB_BO]!, bnds[SB_BO]!, cnts[SB_BO], this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, true, true, hasShadowFrustum);
+                if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = this.cullSubBatch(views[SB_WO]!, bnds[SB_WO]!, cnts[SB_WO], this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, true, true, hasShadowFrustum);
+                if (cnts[SB_SO] > 0) this.sphereCount = this.cullSubBatch(views[SB_SO]!, bnds[SB_SO]!, cnts[SB_SO], this.spheres, this.sphereCount, MAX_STATIC_SPHERE_INST, true, true, hasShadowFrustum);
+                if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = this.cullSubBatch(views[SB_CO]!, bnds[SB_CO]!, cnts[SB_CO], this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_STATIC_PROP_INST, true, true, hasShadowFrustum);
+                if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = this.cullSubBatch(views[SB_CWO]!, bnds[SB_CWO]!, cnts[SB_CWO], this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_STATIC_PROP_INST, true, true, hasShadowFrustum);
+                if (ch.transpCount > 0) this.cullChunkTranspSubBatches(ch);
                 camSt[c] = 1;
                 shSt[c] = hasShadowFrustum && tmpSh[c] > 0 ? 1 : 0;
               }
@@ -2898,21 +2762,17 @@ export class RenderBatches {
                   this.lastCulledCount += ch.totalCount;
                 } else if (sCls === 2) {
                   this.emitChunkOpaqueSubBatches(ch);
-                  if (ch.neonOpaqueCount > 0 && ch.neonOpaqueData) {
-                    this.appendVisibleNeonBlock(ch.neonOpaqueData, ch.neonOpaqueCount, lightRefX, lightRefY, lightRefZ);
-                  }
                   shSt[c] = 2;
                   this.lastCulledCount += ch.transpCount;
                 } else {
                   const cnts = ch.counts;
                   const views = ch.views;
                   const bnds = ch.bounds;
-                  const hasOpNeon = ch.neonOpaqueCount > 0;
-                  if (cnts[SB_BO] > 0) this.brickOpaqueCount = this.cullSubBatch(views[SB_BO]!, bnds[SB_BO]!, cnts[SB_BO], this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, true, false, true, hasOpNeon, lightRefX, lightRefY, lightRefZ);
-                  if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = this.cullSubBatch(views[SB_WO]!, bnds[SB_WO]!, cnts[SB_WO], this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, true, false, true, hasOpNeon, lightRefX, lightRefY, lightRefZ);
-                  if (cnts[SB_SO] > 0) this.sphereCount = this.cullSubBatch(views[SB_SO]!, bnds[SB_SO]!, cnts[SB_SO], this.spheres, this.sphereCount, MAX_STATIC_SPHERE_INST, true, false, true, hasOpNeon, lightRefX, lightRefY, lightRefZ);
-                  if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = this.cullSubBatch(views[SB_CO]!, bnds[SB_CO]!, cnts[SB_CO], this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_STATIC_PROP_INST, true, false, true, hasOpNeon, lightRefX, lightRefY, lightRefZ);
-                  if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = this.cullSubBatch(views[SB_CWO]!, bnds[SB_CWO]!, cnts[SB_CWO], this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_STATIC_PROP_INST, true, false, true, hasOpNeon, lightRefX, lightRefY, lightRefZ);
+                  if (cnts[SB_BO] > 0) this.brickOpaqueCount = this.cullSubBatch(views[SB_BO]!, bnds[SB_BO]!, cnts[SB_BO], this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, true, false, true);
+                  if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = this.cullSubBatch(views[SB_WO]!, bnds[SB_WO]!, cnts[SB_WO], this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, true, false, true);
+                  if (cnts[SB_SO] > 0) this.sphereCount = this.cullSubBatch(views[SB_SO]!, bnds[SB_SO]!, cnts[SB_SO], this.spheres, this.sphereCount, MAX_STATIC_SPHERE_INST, true, false, true);
+                  if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = this.cullSubBatch(views[SB_CO]!, bnds[SB_CO]!, cnts[SB_CO], this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_STATIC_PROP_INST, true, false, true);
+                  if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = this.cullSubBatch(views[SB_CWO]!, bnds[SB_CWO]!, cnts[SB_CWO], this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_STATIC_PROP_INST, true, false, true);
                   shSt[c] = 1;
                   this.lastCulledCount += ch.transpCount;
                 }
@@ -2962,6 +2822,21 @@ export class RenderBatches {
           this.staticBrickOpaqueVersion = (this.staticBrickOpaqueVersion + 1) | 0;
           this.staticWedgeOpaqueVersion = (this.staticWedgeOpaqueVersion + 1) | 0;
           this.spheresStaticVersion = (this.spheresStaticVersion + 1) | 0;
+        }
+      }
+
+      // Register all nearby static MAT_NEON point lights independent of camera/shadow frustum
+      // so rotating the camera never pops room or water lighting on/off (zero per-frame allocations).
+      const staticNeonCount = this.cacheNeonCount;
+      if (staticNeonCount > 0 && this.cacheNeonBuf) {
+        const nb = this.cacheNeonBuf;
+        for (let k = 0; k < staticNeonCount; k++) {
+          const o = k * 8;
+          this.registerPointLight(
+            nb[o], nb[o + 1], nb[o + 2], nb[o + 3],
+            nb[o + 4], nb[o + 5], nb[o + 6], nb[o + 7],
+            lightRefX, lightRefY, lightRefZ
+          );
         }
       }
 
