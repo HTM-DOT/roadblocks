@@ -293,3 +293,51 @@ test('Block 2 #14: PlaytestDataStore.loadFromStorage() clears players, globals, 
     }
   }
 });
+
+test('Block 2 #4: arithmetic operators sanitize +-Infinity/NaN to 0 and never persist or display "Infinity"', () => {
+  const chats: string[] = [];
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: () => {},
+    onSystemChat: (m) => { chats.push(m); },
+    onHudStat: () => {},
+    onAwardTix: () => {},
+  });
+  const world = new WorldState();
+  rt.loadScripts([{
+    id: 's-inf',
+    name: 'inf-guard',
+    enabled: true,
+    runContext: 'server',
+    stacks: [[
+      makeBlock('ev_player_spawn'),
+      // Overflow cases -> all must sanitize to 0
+      makeBlock('var_set', { name: 'addInf' }, { val: makeBlock('op_math', { fn: '+', a: 1e308, b: 1e308 }) }),
+      makeBlock('var_set', { name: 'subNegInf' }, { val: makeBlock('op_math', { fn: '-', a: -1e308, b: 1e308 }) }),
+      makeBlock('var_set', { name: 'mulInf' }, { val: makeBlock('op_math', { fn: '*', a: 1e308, b: 10 }) }),
+      makeBlock('var_set', { name: 'divInf' }, { val: makeBlock('op_math', { fn: '/', a: 1e308, b: 1e-308 }) }),
+      makeBlock('var_set', { name: 'powInf' }, { val: makeBlock('op_trig', { fn: 'pow2', a: 1e200 }) }),
+      makeBlock('var_set', { name: 'lerpInf' }, { val: makeBlock('op_lerp', { a: 0, b: 1e308, t: 10 }) }),
+      makeBlock('var_set', { name: 'chgInf', val: 1e308 }),
+      makeBlock('var_change', { name: 'chgInf', by: 1e308 }),
+      makeBlock('pvar_set', { name: 'pInf' }, { val: makeBlock('op_math', { fn: '*', a: 1e308, b: 10 }) }),
+      makeBlock('ui_chat', {}, { text: makeBlock('op_join', { a: 'v=' }, { b: makeBlock('pvar_get', { name: 'pInf' }) }) }),
+      // Finite baseline cases -> must remain exact
+      makeBlock('var_set', { name: 'okAdd' }, { val: makeBlock('op_math', { fn: '+', a: 2, b: 3 }) }),
+      makeBlock('var_set', { name: 'okPow' }, { val: makeBlock('op_trig', { fn: 'pow2', a: 4 }) }),
+      makeBlock('var_set', { name: 'okLerp' }, { val: makeBlock('op_lerp', { a: 0, b: 10, t: 0.5 }) }),
+    ]],
+  }], 'server');
+
+  rt.triggerPlayerSpawn(0);
+  rt.tick(world, 1 / 30);
+
+  for (const k of ['addInf', 'subNegInf', 'mulInf', 'divInf', 'powInf', 'lerpInf', 'chgInf']) {
+    const v = rt.getGlobalVar(k);
+    assert.equal(v, 0, `${k} must sanitize overflow to 0, got ${String(v)}`);
+    assert.equal(Number.isFinite(v), true, `${k} must be finite`);
+  }
+  assert.deepEqual(chats, ['v=0'], 'pvar_set must sanitize overflow and never display "Infinity"');
+  assert.equal(rt.getGlobalVar('okAdd'), 5);
+  assert.equal(rt.getGlobalVar('okPow'), 16);
+  assert.equal(rt.getGlobalVar('okLerp'), 5);
+});

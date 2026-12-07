@@ -656,3 +656,33 @@ test('GameGuiLayer icon-only button falls back to aria-label=def.name and update
     layer.destroy();
   });
 });
+
+test('Block 3 Audit (#8): GameGuiLayer icon-only grid cells get fallback aria-label and update cleanly', () => {
+  withMockDom((host) => {
+    const layer = new GameGuiLayer(
+      host as unknown as HTMLElement,
+      [base({ id: 'inv', name: 'InventoryGrid', kind: 'grid', gridCols: 2 })],
+      () => {},
+    );
+
+    layer.applyOp({ t: 'gridAdd', n: 'InventoryGrid', id: 'sword_slot', icon: 'sword', text: '' });
+    layer.applyOp({ t: 'gridAdd', n: 'InventoryGrid', id: '   ', icon: 'star', text: '   ' });
+    layer.applyOp({ t: 'gridAdd', n: 'InventoryGrid', id: 'potion_slot', icon: 'heart', text: 'Health Potion' });
+
+    const gridEl = host.children[0];
+    const inner = gridEl.children[0];
+    const [swordCell, iconOnlyCell, potionCell] = inner.children;
+
+    assert.equal(swordCell.getAttribute('aria-label'), 'sword_slot', 'icon-only grid cell without text falls back to item id');
+    assert.equal(iconOnlyCell.getAttribute('aria-label'), 'star', 'grid cell with blank id and text falls back to icon name');
+    assert.equal(potionCell.getAttribute('aria-label'), null, 'grid cell with visible text omits redundant aria-label');
+
+    // Updating existing cell text dynamically clears/restores aria-label
+    layer.applyOp({ t: 'gridAdd', n: 'InventoryGrid', id: 'sword_slot', icon: 'sword', text: 'Iron Sword' });
+    assert.equal(swordCell.getAttribute('aria-label'), null, 'adding visible text removes fallback aria-label');
+    layer.applyOp({ t: 'gridAdd', n: 'InventoryGrid', id: 'potion_slot', icon: 'heart', text: '' });
+    assert.equal(potionCell.getAttribute('aria-label'), 'potion_slot', 'clearing grid cell text restores fallback aria-label');
+
+    layer.destroy();
+  });
+});

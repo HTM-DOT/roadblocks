@@ -12,6 +12,7 @@ import type {
   UserRecord,
 } from './types';
 import {
+  isUserBanned,
   MAX_GAMEPASSES_PER_PLACE,
   MIN_GAMEPASS_PRICE_BUX,
   MAX_GAMEPASS_PRICE_BUX,
@@ -27,6 +28,7 @@ import {
 import {
   computeSellerPayout,
   validateResalePrice,
+  MIN_TRADE_BUX,
   MAX_TRADE_ITEMS_PER_SIDE,
   TRADE_EXPIRY_MS,
   RAP_WINDOW,
@@ -628,8 +630,17 @@ export function createTradeOffer(
   if (!Number.isInteger(offerBux) || offerBux < 0 || !Number.isInteger(requestBux) || requestBux < 0) {
     return { ok: false, status: 400, error: 'Roadbux amounts must be non-negative whole numbers.' };
   }
+  if ((offerBux > 0 && offerBux < MIN_TRADE_BUX) || (requestBux > 0 && requestBux < MIN_TRADE_BUX)) {
+    return { ok: false, status: 400, error: `Roadbux sweetener must be 0 or at least ${MIN_TRADE_BUX} R$.` };
+  }
   if (offerBux > 0 && requestBux > 0) {
     return { ok: false, status: 400, error: 'Include Roadbux on at most one side of a trade.' };
+  }
+  if (isUserBanned(fromUser) || isUserBanned(toUser)) {
+    return { ok: false, status: 403, error: 'Cannot create a trade with a banned account.' };
+  }
+  if (isBlockedBetweenUsers(fromUser, toUser)) {
+    return { ok: false, status: 403, error: 'Cannot send a trade offer to this player.' };
   }
   if (offerBux > fromUser.roadbux) return { ok: false, status: 400, error: 'Not enough Roadbux to offer.' };
 
@@ -660,6 +671,28 @@ export function createTradeOffer(
   trades[trade.id] = trade;
   pruneTerminalTrades(state);
   return { ok: true, trade };
+}
+
+function isBlockedBetweenUsers(userA: UserRecord | undefined, userB: UserRecord | undefined): boolean {
+  if (!userA || !userB) return false;
+  return Boolean(
+    (Array.isArray(userA.blockedUsers) && userA.blockedUsers.includes(userB.id)) ||
+    (Array.isArray(userB.blockedUsers) && userB.blockedUsers.includes(userA.id))
+  );
+}
+
+export function cancelPendingTradesForUser(state: DbStateSnapshot, userId: string, nowMs = Date.now()): number {
+  const { trades } = ensureMaps(state);
+  let cancelled = 0;
+  for (const t of Object.values(trades)) {
+    if (t.status === 'pending' && (t.fromUserId === userId || t.toUserId === userId)) {
+      t.status = 'cancelled';
+      t.updatedAt = nowMs;
+      cancelled++;
+    }
+  }
+  if (cancelled > 0) pruneTerminalTrades(state);
+  return cancelled;
 }
 
 export function respondToTrade(
@@ -707,6 +740,18 @@ export function respondToTrade(
     trade.updatedAt = nowMs;
     pruneTerminalTrades(state);
     return { ok: false, status: 400, error: 'Trade participant no longer exists.' };
+  }
+  if (isUserBanned(fromUser, nowMs) || isUserBanned(toUser, nowMs)) {
+    trade.status = 'cancelled';
+    trade.updatedAt = nowMs;
+    pruneTerminalTrades(state);
+    return { ok: false, status: 403, error: 'Cannot complete trade with a banned account.' };
+  }
+  if (isBlockedBetweenUsers(fromUser, toUser)) {
+    return { ok: false, status: 403, error: 'Cannot complete trade between blocked users.' };
+  }
+  if ((trade.offerBux > 0 && trade.offerBux < MIN_TRADE_BUX) || (trade.requestBux > 0 && trade.requestBux < MIN_TRADE_BUX)) {
+    return { ok: false, status: 400, error: `Roadbux sweetener must be 0 or at least ${MIN_TRADE_BUX} R$.` };
   }
 
   // Atomic pre-validation before any mutation

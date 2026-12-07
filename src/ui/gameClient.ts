@@ -1348,7 +1348,7 @@ export class InPageGameClient implements HudBridge {
             <button id="m-fav" type="button" class="${isFav ? 'rbx-btn-blue' : 'rbx-btn-grey'} font-bold py-1.5 rounded cursor-pointer text-xs inline-flex items-center justify-center gap-1.5">${uiIcon('star', 'w-3.5 h-3.5')}<span>${isFav ? 'Favorited' : 'Favorite'}</span></button>
           </div>
           <div class="rbx-subpanel px-3 py-2 text-[11px]">
-            <div class="font-bold text-rb-text mb-1 uppercase tracking-wide text-[10px]">Controls</div>
+            <div class="font-bold text-rb-text mb-1 text-[10px]">Controls</div>
             <div class="grid grid-cols-2 gap-x-3 gap-y-1 text-rb-text-2">
               <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">WASD</kbd> Move</div>
               <div><kbd class="px-1 py-0.5 rounded bg-[#e2e8f0] text-[#16202c] font-mono font-bold text-[10px]">Space</kbd> Jump</div>

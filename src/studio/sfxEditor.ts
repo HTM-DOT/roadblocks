@@ -336,16 +336,16 @@ export class CustomSfxEditor {
 
           <div class="space-y-1 overflow-y-auto max-h-[260px]">
             ${this.assets.map((a) => `
-              <div data-sfx-select="${esc(a.id)}" role="button" tabindex="0" aria-pressed="${a.id === asset.id}" class="flex items-center gap-1.5 px-2 py-1.5 rounded border cursor-pointer ${
+              <div class="flex items-center gap-1.5 px-2 py-1.5 rounded border ${
                 a.id === asset.id
                   ? 'bg-[#dbeafe] border-rb-blue text-[#0f3b70]'
                   : 'bg-white border-[#c8d0db] text-[#243040] hover:bg-[#f8fafc]'
               }">
                 <button data-sfx-quickplay="${esc(a.id)}" type="button" class="px-1.5 py-0.5 rounded bg-rb-blue text-white font-bold text-rb-sm" title="Audition" aria-label="Audition ${esc(a.name)}">${uiIcon('play', 'w-3 h-3')}</button>
-                <div class="min-w-0 flex-1">
+                <button data-sfx-select="${esc(a.id)}" type="button" aria-pressed="${a.id === asset.id}" class="min-w-0 flex-1 text-left cursor-pointer bg-transparent border-0 p-0 focus-visible:outline-2 focus-visible:outline-rb-blue rounded">
                   <div data-sfx-item-name="${esc(a.id)}" class="font-bold truncate">${esc(a.name)}</div>
                   <div class="text-rb-sm text-rb-text-3">${a.kind === 'midi' ? `MIDI · ${a.midiNotes?.length || 0} notes` : `WAVE · ${(a.patch?.duration ?? a.duration).toFixed(2)}s`}</div>
-                </div>
+                </button>
                 ${this.assets.length > 1 ? `<button data-sfx-del="${esc(a.id)}" type="button" class="text-[#b91c1c] font-bold px-1 hover:bg-[#fee2e2] rounded" title="Delete" aria-label="Delete">${uiIcon('close', 'w-3.5 h-3.5')}</button>` : ''}
               </div>
             `).join('')}
@@ -860,21 +860,11 @@ export class CustomSfxEditor {
     });
 
     // Library select / quick-play / delete
-    this.host.querySelectorAll<HTMLElement>('[data-sfx-select]').forEach((el) => {
-      const selectAsset = () => {
+    this.host.querySelectorAll<HTMLButtonElement>('[data-sfx-select]').forEach((btn) => {
+      btn.addEventListener('click', () => {
         this.clearPlay5Timers();
-        this.selectedId = el.dataset.sfxSelect!;
+        this.selectedId = btn.dataset.sfxSelect!;
         this.render();
-      };
-      el.addEventListener('click', (e) => {
-        if ((e.target as HTMLElement).closest('button')) return;
-        selectAsset();
-      });
-      el.addEventListener('keydown', (e) => {
-        if ((e.key === 'Enter' || e.key === ' ') && !(e.target as HTMLElement).closest('button')) {
-          e.preventDefault();
-          selectAsset();
-        }
       });
     });
     this.host.querySelectorAll<HTMLButtonElement>('[data-sfx-quickplay]').forEach((btn) => {

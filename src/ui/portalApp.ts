@@ -3351,7 +3351,7 @@ export class BloxPortalApp {
                   </div>
                   <div class="flex justify-end gap-2">
                     <button id="ro-cancel" type="button" class="rbx-btn-grey px-3 py-1.5 rounded">Cancel</button>
-                    <button type="submit" class="rbx-btn-blue px-4 py-1.5 rounded font-bold">Save</button>
+                    <button id="ro-submit" type="submit" class="rbx-btn-blue px-4 py-1.5 rounded font-bold">Save</button>
                   </div>
                 </form>
               </div>
@@ -3362,11 +3362,19 @@ export class BloxPortalApp {
           this.modalHostEl.querySelector('#ro-close')?.addEventListener('click', close);
           this.modalHostEl.querySelector('#ro-cancel')?.addEventListener('click', close);
           const nameIn = this.modalHostEl.querySelector('#ro-name') as HTMLInputElement | null;
+          const submitBtn = this.modalHostEl.querySelector('#ro-submit') as HTMLButtonElement | null;
           nameIn?.select();
+          let busy = false;
           this.modalHostEl.querySelector('#ro-form')?.addEventListener('submit', async (ev) => {
             ev.preventDefault();
+            if (busy) return;
             const nextName = (nameIn?.value || '').trim().slice(0, 28);
             if (!nextName || nextName === found.name) { close(); return; }
+            busy = true;
+            if (submitBtn) {
+              submitBtn.disabled = true;
+              submitBtn.setAttribute('aria-busy', 'true');
+            }
             const prevAv = platformApi.getActiveAvatar();
             const prevCustomId = platformApi.isOfflineMode() ? store.get().customTShirtId : (platformApi.currentUser?.customTShirtId ?? null);
             const needSwap = JSON.stringify(prevAv) !== JSON.stringify(found.avatar) || prevCustomId !== (found.customTShirtId ?? null);
@@ -3406,6 +3414,11 @@ export class BloxPortalApp {
             } finally {
               if (swappedAvatar) {
                 await platformApi.updateProfile({ avatar: prevAv, customTShirtId: prevCustomId }).catch(() => {});
+              }
+              busy = false;
+              if (submitBtn && submitBtn.isConnected) {
+                submitBtn.disabled = false;
+                submitBtn.removeAttribute('aria-busy');
               }
               close();
               wireOutfits();
@@ -3671,7 +3684,9 @@ export class BloxPortalApp {
       this.renderGlobalServersPage();
     });
     this.mainEl.querySelector('#gs-refresh')?.addEventListener('click', async () => {
+      const reqSeq = this.renderSeq;
       await platformApi.hydrateOnlineState().catch(() => {});
+      if (this.page !== 'servers' || this.renderSeq !== reqSeq) return;
       this.renderGlobalServersPage();
       this.showToast('Server list refreshed.', 'info');
     });
@@ -3681,6 +3696,7 @@ export class BloxPortalApp {
     });
     this.mainEl.querySelector('#gs-room-code-form')?.addEventListener('submit', async (e) => {
       e.preventDefault();
+      const reqSeq = this.renderSeq;
       const raw = ((this.mainEl.querySelector('#gs-room-code-in') as HTMLInputElement | null)?.value || '').trim();
       if (!raw) return;
       const needle = raw.toLowerCase();
@@ -3692,7 +3708,15 @@ export class BloxPortalApp {
           this.showToast('That server is currently full.', 'error');
           return;
         }
-        const comm = PLACE_BY_ID[match.placeId as PlaceId] ? null : await platformApi.fetchPlaceFull(match.placeId);
+        let comm = null;
+        try {
+          comm = PLACE_BY_ID[match.placeId as PlaceId] ? null : await platformApi.fetchPlaceFull(match.placeId);
+        } catch (err) {
+          if (this.page !== 'servers' || this.renderSeq !== reqSeq) return;
+          this.showToast((err as Error).message || 'Failed to load place details.', 'error');
+          return;
+        }
+        if (this.page !== 'servers' || this.renderSeq !== reqSeq) return;
         if (match.transport === 'online') {
           this.launchGame({ placeId: match.placeId, mode: 'ws-join', wsServerId: match.serverId, customPlace: comm || undefined });
         } else if (match.rawLocal) {
@@ -3702,7 +3726,15 @@ export class BloxPortalApp {
       }
       if (platformApi.isOnlineMode()) {
         const placeId = this.serversPlaceFilter !== 'all' ? this.serversPlaceFilter : 'crossroads';
-        const comm = PLACE_BY_ID[placeId as PlaceId] ? null : await platformApi.fetchPlaceFull(placeId);
+        let comm = null;
+        try {
+          comm = PLACE_BY_ID[placeId as PlaceId] ? null : await platformApi.fetchPlaceFull(placeId);
+        } catch (err) {
+          if (this.page !== 'servers' || this.renderSeq !== reqSeq) return;
+          this.showToast((err as Error).message || 'Failed to load place details.', 'error');
+          return;
+        }
+        if (this.page !== 'servers' || this.renderSeq !== reqSeq) return;
         this.launchGame({ placeId, mode: 'ws-join', wsServerId: raw, customPlace: comm || undefined });
         return;
       }

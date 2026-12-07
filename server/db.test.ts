@@ -43,6 +43,7 @@ class FakePgPool {
     this.queries.push({ sql, params });
     const q = sql.replace(/\s+/g, ' ').trim();
     if (q === 'BEGIN' || q === 'COMMIT' || q === 'ROLLBACK') return { rows: [] };
+    if (q.startsWith('SELECT pg_advisory_xact_lock')) return { rows: [] };
     if (q.startsWith('CREATE TABLE')) return { rows: [] };
     if (q.startsWith("SELECT payload FROM roadblocks_state WHERE id = 'main'")) {
       return { rows: this.stateRow ? [{ payload: this.stateRow }] : [] };
@@ -1341,10 +1342,10 @@ test('Block 1 #6: NeonWsAdapter enforces 64 KB maxPayload and extractClientIpFro
   assert.equal(closedReason, 'Message too big');
   adapter.close();
 
-  // IP extraction
+  // IP extraction: cf-connecting-ip takes precedence, and X-Forwarded-For uses rightmost (proxy-appended) IP
   const req1 = new Request('https://example.com/ws', { headers: { 'x-forwarded-for': '203.0.113.5, 10.0.0.1' } });
-  assert.equal(extractClientIpFromRequest(req1), '203.0.113.5');
-  const req2 = new Request('https://example.com/ws', { headers: { 'cf-connecting-ip': '198.51.100.7' } });
+  assert.equal(extractClientIpFromRequest(req1), '10.0.0.1');
+  const req2 = new Request('https://example.com/ws', { headers: { 'cf-connecting-ip': '198.51.100.7', 'x-forwarded-for': '203.0.113.5, 10.0.0.1' } });
   assert.equal(extractClientIpFromRequest(req2), '198.51.100.7');
 });
 
@@ -1400,4 +1401,141 @@ test('Block 1 #20: scripts/host-pc.mjs includes data/roadblocks-datastore.json i
   const src = fs.readFileSync(path.resolve(process.cwd(), 'scripts', 'host-pc.mjs'), 'utf8');
   assert.ok(src.includes("roadblocks-datastore.json"), 'host-pc.mjs must reference roadblocks-datastore.json');
   assert.ok(src.includes("backupFileWithRetention(DATASTORE_FILE"), 'backupDatabase must back up DATASTORE_FILE');
+});
+
+test('Block 1 Audit #1/#2: reloadFromBackend serializes with mutationLock and Postgres advisory lock prevents cross-isolate double-spend', async () => {
+  // #1: Concurrent reloadFromBackend() called outside mutationLock must wait for in-flight withEconomyLock and never wipe mutations
+  const pool1 = new FakePgPool();
+  const repo = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', pool1));
+  const u = repo.createUser('LockSerialUser', 'password123');
+  u.roadbux = 100;
+  await repo.flushNow();
+
+  let releaseInFlight!: () => void;
+  const inFlightStarted = new Promise<void>((r) => {
+    void repo.withEconomyLock(async () => {
+      r();
+      await new Promise<void>((res) => { releaseInFlight = res; });
+      const cur = repo.findUserById(u.id)!;
+      cur.roadbux = 250;
+      repo.markPlaceDirty('nonexistent-marker');
+    });
+  });
+  await inFlightStarted;
+
+  let reloadFinished = false;
+  const reloadPromise = repo.reloadFromBackend().then(() => { reloadFinished = true; });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(reloadFinished, false, 'reloadFromBackend must wait for in-flight mutationLock');
+  releaseInFlight();
+  await reloadPromise;
+  assert.equal(repo.findUserById(u.id)?.roadbux, 250, 'reloadFromBackend must not overwrite in-flight mutation');
+
+  // #2: Cross-isolate advisory lock prevents lost updates and double-spend across two repositories sharing one Postgres pool
+  let lockQueue = Promise.resolve();
+  const sharedPool = new FakePgPool();
+  const connectablePool = {
+    query: (sql: string, params?: unknown[]) => sharedPool.query(sql, params),
+    connect: async () => {
+      let releaseAdvisory: (() => void) | null = null;
+      return {
+        query: async (sql: string, params?: unknown[]) => {
+          const q = sql.replace(/\s+/g, ' ').trim();
+          if (q.startsWith('SELECT pg_advisory_xact_lock')) {
+            let unlock!: () => void;
+            const prev = lockQueue;
+            lockQueue = new Promise<void>((r) => { unlock = r; });
+            await prev;
+            releaseAdvisory = unlock;
+            return { rows: [] };
+          }
+          if (q === 'COMMIT' || q === 'ROLLBACK') {
+            const res = await sharedPool.query(sql, params);
+            if (releaseAdvisory) { const fn = releaseAdvisory; releaseAdvisory = null; fn(); }
+            return res;
+          }
+          return sharedPool.query(sql, params);
+        },
+        release: () => {
+          if (releaseAdvisory) { const fn = releaseAdvisory; releaseAdvisory = null; fn(); }
+        },
+      };
+    },
+  };
+
+  const isoA = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', connectablePool));
+  const buyer = isoA.createUser('CrossIsoBuyer', 'password123');
+  buyer.roadbux = 100;
+  await isoA.flushNow();
+
+  const isoB = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', connectablePool));
+
+  const tryDebit80 = (r: RoadblocksRepository) =>
+    r.withEconomyLock(async () => {
+      const rec = r.findUserById(buyer.id)!;
+      await new Promise((res) => setTimeout(res, 15));
+      if (rec.roadbux < 80) return false;
+      rec.roadbux -= 80;
+      return true;
+    });
+
+  const [resA, resB] = await Promise.all([tryDebit80(isoA), tryDebit80(isoB)]);
+  assert.equal(Number(resA) + Number(resB), 1, 'exactly one isolate may spend 80 from a 100 R$ balance (no double-spend)');
+  await isoA.reloadFromBackend();
+  assert.equal(isoA.findUserById(buyer.id)?.roadbux, 20, 'final persisted balance must be 20 R$');
+});
+
+test('Block 1 Audit #4/#8: NeonWsAdapter handles pre-open error without throwing and WsRoomHub uses rightmost XFF / cf-connecting-ip for MAX_WS_PER_IP', async () => {
+  const { NeonWsAdapter } = await import('./neon-function');
+  const { WsRoomHub } = await import('./rooms');
+  const { EventEmitter } = await import('node:events');
+
+  // #8: Pre-open error on NeonWsAdapter must NOT throw unhandled EventEmitter error
+  const listeners = new Map<string, Array<(ev: unknown) => void>>();
+  const fakeSock = {
+    readyState: 0,
+    addEventListener(type: string, fn: (ev: unknown) => void) {
+      const arr = listeners.get(type) ?? [];
+      arr.push(fn);
+      listeners.set(type, arr);
+    },
+    send() {},
+    close() {},
+  };
+  const adapter = new NeonWsAdapter(fakeSock as unknown as globalThis.WebSocket);
+  assert.doesNotThrow(() => {
+    for (const fn of listeners.get('error') ?? []) fn(new Error('pre-open socket reset'));
+  });
+  adapter.close();
+
+  // #4: Spoofed leftmost X-Forwarded-For IP cannot bypass MAX_WS_PER_IP when TRUST_PROXY=1
+  const prevTrust = process.env.TRUST_PROXY;
+  process.env.TRUST_PROXY = '1';
+  const repo = await RoadblocksRepository.initWithBackend(new LocalFileBackend(path.join(os.tmpdir(), `rb-ip-xff-${Date.now()}.json`)));
+  const hub = new WsRoomHub(null, repo);
+  const sockets: Array<InstanceType<typeof EventEmitter> & { readyState: number; closedCode?: number; send: () => void; close: (c?: number) => void; terminate: () => void }> = [];
+  try {
+    for (let i = 0; i < 26; i++) {
+      const ee = new EventEmitter();
+      const ws = Object.assign(ee, {
+        readyState: 1,
+        closedCode: undefined as number | undefined,
+        send() {},
+        close(code?: number) { this.closedCode = code; this.readyState = 3; ee.emit('close'); },
+        terminate() { this.close(1006); },
+      });
+      sockets.push(ws);
+      const req = {
+        headers: { 'x-forwarded-for': `198.51.100.${i + 1}, 203.0.113.99` },
+        socket: { remoteAddress: '127.0.0.1' },
+      } as unknown as import('node:http').IncomingMessage;
+      hub.handleConnection(ws as unknown as import('ws').WebSocket, req);
+    }
+    const rejected = sockets.filter((s) => s.closedCode === 1008);
+    assert.ok(rejected.length >= 2, `spoofed leftmost XFF must still hit MAX_WS_PER_IP on rightmost IP (rejected=${rejected.length})`);
+  } finally {
+    hub.dispose();
+    if (prevTrust === undefined) delete process.env.TRUST_PROXY;
+    else process.env.TRUST_PROXY = prevTrust;
+  }
 });

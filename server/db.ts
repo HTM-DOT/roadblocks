@@ -189,12 +189,23 @@ export function pgSslOption(url: string): boolean | { rejectUnauthorized: boolea
   return { rejectUnauthorized: process.env.PGSSL_INSECURE !== '1' };
 }
 
+export interface PgStateLockHandle {
+  commit: () => Promise<void>;
+  rollback: () => Promise<void>;
+}
+
 export class PostgresBackend implements PersistenceBackend {
   public readonly kind = 'postgres' as const;
+  private static readonly STATE_LOCK_KEY = 726266757365;
   private url: string;
   private pool: PgQueryable | null = null;
   private tablesReady = false;
   private pendingLegacyMigrationIds = new Set<string>();
+  private activeTx: {
+    q: Pick<PgQueryable, 'query'>;
+    client: { query: PgQueryable['query']; release: () => void } | null;
+    ended: boolean;
+  } | null = null;
 
   constructor(url: string, injectedPool?: PgQueryable) {
     this.url = url;
@@ -236,10 +247,48 @@ export class PostgresBackend implements PersistenceBackend {
     return this.ensurePool();
   }
 
-  public async load(): Promise<DbStateSnapshot | null> {
+  public async beginStateLock(): Promise<PgStateLockHandle> {
     const p = await this.ensurePool();
-    const res = await p.query(`SELECT payload FROM roadblocks_state WHERE id = 'main'`);
-    const placesRes = await p.query(`SELECT id, payload FROM roadblocks_places`);
+    if (this.activeTx && !this.activeTx.ended) {
+      return {
+        commit: async () => {},
+        rollback: async () => {},
+      };
+    }
+    const client = typeof p.connect === 'function' ? await p.connect() : null;
+    const q = client || p;
+    try {
+      await q.query('BEGIN');
+      await q.query('SELECT pg_advisory_xact_lock($1)', [PostgresBackend.STATE_LOCK_KEY]);
+    } catch (err) {
+      try { await q.query('ROLLBACK'); } catch { /* ignore */ }
+      client?.release();
+      throw err;
+    }
+    const tx = { q, client, ended: false };
+    this.activeTx = tx;
+    const finish = async (cmd: 'COMMIT' | 'ROLLBACK') => {
+      if (tx.ended) return;
+      tx.ended = true;
+      if (this.activeTx === tx) this.activeTx = null;
+      try {
+        await tx.q.query(cmd);
+      } finally {
+        tx.client?.release();
+      }
+    };
+    return {
+      commit: () => finish('COMMIT'),
+      rollback: async () => {
+        try { await finish('ROLLBACK'); } catch { /* ignore rollback error */ }
+      },
+    };
+  }
+
+  public async load(): Promise<DbStateSnapshot | null> {
+    const q = this.activeTx && !this.activeTx.ended ? this.activeTx.q : await this.ensurePool();
+    const res = await q.query(`SELECT payload FROM roadblocks_state WHERE id = 'main'`);
+    const placesRes = await q.query(`SELECT id, payload FROM roadblocks_places`);
     if (!res.rows.length && !placesRes.rows.length) return null;
 
     const base = (res.rows[0]?.payload || {}) as DbStateSnapshot;
@@ -268,10 +317,7 @@ export class PostgresBackend implements PersistenceBackend {
       for (const id of deleted) toUpsert.delete(id);
     }
 
-    const client = typeof p.connect === 'function' ? await p.connect() : null;
-    const q = client || p;
-    try {
-      await q.query('BEGIN');
+    const writeAll = async (q: Pick<PgQueryable, 'query'>) => {
       for (const id of toUpsert) {
         const rec = state.places[id];
         if (!rec) continue;
@@ -293,8 +339,21 @@ export class PostgresBackend implements PersistenceBackend {
          ON CONFLICT (id) DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
         [JSON.stringify(stateWithoutPlaces)]
       );
-      await q.query('COMMIT');
       this.pendingLegacyMigrationIds.clear();
+    };
+
+    if (this.activeTx && !this.activeTx.ended) {
+      await writeAll(this.activeTx.q);
+      return;
+    }
+
+    const client = typeof p.connect === 'function' ? await p.connect() : null;
+    const q = client || p;
+    try {
+      await q.query('BEGIN');
+      await q.query('SELECT pg_advisory_xact_lock($1)', [PostgresBackend.STATE_LOCK_KEY]);
+      await writeAll(q);
+      await q.query('COMMIT');
     } catch (err) {
       try { await q.query('ROLLBACK'); } catch { /* ignore rollback error */ }
       throw err;
@@ -311,7 +370,7 @@ export class RoadblocksRepository {
   private dirtyState = false;
   private flushChain: Promise<void> = Promise.resolve();
   private mutationQueue: Promise<unknown> = Promise.resolve();
-  private mutationLockContext = new AsyncLocalStorage<'middleware' | 'economy'>();
+  private mutationLockContext = new AsyncLocalStorage<'middleware' | 'economy' | 'reload'>();
   private dirtyPlaceRev = new Map<string, number>();
   private deletedPlaceRev = new Map<string, number>();
   private placeRevSeq = 0;
@@ -345,9 +404,14 @@ export class RoadblocksRepository {
     return this.mutationLockContext.run('middleware', fn);
   }
 
+  public async beginPgStateLock(): Promise<PgStateLockHandle | null> {
+    if (!(this.backend instanceof PostgresBackend) || this.isSingleInstance()) return null;
+    return this.backend.beginStateLock();
+  }
+
   /**
    * Serializes economy mutations and flushes immediately.
-   * shortcut: single-snapshot JSONB lock; migrate limitedInstances/trades to SQL rows if multi-instance Neon concurrency causes conflicts.
+   * In multi-instance Postgres mode, wraps read-modify-write in a pg_advisory_xact_lock transaction.
    */
   public async withEconomyLock<T>(fn: () => Promise<T> | T): Promise<T> {
     const ctx = this.mutationLockContext.getStore();
@@ -355,15 +419,23 @@ export class RoadblocksRepository {
       if (this.isDirty()) {
         await this.flushNow();
       }
-      // In single-instance mode, in-memory state is authoritative; reloading would race with concurrent mutations.
-      // When already inside the serverless /api middleware lock, reloadFromBackend() has already run for this request.
-      if (!this.isSingleInstance() && ctx !== 'middleware') {
-        await this.reloadFromBackend({ throwOnError: true });
+      const needTx = !this.isSingleInstance() && ctx !== 'middleware';
+      const tx = needTx ? await this.beginPgStateLock() : null;
+      try {
+        // In single-instance mode, in-memory state is authoritative; reloading would race with concurrent mutations.
+        // When already inside the serverless /api middleware lock, reloadFromBackend() has already run for this request.
+        if (needTx) {
+          await this.reloadFromBackend({ throwOnError: true });
+        }
+        finalizeDueLimiteds(this.state);
+        const result = await fn();
+        await this.flushNow();
+        if (tx) await tx.commit();
+        return result;
+      } catch (err) {
+        if (tx) await tx.rollback();
+        throw err;
       }
-      finalizeDueLimiteds(this.state);
-      const result = await fn();
-      await this.flushNow();
-      return result;
     };
     if (ctx) {
       return execute();
@@ -493,8 +565,7 @@ export class RoadblocksRepository {
     return run;
   }
 
-  public async reloadFromBackend(opts?: { throwOnError?: boolean }): Promise<void> {
-    if (this.backend.kind !== 'postgres') return;
+  private async reloadFromBackendLocked(opts?: { throwOnError?: boolean }): Promise<void> {
     if (this.isDirty()) {
       await this.flushNow();
     }
@@ -534,6 +605,20 @@ export class RoadblocksRepository {
     } catch (err) {
       console.warn('[RoadblocksDB] reload failed:', (err as Error).message);
       if (opts?.throwOnError) throw err;
+    }
+  }
+
+  public async reloadFromBackend(opts?: { throwOnError?: boolean }): Promise<void> {
+    if (this.backend.kind !== 'postgres') return;
+    if (this.mutationLockContext.getStore()) {
+      await this.reloadFromBackendLocked(opts);
+      return;
+    }
+    const release = await this.acquireMutationLock();
+    try {
+      await this.mutationLockContext.run('reload', () => this.reloadFromBackendLocked(opts));
+    } finally {
+      release();
     }
   }
 

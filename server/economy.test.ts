@@ -2509,3 +2509,101 @@ test('Block 1 #19: POST /api/me/session-result restores verified session if rewa
     for (const f of [tmpDb, `${tmpDb}.admin-key`, tmpDs]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
   }
 });
+
+test('Block 1 Audit #10/#11/#14: trade banned/blocked guards, 1 R$ sweetener rejected, and purchased custom T-Shirt cannot be deleted', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { startServer } = await import('./index');
+  // #14: createTradeOffer rejects 1 R$ sweetener (100% fee) and accepts 0 or >= 2
+  const alice = makeUser('u-a14', 'Alice14', { roadbux: 100 });
+  const bob = makeUser('u-b14', 'Bob14', { roadbux: 100 });
+  const state = makeState([alice, bob]);
+  bootstrapLimitedCatalog(state);
+  state.limitedInstances!['inst-a14'] = { id: 'inst-a14', itemKey: 'hat:41', serial: 1, ownerId: alice.id, resalePriceBux: null, listedAt: null, acquiredAt: 1000 };
+  state.limitedInstances!['inst-b14'] = { id: 'inst-b14', itemKey: 'hat:41', serial: 2, ownerId: bob.id, resalePriceBux: null, listedAt: null, acquiredAt: 1000 };
+
+  const badOffer1 = createTradeOffer(state, alice, bob, { offerInstanceIds: ['inst-a14'], offerBux: 1, requestInstanceIds: ['inst-b14'], requestBux: 0 });
+  assert.equal(badOffer1.ok, false);
+  assert.equal(badOffer1.status, 400);
+
+  const badReq1 = createTradeOffer(state, alice, bob, { offerInstanceIds: ['inst-a14'], offerBux: 0, requestInstanceIds: ['inst-b14'], requestBux: 1 });
+  assert.equal(badReq1.ok, false);
+  assert.equal(badReq1.status, 400);
+
+  const goodOffer2 = createTradeOffer(state, alice, bob, { offerInstanceIds: ['inst-a14'], offerBux: 2, requestInstanceIds: ['inst-b14'], requestBux: 0 });
+  assert.equal(goodOffer2.ok, true);
+
+  // #10: respondToTrade rejects accept when blocked or banned
+  bob.blockedUsers = [alice.id];
+  const blockedAccept = respondToTrade(state, bob, goodOffer2.trade.id, 'accept');
+  assert.equal(blockedAccept.ok, false);
+  assert.equal(blockedAccept.status, 403);
+  bob.blockedUsers = [];
+
+  alice.ban = { reason: 'rule violation', until: null, at: Date.now() };
+  const bannedAccept = respondToTrade(state, bob, goodOffer2.trade.id, 'accept');
+  assert.equal(bannedAccept.ok, false);
+  assert.equal(bannedAccept.status, 403);
+  assert.equal(state.trades![goodOffer2.trade.id].status, 'cancelled', 'accepting trade with banned user must cancel trade');
+
+  // #11: HTTP DELETE /api/catalog/tshirt/:id returns 409 after purchase, 200 when unsold
+  const tmpDb = path.join(os.tmpdir(), `rb-tshirt-del-${Date.now()}.json`);
+  const tmpDs = path.join(os.tmpdir(), `rb-tshirt-del-ds-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevDs = process.env.ROADBLOCKS_DATASTORE_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  delete process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  process.env.ROADBLOCKS_DATASTORE_PATH = tmpDs;
+  const srv = await startServer(0, { attachWs: false });
+  const base = `http://127.0.0.1:${srv.port}`;
+  try {
+    const s1 = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'ShirtMaker', password: 'password123' }),
+    });
+    const { token: makerTok } = (await s1.json()) as { token: string };
+    const s2 = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'ShirtBuyer', password: 'password123' }),
+    });
+    const { token: buyerTok } = (await s2.json()) as { token: string };
+
+    const pixels16 = new Array(256).fill(1);
+    const pub1 = await fetch(`${base}/api/catalog/tshirt`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${makerTok}` },
+      body: JSON.stringify({ name: 'Sold Tee', priceTix: 10, pixels16 }),
+    });
+    assert.equal(pub1.status, 201);
+    const { item: soldItem } = (await pub1.json()) as { item: { id: string } };
+
+    const buyRes = await fetch(`${base}/api/catalog/buy`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${buyerTok}` },
+      body: JSON.stringify({ kind: 'custom-tshirt', itemId: soldItem.id }),
+    });
+    assert.equal(buyRes.status, 200);
+
+    const delSold = await fetch(`${base}/api/catalog/tshirt/${soldItem.id}`, {
+      method: 'DELETE', headers: { Authorization: `Bearer ${makerTok}` },
+    });
+    assert.equal(delSold.status, 409, 'purchased custom T-Shirt must return 409 on DELETE');
+
+    const pub2 = await fetch(`${base}/api/catalog/tshirt`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${makerTok}` },
+      body: JSON.stringify({ name: 'Unsold Tee', priceTix: 10, pixels16 }),
+    });
+    const { item: unsoldItem } = (await pub2.json()) as { item: { id: string } };
+    const delUnsold = await fetch(`${base}/api/catalog/tshirt/${unsoldItem.id}`, {
+      method: 'DELETE', headers: { Authorization: `Bearer ${makerTok}` },
+    });
+    assert.equal(delUnsold.status, 200, 'unsold custom T-Shirt may still be deleted');
+  } finally {
+    srv.hub.dispose();
+    await new Promise<void>((r) => srv.httpServer.close(() => r()));
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevDs === undefined) delete process.env.ROADBLOCKS_DATASTORE_PATH; else process.env.ROADBLOCKS_DATASTORE_PATH = prevDs;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    for (const f of [tmpDb, `${tmpDb}.admin-key`, tmpDs]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
+  }
+});

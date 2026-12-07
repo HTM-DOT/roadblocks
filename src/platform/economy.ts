@@ -2,6 +2,7 @@
 
 export const MARKET_FEE_RATE = 0.30;
 export const MIN_RESALE_PRICE_BUX = 2;
+export const MIN_TRADE_BUX = 2;
 export const MAX_RESALE_PRICE_BUX = 1_000_000;
 export const MAX_TRADE_ITEMS_PER_SIDE = 4;
 export const TRADE_EXPIRY_MS = 7 * 86_400_000;

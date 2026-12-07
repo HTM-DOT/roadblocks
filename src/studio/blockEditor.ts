@@ -98,6 +98,10 @@ export class VisualBlockEditor {
     return true;
   }
 
+  public clearUndo(): void {
+    this.undoStack.length = 0;
+  }
+
   private pushUndoSnapshot(scriptsSnapshot?: BlockScriptDoc[]): void {
     const src = scriptsSnapshot ?? this.getScripts();
     const active = src[this.activeScriptIdx] ?? null;
@@ -460,7 +464,7 @@ export class VisualBlockEditor {
       const isClient = sc.runContext === 'client';
       ctxBtn.textContent = isClient ? 'CLI' : 'SRV';
       ctxBtn.dataset.beFocus = `sc-ctx:${sc.id}`;
-      ctxBtn.style.cssText = `font-size:11px;font-weight:800;padding:1px 5px;border-radius:3px;border:1px solid rgba(0,0,0,.25);cursor:pointer;background:${isClient ? '#dbeafe' : '#dcfce7'};color:${isClient ? '#1d4ed8' : '#15803d'};`;
+      ctxBtn.style.cssText = `font-size:11px;font-weight:700;padding:1px 5px;border-radius:3px;border:1px solid rgba(0,0,0,.25);cursor:pointer;background:${isClient ? '#dbeafe' : '#dcfce7'};color:${isClient ? '#1d4ed8' : '#15803d'};`;
       ctxBtn.title = isClient
         ? 'Client Script (LocalScript): runs on each player device for UI/FX. Click to switch to Server.'
         : 'Server Script (Protected): runs only on authoritative server & hidden from players. Click to switch to Client.';

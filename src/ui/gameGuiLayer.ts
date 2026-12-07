@@ -498,19 +498,31 @@ export class GameGuiLayer {
     Object.assign(e.el.style, anchorStyle(nextDef));
   }
 
+  private syncCellAriaLabel(el: HTMLElement, id: string, icon: string, text: string): void {
+    if (text.trim()) {
+      el.removeAttribute?.('aria-label');
+    } else {
+      const fallback = id.trim() || (isGameIcon(icon) ? icon : 'Item');
+      el.setAttribute('aria-label', fallback);
+    }
+  }
+
   private gridAdd(e: Entry, id: string, icon: string, text: string): void {
     const g = e.grid;
     if (!g) return;
+    const clamped = text.slice(0, GUI_LIMITS.maxText);
     const cur = g.cells.get(id);
     if (cur) {
       setIconEl(cur.icon, isGameIcon(icon) ? icon : '');
-      setTextEl(cur.text, text.slice(0, GUI_LIMITS.maxText));
+      setTextEl(cur.text, clamped);
+      this.syncCellAriaLabel(cur.el, id, icon, clamped);
       return;
     }
     if (g.cells.size >= GUI_LIMITS.maxGridItems) return;
     const cell = this.makeCell(e.def.name, g, id);
     setIconEl(cell.icon, isGameIcon(icon) ? icon : '');
-    setTextEl(cell.text, text.slice(0, GUI_LIMITS.maxText));
+    setTextEl(cell.text, clamped);
+    this.syncCellAriaLabel(cell.el, id, icon, clamped);
     g.cells.set(id, cell);
     g.inner.appendChild(cell.el);
     e.el.style.pointerEvents = g.cells.size > 0 ? 'auto' : '';

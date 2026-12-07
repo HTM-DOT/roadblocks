@@ -3,6 +3,7 @@
 import { MAX_PATCH_LAYERS, type SoundPatch, type PatchLayer, type Adsr, type Material } from '../engine/audio/patch';
 import { addLayer, removeLayer, moveLayer, adsrToCurve, layerTemplate, type LayerKind } from './sfxPatchModel';
 import { midiNoteToName } from './sfxSynth';
+import { uiIcon } from '../ui/uiIcons';
 
 /** live: slider dragging · commit: value settled (audition) · structure: layers/selection/mode changed (re-render). */
 export type LayerPanelEdit = 'live' | 'commit' | 'structure';
@@ -143,13 +144,13 @@ export function renderLayerPanel(
       </div>
       <div class="space-y-1">
         ${patch.layers.map((l, i) => `
-          <div data-lp-select="${i}" role="button" tabindex="0" aria-pressed="${i === state.selected}" class="flex items-center gap-1.5 px-2 py-1 rounded border cursor-pointer ${
+          <div class="flex items-center gap-1.5 px-2 py-1 rounded border ${
             i === state.selected ? 'bg-[#dbeafe] border-rb-blue text-[#0f3b70]' : 'bg-white border-[#c8d0db] text-[#243040] hover:bg-[#f8fafc]'
           }">
-            <span class="font-bold flex-1 truncate">${i + 1}. ${layerSummary(l)}</span>
+            <button data-lp-select="${i}" type="button" aria-pressed="${i === state.selected}" class="font-bold flex-1 min-w-0 truncate text-left cursor-pointer bg-transparent border-0 p-0 focus-visible:outline-2 focus-visible:outline-rb-blue rounded">${i + 1}. ${layerSummary(l)}</button>
             <button data-lp-move="${i}:-1" type="button" class="${SMALL_BTN}" title="Move up" aria-label="Move layer up" ${i === 0 ? 'disabled' : ''}>▲</button>
             <button data-lp-move="${i}:1" type="button" class="${SMALL_BTN}" title="Move down" aria-label="Move layer down" ${i === patch.layers.length - 1 ? 'disabled' : ''}>▼</button>
-            <button data-lp-remove="${i}" type="button" class="${SMALL_BTN} text-[#b91c1c]" title="Remove" aria-label="Remove layer" ${single ? 'disabled' : ''}>✕</button>
+            <button data-lp-remove="${i}" type="button" class="${SMALL_BTN} text-[#b91c1c]" title="Remove" aria-label="Remove layer" ${single ? 'disabled' : ''}>${uiIcon('close', 'w-3 h-3')}</button>
           </div>`).join('')}
       </div>
       <div class="pt-1 border-t border-[#e2e8f0] space-y-1.5">
@@ -183,22 +184,12 @@ export function renderLayerPanel(
   });
 
   const structure = () => onEdit('structure');
-  host.querySelectorAll<HTMLElement>('[data-lp-select]').forEach((row) => {
-    const selectLayer = () => {
-      const i = Number(row.dataset.lpSelect);
+  host.querySelectorAll<HTMLButtonElement>('[data-lp-select]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const i = Number(btn.dataset.lpSelect);
       if (i === state.selected) return;
       state.selected = i;
       structure();
-    };
-    row.addEventListener('click', (e) => {
-      if ((e.target as Element).closest('button')) return;
-      selectLayer();
-    });
-    row.addEventListener('keydown', (e) => {
-      if ((e.key === 'Enter' || e.key === ' ') && !(e.target as Element).closest('button')) {
-        e.preventDefault();
-        selectLayer();
-      }
     });
   });
   host.querySelectorAll<HTMLButtonElement>('[data-lp-add]').forEach((b) => b.addEventListener('click', () => {

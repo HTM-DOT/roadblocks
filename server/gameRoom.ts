@@ -602,9 +602,16 @@ export class ServerGameRoom {
         const cleanKey = sanitizeDataStoreKey(key);
         const clean = sanitizeDataStoreValue(val);
         if (!cleanKey || clean === null) return;
-        if (Object.prototype.hasOwnProperty.call(this.globalDataCache, cleanKey) && this.globalDataCache[cleanKey] === clean) return;
-        Object.defineProperty(this.globalDataCache, cleanKey, { value: clean, enumerable: true, writable: true, configurable: true });
-        this.globalDataCache = fitGlobalData(this.globalDataCache);
+        const hadPrev = Object.prototype.hasOwnProperty.call(this.globalDataCache, cleanKey);
+        const prevVal = hadPrev ? this.globalDataCache[cleanKey] : undefined;
+        if (hadPrev && prevVal === clean) return;
+        const candidate: Record<string, DataStorePrimitive> = Object.assign(Object.create(null), this.globalDataCache);
+        Object.defineProperty(candidate, cleanKey, { value: clean, enumerable: true, writable: true, configurable: true });
+        const fitted = fitGlobalData(candidate);
+        if (!Object.prototype.hasOwnProperty.call(fitted, cleanKey) || fitted[cleanKey] !== clean) {
+          return;
+        }
+        this.globalDataCache = fitted;
         this.dirtyGlobalKeys.add(cleanKey);
       },
       onGlobalDataLoad: (key) => {
@@ -1516,7 +1523,8 @@ export class ServerGameRoom {
     const keys = [...this.dirtyGlobalKeys];
     this.dirtyGlobalKeys.clear();
     for (const k of keys) {
-      const val = Object.prototype.hasOwnProperty.call(this.globalDataCache, k) ? this.globalDataCache[k] : null;
+      if (!Object.prototype.hasOwnProperty.call(this.globalDataCache, k)) continue;
+      const val = this.globalDataCache[k];
       try {
         await this.datastore.saveGlobalKey(this.placeId, k, val);
       } catch (err) {

@@ -2264,3 +2264,58 @@ test('Block 2 (#2/#3/#23): rotated largeBricks querySpatialAABB, PROJ_PELLET tea
   assert.equal(w.bActive[midBombBrick], 0, 'Default expired PROJ_BOMB (10.5) must destroy brick at distance 9');
   assert.equal(w.bActive[farBombBrick], 1, 'Default expired PROJ_BOMB (10.5) must spare brick at distance 13');
 });
+
+test('Block 2 #1: triggerExplosion copies queryOut before iterating so reentrant querySpatialAABB cannot skip bricks', () => {
+  const w = new WorldState();
+  w.resetPools();
+
+  // Create 4 destructible bricks inside blast radius around (0, 5, 0)
+  const b0 = w.addBrick(0, 5, 0, 2, 2, 2, 0.9, 0.2, 0.2, 0, BF_SOLID | BF_DESTRUCTIBLE);
+  const b1 = w.addBrick(3, 5, 0, 2, 2, 2, 0.9, 0.2, 0.2, 0, BF_SOLID | BF_DESTRUCTIBLE);
+  const b2 = w.addBrick(-3, 5, 0, 2, 2, 2, 0.9, 0.2, 0.2, 0, BF_SOLID | BF_DESTRUCTIBLE);
+  const b3 = w.addBrick(0, 5, 3, 2, 2, 2, 0.9, 0.2, 0.2, 0, BF_SOLID | BF_DESTRUCTIBLE);
+  // Distant decoy bricks whose indices will overwrite world.queryOut on reentrant queries
+  const decoy0 = w.addBrick(200, 5, 200, 2, 2, 2, 0.2, 0.2, 0.9, 0, BF_SOLID);
+  const decoy1 = w.addBrick(204, 5, 200, 2, 2, 2, 0.2, 0.2, 0.9, 0, BF_SOLID);
+  const decoy2 = w.addBrick(208, 5, 200, 2, 2, 2, 0.2, 0.2, 0.9, 0, BF_SOLID);
+  const decoy3 = w.addBrick(212, 5, 200, 2, 2, 2, 0.2, 0.2, 0.9, 0, BF_SOLID);
+  w.rebuildSpatialGrid();
+
+  // Mock Rapier backend whose setBrickAnchored reentrantly queries the distant AABB
+  // (mirroring RapierPhysicsBackend.streamStaticCollidersInAABB -> world.querySpatialAABB).
+  let reentrantQueries = 0;
+  w.physicsBackend = {
+    isReady: () => true,
+    setBrickAnchored: (world: WorldState, _idx: number, _anchored: boolean) => {
+      reentrantQueries++;
+      const c = world.querySpatialAABB(195, 0, 195, 220, 15, 220);
+      assert.ok(c >= 4, 'reentrant AABB query must overwrite queryOut with decoy indices');
+      assert.ok(
+        world.queryOut[0] === decoy0 || world.queryOut[0] === decoy1 || world.queryOut[0] === decoy2 || world.queryOut[0] === decoy3,
+      );
+    },
+    breakJointsForBrick: () => 0,
+    ensureSynced: () => {},
+    applyExplosion: () => {},
+    dispose: () => {},
+  } as unknown as WorldState['physicsBackend'];
+
+  const destroyed: number[] = [];
+  w.triggerExplosion(0, 5, 0, 10, 0, {
+    onBrickDestroyed: (idx) => {
+      destroyed.push(idx);
+      // Callback itself also reentrantly clobbers world.queryOut
+      w.querySpatialAABB(195, 0, 195, 220, 15, 220);
+    },
+  });
+
+  assert.equal(reentrantQueries, 4, 'every destructible brick must trigger setBrickAnchored');
+  assert.deepEqual(
+    destroyed.slice().sort((a, b) => a - b),
+    [b0, b1, b2, b3],
+    'all 4 destructible bricks must be hit without skipping due to queryOut overwrite',
+  );
+  for (const idx of [b0, b1, b2, b3]) {
+    assert.ok((w.bFlags[idx] & BF_DYNAMIC) !== 0, `brick ${idx} must be unanchored (BF_DYNAMIC)`);
+  }
+});

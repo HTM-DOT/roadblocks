@@ -251,6 +251,7 @@ export class BloxGameEngine {
   public localAvatar: AvatarConfig = defaultAvatar();
   public qualityScale = 1.0;
   private opts: EngineOptions = {};
+  private debugApi: unknown = null;
   private virtualMoveRight = 0;
   private virtualMoveFwd = 0;
   private virtualButtons = 0;
@@ -437,6 +438,9 @@ export class BloxGameEngine {
       },
       onLog: (line) => this.opts.onScriptLog?.(line),
       onTagOp: (op, tag, a, b, c) => {
+        if (this.net.role !== 'client') {
+          this.net.recordTagOp(op, tag, a, b, c);
+        }
         if (this.net.role === 'host') {
           this.net.broadcastRaw(encodeTagOpsPacket([{ op, tag, a, b, c }]));
         }
@@ -456,6 +460,7 @@ export class BloxGameEngine {
       onHasGamepass: (slot, passRef) => (slot === this.net.localSlot ? Boolean(this.opts.onHasGamepass?.(passRef)) : false),
       onResetMap: () => {
         if (!this.opts.customPlace || this.net.role === 'client') return;
+        this.net.clearTagOpState();
         this.world.roundId = (this.world.roundId + 1) & 0xff;
         loadCustomPlace(
           this.world,
@@ -2661,8 +2666,9 @@ export class BloxGameEngine {
         return +((performance.now() - t0) / Math.max(1, iterations)).toFixed(3);
       },
     };
-    (window as unknown as { __ROADBLOCKS__: typeof api; __BLOX__: typeof api }).__ROADBLOCKS__ = api;
-    (window as unknown as { __BLOX__: typeof api }).__BLOX__ = api;
+    this.debugApi = api;
+    (window as unknown as { __ROADBLOCKS__?: typeof api; __BLOX__?: typeof api }).__ROADBLOCKS__ = api;
+    (window as unknown as { __BLOX__?: typeof api }).__BLOX__ = api;
   }
 
   // Clicks on creator GUI: a client sends them to the server and runs its local client scripts too.
@@ -2677,6 +2683,12 @@ export class BloxGameEngine {
 
   public dispose(): void {
     this.disposed = true;
+    if (this.debugApi !== null && typeof window !== 'undefined') {
+      const win = window as unknown as { __ROADBLOCKS__?: unknown; __BLOX__?: unknown };
+      if (win.__ROADBLOCKS__ === this.debugApi) delete win.__ROADBLOCKS__;
+      if (win.__BLOX__ === this.debugApi) delete win.__BLOX__;
+    }
+    this.debugApi = null;
     cancelAnimationFrame(this.rafId);
     if (document.pointerLockElement === this.canvas) {
       document.exitPointerLock?.();

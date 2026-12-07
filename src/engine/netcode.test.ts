@@ -19,7 +19,10 @@ import {
   TAG_OP_POS,
   TAG_OP_ANCHORED,
   TAG_OP_KILL,
+  TAG_OP_MAT,
   TAG_OP_SCALE,
+  TAG_OP_ROTATE,
+  PKT_TAG_OP,
   PKT_WELCOME,
   PKT_JOIN,
   PKT_CHAT,
@@ -2084,5 +2087,220 @@ test('Block 2 #15: hostLanRoom and startLanDirectorySignaling guard connection g
     if (origWin === undefined) delete (globalThis as { window?: unknown }).window;
     else (globalThis as { window?: unknown }).window = origWin;
     globalThis.fetch = origFetch;
+  }
+});
+
+test('Block 2 #2: LAN/P2P host replays accumulated PKT_TAG_OP mutations to late-joiners without double-applying', async () => {
+  const { BlockScriptRuntime } = await import('./scriptRuntime');
+  const { makeBlock } = await import('../studio/blockScript');
+
+  const buildTaggedWorld = () => {
+    const w = new WorldState();
+    w.resetPools();
+    const bDoor = w.addBrick(10, 4, 0, 4, 4, 4, 0.5, 0.5, 0.5, 0, BF_SOLID);
+    w.setBrickTag(bDoor, 'door');
+    const bPlat = w.addBrick(0, 2, 0, 4, 2, 4, 0.2, 0.6, 0.2, 0, BF_SOLID);
+    w.setBrickTag(bPlat, 'plat');
+    const bBox = w.addBrick(20, 3, 0, 2, 2, 2, 0.8, 0.8, 0.8, 0, BF_SOLID);
+    w.setBrickTag(bBox, 'box');
+    w.rebuildSpatialGrid();
+    return { w, bDoor, bPlat, bBox };
+  };
+
+  const hostSetup = buildTaggedWorld();
+  const hostWorld = hostSetup.w;
+  const noopCb = {
+    onStatusChange: () => {},
+    onPeerCountChange: () => {},
+    onChat: () => {},
+    onRoundSync: () => {},
+    onWelcome: () => {},
+    onModeSync: () => {},
+    onScriptHud: () => {},
+    onRemoteEvent: () => {},
+    onClickBrick: () => {},
+    onGuiOp: () => {},
+    onGuiClick: () => {},
+    onPortalPlace: () => {},
+  };
+  const hostNet = new NetworkManager(hostWorld, noopCb);
+  hostNet.role = 'host';
+
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: () => {},
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: () => {},
+    onTagOp: (op, tag, a, b, c) => {
+      hostNet.recordTagOp(op, tag, a, b, c);
+    },
+  });
+
+  rt.loadScripts([{
+    id: 's-tag',
+    name: 'tag-mutations',
+    enabled: true,
+    runContext: 'server',
+    stacks: [[
+      makeBlock('ev_game_start'),
+      makeBlock('w_set_active', { tag: 'door', val: 'False' }),
+      makeBlock('w_set_solid', { tag: 'door', val: 'False' }),
+      makeBlock('w_set_kill', { tag: 'door', val: 'True' }),
+      makeBlock('w_move_bricks', { tag: 'plat', dx: 3, dy: 1, dz: -2 }),
+      makeBlock('w_move_bricks', { tag: 'plat', dx: 2, dy: 0, dz: 5 }),
+      makeBlock('w_rotate_bricks', { tag: 'plat', turns: 1 }),
+      makeBlock('w_rotate_bricks', { tag: 'plat', turns: 2 }),
+      makeBlock('w_set_pos', { tag: 'box', x: 30, y: 8, z: -4 }),
+      makeBlock('w_move_bricks', { tag: 'box', dx: 5, dy: 0, dz: 1 }),
+      makeBlock('w_scale_bricks', { tag: 'box', sx: 6, sy: 4, sz: 8 }),
+      makeBlock('w_set_material', { tag: 'box', mat: 'Neon' }),
+      makeBlock('w_set_alpha', { tag: 'box', alpha: 0.4 }),
+      makeBlock('w_set_color', { tag: 'box', colorIdx: 2 }),
+      makeBlock('w_set_anchored', { tag: 'box', val: 'False' }),
+    ]],
+  }], 'server');
+
+  rt.triggerGameStart();
+  rt.tick(hostWorld, 1 / 30);
+
+  // Because onTagOp is connected, bChangedCount stayed 0 on the host
+  assert.equal(hostWorld.bChangedCount, 0, 'onTagOp path skips markBrickChanged');
+
+  // Late-joiner sends PKT_JOIN
+  const joinName = new TextEncoder().encode('LatePeer');
+  const joinPkt = new Uint8Array(3 + joinName.length);
+  joinPkt[0] = PKT_JOIN;
+  joinPkt[1] = 0;
+  joinPkt[2] = joinName.length;
+  joinPkt.set(joinName, 3);
+
+  const replies: Uint8Array[] = [];
+  (hostNet as unknown as {
+    handleHostPacket: (peerId: string, u8: Uint8Array, reply: (pkt: Uint8Array) => void) => void;
+  }).handleHostPacket('late-peer-1', joinPkt, (pkt) => {
+    replies.push(pkt.slice());
+  });
+
+  const tagOpReplies = replies.filter((p) => p.length > 0 && p[0] === PKT_TAG_OP);
+  assert.ok(tagOpReplies.length >= 1, 'late-joiner must receive PKT_TAG_OP replay packets on PKT_JOIN');
+
+  // Apply replayed packets to a fresh client world
+  const clientSetup = buildTaggedWorld();
+  const clientWorld = clientSetup.w;
+  for (const pkt of tagOpReplies) {
+    applyTagOpsPacket(new DataView(pkt.buffer, pkt.byteOffset, pkt.byteLength), pkt, clientWorld);
+  }
+
+  // Verify door state
+  assert.equal(clientWorld.bActive[clientSetup.bDoor], 0);
+  assert.equal((clientWorld.bFlags[clientSetup.bDoor] & BF_SOLID) !== 0, false);
+  assert.equal((clientWorld.bFlags[clientSetup.bDoor] & BF_KILL) !== 0, true);
+
+  // Verify plat cumulative move (+5, +1, +3) and cumulative rotate (3 turns)
+  assert.ok(Math.abs(clientWorld.bPosX[clientSetup.bPlat] - 5) < 1e-3);
+  assert.ok(Math.abs(clientWorld.bPosY[clientSetup.bPlat] - 3) < 1e-3);
+  assert.ok(Math.abs(clientWorld.bPosZ[clientSetup.bPlat] - 3) < 1e-3);
+  assert.equal(clientWorld.bRotY[clientSetup.bPlat], 3);
+
+  // Verify box pos+move (35, 8, -3), scale (6,4,8 -> half 3,2,4), material, alpha, color, anchored
+  assert.ok(Math.abs(clientWorld.bPosX[clientSetup.bBox] - 35) < 1e-3);
+  assert.ok(Math.abs(clientWorld.bPosY[clientSetup.bBox] - 8) < 1e-3);
+  assert.ok(Math.abs(clientWorld.bPosZ[clientSetup.bBox] - (-3)) < 1e-3);
+  assert.ok(Math.abs(clientWorld.bHalfX[clientSetup.bBox] - 3) < 1e-3);
+  assert.ok(Math.abs(clientWorld.bHalfY[clientSetup.bBox] - 2) < 1e-3);
+  assert.ok(Math.abs(clientWorld.bHalfZ[clientSetup.bBox] - 4) < 1e-3);
+  assert.equal(clientWorld.bMat[clientSetup.bBox], hostWorld.bMat[hostSetup.bBox]);
+  assert.ok(Math.abs(clientWorld.bAlpha[clientSetup.bBox] - hostWorld.bAlpha[hostSetup.bBox]) < 0.02);
+  assert.ok(Math.abs(clientWorld.bColR[clientSetup.bBox] - hostWorld.bColR[hostSetup.bBox]) < 0.02);
+  assert.equal((clientWorld.bFlags[clientSetup.bBox] & BF_DYNAMIC) !== 0, true);
+
+  // Duplicate PKT_JOIN from the same peer must NOT replay cumulative ops again
+  const dupReplies: Uint8Array[] = [];
+  (hostNet as unknown as {
+    handleHostPacket: (peerId: string, u8: Uint8Array, reply: (pkt: Uint8Array) => void) => void;
+  }).handleHostPacket('late-peer-1', joinPkt, (pkt) => {
+    dupReplies.push(pkt.slice());
+  });
+  assert.equal(
+    dupReplies.filter((p) => p.length > 0 && p[0] === PKT_TAG_OP).length,
+    0,
+    'duplicate PKT_JOIN must not double-apply cumulative PKT_TAG_OPs',
+  );
+
+  // Round change clears recorded tag ops so next-round late-joiners do not receive stale mutations
+  hostNet.broadcastRoundChange(0, 0, '', 0, 1);
+  assert.equal(hostNet.getLateJoinTagOps().length, 0, 'broadcastRoundChange must clear hostTagState');
+  assert.ok(TAG_OP_MAT >= 0 && TAG_OP_ROTATE >= 0);
+});
+
+test('Block 2 #3: RoadblocksGame.dispose() clears window.__ROADBLOCKS__ and window.__BLOX__ only if still owned', async () => {
+  const { BloxGameEngine } = await import('./game');
+  const origWin = (globalThis as { window?: unknown }).window;
+  const origDoc = (globalThis as { document?: unknown }).document;
+  const origCancelRaf = (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+
+  const mockWin: Record<string, unknown> = {
+    removeEventListener: () => {},
+  };
+  const mockDoc: Record<string, unknown> = {
+    pointerLockElement: null,
+    removeEventListener: () => {},
+  };
+  const makeStubGame = () => {
+    const stub = Object.create(BloxGameEngine.prototype) as Record<string, unknown>;
+    stub.disposed = false;
+    stub.rafId = 0;
+    stub.canvas = { removeEventListener: () => {} };
+    stub.keys = new Set<string>();
+    stub.guiLayer = null;
+    stub.net = { disconnectAll: () => {} };
+    stub.renderer = null;
+    stub.sound = { stopAll: () => {} };
+    stub.customSfxPlayer = { dispose: () => {} };
+    stub.world = { physicsBackend: null };
+    stub.resizeObserver = null;
+    stub.debugApi = null;
+    return stub;
+  };
+
+  try {
+    (globalThis as { window?: unknown }).window = mockWin;
+    (globalThis as { document?: unknown }).document = mockDoc;
+    (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = () => {};
+
+    const g1 = makeStubGame();
+    const api1 = { tag: 'g1' };
+    g1.debugApi = api1;
+    mockWin.__ROADBLOCKS__ = api1;
+    mockWin.__BLOX__ = api1;
+
+    // Disposing g1 while it owns the globals must delete both and clear debugApi
+    (g1 as unknown as { dispose: () => void }).dispose();
+    assert.equal('__ROADBLOCKS__' in mockWin, false, 'dispose() must delete window.__ROADBLOCKS__');
+    assert.equal('__BLOX__' in mockWin, false, 'dispose() must delete window.__BLOX__');
+    assert.equal(g1.debugApi, null, 'dispose() must clear debugApi reference');
+
+    // If gB replaces gA before gA.dispose() runs, gA.dispose() must NOT clobber gB's globals
+    const gA = makeStubGame();
+    const gB = makeStubGame();
+    const apiA = { tag: 'gA' };
+    const apiB = { tag: 'gB' };
+    gA.debugApi = apiA;
+    gB.debugApi = apiB;
+    mockWin.__ROADBLOCKS__ = apiB;
+    mockWin.__BLOX__ = apiB;
+    (gA as unknown as { dispose: () => void }).dispose();
+    assert.equal(mockWin.__ROADBLOCKS__, apiB, 'disposing stale instance must preserve newer __ROADBLOCKS__');
+    assert.equal(mockWin.__BLOX__, apiB, 'disposing stale instance must preserve newer __BLOX__');
+    (gB as unknown as { dispose: () => void }).dispose();
+    assert.equal('__ROADBLOCKS__' in mockWin, false);
+    assert.equal('__BLOX__' in mockWin, false);
+  } finally {
+    if (origWin === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = origWin;
+    if (origDoc === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = origDoc;
+    if (origCancelRaf === undefined) delete (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+    else (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = origCancelRaf;
   }
 });

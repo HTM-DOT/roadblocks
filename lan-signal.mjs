@@ -81,11 +81,14 @@ const toPublicServer = (s) => ({
   ts: s.ts,
 });
 const getPublicServers = () => [...servers.values()].filter((s) => !s.isPrivate).map(toPublicServer);
-const getReqIp = (req) => String(req.socket?.remoteAddress || '');
 const isAuthorizedHost = (req, srv, bodyToken) => {
-  const tok = String(bodyToken || req.headers['x-host-token'] || '');
-  if (tok && srv.hostToken) return tok === srv.hostToken;
-  return Boolean(srv.hostIp && getReqIp(req) === srv.hostIp);
+  const tok = typeof bodyToken === 'string' && bodyToken
+    ? bodyToken
+    : String(req.headers['x-host-token'] || '');
+  if (!tok || !srv?.hostToken) return false;
+  const a = Buffer.from(tok, 'utf8');
+  const b = Buffer.from(srv.hostToken, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 };
 
 function broadcastServers() {
@@ -190,7 +193,6 @@ const server = http.createServer(async (req, res) => {
         state: String(data.state || 'In Game').slice(0, 24),
         isPrivate: Boolean(data.isPrivate),
         hostToken,
-        hostIp: existing?.hostIp || getReqIp(req),
         ts: Date.now(),
       });
       broadcastServers();

@@ -1215,7 +1215,8 @@ test('Block 3 #11, #12, #33, #34 & #40: Split responsiveness, Block feedback, AR
   assert.match(animSrc, /<button data-an-sel="\$\{idx\}"[^>]*type="button"/, 'animEditor list rows must use native button without nested buttons');
   assert.match(toolSrc, /<button data-ct-sel="\$\{idx\}"[^>]*type="button"/, 'toolEditor list rows must use native button without nested buttons');
   assert.match(toolSrc, /data-ct-c1="\$\{sw\.id\}"[^>]*aria-label=/, 'toolEditor color swatches must have aria-label');
-  assert.match(sfxSrc, /data-sfx-select="\$\{esc\(a\.id\)\}"[^>]*role="button"[^>]*tabindex="0"/, 'sfxEditor list rows must be keyboard-accessible');
+  assert.match(sfxSrc, /<button data-sfx-select="\$\{esc\(a\.id\)\}" type="button" aria-pressed=/, 'sfxEditor list rows must use native button without nested buttons');
+  assert.ok(!sfxSrc.includes('role="button"'), 'sfxEditor must not nest buttons inside role="button"');
   assert.match(sfxSrc, /id="sfx-name"[^>]*aria-label=/, 'sfxEditor name input must have aria-label');
   assert.match(sfxSrc, /data-piano-note="\$\{midi\}"[^>]*aria-label="Play note \$\{name\}"/, 'sfxEditor piano keys must have aria-label');
 
@@ -1450,4 +1451,85 @@ test('Studio Regression: mutationVersion increments on intermediate brick paint 
   assert.equal(st.mutationVersion, verBeforeCopy, 'copySelected() must not increment mutationVersion');
 
   st.dispose();
+});
+
+test('Block 3 Audit (#2): Studio split-view blocks all 3D shortcuts (Delete/Backspace, Ctrl+A/C/V/D, R/G/M/F, 1-8, arrows, WASD) when focus is inside #st-scripts-pane', () => {
+  const winListeners = new Map<string, Array<(e: any) => void>>();
+  const prevWin = (globalThis as any).window;
+  const prevDoc = (globalThis as any).document;
+
+  const scriptsChild = {
+    tagName: 'DIV',
+    isContentEditable: false,
+    closest: (sel: string) => (sel.includes('#st-scripts-pane') ? {} : null),
+  };
+
+  (globalThis as any).window = {
+    addEventListener: (ev: string, fn: (e: any) => void) => {
+      const list = winListeners.get(ev) || [];
+      list.push(fn);
+      winListeners.set(ev, list);
+    },
+    removeEventListener: (ev: string, fn: (e: any) => void) => {
+      const list = winListeners.get(ev) || [];
+      winListeners.set(ev, list.filter((f) => f !== fn));
+    },
+    devicePixelRatio: 1,
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => {},
+  };
+  (globalThis as any).document = { activeElement: scriptsChild };
+
+  const fakeCanvas = {
+    width: 640,
+    height: 480,
+    getContext: () => null,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 480 }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  } as unknown as HTMLCanvasElement;
+
+  const st = new RoadblocksStudioEngine(fakeCanvas, [
+    { x: 0, y: 2, z: 0, sx: 4, sy: 4, sz: 4, colorIdx: 1, mat: MAT_STUDDED, flags: BF_SOLID },
+    { x: 10, y: 2, z: 0, sx: 4, sy: 4, sz: 4, colorIdx: 2, mat: MAT_STUDDED, flags: BF_SOLID },
+  ], () => {}, []);
+
+  try {
+    st.setViewportActive(true);
+    st.selectBrickByIndex(0);
+    const beforeCount = st.bricks.length;
+    const beforeRot = st.bricks[0].rotY;
+    const beforeX = st.bricks[0].x;
+    const beforeTool = st.tool;
+
+    const fire = (code: string, extra: Record<string, unknown> = {}) => {
+      const ev = { code, target: scriptsChild, preventDefault: () => {}, ...extra };
+      for (const fn of winListeners.get('keydown') || []) fn(ev);
+    };
+
+    fire('Delete');
+    fire('Backspace');
+    fire('KeyA', { ctrlKey: true });
+    fire('KeyC', { ctrlKey: true });
+    fire('KeyV', { ctrlKey: true });
+    fire('KeyD', { ctrlKey: true });
+    fire('KeyR');
+    fire('KeyG');
+    fire('KeyM');
+    fire('KeyF');
+    fire('Digit3');
+    fire('ArrowUp');
+    fire('KeyW');
+
+    assert.equal(st.bricks.length, beforeCount, 'Delete/Backspace/Ctrl+D/V must not alter bricks when focus is in #st-scripts-pane');
+    assert.equal(st.bricks[0].rotY, beforeRot, 'R must not rotate bricks when focus is in #st-scripts-pane');
+    assert.equal(st.bricks[0].x, beforeX, 'Arrow keys must not nudge bricks when focus is in #st-scripts-pane');
+    assert.equal(st.tool, beforeTool, 'Digit keys 1-8 must not switch 3D tools when focus is in #st-scripts-pane');
+    assert.equal(st.selectedIndices.size, 1, 'Ctrl+A must not change 3D selection when focus is in #st-scripts-pane');
+    assert.equal(st.clipboardCount, 0, 'Ctrl+C must not copy 3D bricks when focus is in #st-scripts-pane');
+  } finally {
+    st.dispose();
+    (globalThis as any).window = prevWin;
+    (globalThis as any).document = prevDoc;
+  }
 });

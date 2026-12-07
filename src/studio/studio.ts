@@ -2493,7 +2493,7 @@ export class RoadblocksStudioEngine {
       target?.closest?.('#st-scripts-pane, #st-pane-scripts') ||
       active?.closest?.('#st-scripts-pane, #st-pane-scripts')
     );
-    if ((e.ctrlKey || e.metaKey) && (e.code === 'KeyZ' || e.code === 'KeyY') && inScriptsPane) return;
+    if (inScriptsPane) return;
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') { e.preventDefault(); if (e.shiftKey) this.redo(); else this.undo(); return; }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyY') { e.preventDefault(); this.redo(); return; }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyC') { e.preventDefault(); this.copySelected(); return; }

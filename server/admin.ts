@@ -9,7 +9,7 @@ import express, { type Express, type Request, type Response, type NextFunction }
 import type { RoadblocksRepository } from './db';
 import type { WsRoomHub } from './rooms';
 import { activeSiteTheme, isUserBanned, SITE_THEMES, type SiteNotice, type UserRecord } from './types';
-import { bootstrapLimitedCatalog, promoteItemToLimited } from './economy';
+import { bootstrapLimitedCatalog, cancelPendingTradesForUser, promoteItemToLimited } from './economy';
 import {
   HAT_DEFS,
   LIVE_HAT_MIN_ID,
@@ -193,6 +193,7 @@ export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hu
     const hours = num(req.body?.hours);
     u.ban = { reason, until: hours && hours > 0 ? Date.now() + hours * 3_600_000 : null, at: Date.now() };
     for (const [tok, s] of Object.entries(repo.state.sessions)) if (s.userId === u.id) delete repo.state.sessions[tok];
+    cancelPendingTradesForUser(repo.state, u.id);
     const kicked = hub.disconnectUser(u.id, `Your account was banned: ${reason}`);
     log('ban', u.id, `${u.username}: ${reason} (${hours && hours > 0 ? `${hours}h` : 'permanent'})`);
     res.json({ ok: true, ban: u.ban, kicked });

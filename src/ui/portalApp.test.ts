@@ -766,13 +766,61 @@ test('Block 3 Fixes #1-#15: concurrency guards, stale-index/disposed checks, Spl
   assert.match(cat, /Confirm Purchase', `Buy "\$\{item\.name\}" for \$\{priceDesc\}\?`, 'Buy'\)\)\) return;\s*if \(disposed\) return;/);
   assert.match(cat, /Confirm Resale Purchase', `Buy Limited "\$\{item\.name\}"\$\{serialPart\} for \$\{pricePart\} from \$\{sellerName\}\?`, 'Buy'\)\)\) return;\s*if \(disposed\) return;/);
 
-  // #14a sfxLayerPanel keyboard accessibility
+  // #14a sfxLayerPanel native sibling button accessibility (WCAG 4.1.2, no nested buttons)
   const lp = readSrc('../studio/sfxLayerPanel.ts');
-  assert.match(lp, /data-lp-select="\$\{i\}" role="button" tabindex="0"/);
-  assert.match(lp, /row\.addEventListener\('keydown'/);
+  assert.match(lp, /<button data-lp-select="\$\{i\}" type="button" aria-pressed=/);
+  assert.ok(!lp.includes('role="button"'), 'sfxLayerPanel must not nest buttons inside role="button"');
 
   // #15 gameClient multi-touch safe hotbar above touch HUD
   assert.match(gc, /id="gc-hotbar"[^>]*z-\[26\][^>]*touch-manipulation select-none/);
   assert.match(gc, /b\.addEventListener\('pointerdown'/);
   assert.match(gc, /lastPointerEquipMs/);
+});
+
+test('Block 3 Audit (#1, #3, #4, #5, #6, #7, #9): T-Shirt fallback, JSON import reset, Global Servers guards, Rename Outfit lock, WCAG buttons, Unslop & icons', () => {
+  const sv = readSrc('studioViews.ts');
+  // #1: T-Shirt Maker WebGL2 try/catch fallback with safe update/dispose
+  assert.match(sv, /try\s*\{\s*vp = new AvatarViewport\(avCanvas, previewAv, pixels\);\s*\}\s*catch/);
+  assert.match(sv, /if \(vp\) vp\.setAvatar\(previewAv, pixels\);/);
+  assert.match(sv, /vp\?\.dispose\(\);/);
+
+  // #3: JSON import resets omitted fields to [] and clears blockEditor undoStack on import & autosave
+  assert.match(sv, /studio\.scripts = Array\.isArray\(parsed\.scripts\)[\s\S]{0,220}: \[\];\s*blockEditor\?\.clearUndo\(\);/);
+  assert.match(sv, /toolEditor\.setTools\(Array\.isArray\(parsed\.customTools\) \? parsed\.customTools : \[\]\);/);
+  assert.match(sv, /guiEditor\.setElements\(Array\.isArray\(parsed\.customGui\) \? parsed\.customGui : \[\]\);/);
+  assert.match(sv, /animEditor\.setAnimations\(Array\.isArray\(parsed\.customAnimations\) \? sanitizeAnimations\(parsed\.customAnimations\) : \[\]\);/);
+  assert.match(sv, /studio\.teams = Array\.isArray\(parsed\.teams\)[\s\S]{0,350}: \[\];/);
+  assert.match(sv, /if \(Array\.isArray\(parsed\.scripts\)\) studio\.scripts = parsed\.scripts;\s*blockEditor\?\.clearUndo\(\);/);
+
+  // #4: Global Servers try/catch around fetchPlaceFull + page/renderSeq guards
+  const pa = readSrc('portalApp.ts');
+  assert.match(pa, /#gs-refresh[\s\S]{0,220}const reqSeq = this\.renderSeq;[\s\S]{0,160}if \(this\.page !== 'servers' \|\| this\.renderSeq !== reqSeq\) return;/);
+  assert.match(pa, /#gs-room-code-form[\s\S]{0,800}try\s*\{\s*comm = PLACE_BY_ID\[match\.placeId as PlaceId\] \? null : await platformApi\.fetchPlaceFull\(match\.placeId\);\s*\}\s*catch/);
+  assert.match(pa, /#gs-room-code-form[\s\S]{0,1800}try\s*\{\s*comm = PLACE_BY_ID\[placeId as PlaceId\] \? null : await platformApi\.fetchPlaceFull\(placeId\);\s*\}\s*catch/);
+
+  // #5: Rename Outfit double-submit lock
+  assert.match(pa, /#ro-form[\s\S]{0,220}if \(busy\) return;/);
+  assert.match(pa, /submitBtn\.disabled = true;/);
+
+  // #7: Unslop fixes (Controls micro-label, .rb-blocks-col-title, font-weight:700, dead .rb-badge-*)
+  const gc = readSrc('gameClient.ts');
+  assert.ok(!gc.includes('uppercase tracking-wide text-[10px]">Controls'), 'Controls micro-label must not use uppercase tracking-wide');
+  const css = readSrc('../index.css');
+  assert.ok(!css.includes('.rb-badge-blue'), 'dead .rb-badge-blue must be removed');
+  assert.ok(!css.includes('.rb-badge-navy'), 'dead .rb-badge-navy must be removed');
+  assert.ok(!css.includes('.rb-badge-amber'), 'dead .rb-badge-amber must be removed');
+  assert.ok(!css.includes('.rb-badge-red'), 'dead .rb-badge-red must be removed');
+  const colTitleBlock = css.match(/\.rb-blocks-col-title\s*\{[^}]*\}/)?.[0] || '';
+  assert.ok(!colTitleBlock.includes('text-transform: uppercase'), '.rb-blocks-col-title must not force uppercase');
+  assert.ok(!colTitleBlock.includes('letter-spacing: 0.04em'), '.rb-blocks-col-title must not force wide tracking');
+  const be = readSrc('../studio/blockEditor.ts');
+  assert.ok(!be.includes('font-weight:800'), 'blockEditor must not use inline font-weight:800');
+  assert.ok(be.includes('public clearUndo(): void'), 'blockEditor must expose clearUndo()');
+
+  // #9: Replace raw Unicode ✓ / ✕ in Studio with uiIcon('check') / uiIcon('close')
+  assert.match(sv, /uiIcon\(res\.ok \? 'check' : 'close'/);
+  assert.match(sv, /esc\(res\.message\)/);
+  const lp = readSrc('../studio/sfxLayerPanel.ts');
+  assert.ok(!lp.includes('>✕</button>'), 'sfxLayerPanel must not use raw Unicode ✕');
+  assert.match(lp, /uiIcon\('close'/);
 });

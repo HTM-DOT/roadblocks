@@ -790,6 +790,7 @@ export class WorldState {
   private supportQueue = new Int32Array(512);
   private supportSeeds = new Int32Array(1024);
   private explodedUnanchored = new Int32Array(1024);
+  private explosionQueryScratch = new Uint16Array(2048);
 
   // Deterministic PRNG state for zero-allocation randomness
   private rng = 0x12345678;
@@ -2840,10 +2841,22 @@ export class WorldState {
     // keep BF_SPLEEF-only tiles using quick disappearing debris.
     const pad = radius + 6.0;
     const hitCount = this.querySpatialAABB(ex - pad, ey - pad, ez - pad, ex + pad, ey + pad, ez + pad);
+    // Copy hit indices into a dedicated pre-allocated scratch buffer before iterating:
+    // setBrickAnchored() -> physicsBackend.streamStaticCollidersInAABB() and cb?.onBrickDestroyed
+    // can reentrantly invoke querySpatialAABB() and overwrite this.queryOut mid-loop.
+    if (hitCount > this.explosionQueryScratch.length) {
+      let nextLen = this.explosionQueryScratch.length;
+      while (nextLen < hitCount && nextLen < MAX_BRICKS) nextLen = Math.min(MAX_BRICKS, nextLen * 2);
+      this.explosionQueryScratch = new Uint16Array(nextLen);
+    }
+    const explosionHits = this.explosionQueryScratch;
+    for (let q = 0; q < hitCount; q++) {
+      explosionHits[q] = this.queryOut[q];
+    }
     const rapierReady = !!this.physicsBackend?.isReady();
     let unanchoredCount = 0;
     for (let q = 0; q < hitCount; q++) {
-      const i = this.queryOut[q];
+      const i = explosionHits[q];
       if (!this.bActive[i]) continue;
       const flags = this.bFlags[i];
       if (!(flags & (BF_DESTRUCTIBLE | BF_SPLEEF))) continue;

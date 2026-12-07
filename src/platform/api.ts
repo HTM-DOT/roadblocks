@@ -249,6 +249,9 @@ export class PlatformClient {
   private wsHeartbeatTimer: ReturnType<typeof setInterval> | number = 0;
   // Friends/presence are re-fetched on a timer: presence_list events can be missed (WS drop, hidden tab).
   private socialPollTimer: ReturnType<typeof setInterval> | number = 0;
+  private socialRefreshInFlight: Promise<void> | null = null;
+  private presenceRefreshTimer: ReturnType<typeof setTimeout> | number = 0;
+  private presenceRefreshInFlight: Promise<void> | null = null;
   private activeRoomSession: { serverId: string; sessionToken: string } | null = null;
   private listeners = new Set<Listener>();
   private sessionExpiredListeners = new Set<(reason: string) => void>();
@@ -680,20 +683,47 @@ export class PlatformClient {
 
   public async refreshSocial(): Promise<void> {
     if (!this.isOnline() || !this.currentUser) return;
-    try {
-      const [fr, ntf, tr] = await Promise.all([
-        this.apiFetch<FriendsData>('/api/friends'),
-        this.apiFetch<{ notifications: NotificationRecord[]; unread: number }>('/api/notifications'),
-        this.apiFetch<TradesResponse>('/api/trades').catch(() => null),
-      ]);
-      this.friendsData = fr;
-      this.notifications = ntf.notifications || [];
-      this.unreadNotifications = ntf.unread || 0;
-      if (tr) {
-        this.pendingInboundTradesCount = this.countPendingInboundTrades(tr.trades);
-      }
-      this.emit();
-    } catch { /* ignore */ }
+    if (this.socialRefreshInFlight) return this.socialRefreshInFlight;
+    const run = (async () => {
+      try {
+        const [fr, ntf, tr] = await Promise.all([
+          this.apiFetch<FriendsData>('/api/friends'),
+          this.apiFetch<{ notifications: NotificationRecord[]; unread: number }>('/api/notifications'),
+          this.apiFetch<TradesResponse>('/api/trades').catch(() => null),
+        ]);
+        this.friendsData = fr;
+        this.notifications = ntf.notifications || [];
+        this.unreadNotifications = ntf.unread || 0;
+        if (tr) {
+          this.pendingInboundTradesCount = this.countPendingInboundTrades(tr.trades);
+        }
+        this.emit();
+      } catch { /* ignore */ }
+    })().finally(() => {
+      if (this.socialRefreshInFlight === run) this.socialRefreshInFlight = null;
+    });
+    this.socialRefreshInFlight = run;
+    return run;
+  }
+
+  private schedulePresenceRefresh(): void {
+    if (!this.isOnline() || !this.currentUser) return;
+    if (this.presenceRefreshTimer) return;
+    this.presenceRefreshTimer = globalThis.setTimeout(() => {
+      this.presenceRefreshTimer = 0;
+      if (!this.isOnline() || !this.currentUser) return;
+      if (this.presenceRefreshInFlight) return;
+      const run = (async () => {
+        try {
+          const fr = await this.apiFetch<FriendsData>('/api/friends');
+          this.friendsData = fr;
+          this.emit();
+        } catch { /* ignore */ }
+      })().finally(() => {
+        if (this.presenceRefreshInFlight === run) this.presenceRefreshInFlight = null;
+      });
+      this.presenceRefreshInFlight = run;
+    }, 1500);
   }
 
   // --- Persistent WebSocket (/ws) ---
@@ -791,7 +821,7 @@ export class PlatformClient {
             this.refreshSocial();
             this.emit();
           } else if (msg.type === 'presence_list') {
-            if (this.currentUser) this.refreshSocial();
+            if (this.currentUser) this.schedulePresenceRefresh();
           } else if (msg.type === 'room_joined' || msg.type === 'room_error' || msg.type === 'host_migrated' || msg.type === 'room_rejoined') {
             if ((msg.type === 'room_joined' || msg.type === 'room_rejoined') && typeof msg.serverId === 'string' && typeof msg.sessionToken === 'string') {
               this.activeRoomSession = { serverId: msg.serverId, sessionToken: msg.sessionToken };
@@ -851,6 +881,8 @@ export class PlatformClient {
     this.wsHeartbeatTimer = 0;
     globalThis.clearInterval(this.socialPollTimer);
     this.socialPollTimer = 0;
+    globalThis.clearTimeout(this.presenceRefreshTimer);
+    this.presenceRefreshTimer = 0;
     this.wsAuthReady = false;
     if (resetBackoff) this.wsReconnectAttempts = 0;
     if (this.ws) {
@@ -1959,7 +1991,8 @@ export class PlatformClient {
         if ((place && place.creatorId === user.id) || match.creatorId === user.id) return true;
         return owned.includes(match.id);
       }
-      if (place && place.creatorId === user.id) return true;
+      // Cold cache: never return true for unknown pass names/IDs even for the place creator
+      // (aligns with server userOwnsGamepass, which requires a matching pass definition).
     }
     return owned.includes(ref);
   }

@@ -1223,3 +1223,143 @@ test('Block 1 #5/#12/#13/#21: cross-isolate verified session sync, sessionTokens
     for (const f of [tmpDb, `${tmpDb}.admin-key`]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
   }
 });
+
+test('Block 1 Audit #6/#9/#15: verified_session PG write awaits before consume without double-claim, private rejoin rejects revoked tokens, and ensureListener closes client if disposed', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-audit-mp-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  delete process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+
+  const repo = await RoadblocksRepository.init();
+  const creator = repo.createUser('PrivOwner1', 'password123');
+  const creatorTok = repo.createSession(creator.id);
+  const friend = repo.createUser('PrivFriend1', 'password123');
+  const friendTok = repo.createSession(friend.id);
+  repo.state.friendships.push({
+    id: 'fr-audit-1',
+    fromUserId: creator.id,
+    toUserId: friend.id,
+    status: 'accepted',
+    createdAt: Date.now(),
+  });
+
+  const srv = http.createServer();
+  const hub = new WsRoomHub(srv, repo, { emptyRoomGraceMs: 5000 });
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+  const port = (srv.address() as { port: number }).port;
+  const wsUrl = `ws://127.0.0.1:${port}/ws`;
+  const waitUntil = async (pred: () => boolean, timeoutMs = 2000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!pred()) {
+      if (Date.now() > deadline) throw new Error('waitUntil timed out');
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+
+  const connectAndAuth = async (tok: string) => {
+    const ws = new WebSocket(wsUrl);
+    const msgs: Array<Record<string, unknown>> = [];
+    ws.on('message', (data, isBin) => {
+      if (!isBin) {
+        try { msgs.push(JSON.parse(data.toString('utf8'))); } catch { /* ignore */ }
+      }
+    });
+    await new Promise<void>((r) => ws.once('open', () => r()));
+    ws.send(JSON.stringify({ type: 'auth', token: tok }));
+    await waitUntil(() => msgs.some((m) => m.type === 'auth_ok'), 2000);
+    return { ws, msgs };
+  };
+
+  try {
+    // #9: Private room rejoin rejects revoked token after voluntary leave or kick/ban
+    const cOwner = await connectAndAuth(creatorTok);
+    cOwner.ws.send(JSON.stringify({ type: 'create_room', placeId: 'crossroads', isPrivate: true }));
+    await waitUntil(() => cOwner.msgs.some((m) => m.type === 'room_joined'), 2000);
+    const joinedOwner = cOwner.msgs.find((m) => m.type === 'room_joined')!;
+    const serverId = String(joinedOwner.serverId);
+
+    const cFriend = await connectAndAuth(friendTok);
+    cFriend.ws.send(JSON.stringify({ type: 'join_room', serverId }));
+    await waitUntil(() => cFriend.msgs.some((m) => m.type === 'room_joined'), 2000);
+    const friendSessionToken = String(cFriend.msgs.find((m) => m.type === 'room_joined')!.sessionToken);
+
+    // Kick friend via disconnectUser -> revokes token
+    hub.disconnectUser(friend.id, 'Kicked from private test');
+    await waitUntil(() => cFriend.ws.readyState === WebSocket.CLOSED, 2000);
+
+    // Reconnect and attempt rejoin_room with revoked token -> must be rejected
+    const cFriend2 = await connectAndAuth(friendTok);
+    cFriend2.ws.send(JSON.stringify({ type: 'rejoin_room', serverId, sessionToken: friendSessionToken }));
+    await waitUntil(() => cFriend2.msgs.some((m) => m.type === 'room_error'), 2000);
+    assert.equal(cFriend2.msgs.some((m) => m.type === 'room_rejoined'), false, 'revoked private rejoin token must not rejoin');
+    cOwner.ws.terminate();
+    cFriend2.ws.terminate();
+
+    // #6: verified_session awaits pending PG write and never double-claims via local fallback
+    const hubPg = new WsRoomHub(null, repo);
+    try {
+      const pgRows = new Map<string, Record<string, unknown>>();
+      let releasePgWrite!: () => void;
+      const pgWriteStarted = new Promise<void>((r) => {
+        const fakePg = {
+          query: async (sql: string, params?: unknown[]) => {
+            if (sql.includes('CREATE TABLE')) return { rows: [] };
+            if (sql.includes('INSERT INTO roadblocks_verified_sessions')) {
+              r();
+              await new Promise<void>((res) => { releasePgWrite = res; });
+              pgRows.set(String(params?.[0]), JSON.parse(String(params?.[3])));
+              return { rows: [] };
+            }
+            if (sql.includes('DELETE FROM roadblocks_verified_sessions')) {
+              const key = String(params?.[0]);
+              const existing = pgRows.get(key);
+              pgRows.delete(key);
+              return { rows: existing ? [{ summary: existing }] : [] };
+            }
+            return { rows: [] };
+          },
+          end: async () => {},
+        };
+        (hubPg as unknown as { pgPool: unknown; pgReady: boolean }).pgPool = fakePg;
+        (hubPg as unknown as { pgReady: boolean }).pgReady = true;
+      });
+
+      (hubPg as unknown as { recordEndedSession: (uid: string, s: Record<string, unknown>) => void }).recordEndedSession(creator.id, {
+        placeId: 'crossroads',
+        kos: 3,
+        wins: 1,
+        rounds: 1,
+        sentChat: true,
+        obbyBestSec: null,
+      });
+      await pgWriteStarted;
+
+      // Start consume BEFORE PG write completes -> must wait for PG write, consume from PG once, and second consume must return null
+      const consume1P = hubPg.consumeVerifiedSessionAsync(creator.id, 'crossroads');
+      await new Promise((r) => setTimeout(r, 15));
+      releasePgWrite();
+      const first = await consume1P;
+      assert.ok(first, 'first consume must succeed after PG write completes');
+      assert.equal(first!.kos, 3);
+      const second = await hubPg.consumeVerifiedSessionAsync(creator.id, 'crossroads');
+      assert.equal(second, null, 'second consume must return null (no double-claim via local fallback)');
+    } finally {
+      hubPg.dispose();
+    }
+
+    // #15: ensureListener() source guard checks this.disposed after connect() and LISTEN
+    const roomsSrc = fs.readFileSync(path.resolve(process.cwd(), 'server', 'rooms.ts'), 'utf8');
+    const listenIdx = roomsSrc.indexOf('await client.connect();');
+    const listenSnippet = roomsSrc.slice(listenIdx, listenIdx + 320);
+    assert.ok(listenSnippet.includes('if (this.disposed)'), 'ensureListener must check this.disposed after connect/LISTEN');
+    assert.ok(listenSnippet.includes('client.end().catch'), 'ensureListener must close client when disposed mid-connect');
+  } finally {
+    hub.dispose();
+    srv.closeAllConnections?.();
+    await new Promise<void>((r) => srv.close(() => r()));
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    for (const f of [tmpDb, `${tmpDb}.admin-key`]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
+  }
+});

@@ -300,11 +300,9 @@ export async function startServer(
       req.method === 'GET' &&
       (req.path === '/auth/me' ||
         req.path === '/catalog' ||
-        req.path === '/trades' ||
         /^\/users\/[^/]+\/limiteds$/.test(req.path));
     const isMut = (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') || isMutatingGet;
     if (!isMut) {
-      await repo.waitForMutationQueue();
       await repo.reloadFromBackend();
       next();
       return;
@@ -312,55 +310,88 @@ export async function startServer(
     const release = await repo.acquireMutationLock();
     let released = false;
     let endIntercepted = false;
-    const releaseOnce = () => {
+    let reloading = true;
+    let abortedDuringReload = false;
+    let pgTx: Awaited<ReturnType<typeof repo.beginPgStateLock>> = null;
+    const releaseOnce = async (mode: 'commit' | 'rollback' = 'rollback') => {
       if (released) return;
       released = true;
-      release();
-    };
-    res.once('close', () => { if (!endIntercepted) releaseOnce(); });
-
-    try {
-      await repo.reloadFromBackend({ throwOnError: true });
-    } catch (err) {
-      releaseOnce();
-      next(err);
-      return;
-    }
-
-    // Intercept res.end so Postgres COMMIT completes before the HTTP response is sent to the client.
-    const origEnd = res.end.bind(res);
-    res.end = ((...args: unknown[]) => {
-      if (endIntercepted) {
-        return (origEnd as (...a: unknown[]) => Response)(...args);
-      }
-      endIntercepted = true;
-      if (!repo.isDirty()) {
-        releaseOnce();
-        return (origEnd as (...a: unknown[]) => Response)(...args);
-      }
-      repo.flushNow().then(
-        () => {
-          releaseOnce();
-          (origEnd as (...a: unknown[]) => Response)(...args);
-        },
-        (err) => {
-          console.error('[RoadblocksDB] flush failed before response:', (err as Error).message);
-          releaseOnce();
-          if (!res.headersSent) {
-            res.statusCode = 500;
-            const body = JSON.stringify({ error: 'Database persistence failed. Please try again.' });
-            res.setHeader('Content-Type', 'application/json; charset=utf-8');
-            res.setHeader('Content-Length', Buffer.byteLength(body));
-            (origEnd as (chunk: string, enc: BufferEncoding) => Response)(body, 'utf8');
-          } else {
-            (origEnd as (...a: unknown[]) => Response)(...args);
-          }
+      const tx = pgTx;
+      pgTx = null;
+      try {
+        if (tx) {
+          if (mode === 'commit') await tx.commit();
+          else await tx.rollback();
         }
-      );
-      return res;
-    }) as typeof res.end;
+      } catch (err) {
+        if (mode === 'commit' && tx) await tx.rollback();
+        throw err;
+      } finally {
+        release();
+      }
+    };
+    res.once('close', () => {
+      if (reloading) {
+        abortedDuringReload = true;
+        return;
+      }
+      if (!endIntercepted) void releaseOnce('rollback').catch(() => {});
+    });
 
-    repo.runWithMutationLockContext(() => {
+    await repo.runWithMutationLockContext(async () => {
+      try {
+        pgTx = await repo.beginPgStateLock();
+        await repo.reloadFromBackend({ throwOnError: true });
+      } catch (err) {
+        reloading = false;
+        await releaseOnce('rollback').catch(() => {});
+        next(err);
+        return;
+      }
+      reloading = false;
+      if (abortedDuringReload) {
+        await releaseOnce('rollback').catch(() => {});
+        return;
+      }
+
+      // Intercept res.end so Postgres COMMIT completes before the HTTP response is sent to the client.
+      const origEnd = res.end.bind(res);
+      res.end = ((...args: unknown[]) => {
+        if (endIntercepted) {
+          return (origEnd as (...a: unknown[]) => Response)(...args);
+        }
+        endIntercepted = true;
+        if (!repo.isDirty()) {
+          releaseOnce('commit').then(
+            () => { (origEnd as (...a: unknown[]) => Response)(...args); },
+            () => { (origEnd as (...a: unknown[]) => Response)(...args); }
+          );
+          return res;
+        }
+        repo.flushNow()
+          .then(() => releaseOnce('commit'))
+          .then(
+            () => {
+              (origEnd as (...a: unknown[]) => Response)(...args);
+            },
+            (err) => {
+              console.error('[RoadblocksDB] flush failed before response:', (err as Error).message);
+              releaseOnce('rollback').catch(() => {}).finally(() => {
+                if (!res.headersSent) {
+                  res.statusCode = 500;
+                  const body = JSON.stringify({ error: 'Database persistence failed. Please try again.' });
+                  res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                  res.setHeader('Content-Length', Buffer.byteLength(body));
+                  (origEnd as (chunk: string, enc: BufferEncoding) => Response)(body, 'utf8');
+                } else {
+                  (origEnd as (...a: unknown[]) => Response)(...args);
+                }
+              });
+            }
+          );
+        return res;
+      }) as typeof res.end;
+
       next();
     });
   });
@@ -1561,6 +1592,14 @@ export async function startServer(
       if (item.creatorId !== user.id) {
         return { ok: false as const, status: 403, error: 'You can only delete your own T-Shirt.' };
       }
+      const hasBuyers =
+        (item.sales || 0) > 0 ||
+        Object.values(repo.state.users).some(
+          (u) => u.id !== user.id && Array.isArray(u.ownedCustomTShirts) && u.ownedCustomTShirts.includes(id)
+        );
+      if (hasBuyers) {
+        return { ok: false as const, status: 409, error: 'Cannot delete a T-Shirt that has already been purchased by players.' };
+      }
       delete repo.state.customCatalog[id];
       for (const u of Object.values(repo.state.users)) {
         if (Array.isArray(u.ownedCustomTShirts)) {
@@ -1673,10 +1712,9 @@ export async function startServer(
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
     const now = Date.now();
-    const expiredCount = expireTrades(repo.state, now);
-    if (expiredCount > 0) repo.scheduleSave();
     const allTrades = Object.values(repo.state.trades || {})
       .filter((t) => t.fromUserId === user.id || t.toUserId === user.id)
+      .map((t) => (t.status === 'pending' && now >= t.expiresAt ? { ...t, status: 'expired' as const } : t))
       .sort((a, b) => b.createdAt - a.createdAt);
     const usersById: Record<string, { id: string; username: string; avatar: UserRecord['avatar'] }> = {};
     const instancesById: Record<string, NonNullable<typeof repo.state.limitedInstances>[string]> = {};

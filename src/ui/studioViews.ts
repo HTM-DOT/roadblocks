@@ -1854,7 +1854,7 @@ export function mountBloxStudioView(
   });
   const execStudioCmd = (raw: string) => {
     const res = studio.runCommand(raw);
-    cmdOutEl.textContent = `${res.ok ? '✓' : '✕'} ${res.message}`;
+    cmdOutEl.innerHTML = `<span class="inline-flex items-center gap-1">${uiIcon(res.ok ? 'check' : 'close', 'w-3 h-3')}<span>${esc(res.message)}</span></span>`;
     cmdOutEl.className = `text-rb-sm font-mono truncate ${res.ok ? 'text-[#9fd4ff]' : 'text-[#fca5a5]'}`;
     cmdHistPos = studio.commandHistory.length;
     blockEditor?.render();
@@ -2040,29 +2040,26 @@ export function mountBloxStudioView(
         }
       }
       studio.replaceAllBricks(cleanBricks, remappedJoints);
-      if (Array.isArray(parsed.scripts)) studio.scripts = parsed.scripts.filter((sc: any) => sc && typeof sc.id === 'string' && typeof sc.name === 'string' && Array.isArray(sc.stacks)).slice(0, 24);
+      studio.scripts = Array.isArray(parsed.scripts)
+        ? parsed.scripts.filter((sc: any) => sc && typeof sc.id === 'string' && typeof sc.name === 'string' && Array.isArray(sc.stacks)).slice(0, 24)
+        : [];
+      blockEditor?.clearUndo();
       if (Array.isArray(parsed.customSfx) && parsed.customSfx.length > 0) sfxEditor.setAssets(parsed.customSfx);
       else sfxEditor.setAssets([]);
       customSfxList = sfxEditor.getAssets();
-      if (Array.isArray(parsed.customTools)) {
-        toolEditor.setTools(parsed.customTools);
-        customToolsList = toolEditor.getTools();
-      }
-      if (Array.isArray(parsed.customGui)) {
-        guiEditor.setElements(parsed.customGui);
-        customGuiList = guiEditor.getElements();
-      }
-      if (Array.isArray(parsed.customAnimations)) {
-        animEditor.setAnimations(sanitizeAnimations(parsed.customAnimations));
-        customAnimationsList = animEditor.getAnimations();
-      }
-      if (Array.isArray(parsed.teams)) {
-        studio.teams = parsed.teams.slice(0, 16).map((t: any) => {
-          const sw = BRICK_PALETTE[Number(t?.colorIdx)] || BRICK_PALETTE[0];
-          return { ...t, hex: sanitizeHexColor(t?.hex, sw.hex) };
-        });
-        renderTeamsList();
-      }
+      toolEditor.setTools(Array.isArray(parsed.customTools) ? parsed.customTools : []);
+      customToolsList = toolEditor.getTools();
+      guiEditor.setElements(Array.isArray(parsed.customGui) ? parsed.customGui : []);
+      customGuiList = guiEditor.getElements();
+      animEditor.setAnimations(Array.isArray(parsed.customAnimations) ? sanitizeAnimations(parsed.customAnimations) : []);
+      customAnimationsList = animEditor.getAnimations();
+      studio.teams = Array.isArray(parsed.teams)
+        ? parsed.teams.slice(0, 16).map((t: any) => {
+            const sw = BRICK_PALETTE[Number(t?.colorIdx)] || BRICK_PALETTE[0];
+            return { ...t, hex: sanitizeHexColor(t?.hex, sw.hex) };
+          })
+        : [];
+      renderTeamsList();
       if (typeof parsed.persistentWorld === 'boolean') {
         persistentWorld = parsed.persistentWorld;
         const pwIn = container.querySelector('#st-persistent-world') as HTMLInputElement | null;
@@ -2333,6 +2330,7 @@ export function mountBloxStudioView(
           container.querySelector('#st-autosave-restore')?.addEventListener('click', () => {
             studio.replaceAllBricks(parsed.bricks, Array.isArray(parsed.joints) ? parsed.joints : []);
             if (Array.isArray(parsed.scripts)) studio.scripts = parsed.scripts;
+            blockEditor?.clearUndo();
             if (Array.isArray(parsed.customSfx)) {
               sfxEditor.setAssets(parsed.customSfx);
               customSfxList = sfxEditor.getAssets();
@@ -2541,6 +2539,7 @@ export function mountTShirtMakerView(
         <div class="w-full aspect-square max-w-[260px] mx-auto rounded border border-[#aeb7c4] overflow-hidden bg-[#7eb8ee]">
           <canvas id="tm-3d" class="block w-full h-full"></canvas>
         </div>
+        <div id="tm-3d-fallback-note" class="hidden text-center text-rb-sm text-rb-text-3">WebGL2 unavailable — showing 2D preview</div>
         <div>
           <label for="tm-name" class="block font-bold text-[#243040] mb-1">T-Shirt Name</label>
           <input id="tm-name" type="text" maxlength="36" value="${esc(`${platformApi.getActiveUsername()}'s Pixel Tee`)}" class="w-full rb-input px-2.5 py-1.5" />
@@ -2560,7 +2559,40 @@ export function mountTShirtMakerView(
   const avCanvas = $<HTMLCanvasElement>('#tm-3d');
   const fileInput = $<HTMLInputElement>('#tm-file');
   const previewAv = { ...platformApi.getActiveAvatar(), tshirt: 0 };
-  const vp = new AvatarViewport(avCanvas, previewAv, pixels);
+  const fallbackNote = container.querySelector<HTMLElement>('#tm-3d-fallback-note');
+  let vp: AvatarViewport | null = null;
+  const draw2dFallback = () => {
+    if (avCanvas.width !== 256 || avCanvas.height !== 256) {
+      avCanvas.width = 256;
+      avCanvas.height = 256;
+    }
+    const pctx = avCanvas.getContext('2d');
+    if (!pctx) return;
+    pctx.fillStyle = '#7eb8ee';
+    pctx.fillRect(0, 0, 256, 256);
+    const torsoHex = BRICK_PALETTE[previewAv.torso]?.hex || '#196ec7';
+    pctx.fillStyle = torsoHex;
+    pctx.fillRect(32, 24, 192, 208);
+    pctx.strokeStyle = 'rgba(0,0,0,0.28)';
+    pctx.lineWidth = 2;
+    pctx.strokeRect(33, 25, 190, 206);
+    const cell = 160 / TS;
+    const ox = 48;
+    const oy = 48;
+    for (let i = 0; i < N; i++) {
+      const v = pixels[i];
+      if (v <= 0) continue;
+      pctx.fillStyle = BRICK_PALETTE[v - 1].hex;
+      pctx.fillRect(ox + (i % TS) * cell, oy + Math.floor(i / TS) * cell, Math.ceil(cell), Math.ceil(cell));
+    }
+  };
+  try {
+    vp = new AvatarViewport(avCanvas, previewAv, pixels);
+  } catch {
+    vp = null;
+    fallbackNote?.classList.remove('hidden');
+    draw2dFallback();
+  }
 
   const mirrorOf = (i: number) => i - (i % TS) + (TS - 1 - (i % TS));
   const redrawGrid = (syncPreview = true) => {
@@ -2591,7 +2623,10 @@ export function mountTShirtMakerView(
       }
       gctx.lineWidth = 1;
     }
-    if (syncPreview) vp.setAvatar(previewAv, pixels);
+    if (syncPreview) {
+      if (vp) vp.setAvatar(previewAv, pixels);
+      else draw2dFallback();
+    }
   };
 
   const syncUi = () => {
@@ -2839,7 +2874,8 @@ export function mountTShirtMakerView(
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerUp);
       window.removeEventListener('keydown', onKey);
-      vp.dispose();
+      vp?.dispose();
+      vp = null;
     },
     setPixels: (px: number[]) => {
       // legacy 16×16 shirts are upscaled 2×

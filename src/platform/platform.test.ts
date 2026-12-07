@@ -2181,3 +2181,156 @@ test('Block 1 Cluster C #9/#22: ServerDiscovery normalizes legacy & object playe
     if (prevWindow !== undefined) (globalThis as unknown as { window: unknown }).window = prevWindow;
   }
 });
+
+test('Block 1 Audit #5/#12/#13: refreshSocial coalescing + presence_list debounce without /api/trades, lan-signal hostToken required without IP fallback, and cold-cache ownsGamepass', async () => {
+  // #13: Cold-cache ownsGamepass must NOT return true for nonexistent pass names even for place creator
+  const storage = new Map<string, string>();
+  const prevStorage = globalThis.localStorage;
+  const prevWindow = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  (globalThis as unknown as { localStorage: Storage }).localStorage = {
+    get length() { return storage.size; },
+    clear() { storage.clear(); },
+    getItem(k: string) { return storage.get(k) ?? null; },
+    key(i: number) { return Array.from(storage.keys())[i] ?? null; },
+    removeItem(k: string) { storage.delete(k); },
+    setItem(k: string, v: string) { storage.set(k, String(v)); },
+  };
+  (globalThis as unknown as { window: unknown }).window = {
+    location: { search: '', protocol: 'http:', hostname: 'localhost', origin: 'http://localhost:3000' },
+    setInterval,
+    clearInterval,
+    setTimeout,
+    clearTimeout,
+  };
+
+  const { PlatformClient } = await import('./api');
+  const { ServerDiscovery } = await import('./discovery');
+  const { spawn } = await import('node:child_process');
+  const path = await import('node:path');
+
+  try {
+    const client = new PlatformClient();
+    const internal = client as unknown as {
+      appMode: string;
+      mode: string;
+      serverUrl: string;
+      token: string;
+      currentUser: { id: string; username: string; ownedGamepasses: string[] };
+      communityPlaces: Array<{ id: string; creatorId: string }>;
+      schedulePresenceRefresh: () => void;
+    };
+    internal.appMode = 'online';
+    internal.mode = 'online';
+    internal.serverUrl = 'http://localhost:3000';
+    internal.token = 'tok-audit';
+    internal.currentUser = { id: 'creator-1', username: 'CreatorOne', ownedGamepasses: ['gp-real-1'] };
+    internal.communityPlaces = [{ id: 'place-cold', creatorId: 'creator-1' }];
+
+    assert.equal(client.ownsGamepass('NonExistentPass', 'place-cold'), false, 'cold cache must not grant nonexistent pass to creator');
+    assert.equal(client.ownsGamepass('gp-real-1', 'place-cold'), true, 'owned pass ID still returns true on cold cache');
+
+    // #5: refreshSocial coalesces concurrent calls and presence_list debounce only hits /api/friends (zero /api/trades)
+    const calls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const u = String(input);
+      calls.push(u);
+      await new Promise((r) => setTimeout(r, 15));
+      if (u.includes('/api/friends')) return new Response(JSON.stringify({ friends: [], incoming: [], outgoing: [] }), { status: 200 });
+      if (u.includes('/api/notifications')) return new Response(JSON.stringify({ notifications: [], unread: 0 }), { status: 200 });
+      if (u.includes('/api/trades')) return new Response(JSON.stringify({ trades: [] }), { status: 200 });
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+
+    await Promise.all([client.refreshSocial(), client.refreshSocial(), client.refreshSocial()]);
+    assert.equal(calls.filter((u) => u.includes('/api/trades')).length, 1, '3 concurrent refreshSocial calls must coalesce into 1 /api/trades fetch');
+
+    calls.length = 0;
+    for (let i = 0; i < 5; i++) internal.schedulePresenceRefresh();
+    assert.equal(calls.length, 0, 'presence_list refresh must be debounced');
+    await new Promise((r) => setTimeout(r, 1650));
+    assert.equal(calls.filter((u) => u.includes('/api/friends')).length, 1, 'burst of 5 presence_list events must coalesce to 1 /api/friends call');
+    assert.equal(calls.filter((u) => u.includes('/api/trades')).length, 0, 'presence_list must never trigger /api/trades');
+
+    // #12: lan-signal.mjs rejects same-IP requests without hostToken, and ServerDiscovery stores + sends hostToken
+    const port = 34200 + Math.floor(Math.random() * 500);
+    const child = spawn(process.execPath, [path.resolve(process.cwd(), 'lan-signal.mjs'), String(port)], {
+      stdio: 'ignore',
+    });
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      globalThis.fetch = prevFetch;
+      let ready = false;
+      for (let i = 0; i < 40; i++) {
+        try {
+          const h = await fetch(`${baseUrl}/health`);
+          if (h.ok) { ready = true; break; }
+        } catch { /* retry */ }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(ready, true, 'lan-signal.mjs should start');
+
+      const regRes = await fetch(`${baseUrl}/servers/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ serverId: 'srv-tok', placeId: 'crossroads', serverName: 'TokSrv', hostName: 'Alice', players: [] }),
+      });
+      assert.equal(regRes.status, 200);
+      const { hostToken } = (await regRes.json()) as { hostToken: string };
+      assert.ok(hostToken.length >= 16);
+
+      // Same-IP request WITHOUT hostToken must be rejected with 403 (no IP fallback!)
+      const noTokUpdate = await fetch(`${baseUrl}/servers/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ serverId: 'srv-tok', placeId: 'crossroads', serverName: 'Hijacked', hostName: 'Evil', players: [] }),
+      });
+      assert.equal(noTokUpdate.status, 403, 'same-IP register overwrite without hostToken must be 403');
+
+      const noTokUnreg = await fetch(`${baseUrl}/servers/unregister`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ serverId: 'srv-tok' }),
+      });
+      assert.equal(noTokUnreg.status, 403, 'same-IP unregister without hostToken must be 403');
+
+      const noTokJoins = await fetch(`${baseUrl}/signal/srv-tok/joins`);
+      assert.equal(noTokJoins.status, 403, 'same-IP GET /joins without hostToken must be 403');
+
+      // ServerDiscovery stores and sends hostToken on register/update/unregister
+      const disc = new ServerDiscovery(baseUrl);
+      const discInt = disc as unknown as { lanUrl: string; lanConnected: boolean; hostRegisterInFlight: Promise<string | null> | null };
+      discInt.lanUrl = baseUrl;
+      discInt.lanConnected = true;
+      disc.startHostingBeacon({
+        serverId: 'srv-disc',
+        placeId: 'crossroads',
+        serverName: 'DiscSrv',
+        hostName: 'Host',
+        roomCode: 'DISC',
+        maxPlayers: 8,
+        players: [],
+        state: 'In Game',
+        isPrivate: false,
+      });
+      await discInt.hostRegisterInFlight;
+      assert.ok(disc.getHostToken(), 'ServerDiscovery must store hostToken returned by /servers/register');
+      disc.updateHostedServer({ serverName: 'DiscSrv Updated' });
+      await discInt.hostRegisterInFlight;
+      const listAfterUpdate = (await (await fetch(`${baseUrl}/servers`)).json()) as { servers: Array<{ serverId: string; serverName: string }> };
+      assert.equal(listAfterUpdate.servers.find((s) => s.serverId === 'srv-disc')?.serverName, 'DiscSrv Updated');
+      disc.stopHostingBeacon();
+      await new Promise((r) => setTimeout(r, 80));
+      const listAfterStop = (await (await fetch(`${baseUrl}/servers`)).json()) as { servers: Array<{ serverId: string }> };
+      assert.equal(listAfterStop.servers.find((s) => s.serverId === 'srv-disc'), undefined, 'stopHostingBeacon must unregister with hostToken');
+      disc.dispose();
+    } finally {
+      child.kill('SIGTERM');
+      await new Promise<void>((r) => { child.once('exit', () => r()); setTimeout(r, 1000); });
+    }
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevStorage !== undefined) (globalThis as unknown as { localStorage: Storage }).localStorage = prevStorage;
+    if (prevWindow !== undefined) (globalThis as unknown as { window: unknown }).window = prevWindow;
+  }
+});

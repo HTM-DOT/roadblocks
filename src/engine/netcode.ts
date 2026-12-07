@@ -2899,6 +2899,19 @@ export class NetworkManager {
   private lanPollTimer = 0;
   private lanUrl = 'http://localhost:3001';
   private connGen = 0;
+  private readonly hostTagState = new Map<string, {
+    active?: number;
+    color?: [number, number, number];
+    alpha?: number;
+    solid?: number;
+    anchored?: number;
+    kill?: number;
+    pos?: [number, number, number];
+    moveOffset?: [number, number, number];
+    mat?: number;
+    scale?: [number, number, number];
+    rotDelta?: number;
+  }>();
 
   private txBytesWindow = 0;
   private rxBytesWindow = 0;
@@ -2920,6 +2933,64 @@ export class NetworkManager {
     return this.peers.length;
   }
 
+  public recordTagOp(op: number, tag: string, a: number, b: number, c: number): void {
+    if (!tag) return;
+    let rec = this.hostTagState.get(tag);
+    if (!rec) {
+      rec = {};
+      this.hostTagState.set(tag, rec);
+    }
+    if (op === TAG_OP_ACTIVE) rec.active = a ? 1 : 0;
+    else if (op === TAG_OP_COLOR) rec.color = [a, b, c];
+    else if (op === TAG_OP_ALPHA) rec.alpha = a;
+    else if (op === TAG_OP_SOLID) rec.solid = a ? 1 : 0;
+    else if (op === TAG_OP_ANCHORED) rec.anchored = a ? 1 : 0;
+    else if (op === TAG_OP_KILL) rec.kill = a ? 1 : 0;
+    else if (op === TAG_OP_POS) {
+      rec.pos = [a, b, c];
+      rec.moveOffset = undefined;
+    } else if (op === TAG_OP_MOVE) {
+      if (rec.pos) {
+        rec.pos[0] += a;
+        rec.pos[1] += b;
+        rec.pos[2] += c;
+      } else if (rec.moveOffset) {
+        rec.moveOffset[0] += a;
+        rec.moveOffset[1] += b;
+        rec.moveOffset[2] += c;
+      } else {
+        rec.moveOffset = [a, b, c];
+      }
+    } else if (op === TAG_OP_MAT) rec.mat = a;
+    else if (op === TAG_OP_SCALE) rec.scale = [a, b, c];
+    else if (op === TAG_OP_ROTATE) rec.rotDelta = ((rec.rotDelta ?? 0) + (((Math.round(a) % 4) + 4) & 3)) & 3;
+  }
+
+  public clearTagOpState(): void {
+    this.hostTagState.clear();
+  }
+
+  public getLateJoinTagOps(): TagOpEntry[] {
+    if (this.hostTagState.size === 0) return [];
+    const ops: TagOpEntry[] = [];
+    for (const [tag, st] of this.hostTagState.entries()) {
+      if (st.active !== undefined) ops.push({ op: TAG_OP_ACTIVE, tag, a: st.active, b: 0, c: 0 });
+      if (st.color !== undefined) ops.push({ op: TAG_OP_COLOR, tag, a: st.color[0], b: st.color[1], c: st.color[2] });
+      if (st.alpha !== undefined) ops.push({ op: TAG_OP_ALPHA, tag, a: st.alpha, b: 0, c: 0 });
+      if (st.solid !== undefined) ops.push({ op: TAG_OP_SOLID, tag, a: st.solid, b: 0, c: 0 });
+      if (st.anchored !== undefined) ops.push({ op: TAG_OP_ANCHORED, tag, a: st.anchored, b: 0, c: 0 });
+      if (st.kill !== undefined) ops.push({ op: TAG_OP_KILL, tag, a: st.kill, b: 0, c: 0 });
+      if (st.pos !== undefined) ops.push({ op: TAG_OP_POS, tag, a: st.pos[0], b: st.pos[1], c: st.pos[2] });
+      if (st.moveOffset !== undefined && (st.moveOffset[0] !== 0 || st.moveOffset[1] !== 0 || st.moveOffset[2] !== 0)) {
+        ops.push({ op: TAG_OP_MOVE, tag, a: st.moveOffset[0], b: st.moveOffset[1], c: st.moveOffset[2] });
+      }
+      if (st.mat !== undefined) ops.push({ op: TAG_OP_MAT, tag, a: st.mat, b: 0, c: 0 });
+      if (st.scale !== undefined) ops.push({ op: TAG_OP_SCALE, tag, a: st.scale[0], b: st.scale[1], c: st.scale[2] });
+      if (st.rotDelta) ops.push({ op: TAG_OP_ROTATE, tag, a: st.rotDelta, b: 0, c: 0 });
+    }
+    return ops;
+  }
+
   public isReadyForPrediction(): boolean {
     return this.role !== 'client' || (this.clientWelcomed && this.localHasFirstSnap);
   }
@@ -2938,6 +3009,7 @@ export class NetworkManager {
 
   public disconnectAll(): void {
     this.connGen++;
+    this.hostTagState.clear();
     if (this.lanPollTimer) {
       window.clearInterval(this.lanPollTimer);
       this.lanPollTimer = 0;
@@ -3662,6 +3734,15 @@ export class NetworkManager {
           }
         }
         if (!already) {
+          if (this.hostTagState.size > 0) {
+            const syncOps = this.getLateJoinTagOps();
+            if (syncOps.length > 0) {
+              const chunks = encodeTagOpsPackets(syncOps);
+              for (let ci = 0; ci < chunks.length; ci++) {
+                reply(chunks[ci]);
+              }
+            }
+          }
           this.world.bSyncAllDynTicks = 6;
           this.world.bSyncAllBricksTicks = Math.min(30, Math.ceil(this.world.bChangedCount / 160) + 2);
           this.broadcastRaw(encodeAvatarPacket(peer.slot, joinAvatar || this.world.getPlayerAvatar(peer.slot), this.world.pNames[peer.slot]));
@@ -4059,6 +4140,7 @@ export class NetworkManager {
     disaster2 = 0,
     event = 0
   ): void {
+    this.hostTagState.clear();
     if (this.role !== 'host') return;
     this.broadcastRaw(encodeRoundPacket(mode, disaster, winnerText, mapId, roundId, disaster2, event));
   }

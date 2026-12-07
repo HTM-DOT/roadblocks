@@ -96,7 +96,13 @@ export class ServerDiscovery {
 
   // Currently hosted server by THIS tab (if any)
   private hostedServer: Omit<DiscoveredServer, 'transport' | 'pingMs' | 'lastSeenMs'> | null = null;
+  private hostToken: string | null = null;
+  private hostRegisterInFlight: Promise<string | null> | null = null;
   private hostBeaconTimer = 0;
+
+  public getHostToken(): string | null {
+    return this.hostToken;
+  }
 
   constructor(initialLanUrl: string) {
     this.lanUrl = initialLanUrl.replace(/\/$/, '');
@@ -289,9 +295,44 @@ export class ServerDiscovery {
     return sum;
   }
 
+  private postLanRegister(server: Omit<DiscoveredServer, 'transport' | 'pingMs' | 'lastSeenMs'>): void {
+    if (!this.lanConnected || !this.lanUrl) return;
+    const targetUrl = this.lanUrl;
+    const serverId = server.serverId;
+    const run = async (): Promise<string | null> => {
+      if (this.hostRegisterInFlight) {
+        await this.hostRegisterInFlight.catch(() => null);
+      }
+      if (!this.hostedServer || this.hostedServer.serverId !== serverId) return this.hostToken;
+      const tok = this.hostToken;
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (tok) headers['X-Host-Token'] = tok;
+      const payload = tok ? { ...this.hostedServer, hostToken: tok } : { ...this.hostedServer };
+      try {
+        const res = await fetch(`${targetUrl}/servers/register`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload),
+        });
+        if (res && res.ok && typeof res.json === 'function') {
+          const data = (await res.json()) as { hostToken?: unknown };
+          if (typeof data?.hostToken === 'string' && data.hostToken && this.hostedServer?.serverId === serverId) {
+            this.hostToken = data.hostToken;
+          }
+        }
+      } catch { /* ignore */ }
+      return this.hostToken;
+    };
+    const p = run().finally(() => {
+      if (this.hostRegisterInFlight === p) this.hostRegisterInFlight = null;
+    });
+    this.hostRegisterInFlight = p;
+  }
+
   public startHostingBeacon(meta: Omit<DiscoveredServer, 'transport' | 'pingMs' | 'lastSeenMs'>): void {
     this.stopHostingBeacon();
     this.hostedServer = meta;
+    this.hostToken = null;
     const send = () => {
       if (!this.hostedServer) return;
       if (this.bc && !this.hostedServer.isPrivate) {
@@ -299,13 +340,7 @@ export class ServerDiscovery {
           this.bc.postMessage({ kind: 'BEACON', server: this.hostedServer, tabId: this.tabId } satisfies DirectoryBeacon);
         } catch { /* ignore */ }
       }
-      if (this.lanConnected && this.lanUrl) {
-        fetch(`${this.lanUrl}/servers/register`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(this.hostedServer),
-        }).catch(() => {});
-      }
+      this.postLanRegister(this.hostedServer);
     };
     send();
     this.hostBeaconTimer = window.setInterval(send, 1800);
@@ -320,13 +355,7 @@ export class ServerDiscovery {
         this.bc.postMessage({ kind: 'BEACON', server: this.hostedServer, tabId: this.tabId } satisfies DirectoryBeacon);
       } catch { /* ignore */ }
     }
-    if (this.lanConnected && this.lanUrl) {
-      fetch(`${this.lanUrl}/servers/register`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(this.hostedServer),
-      }).catch(() => {});
-    }
+    this.postLanRegister(this.hostedServer);
   }
 
   public stopHostingBeacon(): void {
@@ -336,18 +365,34 @@ export class ServerDiscovery {
     }
     if (this.hostedServer) {
       const sid = this.hostedServer.serverId;
+      const tok = this.hostToken;
+      const pendingReg = this.hostRegisterInFlight;
+      const targetUrl = this.lanUrl;
       this.hostedServer = null;
+      this.hostToken = null;
+      this.hostRegisterInFlight = null;
       if (this.bc) {
         try {
           this.bc.postMessage({ kind: 'CLOSED', serverId: sid, tabId: this.tabId } satisfies DirectoryBeacon);
         } catch { /* ignore */ }
       }
-      if (this.lanUrl) {
-        fetch(`${this.lanUrl}/servers/unregister`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ serverId: sid }),
-        }).catch(() => {});
+      if (targetUrl) {
+        const sendUnregister = (resolvedTok: string | null) => {
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (resolvedTok) headers['X-Host-Token'] = resolvedTok;
+          fetch(`${targetUrl}/servers/unregister`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(resolvedTok ? { serverId: sid, hostToken: resolvedTok } : { serverId: sid }),
+          }).catch(() => {});
+        };
+        if (tok) {
+          sendUnregister(tok);
+        } else if (pendingReg) {
+          void pendingReg.then((t) => sendUnregister(t)).catch(() => sendUnregister(null));
+        } else {
+          sendUnregister(null);
+        }
       }
       this.emit();
     }

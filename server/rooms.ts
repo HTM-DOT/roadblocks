@@ -145,8 +145,11 @@ export class WsRoomHub {
   private clients = new Map<string, WsClient>();
   private rooms = new Map<string, SharedRoom>();
   private gameRooms = new Map<string, ServerGameRoom>();
-  private recentEndedSessions = new Map<string, PlayerRoomSessionSummary & { endedAt: number }>();
+  private recentEndedSessions = new Map<string, PlayerRoomSessionSummary & { endedAt: number; persistedToPg?: boolean }>();
+  private pendingPgSessionWrites = new Map<string, Promise<boolean>>();
   private sessionTokens = new Map<string, { serverId: string; slot: number; clientId: string; userId: string | null; username: string; avatar: AvatarConfig; customTShirtPixels: number[] | null; expiresAt: number }>();
+  private revokedSessionTokens = new Map<string, number>();
+  private lastBroadcastPresenceKey: string | null = null;
   private isolateId = 'iso-' + crypto.randomBytes(4).toString('hex');
 
   private pgPool: Pool | null = null;
@@ -212,6 +215,9 @@ export class WsRoomHub {
       // Expire old reconnect session tokens and stale incomplete bus chunks
       for (const [tok, rec] of this.sessionTokens.entries()) {
         if (now > rec.expiresAt) this.sessionTokens.delete(tok);
+      }
+      for (const [tok, exp] of this.revokedSessionTokens.entries()) {
+        if (now > exp) this.revokedSessionTokens.delete(tok);
       }
       for (const [ck, c] of this.rxChunks.entries()) {
         if (now - c.createdAt > 15_000) this.rxChunks.delete(ck);
@@ -288,6 +294,8 @@ export class WsRoomHub {
     this.lastRxBinSeq.clear();
     this.recentEndedSessions.clear();
     this.sessionTokens.clear();
+    this.revokedSessionTokens.clear();
+    this.pendingPgSessionWrites.clear();
     for (const gr of this.gameRooms.values()) {
       void gr.dispose();
     }
@@ -511,7 +519,15 @@ export class WsRoomHub {
         this.handleBusPayload(n.payload);
       });
       await client.connect();
+      if (this.disposed) {
+        client.end().catch(() => {});
+        return;
+      }
       await client.query(`LISTEN ${BUS_CHANNEL}`);
+      if (this.disposed) {
+        client.end().catch(() => {});
+        return;
+      }
       this.listenerClient = client;
     } catch (err) {
       console.warn('[WsRoomHub] LISTEN connect failed:', (err as Error).message);
@@ -1008,8 +1024,25 @@ export class WsRoomHub {
 
   public handleConnection(ws: WebSocket, req?: IncomingMessage): void {
     const rawSocket = (ws as unknown as { _socket?: { setNoDelay?: (v: boolean) => void; remoteAddress?: string } })._socket;
-    const xff = process.env.TRUST_PROXY === '1' ? req?.headers?.['x-forwarded-for'] : undefined;
-    const forwardedIp = typeof xff === 'string' ? xff.split(',')[0].trim() : '';
+    let forwardedIp = '';
+    if (process.env.TRUST_PROXY === '1' && req?.headers) {
+      const cfHeader = req.headers['cf-connecting-ip'];
+      const cfIp = (Array.isArray(cfHeader) ? cfHeader[0] : cfHeader)?.trim() || '';
+      if (cfIp) {
+        forwardedIp = cfIp;
+      } else {
+        const xff = req.headers['x-forwarded-for'];
+        const xffStr = Array.isArray(xff) ? xff.join(',') : (typeof xff === 'string' ? xff : '');
+        if (xffStr) {
+          const parts = xffStr.split(',').map((s) => s.trim()).filter(Boolean);
+          forwardedIp = parts[parts.length - 1] || '';
+        }
+        if (!forwardedIp) {
+          const realIp = req.headers['x-real-ip'];
+          forwardedIp = (Array.isArray(realIp) ? realIp[0] : realIp)?.trim() || '';
+        }
+      }
+    }
     const clientIp = forwardedIp || req?.socket?.remoteAddress || rawSocket?.remoteAddress || '';
     if (clientIp) {
       const curCount = this.wsCountByIp.get(clientIp) || 0;
@@ -1480,6 +1513,11 @@ export class WsRoomHub {
         this.sendJson(client.ws, { type: 'room_error', error: 'Reconnect token does not match current account.' });
         return;
       }
+      const revokedExp = this.revokedSessionTokens.get(tok);
+      if (revokedExp && Date.now() <= revokedExp) {
+        this.sendJson(client.ws, { type: 'room_error', error: 'Reconnect token has been revoked.' });
+        return;
+      }
       const tokenRec = this.sessionTokens.get(tok);
       if (
         tokenRec &&
@@ -1496,14 +1534,34 @@ export class WsRoomHub {
         if (!room) return { action: 'noop', result: { ok: false, error: 'Room ended while disconnected.' } };
         const memberList = Object.values(room.members);
         if (room.isPrivate) {
+          const isCreator =
+            (room.creatorUserId !== null && room.creatorUserId !== undefined && client.userId === room.creatorUserId) ||
+            ((room.creatorUserId === null || room.creatorUserId === undefined) && Boolean(room.creatorClientId) && client.id === room.creatorClientId);
+          const creatorRec = room.creatorUserId ? this.repo.findUserById(room.creatorUserId) : undefined;
+          const clientRec = client.userId ? this.repo.findUserById(client.userId) : undefined;
+          if (!isCreator && creatorRec && clientRec && this.repo.isBlockedBetween(creatorRec, clientRec)) {
+            return { action: 'noop', result: { ok: false, error: 'Cannot rejoin private server without valid membership.' } };
+          }
           const hasValidSessionToken = Boolean(
             tokenRec && tokenRec.serverId === room.serverId && (tokenRec.userId ?? '') === clientUserId
           );
           const isExistingMember = memberList.some(
             (m) => (m.userId !== null && m.userId === client.userId) || m.id === client.id
           );
-          const isVerifiedUser = Boolean(verified.userId && verified.userId === clientUserId);
-          if (!hasValidSessionToken && !isExistingMember && !isVerifiedUser) {
+          let isCrossIsolateAuthorized = false;
+          if (!tokenRec && (this.pgPool || this.busAdapter) && client.userId) {
+            if (isCreator) {
+              isCrossIsolateAuthorized = true;
+            } else if (room.creatorUserId && !this.repo.isBlockedBetween(creatorRec, clientRec)) {
+              isCrossIsolateAuthorized = this.repo.state.friendships.some(
+                (f) =>
+                  f.status === 'accepted' &&
+                  ((f.fromUserId === room.creatorUserId && f.toUserId === client.userId) ||
+                    (f.fromUserId === client.userId && f.toUserId === room.creatorUserId))
+              );
+            }
+          }
+          if (!hasValidSessionToken && !isExistingMember && !isCrossIsolateAuthorized) {
             return { action: 'noop', result: { ok: false, error: 'Cannot rejoin private server without valid membership.' } };
           }
         }
@@ -1895,9 +1953,27 @@ export class WsRoomHub {
     this.sessionTokens.set(token, entry);
   }
 
+  private markTokenRevoked(tok: string, expiresAt: number): void {
+    if (this.revokedSessionTokens.size >= MAX_SESSION_TOKENS) {
+      const now = Date.now();
+      for (const [k, exp] of this.revokedSessionTokens.entries()) {
+        if (now > exp) this.revokedSessionTokens.delete(k);
+      }
+      while (this.revokedSessionTokens.size >= MAX_SESSION_TOKENS) {
+        const oldest = this.revokedSessionTokens.keys().next().value;
+        if (oldest === undefined) break;
+        this.revokedSessionTokens.delete(oldest);
+      }
+    }
+    this.revokedSessionTokens.set(tok, expiresAt);
+  }
+
   private deleteSessionTokensForRoom(serverId: string): void {
     for (const [tok, rec] of this.sessionTokens.entries()) {
-      if (rec.serverId === serverId) this.sessionTokens.delete(tok);
+      if (rec.serverId === serverId) {
+        this.sessionTokens.delete(tok);
+        this.markTokenRevoked(tok, rec.expiresAt);
+      }
     }
   }
 
@@ -1905,6 +1981,16 @@ export class WsRoomHub {
     for (const [tok, rec] of this.sessionTokens.entries()) {
       if (rec.clientId === clientId && (!serverId || rec.serverId === serverId)) {
         this.sessionTokens.delete(tok);
+        this.markTokenRevoked(tok, rec.expiresAt);
+      }
+    }
+  }
+
+  private deleteSessionTokensForUser(userId: string, serverId?: string): void {
+    for (const [tok, rec] of this.sessionTokens.entries()) {
+      if (rec.userId === userId && (!serverId || rec.serverId === serverId)) {
+        this.sessionTokens.delete(tok);
+        this.markTokenRevoked(tok, rec.expiresAt);
       }
     }
   }
@@ -1947,8 +2033,8 @@ export class WsRoomHub {
     this.recentEndedSessions.set(key, { ...summary, endedAt: now });
   }
 
-  private async persistEndedSessionToPg(userId: string, summary: PlayerRoomSessionSummary): Promise<void> {
-    if (!(await this.ensurePgSchema())) return;
+  private async persistEndedSessionToPg(userId: string, summary: PlayerRoomSessionSummary): Promise<boolean> {
+    if (!(await this.ensurePgSchema())) return false;
     const key = `${userId}:${summary.placeId}`;
     try {
       await this.pgPool!.query(
@@ -1974,17 +2060,34 @@ export class WsRoomHub {
            updated_at = NOW()`,
         [key, userId, summary.placeId, JSON.stringify(summary)]
       );
+      const localRec = this.recentEndedSessions.get(key);
+      if (localRec) localRec.persistedToPg = true;
+      return true;
     } catch (err) {
       console.warn('[WsRoomHub] persistEndedSessionToPg failed:', (err as Error).message);
+      return false;
     }
   }
 
   private recordEndedSession(userId: string, summary: PlayerRoomSessionSummary): void {
     this.mergeEndedSessionLocal(userId, summary);
+    const key = `${userId}:${summary.placeId}`;
     if (this.pgPool) {
-      void this.persistEndedSessionToPg(userId, summary);
-    }
-    if (this.busAdapter || this.pgPool) {
+      const prev = this.pendingPgSessionWrites.get(key) ?? Promise.resolve(true);
+      const writePromise = prev
+        .catch(() => false)
+        .then(() => this.persistEndedSessionToPg(userId, summary))
+        .then((persisted) => {
+          this.publishBus({ kind: 'verified_session', from: this.isolateId, userId, summary });
+          return persisted;
+        })
+        .finally(() => {
+          if (this.pendingPgSessionWrites.get(key) === writePromise) {
+            this.pendingPgSessionWrites.delete(key);
+          }
+        });
+      this.pendingPgSessionWrites.set(key, writePromise);
+    } else if (this.busAdapter) {
       this.publishBus({ kind: 'verified_session', from: this.isolateId, userId, summary });
     }
   }
@@ -2016,11 +2119,18 @@ export class WsRoomHub {
 
   public async consumeVerifiedSessionAsync(userId: string, placeId: string): Promise<PlayerRoomSessionSummary | null> {
     if (!userId || !placeId) return null;
+    const key = `${userId}:${placeId}`;
+    const pendingWrite = this.pendingPgSessionWrites.get(key);
+    if (pendingWrite) {
+      await pendingWrite.catch(() => false);
+    }
     const active = this.consumeActiveRoomSessionLocal(userId, placeId);
+    const localRecBefore = this.recentEndedSessions.get(key);
+    const wasPersistedToPg = Boolean(localRecBefore?.persistedToPg);
     const localEnded = this.consumeEndedSessionLocal(userId, placeId);
     let pgEnded: PlayerRoomSessionSummary | null = null;
+    let pgQueriedOk = false;
     if (this.pgPool && (await this.ensurePgSchema())) {
-      const key = `${userId}:${placeId}`;
       try {
         const res = await this.pgPool.query(
           `DELETE FROM roadblocks_verified_sessions
@@ -2028,6 +2138,7 @@ export class WsRoomHub {
            RETURNING summary`,
           [key]
         );
+        pgQueriedOk = true;
         if (res.rows[0]?.summary) {
           pgEnded = res.rows[0].summary as PlayerRoomSessionSummary;
         }
@@ -2035,8 +2146,9 @@ export class WsRoomHub {
         console.warn('[WsRoomHub] consumeVerifiedSessionAsync PG query failed:', (err as Error).message);
       }
     }
-    // Postgres is authoritative for ended sessions when present; never sum localEnded + pgEnded (avoids 2x inflation).
-    const ended = pgEnded ?? localEnded;
+    // Postgres is authoritative once persisted; never fall back to localEnded after a successful PG write + query
+    // (otherwise an already-consumed PG session could be double-claimed locally).
+    const ended = pgEnded ?? (pgQueriedOk && wasPersistedToPg ? null : localEnded);
     const result = active && ended ? this.mergeSessionSummaries(active, ended) : (active ?? ended);
     if (result && (this.busAdapter || this.pgPool)) {
       this.publishBus({ kind: 'verified_session_consumed', from: this.isolateId, userId, placeId });
@@ -2140,6 +2252,7 @@ export class WsRoomHub {
 
   /** Admin portal: closes every socket of a user (the close handler removes them from rooms). */
   public disconnectUser(userId: string, reason: string): number {
+    this.deleteSessionTokensForUser(userId);
     let n = 0;
     for (const c of this.clients.values()) {
       if (c.userId === userId) {
@@ -2191,7 +2304,11 @@ export class WsRoomHub {
         if (m.userId) onlineIds.add(m.userId);
       }
     }
-    const payload = JSON.stringify({ type: 'presence_list', onlineUsers: Array.from(onlineIds) });
+    const sortedIds = Array.from(onlineIds).sort();
+    const key = sortedIds.join(',');
+    if (key === this.lastBroadcastPresenceKey) return;
+    this.lastBroadcastPresenceKey = key;
+    const payload = JSON.stringify({ type: 'presence_list', onlineUsers: sortedIds });
     for (const c of this.clients.values()) {
       if (c.ws.readyState === WebSocket.OPEN) {
         c.ws.send(payload);

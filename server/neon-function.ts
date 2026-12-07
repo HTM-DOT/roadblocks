@@ -11,16 +11,15 @@ export const MAX_PROXY_BODY_BYTES = 16 * 1024 * 1024;
 export const MAX_WS_PAYLOAD_BYTES = 64 * 1024;
 
 export function extractClientIpFromRequest(request: Request): string {
+  const cfIp = request.headers.get('cf-connecting-ip')?.trim();
+  if (cfIp) return cfIp;
   const xff = request.headers.get('x-forwarded-for');
   if (xff) {
-    const first = xff.split(',')[0]?.trim();
-    if (first) return first;
+    const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+    const rightmost = parts[parts.length - 1];
+    if (rightmost) return rightmost;
   }
-  return (
-    request.headers.get('cf-connecting-ip')?.trim() ||
-    request.headers.get('x-real-ip')?.trim() ||
-    ''
-  );
+  return request.headers.get('x-real-ip')?.trim() || '';
 }
 
 export async function readBoundedBody(
@@ -88,6 +87,8 @@ export class NeonWsAdapter extends EventEmitter {
 
   constructor(sock: globalThis.WebSocket, maxPayloadBytes = MAX_WS_PAYLOAD_BYTES) {
     super();
+    // Prevent uncaught EventEmitter 'error' crash if socket errors before 'open' attaches hub listeners
+    this.on('error', () => {});
     this.sock = sock;
     this.maxPayloadBytes = maxPayloadBytes;
 

@@ -87,10 +87,14 @@ const MAX_SCRIPT_STR_LEN = 1024;
 const MAX_GLOBAL_VARS = 256;
 const MAX_PLAYER_VARS = 128;
 
+function finiteOrZero(v: number): number {
+  return Number.isFinite(v) ? v : 0;
+}
+
 function clampScriptValue(v: number | string | boolean): number | string {
   if (typeof v === 'boolean') return v ? 1 : 0;
   if (typeof v === 'string') return v.length > MAX_SCRIPT_STR_LEN ? v.slice(0, MAX_SCRIPT_STR_LEN) : v;
-  return v;
+  return finiteOrZero(v);
 }
 
 interface ExecFrame {
@@ -1087,17 +1091,17 @@ export class BlockScriptRuntime {
         const a = this.evalNum(node, 'a', world, th, nextDepth);
         const b = this.evalNum(node, 'b', world, th, nextDepth);
         const fn = String(node.fields.fn || '+');
-        if (fn === '+') return a + b;
-        if (fn === '-') return a - b;
-        if (fn === '*') return a * b;
-        if (fn === '/') return b !== 0 ? a / b : 0;
-        if (fn === 'mod') return b !== 0 ? a % b : 0;
+        if (fn === '+') return finiteOrZero(a + b);
+        if (fn === '-') return finiteOrZero(a - b);
+        if (fn === '*') return finiteOrZero(a * b);
+        if (fn === '/') return b !== 0 ? finiteOrZero(a / b) : 0;
+        if (fn === 'mod') return b !== 0 ? finiteOrZero(a % b) : 0;
         return 0;
       }
       case 'op_random': {
         const mn = this.evalNum(node, 'min', world, th, nextDepth);
         const mx = this.evalNum(node, 'max', world, th, nextDepth);
-        return Math.floor(mn + world.rand() * (mx - mn + 1));
+        return finiteOrZero(Math.floor(mn + world.rand() * (mx - mn + 1)));
       }
       case 'op_cmp': {
         const a = this.evalNum(node, 'a', world, th, nextDepth);
@@ -1143,7 +1147,7 @@ export class BlockScriptRuntime {
         if (fn === 'cos') return round4(Math.cos((a * Math.PI) / 180));
         if (fn === 'sqrt') return a >= 0 ? Math.sqrt(a) : 0;
         if (fn === 'sign') return Math.sign(a);
-        if (fn === 'pow2') return a * a;
+        if (fn === 'pow2') return finiteOrZero(a * a);
         return round4(Math.sin((a * Math.PI) / 180));
       }
       case 'op_minmax': {
@@ -1155,7 +1159,7 @@ export class BlockScriptRuntime {
         const a = this.evalNum(node, 'a', world, th, nextDepth);
         const b = this.evalNum(node, 'b', world, th, nextDepth);
         const t = this.evalNum(node, 't', world, th, nextDepth);
-        return a + (b - a) * t;
+        return finiteOrZero(a + (b - a) * t);
       }
       case 'op_str_cmp': {
         const a = this.evalStr(node, 'a', world, th, nextDepth);
@@ -1170,7 +1174,7 @@ export class BlockScriptRuntime {
       case 'op_random_float': {
         const mn = this.evalNum(node, 'min', world, th, nextDepth);
         const mx = this.evalNum(node, 'max', world, th, nextDepth);
-        return round3(mn + world.rand() * (mx - mn));
+        return finiteOrZero(round3(mn + world.rand() * (mx - mn)));
       }
       default: return 0;
     }
@@ -1868,7 +1872,7 @@ export class BlockScriptRuntime {
         const k = String(node.fields.name || 'x').slice(0, 64);
         if (!this.globals.has(k) && this.globals.size >= MAX_GLOBAL_VARS) return;
         const cur = Number(this.globals.get(k) ?? 0) || 0;
-        const next = cur + this.evalNum(node, 'by', world, th);
+        const next = finiteOrZero(cur + this.evalNum(node, 'by', world, th));
         this.globals.set(k, next);
         this.hooks.onGlobalVarChange?.(k, next);
         return;
