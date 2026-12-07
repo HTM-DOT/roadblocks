@@ -132,6 +132,23 @@ test('pgSslOption disables TLS for Fly private network and sslmode=disable, enab
   assert.deepEqual(pgSslOption('postgres://u:p@ep-cool.us-east-1.aws.neon.tech/neondb'), { rejectUnauthorized: false });
 });
 
+test('deleteUser removes the account, its sessions and friendships; refuses owners of places', async () => {
+  const repo = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', new FakePgPool()));
+  const bot = repo.createUser('ClickBot1', 'secret123');
+  const keep = repo.createUser('KeepMe1', 'secret123');
+  const owner = repo.createUser('PlaceOwner', 'secret123');
+  repo.upsertPlace(makePlace('del-p1', owner.id));
+  repo.createSession(bot.id);
+  repo.state.friendships.push({ id: 'f1', fromUserId: bot.id, toUserId: keep.id, status: 'accepted', createdAt: Date.now() });
+  assert.equal(repo.deleteUser(owner.id), false, 'owner of a place must be refused');
+  assert.equal(repo.deleteUser(bot.id), true);
+  assert.equal(repo.findUserById(bot.id), undefined);
+  assert.equal(Object.values(repo.state.sessions).some((s) => s.userId === bot.id), false);
+  assert.equal(repo.state.friendships.length, 0);
+  assert.equal(repo.deleteUser(bot.id), false, 'already deleted');
+  assert.ok(repo.findUserById(keep.id), 'other accounts untouched');
+});
+
 test('Gamepasses round-trip in LocalFileBackend and PostgresBackend', async () => {
   // 1. LocalFileBackend round-trip in os.tmpdir()
   const tmpFile = path.join(os.tmpdir(), `roadblocks-gp-db-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);

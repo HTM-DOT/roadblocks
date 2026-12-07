@@ -373,7 +373,7 @@ function renderLimitedBadge(item: UnifiedCatalogItem): string {
   if (!m) {
     if (item.bundleStockMeta) {
       const left = Math.max(0, item.bundleStockMeta.stock - item.bundleStockMeta.minted);
-      return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-extrabold bg-rb-warning text-white inline-flex items-center gap-1 tabular-nums">LIMITED U · ${left > 0 ? `${left}/${item.bundleStockMeta.stock}` : 'SOLD OUT'}</span>`;
+      return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-rb-warning text-white inline-flex items-center gap-1 tabular-nums">LIMITED U · ${left > 0 ? `${left}/${item.bundleStockMeta.stock}` : 'SOLD OUT'}</span>`;
     }
     if (item.offSale) return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#475569] text-white">OFF SALE</span>`;
     if (item.kind === 'custom-tshirt') return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-rb-navy text-white">Community</span>`;
@@ -381,17 +381,17 @@ function renderLimitedBadge(item: UnifiedCatalogItem): string {
   }
   if (m.status === 'limited-u') {
     const left = Math.max(0, (m.stock ?? 0) - m.minted);
-    return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-extrabold bg-rb-warning text-white inline-flex items-center gap-1 tabular-nums">LIMITED U · ${left > 0 ? `${left}/${m.stock}` : 'SOLD OUT'}</span>`;
+    return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-rb-warning text-white inline-flex items-center gap-1 tabular-nums">LIMITED U · ${left > 0 ? `${left}/${m.stock}` : 'SOLD OUT'}</span>`;
   }
   if (m.status === 'limited') {
-    return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-extrabold bg-[#15803d] text-white inline-flex items-center gap-1">LIMITED</span>`;
+    return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#15803d] text-white inline-flex items-center gap-1">LIMITED</span>`;
   }
   if (m.status === 'scheduled' && m.scheduledLimitedAt !== undefined) {
     const rem = m.scheduledLimitedAt - Date.now();
     if (rem <= 0) {
-      return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-extrabold bg-[#15803d] text-white">LIMITED</span>`;
+      return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#15803d] text-white">LIMITED</span>`;
     }
-    return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-extrabold bg-[#b91c1c] text-white tabular-nums">LIMITED IN ${formatCountdown(rem)}</span>`;
+    return `<span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#b91c1c] text-white tabular-nums">LIMITED IN ${formatCountdown(rem)}</span>`;
   }
   return '';
 }
@@ -426,7 +426,7 @@ export function renderCatalogBrowseView(
       <div class="rbx-panel p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div>
           <h1 class="text-xl font-bold text-[#16202c]">Roadblocks Catalog ${isOffline ? '<span class="text-xs font-bold px-2 py-0.5 rounded bg-[#fef3c7] text-[#92400e] border border-[#f59e0b] ml-1">Local</span>' : ''}</h1>
-          <p class="text-xs text-[#556375]">Single-currency economy · Limited &amp; Limited-U collectibles · Hats/T-Shirts/Bundles by <strong>Klautthe</strong> · Faces by <strong>Jemni</strong>.</p>
+          <p class="text-xs text-rb-text-3">Single-currency economy · Limited &amp; Limited-U collectibles · Hats/T-Shirts/Bundles by <strong>Klautthe</strong> · Faces by <strong>Jemni</strong>.</p>
         </div>
         <div class="flex flex-wrap lg:flex-nowrap items-center gap-1.5 shrink-0">
           <input id="catm-search" type="search" aria-label="Search catalog" value="${esc(state.search)}" placeholder="Search Catalog..."
@@ -498,7 +498,7 @@ export function renderCatalogBrowseView(
 
     const hydrationSpecs = new Map<string, AvatarHydrationSpec>();
     gridEl.innerHTML = filtered.length === 0
-      ? `<div class="col-span-full rbx-panel p-8 text-center text-xs text-[#556375]">No Catalog items match your filter.</div>`
+      ? `<div class="col-span-full rbx-panel p-8 text-center text-xs text-rb-text-3">No Catalog items match your filter.</div>`
       : filtered.map((item) => {
           const owned = isItemOwned(item);
           const equipped = isItemEquipped(item);
@@ -513,7 +513,7 @@ export function renderCatalogBrowseView(
               cacheKey,
             });
           }
-          const priceColor = item.currency === 'bux' ? 'text-[#15803d]' : 'text-[#b45309]';
+          const priceColor = item.currency === 'bux' ? 'text-[#15803d]' : 'text-rb-warning';
           const footerLeft = item.offSale
             ? (item.bestResaleBux !== null
                 ? `<span class="text-[#15803d] tabular-nums">From ${item.bestResaleBux.toLocaleString('en-US')} R$</span>`
@@ -533,9 +533,9 @@ export function renderCatalogBrowseView(
               </div>
               <div class="p-2.5 flex-1 flex flex-col justify-between gap-1">
                 <div>
-                  <div class="text-xs font-extrabold text-[#143d70] truncate">${esc(item.name)}</div>
+                  <div class="text-xs font-bold text-[#143d70] truncate">${esc(item.name)}</div>
                   <div class="text-[11px] text-[#5d6b7d] flex items-center gap-1">
-                    <span>By <span class="text-[#196ec7] font-bold">${esc(item.creator)}</span></span>
+                    <span>By <span class="text-rb-blue font-bold">${esc(item.creator)}</span></span>
                     ${item.isOfficialCreator ? '<span class="rb-official-pill">OFFICIAL</span>' : ''}
                   </div>
                 </div>
@@ -611,7 +611,7 @@ export function mountCatalogItemDetailView(
 ): { dispose: () => void } {
   const item = getAllCatalogItems().find((x) => x.key === itemKey);
   if (!item) {
-    container.innerHTML = `<div class="rbx-panel p-6 text-center text-sm">Catalog item not found. <button id="cid-back" class="text-[#196ec7] underline font-bold cursor-pointer">Back to Catalog</button></div>`;
+    container.innerHTML = `<div class="rbx-panel p-6 text-center text-sm">Catalog item not found. <button id="cid-back" class="text-rb-blue underline font-bold cursor-pointer">Back to Catalog</button></div>`;
     container.querySelector('#cid-back')?.addEventListener('click', cb.onBackToCatalog);
     return { dispose: () => {} };
   }
@@ -666,33 +666,33 @@ export function mountCatalogItemDetailView(
   };
 
   const statusPillHtml = meta?.status === 'limited-u'
-    ? `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-extrabold uppercase bg-rb-warning text-white tabular-nums">LIMITED U · ${remainingStock > 0 ? `${remainingStock} / ${meta.stock} LEFT` : 'SOLD OUT'}</span>`
+    ? `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-bold uppercase bg-rb-warning text-white tabular-nums">LIMITED U · ${remainingStock > 0 ? `${remainingStock} / ${meta.stock} LEFT` : 'SOLD OUT'}</span>`
     : item.bundleStockMeta
-      ? `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-extrabold uppercase bg-rb-warning text-white tabular-nums">LIMITED U · ${bundleRemaining > 0 ? `${bundleRemaining} / ${item.bundleStockMeta.stock} LEFT` : 'SOLD OUT'}</span>`
+      ? `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-bold uppercase bg-rb-warning text-white tabular-nums">LIMITED U · ${bundleRemaining > 0 ? `${bundleRemaining} / ${item.bundleStockMeta.stock} LEFT` : 'SOLD OUT'}</span>`
       : meta?.status === 'limited'
-        ? `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-extrabold uppercase bg-[#15803d] text-white">LIMITED</span>`
+        ? `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-bold uppercase bg-[#15803d] text-white">LIMITED</span>`
         : meta?.status === 'scheduled' && meta.scheduledLimitedAt !== undefined
-          ? `<span id="cid-countdown-pill" class="px-2 py-0.5 rounded-xs text-rb-sm font-extrabold uppercase bg-[#b91c1c] text-white tabular-nums">GOING LIMITED IN ${formatCountdown(meta.scheduledLimitedAt - Date.now())}</span>`
+          ? `<span id="cid-countdown-pill" class="px-2 py-0.5 rounded-xs text-rb-sm font-bold uppercase bg-[#b91c1c] text-white tabular-nums">GOING LIMITED IN ${formatCountdown(meta.scheduledLimitedAt - Date.now())}</span>`
           : '';
 
   const priceBlockHtml = item.offSale
     ? (item.bundleOnly && !isLimitedActive && item.bestResaleBux === null
-        ? `<span class="text-xl font-extrabold text-rb-text-3">Off Sale (Bundle Sold Out)</span>`
-        : `<span class="text-xl font-extrabold text-[#15803d] tabular-nums">${item.bestResaleBux !== null ? `${item.bestResaleBux.toLocaleString('en-US')} R$` : 'Off Sale'}</span>
-           ${item.bestResaleBux !== null ? `<span class="text-[11px] font-bold text-[#556375]">Best Reseller Price</span>` : ''}
-           ${item.rapBux !== null ? `<span class="text-xs font-extrabold text-[#0f766e] tabular-nums">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`)
+        ? `<span class="text-xl font-bold text-rb-text-3">Off Sale (Bundle Sold Out)</span>`
+        : `<span class="text-xl font-bold text-[#15803d] tabular-nums">${item.bestResaleBux !== null ? `${item.bestResaleBux.toLocaleString('en-US')} R$` : 'Off Sale'}</span>
+           ${item.bestResaleBux !== null ? `<span class="text-[11px] font-bold text-rb-text-3">Best Reseller Price</span>` : ''}
+           ${item.rapBux !== null ? `<span class="text-xs font-bold text-[#0f766e] tabular-nums">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`)
     : (item.bundleOnly
-        ? `<span class="text-xl font-extrabold text-rb-blue-dark">Bundle Only</span>
-           ${item.rapBux !== null ? `<span class="text-xs font-extrabold text-[#0f766e] tabular-nums">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`
-        : `<span class="text-xl font-extrabold tabular-nums ${item.currency === 'bux' ? 'text-[#15803d]' : 'text-[#b45309]'}">${formatItemPrice(item)}</span>
-           ${item.rapBux !== null ? `<span class="text-xs font-extrabold text-[#0f766e] tabular-nums">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`);
+        ? `<span class="text-xl font-bold text-rb-blue-dark">Bundle Only</span>
+           ${item.rapBux !== null ? `<span class="text-xs font-bold text-[#0f766e] tabular-nums">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`
+        : `<span class="text-xl font-bold tabular-nums ${item.currency === 'bux' ? 'text-[#15803d]' : 'text-rb-warning'}">${formatItemPrice(item)}</span>
+           ${item.rapBux !== null ? `<span class="text-xs font-bold text-[#0f766e] tabular-nums">· RAP: ${item.rapBux.toLocaleString('en-US')} R$</span>` : ''}`);
 
   container.innerHTML = `
     <div class="space-y-4">
-      <div class="text-xs text-[#556375] flex items-center gap-1.5">
-        <button id="cid-back" type="button" class="text-[#196ec7] font-bold hover:underline cursor-pointer">Catalog</button>
+      <div class="text-xs text-rb-text-3 flex items-center gap-1.5">
+        <button id="cid-back" type="button" class="text-rb-blue font-bold hover:underline cursor-pointer">Catalog</button>
         <span>&rsaquo;</span>
-        <span class="font-bold text-[#1d2430]">${esc(item.name)}</span>
+        <span class="font-bold text-rb-text">${esc(item.name)}</span>
       </div>
 
       <section class="rbx-panel p-5 grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -715,7 +715,7 @@ export function mountCatalogItemDetailView(
               </button>
             </div>
           </div>
-          ${item.customPixels ? `<div class="flex items-center gap-2 text-xs text-[#556375]"><span>16×16 Pixel Art Decal:</span><canvas id="cid-px" width="48" height="48" class="border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas></div>` : ''}
+          ${item.customPixels ? `<div class="flex items-center gap-2 text-xs text-rb-text-3"><span>16×16 Pixel Art Decal:</span><canvas id="cid-px" width="48" height="48" class="border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas></div>` : ''}
         </div>
 
         <div class="lg:col-span-7 flex flex-col gap-4">
@@ -727,8 +727,8 @@ export function mountCatalogItemDetailView(
                 ${statusPillHtml}
               </div>
               <h1 class="text-2xl font-bold text-[#16202c] mt-1">${esc(item.name)}</h1>
-              <div class="text-xs text-[#556375] mt-0.5 flex items-center gap-1.5 flex-wrap">
-                <span>By <button id="cid-creator" type="button" class="text-[#196ec7] font-bold hover:underline cursor-pointer">${esc(item.creator)}</button></span>
+              <div class="text-xs text-rb-text-3 mt-0.5 flex items-center gap-1.5 flex-wrap">
+                <span>By <button id="cid-creator" type="button" class="text-rb-blue font-bold hover:underline cursor-pointer">${esc(item.creator)}</button></span>
                 ${item.isOfficialCreator ? '<span class="rb-official-pill">OFFICIAL</span>' : ''}
                 <span class="tabular-nums">· <strong>${item.sales}</strong> Sales</span>
                 ${myInstances.length > 0 ? `<span class="tabular-nums">· <strong>${myInstances.length}</strong> Owned ${myInstances.length === 1 ? 'Copy' : 'Copies'}</span>` : ''}
@@ -760,7 +760,7 @@ export function mountCatalogItemDetailView(
             <div class="pt-3 border-t border-[#d0d7e0] space-y-3">
               <div class="flex items-center justify-between">
                 <h2 class="text-sm font-bold text-[#16202c]">Resellers (${itemListings.length})</h2>
-                <span class="text-[11px] text-[#556375]">30% marketplace fee · R$ only</span>
+                <span class="text-[11px] text-rb-text-3">30% marketplace fee · R$ only</span>
               </div>
               ${itemListings.length === 0
                 ? `<div class="rbx-subpanel p-3 text-xs text-rb-text-3">No copies currently listed for resale.</div>`
@@ -770,11 +770,11 @@ export function mountCatalogItemDetailView(
                       return `
                         <div class="rbx-subpanel p-2.5 flex items-center justify-between gap-2 text-xs">
                           <div class="flex items-center gap-2 min-w-0">
-                            ${l.serial !== null ? `<span class="px-1.5 py-0.5 rounded-xs bg-[#fef3c7] text-[#92400e] font-extrabold text-[11px] tabular-nums">#${l.serial}</span>` : ''}
-                            <button type="button" data-open-user="${esc(l.sellerName)}" class="font-bold text-[#196ec7] hover:underline truncate cursor-pointer">${esc(l.sellerName)}</button>
+                            ${l.serial !== null ? `<span class="px-1.5 py-0.5 rounded-xs bg-[#fef3c7] text-[#92400e] font-bold text-[11px] tabular-nums">#${l.serial}</span>` : ''}
+                            <button type="button" data-open-user="${esc(l.sellerName)}" class="font-bold text-rb-blue hover:underline truncate cursor-pointer">${esc(l.sellerName)}</button>
                           </div>
                           <div class="flex items-center gap-2 shrink-0">
-                            <span class="font-extrabold text-[#15803d] tabular-nums">${l.priceBux.toLocaleString('en-US')} R$</span>
+                            <span class="font-bold text-[#15803d] tabular-nums">${l.priceBux.toLocaleString('en-US')} R$</span>
                             ${isMine
                               ? `<button type="button" data-cancel-resale="${esc(l.instanceId)}" class="rbx-btn-grey px-2.5 py-1 rounded text-[11px]">Unlist</button>`
                               : `<button type="button" data-buy-resale="${esc(l.instanceId)}" data-resale-price="${l.priceBux}" data-resale-seller="${esc(l.sellerName)}" ${l.serial !== null ? `data-resale-serial="${l.serial}"` : ''} class="rbx-btn-play px-3 py-1 rounded text-[11px]">Buy</button>`
@@ -795,7 +795,7 @@ export function mountCatalogItemDetailView(
                       return `
                         <div class="rbx-subpanel p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs" data-inst-row="${esc(inst.id)}">
                           <div class="font-bold text-[#1e293b]">
-                            ${inst.serial !== null ? `Serial <span class="text-[#b45309] tabular-nums">#${inst.serial}</span>` : 'Limited Copy'}
+                            ${inst.serial !== null ? `Serial <span class="text-rb-warning tabular-nums">#${inst.serial}</span>` : 'Limited Copy'}
                             ${inst.resalePriceBux !== null ? `<span class="ml-1.5 text-[11px] text-[#15803d] tabular-nums">(Listed: ${inst.resalePriceBux.toLocaleString('en-US')} R$)</span>` : ''}
                           </div>
                           <div class="flex items-center gap-1.5">
@@ -811,7 +811,7 @@ export function mountCatalogItemDetailView(
                 </div>
               ` : ''}
             </div>
-          ` : (isLimitedActive && isOffline ? `<div class="pt-3 border-t border-[#d0d7e0] text-xs text-[#556375]">Resale &amp; Trading for Limited items are available in <strong>Online Mode</strong>.</div>` : '')}
+          ` : (isLimitedActive && isOffline ? `<div class="pt-3 border-t border-[#d0d7e0] text-xs text-rb-text-3">Resale &amp; Trading for Limited items are available in <strong>Online Mode</strong>.</div>` : '')}
 
           ${!isOffline ? `
             <div class="pt-3 border-t border-[#d0d7e0] space-y-2.5">
@@ -821,9 +821,9 @@ export function mountCatalogItemDetailView(
                   class="flex-1 rb-input px-2.5 py-1.5 text-xs" />
                 <button type="submit" class="rbx-btn-blue px-3.5 py-1.5 rounded text-xs">Post</button>
               </form>
-              <div id="cid-comments-list" class="space-y-2 max-h-44 overflow-y-auto text-xs text-[#556375]">Loading comments...</div>
+              <div id="cid-comments-list" class="space-y-2 max-h-44 overflow-y-auto text-xs text-rb-text-3">Loading comments...</div>
             </div>
-          ` : `<div class="pt-3 border-t border-[#d0d7e0] text-xs text-[#556375]">Item purchases in Offline Sandbox save locally to your browser profile.</div>`}
+          ` : `<div class="pt-3 border-t border-[#d0d7e0] text-xs text-rb-text-3">Item purchases in Offline Sandbox save locally to your browser profile.</div>`}
         </div>
       </section>
 
@@ -842,8 +842,8 @@ export function mountCatalogItemDetailView(
                 })()}
               </div>
               <div class="p-2">
-                <div class="text-xs font-extrabold text-[#143d70] truncate">${esc(m.name)}</div>
-                <div class="text-[11px] font-bold tabular-nums ${m.bundleOnly && !m.offSale ? 'text-rb-blue-dark' : (m.currency === 'bux' ? 'text-[#15803d]' : 'text-[#b45309]')}">${m.offSale ? (m.bestResaleBux ? `${m.bestResaleBux} R$` : 'Off Sale') : (m.bundleOnly ? 'Bundle Only' : formatItemPrice(m))}</div>
+                <div class="text-xs font-bold text-[#143d70] truncate">${esc(m.name)}</div>
+                <div class="text-[11px] font-bold tabular-nums ${m.bundleOnly && !m.offSale ? 'text-rb-blue-dark' : (m.currency === 'bux' ? 'text-[#15803d]' : 'text-rb-warning')}">${m.offSale ? (m.bestResaleBux ? `${m.bestResaleBux} R$` : 'Off Sale') : (m.bundleOnly ? 'Bundle Only' : formatItemPrice(m))}</div>
               </div>
             </article>`).join('')}
         </div>
@@ -914,12 +914,19 @@ export function mountCatalogItemDetailView(
   if (meta?.status === 'scheduled' && meta.scheduledLimitedAt !== undefined) {
     const targetAt = meta.scheduledLimitedAt;
     countdownTimer = window.setInterval(() => {
+      if (disposed || !container.isConnected) {
+        if (countdownTimer !== null) { clearInterval(countdownTimer); countdownTimer = null; }
+        return;
+      }
       const pill = container.querySelector('#cid-countdown-pill');
       if (!pill) return;
       const rem = targetAt - Date.now();
       if (rem <= 0) {
         if (countdownTimer !== null) { clearInterval(countdownTimer); countdownTimer = null; }
-        platformApi.hydrateOnlineState().then(() => cb.onOpenItem(item.key)).catch(() => {});
+        platformApi.hydrateOnlineState().then(() => {
+          if (disposed || !container.isConnected) return;
+          cb.onOpenItem(item.key);
+        }).catch(() => {});
         return;
       }
       pill.textContent = `GOING LIMITED IN ${formatCountdown(rem)}`;
@@ -1206,7 +1213,7 @@ export function mountCatalogItemDetailView(
           <div class="flex items-start gap-2 min-w-0">
             <img ${cached ? '' : `data-avatar-key="${cKey}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-7 h-7 rounded-xs border border-[#b6bec9] bg-[#9ec5eb] shrink-0" />
             <div class="min-w-0">
-              <button type="button" data-open-user="${esc(c.author)}" class="font-extrabold text-[#196ec7] hover:underline cursor-pointer">${esc(c.author)}</button>
+              <button type="button" data-open-user="${esc(c.author)}" class="font-bold text-rb-blue hover:underline cursor-pointer">${esc(c.author)}</button>
               <p class="text-[#243040] break-words">${esc(c.text)}</p>
             </div>
           </div>

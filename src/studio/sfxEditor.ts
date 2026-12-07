@@ -189,13 +189,32 @@ export class CustomSfxEditor {
     this.onChange(this.getAssets());
   }
 
+  private ensureMeterLoop(): void {
+    if (this.disposed || this.rafId !== 0) return;
+    if (!this.host.offsetParent) return;
+    this.rafId = requestAnimationFrame(this.meterTick);
+  }
+
+  private playAssetWithMeter(asset: CustomSfxAsset, loop?: boolean): void {
+    this.player.playAsset(asset, loop);
+    this.ensureMeterLoop();
+  }
+
+  private playNoteWithMeter(asset: CustomSfxAsset, note: number, duration: number): void {
+    this.player.playNotePreview(asset, note, duration);
+    this.ensureMeterLoop();
+  }
+
   private startMeterLoop(): void {
-    const tick = () => {
-      if (this.disposed) return;
-      if (!this.host.offsetParent) {
-        this.rafId = requestAnimationFrame(tick);
-        return;
-      }
+    this.ensureMeterLoop();
+  }
+
+  private meterTick = (): void => {
+    this.rafId = 0;
+    if (this.disposed) return;
+    if (!this.host.offsetParent) {
+      return;
+    }
       const { state, timeDomain, freqBins } = this.player.getTelemetry();
 
       // Draw real-time oscilloscope
@@ -275,13 +294,15 @@ export class CustomSfxEditor {
         }
       }
 
-      this.rafId = requestAnimationFrame(tick);
-    };
-    this.rafId = requestAnimationFrame(tick);
-  }
+      // Pause RAF when idle (not playing and meter settled to silence)
+      if (state.playing || state.peak > 0.001) {
+        this.rafId = requestAnimationFrame(this.meterTick);
+      }
+  };
 
   private render(): void {
     const asset = this.current();
+    this.ensureMeterLoop();
     if (this.layerStateFor !== asset.id) { this.layerStateFor = asset.id; this.layerState.selected = 0; }
     if (asset.kind === 'wave' && !asset.patch) asset.patch = patchForAsset(asset);
     const tone = this.tone();
@@ -304,7 +325,7 @@ export class CustomSfxEditor {
         <!-- Left 3 Cols: SFX Asset Library -->
         <aside class="lg:col-span-3 border-r border-[#c8d0db] bg-[#eef2f7] p-3 space-y-3 flex flex-col">
           <div class="flex items-center justify-between gap-1">
-            <span class="font-extrabold text-[#134a8a]">SFX Library (${this.assets.length}/32)</span>
+            <span class="font-bold text-rb-blue-dark">SFX Library (${this.assets.length}/32)</span>
             <button id="sfx-undo" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[11px] font-bold" ${this.undoStack.length > 0 ? '' : 'disabled'} title="Undo (Ctrl+Z)">Undo</button>
           </div>
           <div class="grid grid-cols-2 gap-1.5">
@@ -317,13 +338,13 @@ export class CustomSfxEditor {
             ${this.assets.map((a) => `
               <div data-sfx-select="${esc(a.id)}" role="button" tabindex="0" aria-pressed="${a.id === asset.id}" class="flex items-center gap-1.5 px-2 py-1.5 rounded border cursor-pointer ${
                 a.id === asset.id
-                  ? 'bg-[#dbeafe] border-[#196ec7] text-[#0f3b70]'
+                  ? 'bg-[#dbeafe] border-rb-blue text-[#0f3b70]'
                   : 'bg-white border-[#c8d0db] text-[#243040] hover:bg-[#f8fafc]'
               }">
-                <button data-sfx-quickplay="${esc(a.id)}" type="button" class="px-1.5 py-0.5 rounded bg-[#196ec7] text-white font-bold text-rb-sm" title="Audition" aria-label="Audition ${esc(a.name)}">${uiIcon('play', 'w-3 h-3')}</button>
+                <button data-sfx-quickplay="${esc(a.id)}" type="button" class="px-1.5 py-0.5 rounded bg-rb-blue text-white font-bold text-rb-sm" title="Audition" aria-label="Audition ${esc(a.name)}">${uiIcon('play', 'w-3 h-3')}</button>
                 <div class="min-w-0 flex-1">
                   <div data-sfx-item-name="${esc(a.id)}" class="font-bold truncate">${esc(a.name)}</div>
-                  <div class="text-rb-sm text-[#556375]">${a.kind === 'midi' ? `MIDI · ${a.midiNotes?.length || 0} notes` : `WAVE · ${(a.patch?.duration ?? a.duration).toFixed(2)}s`}</div>
+                  <div class="text-rb-sm text-rb-text-3">${a.kind === 'midi' ? `MIDI · ${a.midiNotes?.length || 0} notes` : `WAVE · ${(a.patch?.duration ?? a.duration).toFixed(2)}s`}</div>
                 </div>
                 ${this.assets.length > 1 ? `<button data-sfx-del="${esc(a.id)}" type="button" class="text-[#b91c1c] font-bold px-1 hover:bg-[#fee2e2] rounded" title="Delete" aria-label="Delete">${uiIcon('close', 'w-3.5 h-3.5')}</button>` : ''}
               </div>
@@ -332,16 +353,16 @@ export class CustomSfxEditor {
 
           <!-- Quick Starter Presets -->
           <div class="pt-2 border-t border-[#c8d0db] space-y-1.5">
-            <div class="font-extrabold text-[#16202c] text-[11px]">Presets</div>
+            <div class="font-bold text-[#16202c] text-[11px]">Presets</div>
             ${SFX_PRESET_GROUPS.map((g, gi) => `
               <details ${gi === 0 ? 'open' : ''} class="rounded border border-[#c8d0db] bg-white">
-                <summary class="px-2 py-1 font-bold text-[11px] text-[#134a8a] cursor-pointer select-none">${esc(g.title)} (${g.items.length})</summary>
+                <summary class="px-2 py-1 font-bold text-[11px] text-rb-blue-dark cursor-pointer select-none">${esc(g.title)} (${g.items.length})</summary>
                 <div class="flex flex-wrap gap-1 p-1.5 max-h-[140px] overflow-y-auto">
                   ${g.items.map((it) => `<button data-sfx-preset="${esc(it.id)}" type="button" class="rb-chip">${esc(it.label)}</button>`).join('')}
                 </div>
               </details>
             `).join('')}
-            <div class="font-extrabold text-[#16202c] text-[11px] pt-1">Built-in MIDI Motifs</div>
+            <div class="font-bold text-[#16202c] text-[11px] pt-1">Built-in MIDI Motifs</div>
             <div class="flex flex-wrap gap-1">
               <button data-midi-motif="fanfare" type="button" class="rb-chip">Victory Fanfare</button>
               <button data-midi-motif="boss" type="button" class="rb-chip">Boss Alert</button>
@@ -351,7 +372,7 @@ export class CustomSfxEditor {
           </div>
 
           <div class="rbx-subpanel p-2 text-rb-sm text-[#354354] bg-white">
-            <strong class="text-[#134a8a]">Use in Scripts:</strong><br/>
+            <strong class="text-rb-blue-dark">Use in Scripts:</strong><br/>
             Open <strong>Scripts</strong> → add <code>Play Custom SFX</code> and type <code id="sfx-script-name">${esc(asset.name)}</code>.
           </div>
         </aside>
@@ -362,10 +383,10 @@ export class CustomSfxEditor {
           <div class="rbx-subpanel p-2.5 bg-white flex flex-wrap items-center justify-between gap-2">
             <div class="flex flex-wrap items-center gap-2">
               <input id="sfx-name" type="text" maxlength="32" value="${esc(asset.name)}" aria-label="SFX asset name"
-                class="bg-white border border-[#aeb7c4] rounded px-2 py-1 font-extrabold text-[#16202c] w-44" />
+                class="bg-white border border-[#aeb7c4] rounded px-2 py-1 font-bold text-[#16202c] w-44" />
               <div class="inline-flex rounded border border-[#aeb7c4] overflow-hidden">
-                <button data-sfx-kind="wave" type="button" aria-pressed="${asset.kind === 'wave'}" class="px-2.5 py-1 font-bold cursor-pointer ${asset.kind === 'wave' ? 'bg-[#196ec7] text-white' : 'bg-white text-[#243040]'}">Wave Synth</button>
-                <button data-sfx-kind="midi" type="button" aria-pressed="${asset.kind === 'midi'}" class="px-2.5 py-1 font-bold cursor-pointer border-l border-[#aeb7c4] ${asset.kind === 'midi' ? 'bg-[#196ec7] text-white' : 'bg-white text-[#243040]'}">MIDI Sequence</button>
+                <button data-sfx-kind="wave" type="button" aria-pressed="${asset.kind === 'wave'}" class="px-2.5 py-1 font-bold cursor-pointer ${asset.kind === 'wave' ? 'bg-rb-blue text-white' : 'bg-white text-[#243040]'}">Wave Synth</button>
+                <button data-sfx-kind="midi" type="button" aria-pressed="${asset.kind === 'midi'}" class="px-2.5 py-1 font-bold cursor-pointer border-l border-[#aeb7c4] ${asset.kind === 'midi' ? 'bg-rb-blue text-white' : 'bg-white text-[#243040]'}">MIDI Sequence</button>
               </div>
             </div>
             <div class="flex flex-wrap items-center gap-2">
@@ -411,12 +432,12 @@ export class CustomSfxEditor {
           <!-- Hand-Drawn Custom Waveform Designer (used in BOTH Wave mode & Custom MIDI Timbre!) -->
           <div class="rbx-subpanel p-2.5 bg-white space-y-2">
             <div class="flex flex-wrap items-center justify-between gap-2 ${hideWave ? 'hidden' : ''}">
-              <span class="font-extrabold text-[#134a8a]">
+              <span class="font-bold text-rb-blue-dark">
                 ${tone ? `Layer ${this.layerState.selected + 1} ` : ''}Draw Waveform (64-sample cycle)${asset.kind === 'midi' ? ' — Used when MIDI Timbre = "My Drawn Wave"' : ''}
               </span>
               <div class="flex flex-wrap gap-1">
                 ${(['sine', 'square', 'saw', 'triangle', 'organ', 'bell', 'bass'] as const).map((sh) => `
-                  <button data-wshape="${sh}" type="button" class="px-1.5 py-0.5 rounded bg-[#f1f5f9] border border-[#cbd5e1] hover:border-[#196ec7] font-bold text-rb-sm capitalize cursor-pointer">${sh}</button>
+                  <button data-wshape="${sh}" type="button" class="px-1.5 py-0.5 rounded bg-[#f1f5f9] border border-[#cbd5e1] hover:border-rb-blue font-bold text-rb-sm capitalize cursor-pointer">${sh}</button>
                 `).join('')}
                 <button id="sfx-w-smooth" type="button" class="px-1.5 py-0.5 rounded bg-[#eff6ff] border border-[#93c5fd] text-[#1d4ed8] font-bold text-rb-sm cursor-pointer">Smooth</button>
                 <button id="sfx-w-norm" type="button" class="px-1.5 py-0.5 rounded bg-[#eff6ff] border border-[#93c5fd] text-[#1d4ed8] font-bold text-rb-sm cursor-pointer">Normalize</button>
@@ -427,7 +448,7 @@ export class CustomSfxEditor {
 
             <!-- Interactive 2-Octave Mini Piano (C4 - B5) -->
             <div class="space-y-1">
-              <div class="text-rb-sm font-bold text-[#556375]">${asset.kind === 'wave' ? 'Play the sound on the Mini Piano (click keys):' : 'Test Drawn Wave on Mini Piano (click keys):'}</div>
+              <div class="text-rb-sm font-bold text-rb-text-3">${asset.kind === 'wave' ? 'Play the sound on the Mini Piano (click keys):' : 'Test Drawn Wave on Mini Piano (click keys):'}</div>
               <div id="sfx-piano" class="flex gap-0.5 h-10 select-none">
                 ${[60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84].map((midi) => {
                   const name = midiNoteToName(midi);
@@ -449,7 +470,7 @@ export class CustomSfxEditor {
             ${tone ? `<div class="grid grid-cols-1 md:grid-cols-2 gap-3">
               <div class="rbx-subpanel p-2.5 bg-white space-y-1.5">
                 <div class="flex items-center justify-between">
-                  <span class="font-extrabold text-[#134a8a]">Pitch (±24 st)</span>
+                  <span class="font-bold text-rb-blue-dark">Pitch (±24 st)</span>
                   <div class="flex gap-1">
                     ${(['flat', 'rise', 'drop', 'laser', 'coin', 'wobble'] as const).map((p) => `
                       <button data-pcurve="${p}" type="button" class="px-1.5 py-0.5 rounded bg-[#f1f5f9] border border-[#cbd5e1] font-bold text-rb-sm capitalize cursor-pointer">${p}</button>
@@ -460,7 +481,7 @@ export class CustomSfxEditor {
               </div>
               ${ampDraw ? `<div class="rbx-subpanel p-2.5 bg-white space-y-1.5">
                 <div class="flex items-center justify-between">
-                  <span class="font-extrabold text-[#134a8a]">Volume Envelope (0–100%)</span>
+                  <span class="font-bold text-rb-blue-dark">Volume Envelope (0–100%)</span>
                   <div class="flex gap-1">
                     ${(['pluck', 'punch', 'pad', 'coin', 'boom'] as const).map((p) => `
                       <button data-acurve="${p}" type="button" class="px-1.5 py-0.5 rounded bg-[#f1f5f9] border border-[#cbd5e1] font-bold text-rb-sm capitalize cursor-pointer">${p}</button>
@@ -475,8 +496,8 @@ export class CustomSfxEditor {
             <div class="rbx-subpanel p-2.5 bg-white space-y-2">
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <span class="font-extrabold text-[#134a8a]">MIDI Piano Roll</span>
-                  <span class="text-[11px] text-[#556375] ml-2">${asset.midiNotes?.length || 0} notes · ${asset.midiBpm || 120} BPM · Drop a <code>.mid</code> file here anytime</span>
+                  <span class="font-bold text-rb-blue-dark">MIDI Piano Roll</span>
+                  <span class="text-[11px] text-rb-text-3 ml-2">${asset.midiNotes?.length || 0} notes · ${asset.midiBpm || 120} BPM · Drop a <code>.mid</code> file here anytime</span>
                 </div>
                 <button id="sfx-browse-midi" type="button" class="rbx-btn-blue px-2.5 py-1 rounded text-[11px] font-bold">Choose .mid File</button>
               </div>
@@ -484,7 +505,7 @@ export class CustomSfxEditor {
 
               ${midiTracks.length > 0 ? `
                 <div class="flex flex-wrap items-center gap-2 pt-1">
-                  <span class="font-bold text-rb-sm text-[#556375]">Tracks:</span>
+                  <span class="font-bold text-rb-sm text-rb-text-3">Tracks:</span>
                   ${midiTracks.map((tr) => {
                     const muted = (asset.midiMutedTracks || []).includes(tr);
                     const color = TRACK_COLORS[tr % TRACK_COLORS.length];
@@ -794,7 +815,7 @@ export class CustomSfxEditor {
       this.emitChange();
       this.render();
       this.onToast(`Imported "${cleanName}" (${parsed.notes.length} notes, ${parsed.bpm} BPM).`);
-      if (this.liveAudition) this.player.playAsset(asset);
+      if (this.liveAudition) this.playAssetWithMeter(asset);
     } catch (err) {
       this.onToast(`MIDI import failed: ${(err as Error).message}`);
     }
@@ -860,7 +881,7 @@ export class CustomSfxEditor {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         const found = this.assets.find((a) => a.id === btn.dataset.sfxQuickplay);
-        if (found) this.player.playAsset(found);
+        if (found) this.playAssetWithMeter(found);
       });
     });
     this.host.querySelectorAll<HTMLButtonElement>('[data-sfx-del]').forEach((btn) => {
@@ -899,7 +920,7 @@ export class CustomSfxEditor {
         this.selectedId = created.id;
         this.emitChange();
         this.render();
-        if (this.liveAudition) this.player.playAsset(created);
+        if (this.liveAudition) this.playAssetWithMeter(created);
       });
     });
     this.host.querySelectorAll<HTMLButtonElement>('[data-midi-motif]').forEach((btn) => {
@@ -923,7 +944,7 @@ export class CustomSfxEditor {
         this.selectedId = created.id;
         this.emitChange();
         this.render();
-        if (this.liveAudition) this.player.playAsset(created);
+        if (this.liveAudition) this.playAssetWithMeter(created);
       });
     });
 
@@ -963,7 +984,7 @@ export class CustomSfxEditor {
     this.host.querySelector<HTMLInputElement>('#sfx-live-aud')?.addEventListener('change', (e) => {
       this.liveAudition = (e.target as HTMLInputElement).checked;
     });
-    this.host.querySelector('#sfx-play')?.addEventListener('click', () => this.player.playAsset(asset));
+    this.host.querySelector('#sfx-play')?.addEventListener('click', () => this.playAssetWithMeter(asset));
     this.host.querySelector('#sfx-stop')?.addEventListener('click', () => {
       this.clearPlay5Timers();
       this.player.stop();
@@ -1005,7 +1026,7 @@ export class CustomSfxEditor {
     this.host.querySelectorAll<HTMLButtonElement>('[data-piano-note]').forEach((btn) => {
       const playKey = () => {
         const note = Number(btn.dataset.pianoNote) || 60;
-        this.player.playNotePreview(asset, note, 0.32);
+        this.playNoteWithMeter(asset, note, 0.32);
       };
       btn.addEventListener('pointerdown', playKey);
       btn.addEventListener('keydown', (e) => {
@@ -1034,13 +1055,13 @@ export class CustomSfxEditor {
         this.drawPitchCurve(-1);
       }, () => {
         this.emitChange();
-        if (this.liveAudition) this.player.playAsset(asset);
+        if (this.liveAudition) this.playAssetWithMeter(asset);
       }, () => this.pushUndo());
       this.wireDrawableCanvas(this.ampCanvas, this.getAmp(), 0, 1, () => {
         this.drawAmpCurve(-1);
       }, () => {
         this.emitChange();
-        if (this.liveAudition) this.player.playAsset(asset);
+        if (this.liveAudition) this.playAssetWithMeter(asset);
       }, () => this.pushUndo());
 
       this.host.querySelectorAll<HTMLButtonElement>('[data-pcurve]').forEach((btn) => {
@@ -1049,7 +1070,7 @@ export class CustomSfxEditor {
           this.setPitch(makeDefaultPitchCurve(btn.dataset.pcurve as Parameters<typeof makeDefaultPitchCurve>[0]));
           this.drawPitchCurve(-1);
           this.emitChange();
-          if (this.liveAudition) this.player.playAsset(asset);
+          if (this.liveAudition) this.playAssetWithMeter(asset);
         });
       });
       this.host.querySelectorAll<HTMLButtonElement>('[data-acurve]').forEach((btn) => {
@@ -1058,7 +1079,7 @@ export class CustomSfxEditor {
           this.setAmp(makeDefaultAmpCurve(btn.dataset.acurve as Parameters<typeof makeDefaultAmpCurve>[0]));
           this.drawAmpCurve(-1);
           this.emitChange();
-          if (this.liveAudition) this.player.playAsset(asset);
+          if (this.liveAudition) this.playAssetWithMeter(asset);
         });
       });
 
@@ -1096,7 +1117,7 @@ export class CustomSfxEditor {
             panelBaseline = this.cloneAssets(this.assets);
             panelBaselineJson = JSON.stringify(panelBaseline);
             this.emitChange();
-            if (this.liveAudition) this.player.playAsset(asset);
+            if (this.liveAudition) this.playAssetWithMeter(asset);
             renderLayerPanel(panelHost, asset.patch!, this.layerState, onEdit); // refresh layer summaries
             this.wirePlay5(panelHost, asset);
           }
@@ -1116,14 +1137,14 @@ export class CustomSfxEditor {
           asset.midiMutedTracks = Array.from(muted);
           this.drawMidiPianoRoll(-1);
           this.emitChange();
-          if (this.liveAudition) this.player.playAsset(asset);
+          if (this.liveAudition) this.playAssetWithMeter(asset);
         });
       });
       this.host.querySelector<HTMLSelectElement>('#sfx-m-timbre')?.addEventListener('change', (e) => {
         this.pushUndo();
         asset.midiTimbre = (e.target as HTMLSelectElement).value as CustomSfxAsset['midiTimbre'];
         this.emitChange();
-        if (this.liveAudition) this.player.playAsset(asset);
+        if (this.liveAudition) this.playAssetWithMeter(asset);
       });
       const bindMidiSlider = (id: string, lblId: string, apply: (v: number) => string) => {
         const el = this.host.querySelector<HTMLInputElement>(id);
@@ -1141,7 +1162,7 @@ export class CustomSfxEditor {
         });
         el?.addEventListener('change', () => {
           sliderUndoPushed = false;
-          if (this.liveAudition) this.player.playAsset(asset);
+          if (this.liveAudition) this.playAssetWithMeter(asset);
         });
       };
       bindMidiSlider('#sfx-m-spd', '#sfx-v-spd', (v) => { asset.midiSpeed = v; return `${v.toFixed(2)}x`; });
@@ -1159,8 +1180,8 @@ export class CustomSfxEditor {
 
   /** Wave edits audition the whole patch as it plays in game; MIDI mode previews the drawn timbre at C4. */
   private auditionWave(asset: CustomSfxAsset, duration: number): void {
-    if (asset.kind === 'wave') this.player.playAsset(asset);
-    else this.player.playNotePreview(asset, 60, duration);
+    if (asset.kind === 'wave') this.playAssetWithMeter(asset);
+    else this.playNoteWithMeter(asset, 60, duration);
   }
 
   private wirePlay5(panelHost: HTMLElement, asset: CustomSfxAsset): void {
@@ -1170,7 +1191,7 @@ export class CustomSfxEditor {
         const timer = setTimeout(() => {
           const idx = this.play5Timers.indexOf(timer);
           if (idx >= 0) this.play5Timers.splice(idx, 1);
-          if (!this.disposed) this.player.playAsset(asset, false);
+          if (!this.disposed) this.playAssetWithMeter(asset, false);
         }, i * 450);
         this.play5Timers.push(timer);
       }

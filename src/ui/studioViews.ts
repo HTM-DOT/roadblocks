@@ -226,7 +226,7 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
       <section class="rbx-panel p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h1 class="text-xl font-bold text-[#16202c]">Create on Roadblocks ${isOffline ? '<span class="text-xs font-bold px-2 py-0.5 rounded bg-[#fef3c7] text-[#92400e] border border-[#f59e0b] ml-1">Offline Sandbox</span>' : ''}</h1>
-          <p class="text-xs text-[#556375]">Build up to 60,000-brick 3D Places with visual block scripting in Roadblocks Studio, or design 32×32 pixel-art T-Shirts.</p>
+          <p class="text-xs text-rb-text-3">Build up to 60,000-brick 3D Places with visual block scripting in Roadblocks Studio, or design 32×32 pixel-art T-Shirts.</p>
         </div>
         <div class="flex flex-col gap-2 sm:w-60 shrink-0">
           <button id="cr-new-place" type="button" class="rbx-btn-play px-4 py-2 rounded text-xs">+ Open Roadblocks Studio</button>
@@ -239,11 +239,11 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
       <section class="rbx-panel overflow-hidden">
         <div class="rbx-panel-header px-4 py-2 text-sm flex items-center justify-between">
           <span>${isOffline ? 'My Offline Places' : 'My Online Places'} (${myPlaces.length})</span>
-          <span class="text-[11px] font-normal text-[#556375]">${isOffline ? 'Saved locally in Offline Sandbox' : (user ? `Signed in as ${esc(uname)}` : 'Sign in to publish online')}</span>
+          <span class="text-[11px] font-normal text-rb-text-3">${isOffline ? 'Saved locally in Offline Sandbox' : (user ? `Signed in as ${esc(uname)}` : 'Sign in to publish online')}</span>
         </div>
         <div class="p-4">
           ${myPlaces.length === 0
-            ? `<div class="rbx-subpanel p-5 text-center text-xs text-[#556375]">
+            ? `<div class="rbx-subpanel p-5 text-center text-xs text-rb-text-3">
                 <div class="font-bold text-[#243040] mb-1">No Places created here yet</div>
                 <p class="mb-3">Launch Roadblocks Studio to build 3D worlds up to 60,000 bricks and add Scratch-style visual block scripts.</p>
                 <button id="cr-empty-studio" type="button" class="rbx-btn-play px-4 py-1.5 rounded text-xs">Create Your First Place</button>
@@ -252,11 +252,11 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
                 ${myPlaces.map((p) => `
                   <div class="rbx-subpanel overflow-hidden flex flex-col">
                     <div class="aspect-video bg-[#cdd6e0] border-b border-[#c3cbd6] overflow-hidden">
-                      ${p.thumbDataUrl ? `<img src="${esc(p.thumbDataUrl)}" alt="${esc(p.title)}" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-xs text-[#556375]">3D Place (${p.brickCount} bricks)</div>`}
+                      ${p.thumbDataUrl ? `<img src="${esc(p.thumbDataUrl)}" alt="${esc(p.title)}" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-xs text-rb-text-3">3D Place (${p.brickCount} bricks)</div>`}
                     </div>
                     <div class="p-3 space-y-2">
-                      <div class="font-extrabold text-sm text-[#143d70] truncate">${esc(p.title)}</div>
-                      <div class="text-[11px] text-[#556375] tabular-nums">${p.genre} · ${p.brickCount} bricks · ${p.scriptCount} scripts · ${p.visits} visits</div>
+                      <div class="font-bold text-sm text-[#143d70] truncate">${esc(p.title)}</div>
+                      <div class="text-[11px] text-rb-text-3 tabular-nums">${p.genre} · ${p.brickCount} bricks · ${p.scriptCount} scripts · ${p.visits} visits</div>
                       <div class="flex flex-wrap gap-1.5">
                         <button data-edit-place="${esc(p.id)}" type="button" class="rbx-btn-blue flex-1 py-1 rounded text-xs">Edit in Studio</button>
                         <button data-view-place="${esc(p.id)}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs">Page</button>
@@ -283,8 +283,8 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
             ${offlineDrafts.map((d) => `
               <div class="rbx-subpanel p-3 flex flex-col justify-between gap-2">
                 <div>
-                  <div class="font-extrabold text-xs text-[#16202c] truncate">${esc(d.title)}</div>
-                  <div class="text-[11px] text-[#556375] tabular-nums">${(d.bricks || []).length} bricks · ${d.scripts?.length || 0} scripts</div>
+                  <div class="font-bold text-xs text-[#16202c] truncate">${esc(d.title)}</div>
+                  <div class="text-[11px] text-rb-text-3 tabular-nums">${(d.bricks || []).length} bricks · ${d.scripts?.length || 0} scripts</div>
                 </div>
                 <button data-import-draft="${esc(d.id)}" type="button" class="rbx-btn-play w-full py-1.5 rounded text-xs">Import & Publish Online</button>
               </div>
@@ -298,13 +298,15 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
         <div class="rbx-panel-header px-4 py-2 text-sm">${isOffline ? 'My Local T-Shirts' : 'My Published T-Shirts'} (${myTShirts.length})</div>
         <div class="p-4">
           ${myTShirts.length === 0
-            ? `<div class="rbx-subpanel p-4 text-center text-xs text-[#556375]">No custom T-Shirts yet. Click <strong>+ Create 32×32 T-Shirt</strong> above to design one.</div>`
+            ? `<div class="rbx-subpanel p-4 text-center text-xs text-rb-text-3">No custom T-Shirts yet. Click <strong>+ Create 32×32 T-Shirt</strong> above to design one.</div>`
             : `<div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 ${myTShirts.map((t) => `
-                  <div role="button" tabindex="0" class="rbx-subpanel p-3 flex flex-col items-center gap-2 cursor-pointer hover:border-[#196ec7]" data-open-tsh="${esc(t.id)}">
-                    <canvas data-px-preview="${esc(t.id)}" width="64" height="64" class="w-16 h-16 border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas>
-                    <div class="text-xs font-extrabold text-[#16202c] truncate w-full text-center">${esc(t.name)}</div>
-                    <div class="text-[11px] font-bold text-[#854d0e] tabular-nums">${t.priceTix} Tix · ${t.sales} sales</div>
+                  <div class="rbx-subpanel p-3 flex flex-col items-center gap-2 hover:border-rb-blue">
+                    <button type="button" data-open-tsh="${esc(t.id)}" class="w-full flex flex-col items-center gap-2 cursor-pointer">
+                      <canvas data-px-preview="${esc(t.id)}" width="64" height="64" class="w-16 h-16 border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas>
+                      <div class="text-xs font-bold text-[#16202c] truncate w-full text-center">${esc(t.name)}</div>
+                      <div class="text-[11px] font-bold text-[#854d0e] tabular-nums">${t.priceTix} Tix · ${t.sales} sales</div>
+                    </button>
                     <button data-del-tsh="${esc(t.id)}" data-del-tsh-name="${esc(t.name)}" type="button" class="rbx-btn-grey w-full py-1 rounded text-[11px] text-[#b91c1c]">Delete</button>
                   </div>
                 `).join('')}
@@ -324,7 +326,7 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
             ${offlineTShirts.map((t) => `
               <div class="rbx-subpanel p-3 flex flex-col items-center justify-between gap-2">
                 <canvas data-off-px-preview="${esc(t.id)}" width="64" height="64" class="w-16 h-16 border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas>
-                <div class="text-xs font-extrabold text-[#16202c] truncate w-full text-center">${esc(t.name)}</div>
+                <div class="text-xs font-bold text-[#16202c] truncate w-full text-center">${esc(t.name)}</div>
                 <div class="text-[11px] font-bold text-[#854d0e] tabular-nums">${t.priceTix} Tix</div>
                 <button data-pub-off-tsh="${esc(t.id)}" type="button" class="rbx-btn-play w-full py-1.5 rounded text-xs">Publish to Online</button>
               </div>
@@ -573,7 +575,7 @@ export function mountBloxStudioView(
         <div class="flex flex-wrap items-stretch gap-y-1.5">
           <div class="aero-group items-center gap-1.5" data-cap="View">
             <div class="inline-flex rounded border border-[#8fb0d6] overflow-hidden self-center" role="tablist" aria-label="Studio Mode">
-              <button data-vmode="3d" type="button" role="tab" aria-selected="true" class="px-2.5 py-1 font-bold cursor-pointer bg-[#196ec7] text-white">3D</button>
+              <button data-vmode="3d" type="button" role="tab" aria-selected="true" class="px-2.5 py-1 font-bold cursor-pointer bg-rb-blue text-white">3D</button>
               <button data-vmode="scripts" type="button" role="tab" aria-selected="false" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Scripts</button>
               <button data-vmode="tools" type="button" role="tab" aria-selected="false" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">Tools</button>
               <button data-vmode="gui" type="button" role="tab" aria-selected="false" title="UI Editor: draw the in-game GUI" class="px-2.5 py-1 font-bold cursor-pointer bg-white text-[#243040] border-l border-[#aeb7c4]">UI</button>
@@ -664,7 +666,7 @@ export function mountBloxStudioView(
         <!-- Left 2 Cols: Part Palette & BrickColor -->
         <aside id="st-left-pane" class="lg:col-span-2 min-w-0 rbx-panel p-2.5 space-y-3 text-xs lg:overflow-y-auto">
           <div>
-            <div class="font-extrabold text-[#16202c] mb-1">Part Palette</div>
+            <div class="font-bold text-[#16202c] mb-1">Part Palette</div>
             <div class="st-part-cats" role="tablist" aria-label="Part Categories">
               <button data-pcat="all" type="button" role="tab" aria-selected="true" class="st-part-cat is-active">All</button>
               <button data-pcat="basic" type="button" role="tab" aria-selected="false" class="st-part-cat">Basic</button>
@@ -680,7 +682,7 @@ export function mountBloxStudioView(
             </div>
           </div>
           <div>
-            <div class="font-extrabold text-[#16202c] mb-1.5">BrickColor</div>
+            <div class="font-bold text-[#16202c] mb-1.5">BrickColor</div>
             <div class="grid grid-cols-6 lg:grid-cols-4 gap-1">
               ${BRICK_PALETTE.map((sw) => `
                 <button data-scol="${sw.id}" type="button" aria-label="${esc(sw.name)}" title="${esc(sw.name)}" style="background:${sw.hex}"
@@ -695,14 +697,14 @@ export function mountBloxStudioView(
           <div class="aero-hint text-white px-3 py-1.5 text-[11px] flex items-center justify-between gap-2">
             <span class="flex items-center gap-2 min-w-0"><span id="st-drag" class="aero-chip hidden"></span><span id="st-hint" class="line-clamp-2 leading-snug"></span></span>
             <span class="flex items-center gap-2 shrink-0">
-              <span id="st-count" class="font-mono font-bold text-[#ffdf33] whitespace-nowrap tabular-nums">0 / 60,000 bricks</span>
+              <span id="st-count" class="font-mono font-bold text-rb-tix whitespace-nowrap tabular-nums">0 / 60,000 bricks</span>
               <button id="st-keys-btn" type="button" aria-label="Keyboard and mouse shortcuts" title="Keyboard & mouse shortcuts" class="inline-flex items-center justify-center w-6 h-6 rounded border border-white/25 bg-white/10 hover:bg-white/25 cursor-pointer [&>svg]:w-full [&>svg]:h-full p-0.5">${STUDIO_ICONS.keys}</button>
             </span>
           </div>
           <div class="relative flex-1 min-h-[500px] lg:min-h-0 bg-[#6eb2ee]">
             <canvas id="studio-3d-canvas" class="block w-full h-full cursor-crosshair"></canvas>
             <div id="st-keys" class="aero-keys hidden absolute top-2 right-2 p-3 text-[11px] text-white z-10 w-[250px]">
-              <div class="font-extrabold mb-1.5 text-[#9fd4ff]">Shortcuts</div>
+              <div class="font-bold mb-1.5 text-[#9fd4ff]">Shortcuts</div>
               <div class="grid grid-cols-[auto_1fr] gap-x-2 gap-y-1 items-center">
                 <span><kbd>1</kbd>–<kbd>8</kbd></span><span>Select · Move · Scale · Rotate 3D · Place · Paint · Fill · Delete</span>
                 <span><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></span><span>Fly · <kbd>Q</kbd>/<kbd>E</kbd> down / up</span>
@@ -726,7 +728,7 @@ export function mountBloxStudioView(
           <!-- Studio Command Bar -->
           <div class="bg-[#132236] border-t border-[#2d486b] px-2.5 py-1.5 text-[11px] text-white space-y-1 shrink-0">
             <div class="flex flex-wrap items-center gap-1.5">
-              <span class="font-mono font-extrabold text-[#ffdf33] select-none" title="Studio Command Bar (Ctrl+K or /)">&gt;_</span>
+              <span class="font-mono font-bold text-rb-tix select-none" title="Studio Command Bar (Ctrl+K or /)">&gt;_</span>
               <input id="st-cmd-input" type="text" autocomplete="off" spellcheck="false" aria-label="Studio command"
                 placeholder="Command (Ctrl+K): drop · mirror x · align miny · stack 4 y · select tag door · mat neon · help"
                 class="flex-1 min-w-[140px] bg-[#0b1523] border border-[#34547d] rounded px-2 py-1 text-[11px] font-mono text-white placeholder-[#7f9bc0] focus-visible:outline-2 focus-visible:outline-rb-tix focus-visible:outline-offset-1 focus:border-[#4fa3ff]" />
@@ -735,7 +737,7 @@ export function mountBloxStudioView(
               <button data-qcmd="mirror x" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#cfe4ff] cursor-pointer" title="Mirror X">Mirror</button>
               <button data-qcmd="align miny" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#cfe4ff] cursor-pointer" title="Align bottoms">Align Y</button>
               <button data-qcmd="select all" type="button" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#cfe4ff] cursor-pointer" title="Select all bricks">All</button>
-              <button data-qcmd="help" type="button" aria-label="List Studio commands" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#ffdf33] cursor-pointer" title="List commands">?</button>
+              <button data-qcmd="help" type="button" aria-label="List Studio commands" class="px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-rb-tix cursor-pointer" title="List commands">?</button>
             </div>
             <div id="st-cmd-out" class="text-rb-sm font-mono text-[#9fd4ff] truncate hidden"></div>
           </div>
@@ -769,15 +771,15 @@ export function mountBloxStudioView(
         <!-- Right 3 Cols: Selected Brick Inspector + Place Config -->
         <aside id="st-right-pane" class="lg:col-span-3 min-w-0 rbx-panel p-3 space-y-3 text-xs lg:overflow-y-auto">
           <div id="st-inspector" class="rbx-subpanel p-2.5 space-y-2">
-            <div class="font-extrabold text-[#134a8a]">Selected Part</div>
-            <div class="text-[11px] text-[#556375]">Click any brick to inspect, tag, or resize.</div>
+            <div class="font-bold text-rb-blue-dark">Selected Part</div>
+            <div class="text-[11px] text-rb-text-3">Click any brick to inspect, tag, or resize.</div>
           </div>
 
           <!-- Hierarchical Scene Explorer -->
           <div id="st-tags-panel" class="rbx-subpanel p-2.5 space-y-1.5">
             <div class="flex items-center justify-between">
-              <span class="font-extrabold text-[#134a8a]">Scene Explorer</span>
-              <span class="text-rb-sm text-[#556375]">Workspace tree</span>
+              <span class="font-bold text-rb-blue-dark">Scene Explorer</span>
+              <span class="text-rb-sm text-rb-text-3">Workspace tree</span>
             </div>
             <input id="st-explorer-search" type="search" placeholder="Filter parts, tags, #id..." aria-label="Filter scene parts, tags, or IDs"
               class="w-full rb-input-sm px-2 py-1 text-[11px]" />
@@ -786,8 +788,8 @@ export function mountBloxStudioView(
 
           <!-- Box Fill / Wall Extrude -->
           <div id="st-bf-panel" class="rbx-subpanel p-2.5 space-y-1.5 hidden">
-            <div class="font-extrabold text-[#134a8a]">Fill: copy the selected part</div>
-            <p class="text-[11px] text-[#556375]">How many copies in each direction. 4 × 3 × 1 builds a wall 4 wide and 3 tall.</p>
+            <div class="font-bold text-rb-blue-dark">Fill: copy the selected part</div>
+            <p class="text-[11px] text-rb-text-3">How many copies in each direction. 4 × 3 × 1 builds a wall 4 wide and 3 tall.</p>
             <div class="grid grid-cols-3 gap-1">
               ${([['x', 'Across', 4], ['y', 'Up', 3], ['z', 'Deep', 1]] as const).map(([k, lbl, v]) => `
                 <label class="flex flex-col gap-0.5 font-bold text-[#354354] text-[11px]">${lbl}
@@ -798,7 +800,7 @@ export function mountBloxStudioView(
           </div>
 
           <div class="space-y-2 pt-2 border-t border-[#d0d7e0]">
-            <div class="font-extrabold text-[#16202c]">Place Settings</div>
+            <div class="font-bold text-[#16202c]">Place Settings</div>
             <div>
               <label class="block font-bold text-[#354354] mb-0.5">Place Title</label>
               <input id="st-title" type="text" maxlength="48" value="${esc(title)}" class="w-full rb-input px-2 py-1" />
@@ -848,8 +850,8 @@ export function mountBloxStudioView(
             </div>
             <div id="st-teams-panel" class="rbx-subpanel p-2 space-y-1.5">
               <div class="flex items-center justify-between">
-                <span class="font-extrabold text-[#134a8a]">Teams</span>
-                <span id="st-teams-count" class="text-[11px] text-[#556375] tabular-nums">0 / 16</span>
+                <span class="font-bold text-rb-blue-dark">Teams</span>
+                <span id="st-teams-count" class="text-[11px] text-rb-text-3 tabular-nums">0 / 16</span>
               </div>
               <div id="st-teams-list" class="space-y-1 text-[11px]"></div>
               <div class="flex flex-wrap items-center gap-1 pt-1 border-t border-[#d8e0eb]">
@@ -947,16 +949,16 @@ export function mountBloxStudioView(
         <summary class="font-bold text-[#143d70] cursor-pointer select-none">Models &amp; Tags (${tags.length})</summary>
         <div class="flex flex-wrap gap-1 pt-1">
           ${tags.length === 0
-            ? `<span class="text-[#556375]">${q ? 'No matching tags.' : 'No tagged models yet.'}</span>`
-            : tags.map((t) => `<button data-seltag="${esc(t.tag)}" type="button" class="px-1.5 py-0.5 rounded bg-[#eef3fa] hover:bg-[#d8e6f8] border border-[#b4c4d8] text-[#143d70] font-bold cursor-pointer">${esc(t.tag)} <span class="text-[#556375] font-normal">(${t.count})</span></button>`).join('')}
+            ? `<span class="text-rb-text-3">${q ? 'No matching tags.' : 'No tagged models yet.'}</span>`
+            : tags.map((t) => `<button data-seltag="${esc(t.tag)}" type="button" class="px-1.5 py-0.5 rounded bg-[#eef3fa] hover:bg-[#d8e6f8] border border-[#b4c4d8] text-[#143d70] font-bold cursor-pointer">${esc(t.tag)} <span class="text-rb-text-3 font-normal">(${t.count})</span></button>`).join('')}
         </div>
       </details>
       <details ${q ? 'open' : ''} class="border border-[#d0d7e0] rounded bg-white/70 px-1.5 py-1">
         <summary class="font-bold text-[#354354] cursor-pointer select-none">Untagged Parts (${untagged.length})</summary>
         <div class="flex flex-wrap gap-1 pt-1">
           ${shownUntagged.length === 0
-            ? `<span class="text-[#556375]">${q ? 'No matching parts.' : 'No untagged parts.'}</span>`
-            : shownUntagged.map((idx) => `<button data-selidx="${idx}" type="button" class="px-1.5 py-0.5 rounded ${studio.selectedIndices.has(idx) ? 'bg-[#134a8a] text-white' : 'bg-[#f3f5f8] hover:bg-[#e2e8f0] text-[#243040]'} border border-[#c5ced9] cursor-pointer tabular-nums">Part #${idx + 1}</button>`).join('')}
+            ? `<span class="text-rb-text-3">${q ? 'No matching parts.' : 'No untagged parts.'}</span>`
+            : shownUntagged.map((idx) => `<button data-selidx="${idx}" type="button" class="px-1.5 py-0.5 rounded ${studio.selectedIndices.has(idx) ? 'bg-rb-blue-dark text-white' : 'bg-rb-surface-2 hover:bg-[#e2e8f0] text-[#243040]'} border border-[#c5ced9] cursor-pointer tabular-nums">Part #${idx + 1}</button>`).join('')}
           ${untagged.length > maxListed ? `<button id="st-explorer-show-all" type="button" class="px-1.5 py-0.5 rounded bg-[#eef3fa] hover:bg-[#d8e6f8] border border-[#b4c4d8] text-[#143d70] font-bold cursor-pointer">Show all (+${untagged.length - maxListed})</button>` : ''}
         </div>
       </details>
@@ -969,7 +971,7 @@ export function mountBloxStudioView(
       </details>` : ''}
       ${studio.joints.length > 0 ? `
       <details class="border border-[#d0d7e0] rounded bg-white/70 px-1.5 py-1">
-        <summary class="font-bold text-[#b45309] cursor-pointer select-none">Constraints (${studio.joints.length})</summary>
+        <summary class="font-bold text-rb-warning cursor-pointer select-none">Constraints (${studio.joints.length})</summary>
         <div class="space-y-0.5 pt-1">
           ${studio.joints.slice(0, 32).map((j, ji) => `<div class="flex items-center justify-between gap-1 bg-[#fffbeb] border border-[#fde68a] rounded px-1.5 py-0.5"><button data-seljoint="${ji}" type="button" class="text-left font-bold text-[#92400e] hover:underline cursor-pointer truncate">${esc(j.type.toUpperCase())} #${j.brickA + 1} ↔ #${j.brickB + 1}</button><button data-deljoint="${ji}" type="button" class="text-[#b91c1c] font-bold px-1 cursor-pointer" title="Remove constraint" aria-label="Remove constraint">×</button></div>`).join('')}
         </div>
@@ -1078,10 +1080,10 @@ export function mountBloxStudioView(
     if (!b || selCount === 0) {
       inspectorEl.innerHTML = `
         <div class="flex items-center justify-between">
-          <div class="font-extrabold text-[#134a8a]">Selected Part</div>
+          <div class="font-bold text-rb-blue-dark">Selected Part</div>
           ${studio.clipboardCount > 0 ? `<button id="st-act-paste" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[11px]">Paste (${studio.clipboardCount})</button>` : ''}
         </div>
-        <div class="text-[11px] text-[#556375]">No part selected. Click any brick (Shift+Click for multi-select, Ctrl+A for all).</div>`;
+        <div class="text-[11px] text-rb-text-3">No part selected. Click any brick (Shift+Click for multi-select, Ctrl+A for all).</div>`;
       inspectorEl.querySelector('#st-act-paste')?.addEventListener('click', () => {
         const n = studio.pasteClipboard();
         cb.onToast(`Pasted ${n} part(s).`);
@@ -1094,7 +1096,7 @@ export function mountBloxStudioView(
     const moveAxis = b.moveAxis || 0;
     inspectorEl.innerHTML = `
       <div class="flex items-center justify-between gap-1">
-        <div class="font-extrabold text-[#134a8a] tabular-nums">${selCount > 1 ? `${selCount} Parts Selected` : `Part #${studio.selectedIdx + 1}`}</div>
+        <div class="font-bold text-rb-blue-dark tabular-nums">${selCount > 1 ? `${selCount} Parts Selected` : `Part #${studio.selectedIdx + 1}`}</div>
         <div class="flex items-center gap-1">
           <button id="st-act-copy" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-rb-sm" title="Copy (Ctrl+C)">Copy</button>
           ${studio.clipboardCount > 0 ? `<button id="st-act-paste" type="button" class="rbx-btn-grey px-1.5 py-0.5 rounded text-rb-sm" title="Paste (Ctrl+V)">Paste</button>` : ''}
@@ -1283,7 +1285,7 @@ export function mountBloxStudioView(
           </div>
         `;
       })()}
-      <div class="text-[11px] text-[#556375]">Tip: Shift+Click 2+ parts to Align or Joint · ${studio.joints.length} joint${studio.joints.length === 1 ? '' : 's'}</div>
+      <div class="text-[11px] text-rb-text-3">Tip: Shift+Click 2+ parts to Align or Joint · ${studio.joints.length} joint${studio.joints.length === 1 ? '' : 's'}</div>
     `;
     inspectorEl.querySelector('#st-act-copy')?.addEventListener('click', () => {
       const n = studio.copySelected();
@@ -1477,7 +1479,7 @@ export function mountBloxStudioView(
     if (!teamsListEl) return;
     if (teamsCountEl) teamsCountEl.textContent = `${studio.teams.length} / 16`;
     if (studio.teams.length === 0) {
-      teamsListEl.innerHTML = `<div class="text-[#556375]">No teams yet. Add teams to enable team balancing, team spawns, and grouped leaderboards.</div>`;
+      teamsListEl.innerHTML = `<div class="text-rb-text-3">No teams yet. Add teams to enable team balancing, team spawns, and grouped leaderboards.</div>`;
       return;
     }
     teamsListEl.innerHTML = studio.teams.map((t) => {
@@ -1487,7 +1489,7 @@ export function mountBloxStudioView(
         <span class="flex items-center gap-1.5 min-w-0">
           <span class="w-3 h-3 rounded-xs border border-black/30 shrink-0" style="background:${hex}"></span>
           <span class="font-bold text-[#16202c] truncate">${esc(t.name)}</span>
-          <span class="text-[11px] text-[#556375]">#${t.id}${t.autoAssign === false ? ' · manual' : ''}</span>
+          <span class="text-[11px] text-rb-text-3">#${t.id}${t.autoAssign === false ? ' · manual' : ''}</span>
         </span>
         <button data-rm-team="${t.id}" type="button" class="text-[11px] font-bold text-[#b91c1c] hover:underline cursor-pointer shrink-0">Remove</button>
       </div>`;
@@ -1632,7 +1634,7 @@ export function mountBloxStudioView(
       const active = b.dataset.vmode === viewMode;
       b.setAttribute('aria-selected', String(active));
       b.className = `px-2.5 py-1 font-bold cursor-pointer ${b.dataset.vmode !== '3d' ? 'border-l border-[#aeb7c4]' : ''} ${
-        active ? 'bg-[#196ec7] text-white' : 'bg-white text-[#243040]'
+        active ? 'bg-rb-blue text-white' : 'bg-white text-[#243040]'
       }`;
     });
     if (viewMode === '3d') {
@@ -2367,9 +2369,10 @@ export function mountBloxStudioView(
       window.removeEventListener('beforeunload', onBeforeUnload);
       document.removeEventListener('pointerdown', closeFileMenu);
       window.removeEventListener('keydown', onGlobalCmdKey, true);
+      blockEditor.dispose();
       toolEditor.dispose();
       guiEditor.destroy();
-      animEditor?.stopPlayback?.();
+      animEditor.dispose();
       sfxEditor.dispose();
       studio.dispose();
     },
@@ -2423,7 +2426,7 @@ export function mountTShirtMakerView(
       <section class="lg:col-span-7 rbx-panel p-4 space-y-3 self-start">
         <div>
           <h1 class="text-lg font-bold text-[#16202c]">32×32 T-Shirt Designer</h1>
-          <p class="text-xs text-[#556375]">Paint pixel art that covers the whole chest and ${isOffline ? 'save it to your Offline Sandbox wardrobe.' : 'publish it to the Roadblocks Catalog (70% Tix creator share).'}</p>
+          <p class="text-xs text-rb-text-3">Paint pixel art that covers the whole chest and ${isOffline ? 'save it to your Offline Sandbox wardrobe.' : 'publish it to the Roadblocks Catalog (70% Tix creator share).'}</p>
         </div>
 
         <div class="flex flex-wrap items-center gap-1.5" role="toolbar" aria-label="Drawing tools">
@@ -2437,11 +2440,11 @@ export function mountTShirtMakerView(
         </div>
 
         <div class="flex flex-col sm:flex-row gap-4 items-start">
-          <canvas id="tm-grid" width="512" height="512" class="w-full max-w-[384px] aspect-square touch-none border-2 border-[#134a8a] bg-white cursor-crosshair shrink-0" style="image-rendering:pixelated" aria-label="32 by 32 paint canvas. Right-click erases."></canvas>
+          <canvas id="tm-grid" width="512" height="512" class="w-full max-w-[384px] aspect-square touch-none border-2 border-rb-blue-dark bg-white cursor-crosshair shrink-0" style="image-rendering:pixelated" aria-label="32 by 32 paint canvas. Right-click erases."></canvas>
           <div class="space-y-2.5 flex-1">
             <div class="flex items-center gap-2 text-xs">
               <span id="tm-swatch" class="inline-block w-5 h-5 rounded-xs border border-black/40"></span>
-              <span id="tm-colname" class="font-extrabold text-[#16202c]"></span>
+              <span id="tm-colname" class="font-bold text-[#16202c]"></span>
             </div>
             <div class="grid grid-cols-5 gap-1.5">
               <button data-tcol="0" type="button" aria-label="Transparent" title="Transparent" class="h-8 rounded-xs border border-black/25 cursor-pointer" style="background:${checker}"></button>
@@ -2450,7 +2453,7 @@ export function mountTShirtMakerView(
                   class="h-8 rounded-xs border border-black/25 cursor-pointer"></button>
               `).join('')}
             </div>
-            <div class="text-xs font-extrabold text-[#16202c] pt-1">Transform</div>
+            <div class="text-xs font-bold text-[#16202c] pt-1">Transform</div>
             <div class="flex flex-wrap gap-1.5">
               <button data-tx="fliph" type="button" class="${btn}" title="Flip horizontally">Flip ↔</button>
               <button data-tx="flipv" type="button" class="${btn}" title="Flip vertically">Flip ↕</button>
@@ -2464,13 +2467,13 @@ export function mountTShirtMakerView(
               <button id="tm-clear" type="button" class="${btn}">Clear</button>
               <input id="tm-file" type="file" accept="image/*" class="hidden" />
             </div>
-            <p class="text-rb-sm text-[#556375]">Right-click erases. Keys: B E G I switch tools, M mirror, Ctrl+Z / Ctrl+Y.</p>
+            <p class="text-rb-sm text-rb-text-3">Right-click erases. Keys: B E G I switch tools, M mirror, Ctrl+Z / Ctrl+Y.</p>
           </div>
         </div>
       </section>
 
       <section class="lg:col-span-5 rbx-panel p-4 space-y-3 text-xs">
-        <div class="font-extrabold text-sm text-[#16202c]">Live 3D R6 Preview & Publish</div>
+        <div class="font-bold text-sm text-[#16202c]">Live 3D R6 Preview & Publish</div>
         <div class="w-full aspect-square max-w-[260px] mx-auto rounded border border-[#aeb7c4] overflow-hidden bg-[#7eb8ee]">
           <canvas id="tm-3d" class="block w-full h-full"></canvas>
         </div>

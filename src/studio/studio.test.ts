@@ -1212,8 +1212,8 @@ test('Block 3 #11, #12, #33, #34 & #40: Split responsiveness, Block feedback, AR
   assert.ok(blockSrc.includes("chip.setAttribute('role', 'button')") && blockSrc.includes("row.setAttribute('role', 'button')"), 'blockEditor rows and chips must be keyboard-accessible');
   assert.match(guiSrc, /data-gcolor="\$\{f\}"[^>]*aria-label=/, 'guiEditor color swatches must have aria-label');
   assert.match(guiSrc, /data-gicon="\$\{name\}"[^>]*aria-label=/, 'guiEditor icon buttons must have aria-label');
-  assert.match(animSrc, /data-an-sel="\$\{idx\}"[^>]*role="button"[^>]*tabindex="0"/, 'animEditor list rows must be keyboard-accessible');
-  assert.match(toolSrc, /data-ct-sel="\$\{idx\}"[^>]*role="button"[^>]*tabindex="0"/, 'toolEditor list rows must be keyboard-accessible');
+  assert.match(animSrc, /<button data-an-sel="\$\{idx\}"[^>]*type="button"/, 'animEditor list rows must use native button without nested buttons');
+  assert.match(toolSrc, /<button data-ct-sel="\$\{idx\}"[^>]*type="button"/, 'toolEditor list rows must use native button without nested buttons');
   assert.match(toolSrc, /data-ct-c1="\$\{sw\.id\}"[^>]*aria-label=/, 'toolEditor color swatches must have aria-label');
   assert.match(sfxSrc, /data-sfx-select="\$\{esc\(a\.id\)\}"[^>]*role="button"[^>]*tabindex="0"/, 'sfxEditor list rows must be keyboard-accessible');
   assert.match(sfxSrc, /id="sfx-name"[^>]*aria-label=/, 'sfxEditor name input must have aria-label');

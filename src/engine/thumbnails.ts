@@ -3,7 +3,7 @@
 // RenderBatches, and custom R6 avatars. Supports time-sliced async portrait hydration,
 // IntersectionObserver prioritization, bounded LRU caching, and clean WebGL lifecycle recovery.
 
-import { WebGL2FallbackRenderer } from './rendererWebGL2';
+import { WebGL2FallbackRenderer, type WebGL2RendererCaps } from './rendererWebGL2';
 import { RenderBatches, HAT_TOP } from './instanceBuilder';
 import { ATMOSPHERE_PRESETS, resolveAtmospherePresetName } from './atmosphere';
 import {
@@ -79,8 +79,22 @@ function getScratchWorld(): WorldState {
   return scratchWorld;
 }
 
+const THUMB_BATCH_CAPS: WebGL2RendererCaps = {
+  brickOpaque: 16384,
+  brickTransp: 4096,
+  wedgeOpaque: 2048,
+  wedgeTransp: 512,
+  head: 16,
+  sphere: 512,
+  sphereTransp: 256,
+  cylTransp: 256,
+  cwTransp: 256,
+  prop: 1024,
+  shadowRes: 1024,
+};
+
 function getScratchBatches(): RenderBatches {
-  if (!scratchBatches) scratchBatches = new RenderBatches();
+  if (!scratchBatches) scratchBatches = new RenderBatches(THUMB_BATCH_CAPS);
   return scratchBatches;
 }
 
@@ -91,8 +105,35 @@ function clearIdleDisposeTimer(): void {
   }
 }
 
+let visibilityHooked = false;
+
+function isTabHidden(): boolean {
+  return typeof document !== 'undefined' && document.hidden === true;
+}
+
+function onVisibilityChange(): void {
+  if (isTabHidden()) {
+    clearIdleDisposeTimer();
+    return;
+  }
+  if (offRenderer && placeRenderDepth === 0 && idleDisposeTimer === null) {
+    scheduleIdleDispose();
+  }
+  if (placeRenderDepth === 0 && (portraitQueueHigh.length > 0 || portraitQueueNormal.length > 0)) {
+    schedulePortraitFlush();
+  }
+}
+
+function ensureVisibilityListener(): void {
+  if (visibilityHooked || typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+  visibilityHooked = true;
+  document.addEventListener('visibilitychange', onVisibilityChange);
+}
+
 function scheduleIdleDispose(): void {
   clearIdleDisposeTimer();
+  ensureVisibilityListener();
+  if (isTabHidden()) return;
   const timer = setTimeout(() => {
     idleDisposeTimer = null;
     disposeThumbnailRenderer();
@@ -152,7 +193,7 @@ function ensureOffscreenRenderer(w: number, h: number): WebGL2FallbackRenderer |
     canvas.width = w;
     canvas.height = h;
     canvas.addEventListener('webglcontextlost', onOffCanvasContextLost, false);
-    const created = WebGL2FallbackRenderer.create(canvas, true);
+    const created = WebGL2FallbackRenderer.create(canvas, true, THUMB_BATCH_CAPS);
     if (!created) {
       canvas.removeEventListener('webglcontextlost', onOffCanvasContextLost);
       return null;
@@ -516,7 +557,9 @@ const inflightPortraits = new Map<string, QueuedPortraitJob>();
 let queueScheduled = false;
 
 function schedulePortraitFlush(): void {
-  if (queueScheduled) return;
+  if (queueScheduled || placeRenderDepth > 0) return;
+  ensureVisibilityListener();
+  if (isTabHidden()) return;
   queueScheduled = true;
   const run = () => {
     queueScheduled = false;
@@ -530,8 +573,7 @@ function schedulePortraitFlush(): void {
 }
 
 function flushPortraitQueue(): void {
-  if (placeRenderDepth > 0) {
-    schedulePortraitFlush();
+  if (placeRenderDepth > 0 || isTabHidden()) {
     return;
   }
   const start = performance.now();
@@ -879,6 +921,7 @@ export function renderCustomPlaceThumb(
   target: readonly [number, number, number],
   atmospherePreset?: string
 ): string {
+  scratchWorldEpoch++;
   const world = getScratchWorld();
   world.pConnected.fill(0);
   world.pAlive.fill(0);

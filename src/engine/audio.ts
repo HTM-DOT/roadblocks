@@ -315,6 +315,11 @@ export class SoundEngine {
         }
       }
     }
+    for (let i = 0; i < this.activeSpatialVoices.length; i++) {
+      const v = this.activeSpatialVoices[i];
+      try { v.panner?.disconnect(); } catch { /* ignore */ }
+      try { v.gain.disconnect(); } catch { /* ignore */ }
+    }
     this.activeSpatialVoices.length = 0;
     this.cooldowns.clear();
     this.stopMusic(0.15);
@@ -443,7 +448,10 @@ export class SoundEngine {
     this.activeSpatialVoices.length = 0;
     this.voiceEnd.fill(0);
     this.voiceStart.fill(0);
-    this.voiceGains.fill(null);
+    for (let i = 0; i < MAX_VOICES; i++) {
+      try { this.voiceGains[i]?.disconnect(); } catch { /* ignore */ }
+      this.voiceGains[i] = null;
+    }
     for (let i = 0; i < MAX_VOICES; i++) {
       const srcs = this.voiceSources[i];
       if (srcs) {
@@ -474,6 +482,7 @@ export class SoundEngine {
       this.buses = null;
       this.res = null;
     }
+    if (sharedEngine === this) sharedEngine = null;
   }
 
   private ready(): AudioContext | null {
@@ -592,7 +601,8 @@ export class SoundEngine {
    * Continuous crossfaded procedural ambient soundscape loops ('wind' | 'rain' | 'water' | 'neon' | 'cave').
    */
   public setAmbientLayer(kind: 'wind' | 'rain' | 'water' | 'neon' | 'cave', targetGain: number, fadeSec = 0.6): void {
-    const clamped = Math.max(0, Math.min(1, targetGain));
+    const clamped = Number.isFinite(targetGain) ? Math.max(0, Math.min(1, targetGain)) : 0;
+    const fade = Number.isFinite(fadeSec) ? Math.max(0, fadeSec) : 0;
     if (clamped <= 0.002) this.desiredAmbient.delete(kind);
     else this.desiredAmbient.set(kind, clamped);
 
@@ -604,14 +614,18 @@ export class SoundEngine {
 
     if (clamped <= 0.002) {
       if (entry) {
-        entry.gain.gain.cancelScheduledValues(now);
-        entry.gain.gain.setValueAtTime(Math.max(0.0001, entry.gain.gain.value), now);
-        entry.gain.gain.linearRampToValueAtTime(0.0001, now + fadeSec);
         const old = entry;
         this.ambientNodes.delete(kind);
-        this.scheduleTimer(() => {
+        if (fade <= 0.001) {
           try { old.src.stop(); old.src.disconnect(); old.filter.disconnect(); old.gain.disconnect(); } catch { /* ignore */ }
-        }, Math.ceil((fadeSec + 0.1) * 1000));
+        } else {
+          old.gain.gain.cancelScheduledValues(now);
+          old.gain.gain.setValueAtTime(Math.max(0.0001, old.gain.gain.value), now);
+          old.gain.gain.linearRampToValueAtTime(0.0001, now + fade);
+          this.scheduleTimer(() => {
+            try { old.src.stop(); old.src.disconnect(); old.filter.disconnect(); old.gain.disconnect(); } catch { /* ignore */ }
+          }, Math.ceil((fade + 0.1) * 1000));
+        }
       }
       return;
     }
@@ -651,8 +665,12 @@ export class SoundEngine {
     }
 
     entry.gain.gain.cancelScheduledValues(now);
-    entry.gain.gain.setValueAtTime(Math.max(0.0001, entry.gain.gain.value), now);
-    entry.gain.gain.linearRampToValueAtTime(clamped, now + fadeSec);
+    if (fade <= 0.001) {
+      entry.gain.gain.setValueAtTime(clamped, now);
+    } else {
+      entry.gain.gain.setValueAtTime(Math.max(0.0001, entry.gain.gain.value), now);
+      entry.gain.gain.linearRampToValueAtTime(clamped, now + fade);
+    }
   }
 
   public reconcileAmbient(): void {

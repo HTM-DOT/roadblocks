@@ -654,3 +654,45 @@ test('Bloco 3 #5: prefetchRapier() is exported, idempotent, non-throwing, and wa
   assert.equal(mod.isRapierReady(), true);
   assert.doesNotThrow(() => mod.prefetchRapier());
 });
+
+test('Audit Block 1 (Rapier): non-solid sensor collider, re-anchor BF_MOVING kinematic, spawnPlayerRagdoll survives next step & custom T-shirt MAT_TSHIRT', async () => {
+  await initRapierPhysics();
+  const w = new WorldState();
+  w.resetPools();
+  const backend = new RapierPhysicsBackend();
+  w.physicsBackend = backend;
+
+  // Non-solid seat brick gets a sensor collider
+  const seatIdx = w.addBrick(0, 2, 0, 2, 1, 2, 0.5, 0.5, 0.5, 0, BF_SEAT);
+  // Moving brick toggled unanchored -> re-anchored restores KinematicPositionBased
+  const movIdx = w.addBrick(10, 4, 0, 4, 1, 4, 0.5, 0.5, 0.5, 0, BF_SOLID | BF_MOVING);
+  w.rebuildSpatialGrid();
+  backend.syncWorld(w);
+
+  const seatBody = (backend as unknown as { bodyByBrick: Map<number, { collider: (i: number) => { isSensor: () => boolean } }> }).bodyByBrick.get(seatIdx);
+  assert.ok(seatBody, 'Seat brick should have Rapier body');
+  assert.equal(seatBody!.collider(0).isSensor(), true, 'Non-solid Rapier brick must be a sensor');
+
+  w.setBrickAnchored(movIdx, false);
+  w.setBrickAnchored(movIdx, true);
+  const movBody = (backend as unknown as { bodyByBrick: Map<number, { isKinematic: () => boolean }> }).bodyByBrick.get(movIdx);
+  assert.equal(movBody?.isKinematic(), true, 'Re-anchoring BF_MOVING brick must restore Kinematic body type');
+
+  // spawnPlayerRagdoll on empty-physics world must not be wiped on next step + custom T-shirt uses MAT_TSHIRT
+  const w2 = new WorldState();
+  w2.resetPools();
+  const b2 = new RapierPhysicsBackend();
+  w2.physicsBackend = b2;
+  w2.addBrick(0, -1, 0, 40, 2, 40, 0.5, 0.5, 0.5, 0, BF_SOLID);
+  w2.rebuildSpatialGrid();
+  w2.pConnected[0] = 1; w2.pAlive[0] = 1; w2.pHasCustomTShirt[0] = 1;
+  w2.pPosX[0] = 0; w2.pPosY[0] = 4; w2.pPosZ[0] = 0;
+  b2.syncWorld(w2); // returns early (no dynamic bricks)
+  assert.equal(b2.spawnPlayerRagdoll(w2, 0), true);
+  const torsoSlot = (b2 as unknown as { ragdolls: Array<{ debrisSlots: number[] }> }).ragdolls[0].debrisSlots[0];
+  assert.equal(w2.dMat[torsoSlot], 6, 'Custom T-shirt ragdoll torso must use MAT_TSHIRT (6)');
+  b2.step(w2, 1 / 30);
+  assert.equal((b2 as unknown as { ragdolls: unknown[] }).ragdolls.length, 1, 'Ragdoll must survive next backend.step()');
+  backend.dispose();
+  b2.dispose();
+});

@@ -1650,7 +1650,7 @@ export class BloxGameEngine {
     const mz = this.world.pPosZ[s];
     const playerDist = (mx - ray.ox) * ray.dx + (my - ray.oy) * ray.dy + (mz - ray.oz) * ray.dz;
     const tMin = this.camDist < 1.2 ? 0.35 : Math.max(0.5, playerDist + 0.35);
-    const bHit = this.world.raycastBricks(
+    const bHitIdx = this.world.raycastBrickHit(
       ray.ox + ray.dx * tMin,
       ray.oy + ray.dy * tMin,
       ray.oz + ray.dz * tMin,
@@ -1660,7 +1660,8 @@ export class BloxGameEngine {
       Math.max(1, 400 - tMin),
       false
     );
-    let bestD = bHit ? tMin + bHit.dist : 320;
+    const bHitDist = bHitIdx >= 0 ? tMin + this.world.rayHitT : 320;
+    let bestD = bHitDist;
     let hitPlayer = -1;
     const filterAllies = this.world.mode === MODE_DOOMSPIRE || this.world.teamDamageDisabled;
     for (let j = 0; j < MAX_PLAYERS; j++) {
@@ -1694,9 +1695,9 @@ export class BloxGameEngine {
     }
     this.aimOverEnemy = hitPlayer >= 0 || hitNpc >= 0;
 
-    const tx = hitNpc >= 0 ? this.world.nPosX[hitNpc] : hitPlayer >= 0 ? this.world.pPosX[hitPlayer] : bHit ? bHit.hx : ray.ox + ray.dx * 260;
-    const ty = hitNpc >= 0 ? this.world.nPosY[hitNpc] + 2.4 : hitPlayer >= 0 ? this.world.pPosY[hitPlayer] + 2.6 : bHit ? bHit.hy : ray.oy + ray.dy * 260;
-    const tz = hitNpc >= 0 ? this.world.nPosZ[hitNpc] : hitPlayer >= 0 ? this.world.pPosZ[hitPlayer] : bHit ? bHit.hz : ray.oz + ray.dz * 260;
+    const tx = hitNpc >= 0 ? this.world.nPosX[hitNpc] : hitPlayer >= 0 ? this.world.pPosX[hitPlayer] : bHitIdx >= 0 ? ray.ox + ray.dx * bHitDist : ray.ox + ray.dx * 260;
+    const ty = hitNpc >= 0 ? this.world.nPosY[hitNpc] + 2.4 : hitPlayer >= 0 ? this.world.pPosY[hitPlayer] + 2.6 : bHitIdx >= 0 ? ray.oy + ray.dy * bHitDist : ray.oy + ray.dy * 260;
+    const tz = hitNpc >= 0 ? this.world.nPosZ[hitNpc] : hitPlayer >= 0 ? this.world.pPosZ[hitPlayer] : bHitIdx >= 0 ? ray.oz + ray.dz * bHitDist : ray.oz + ray.dz * 260;
     const dx = tx - mx;
     const dy = ty - my;
     const dz = tz - mz;
@@ -1946,18 +1947,20 @@ export class BloxGameEngine {
     },
   };
 
+  private readonly handleBotChat = (slot: number, txt: string): void => {
+    this.world.pSpeech[slot] = txt;
+    this.world.pSpeechTimer[slot] = 4.5;
+    this.hud.onChat({ id: this.chatMsgId++, sender: this.world.pNames[slot], text: txt });
+    this.net.broadcastRaw(encodeChatPacket(slot, txt));
+  };
+
   private stepFixed(dt: number, nowMs: number): void {
     if (this.portalCooldown > 0) this.portalCooldown = Math.max(0, this.portalCooldown - dt);
     this.gatherLocalInput();
 
     if (this.net.role !== 'client') {
       // Authoritative Solo or Host simulation
-      this.bots.update(this.world, dt, (slot, txt) => {
-        this.world.pSpeech[slot] = txt;
-        this.world.pSpeechTimer[slot] = 4.5;
-        this.hud.onChat({ id: this.chatMsgId++, sender: this.world.pNames[slot], text: txt });
-        this.net.broadcastRaw(encodeChatPacket(slot, txt));
-      });
+      this.bots.update(this.world, dt, this.handleBotChat);
       stepWorld(this.world, dt, this.simCallbacks);
 
       if (this.phase === 'playing') {
@@ -1969,6 +1972,12 @@ export class BloxGameEngine {
           }
         } else {
           if (this.world.roundTimer > 0) this.world.roundTimer = Math.max(0, this.world.roundTimer - dt);
+          if (this.world.roundPhase === 'ended' && this.world.roundTimer <= 0) {
+            this.world.roundPhase = 'active';
+            this.world.roundTimer = 60;
+            this.world.winnerSlot = -1;
+            this.world.winnerText = '';
+          }
           if (this.world.disasterGraceTimer > 0) this.world.disasterGraceTimer = Math.max(0, this.world.disasterGraceTimer - dt);
         }
       }

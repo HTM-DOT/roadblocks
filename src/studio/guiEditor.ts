@@ -376,6 +376,8 @@ export class GuiEditor {
   }
 
   public render(): void {
+    this.activeDragCleanup?.();
+    this.activeDragCleanup = null;
     this.resizeObs?.disconnect();
     this.resizeObs = null;
     this.layer?.destroy();
@@ -388,7 +390,7 @@ export class GuiEditor {
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-3 p-3 text-xs items-start">
         <div class="lg:col-span-3 rbx-subpanel p-3 space-y-2 lg:sticky lg:top-2">
           <div class="flex items-center justify-between gap-1">
-            <div class="font-extrabold text-sm text-[#134a8a]">UI Elements (${this.els.length}/${GUI_LIMITS.maxElements})</div>
+            <div class="font-bold text-sm text-rb-blue-dark">UI Elements (${this.els.length}/${GUI_LIMITS.maxElements})</div>
             <button id="gu-undo" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-rb-sm font-bold" ${this.undoStack.length > 0 ? '' : 'disabled'} title="Undo (Ctrl+Z)">Undo</button>
           </div>
           <div class="flex gap-1.5">
@@ -398,7 +400,7 @@ export class GuiEditor {
             <button id="gu-add" type="button" class="rbx-btn-blue px-2.5 py-1 rounded text-rb-sm font-bold">+ Add</button>
           </div>
           <button id="gu-deselect" type="button" class="w-full rbx-btn-grey px-2 py-1 rounded text-rb-sm font-bold" ${this.selId ? '' : 'disabled'}>Deselect / Add at Root</button>
-          <div id="gu-target-hint" class="text-rb-sm text-[#556375]"></div>
+          <div id="gu-target-hint" class="text-rb-sm text-rb-text-3"></div>
           <div id="gu-tree" class="space-y-0.5 max-h-[460px] overflow-y-auto"></div>
         </div>
         <div class="lg:col-span-5 space-y-2 lg:sticky lg:top-2">
@@ -412,7 +414,7 @@ export class GuiEditor {
             </div>
             <span id="gu-status" class="text-[#b91c1c] text-rb-sm text-right"></span>
           </div>
-          <div class="flex flex-wrap items-center gap-1 bg-[#f3f5f8] border border-[#c9d1dc] rounded px-2 py-1.5">
+          <div class="flex flex-wrap items-center gap-1 bg-rb-surface-2 border border-rb-border-soft rounded px-2 py-1.5">
             <span class="text-rb-sm font-bold text-rb-blue-dark mr-1">Roadblocks Presets:</span>
             ${PRESETS.map(([k, lbl]) => `<button type="button" data-gpreset="${k}" class="rb-chip text-rb-sm py-0.5 px-2">+ ${lbl}</button>`).join('')}
           </div>
@@ -430,10 +432,10 @@ export class GuiEditor {
               <div id="gu-overlay" class="absolute inset-0 pointer-events-none"></div>
             </div>
           </div>
-          <div class="text-rb-sm text-[#556375]">Click an element to select it. Drag absolute elements to move or resize; auto-layout frames arrange children automatically.</div>
+          <div class="text-rb-sm text-rb-text-3">Click an element to select it. Drag absolute elements to move or resize; auto-layout frames arrange children automatically.</div>
         </div>
         <div id="gu-props" class="lg:col-span-4 rbx-subpanel p-3 space-y-2.5 lg:max-h-[calc(100vh-140px)] lg:overflow-y-auto">
-          ${sel ? this.propsHtml(sel) : '<div class="text-[#556375]">Select an element in the tree or on the canvas to edit it.</div>'}
+          ${sel ? this.propsHtml(sel) : '<div class="text-rb-text-3">Select an element in the tree or on the canvas to edit it.</div>'}
         </div>
       </div>`;
     (this.host.querySelector('#gu-status') as HTMLElement).textContent = this.status;
@@ -572,7 +574,7 @@ export class GuiEditor {
         name.className = 'font-bold text-[#16202c] truncate';
         name.textContent = e.name;
         const meta = document.createElement('span');
-        meta.className = 'text-rb-sm text-[#556375] shrink-0';
+        meta.className = 'text-rb-sm text-rb-text-3 shrink-0';
         meta.textContent = `${e.kind}${e.template ? ' · template' : ''}${e.visible ? '' : ' · hidden'}`;
         row.append(name, meta);
         row.addEventListener('click', () => this.select(e.id));
@@ -712,8 +714,8 @@ export class GuiEditor {
           ${STYLES.map(([k, lbl]) => `<option value="${k}">${lbl}</option>`).join('')}
         </select></label>`;
     const layoutFields = e.kind === 'frame' ? `
-      <div class="p-2 rounded bg-[#f3f5f8] border border-[#c9d1dc] space-y-1.5">
-        <div class="font-extrabold text-rb-sm text-[#134a8a]">Auto-Layout</div>
+      <div class="p-2 rounded bg-rb-surface-2 border border-rb-border-soft space-y-1.5">
+        <div class="font-bold text-rb-sm text-rb-blue-dark">Auto-Layout</div>
         <div class="grid grid-cols-2 gap-2">
           <label class="block text-rb-sm font-bold text-[#354354]">Layout
             <select data-f="layout" class="mt-0.5 w-full rb-input px-1.5 py-0.5">
@@ -757,7 +759,7 @@ export class GuiEditor {
         <div id="gu-icons" class="max-h-44 overflow-y-auto space-y-1.5"></div>
       </div>`;
     return `
-      <div class="font-extrabold text-sm text-[#134a8a]">Properties</div>
+      <div class="font-bold text-sm text-rb-blue-dark">Properties</div>
       <label class="block font-bold text-[#354354]">Name<input type="text" data-f="name" maxlength="${GUI_LIMITS.maxName}" class="mt-0.5 w-full rb-input" /></label>
       <div class="grid grid-cols-2 gap-2">
         <label class="block font-bold text-[#354354]">Kind
@@ -808,14 +810,14 @@ export class GuiEditor {
     const box = this.host.querySelector('#gu-icons') as HTMLElement | null;
     if (!box) return;
     const q = this.iconQuery.trim().toLowerCase();
-    const cell = (name: string) => `<button type="button" data-gicon="${name}" title="${name}" aria-label="Icon ${name}" aria-pressed="${name === e.icon}" class="w-7 h-7 rounded border flex items-center justify-center focus-visible:outline-2 focus-visible:outline-[#196ec7] ${name === e.icon ? 'border-[#196ec7] bg-[#dbeafe]' : 'border-[#c3cbd6] bg-white hover:bg-[#f4f7fb]'}">${gameIconSvg(name as GameIconName, 'w-4 h-4')}</button>`;
+    const cell = (name: string) => `<button type="button" data-gicon="${name}" title="${name}" aria-label="Icon ${name}" aria-pressed="${name === e.icon}" class="w-7 h-7 rounded border flex items-center justify-center focus-visible:outline-2 focus-visible:outline-[#196ec7] ${name === e.icon ? 'border-rb-blue bg-[#dbeafe]' : 'border-[#c3cbd6] bg-white hover:bg-[#f4f7fb]'}">${gameIconSvg(name as GameIconName, 'w-4 h-4')}</button>`;
     const listed = new Set<string>(Object.values(GAME_ICON_CATEGORIES).flat());
     const groups: [string, string[]][] = [...Object.entries(GAME_ICON_CATEGORIES), ['other', GAME_ICON_NAMES.filter((n) => !listed.has(n))]];
     const body = groups.map(([cat, names]) => {
       const hits = names.filter((n) => !q || n.toLowerCase().includes(q) || cat.includes(q));
-      return hits.length ? `<div><div class="text-rb-sm font-bold text-[#556375] mb-0.5">${cat}</div><div class="flex flex-wrap gap-1">${hits.map(cell).join('')}</div></div>` : '';
+      return hits.length ? `<div><div class="text-rb-sm font-bold text-rb-text-3 mb-0.5">${cat}</div><div class="flex flex-wrap gap-1">${hits.map(cell).join('')}</div></div>` : '';
     }).join('');
-    box.innerHTML = `<button type="button" data-gicon="" class="mb-1 rbx-btn-grey px-2 py-0.5 rounded text-rb-sm font-bold">No icon</button>${body || '<div class="text-[#556375]">No icons match.</div>'}`;
+    box.innerHTML = `<button type="button" data-gicon="" class="mb-1 rbx-btn-grey px-2 py-0.5 rounded text-rb-sm font-bold">No icon</button>${body || '<div class="text-rb-text-3">No icons match.</div>'}`;
   }
 
   private bind(sel: GuiElement | undefined): void {

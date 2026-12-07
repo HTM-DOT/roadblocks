@@ -1317,6 +1317,24 @@ fn evalWorldMaterial(
   return surf;
 }
 
+fn applyFogAndTonemap(litIn: vec3<f32>, dist: f32, V: vec3<f32>) -> vec3<f32> {
+  var lit = litIn;
+  let fogDens = frame.skyHorizon.w;
+  let fogStart = mix(185.0, 28.0, fogDens);
+  let fogRange = mix(620.0, 105.0, fogDens);
+  let fogMax = mix(0.68, 0.92, fogDens);
+  let fogAmt = max(clamp((dist - fogStart) / fogRange, 0.0, fogMax), smoothstep(950.0, 2250.0, dist) * 0.96);
+  if (fogAmt > 0.0) {
+    let sv = max(dot(-V, frame.sunDir.xyz), 0.0);
+    let sv2 = sv * sv;
+    let sunScatter = (sv2 * sv2 * sv2) * (1.0 - fogDens * 0.65) * 0.22;
+    let fogCol = clamp(frame.fogColor.xyz + frame.sunColor.xyz * sunScatter + vec3<f32>(frame.fogColor.w * 0.35), vec3<f32>(0.0), vec3<f32>(1.0));
+    lit = mix(lit, fogCol, fogAmt);
+  }
+  let softLit = lit / (vec3<f32>(1.0) + max(lit - vec3<f32>(1.0), vec3<f32>(0.0)) * 0.45);
+  return clamp(pow(clamp(softLit, vec3<f32>(0.0), vec3<f32>(1.35)), vec3<f32>(0.96)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 fn shadeSurface(
   matType: i32,
   worldPos: vec3<f32>,
@@ -1384,24 +1402,7 @@ fn shadeSurface(
 
   lit = mix(lit, surf.baseCol * 1.15, surf.emissive);
 
-  let fogDens = frame.skyHorizon.w;
-  let fogStart = mix(185.0, 28.0, fogDens);
-  let fogRange = mix(620.0, 105.0, fogDens);
-  let fogMax = mix(0.68, 0.92, fogDens);
-  var fogAmt = clamp((dist - fogStart) / fogRange, 0.0, fogMax);
-  let farFade = smoothstep(950.0, 2250.0, dist) * 0.96;
-  fogAmt = max(fogAmt, farFade);
-  if (fogAmt > 0.0) {
-    let sv = max(dot(-V, L), 0.0);
-    let sv2 = sv * sv;
-    let sunScatter = (sv2 * sv2 * sv2) * (1.0 - fogDens * 0.65) * 0.22;
-    let fogCol = clamp(frame.fogColor.xyz + sunCol * sunScatter + vec3<f32>(flash * 0.35), vec3<f32>(0.0), vec3<f32>(1.0));
-    lit = mix(lit, fogCol, fogAmt);
-  }
-
-  let softLit = lit / (vec3<f32>(1.0) + max(lit - vec3<f32>(1.0), vec3<f32>(0.0)) * 0.45);
-  let finalRgb = clamp(pow(clamp(softLit, vec3<f32>(0.0), vec3<f32>(1.35)), vec3<f32>(0.96)), vec3<f32>(0.0), vec3<f32>(1.0));
-  return vec4<f32>(finalRgb, outAlpha);
+  return vec4<f32>(applyFogAndTonemap(lit, dist, V), outAlpha);
 }
 
 // Specialized Opaque World fragment shader (no discard -> Hardware Early-Z, no evalClassicFace/evalTShirt)
@@ -1465,23 +1466,8 @@ fn fs_transp(in: VSOut, @builtin(front_facing) isFront: bool) -> @location(0) ve
     if (csAlpha <= 0.005) { discard; }
     let toCam = frame.camPos.xyz - in.worldPos;
     let dist = length(toCam);
-    var lit = in.color.rgb;
-    let fogDens = frame.skyHorizon.w;
-    let fogStart = mix(185.0, 28.0, fogDens);
-    let fogRange = mix(620.0, 105.0, fogDens);
-    let fogMax = mix(0.68, 0.92, fogDens);
-    let fogAmt = max(clamp((dist - fogStart) / fogRange, 0.0, fogMax), smoothstep(950.0, 2250.0, dist) * 0.96);
-    if (fogAmt > 0.0) {
-      let V = toCam / max(dist, 0.0001);
-      let sv = max(dot(-V, frame.sunDir.xyz), 0.0);
-      let sv2 = sv * sv;
-      let sunScatter = (sv2 * sv2 * sv2) * (1.0 - fogDens * 0.65) * 0.22;
-      let fogCol = clamp(frame.fogColor.xyz + frame.sunColor.xyz * sunScatter + vec3<f32>(frame.fogColor.w * 0.35), vec3<f32>(0.0), vec3<f32>(1.0));
-      lit = mix(lit, fogCol, fogAmt);
-    }
-    let softLit = lit / (vec3<f32>(1.0) + max(lit - vec3<f32>(1.0), vec3<f32>(0.0)) * 0.45);
-    let finalRgb = clamp(pow(clamp(softLit, vec3<f32>(0.0), vec3<f32>(1.35)), vec3<f32>(0.96)), vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(finalRgb, csAlpha);
+    let V = toCam / max(dist, 0.0001);
+    return vec4<f32>(applyFogAndTonemap(in.color.rgb, dist, V), csAlpha);
   }
 
   var N = normalize(in.worldNorm);
@@ -1778,8 +1764,15 @@ export class WebGPURenderer implements IRenderer {
   private lastShadowWedgeNearStart = -1;
   private lastShadowWedgeNearEnd = -1;
   private lastShadowWedgeStaticCount = -1;
+  private lastShadowSphereShadowStart = -1;
+  private lastShadowSphereNearStart = -1;
+  private lastShadowSphereNearEnd = -1;
   private lastShadowSphereStaticCount = -1;
+  private lastShadowPropShadowStart = new Int32Array(PROP_MESH_COUNT).fill(-1);
+  private lastShadowPropNearStart = new Int32Array(PROP_MESH_COUNT).fill(-1);
+  private lastShadowPropNearEnd = new Int32Array(PROP_MESH_COUNT).fill(-1);
   private lastShadowPropStaticCount = new Int32Array(PROP_MESH_COUNT).fill(-1);
+  private readonly onUncapturedError: (ev: GPUUncapturedErrorEvent) => void;
   private lastStaticBrickVer = -1;
   private lastStaticWedgeVer = -1;
   private uploadedSpheresStaticVersion = -1;
@@ -1835,12 +1828,13 @@ export class WebGPURenderer implements IRenderer {
       });
     }
 
-    device.addEventListener?.('uncapturederror', (ev) => {
-      if (this.lost) return;
+    this.onUncapturedError = (ev: GPUUncapturedErrorEvent) => {
+      if (this.lost || this.disposed) return;
       console.error('[Roadblocks WebGPU] Uncaptured GPU error:', ev.error?.message || ev);
       this.lost = true;
       onDeviceLost?.(ev.error?.message || 'uncaptured-error');
-    });
+    };
+    device.addEventListener?.('uncapturederror', this.onUncapturedError);
 
     this.frameUniformBuf = device.createBuffer({
       size: this.frameUniformData.byteLength,
@@ -1956,17 +1950,22 @@ export class WebGPURenderer implements IRenderer {
         });
         this.readBufs.push(buf);
         this.onTsMapped.push(() => {
-          if (this.disposed) {
+          if (this.disposed || this.lost) {
             this.readPending[slot] = false;
             return;
           }
-          const times = new BigInt64Array(buf.getMappedRange());
-          const diffNs = Number(times[1] - times[0]);
-          if (diffNs > 0 && diffNs < 5e8) {
-            this.lastGpuTimeMs = diffNs / 1e6;
+          try {
+            const times = new BigInt64Array(buf.getMappedRange());
+            const diffNs = Number(times[1] - times[0]);
+            if (diffNs > 0 && diffNs < 5e8) {
+              this.lastGpuTimeMs = diffNs / 1e6;
+            }
+            buf.unmap();
+          } catch {
+            // Buffer may be invalidated if device was lost concurrently
+          } finally {
+            this.readPending[slot] = false;
           }
-          buf.unmap();
-          this.readPending[slot] = false;
         });
         this.onTsError.push(() => {
           this.readPending[slot] = false;
@@ -2187,7 +2186,8 @@ export class WebGPURenderer implements IRenderer {
         isFallback = true;
       }
       if (!adapter) return null;
-      if (adapter.isFallbackAdapter) isFallback = true;
+      const adapterInfo = (adapter as unknown as { info?: { isFallbackAdapter?: boolean } }).info;
+      if (adapter.isFallbackAdapter || adapterInfo?.isFallbackAdapter) isFallback = true;
 
       // Negotiate optional timestamp-query cleanly (retry without optional features if driver rejects)
       let hasTimestamps = adapter.features.has('timestamp-query');
@@ -2350,7 +2350,7 @@ export class WebGPURenderer implements IRenderer {
     const ver = getLiveDecalAtlasVersion();
     if (ver === this.liveDecalVer) return;
     const px = getLiveDecalAtlasPixels();
-    if (px) {
+    if (px && LIVE_DECAL_ATLAS_W <= this.maxTexDim && LIVE_DECAL_ATLAS_H <= this.maxTexDim) {
       if (!this.liveDecalAtlasAllocated) {
         this.liveDecalTex.destroy();
         this.liveDecalTex = this.device.createTexture({
@@ -2441,21 +2441,48 @@ export class WebGPURenderer implements IRenderer {
       sp.drawIndexed(this.meshHead.indexCount, batches.headCount);
       draws++;
     }
-    if (batches.sphereCount > 0) {
-      sp.setBindGroup(0, this.shadowBG_Sphere);
-      sp.setVertexBuffer(0, this.meshSphere.vb);
-      sp.setIndexBuffer(this.meshSphere.ib, 'uint16');
-      sp.drawIndexed(this.meshSphere.indexCount, batches.sphereCount);
-      draws++;
+    if (nearCascade && batches.staticSphereNearShadowEnd < batches.spheresStaticCount) {
+      const nearSph = batches.staticSphereNearShadowEnd - batches.staticSphereNearShadowStart;
+      const dynSph = batches.sphereCount - batches.spheresStaticCount;
+      if (nearSph > 0 || dynSph > 0) {
+        sp.setBindGroup(0, this.shadowBG_Sphere);
+        sp.setVertexBuffer(0, this.meshSphere.vb);
+        sp.setIndexBuffer(this.meshSphere.ib, 'uint16');
+        if (nearSph > 0) { sp.drawIndexed(this.meshSphere.indexCount, nearSph, 0, 0, batches.staticSphereNearShadowStart); draws++; }
+        if (dynSph > 0) { sp.drawIndexed(this.meshSphere.indexCount, dynSph, 0, 0, batches.spheresStaticCount); draws++; }
+      }
+    } else {
+      const sStart = nearCascade ? batches.staticSphereNearShadowStart : batches.staticSphereShadowStart;
+      const shadowSphCount = batches.sphereCount - sStart;
+      if (shadowSphCount > 0) {
+        sp.setBindGroup(0, this.shadowBG_Sphere);
+        sp.setVertexBuffer(0, this.meshSphere.vb);
+        sp.setIndexBuffer(this.meshSphere.ib, 'uint16');
+        sp.drawIndexed(this.meshSphere.indexCount, shadowSphCount, 0, 0, sStart);
+        draws++;
+      }
     }
     for (let k = 0; k < this.meshProps.length; k++) {
-      const n = batches.propCount[k];
-      if (n <= 0) continue;
-      sp.setBindGroup(0, this.shadowBG_Props[k]);
-      sp.setVertexBuffer(0, this.meshProps[k].vb);
-      sp.setIndexBuffer(this.meshProps[k].ib, 'uint16');
-      sp.drawIndexed(this.meshProps[k].indexCount, n);
-      draws++;
+      if (nearCascade && batches.staticPropNearShadowEnd[k] < batches.propsStaticCount[k]) {
+        const nearP = batches.staticPropNearShadowEnd[k] - batches.staticPropNearShadowStart[k];
+        const dynP = batches.propCount[k] - batches.propsStaticCount[k];
+        if (nearP > 0 || dynP > 0) {
+          sp.setBindGroup(0, this.shadowBG_Props[k]);
+          sp.setVertexBuffer(0, this.meshProps[k].vb);
+          sp.setIndexBuffer(this.meshProps[k].ib, 'uint16');
+          if (nearP > 0) { sp.drawIndexed(this.meshProps[k].indexCount, nearP, 0, 0, batches.staticPropNearShadowStart[k]); draws++; }
+          if (dynP > 0) { sp.drawIndexed(this.meshProps[k].indexCount, dynP, 0, 0, batches.propsStaticCount[k]); draws++; }
+        }
+      } else {
+        const pStart = nearCascade ? batches.staticPropNearShadowStart[k] : batches.staticPropShadowStart[k];
+        const n = batches.propCount[k] - pStart;
+        if (n <= 0) continue;
+        sp.setBindGroup(0, this.shadowBG_Props[k]);
+        sp.setVertexBuffer(0, this.meshProps[k].vb);
+        sp.setIndexBuffer(this.meshProps[k].ib, 'uint16');
+        sp.drawIndexed(this.meshProps[k].indexCount, n, 0, 0, pStart);
+        draws++;
+      }
     }
     return draws;
   }
@@ -2482,20 +2509,25 @@ export class WebGPURenderer implements IRenderer {
       sp.drawIndexed(this.meshWedge.indexCount, staticWedges, 0, 0, wStart);
       draws++;
     }
-    if (batches.spheresStaticCount > 0) {
+    const sStart = nearCascade ? batches.staticSphereNearShadowStart : batches.staticSphereShadowStart;
+    const sEnd = nearCascade ? batches.staticSphereNearShadowEnd : batches.spheresStaticCount;
+    const staticSpheres = sEnd - sStart;
+    if (staticSpheres > 0) {
       sp.setBindGroup(0, this.shadowBG_Sphere);
       sp.setVertexBuffer(0, this.meshSphere.vb);
       sp.setIndexBuffer(this.meshSphere.ib, 'uint16');
-      sp.drawIndexed(this.meshSphere.indexCount, batches.spheresStaticCount);
+      sp.drawIndexed(this.meshSphere.indexCount, staticSpheres, 0, 0, sStart);
       draws++;
     }
     for (let k = 0; k < this.meshProps.length; k++) {
-      const n = batches.propsStaticCount[k];
+      const pStart = nearCascade ? batches.staticPropNearShadowStart[k] : batches.staticPropShadowStart[k];
+      const pEnd = nearCascade ? batches.staticPropNearShadowEnd[k] : batches.propsStaticCount[k];
+      const n = pEnd - pStart;
       if (n <= 0) continue;
       sp.setBindGroup(0, this.shadowBG_Props[k]);
       sp.setVertexBuffer(0, this.meshProps[k].vb);
       sp.setIndexBuffer(this.meshProps[k].ib, 'uint16');
-      sp.drawIndexed(this.meshProps[k].indexCount, n);
+      sp.drawIndexed(this.meshProps[k].indexCount, n, 0, 0, pStart);
       draws++;
     }
     return draws;
@@ -2559,10 +2591,20 @@ export class WebGPURenderer implements IRenderer {
     if (this.lost) return;
     this.syncLiveDecalAtlas();
     // Acquire swapchain texture first and guarantee MSAA/depth attachments match its exact dimensions!
-    const swapTex = this.ctx.getCurrentTexture();
-    const sw = swapTex.width || this.width;
-    const sh = swapTex.height || this.height;
+    let swapTex: GPUTexture;
+    try {
+      swapTex = this.ctx.getCurrentTexture();
+    } catch {
+      return;
+    }
+    if (!swapTex) return;
+    const rawW = swapTex.width || this.width;
+    const rawH = swapTex.height || this.height;
+    if (rawW <= 0 || rawH <= 0) return;
+    const sw = Math.min(this.maxTexDim, Math.floor(rawW));
+    const sh = Math.min(this.maxTexDim, Math.floor(rawH));
     if (sw <= 0 || sh <= 0) return;
+    if (rawW > this.maxTexDim || rawH > this.maxTexDim) return;
     if (!this.depthTex || sw !== this.width || sh !== this.height) {
       this.resize(sw, sh);
     }
@@ -2776,6 +2818,9 @@ export class WebGPURenderer implements IRenderer {
       batches.staticWedgeNearShadowEnd !== this.lastShadowWedgeNearEnd ||
       batches.staticWedgeOpaqueCount !== this.lastShadowWedgeStaticCount ||
       batches.spheresStaticVersion !== this.lastShadowSphereVer ||
+      batches.staticSphereShadowStart !== this.lastShadowSphereShadowStart ||
+      batches.staticSphereNearShadowStart !== this.lastShadowSphereNearStart ||
+      batches.staticSphereNearShadowEnd !== this.lastShadowSphereNearEnd ||
       batches.spheresStaticCount !== this.lastShadowSphereStaticCount ||
       batches.quakeOffsetX !== this.lastShadowQuakeX ||
       batches.quakeOffsetZ !== this.lastShadowQuakeZ;
@@ -2783,6 +2828,9 @@ export class WebGPURenderer implements IRenderer {
       for (let k = 0; k < this.meshProps.length; k++) {
         if (
           batches.propsStaticVersion[k] !== this.lastShadowPropVer[k] ||
+          batches.staticPropShadowStart[k] !== this.lastShadowPropShadowStart[k] ||
+          batches.staticPropNearShadowStart[k] !== this.lastShadowPropNearStart[k] ||
+          batches.staticPropNearShadowEnd[k] !== this.lastShadowPropNearEnd[k] ||
           batches.propsStaticCount[k] !== this.lastShadowPropStaticCount[k]
         ) { staticDirty = true; break; }
       }
@@ -2810,9 +2858,15 @@ export class WebGPURenderer implements IRenderer {
         this.lastShadowWedgeNearEnd = batches.staticWedgeNearShadowEnd;
         this.lastShadowWedgeStaticCount = batches.staticWedgeOpaqueCount;
         this.lastShadowSphereVer = batches.spheresStaticVersion;
+        this.lastShadowSphereShadowStart = batches.staticSphereShadowStart;
+        this.lastShadowSphereNearStart = batches.staticSphereNearShadowStart;
+        this.lastShadowSphereNearEnd = batches.staticSphereNearShadowEnd;
         this.lastShadowSphereStaticCount = batches.spheresStaticCount;
         for (let k = 0; k < this.meshProps.length; k++) {
           this.lastShadowPropVer[k] = batches.propsStaticVersion[k];
+          this.lastShadowPropShadowStart[k] = batches.staticPropShadowStart[k];
+          this.lastShadowPropNearStart[k] = batches.staticPropNearShadowStart[k];
+          this.lastShadowPropNearEnd[k] = batches.staticPropNearShadowEnd[k];
           this.lastShadowPropStaticCount[k] = batches.propsStaticCount[k];
         }
         this.lastShadowQuakeX = batches.quakeOffsetX;
@@ -2952,8 +3006,20 @@ export class WebGPURenderer implements IRenderer {
       rp.setBindGroup(0, this.mainBG_Sphere);
       rp.setVertexBuffer(0, this.meshSphere.vb);
       rp.setIndexBuffer(this.meshSphere.ib, 'uint16');
-      rp.drawIndexed(this.meshSphere.indexCount, batches.sphereCount);
-      draws++;
+      if (batches.staticSphereMainEnd < batches.spheresStaticCount) {
+        if (batches.staticSphereMainEnd > 0) {
+          rp.drawIndexed(this.meshSphere.indexCount, batches.staticSphereMainEnd, 0, 0, 0);
+          draws++;
+        }
+        const dynCount = batches.sphereCount - batches.spheresStaticCount;
+        if (dynCount > 0) {
+          rp.drawIndexed(this.meshSphere.indexCount, dynCount, 0, 0, batches.spheresStaticCount);
+          draws++;
+        }
+      } else {
+        rp.drawIndexed(this.meshSphere.indexCount, batches.sphereCount);
+        draws++;
+      }
     }
     for (let k = 0; k < this.meshProps.length; k++) {
       const n = batches.propCount[k];
@@ -2961,8 +3027,20 @@ export class WebGPURenderer implements IRenderer {
       rp.setBindGroup(0, this.mainBG_Props[k]);
       rp.setVertexBuffer(0, this.meshProps[k].vb);
       rp.setIndexBuffer(this.meshProps[k].ib, 'uint16');
-      rp.drawIndexed(this.meshProps[k].indexCount, n);
-      draws++;
+      if (batches.staticPropMainEnd[k] < batches.propsStaticCount[k]) {
+        if (batches.staticPropMainEnd[k] > 0) {
+          rp.drawIndexed(this.meshProps[k].indexCount, batches.staticPropMainEnd[k], 0, 0, 0);
+          draws++;
+        }
+        const dynCount = n - batches.propsStaticCount[k];
+        if (dynCount > 0) {
+          rp.drawIndexed(this.meshProps[k].indexCount, dynCount, 0, 0, batches.propsStaticCount[k]);
+          draws++;
+        }
+      } else {
+        rp.drawIndexed(this.meshProps[k].indexCount, n);
+        draws++;
+      }
     }
     if (batches.headCount > 0 || hasAvatarDynBrick) {
       rp.setPipeline(this.avatarPipe);
@@ -3095,6 +3173,8 @@ export class WebGPURenderer implements IRenderer {
     if (this.disposed) return;
     this.disposed = true;
     this.lost = true;
+    (this.device as unknown as { removeEventListener?: (t: string, fn: (ev: GPUUncapturedErrorEvent) => void) => void })
+      .removeEventListener?.('uncapturederror', this.onUncapturedError);
     this.depthTex?.destroy();
     this.msaaTex?.destroy();
     this.shadowTex.destroy();

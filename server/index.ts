@@ -231,21 +231,34 @@ export async function startServer(
 
   // Non-spoofable sliding-window rate limiter keyed by remote IP + authenticated userId (or IP-only for auth)
   const MAX_RATE_BUCKETS = 8000;
-  const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+  const rateBuckets = new Map<string, { count: number; resetAt: number; maxReq: number }>();
+  let lastRateSweepAt = 0;
+  const evictRateBuckets = (now: number) => {
+    for (const [k, b] of rateBuckets) {
+      if (b.resetAt <= now) rateBuckets.delete(k);
+    }
+    if (rateBuckets.size >= MAX_RATE_BUCKETS) {
+      // First pass: evict oldest non-saturated buckets so active rate-limited abusers cannot be flushed out
+      for (const [k, b] of rateBuckets) {
+        if (b.count < b.maxReq) {
+          rateBuckets.delete(k);
+          if (rateBuckets.size < MAX_RATE_BUCKETS) return;
+        }
+      }
+      // Second pass: if all buckets are saturated, evict oldest
+      for (const k of rateBuckets.keys()) {
+        rateBuckets.delete(k);
+        if (rateBuckets.size < MAX_RATE_BUCKETS) return;
+      }
+    }
+  };
   const rateLimit = (group: string, maxReq: number, windowMs: number, opts?: { keyByIpOnly?: boolean }) => {
     return (req: Request, res: Response, next: () => void) => {
       if (options?.disableRateLimit) { next(); return; }
       const now = Date.now();
-      if (rateBuckets.size > 4000) {
-        for (const [k, b] of rateBuckets) if (b.resetAt <= now) rateBuckets.delete(k);
-        if (rateBuckets.size > MAX_RATE_BUCKETS) {
-          const toEvict = rateBuckets.size - MAX_RATE_BUCKETS;
-          let evicted = 0;
-          for (const k of rateBuckets.keys()) {
-            rateBuckets.delete(k);
-            if (++evicted >= toEvict) break;
-          }
-        }
+      if (rateBuckets.size > 4000 && now - lastRateSweepAt >= 30_000) {
+        lastRateSweepAt = now;
+        evictRateBuckets(now);
       }
       const ip = (trustProxy ? req.ip : req.socket.remoteAddress) || 'local';
       const u = opts?.keyByIpOnly ? null : repo.getUserByToken(extractToken(req));
@@ -253,11 +266,10 @@ export async function startServer(
       const cur = rateBuckets.get(key);
       if (!cur || cur.resetAt <= now) {
         rateBuckets.delete(key);
-        rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
-        if (rateBuckets.size > MAX_RATE_BUCKETS) {
-          const oldest = rateBuckets.keys().next().value;
-          if (oldest !== undefined) rateBuckets.delete(oldest);
+        if (rateBuckets.size >= MAX_RATE_BUCKETS) {
+          evictRateBuckets(now);
         }
+        rateBuckets.set(key, { count: 1, resetAt: now + windowMs, maxReq });
         next();
         return;
       }

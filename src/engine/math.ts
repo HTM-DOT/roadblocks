@@ -293,7 +293,8 @@ export function projectWorldToScreen(
   out: Float32Array,
   vp: Float32Array,
   wx: number, wy: number, wz: number,
-  width: number, height: number
+  width: number, height: number,
+  zeroToOneDepth = false
 ): boolean {
   const x = vp[0] * wx + vp[4] * wy + vp[8] * wz + vp[12];
   const y = vp[1] * wx + vp[5] * wy + vp[9] * wz + vp[13];
@@ -304,7 +305,8 @@ export function projectWorldToScreen(
   const ndcX = x * invW;
   const ndcY = y * invW;
   const ndcZ = z * invW;
-  if (ndcZ < -1 || ndcZ > 1 || ndcX < -1.2 || ndcX > 1.2 || ndcY < -1.2 || ndcY > 1.2) {
+  const minZ = zeroToOneDepth ? 0 : -1;
+  if (ndcZ < minZ || ndcZ > 1 || ndcX < -1.2 || ndcX > 1.2 || ndcY < -1.2 || ndcY > 1.2) {
     return false;
   }
   out[0] = (ndcX * 0.5 + 0.5) * width;

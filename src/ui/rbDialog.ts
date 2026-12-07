@@ -41,6 +41,58 @@ export interface TrapModalFocusOptions {
  * Traps Tab/Shift+Tab focus inside `dialogEl`, moves initial focus into the dialog,
  * optionally handles Escape, and restores focus to the trigger on cleanup.
  */
+interface ModalTrapEntry {
+  dialogEl: HTMLElement;
+  opts: TrapModalFocusOptions;
+}
+
+const modalTrapStack: ModalTrapEntry[] = [];
+
+function onModalStackKeyDown(e: KeyboardEvent): void {
+  const top = modalTrapStack[modalTrapStack.length - 1];
+  if (!top) return;
+  const { dialogEl, opts } = top;
+
+  if (e.key === 'Escape') {
+    if (opts.onEscape) {
+      e.preventDefault();
+      e.stopPropagation();
+      opts.onEscape();
+    }
+    return;
+  }
+  if (e.key === 'Tab') {
+    const items = getFocusableElements(dialogEl);
+    e.preventDefault();
+    e.stopPropagation();
+    if (items.length === 0) {
+      dialogEl.focus();
+      return;
+    }
+    const active = document.activeElement as HTMLElement | null;
+    const idx = active ? items.indexOf(active) : -1;
+    if (e.shiftKey) {
+      const next = idx <= 0 ? items[items.length - 1] : items[idx - 1];
+      next.focus();
+    } else {
+      const next = idx < 0 || idx >= items.length - 1 ? items[0] : items[idx + 1];
+      next.focus();
+    }
+    return;
+  }
+  if (opts.blockBackgroundKeys) {
+    if (e.ctrlKey || e.metaKey || e.altKey || /^F(?:[1-9]|1[0-2])$/.test(e.key)) {
+      return;
+    }
+    if ((e.key === 'Enter' || e.key === ' ') && dialogEl.contains(e.target as Node)) {
+      e.stopPropagation();
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+  }
+}
+
 export function trapModalFocus(dialogEl: HTMLElement, opts: TrapModalFocusOptions = {}): () => void {
   const prevFocus = opts.restoreFocusTo !== undefined
     ? opts.restoreFocusTo
@@ -64,55 +116,22 @@ export function trapModalFocus(dialogEl: HTMLElement, opts: TrapModalFocusOption
     }
   };
 
-  const onKey = (e: KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      if (opts.onEscape) {
-        e.preventDefault();
-        e.stopPropagation();
-        opts.onEscape();
-      }
-      return;
-    }
-    if (e.key === 'Tab') {
-      const items = getFocusableElements(dialogEl);
-      e.preventDefault();
-      e.stopPropagation();
-      if (items.length === 0) {
-        dialogEl.focus();
-        return;
-      }
-      const active = document.activeElement as HTMLElement | null;
-      const idx = active ? items.indexOf(active) : -1;
-      if (e.shiftKey) {
-        const next = idx <= 0 ? items[items.length - 1] : items[idx - 1];
-        next.focus();
-      } else {
-        const next = idx < 0 || idx >= items.length - 1 ? items[0] : items[idx + 1];
-        next.focus();
-      }
-      return;
-    }
-    if (opts.blockBackgroundKeys) {
-      if (e.ctrlKey || e.metaKey || e.altKey || /^F(?:[1-9]|1[0-2])$/.test(e.key)) {
-        return;
-      }
-      if ((e.key === 'Enter' || e.key === ' ') && dialogEl.contains(e.target as Node)) {
-        e.stopPropagation();
-        return;
-      }
-      e.preventDefault();
-      e.stopPropagation();
-    }
-  };
-
-  document.addEventListener('keydown', onKey, true);
+  const entry: ModalTrapEntry = { dialogEl, opts };
+  if (modalTrapStack.length === 0) {
+    document.addEventListener('keydown', onModalStackKeyDown, true);
+  }
+  modalTrapStack.push(entry);
   focusInitial();
 
   let cleaned = false;
   return () => {
     if (cleaned) return;
     cleaned = true;
-    document.removeEventListener('keydown', onKey, true);
+    const idx = modalTrapStack.lastIndexOf(entry);
+    if (idx !== -1) modalTrapStack.splice(idx, 1);
+    if (modalTrapStack.length === 0) {
+      document.removeEventListener('keydown', onModalStackKeyDown, true);
+    }
     if (prevFocus && prevFocus.isConnected) {
       prevFocus.focus?.();
     }
@@ -143,7 +162,10 @@ export function rbConfirm(title: string, message: string, okLabel = 'OK', danger
     const cancelBtn = host.querySelector('[data-rb-cancel]') as HTMLButtonElement;
     const okBtn = host.querySelector('[data-rb-ok]') as HTMLButtonElement;
     let releaseTrap: (() => void) | null = null;
+    let settled = false;
     const done = (v: boolean) => {
+      if (settled) return;
+      settled = true;
       releaseTrap?.();
       releaseTrap = null;
       host.remove();

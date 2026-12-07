@@ -312,7 +312,7 @@ export class GameGuiLayer {
         el.style.pointerEvents = 'auto';
         el.style.cursor = 'pointer';
         el.setAttribute('role', 'button');
-        el.tabIndex = -1;
+        el.tabIndex = 0;
         el.addEventListener('pointerdown', stopPointer);
         el.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -321,7 +321,7 @@ export class GameGuiLayer {
           this.onClick(def.name);
         });
         el.addEventListener('keydown', (e) => {
-          if (e.key === 'Enter') {
+          if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
             e.stopPropagation();
             this.onClick(def.name);
@@ -421,7 +421,7 @@ export class GameGuiLayer {
       cell = { el: cellEl, icon: lbl.icon, text: lbl.text };
     }
     cellEl.setAttribute('role', 'button');
-    cellEl.tabIndex = -1;
+    cellEl.tabIndex = 0;
     cellEl.addEventListener('pointerdown', stopPointer);
     cellEl.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -430,7 +430,7 @@ export class GameGuiLayer {
       this.onClick(gridName, id);
     });
     cellEl.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
+      if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         e.stopPropagation();
         this.onClick(gridName, id);

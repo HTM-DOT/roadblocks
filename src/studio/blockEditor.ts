@@ -38,6 +38,7 @@ export class VisualBlockEditor {
   private static readonly MAX_UNDO = 30;
 
   private host: HTMLElement;
+  private disposed = false;
   private cb: BlockEditorCallbacks;
   private activeScriptIdx = 0;
   private activeCategory: BlockCategory = 'events';
@@ -243,6 +244,12 @@ export class VisualBlockEditor {
         }
       }
     }
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    const dl = document.getElementById('rb-brick-tags-datalist');
+    if (dl) dl.remove();
   }
 
   private commit(scripts: BlockScriptDoc[]): void {
@@ -479,10 +486,13 @@ export class VisualBlockEditor {
           'Delete',
           true
         );
-        if (!ok) return;
-        this.pushUndoSnapshot(scripts);
-        const next = scripts.filter((_, i) => i !== idx);
-        this.activeScriptIdx = Math.max(0, idx - 1);
+        if (!ok || this.disposed || !this.host.isConnected) return;
+        const latest = this.cb.getScripts();
+        const curIdx = latest.findIndex((item) => item.id === sc.id);
+        if (curIdx < 0) return;
+        this.pushUndoSnapshot(latest);
+        const next = latest.filter((_, i) => i !== curIdx);
+        this.activeScriptIdx = Math.max(0, curIdx - 1);
         this.armedSocket = null;
         this.activeSlot = null;
         this.commit(next);
@@ -839,15 +849,13 @@ export class VisualBlockEditor {
       paletteCol.style.minWidth = '0';
     }
     shell.append(scriptCol, paletteCol, wsCol);
-    this.host.appendChild(shell);
-
-    if (!document.getElementById('rb-brick-tags-datalist')) {
-      const dl = document.createElement('datalist');
-      dl.id = 'rb-brick-tags-datalist';
-      document.body.appendChild(dl);
-    }
-    const dl = document.getElementById('rb-brick-tags-datalist')!;
+    const staleDl = document.getElementById('rb-brick-tags-datalist');
+    if (staleDl) staleDl.remove();
+    const dl = document.createElement('datalist');
+    dl.id = 'rb-brick-tags-datalist';
     dl.innerHTML = brickTags.map((t) => `<option value="${this.esc(t)}"></option>`).join('');
+    shell.appendChild(dl);
+    this.host.appendChild(shell);
   }
 
   private renderBlockNode(

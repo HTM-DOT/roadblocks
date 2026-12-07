@@ -500,7 +500,7 @@ export class BotController {
             this.goalBrick[i] = -1;
             this.chooseUnstuckDirection(world, i, px, py, pz, mx, mz);
           }
-        } else if (moved >= 1.5 * dt) {
+        } else if ((mx === 0 && mz === 0) || moved >= 1.5 * dt) {
           this.stuckTimer[i] = 0;
         }
       }

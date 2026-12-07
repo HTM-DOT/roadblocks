@@ -281,6 +281,7 @@ export function rasterizeLiveDecal(
 
 let atlasPixels: Uint8Array | null = null;
 let atlasVersion = 0;
+const slotSignatures = new Map<number, string>();
 
 export function getLiveDecalAtlasVersion(): number {
   return atlasVersion;
@@ -324,26 +325,62 @@ export function rebuildLiveDecalAtlas(
   tshirts: ReadonlyMap<number, readonly LiveDecalLayer[]>,
 ): void {
   if (faces.size === 0 && tshirts.size === 0) {
-    if (atlasPixels) {
-      atlasPixels.fill(0);
+    if (atlasPixels !== null || slotSignatures.size > 0) {
+      atlasPixels = null;
+      slotSignatures.clear();
       atlasVersion++;
     }
     return;
   }
+
+  let changed = false;
   if (!atlasPixels) {
     atlasPixels = new Uint8Array(LIVE_DECAL_ATLAS_W * LIVE_DECAL_ATLAS_H * 4);
-  } else {
-    atlasPixels.fill(0);
+    slotSignatures.clear();
+    changed = true;
   }
+
+  const activeSlots = new Set<number>();
+
   for (const [id, layers] of faces) {
     if (id < LIVE_DECAL_MIN_ID || id > LIVE_DECAL_MAX_ID) continue;
-    writeTileToAtlas(id - LIVE_DECAL_MIN_ID, rasterizeLiveDecal(layers, LIVE_DECAL_FACE_RANGE));
+    const slot = id - LIVE_DECAL_MIN_ID;
+    activeSlots.add(slot);
+    const sig = JSON.stringify(layers);
+    if (slotSignatures.get(slot) !== sig) {
+      writeTileToAtlas(slot, rasterizeLiveDecal(layers, LIVE_DECAL_FACE_RANGE));
+      slotSignatures.set(slot, sig);
+      changed = true;
+    }
   }
+
   for (const [id, layers] of tshirts) {
     if (id < LIVE_DECAL_MIN_ID || id > LIVE_DECAL_MAX_ID) continue;
-    writeTileToAtlas(LIVE_DECAL_TSHIRT_OFFSET + (id - LIVE_DECAL_MIN_ID), rasterizeLiveDecal(layers, LIVE_DECAL_TSHIRT_RANGE));
+    const slot = LIVE_DECAL_TSHIRT_OFFSET + (id - LIVE_DECAL_MIN_ID);
+    activeSlots.add(slot);
+    const sig = JSON.stringify(layers);
+    if (slotSignatures.get(slot) !== sig) {
+      writeTileToAtlas(slot, rasterizeLiveDecal(layers, LIVE_DECAL_TSHIRT_RANGE));
+      slotSignatures.set(slot, sig);
+      changed = true;
+    }
   }
-  atlasVersion++;
-}
 
-export { clearTileInAtlas };
+  for (const prevSlot of Array.from(slotSignatures.keys())) {
+    if (!activeSlots.has(prevSlot)) {
+      clearTileInAtlas(prevSlot);
+      slotSignatures.delete(prevSlot);
+      changed = true;
+    }
+  }
+
+  if (activeSlots.size === 0) {
+    atlasPixels = null;
+    slotSignatures.clear();
+    changed = true;
+  }
+
+  if (changed) {
+    atlasVersion++;
+  }
+}

@@ -334,18 +334,28 @@ export function registerLiveHats(defs: readonly HatDef[], notify = true): void {
   for (let i = all.length - 1; i >= 0; i--) if (all[i].id >= LIVE_HAT_MIN_ID) all.splice(i, 1);
   LIVE_HAT_PARTS.clear();
   LIVE_HAT_TOP.clear();
+  const deduped = new Map<number, HatDef>();
   for (const def of defs) {
     if (!def.parts || def.id < LIVE_HAT_MIN_ID || def.id > LIVE_HAT_MAX_ID) continue;
+    deduped.set(def.id, def);
+  }
+  for (const def of deduped.values()) {
     all.push(def);
     let top = 0;
-    LIVE_HAT_PARTS.set(def.id, def.parts.map((q) => {
-      top = Math.max(top, q.p[1] + q.d[1] * 0.5);
+    LIVE_HAT_PARTS.set(def.id, def.parts!.map((q) => {
+      const rx = q.r?.[0] ?? 0;
+      const ry = q.r?.[1] ?? 0;
+      const rz = q.r?.[2] ?? 0;
+      const cx = Math.cos(rx), sx = Math.sin(rx);
+      const cz = Math.cos(rz), sz = Math.sin(rz);
+      const halfY = 0.5 * (Math.abs(cx * sz) * q.d[0] + Math.abs(cx * cz) * q.d[1] + Math.abs(sx) * q.d[2]);
+      top = Math.max(top, q.p[1] + halfY);
       return {
         k: LIVE_SHAPES.indexOf(q.s),
         x: q.p[0], y: q.p[1], z: q.p[2], w: q.d[0], h: q.d[1], d: q.d[2],
         c: hexRgb(q.c),
         mat: q.m === 'neon' ? 2 : 1, // MAT_NEON / MAT_SMOOTH (physics.ts)
-        rx: q.r?.[0] ?? 0, ry: q.r?.[1] ?? 0, rz: q.r?.[2] ?? 0,
+        rx, ry, rz,
       };
     }));
     LIVE_HAT_TOP.set(def.id, top);
@@ -363,20 +373,24 @@ export function registerLiveItems(defs: readonly LiveItemDef[]): void {
   LIVE_FACE_LAYERS.clear();
   LIVE_TSHIRT_LAYERS.clear();
 
+  const dedupedFaces = new Map<number, FaceDef>();
+  const dedupedTShirts = new Map<number, TShirtDef>();
   for (const def of defs) {
     if (!def || def.id < LIVE_HAT_MIN_ID || def.id > LIVE_HAT_MAX_ID) continue;
     if (def.kind === 'face') {
       if (!def.layers || def.layers.length === 0) continue;
-      faces.push(def);
+      dedupedFaces.set(def.id, def);
       LIVE_FACE_LAYERS.set(def.id, def.layers);
     } else if (def.kind === 'tshirt') {
       if (!def.layers || def.layers.length === 0) continue;
-      tshirts.push(def);
+      dedupedTShirts.set(def.id, def);
       LIVE_TSHIRT_LAYERS.set(def.id, def.layers);
     } else {
       hats.push(def);
     }
   }
+  for (const f of dedupedFaces.values()) faces.push(f);
+  for (const t of dedupedTShirts.values()) tshirts.push(t);
   registerLiveHats(hats, false);
   rebuildLiveDecalAtlas(LIVE_FACE_LAYERS, LIVE_TSHIRT_LAYERS);
   notifyLiveItemsChanged();
@@ -623,14 +637,14 @@ export function sanitizeAvatar(raw: Partial<AvatarConfig> | null | undefined): A
     rightArm: clampIdx(raw.rightArm, maxC, def.rightArm),
     leftLeg: clampIdx(raw.leftLeg, maxC, def.leftLeg),
     rightLeg: clampIdx(raw.rightLeg, maxC, def.rightLeg),
-    face: typeof raw.face === 'number' && raw.face >= LIVE_HAT_MIN_ID && LIVE_FACE_LAYERS.has(raw.face)
-      ? raw.face
+    face: typeof raw.face === 'number' && Number.isFinite(raw.face) && raw.face >= LIVE_HAT_MIN_ID
+      ? (LIVE_FACE_LAYERS.has(Math.floor(raw.face)) ? Math.floor(raw.face) : def.face)
       : clampIdx(raw.face, BUILTIN_FACE_COUNT, def.face),
-    hat: typeof raw.hat === 'number' && raw.hat >= LIVE_HAT_MIN_ID && LIVE_HAT_PARTS.has(raw.hat)
-      ? raw.hat
+    hat: typeof raw.hat === 'number' && Number.isFinite(raw.hat) && raw.hat >= LIVE_HAT_MIN_ID
+      ? (LIVE_HAT_PARTS.has(Math.floor(raw.hat)) ? Math.floor(raw.hat) : def.hat)
       : clampIdx(raw.hat, BUILTIN_HAT_COUNT, def.hat),
-    tshirt: typeof raw.tshirt === 'number' && raw.tshirt >= LIVE_HAT_MIN_ID && LIVE_TSHIRT_LAYERS.has(raw.tshirt)
-      ? raw.tshirt
+    tshirt: typeof raw.tshirt === 'number' && Number.isFinite(raw.tshirt) && raw.tshirt >= LIVE_HAT_MIN_ID
+      ? (LIVE_TSHIRT_LAYERS.has(Math.floor(raw.tshirt)) ? Math.floor(raw.tshirt) : def.tshirt)
       : clampIdx(raw.tshirt, BUILTIN_TSHIRT_COUNT, def.tshirt),
   };
 }

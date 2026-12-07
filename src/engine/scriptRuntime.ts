@@ -102,6 +102,7 @@ interface ExecFrame {
   playerCursor?: number;
   teamFilter?: number;
   savedNoPlayer?: boolean;
+  savedPlayerSlot?: number;
 }
 
 interface ScriptThread {
@@ -706,7 +707,7 @@ export class BlockScriptRuntime {
       if (this.tempBricks[i].life <= 0) {
         const idx = this.tempBricks[i].idx;
         world.setBrickActive(idx, 0);
-        this.freeTempBrickSlots.push(idx);
+        if (!this.freeTempBrickSlots.includes(idx)) this.freeTempBrickSlots.push(idx);
         this.tempBricks.splice(i, 1);
       }
     }
@@ -770,6 +771,7 @@ export class BlockScriptRuntime {
               continue;
             }
             th.noPlayer = top.savedNoPlayer ?? false;
+            if (top.savedPlayerSlot !== undefined) th.playerSlot = top.savedPlayerSlot;
           }
           if (top.loopKind === 'team' && top.playerCursor !== undefined && top.teamFilter !== undefined) {
             let nextP = top.playerCursor + 1;
@@ -782,6 +784,7 @@ export class BlockScriptRuntime {
               continue;
             }
             th.noPlayer = top.savedNoPlayer ?? false;
+            if (top.savedPlayerSlot !== undefined) th.playerSlot = top.savedPlayerSlot;
           }
           th.frames.pop();
           continue;
@@ -1214,9 +1217,10 @@ export class BlockScriptRuntime {
         while (first < MAX_PLAYERS && !world.pConnected[first]) first++;
         if (first < MAX_PLAYERS) {
           const savedNoPlayer = th.noPlayer;
+          const savedPlayerSlot = th.playerSlot;
           th.playerSlot = first;
           th.noPlayer = false;
-          th.frames.push({ nodes: node.body, ip: 0, loopKind: 'players', playerCursor: first, savedNoPlayer });
+          th.frames.push({ nodes: node.body, ip: 0, loopKind: 'players', playerCursor: first, savedNoPlayer, savedPlayerSlot });
         }
         return;
       }
@@ -1227,9 +1231,10 @@ export class BlockScriptRuntime {
         while (first < MAX_PLAYERS && (!world.pConnected[first] || world.pTeam[first] !== tIdx)) first++;
         if (first < MAX_PLAYERS) {
           const savedNoPlayer = th.noPlayer;
+          const savedPlayerSlot = th.playerSlot;
           th.playerSlot = first;
           th.noPlayer = false;
-          th.frames.push({ nodes: node.body, ip: 0, loopKind: 'team', playerCursor: first, teamFilter: tIdx, savedNoPlayer });
+          th.frames.push({ nodes: node.body, ip: 0, loopKind: 'team', playerCursor: first, teamFilter: tIdx, savedNoPlayer, savedPlayerSlot });
         }
         return;
       }
@@ -1246,6 +1251,7 @@ export class BlockScriptRuntime {
           if (frame.loopKind) {
             if (frame.loopKind === 'players' || frame.loopKind === 'team') {
               th.noPlayer = frame.savedNoPlayer ?? false;
+              if (frame.savedPlayerSlot !== undefined) th.playerSlot = frame.savedPlayerSlot;
             }
             th.frames.length = fi;
             return;
@@ -1526,16 +1532,23 @@ export class BlockScriptRuntime {
           world.bColR[idx] = rgb[0]; world.bColG[idx] = rgb[1]; world.bColB[idx] = rgb[2];
           world.bAlpha[idx] = 1.0;
           world.bMat[idx] = MAT_STUDDED;
+          world.bShape[idx] = 0;
+          world.bAwake[idx] = 0;
+          world.bParam[idx] = 0;
+          world.bTimer[idx] = 0;
+          world.bClickDist[idx] = 32;
           world.bFlags[idx] = BF_SOLID;
           world.bRotY[idx] = 0;
           const qo = idx * 4;
           world.bQuat[qo] = 0; world.bQuat[qo + 1] = 0; world.bQuat[qo + 2] = 0; world.bQuat[qo + 3] = 1;
+          world.syncBrickBehaviorLists(idx);
           world.setBrickActive(idx, 1);
           world.updateBrickInGrid(idx);
           world.markBrickChanged(idx);
           world.markRenderStaticDirty();
           if (world.physicsBackend?.isReady() && !world.physicsDirty && world.physicsBackend.updateBrickTransform) {
             world.physicsBackend.updateBrickTransform(world, idx);
+            world.physicsBackend.updateBrickSize?.(world, idx);
           } else {
             world.physicsDirty = true;
           }
@@ -1666,6 +1679,10 @@ export class BlockScriptRuntime {
 
       // Player & Combat
       case 'p_tp_pos':
+        if (world.pSeatedBrick[s] >= 0) {
+          world.pSeatedBrick[s] = -1;
+          world.pSeatCooldown[s] = 0.5;
+        }
         world.pPosX[s] = this.evalNum(node, 'x', world, th);
         world.pPosY[s] = this.evalNum(node, 'y', world, th);
         world.pPosZ[s] = this.evalNum(node, 'z', world, th);
@@ -1677,6 +1694,10 @@ export class BlockScriptRuntime {
         for (let k = 0; k < list.length; k++) {
           const i = list[k];
           if (world.bActive[i]) {
+            if (world.pSeatedBrick[s] >= 0) {
+              world.pSeatedBrick[s] = -1;
+              world.pSeatCooldown[s] = 0.5;
+            }
             world.pPosX[s] = world.bPosX[i];
             world.pPosY[s] = world.bPosY[i] + world.bHalfY[i] + 0.6;
             world.pPosZ[s] = world.bPosZ[i];
@@ -1697,6 +1718,7 @@ export class BlockScriptRuntime {
         world.pHp[s] = Math.max(0, world.pHp[s] - amt);
         world.pHitFlash[s] = 0.25;
         if (world.pHp[s] <= 0 && world.pAlive[s]) {
+          world.pSeatedBrick[s] = -1;
           world.pAlive[s] = 0;
           world.pRespawn[s] = 3.0;
           simCb?.onSfx?.(SFX_OOF, world.pPosX[s], world.pPosY[s], world.pPosZ[s]);
@@ -1769,6 +1791,7 @@ export class BlockScriptRuntime {
         world.spawnPlayerAtMapSpawn(s);
         return;
       case 'p_eliminate':
+        world.pSeatedBrick[s] = -1;
         world.pAlive[s] = 0;
         world.pEliminated[s] = 1;
         return;
@@ -1952,9 +1975,14 @@ export class BlockScriptRuntime {
         world.roundPhase = 'ended';
         world.roundTimer = 5.0;
         world.winnerText = txt;
-        world.winnerSlot = s;
-        world.pWins[s]++;
-        simCb?.onRoundEnd?.(world.pNames[s] || 'Player', world.mode);
+        if (th.noPlayer || th.playerSlot < 0) {
+          world.winnerSlot = -1;
+          simCb?.onRoundEnd?.(txt || 'Round Over', world.mode);
+        } else {
+          world.winnerSlot = s;
+          world.pWins[s]++;
+          simCb?.onRoundEnd?.(world.pNames[s] || 'Player', world.mode);
+        }
         return;
       }
       // Custom GUI: ops are emitted to the hook; GuiState on the server validates names and sizes.

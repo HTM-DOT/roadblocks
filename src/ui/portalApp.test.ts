@@ -569,3 +569,136 @@ test('Bloco 1 UX Audit P2 runtime: trapModalFocus with blockBackgroundKeys allow
     (globalThis as any).document = prevDoc;
   }
 });
+
+test('Block 3 Audit P0/P1/P2/P3: XSS escaping, LIFO modal stack, RAF pause, Studio keys, guards, ARIA, CSS tokens & weights', async () => {
+  const portal = fs.readFileSync(new URL('./portalApp.ts', import.meta.url), 'utf8');
+  const social = fs.readFileSync(new URL('./socialViews.ts', import.meta.url), 'utf8');
+  const css = fs.readFileSync(new URL('../index.css', import.meta.url), 'utf8');
+  const studio = fs.readFileSync(new URL('../studio/studio.ts', import.meta.url), 'utf8');
+  const sfx = fs.readFileSync(new URL('../studio/sfxEditor.ts', import.meta.url), 'utf8');
+  const guiEd = fs.readFileSync(new URL('../studio/guiEditor.ts', import.meta.url), 'utf8');
+  const blockEd = fs.readFileSync(new URL('../studio/blockEditor.ts', import.meta.url), 'utf8');
+  const animEd = fs.readFileSync(new URL('../studio/animEditor.ts', import.meta.url), 'utf8');
+  const toolEd = fs.readFileSync(new URL('../studio/toolEditor.ts', import.meta.url), 'utf8');
+  const studioViews = fs.readFileSync(new URL('./studioViews.ts', import.meta.url), 'utf8');
+  const gameClient = fs.readFileSync(new URL('./gameClient.ts', import.meta.url), 'utf8');
+  const avatarVp = fs.readFileSync(new URL('./avatarViewport.ts', import.meta.url), 'utf8');
+  const catViews = fs.readFileSync(new URL('./catalogViews.ts', import.meta.url), 'utf8');
+
+  // P0: XSS escaping
+  assert.doesNotMatch(portal, /· \$\{p\.genre\}/, 'p.genre must be escaped with esc()');
+  assert.match(portal, /· \$\{esc\(p\.genre\)\}/);
+  assert.doesNotMatch(portal, />Genre<\/div><div[^>]*>\$\{genre\}<\/div>/, 'genre must be escaped with esc()');
+  assert.match(portal, />Genre<\/div><div[^>]*>\$\{esc\(genre\)\}<\/div>/);
+  assert.doesNotMatch(social, /<img src="\$\{thumb\}"/, 'thumb must be escaped with esc()');
+  assert.match(social, /<img src="\$\{esc\(thumb\)\}"/);
+
+  // P1: #portal-shell uses var(--color-rb-bg)
+  assert.match(portal, /id="portal-shell"[^>]*bg-\[var\(--color-rb-bg\)\]/);
+
+  // P1: Studio rotate selection, Ctrl+Shift+Z redo, free Ctrl+R/F, window blur
+  assert.match(studio, /this\.tool === 'resize' \|\| this\.tool === 'rotate' \|\| this\.tool === 'boxfill'/);
+  assert.match(studio, /e\.code === 'KeyZ'\)\s*\{\s*e\.preventDefault\(\);\s*if \(e\.shiftKey\) this\.redo\(\); else this\.undo\(\);/);
+  assert.match(studio, /e\.code === 'KeyF' && !e\.ctrlKey && !e\.metaKey && !e\.altKey/);
+  assert.match(studio, /e\.code === 'KeyR' && !e\.ctrlKey && !e\.metaKey && !e\.altKey/);
+  assert.match(studio, /window\.addEventListener\('blur', this\.onBlur\)/);
+  assert.match(studio, /window\.removeEventListener\('blur', this\.onBlur\)/);
+
+  // P1: sfxEditor pauses RAF when hidden/idle
+  assert.match(sfx, /ensureMeterLoop/);
+  assert.match(sfx, /if \(state\.playing \|\| state\.peak > 0\.001\)/);
+
+  // P1: guiEditor cancels active drag on render()
+  assert.match(guiEd, /public render\(\): void \{\s*this\.activeDragCleanup\?\.\(\);\s*this\.activeDragCleanup = null;/);
+
+  // P1: route/disposed/isConnected guards
+  assert.match(portal, /if \(this\.page !== 'game-detail' \|\| this\.activePlaceId !== placeId\) return;/);
+  assert.match(catViews, /if \(disposed \|\| !container\.isConnected\) return;/);
+  assert.match(blockEd, /if \(!ok \|\| this\.disposed \|\| !this\.host\.isConnected\) return;/);
+  assert.match(animEd, /if \(!ok \|\| this\.disposed \|\| !this\.host\.isConnected\) return;/);
+
+  // P2/P3: studioIcons unique prefix
+  const { STUDIO_ICON_DEFS, STUDIO_ICONS, STUDIO_ICON_PREFIX } = await import('./studioIcons');
+  assert.equal(STUDIO_ICON_PREFIX, 'rb-studio-');
+  assert.match(STUDIO_ICON_DEFS, /id="rb-studio-aeB"/);
+  assert.match(STUDIO_ICONS.move, /url\(#rb-studio-aeB\)/);
+
+  // P2/P3: blockEditor datalist mounted inside shell (not leaked on document.body)
+  assert.doesNotMatch(blockEd, /document\.body\.appendChild\(dl\)/);
+  assert.match(blockEd, /shell\.appendChild\(dl\)/);
+
+  // P2/P3: avatarViewport webglcontextlost + ResizeObserver
+  assert.match(avatarVp, /addEventListener\('webglcontextlost', this\.onContextLost\)/);
+  assert.match(avatarVp, /addEventListener\('webglcontextrestored', this\.onContextRestored\)/);
+  assert.match(avatarVp, /new ResizeObserver/);
+
+  // P2/P3: gameClient scroll menu, mobile hotbar overflow, ARIA
+  assert.match(gameClient, /id="gc-hotbar"[^>]*max-w-\[calc\(100vw-16px\)\][^>]*overflow-x-auto/);
+  assert.match(gameClient, /id="gc-menu-body"[^>]*role="tabpanel"[^>]*overflow-y-auto/);
+  assert.match(gameClient, /role="tablist"[^>]*aria-label="Game menu sections"/);
+  assert.match(gameClient, /id="gc-announce"[^>]*role="status"[^>]*aria-live="polite"/);
+  assert.match(gameClient, /id="gc-chat-list"[^>]*role="log"[^>]*aria-live="polite"/);
+
+  // P2/P3: label for="an-name"
+  assert.match(animEd, /<label for="an-name"/);
+
+  // P2/P3: no nested interactive buttons in animEditor, toolEditor, studioViews T-shirt card, portalApp friend card
+  assert.doesNotMatch(animEd, /<div data-an-sel=[^>]*role="button"/);
+  assert.doesNotMatch(toolEd, /<div data-ct-sel=[^>]*role="button"/);
+  assert.doesNotMatch(studioViews, /<div role="button"[^>]*data-open-tsh=/);
+  assert.doesNotMatch(portal, /<div[^>]*role="button"[^>]*data-open-user="\$\{esc\(f\.username\)\}"/);
+
+  // P2/P3: CSS Verdana font-weight 800/900 eliminated, offline focus-visible uses >=3:1 warning token, seasonal theme coverage
+  assert.doesNotMatch(css, /font-weight:\s*(?:800|900)/);
+  assert.match(css, /body\[data-app-mode="offline"\] :focus-visible\s*\{\s*outline-color:\s*var\(--color-rb-warning\);/);
+  assert.match(css, /html\[data-theme\]:not\(\[data-theme=""\]\):not\(:has\(body\[data-app-mode="offline"\]\)\) \.rbx-modal-header/);
+  assert.match(css, /data-foot-nav="leaderboards"\]\s*\{\s*display:\s*none;\s*\}/);
+});
+
+test('Block 3 Audit P1 runtime: trapModalFocus LIFO stack routes Escape only to topmost modal', async () => {
+  const { trapModalFocus } = await import('./rbDialog');
+  const prevDoc = (globalThis as Record<string, unknown>).document;
+  const listeners: Array<(e: KeyboardEvent) => void> = [];
+  const makeDialog = () => {
+    const attrs = new Map<string, string>();
+    return {
+      isConnected: true,
+      hasAttribute: (k: string) => attrs.has(k),
+      setAttribute: (k: string, v: string) => { attrs.set(k, v); },
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      contains: () => false,
+      focus: () => {},
+    } as unknown as HTMLElement;
+  };
+  (globalThis as Record<string, unknown>).document = {
+    activeElement: null,
+    addEventListener: (type: string, fn: (e: KeyboardEvent) => void) => { if (type === 'keydown') listeners.push(fn); },
+    removeEventListener: (type: string, fn: (e: KeyboardEvent) => void) => {
+      if (type === 'keydown') {
+        const i = listeners.indexOf(fn);
+        if (i >= 0) listeners.splice(i, 1);
+      }
+    },
+  };
+  try {
+    const escaped: string[] = [];
+    const relA = trapModalFocus(makeDialog(), { onEscape: () => escaped.push('A') });
+    const relB = trapModalFocus(makeDialog(), { onEscape: () => escaped.push('B') });
+    const fireEsc = () => {
+      const ev = { key: 'Escape', preventDefault() {}, stopPropagation() {} } as unknown as KeyboardEvent;
+      for (const fn of [...listeners]) fn(ev);
+    };
+    fireEsc();
+    assert.deepEqual(escaped, ['B'], 'only topmost modal B handles Escape');
+    relB();
+    fireEsc();
+    assert.deepEqual(escaped, ['B', 'A'], 'after B closes, modal A handles Escape');
+    relA();
+    assert.equal(listeners.length, 0, 'global keydown listener removed when stack empties');
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).document;
+    else (globalThis as Record<string, unknown>).document = prevDoc;
+  }
+});

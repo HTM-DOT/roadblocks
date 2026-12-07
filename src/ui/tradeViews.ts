@@ -56,12 +56,12 @@ function renderInstanceChip(
   const cached = getCachedAvatarPortrait(cfg, mode, null, cacheKey);
   if (!cached) specs.set(avatarKey, { cfg, mode, cacheKey });
   return `
-    <div class="rbx-subpanel p-1.5 flex items-center gap-2 cursor-pointer hover:border-[#196ec7]" role="button" tabindex="0" data-trade-item="${esc(inst.itemKey)}">
+    <div class="rbx-subpanel p-1.5 flex items-center gap-2 cursor-pointer hover:border-rb-blue" role="button" tabindex="0" data-trade-item="${esc(inst.itemKey)}">
       <img ${cached ? '' : `data-avatar-key="${esc(avatarKey)}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="${esc(name)}" class="w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
       <div class="min-w-0">
-        <div class="text-[11px] font-extrabold text-[#143d70] truncate">${esc(name)}</div>
-        <div class="text-rb-sm text-[#556375] flex items-center gap-1 tabular-nums">
-          ${inst.serial !== null ? `<span class="font-bold text-[#b45309]">#${inst.serial}</span>` : `<span>Limited</span>`}
+        <div class="text-[11px] font-bold text-[#143d70] truncate">${esc(name)}</div>
+        <div class="text-rb-sm text-rb-text-3 flex items-center gap-1 tabular-nums">
+          ${inst.serial !== null ? `<span class="font-bold text-rb-warning">#${inst.serial}</span>` : `<span>Limited</span>`}
           ${rap !== null && rap !== undefined ? `<span>· RAP ${rap} R$</span>` : ''}
         </div>
       </div>
@@ -114,7 +114,7 @@ export async function renderTradesPageView(
     container.innerHTML = `
       <div class="rbx-panel p-8 text-center space-y-3">
         <h1 class="text-lg font-bold text-[#16202c]">Limited Trades</h1>
-        <p class="text-xs text-[#556375]">Switch to Roadblocks Online to trade Limited &amp; Limited-U items with other players.</p>
+        <p class="text-xs text-rb-text-3">Switch to Roadblocks Online to trade Limited &amp; Limited-U items with other players.</p>
         <button id="tr-go-online" type="button" class="rbx-btn-blue px-5 py-2 rounded text-xs">Go Online</button>
       </div>
     `;
@@ -128,7 +128,7 @@ export async function renderTradesPageView(
     container.innerHTML = `
       <div class="rbx-panel p-8 text-center space-y-3">
         <h1 class="text-lg font-bold text-[#16202c]">Limited Trades</h1>
-        <p class="text-xs text-[#556375]">Sign in to Roadblocks Online to trade Limited &amp; Limited-U items with other players.</p>
+        <p class="text-xs text-rb-text-3">Sign in to Roadblocks Online to trade Limited &amp; Limited-U items with other players.</p>
         <button id="tr-signin-btn" type="button" class="rbx-btn-play px-5 py-2 rounded text-xs">Sign In</button>
       </div>
     `;
@@ -159,7 +159,7 @@ export async function renderTradesPageView(
         s === 'accepted' ? 'bg-[#dcfce7] text-[#15803d]'
         : s === 'pending' ? 'bg-[#dbeafe] text-[#1d4ed8]'
         : 'bg-[#f1f5f9] text-[#475569]';
-      return `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-extrabold uppercase ${cls}">${esc(s)}</span>`;
+      return `<span class="px-2 py-0.5 rounded-xs text-rb-sm font-bold uppercase ${cls}">${esc(s)}</span>`;
     };
 
     container.innerHTML = `
@@ -167,7 +167,7 @@ export async function renderTradesPageView(
         <div class="rbx-panel p-4 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h1 class="text-xl font-bold text-[#16202c]">Limited Trades</h1>
-            <p class="text-xs text-[#556375]">Swap up to ${MAX_TRADE_ITEMS_PER_SIDE} Limited items per side + optional R$ sweetener (30% fee on R$). Visit any player's profile to start a new trade.</p>
+            <p class="text-xs text-rb-text-3">Swap up to ${MAX_TRADE_ITEMS_PER_SIDE} Limited items per side + optional R$ sweetener (30% fee on R$). Visit any player's profile to start a new trade.</p>
           </div>
           <button id="tr-refresh" type="button" class="rbx-btn-grey px-3 py-1.5 rounded text-xs">Refresh</button>
         </div>
@@ -179,7 +179,7 @@ export async function renderTradesPageView(
         </div>
 
         ${list.length === 0
-          ? `<div class="rbx-panel p-8 text-center text-xs text-[#556375]">No trades in this tab yet.</div>`
+          ? `<div class="rbx-panel p-8 text-center text-xs text-rb-text-3">No trades in this tab yet.</div>`
           : `<div class="space-y-3">
               ${list.map((tr) => {
                 const fromName = data.usersById[tr.fromUserId]?.username || 'Player';
@@ -192,11 +192,11 @@ export async function renderTradesPageView(
                   <article class="rbx-panel p-4 space-y-3">
                     <div class="flex flex-wrap items-center justify-between gap-2 border-b border-[#d0d7e0] pb-2">
                       <div class="text-xs font-bold text-[#334155]">
-                        <button type="button" data-trade-user="${esc(fromName)}" class="text-[#196ec7] hover:underline cursor-pointer">${esc(fromName)}</button>
+                        <button type="button" data-trade-user="${esc(fromName)}" class="text-rb-blue hover:underline cursor-pointer">${esc(fromName)}</button>
                         <span class="mx-1">&rarr;</span>
-                        <button type="button" data-trade-user="${esc(toName)}" class="text-[#196ec7] hover:underline cursor-pointer">${esc(toName)}</button>
+                        <button type="button" data-trade-user="${esc(toName)}" class="text-rb-blue hover:underline cursor-pointer">${esc(toName)}</button>
                         <span class="text-rb-text-3 font-normal ml-2">${new Date(tr.createdAt).toLocaleString()}</span>
-                        ${expiry ? `<span class="ml-2 text-rb-sm font-bold tabular-nums ${expiry.expired ? 'text-[#b91c1c]' : 'text-[#556375]'}">${esc(expiry.label)}</span>` : ''}
+                        ${expiry ? `<span class="ml-2 text-rb-sm font-bold tabular-nums ${expiry.expired ? 'text-[#b91c1c]' : 'text-rb-text-3'}">${esc(expiry.label)}</span>` : ''}
                       </div>
                       <div class="flex items-center gap-2" data-tr-actions="${esc(tr.id)}">
                         ${statusBadge(tr.status)}
@@ -213,22 +213,22 @@ export async function renderTradesPageView(
 
                     <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                       <div class="space-y-1.5">
-                        <div class="text-[11px] font-extrabold uppercase text-[#475569] tabular-nums">${esc(fromName)} Gives (RAP ${offerRap} R$)</div>
+                        <div class="text-[11px] font-bold uppercase text-[#475569] tabular-nums">${esc(fromName)} Gives (RAP ${offerRap} R$)</div>
                         <div class="grid grid-cols-2 gap-1.5">
                           ${tr.offerInstanceIds.length
                             ? tr.offerInstanceIds.map((id) => renderInstanceChip(data.instancesById[id], id, tradeSpecs, `tr-chip-${chipSeq++}`)).join('')
                             : `<div class="text-[11px] text-rb-text-3 italic col-span-2">No items</div>`}
                         </div>
-                        ${tr.offerBux > 0 ? `<div class="text-xs font-extrabold text-[#15803d] tabular-nums">+ ${tr.offerBux} R$ <span class="text-[11px] font-normal text-[#556375]">(Recipient gets ${computeSellerPayout(tr.offerBux).net} R$ after 30% fee)</span></div>` : ''}
+                        ${tr.offerBux > 0 ? `<div class="text-xs font-bold text-[#15803d] tabular-nums">+ ${tr.offerBux} R$ <span class="text-[11px] font-normal text-rb-text-3">(Recipient gets ${computeSellerPayout(tr.offerBux).net} R$ after 30% fee)</span></div>` : ''}
                       </div>
                       <div class="space-y-1.5">
-                        <div class="text-[11px] font-extrabold uppercase text-[#475569] tabular-nums">${esc(toName)} Gives (RAP ${reqRap} R$)</div>
+                        <div class="text-[11px] font-bold uppercase text-[#475569] tabular-nums">${esc(toName)} Gives (RAP ${reqRap} R$)</div>
                         <div class="grid grid-cols-2 gap-1.5">
                           ${tr.requestInstanceIds.length
                             ? tr.requestInstanceIds.map((id) => renderInstanceChip(data.instancesById[id], id, tradeSpecs, `tr-chip-${chipSeq++}`)).join('')
                             : `<div class="text-[11px] text-rb-text-3 italic col-span-2">No items</div>`}
                         </div>
-                        ${tr.requestBux > 0 ? `<div class="text-xs font-extrabold text-[#15803d] tabular-nums">+ ${tr.requestBux} R$ <span class="text-[11px] font-normal text-[#556375]">(Recipient gets ${computeSellerPayout(tr.requestBux).net} R$ after 30% fee)</span></div>` : ''}
+                        ${tr.requestBux > 0 ? `<div class="text-xs font-bold text-[#15803d] tabular-nums">+ ${tr.requestBux} R$ <span class="text-[11px] font-normal text-rb-text-3">(Recipient gets ${computeSellerPayout(tr.requestBux).net} R$ after 30% fee)</span></div>` : ''}
                       </div>
                     </div>
                   </article>
@@ -395,8 +395,8 @@ export async function renderTradesPageView(
       if (isStale?.() || mySeq !== innerSeq) return;
       container.innerHTML = `
         <div class="rbx-panel p-6 text-center space-y-3">
-          <div class="text-sm font-extrabold text-[#b91c1c]">Failed to load Trades</div>
-          <p class="text-xs text-[#556375]">${esc((err as Error)?.message || 'Unexpected error.')}</p>
+          <div class="text-sm font-bold text-[#b91c1c]">Failed to load Trades</div>
+          <p class="text-xs text-rb-text-3">${esc((err as Error)?.message || 'Unexpected error.')}</p>
           <button id="tr-retry" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs">Retry</button>
         </div>
       `;
@@ -442,7 +442,7 @@ export async function openTradeComposerModal(
             <h2 class="text-sm font-bold">Trade with ${esc(targetUsername)}</h2>
             <button id="trc-loading-close" type="button" class="text-xs font-bold text-blue-100 hover:text-white cursor-pointer">Close</button>
           </div>
-          <div class="p-6 text-center text-xs text-[#556375]">Loading Limited inventories...</div>
+          <div class="p-6 text-center text-xs text-rb-text-3">Loading Limited inventories...</div>
         </div>
       </div>
     `;
@@ -526,11 +526,11 @@ export async function openTradeComposerModal(
         const active = selected.has(inst.id);
         return `
           <button type="button" data-pick-side="${side}" data-pick-id="${esc(inst.id)}" aria-pressed="${active}"
-            class="rbx-subpanel p-2 flex items-center gap-2 text-left cursor-pointer ${active ? 'border-2 border-[#196ec7] bg-[#eef5ff]' : ''}">
+            class="rbx-subpanel p-2 flex items-center gap-2 text-left cursor-pointer ${active ? 'border-2 border-rb-blue bg-[#eef5ff]' : ''}">
             <img ${cached ? '' : `data-avatar-key="${esc(key)}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="${esc(name)}" class="w-9 h-9 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0 object-cover" />
             <div class="min-w-0">
-              <div class="text-[11px] font-extrabold text-[#143d70] truncate">${esc(name)}</div>
-              <div class="text-rb-sm text-[#556375] tabular-nums">${inst.serial !== null ? `#${inst.serial}` : 'Limited'}</div>
+              <div class="text-[11px] font-bold text-[#143d70] truncate">${esc(name)}</div>
+              <div class="text-rb-sm text-rb-text-3 tabular-nums">${inst.serial !== null ? `#${inst.serial}` : 'Limited'}</div>
             </div>
           </button>`;
       }).join('')}
@@ -546,12 +546,12 @@ export async function openTradeComposerModal(
         </div>
         <div class="p-5 space-y-4 overflow-y-auto">
 
-        ${hasHiddenListed ? `<p class="text-[11px] text-[#556375]">Items currently listed for sale are hidden until unlisted.</p>` : ''}
+        ${hasHiddenListed ? `<p class="text-[11px] text-rb-text-3">Items currently listed for sale are hidden until unlisted.</p>` : ''}
 
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div class="space-y-2">
             <div class="flex items-center justify-between gap-2">
-              <div id="trc-mine-count" class="text-xs font-extrabold text-[#134a8a] tabular-nums">Your Offer (${selectedMine.size}/${MAX_TRADE_ITEMS_PER_SIDE})</div>
+              <div id="trc-mine-count" class="text-xs font-bold text-rb-blue-dark tabular-nums">Your Offer (${selectedMine.size}/${MAX_TRADE_ITEMS_PER_SIDE})</div>
               <div id="trc-mine-rap" class="text-[11px] font-bold text-[#0f766e] tabular-nums">RAP: ${sumRap(Array.from(selectedMine), instById).toLocaleString('en-US')} R$</div>
             </div>
             ${pickGrid(myTradable, selectedMine, 'mine')}
@@ -565,7 +565,7 @@ export async function openTradeComposerModal(
 
           <div class="space-y-2">
             <div class="flex items-center justify-between gap-2">
-              <div id="trc-theirs-count" class="text-xs font-extrabold text-[#134a8a] tabular-nums">Requesting (${selectedTheirs.size}/${MAX_TRADE_ITEMS_PER_SIDE})</div>
+              <div id="trc-theirs-count" class="text-xs font-bold text-rb-blue-dark tabular-nums">Requesting (${selectedTheirs.size}/${MAX_TRADE_ITEMS_PER_SIDE})</div>
               <div id="trc-theirs-rap" class="text-[11px] font-bold text-[#0f766e] tabular-nums">RAP: ${sumRap(Array.from(selectedTheirs), instById).toLocaleString('en-US')} R$</div>
             </div>
             ${pickGrid(theirTradable, selectedTheirs, 'theirs')}
@@ -578,7 +578,7 @@ export async function openTradeComposerModal(
           </div>
         </div>
 
-        <p id="trc-bux-hint" class="text-[11px] text-[#556375]">Only one side of a trade can include R$; entering R$ on one side resets the other side to 0.</p>
+        <p id="trc-bux-hint" class="text-[11px] text-rb-text-3">Only one side of a trade can include R$; entering R$ on one side resets the other side to 0.</p>
 
         <div class="flex items-center justify-end gap-2 pt-2 border-t border-[#cfd6e0]">
           <button id="trc-cancel" type="button" class="rbx-btn-grey px-4 py-2 rounded text-xs">Cancel</button>
@@ -620,7 +620,7 @@ export async function openTradeComposerModal(
       const active = set.has(id);
       b.setAttribute('aria-pressed', String(active));
       b.classList.toggle('border-2', active);
-      b.classList.toggle('border-[#196ec7]', active);
+      b.classList.toggle('border-rb-blue', active);
       b.classList.toggle('bg-[#eef5ff]', active);
       if (isMine) {
         if (mineCountEl) mineCountEl.textContent = `Your Offer (${selectedMine.size}/${MAX_TRADE_ITEMS_PER_SIDE})`;

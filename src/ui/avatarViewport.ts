@@ -66,6 +66,8 @@ export class AvatarViewport {
   private needsRender = true;
   private startMs = performance.now();
   private disposed = false;
+  private contextLost = false;
+  private resizeObs: ResizeObserver | null = null;
 
   private static prefersReducedMotion(): boolean {
     return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -137,7 +139,7 @@ export class AvatarViewport {
   }
 
   public requestRender(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.contextLost) return;
     this.needsRender = true;
     if (this.rafId === 0) {
       this.rafId = requestAnimationFrame(this.loop);
@@ -195,8 +197,38 @@ export class AvatarViewport {
     this.canvas.addEventListener('pointerup', this.onUp);
     this.canvas.addEventListener('pointercancel', this.onUp);
     this.canvas.addEventListener('keydown', this.onKeyDown);
+    this.canvas.addEventListener('webglcontextlost', this.onContextLost);
+    this.canvas.addEventListener('webglcontextrestored', this.onContextRestored);
     window.addEventListener('resize', this.onResize);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObs = new ResizeObserver(() => this.onResize());
+      this.resizeObs.observe(this.canvas);
+    }
   }
+
+  private onContextLost = (e: Event): void => {
+    e.preventDefault();
+    this.contextLost = true;
+    if (this.rafId !== 0) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = 0;
+    }
+  };
+
+  private onContextRestored = (): void => {
+    if (this.disposed) return;
+    this.contextLost = false;
+    try {
+      this.renderer?.dispose();
+      this.renderer = null;
+      this.init();
+      this.avatarDirty = true;
+      lastStagedOwner = null;
+      this.requestRender();
+    } catch {
+      this.contextLost = true;
+    }
+  };
 
   private onKeyDown = (e: KeyboardEvent): void => {
     if (e.key === 'ArrowLeft') {
@@ -353,7 +385,11 @@ export class AvatarViewport {
     this.canvas.removeEventListener('pointerup', this.onUp);
     this.canvas.removeEventListener('pointercancel', this.onUp);
     this.canvas.removeEventListener('keydown', this.onKeyDown);
+    this.canvas.removeEventListener('webglcontextlost', this.onContextLost);
+    this.canvas.removeEventListener('webglcontextrestored', this.onContextRestored);
     window.removeEventListener('resize', this.onResize);
+    this.resizeObs?.disconnect();
+    this.resizeObs = null;
     this.renderer?.dispose();
     this.renderer = null;
     if (lastStagedOwner === this) lastStagedOwner = null;

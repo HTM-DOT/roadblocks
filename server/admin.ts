@@ -214,6 +214,15 @@ export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hu
     res.json({ ok: true, kicked });
   });
 
+  r.delete('/users/:id', (req, res) => {
+    const u = findUser(req, res);
+    if (!u) return;
+    if (!repo.deleteUser(u.id)) { res.status(409).json({ error: 'Account still owns places; delete those first.' }); return; }
+    hub.disconnectUser(u.id, 'This account was deleted.');
+    log('delete-user', u.id, u.username);
+    res.json({ ok: true });
+  });
+
   r.post('/users/:id/logout', (req, res) => {
     const u = findUser(req, res);
     if (!u) return;

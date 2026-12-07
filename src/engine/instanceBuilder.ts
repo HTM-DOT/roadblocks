@@ -67,7 +67,6 @@ export const MAX_SPHERE_INST = 2048;
 export const MAX_SPHERE_TRANSP_INST = 1024;
 export const MAX_CYL_TRANSP_INST = 1024;
 export const MAX_CW_TRANSP_INST = 1024;
-export const MAX_SWORD_INST = 16;
 export const MAX_WEDGE_INST = 8192;
 export const MAX_WEDGE_TRANSP_INST = 2048;
 
@@ -255,46 +254,113 @@ function tricorneCrownZ(y: number): number {
   return v > 0 ? 0.62 * Math.sqrt(v) : 0;
 }
 
+export interface RenderBatchesCaps {
+  brickOpaque?: number;
+  brickTransp?: number;
+  wedgeOpaque?: number;
+  wedgeTransp?: number;
+  head?: number;
+  sphere?: number;
+  sphereTransp?: number;
+  cylTransp?: number;
+  cwTransp?: number;
+  prop?: number;
+}
+
 export class RenderBatches {
-  public readonly brickOpaque = new Float32Array(MAX_BRICK_INST * INSTANCE_FLOATS);
+  private readonly maxBrickInst: number;
+  private readonly maxTranspInst: number;
+  private readonly maxWedgeInst: number;
+  private readonly maxWedgeTranspInst: number;
+  private readonly maxHeadInst: number;
+  private readonly maxSphereInst: number;
+  private readonly maxSphereTranspInst: number;
+  private readonly maxCylTranspInst: number;
+  private readonly maxCwTranspInst: number;
+  private readonly maxPropInst: number;
+  private readonly maxStaticSphereInst: number;
+  private readonly maxStaticPropInst: number;
+  private readonly accSphereCap: number;
+  private readonly accPropCap: number;
+
+  public readonly brickOpaque: Float32Array;
   public brickOpaqueCount = 0;
 
-  public readonly brickTransp = new Float32Array(MAX_TRANSP_INST * INSTANCE_FLOATS);
+  public readonly brickTransp: Float32Array;
   public brickTranspCount = 0;
 
-  public readonly wedgeOpaque = new Float32Array(MAX_WEDGE_INST * INSTANCE_FLOATS);
+  public readonly wedgeOpaque: Float32Array;
   public wedgeOpaqueCount = 0;
 
-  public readonly wedgeTransp = new Float32Array(MAX_WEDGE_TRANSP_INST * INSTANCE_FLOATS);
+  public readonly wedgeTransp: Float32Array;
   public wedgeTranspCount = 0;
 
-  public readonly heads = new Float32Array(MAX_HEAD_INST * INSTANCE_FLOATS);
+  public readonly heads: Float32Array;
   public headCount = 0;
 
-  public readonly spheres = new Float32Array(MAX_SPHERE_INST * INSTANCE_FLOATS);
+  public readonly spheres: Float32Array;
   public sphereCount = 0;
 
-  public readonly sphereTransp = new Float32Array(MAX_SPHERE_TRANSP_INST * INSTANCE_FLOATS);
+  public readonly sphereTransp: Float32Array;
   public sphereTranspCount = 0;
 
-  public readonly cylTransp = new Float32Array(MAX_CYL_TRANSP_INST * INSTANCE_FLOATS);
+  public readonly cylTransp: Float32Array;
   public cylTranspCount = 0;
 
-  public readonly cwTransp = new Float32Array(MAX_CW_TRANSP_INST * INSTANCE_FLOATS);
+  public readonly cwTransp: Float32Array;
   public cwTranspCount = 0;
 
   // Preallocated scratch buffers for zero-allocation back-to-front transparent sorting
-  private readonly sortOrder = new Int32Array(MAX_TRANSP_INST);
-  private readonly sortDistSq = new Float32Array(MAX_TRANSP_INST);
-  private readonly sortScratch = new Float32Array(MAX_TRANSP_INST * INSTANCE_FLOATS);
+  private readonly sortOrder: Int32Array;
+  private readonly sortDistSq: Float32Array;
+  private readonly sortScratch: Float32Array;
   private readonly sortStack = new Int32Array(64);
 
   // Preallocated scratch for grounded avatar contact shadows (appended after static transparent sort)
   public readonly contactShadowBuf = new Float32Array(128 * INSTANCE_FLOATS);
   public contactShadowCount = 0;
 
-  public readonly props: readonly Float32Array[] = Array.from({ length: PROP_MESH_COUNT }, () => new Float32Array(MAX_PROP_INST * INSTANCE_FLOATS));
+  public readonly props: readonly Float32Array[];
   public readonly propCount = new Int32Array(PROP_MESH_COUNT);
+
+  constructor(caps?: RenderBatchesCaps) {
+    this.maxBrickInst = caps?.brickOpaque ?? MAX_BRICK_INST;
+    this.maxTranspInst = caps?.brickTransp ?? MAX_TRANSP_INST;
+    this.maxWedgeInst = caps?.wedgeOpaque ?? MAX_WEDGE_INST;
+    this.maxWedgeTranspInst = caps?.wedgeTransp ?? MAX_WEDGE_TRANSP_INST;
+    this.maxHeadInst = caps?.head ?? MAX_HEAD_INST;
+    this.maxSphereInst = caps?.sphere ?? MAX_SPHERE_INST;
+    this.maxSphereTranspInst = caps?.sphereTransp ?? MAX_SPHERE_TRANSP_INST;
+    this.maxCylTranspInst = caps?.cylTransp ?? MAX_CYL_TRANSP_INST;
+    this.maxCwTranspInst = caps?.cwTransp ?? MAX_CW_TRANSP_INST;
+    this.maxPropInst = caps?.prop ?? MAX_PROP_INST;
+    this.maxStaticSphereInst = caps?.sphere !== undefined ? Math.max(1, this.maxSphereInst - Math.min(256, this.maxSphereInst >> 2)) : MAX_STATIC_SPHERE_INST;
+    this.maxStaticPropInst = caps?.prop !== undefined ? Math.max(1, this.maxPropInst - Math.min(512, this.maxPropInst >> 2)) : MAX_STATIC_PROP_INST;
+    this.accSphereCap = caps?.sphere !== undefined ? Math.max(1, this.maxSphereInst - Math.min(128, this.maxSphereInst >> 3)) : ACC_SPHERE_CAP;
+    this.accPropCap = caps?.prop !== undefined ? Math.max(1, this.maxPropInst - Math.min(128, this.maxPropInst >> 3)) : ACC_PROP_CAP;
+
+    this.brickOpaque = new Float32Array(this.maxBrickInst * INSTANCE_FLOATS);
+    this.brickTransp = new Float32Array(this.maxTranspInst * INSTANCE_FLOATS);
+    this.wedgeOpaque = new Float32Array(this.maxWedgeInst * INSTANCE_FLOATS);
+    this.wedgeTransp = new Float32Array(this.maxWedgeTranspInst * INSTANCE_FLOATS);
+    this.heads = new Float32Array(this.maxHeadInst * INSTANCE_FLOATS);
+    this.spheres = new Float32Array(this.maxSphereInst * INSTANCE_FLOATS);
+    this.sphereTransp = new Float32Array(this.maxSphereTranspInst * INSTANCE_FLOATS);
+    this.cylTransp = new Float32Array(this.maxCylTranspInst * INSTANCE_FLOATS);
+    this.cwTransp = new Float32Array(this.maxCwTranspInst * INSTANCE_FLOATS);
+
+    const maxSort = Math.max(
+      this.maxTranspInst,
+      this.maxWedgeTranspInst,
+      this.maxSphereTranspInst,
+      this.maxCylTranspInst,
+      this.maxCwTranspInst
+    );
+    this.sortOrder = new Int32Array(maxSort);
+    this.sortDistSq = new Float32Array(maxSort);
+    this.sortScratch = new Float32Array(maxSort * INSTANCE_FLOATS);
+    this.props = Array.from({ length: PROP_MESH_COUNT }, () => new Float32Array(this.maxPropInst * INSTANCE_FLOATS));
+  }
 
   // Dynamic MAT_NEON point lights (up to 16 nearest to camera, zero allocations per frame)
   public readonly pointLightPos = new Float32Array(MAX_POINT_LIGHTS * 4); // [x, y, z, radius]
@@ -327,8 +393,16 @@ export class RenderBatches {
   public staticWedgeNearShadowEnd = 0;
   public spheresStaticCount = 0;
   public spheresStaticVersion = 0;
+  public staticSphereShadowStart = 0;
+  public staticSphereNearShadowStart = 0;
+  public staticSphereMainEnd = 0;
+  public staticSphereNearShadowEnd = 0;
   public readonly propsStaticCount = new Int32Array(PROP_MESH_COUNT);
   public readonly propsStaticVersion = new Int32Array(PROP_MESH_COUNT);
+  public readonly staticPropShadowStart = new Int32Array(PROP_MESH_COUNT);
+  public readonly staticPropNearShadowStart = new Int32Array(PROP_MESH_COUNT);
+  public readonly staticPropMainEnd = new Int32Array(PROP_MESH_COUNT);
+  public readonly staticPropNearShadowEnd = new Int32Array(PROP_MESH_COUNT);
 
   // Dirty-tracked translucent versions (skips unchanged translucent GPU re-uploads)
   public staticBrickTranspCount = 0;
@@ -558,7 +632,7 @@ export class RenderBatches {
     mat: number
   ): void {
     const buf = opaque ? this.brickOpaque : this.brickTransp;
-    const max = opaque ? MAX_BRICK_INST : MAX_TRANSP_INST;
+    const max = opaque ? this.maxBrickInst : this.maxTranspInst;
     const count = opaque ? this.brickOpaqueCount : this.brickTranspCount;
     if (count >= max) return;
     const o = count * INSTANCE_FLOATS;
@@ -581,7 +655,7 @@ export class RenderBatches {
     mat: number
   ): void {
     const buf = opaque ? this.brickOpaque : this.brickTransp;
-    const max = opaque ? MAX_BRICK_INST : MAX_TRANSP_INST;
+    const max = opaque ? this.maxBrickInst : this.maxTranspInst;
     const count = opaque ? this.brickOpaqueCount : this.brickTranspCount;
     if (count >= max) return;
     const o = count * INSTANCE_FLOATS;
@@ -601,7 +675,7 @@ export class RenderBatches {
     mat: number
   ): void {
     const buf = opaque ? this.wedgeOpaque : this.wedgeTransp;
-    const max = opaque ? MAX_WEDGE_INST : MAX_WEDGE_TRANSP_INST;
+    const max = opaque ? this.maxWedgeInst : this.maxWedgeTranspInst;
     const count = opaque ? this.wedgeOpaqueCount : this.wedgeTranspCount;
     if (count >= max) return;
     const o = count * INSTANCE_FLOATS;
@@ -625,25 +699,25 @@ export class RenderBatches {
     let idx: number;
     if (a < 0.99) {
       if (kind === PROP_SPHERE) {
-        if (this.sphereTranspCount >= MAX_SPHERE_TRANSP_INST) return;
+        if (this.sphereTranspCount >= this.maxSphereTranspInst) return;
         buf = this.sphereTransp; idx = this.sphereTranspCount++;
       } else if (kind === PROP_CYL) {
-        if (this.cylTranspCount >= MAX_CYL_TRANSP_INST) return;
+        if (this.cylTranspCount >= this.maxCylTranspInst) return;
         buf = this.cylTransp; idx = this.cylTranspCount++;
       } else if (kind === PROP_CORNER_WEDGE) {
-        if (this.cwTranspCount >= MAX_CW_TRANSP_INST) return;
+        if (this.cwTranspCount >= this.maxCwTranspInst) return;
         buf = this.cwTransp; idx = this.cwTranspCount++;
       } else {
-        const cap = maxCap ?? MAX_PROP_INST;
+        const cap = maxCap ?? this.maxPropInst;
         if (this.propCount[kind] >= cap) return;
         buf = this.props[kind]; idx = this.propCount[kind]++;
       }
     } else if (kind === PROP_SPHERE) {
-      const cap = maxCap ?? MAX_SPHERE_INST;
+      const cap = maxCap ?? this.maxSphereInst;
       if (this.sphereCount >= cap) return;
       buf = this.spheres; idx = this.sphereCount++;
     } else {
-      const cap = maxCap ?? MAX_PROP_INST;
+      const cap = maxCap ?? this.maxPropInst;
       if (this.propCount[kind] >= cap) return;
       buf = this.props[kind]; idx = this.propCount[kind]++;
     }
@@ -662,7 +736,7 @@ export class RenderBatches {
     mat: number
   ): void {
     const buf = opaque ? this.wedgeOpaque : this.wedgeTransp;
-    const max = opaque ? MAX_WEDGE_INST : MAX_WEDGE_TRANSP_INST;
+    const max = opaque ? this.maxWedgeInst : this.maxWedgeTranspInst;
     const count = opaque ? this.wedgeOpaqueCount : this.wedgeTranspCount;
     if (count >= max) return;
     const o = count * INSTANCE_FLOATS;
@@ -690,7 +764,7 @@ export class RenderBatches {
     paramX?: number
   ): void {
     const buf = opaque ? this.brickOpaque : this.brickTransp;
-    const max = opaque ? MAX_BRICK_INST : MAX_TRANSP_INST;
+    const max = opaque ? this.maxBrickInst : this.maxTranspInst;
     const count = opaque ? this.brickOpaqueCount : this.brickTranspCount;
     if (count >= max) return;
     const o = count * INSTANCE_FLOATS;
@@ -717,7 +791,7 @@ export class RenderBatches {
     paramX?: number
   ): void {
     const buf = opaque ? this.brickOpaque : this.brickTransp;
-    const max = opaque ? MAX_BRICK_INST : MAX_TRANSP_INST;
+    const max = opaque ? this.maxBrickInst : this.maxTranspInst;
     const count = opaque ? this.brickOpaqueCount : this.brickTranspCount;
     if (count >= max) return;
     const o = count * INSTANCE_FLOATS;
@@ -741,7 +815,7 @@ export class RenderBatches {
     r: number, g: number, b: number,
     faceStyle: number, flash: number
   ): void {
-    if (this.headCount >= MAX_HEAD_INST) return;
+    if (this.headCount >= this.maxHeadInst) return;
     const o = this.headCount * INSTANCE_FLOATS;
     mat4FromPosEulerScale(this.heads, o, px, py, pz, rx, ry, rz, sx, sy, sz);
     this.heads[o + 16] = r;
@@ -760,12 +834,12 @@ export class RenderBatches {
     sx: number, sy: number, sz: number,
     r: number, g: number, b: number, a: number,
     mat: number,
-    maxCap = MAX_SPHERE_INST
+    maxCap = this.maxSphereInst
   ): void {
     let buf: Float32Array;
     let idx: number;
     if (a < 0.99) {
-      if (this.sphereTranspCount >= MAX_SPHERE_TRANSP_INST) return;
+      if (this.sphereTranspCount >= this.maxSphereTranspInst) return;
       buf = this.sphereTransp; idx = this.sphereTranspCount++;
     } else {
       if (this.sphereCount >= maxCap) return;
@@ -795,10 +869,10 @@ export class RenderBatches {
     let buf: Float32Array;
     let idx: number;
     if (kind === PROP_SPHERE) {
-      if (this.sphereCount >= MAX_SPHERE_INST) return;
+      if (this.sphereCount >= this.maxSphereInst) return;
       buf = this.spheres; idx = this.sphereCount++;
     } else {
-      if (this.propCount[kind] >= MAX_PROP_INST) return;
+      if (this.propCount[kind] >= this.maxPropInst) return;
       buf = this.props[kind]; idx = this.propCount[kind]++;
     }
     const o = idx * INSTANCE_FLOATS;
@@ -820,25 +894,25 @@ export class RenderBatches {
     let idx: number;
     if (a < 0.99) {
       if (kind === PROP_SPHERE) {
-        if (this.sphereTranspCount >= MAX_SPHERE_TRANSP_INST) return;
+        if (this.sphereTranspCount >= this.maxSphereTranspInst) return;
         buf = this.sphereTransp; idx = this.sphereTranspCount++;
       } else if (kind === PROP_CYL) {
-        if (this.cylTranspCount >= MAX_CYL_TRANSP_INST) return;
+        if (this.cylTranspCount >= this.maxCylTranspInst) return;
         buf = this.cylTransp; idx = this.cylTranspCount++;
       } else if (kind === PROP_CORNER_WEDGE) {
-        if (this.cwTranspCount >= MAX_CW_TRANSP_INST) return;
+        if (this.cwTranspCount >= this.maxCwTranspInst) return;
         buf = this.cwTransp; idx = this.cwTranspCount++;
       } else {
-        const cap = maxCap ?? MAX_PROP_INST;
+        const cap = maxCap ?? this.maxPropInst;
         if (this.propCount[kind] >= cap) return;
         buf = this.props[kind]; idx = this.propCount[kind]++;
       }
     } else if (kind === PROP_SPHERE) {
-      const cap = maxCap ?? MAX_SPHERE_INST;
+      const cap = maxCap ?? this.maxSphereInst;
       if (this.sphereCount >= cap) return;
       buf = this.spheres; idx = this.sphereCount++;
     } else {
-      const cap = maxCap ?? MAX_PROP_INST;
+      const cap = maxCap ?? this.maxPropInst;
       if (this.propCount[kind] >= cap) return;
       buf = this.props[kind]; idx = this.propCount[kind]++;
     }
@@ -857,7 +931,7 @@ export class RenderBatches {
     mat: number
   ): void {
     const buf = opaque ? this.wedgeOpaque : this.wedgeTransp;
-    const max = opaque ? MAX_WEDGE_INST : MAX_WEDGE_TRANSP_INST;
+    const max = opaque ? this.maxWedgeInst : this.maxWedgeTranspInst;
     const count = opaque ? this.wedgeOpaqueCount : this.wedgeTranspCount;
     if (count >= max) return;
     const o = count * INSTANCE_FLOATS;
@@ -898,32 +972,32 @@ export class RenderBatches {
   private emitChunkOpaqueSubBatches(ch: StaticChunk): void {
     const cnts = ch.counts;
     const views = ch.views;
-    if (cnts[SB_BO] > 0) this.brickOpaqueCount = safeBulkCopy(this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, views[SB_BO]!, cnts[SB_BO]);
-    if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = safeBulkCopy(this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, views[SB_WO]!, cnts[SB_WO]);
-    if (cnts[SB_SO] > 0) this.sphereCount = safeBulkCopy(this.spheres, this.sphereCount, MAX_STATIC_SPHERE_INST, views[SB_SO]!, cnts[SB_SO]);
-    if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = safeBulkCopy(this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_STATIC_PROP_INST, views[SB_CO]!, cnts[SB_CO]);
-    if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = safeBulkCopy(this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_STATIC_PROP_INST, views[SB_CWO]!, cnts[SB_CWO]);
+    if (cnts[SB_BO] > 0) this.brickOpaqueCount = safeBulkCopy(this.brickOpaque, this.brickOpaqueCount, this.maxBrickInst, views[SB_BO]!, cnts[SB_BO]);
+    if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = safeBulkCopy(this.wedgeOpaque, this.wedgeOpaqueCount, this.maxWedgeInst, views[SB_WO]!, cnts[SB_WO]);
+    if (cnts[SB_SO] > 0) this.sphereCount = safeBulkCopy(this.spheres, this.sphereCount, this.maxStaticSphereInst, views[SB_SO]!, cnts[SB_SO]);
+    if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = safeBulkCopy(this.props[PROP_CYL], this.propCount[PROP_CYL], this.maxStaticPropInst, views[SB_CO]!, cnts[SB_CO]);
+    if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = safeBulkCopy(this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], this.maxStaticPropInst, views[SB_CWO]!, cnts[SB_CWO]);
   }
 
   private emitChunkTranspSubBatchesFull(ch: StaticChunk): void {
     const cnts = ch.counts;
     const views = ch.views;
-    if (cnts[SB_BT] > 0) this.brickTranspCount = safeBulkCopy(this.brickTransp, this.brickTranspCount, MAX_TRANSP_INST, views[SB_BT]!, cnts[SB_BT]);
-    if (cnts[SB_WT] > 0) this.wedgeTranspCount = safeBulkCopy(this.wedgeTransp, this.wedgeTranspCount, MAX_WEDGE_TRANSP_INST, views[SB_WT]!, cnts[SB_WT]);
-    if (cnts[SB_ST] > 0) this.sphereTranspCount = safeBulkCopy(this.sphereTransp, this.sphereTranspCount, MAX_SPHERE_TRANSP_INST, views[SB_ST]!, cnts[SB_ST]);
-    if (cnts[SB_CT] > 0) this.cylTranspCount = safeBulkCopy(this.cylTransp, this.cylTranspCount, MAX_CYL_TRANSP_INST, views[SB_CT]!, cnts[SB_CT]);
-    if (cnts[SB_CWT] > 0) this.cwTranspCount = safeBulkCopy(this.cwTransp, this.cwTranspCount, MAX_CW_TRANSP_INST, views[SB_CWT]!, cnts[SB_CWT]);
+    if (cnts[SB_BT] > 0) this.brickTranspCount = safeBulkCopy(this.brickTransp, this.brickTranspCount, this.maxTranspInst, views[SB_BT]!, cnts[SB_BT]);
+    if (cnts[SB_WT] > 0) this.wedgeTranspCount = safeBulkCopy(this.wedgeTransp, this.wedgeTranspCount, this.maxWedgeTranspInst, views[SB_WT]!, cnts[SB_WT]);
+    if (cnts[SB_ST] > 0) this.sphereTranspCount = safeBulkCopy(this.sphereTransp, this.sphereTranspCount, this.maxSphereTranspInst, views[SB_ST]!, cnts[SB_ST]);
+    if (cnts[SB_CT] > 0) this.cylTranspCount = safeBulkCopy(this.cylTransp, this.cylTranspCount, this.maxCylTranspInst, views[SB_CT]!, cnts[SB_CT]);
+    if (cnts[SB_CWT] > 0) this.cwTranspCount = safeBulkCopy(this.cwTransp, this.cwTranspCount, this.maxCwTranspInst, views[SB_CWT]!, cnts[SB_CWT]);
   }
 
   private cullChunkTranspSubBatches(ch: StaticChunk): void {
     const cnts = ch.counts;
     const views = ch.views;
     const bnds = ch.bounds;
-    if (cnts[SB_BT] > 0) this.brickTranspCount = this.cullSubBatch(views[SB_BT]!, bnds[SB_BT]!, cnts[SB_BT], this.brickTransp, this.brickTranspCount, MAX_TRANSP_INST, false, true, false);
-    if (cnts[SB_WT] > 0) this.wedgeTranspCount = this.cullSubBatch(views[SB_WT]!, bnds[SB_WT]!, cnts[SB_WT], this.wedgeTransp, this.wedgeTranspCount, MAX_WEDGE_TRANSP_INST, false, true, false);
-    if (cnts[SB_ST] > 0) this.sphereTranspCount = this.cullSubBatch(views[SB_ST]!, bnds[SB_ST]!, cnts[SB_ST], this.sphereTransp, this.sphereTranspCount, MAX_SPHERE_TRANSP_INST, false, true, false);
-    if (cnts[SB_CT] > 0) this.cylTranspCount = this.cullSubBatch(views[SB_CT]!, bnds[SB_CT]!, cnts[SB_CT], this.cylTransp, this.cylTranspCount, MAX_CYL_TRANSP_INST, false, true, false);
-    if (cnts[SB_CWT] > 0) this.cwTranspCount = this.cullSubBatch(views[SB_CWT]!, bnds[SB_CWT]!, cnts[SB_CWT], this.cwTransp, this.cwTranspCount, MAX_CW_TRANSP_INST, false, true, false);
+    if (cnts[SB_BT] > 0) this.brickTranspCount = this.cullSubBatch(views[SB_BT]!, bnds[SB_BT]!, cnts[SB_BT], this.brickTransp, this.brickTranspCount, this.maxTranspInst, false, true, false);
+    if (cnts[SB_WT] > 0) this.wedgeTranspCount = this.cullSubBatch(views[SB_WT]!, bnds[SB_WT]!, cnts[SB_WT], this.wedgeTransp, this.wedgeTranspCount, this.maxWedgeTranspInst, false, true, false);
+    if (cnts[SB_ST] > 0) this.sphereTranspCount = this.cullSubBatch(views[SB_ST]!, bnds[SB_ST]!, cnts[SB_ST], this.sphereTransp, this.sphereTranspCount, this.maxSphereTranspInst, false, true, false);
+    if (cnts[SB_CT] > 0) this.cylTranspCount = this.cullSubBatch(views[SB_CT]!, bnds[SB_CT]!, cnts[SB_CT], this.cylTransp, this.cylTranspCount, this.maxCylTranspInst, false, true, false);
+    if (cnts[SB_CWT] > 0) this.cwTranspCount = this.cullSubBatch(views[SB_CWT]!, bnds[SB_CWT]!, cnts[SB_CWT], this.cwTransp, this.cwTranspCount, this.maxCwTranspInst, false, true, false);
   }
 
   // ---- Held tools: multi-part models built in the fist's frame (no per-frame allocation) ----
@@ -1031,9 +1105,9 @@ export class RenderBatches {
       const a = world.bAlpha[b];
       const shape = world.bShape[b];
       const cr = world.bColR[b], cg = world.bColG[b], cb = world.bColB[b], mat = world.bMat[b];
-      if (shape === SHAPE_SPHERE) this.pushPropQuat(PROP_SPHERE, wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat, ACC_SPHERE_CAP);
-      else if (shape === SHAPE_CYLINDER) this.pushPropQuat(PROP_CYL, wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat, ACC_PROP_CAP);
-      else if (shape === SHAPE_CORNER_WEDGE) this.pushPropQuat(PROP_CORNER_WEDGE, wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat, ACC_PROP_CAP);
+      if (shape === SHAPE_SPHERE) this.pushPropQuat(PROP_SPHERE, wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat, this.accSphereCap);
+      else if (shape === SHAPE_CYLINDER) this.pushPropQuat(PROP_CYL, wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat, this.accPropCap);
+      else if (shape === SHAPE_CORNER_WEDGE) this.pushPropQuat(PROP_CORNER_WEDGE, wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat, this.accPropCap);
       else if (shape === SHAPE_WEDGE) this.pushWedgeQuat(a >= 0.99, wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat);
       else this.pushBrickQuat(wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat, a >= 0.99);
     }
@@ -2210,9 +2284,7 @@ export class RenderBatches {
       const qo = i * 4;
       const qx = bQuat[qo], qy = bQuat[qo + 1], qz = bQuat[qo + 2];
       const qw = (qx === 0 && qy === 0 && qz === 0 && bQuat[qo + 3] === 0) ? 1 : bQuat[qo + 3];
-      const aqY = qy < 0 ? -qy : qy;
-      const is90Y = aqY <= 1e-4 || Math.abs(aqY - Math.SQRT1_2) <= 1e-3 || Math.abs(aqY - 1) <= 1e-3;
-      const hasQuat = Math.abs(qx) > 1e-4 || Math.abs(qz) > 1e-4 || (!is90Y && aqY > 1e-4);
+      const hasQuat = Math.abs(qx) > 1e-4 || Math.abs(qy) > 1e-4 || Math.abs(qz) > 1e-4;
 
       let ex: number, ey: number, ez: number;
       if (hasQuat) {
@@ -2352,9 +2424,7 @@ export class RenderBatches {
     const qy = world.bQuat[qo + 1];
     const qz = world.bQuat[qo + 2];
     const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
-    const aqY = qy < 0 ? -qy : qy;
-    const is90Y = aqY <= 1e-4 || Math.abs(aqY - Math.SQRT1_2) <= 1e-3 || Math.abs(aqY - 1) <= 1e-3;
-    const hasQuat = isDyn || Math.abs(qx) > 1e-4 || Math.abs(qz) > 1e-4 || (!is90Y && aqY > 1e-4);
+    const hasQuat = isDyn || Math.abs(qx) > 1e-4 || Math.abs(qy) > 1e-4 || Math.abs(qz) > 1e-4;
     const a = world.bAlpha[i];
     let r = world.bColR[i];
     let g = world.bColG[i];
@@ -2404,8 +2474,8 @@ export class RenderBatches {
     }
 
     const isStaticBrick = (flags & STATIC_EXCL_FLAGS) === 0;
-    const sphereCap = isStaticBrick ? MAX_STATIC_SPHERE_INST : MAX_SPHERE_INST;
-    const propCap = isStaticBrick ? MAX_STATIC_PROP_INST : MAX_PROP_INST;
+    const sphereCap = isStaticBrick ? this.maxStaticSphereInst : this.maxSphereInst;
+    const propCap = isStaticBrick ? this.maxStaticPropInst : this.maxPropInst;
     const shape = world.bShape[i];
     if (shape === SHAPE_SPHERE) {
       if (hasQuat) {
@@ -2493,11 +2563,11 @@ export class RenderBatches {
     const cnts = ch.counts;
     const views = ch.views;
     const bnds = ch.bounds;
-    if (cnts[SB_BO] > 0) this.brickOpaqueCount = this.cullSubBatch(views[SB_BO]!, bnds[SB_BO]!, cnts[SB_BO], this.brickOpaque, this.brickOpaqueCount, MAX_BRICK_INST, true, checkCam, checkShadow, checkNearShadow);
-    if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = this.cullSubBatch(views[SB_WO]!, bnds[SB_WO]!, cnts[SB_WO], this.wedgeOpaque, this.wedgeOpaqueCount, MAX_WEDGE_INST, true, checkCam, checkShadow, checkNearShadow);
-    if (cnts[SB_SO] > 0) this.sphereCount = this.cullSubBatch(views[SB_SO]!, bnds[SB_SO]!, cnts[SB_SO], this.spheres, this.sphereCount, MAX_STATIC_SPHERE_INST, true, checkCam, checkShadow, checkNearShadow);
-    if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = this.cullSubBatch(views[SB_CO]!, bnds[SB_CO]!, cnts[SB_CO], this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_STATIC_PROP_INST, true, checkCam, checkShadow, checkNearShadow);
-    if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = this.cullSubBatch(views[SB_CWO]!, bnds[SB_CWO]!, cnts[SB_CWO], this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_STATIC_PROP_INST, true, checkCam, checkShadow, checkNearShadow);
+    if (cnts[SB_BO] > 0) this.brickOpaqueCount = this.cullSubBatch(views[SB_BO]!, bnds[SB_BO]!, cnts[SB_BO], this.brickOpaque, this.brickOpaqueCount, this.maxBrickInst, true, checkCam, checkShadow, checkNearShadow);
+    if (cnts[SB_WO] > 0) this.wedgeOpaqueCount = this.cullSubBatch(views[SB_WO]!, bnds[SB_WO]!, cnts[SB_WO], this.wedgeOpaque, this.wedgeOpaqueCount, this.maxWedgeInst, true, checkCam, checkShadow, checkNearShadow);
+    if (cnts[SB_SO] > 0) this.sphereCount = this.cullSubBatch(views[SB_SO]!, bnds[SB_SO]!, cnts[SB_SO], this.spheres, this.sphereCount, this.maxStaticSphereInst, true, checkCam, checkShadow, checkNearShadow);
+    if (cnts[SB_CO] > 0) this.propCount[PROP_CYL] = this.cullSubBatch(views[SB_CO]!, bnds[SB_CO]!, cnts[SB_CO], this.props[PROP_CYL], this.propCount[PROP_CYL], this.maxStaticPropInst, true, checkCam, checkShadow, checkNearShadow);
+    if (cnts[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = this.cullSubBatch(views[SB_CWO]!, bnds[SB_CWO]!, cnts[SB_CWO], this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], this.maxStaticPropInst, true, checkCam, checkShadow, checkNearShadow);
   }
 
   public buildFromWorld(
@@ -2659,16 +2729,16 @@ export class RenderBatches {
         if (!doCull) {
           const tc = this.cacheTotalCounts;
           const fv = this.cacheFullViews;
-          if (tc[SB_BO] > 0) this.brickOpaqueCount = safeBulkCopy(this.brickOpaque, 0, MAX_BRICK_INST, fv[SB_BO]!, tc[SB_BO]);
-          if (tc[SB_BT] > 0) this.brickTranspCount = safeBulkCopy(this.brickTransp, 0, MAX_TRANSP_INST, fv[SB_BT]!, tc[SB_BT]);
-          if (tc[SB_WO] > 0) this.wedgeOpaqueCount = safeBulkCopy(this.wedgeOpaque, 0, MAX_WEDGE_INST, fv[SB_WO]!, tc[SB_WO]);
-          if (tc[SB_WT] > 0) this.wedgeTranspCount = safeBulkCopy(this.wedgeTransp, 0, MAX_WEDGE_TRANSP_INST, fv[SB_WT]!, tc[SB_WT]);
-          if (tc[SB_SO] > 0) this.sphereCount = safeBulkCopy(this.spheres, this.sphereCount, MAX_STATIC_SPHERE_INST, fv[SB_SO]!, tc[SB_SO]);
-          if (tc[SB_ST] > 0) this.sphereTranspCount = safeBulkCopy(this.sphereTransp, this.sphereTranspCount, MAX_SPHERE_TRANSP_INST, fv[SB_ST]!, tc[SB_ST]);
-          if (tc[SB_CO] > 0) this.propCount[PROP_CYL] = safeBulkCopy(this.props[PROP_CYL], this.propCount[PROP_CYL], MAX_STATIC_PROP_INST, fv[SB_CO]!, tc[SB_CO]);
-          if (tc[SB_CT] > 0) this.cylTranspCount = safeBulkCopy(this.cylTransp, this.cylTranspCount, MAX_CYL_TRANSP_INST, fv[SB_CT]!, tc[SB_CT]);
-          if (tc[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = safeBulkCopy(this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], MAX_STATIC_PROP_INST, fv[SB_CWO]!, tc[SB_CWO]);
-          if (tc[SB_CWT] > 0) this.cwTranspCount = safeBulkCopy(this.cwTransp, this.cwTranspCount, MAX_CW_TRANSP_INST, fv[SB_CWT]!, tc[SB_CWT]);
+          if (tc[SB_BO] > 0) this.brickOpaqueCount = safeBulkCopy(this.brickOpaque, 0, this.maxBrickInst, fv[SB_BO]!, tc[SB_BO]);
+          if (tc[SB_BT] > 0) this.brickTranspCount = safeBulkCopy(this.brickTransp, 0, this.maxTranspInst, fv[SB_BT]!, tc[SB_BT]);
+          if (tc[SB_WO] > 0) this.wedgeOpaqueCount = safeBulkCopy(this.wedgeOpaque, 0, this.maxWedgeInst, fv[SB_WO]!, tc[SB_WO]);
+          if (tc[SB_WT] > 0) this.wedgeTranspCount = safeBulkCopy(this.wedgeTransp, 0, this.maxWedgeTranspInst, fv[SB_WT]!, tc[SB_WT]);
+          if (tc[SB_SO] > 0) this.sphereCount = safeBulkCopy(this.spheres, this.sphereCount, this.maxStaticSphereInst, fv[SB_SO]!, tc[SB_SO]);
+          if (tc[SB_ST] > 0) this.sphereTranspCount = safeBulkCopy(this.sphereTransp, this.sphereTranspCount, this.maxSphereTranspInst, fv[SB_ST]!, tc[SB_ST]);
+          if (tc[SB_CO] > 0) this.propCount[PROP_CYL] = safeBulkCopy(this.props[PROP_CYL], this.propCount[PROP_CYL], this.maxStaticPropInst, fv[SB_CO]!, tc[SB_CO]);
+          if (tc[SB_CT] > 0) this.cylTranspCount = safeBulkCopy(this.cylTransp, this.cylTranspCount, this.maxCylTranspInst, fv[SB_CT]!, tc[SB_CT]);
+          if (tc[SB_CWO] > 0) this.propCount[PROP_CORNER_WEDGE] = safeBulkCopy(this.props[PROP_CORNER_WEDGE], this.propCount[PROP_CORNER_WEDGE], this.maxStaticPropInst, fv[SB_CWO]!, tc[SB_CWO]);
+          if (tc[SB_CWT] > 0) this.cwTranspCount = safeBulkCopy(this.cwTransp, this.cwTranspCount, this.maxCwTranspInst, fv[SB_CWT]!, tc[SB_CWT]);
 
           this.staticBrickShadowStart = 0;
           this.staticBrickNearShadowStart = 0;
@@ -2678,6 +2748,16 @@ export class RenderBatches {
           this.staticWedgeNearShadowStart = 0;
           this.staticWedgeMainEnd = this.wedgeOpaqueCount;
           this.staticWedgeNearShadowEnd = this.wedgeOpaqueCount;
+          this.staticSphereShadowStart = 0;
+          this.staticSphereNearShadowStart = 0;
+          this.staticSphereMainEnd = this.sphereCount;
+          this.staticSphereNearShadowEnd = this.sphereCount;
+          for (let p = 0; p < PROP_MESH_COUNT; p++) {
+            this.staticPropShadowStart[p] = 0;
+            this.staticPropNearShadowStart[p] = 0;
+            this.staticPropMainEnd[p] = this.propCount[p];
+            this.staticPropNearShadowEnd[p] = this.propCount[p];
+          }
         } else {
           const chunks = this.staticChunks;
           const numChunks = chunks.length;
@@ -2778,6 +2858,8 @@ export class RenderBatches {
             }
             this.staticBrickShadowStart = this.brickOpaqueCount;
             this.staticWedgeShadowStart = this.wedgeOpaqueCount;
+            this.staticSphereShadowStart = this.sphereCount;
+            for (let p = 0; p < PROP_MESH_COUNT; p++) this.staticPropShadowStart[p] = this.propCount[p];
             // Seg 1: camera + Far-only (outside Near cascade; skipped by Near shadow pass)
             if (hasNearShadowFrustum && hasShadowFrustum) {
               for (let c = 0; c < numChunks; c++) {
@@ -2786,6 +2868,8 @@ export class RenderBatches {
             }
             this.staticBrickNearShadowStart = this.brickOpaqueCount;
             this.staticWedgeNearShadowStart = this.wedgeOpaqueCount;
+            this.staticSphereNearShadowStart = this.sphereCount;
+            for (let p = 0; p < PROP_MESH_COUNT; p++) this.staticPropNearShadowStart[p] = this.propCount[p];
             // Seg 2: camera + Near (or camera + Far / all camera when !hasNearShadowFrustum)
             if (hasNearShadowFrustum) {
               for (let c = 0; c < numChunks; c++) {
@@ -2798,6 +2882,8 @@ export class RenderBatches {
             }
             this.staticBrickMainEnd = this.brickOpaqueCount;
             this.staticWedgeMainEnd = this.wedgeOpaqueCount;
+            this.staticSphereMainEnd = this.sphereCount;
+            for (let p = 0; p < PROP_MESH_COUNT; p++) this.staticPropMainEnd[p] = this.propCount[p];
             // Seg 3: off-camera + Near (or off-camera + Far when !hasNearShadowFrustum)
             if (hasNearShadowFrustum) {
               for (let c = 0; c < numChunks; c++) {
@@ -2810,6 +2896,8 @@ export class RenderBatches {
             }
             this.staticBrickNearShadowEnd = this.brickOpaqueCount;
             this.staticWedgeNearShadowEnd = this.wedgeOpaqueCount;
+            this.staticSphereNearShadowEnd = this.sphereCount;
+            for (let p = 0; p < PROP_MESH_COUNT; p++) this.staticPropNearShadowEnd[p] = this.propCount[p];
             // Seg 4: off-camera + Far-only (outside Near cascade; skipped by Main & Near passes)
             if (hasNearShadowFrustum && hasShadowFrustum) {
               for (let c = 0; c < numChunks; c++) {
@@ -2854,6 +2942,8 @@ export class RenderBatches {
             }
             this.staticBrickShadowStart = this.brickOpaqueCount;
             this.staticWedgeShadowStart = this.wedgeOpaqueCount;
+            this.staticSphereShadowStart = this.sphereCount;
+            for (let p = 0; p < PROP_MESH_COUNT; p++) this.staticPropShadowStart[p] = this.propCount[p];
 
             // Seg 1: camera-visible + Far-only (completely outside Near cascade)
             if (hasNearShadowFrustum && hasShadowFrustum) {
@@ -2875,6 +2965,8 @@ export class RenderBatches {
             }
             this.staticBrickNearShadowStart = this.brickOpaqueCount;
             this.staticWedgeNearShadowStart = this.wedgeOpaqueCount;
+            this.staticSphereNearShadowStart = this.sphereCount;
+            for (let p = 0; p < PROP_MESH_COUNT; p++) this.staticPropNearShadowStart[p] = this.propCount[p];
 
             // Seg 2: camera-visible + Near (or remaining camera-visible when !hasNearShadowFrustum)
             for (let c = 0; c < numChunks; c++) {
@@ -2913,6 +3005,8 @@ export class RenderBatches {
             }
             this.staticBrickMainEnd = this.brickOpaqueCount;
             this.staticWedgeMainEnd = this.wedgeOpaqueCount;
+            this.staticSphereMainEnd = this.sphereCount;
+            for (let p = 0; p < PROP_MESH_COUNT; p++) this.staticPropMainEnd[p] = this.propCount[p];
 
             // Seg 3: off-camera + Near (or off-camera + Far when !hasNearShadowFrustum)
             if (hasNearShadowFrustum) {
@@ -2952,6 +3046,8 @@ export class RenderBatches {
             }
             this.staticBrickNearShadowEnd = this.brickOpaqueCount;
             this.staticWedgeNearShadowEnd = this.wedgeOpaqueCount;
+            this.staticSphereNearShadowEnd = this.sphereCount;
+            for (let p = 0; p < PROP_MESH_COUNT; p++) this.staticPropNearShadowEnd[p] = this.propCount[p];
 
             // Seg 4: off-camera + Far-only (outside Near cascade)
             if (hasNearShadowFrustum && hasShadowFrustum) {
@@ -3464,40 +3560,49 @@ export class RenderBatches {
       }
       const qo = i * 4;
       const dMat = world.dMat[i];
-      if (dMat === MAT_HEAD && this.headCount < MAX_HEAD_INST) {
-        const ho = this.headCount * INSTANCE_FLOATS;
-        mat4FromPosQuatScale(
-          this.heads, ho,
-          world.dPosX[i], world.dPosY[i], world.dPosZ[i],
-          world.dQuat[qo], world.dQuat[qo + 1], world.dQuat[qo + 2], world.dQuat[qo + 3],
-          world.dHalfX[i] * 2, world.dHalfY[i] * 2, world.dHalfZ[i] * 2
-        );
-        this.heads[ho + 16] = world.dColR[i];
-        this.heads[ho + 17] = world.dColG[i];
-        this.heads[ho + 18] = world.dColB[i];
-        this.heads[ho + 19] = 1.0;
-        this.heads[ho + 20] = MAT_HEAD;
-        this.heads[ho + 21] = world.dParam[i];
-        this.heads[ho + 22] = 0.0;
-        this.heads[ho + 23] = 0.0;
-        this.headCount++;
-        const owner = world.dOwnerSlot[i];
-        if (owner >= 0 && owner < MAX_PLAYERS) {
-          const look = world.pLook[owner];
-          const hatId = look && look.hideHat ? 0 : world.pAvatar[owner * AVATAR_BYTES + 7];
-          const hasHeadAcc = !!(look && look.acc.length > 0);
-          if (hatId > 0 || hasHeadAcc) {
-            const qx = world.dQuat[qo], qy = world.dQuat[qo + 1], qz = world.dQuat[qo + 2], qw = world.dQuat[qo + 3];
-            const rYaw = Math.atan2(2 * (qw * qy + qx * qz), 1 - 2 * (qy * qy + qz * qz));
-            const sxz = (world.dHalfX[i] * 2) / 1.18;
-            const sy = (world.dHalfY[i] * 2) / 1.18;
-            if (hatId > 0) {
-              const hs = this.headRGBScratch;
-              hs[0] = world.dColR[i]; hs[1] = world.dColG[i]; hs[2] = world.dColB[i];
-              this.pushHat(hatId, world.dPosX[i], world.dPosY[i], world.dPosZ[i], rYaw, Math.cos(rYaw), Math.sin(rYaw), sxz, sy, world.simTime, hs);
-            }
-            if (hasHeadAcc && look) {
-              this.pushPartAccessories(world, look.acc, 'head', world.dPosX[i], world.dPosY[i], world.dPosZ[i], rYaw, 0, 0, sxz, sy);
+      if (dMat === MAT_HEAD) {
+        if (this.headCount < this.maxHeadInst) {
+          const ho = this.headCount * INSTANCE_FLOATS;
+          mat4FromPosQuatScale(
+            this.heads, ho,
+            world.dPosX[i], world.dPosY[i], world.dPosZ[i],
+            world.dQuat[qo], world.dQuat[qo + 1], world.dQuat[qo + 2], world.dQuat[qo + 3],
+            world.dHalfX[i] * 2, world.dHalfY[i] * 2, world.dHalfZ[i] * 2
+          );
+          this.heads[ho + 16] = world.dColR[i];
+          this.heads[ho + 17] = world.dColG[i];
+          this.heads[ho + 18] = world.dColB[i];
+          this.heads[ho + 19] = 1.0;
+          this.heads[ho + 20] = MAT_HEAD;
+          this.heads[ho + 21] = world.dParam[i];
+          this.heads[ho + 22] = 0.0;
+          this.heads[ho + 23] = 0.0;
+          this.headCount++;
+          const owner = world.dOwnerSlot[i];
+          if (owner >= 0 && owner < MAX_PLAYERS) {
+            const look = world.pLook[owner];
+            const hatId = look && look.hideHat ? 0 : world.pAvatar[owner * AVATAR_BYTES + 7];
+            const hasHeadAcc = !!(look && look.acc.length > 0);
+            if (hatId > 0 || hasHeadAcc) {
+              const qx = world.dQuat[qo], qy = world.dQuat[qo + 1], qz = world.dQuat[qo + 2], qw = world.dQuat[qo + 3];
+              const sinP = clamp(2 * (qw * qx - qy * qz), -1, 1);
+              const rPitch = Math.asin(sinP);
+              const rYaw = Math.abs(sinP) > 0.9999
+                ? Math.atan2(-2 * (qx * qz - qw * qy), 1 - 2 * (qy * qy + qz * qz))
+                : Math.atan2(2 * (qw * qy + qx * qz), 1 - 2 * (qx * qx + qy * qy));
+              const rRoll = Math.abs(sinP) > 0.9999
+                ? 0
+                : Math.atan2(2 * (qx * qy + qw * qz), 1 - 2 * (qx * qx + qz * qz));
+              const sxz = (world.dHalfX[i] * 2) / 1.18;
+              const sy = (world.dHalfY[i] * 2) / 1.18;
+              if (hatId > 0) {
+                const hs = this.headRGBScratch;
+                hs[0] = world.dColR[i]; hs[1] = world.dColG[i]; hs[2] = world.dColB[i];
+                this.pushHat(hatId, world.dPosX[i], world.dPosY[i], world.dPosZ[i], rYaw, Math.cos(rYaw), Math.sin(rYaw), sxz, sy, world.simTime, hs);
+              }
+              if (hasHeadAcc && look) {
+                this.pushPartAccessories(world, look.acc, 'head', world.dPosX[i], world.dPosY[i], world.dPosZ[i], rYaw, rPitch, rRoll, sxz, sy);
+              }
             }
           }
         }
@@ -3516,14 +3621,21 @@ export class RenderBatches {
           const hasTorsoAcc = !!(look && look.acc.length > 0);
           if (needCustomShirt || hasTorsoAcc) {
             const qx = world.dQuat[qo], qy = world.dQuat[qo + 1], qz = world.dQuat[qo + 2], qw = world.dQuat[qo + 3];
-            const rYaw = Math.atan2(2 * (qw * qy + qx * qz), 1 - 2 * (qy * qy + qz * qz));
+            const sinP = clamp(2 * (qw * qx - qy * qz), -1, 1);
+            const rPitch = Math.asin(sinP);
+            const rYaw = Math.abs(sinP) > 0.9999
+              ? Math.atan2(-2 * (qx * qz - qw * qy), 1 - 2 * (qy * qy + qz * qz))
+              : Math.atan2(2 * (qw * qy + qx * qz), 1 - 2 * (qx * qx + qy * qy));
+            const rRoll = Math.abs(sinP) > 0.9999
+              ? 0
+              : Math.atan2(2 * (qx * qy + qw * qz), 1 - 2 * (qx * qx + qz * qz));
             const sxz = world.dHalfX[i];
             const sy = world.dHalfY[i];
             if (needCustomShirt) {
               this.pushCustomTShirt(world.pCustomTShirt, owner * SHIRT_MAX_PX, world.pShirtRes[owner], world.dPosX[i], world.dPosY[i], world.dPosZ[i], rYaw, Math.cos(rYaw), Math.sin(rYaw), sxz, sy);
             }
             if (hasTorsoAcc && look) {
-              this.pushPartAccessories(world, look.acc, 'torso', world.dPosX[i], world.dPosY[i], world.dPosZ[i], rYaw, 0, 0, sxz, sy);
+              this.pushPartAccessories(world, look.acc, 'torso', world.dPosX[i], world.dPosY[i], world.dPosZ[i], rYaw, rPitch, rRoll, sxz, sy);
             }
           }
         }
@@ -3600,19 +3712,22 @@ export class RenderBatches {
     let pureCw = false;
 
     if (camX !== undefined && camY !== undefined && camZ !== undefined) {
-      // Partition brickTransp sorting: keep static prefix [0..staticBrickTranspCount) intact so
-      // dynamic particles in the tail never force a full re-sort or full GPU buffer re-upload!
-      const staticBt = this.staticBrickTranspCount;
-      const dynBt = this.brickTranspCount - staticBt;
-      pureBrick = dynBt === 0;
-      skipBrickSort = staticHit && camSortUnchanged && this.lastTranspBrickSortedPure;
-      if (!skipBrickSort && staticBt > 1) {
-        this.sortBatchBackToFront(this.brickTransp, staticBt, camX, camY, camZ, 0);
+      // Global back-to-front sort of brickTransp so dynamic transparents (particles, acid, moving glass)
+      // blend in true depth order with static transparent bricks; lazily snapshot static prefix when mixed.
+      pureBrick = this.brickTranspCount === this.staticBrickTranspCount;
+      skipBrickSort = staticHit && camSortUnchanged && pureBrick && this.lastTranspBrickSortedPure;
+      if (!skipBrickSort && this.brickTranspCount > 1) {
+        if (!pureBrick && this.staticBrickTranspCount > 0 && !this.cachedTranspBrickValid) {
+          const fl = this.staticBrickTranspCount * INSTANCE_FLOATS;
+          this.cachedVisibleTranspBrick = this.ensureTranspCacheBuf(this.cachedVisibleTranspBrick, fl);
+          const dst = this.cachedVisibleTranspBrick;
+          const src = this.brickTransp;
+          for (let k = 0; k < fl; k++) dst[k] = src[k];
+          this.cachedTranspBrickValid = true;
+        }
+        this.sortBatchBackToFront(this.brickTransp, this.brickTranspCount, camX, camY, camZ);
       }
-      if (dynBt > 1) {
-        this.sortBatchBackToFront(this.brickTransp, dynBt, camX, camY, camZ, staticBt);
-      }
-      this.lastTranspBrickSortedPure = true;
+      this.lastTranspBrickSortedPure = pureBrick;
 
       pureWedge = this.wedgeTranspCount === this.staticWedgeTranspCount;
       skipWedgeSort = staticHit && camSortUnchanged && pureWedge && this.lastTranspWedgeSortedPure;

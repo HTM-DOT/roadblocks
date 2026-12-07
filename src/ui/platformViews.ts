@@ -87,12 +87,12 @@ function renderDailyCapsStripHtml(econ: UserDailyEconomyState): string {
   ];
   return `
     <div class="rbx-subpanel px-2.5 py-2 space-y-1.5">
-      <div class="text-rb-sm font-bold uppercase text-[#556375]">Daily Earning Caps</div>
+      <div class="text-rb-sm font-bold uppercase text-rb-text-3">Daily Earning Caps</div>
       <div class="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
         ${items.map((it) => `
           <div class="flex items-center justify-between gap-1.5">
-            <span class="text-[#556375] truncate">${esc(it.label)}</span>
-            <span class="font-mono font-bold tabular-nums shrink-0 ${it.capped ? 'text-[#b45309]' : 'text-[#16202c]'}">${esc(it.value)}</span>
+            <span class="text-rb-text-3 truncate">${esc(it.label)}</span>
+            <span class="font-mono font-bold tabular-nums shrink-0 ${it.capped ? 'text-rb-warning' : 'text-[#16202c]'}">${esc(it.value)}</span>
           </div>
         `).join('')}
       </div>
@@ -123,16 +123,16 @@ export function renderDailyQuestsCardHtml(quests: DailyQuestState, streak: numbe
     return `
       <div class="rbx-subpanel px-2 py-1.5 space-y-1">
         <div class="flex items-center justify-between gap-2 text-[11px]">
-          <span class="font-extrabold text-[#16202c] truncate" title="${esc(q.description)}">${esc(q.title)}</span>
-          <span class="font-mono text-rb-sm font-bold text-[#134a8a] shrink-0 tabular-nums">${cur}/${q.target}</span>
+          <span class="font-bold text-[#16202c] truncate" title="${esc(q.description)}">${esc(q.title)}</span>
+          <span class="font-mono text-rb-sm font-bold text-rb-blue-dark shrink-0 tabular-nums">${cur}/${q.target}</span>
         </div>
         <div class="flex items-center gap-2">
           <div class="h-1 flex-1 bg-[#dbe2eb] rounded-full overflow-hidden">
-            <div class="h-full ${done ? 'bg-[#16a34a]' : 'bg-[#196ec7]'}" style="width:${pct}%"></div>
+            <div class="h-full ${done ? 'bg-[#16a34a]' : 'bg-rb-blue'}" style="width:${pct}%"></div>
           </div>
           <span class="text-rb-sm font-bold text-[#854d0e] shrink-0 tabular-nums">+${q.rewardTix}T · +${q.rewardBux}R$</span>
           ${claimed
-            ? `<span class="px-1.5 py-0.5 rounded bg-[#dcfce7] text-[#15803d] text-rb-sm font-extrabold shrink-0 inline-flex items-center" aria-label="Done">${uiIcon('check', 'w-3.5 h-3.5')}</span>`
+            ? `<span class="px-1.5 py-0.5 rounded bg-[#dcfce7] text-[#15803d] text-rb-sm font-bold shrink-0 inline-flex items-center" aria-label="Done">${uiIcon('check', 'w-3.5 h-3.5')}</span>`
             : done
               ? `<button data-claim-quest="${q.id}" type="button" class="rbx-btn-play px-2 py-0.5 rounded text-rb-sm shrink-0">Claim</button>`
               : ``
@@ -147,7 +147,7 @@ export function renderDailyQuestsCardHtml(quests: DailyQuestState, streak: numbe
       <div class="rbx-panel-header px-3 py-1.5 flex items-center justify-between gap-1.5 text-xs">
         <span>Daily Quests</span>
         <div class="flex items-center gap-1.5">
-          <span class="px-1.5 py-0.5 rounded-full bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] text-rb-sm font-extrabold inline-flex items-center gap-1 whitespace-nowrap">
+          <span class="px-1.5 py-0.5 rounded-full bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] text-rb-sm font-bold inline-flex items-center gap-1 whitespace-nowrap">
             ${uiIcon('flame', 'w-3.5 h-3.5')} Day ${streak}
           </span>
           <button id="home-open-trade" type="button" title="Exchange Tix for Roadbux" class="rbx-btn-grey px-1.5 py-0.5 rounded text-rb-sm">
@@ -158,7 +158,7 @@ export function renderDailyQuestsCardHtml(quests: DailyQuestState, streak: numbe
       <div class="p-2.5 space-y-1.5">
         ${showTracker
           ? `${rows}${dailyEcon ? renderDailyCapsStripHtml(dailyEcon) : ''}`
-          : `<div class="text-[11px] text-[#556375] p-1.5 text-center">Sign in to track Daily Quests &amp; earn bonus Tix/R$.</div>`
+          : `<div class="text-[11px] text-rb-text-3 p-1.5 text-center">Sign in to track Daily Quests &amp; earn bonus Tix/R$.</div>`
         }
       </div>
     </section>
@@ -207,6 +207,7 @@ export function openTradeCurrencyModal(
   onToast: (msg: string) => void
 ): () => void {
   const prevFocus = document.activeElement as HTMLElement | null;
+  const prevFocusId = prevFocus?.id || null;
   let releaseFocusTrap: (() => void) | null = null;
   const cleanup = () => {
     if (releaseFocusTrap) {
@@ -215,6 +216,9 @@ export function openTradeCurrencyModal(
     }
     if (prevFocus && prevFocus.isConnected) {
       prevFocus.focus?.();
+    } else if (prevFocusId) {
+      const replacement = document.getElementById(prevFocusId);
+      replacement?.focus?.();
     }
   };
   const close = () => {
@@ -236,18 +240,18 @@ export function openTradeCurrencyModal(
       <div class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4" id="tc-backdrop">
         <div role="dialog" aria-modal="true" aria-label="Trade Currency" class="w-full max-w-md rbx-panel overflow-hidden text-[#16202c]">
           <div class="rbx-modal-header px-4 py-2.5 flex items-center justify-between">
-            <span class="font-extrabold text-sm">Trade Currency (Tix &rarr; Roadbux)</span>
+            <span class="font-bold text-sm">Trade Currency (Tix &rarr; Roadbux)</span>
             <button id="tc-close" type="button" class="text-xs font-bold text-blue-100 hover:text-white cursor-pointer">Close</button>
           </div>
           <div class="p-4 space-y-3 text-xs">
             <div class="grid grid-cols-2 gap-2.5">
               <div class="rbx-subpanel p-2.5 text-center">
-                <div class="text-rb-sm font-bold uppercase text-[#556375]">Your Tix</div>
-                <div class="text-lg font-black text-[#854d0e] tabular-nums">${tix.toLocaleString()}</div>
+                <div class="text-rb-sm font-bold uppercase text-rb-text-3">Your Tix</div>
+                <div class="text-lg font-bold text-[#854d0e] tabular-nums">${tix.toLocaleString()}</div>
               </div>
               <div class="rbx-subpanel p-2.5 text-center">
-                <div class="text-rb-sm font-bold uppercase text-[#556375]">Your Roadbux</div>
-                <div class="text-lg font-black text-[#15803d] tabular-nums">R$ ${bux.toLocaleString()}</div>
+                <div class="text-rb-sm font-bold uppercase text-rb-text-3">Your Roadbux</div>
+                <div class="text-lg font-bold text-[#15803d] tabular-nums">R$ ${bux.toLocaleString()}</div>
               </div>
             </div>
             <div class="bg-[#eff6ff] border border-[#93c5fd] rounded px-3 py-2 text-[11px] text-[#1e3a8a] font-bold text-center space-y-0.5">
@@ -262,7 +266,7 @@ export function openTradeCurrencyModal(
               </div>
               <div id="tc-preview" class="text-[11px] font-bold text-[#354354]"></div>
               <div id="tc-err" class="text-xs font-bold text-[#dc2626] hidden"></div>
-              <button type="submit" ${limitReached ? 'disabled' : ''} class="rbx-btn-play w-full py-2 rounded text-xs font-extrabold ${limitReached ? 'opacity-50 cursor-not-allowed' : ''}">Convert Tix to Roadbux</button>
+              <button type="submit" ${limitReached ? 'disabled' : ''} class="rbx-btn-play w-full py-2 rounded text-xs font-bold ${limitReached ? 'opacity-50 cursor-not-allowed' : ''}">Convert Tix to Roadbux</button>
             </form>
             ${renderDailyCapsStripHtml(dailyEcon)}
           </div>
@@ -338,7 +342,7 @@ export function renderSavedOutfitsPanelHtml(outfits: readonly SavedOutfitRecord[
   return `
     <div class="rbx-panel p-3.5 space-y-2.5 text-xs">
       <div class="flex items-center justify-between">
-        <span class="font-extrabold text-[#134a8a]">Saved Outfits (${outfits.length}/${MAX_SAVED_OUTFITS})</span>
+        <span class="font-bold text-rb-blue-dark">Saved Outfits (${outfits.length}/${MAX_SAVED_OUTFITS})</span>
       </div>
       <form id="av-save-outfit-form" class="flex gap-1.5">
         <input id="av-outfit-name" type="text" aria-label="Outfit name" maxlength="28" placeholder="Outfit name (e.g. Knight)"
@@ -346,7 +350,7 @@ export function renderSavedOutfitsPanelHtml(outfits: readonly SavedOutfitRecord[
         <button type="submit" class="rbx-btn-blue px-3 py-1 rounded text-xs" ${outfits.length >= MAX_SAVED_OUTFITS ? 'disabled' : ''}>Save</button>
       </form>
       ${outfits.length === 0
-        ? `<div class="text-[11px] text-[#556375]">No saved outfits yet. Customize your avatar and save a look for 1-click switching!</div>`
+        ? `<div class="text-[11px] text-rb-text-3">No saved outfits yet. Customize your avatar and save a look for 1-click switching!</div>`
         : `<div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
             ${outfits.map((o) => {
               const px = o.customTShirtId ? (customCatalog.find((c) => c.id === o.customTShirtId)?.pixels16 || null) : null;
@@ -415,7 +419,7 @@ export async function renderMessagesView(
     container.innerHTML = `
       <div class="rbx-panel p-8 text-center space-y-3">
         <h1 class="text-lg font-bold text-[#16202c]">Private Messages</h1>
-        <p class="text-xs text-[#556375]">Switch to Roadblocks Online and sign in to send and read Private Messages.</p>
+        <p class="text-xs text-rb-text-3">Switch to Roadblocks Online and sign in to send and read Private Messages.</p>
         <button id="msg-go-online" type="button" class="rbx-btn-blue px-5 py-2 rounded text-xs">Go Online</button>
       </div>
     `;
@@ -429,7 +433,7 @@ export async function renderMessagesView(
     container.innerHTML = `
       <div class="rbx-panel p-8 text-center space-y-3">
         <h1 class="text-lg font-bold text-[#16202c]">Private Messages</h1>
-        <p class="text-xs text-[#556375]">Sign in to access your Inbox and message other Roadblocks players.</p>
+        <p class="text-xs text-rb-text-3">Sign in to access your Inbox and message other Roadblocks players.</p>
         <button id="msg-signin-btn" type="button" class="rbx-btn-play px-5 py-2 rounded text-xs">Sign In</button>
       </div>
     `;
@@ -459,7 +463,7 @@ export async function renderMessagesView(
         <div class="rbx-panel p-4 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h1 class="text-xl font-bold text-[#16202c]">Messages</h1>
-            <p class="text-xs text-[#556375]">Private player-to-player Inbox on Roadblocks Online.</p>
+            <p class="text-xs text-rb-text-3">Private player-to-player Inbox on Roadblocks Online.</p>
           </div>
           <div class="flex flex-wrap items-center gap-1.5 text-xs">
             <div class="flex flex-wrap gap-1.5" role="tablist" aria-label="Message folders">
@@ -502,15 +506,15 @@ export async function renderMessagesView(
                </form>`
             : activeTab === 'inbox'
               ? (data.inbox.length === 0
-                  ? `<div class="text-xs text-[#556375] text-center py-6">Your inbox is empty.</div>`
+                  ? `<div class="text-xs text-rb-text-3 text-center py-6">Your inbox is empty.</div>`
                   : `<div class="space-y-2.5">
                       ${data.inbox.map((m) => `
-                        <div class="rbx-subpanel p-3 ${m.read ? '' : 'border-[#196ec7] bg-[#eff6ff]'} space-y-1.5" data-msg-row="${esc(m.id)}">
+                        <div class="rbx-subpanel p-3 ${m.read ? '' : 'border-rb-blue bg-[#eff6ff]'} space-y-1.5" data-msg-row="${esc(m.id)}">
                           <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
                             <div class="flex items-center gap-2">
-                              ${!m.read ? `<span class="px-1.5 py-0.5 rounded bg-[#196ec7] text-white text-rb-sm font-bold">NEW</span>` : ''}
-                              <span class="font-extrabold text-[#16202c]">${esc(m.subject)}</span>
-                              <span class="text-[#556375]">from <button data-open-user="${esc(m.fromUsername)}" type="button" class="font-bold text-[#196ec7] hover:underline cursor-pointer">${esc(m.fromUsername)}</button></span>
+                              ${!m.read ? `<span class="px-1.5 py-0.5 rounded bg-rb-blue text-white text-rb-sm font-bold">NEW</span>` : ''}
+                              <span class="font-bold text-[#16202c]">${esc(m.subject)}</span>
+                              <span class="text-rb-text-3">from <button data-open-user="${esc(m.fromUsername)}" type="button" class="font-bold text-rb-blue hover:underline cursor-pointer">${esc(m.fromUsername)}</button></span>
                             </div>
                             <span class="text-[11px] text-rb-text-3">${new Date(m.createdAt).toLocaleString()}</span>
                           </div>
@@ -524,14 +528,14 @@ export async function renderMessagesView(
                       `).join('')}
                     </div>`)
               : (data.sent.length === 0
-                  ? `<div class="text-xs text-[#556375] text-center py-6">No sent messages yet.</div>`
+                  ? `<div class="text-xs text-rb-text-3 text-center py-6">No sent messages yet.</div>`
                   : `<div class="space-y-2.5">
                       ${data.sent.map((m) => `
                         <div class="rbx-subpanel p-3 space-y-1">
                           <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
                             <div>
-                              <span class="font-extrabold text-[#16202c]">${esc(m.subject)}</span>
-                              <span class="text-[#556375]"> to <button data-open-user="${esc(m.toUsername)}" type="button" class="font-bold text-[#196ec7] hover:underline cursor-pointer">${esc(m.toUsername)}</button></span>
+                              <span class="font-bold text-[#16202c]">${esc(m.subject)}</span>
+                              <span class="text-rb-text-3"> to <button data-open-user="${esc(m.toUsername)}" type="button" class="font-bold text-rb-blue hover:underline cursor-pointer">${esc(m.toUsername)}</button></span>
                             </div>
                             <div class="flex items-center gap-2">
                               <span class="rb-badge ${m.read ? 'rb-badge-green' : 'rb-badge-slate'}">${m.read ? 'Read' : 'Unread'}</span>
@@ -724,8 +728,8 @@ export async function renderMessagesView(
       if (isStale?.() || mySeq !== innerSeq) return;
       container.innerHTML = `
         <div class="rbx-panel p-6 text-center space-y-3">
-          <div class="text-sm font-extrabold text-[#b91c1c]">Failed to load Messages</div>
-          <p class="text-xs text-[#556375]">${esc((err as Error)?.message || 'Unexpected error.')}</p>
+          <div class="text-sm font-bold text-[#b91c1c]">Failed to load Messages</div>
+          <p class="text-xs text-rb-text-3">${esc((err as Error)?.message || 'Unexpected error.')}</p>
           <button id="pm-retry" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs">Retry</button>
         </div>
       `;
@@ -761,7 +765,7 @@ export async function renderLeaderboardsView(
       <div class="rbx-panel-header px-4 py-2 text-sm">${esc(title)}</div>
       <div class="p-3 divide-y divide-[#e2e8f0] text-xs">
         ${rows.length === 0
-          ? `<div class="py-5 text-center text-[#556375]">No records yet. Play rounds to claim the #1 spot!</div>`
+          ? `<div class="py-5 text-center text-rb-text-3">No records yet. Play rounds to claim the #1 spot!</div>`
           : rows.map((r, i) => {
               const key = `lb-${lbSeq++}`;
               const cached = thumbModCache?.getCachedAvatarPortrait(r.avatar, 'bust', r.customTShirtPixels) || null;
@@ -769,11 +773,11 @@ export async function renderLeaderboardsView(
               return `
               <div class="py-2 flex items-center justify-between gap-2">
                 <div class="flex items-center gap-2.5 min-w-0 cursor-pointer" role="button" tabindex="0" data-open-user="${esc(r.username)}">
-                  <span class="w-6 text-center font-mono font-black tabular-nums ${i === 0 ? 'text-[#854d0e]' : i === 1 ? 'text-rb-text-3' : i === 2 ? 'text-[#b45309]' : 'text-rb-text-3'}">#${i + 1}</span>
+                  <span class="w-6 text-center font-mono font-bold tabular-nums ${i === 0 ? 'text-[#854d0e]' : i === 1 ? 'text-rb-text-3' : i === 2 ? 'text-rb-warning' : 'text-rb-text-3'}">#${i + 1}</span>
                   <img ${cached ? '' : `data-avatar-key="${key}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-8 h-8 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0" />
-                  <span class="font-extrabold text-[#196ec7] hover:underline truncate">${esc(r.username)}</span>
+                  <span class="font-bold text-rb-blue hover:underline truncate">${esc(r.username)}</span>
                 </div>
-                <span class="font-mono font-extrabold text-[#16202c] shrink-0 tabular-nums">${esc(r.label || `${r.value} ${unit}`)}</span>
+                <span class="font-mono font-bold text-[#16202c] shrink-0 tabular-nums">${esc(r.label || `${r.value} ${unit}`)}</span>
               </div>
             `;
             }).join('')
@@ -786,7 +790,7 @@ export async function renderLeaderboardsView(
     <div class="space-y-4">
       <div class="rbx-panel p-4">
         <h1 class="text-xl font-bold text-[#16202c]">Global Leaderboards</h1>
-        <p class="text-xs text-[#556375]">Live rankings computed directly from real player matches and Place visits.</p>
+        <p class="text-xs text-rb-text-3">Live rankings computed directly from real player matches and Place visits.</p>
       </div>
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
         ${renderPlayerList('Top Round Winners', 'Wins', data.topWins)}
@@ -796,17 +800,17 @@ export async function renderLeaderboardsView(
           <div class="rbx-panel-header px-4 py-2 text-sm">Most Visited Places</div>
           <div class="p-3 divide-y divide-[#e2e8f0] text-xs">
             ${data.topPlaces.length === 0
-              ? `<div class="py-5 text-center text-[#556375]">No Place visits recorded yet.</div>`
+              ? `<div class="py-5 text-center text-rb-text-3">No Place visits recorded yet.</div>`
               : data.topPlaces.map((p, i) => `
                   <div class="py-2 flex items-center justify-between gap-2 cursor-pointer hover:bg-[#f8fafc] px-1 rounded" role="button" tabindex="0" data-open-place="${esc(p.id)}">
                     <div class="flex items-center gap-2 min-w-0">
-                      <span class="w-6 text-center font-mono font-black text-rb-text-3 tabular-nums">#${i + 1}</span>
+                      <span class="w-6 text-center font-mono font-bold text-rb-text-3 tabular-nums">#${i + 1}</span>
                       <div class="min-w-0">
-                        <div class="font-extrabold text-[#143d70] truncate">${esc(p.title)}</div>
-                        <div class="text-[11px] text-[#556375]">by ${esc(p.creatorName)}</div>
+                        <div class="font-bold text-[#143d70] truncate">${esc(p.title)}</div>
+                        <div class="text-[11px] text-rb-text-3">by ${esc(p.creatorName)}</div>
                       </div>
                     </div>
-                    <span class="font-mono font-extrabold text-[#16202c] shrink-0 tabular-nums">${p.visits.toLocaleString()} visits</span>
+                    <span class="font-mono font-bold text-[#16202c] shrink-0 tabular-nums">${p.visits.toLocaleString()} visits</span>
                   </div>
                 `).join('')
             }

@@ -25,6 +25,7 @@ import {
   BF_SOLID,
   BF_KILL,
   BF_START_HIDDEN,
+  BF_CLICKABLE,
   TAG_OP_ACTIVE,
   TAG_OP_COLOR,
   TAG_OP_ALPHA,
@@ -97,6 +98,29 @@ function packVelInt16(vel: number): number {
   if (!Number.isFinite(vel)) return 0;
   return Math.max(-32767, Math.min(32767, Math.round(vel * 100)));
 }
+
+/**
+ * Piecewise int16 coordinate codec:
+ * - |v| <= 512 studs: 1/32 stud precision (enc in [-16384, +16384])
+ * - 512 < |v| <= 4607.75 studs: 1/4 stud precision (enc in ±[16385, 32767])
+ */
+function packCoordInt16(v: number): number {
+  if (!Number.isFinite(v)) return 0;
+  const av = Math.abs(v);
+  if (av <= 512) return Math.round(v * 32);
+  const mag = 16384 + Math.min(16383, Math.round((av - 512) * 4));
+  return v < 0 ? -mag : mag;
+}
+
+function unpackCoordInt16(raw: number): number {
+  const ar = Math.abs(raw);
+  if (ar <= 16384) return raw / 32;
+  const mag = 512 + (ar - 16384) / 4;
+  return raw < 0 ? -mag : mag;
+}
+
+const DIRTY_RETRY_SCRATCH = new Uint16Array(MAX_BRICKS);
+const SEEN_NPCS_SCRATCH = new Uint8Array(MAX_NPCS);
 const SNAP_RING_SIZE = 16;
 const MAX_SNAP_PROJ = 24;
 const MAX_SNAP_DEBRIS = 64;
@@ -217,9 +241,9 @@ function writeDebrisEntry(v: DataView, o: number, world: WorldState, i: number):
   v.setUint8(o++, i & 255);
   const ownerEnc = (world.dOwnerSlot[i] + 1) & 15;
   v.setUint8(o++, ((i >>> 8) & 3) | (ownerEnc << 2) | (world.dRagdollMask[i] ? 64 : 0));
-  v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.dPosX[i] * 32))), true); o += 2;
-  v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.dPosY[i] * 32))), true); o += 2;
-  v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.dPosZ[i] * 32))), true); o += 2;
+  v.setInt16(o, packCoordInt16(world.dPosX[i]), true); o += 2;
+  v.setInt16(o, packCoordInt16(world.dPosY[i]), true); o += 2;
+  v.setInt16(o, packCoordInt16(world.dPosZ[i]), true); o += 2;
   v.setUint8(o++, Math.min(255, Math.round(world.dHalfX[i] * 24)));
   v.setUint8(o++, Math.min(255, Math.round(world.dHalfY[i] * 24)));
   v.setUint8(o++, Math.min(255, Math.round(world.dHalfZ[i] * 24)));
@@ -359,13 +383,16 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
   const deltaCountOffset = o;
   o += 2;
   let dSent = 0;
-  // Priority 1: Freshly mutated bricks this tick (instant delivery ahead of any backlog!)
+  // Priority 1: Freshly mutated bricks this tick (3x loss-resilient transmission: state 1 -> 3 -> 2 -> 0)
   if (world.bDirtyCount > 0) {
     const cap = Math.min(world.bDirtyCount, MAX_BRICK_DELTAS);
     let taken = 0;
+    let keepCount = 0;
     for (; taken < cap && o + 17 <= TX_SNAP_BUF.byteLength; taken++) {
       const idx = world.bDirtyList[taken];
-      world.bDirtyFlag[idx] = 0;
+      const st = world.bDirtyFlag[idx];
+      const nextSt = st === 1 ? 3 : st === 3 ? 2 : 0;
+      world.bDirtyFlag[idx] = nextSt;
       v.setUint16(o, idx, true); o += 2;
       v.setUint8(o++, world.bActive[idx]);
       v.setUint32(o, world.bFlags[idx], true); o += 4;
@@ -373,17 +400,22 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
       v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColG[idx] * 255))));
       v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColB[idx] * 255))));
       v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bAlpha[idx] * 255))));
-      v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosX[idx] * 32))), true); o += 2;
-      v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosY[idx] * 32))), true); o += 2;
-      v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosZ[idx] * 32))), true); o += 2;
+      v.setInt16(o, packCoordInt16(world.bPosX[idx]), true); o += 2;
+      v.setInt16(o, packCoordInt16(world.bPosY[idx]), true); o += 2;
+      v.setInt16(o, packCoordInt16(world.bPosZ[idx]), true); o += 2;
+      if (nextSt !== 0) {
+        DIRTY_RETRY_SCRATCH[keepCount++] = idx;
+      }
       dSent++;
     }
-    if (taken < world.bDirtyCount) {
+    const rem = world.bDirtyCount - taken;
+    if (rem > 0) {
       world.bDirtyList.copyWithin(0, taken, world.bDirtyCount);
-      world.bDirtyCount -= taken;
-    } else {
-      world.bDirtyCount = 0;
     }
+    for (let k = 0; k < keepCount; k++) {
+      world.bDirtyList[rem + k] = DIRTY_RETRY_SCRATCH[k];
+    }
+    world.bDirtyCount = rem + keepCount;
   }
   // Priority 2: Late-joiner / reset catch-up only (avoids permanent 30 Hz idle re-broadcast of unchanged bricks)
   if (world.bSyncAllBricksTicks > 0 && world.bChangedCount > 0 && dSent < MAX_BRICK_DELTAS) {
@@ -401,9 +433,9 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
       v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColG[idx] * 255))));
       v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColB[idx] * 255))));
       v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bAlpha[idx] * 255))));
-      v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosX[idx] * 32))), true); o += 2;
-      v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosY[idx] * 32))), true); o += 2;
-      v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosZ[idx] * 32))), true); o += 2;
+      v.setInt16(o, packCoordInt16(world.bPosX[idx]), true); o += 2;
+      v.setInt16(o, packCoordInt16(world.bPosY[idx]), true); o += 2;
+      v.setInt16(o, packCoordInt16(world.bPosZ[idx]), true); o += 2;
       dSent++;
       bgSent++;
     }
@@ -427,9 +459,9 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
             v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColG[idx] * 255))));
             v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bColB[idx] * 255))));
             v.setUint8(o++, Math.max(0, Math.min(255, Math.round(world.bAlpha[idx] * 255))));
-            v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosX[idx] * 32))), true); o += 2;
-            v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosY[idx] * 32))), true); o += 2;
-            v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosZ[idx] * 32))), true); o += 2;
+            v.setInt16(o, packCoordInt16(world.bPosX[idx]), true); o += 2;
+            v.setInt16(o, packCoordInt16(world.bPosY[idx]), true); o += 2;
+            v.setInt16(o, packCoordInt16(world.bPosZ[idx]), true); o += 2;
             mask[word] |= bit;
             dSent++;
           }
@@ -459,9 +491,9 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
           if (!world.bActive[idx] || !(world.bFlags[idx] & BF_DYNAMIC)) continue;
           if (!world.bAwake[idx] && world.bSleepSync[idx] === 0 && world.bSyncAllDynTicks === 0) continue;
           v.setUint16(o, idx, true); o += 2;
-          v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosX[idx] * 32))), true); o += 2;
-          v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosY[idx] * 32))), true); o += 2;
-          v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosZ[idx] * 32))), true); o += 2;
+          v.setInt16(o, packCoordInt16(world.bPosX[idx]), true); o += 2;
+          v.setInt16(o, packCoordInt16(world.bPosY[idx]), true); o += 2;
+          v.setInt16(o, packCoordInt16(world.bPosZ[idx]), true); o += 2;
           const qo = idx * 4;
           o = packSmallestThreeQuat(v, o, world.bQuat[qo], world.bQuat[qo + 1], world.bQuat[qo + 2], world.bQuat[qo + 3]);
           dynSent++;
@@ -478,9 +510,9 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
           if (!world.bActive[idx] || !(world.bFlags[idx] & BF_DYNAMIC)) continue;
           if (!world.bAwake[idx] && world.bSleepSync[idx] === 0 && world.bSyncAllDynTicks === 0) continue;
           v.setUint16(o, idx, true); o += 2;
-          v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosX[idx] * 32))), true); o += 2;
-          v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosY[idx] * 32))), true); o += 2;
-          v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.bPosZ[idx] * 32))), true); o += 2;
+          v.setInt16(o, packCoordInt16(world.bPosX[idx]), true); o += 2;
+          v.setInt16(o, packCoordInt16(world.bPosY[idx]), true); o += 2;
+          v.setInt16(o, packCoordInt16(world.bPosZ[idx]), true); o += 2;
           const qo = idx * 4;
           o = packSmallestThreeQuat(v, o, world.bQuat[qo], world.bQuat[qo + 1], world.bQuat[qo + 2], world.bQuat[qo + 3]);
           dynSent++;
@@ -522,9 +554,9 @@ export function encodeSnapshotPacket(world: WorldState, ackSeq: number): Uint8Ar
         v.setUint8(o++, n);
         v.setUint8(o++, (world.nHp[n] > 0 ? 1 : 0) | (world.nGrounded[n] ? 2 : 0) | ((world.nMode[n] & 3) << 2));
         v.setUint8(o++, world.nMaxHp[n] > 0 ? Math.max(0, Math.min(255, Math.round((world.nHp[n] / world.nMaxHp[n]) * 255))) : 0);
-        v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.nPosX[n] * 32))), true); o += 2;
-        v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.nPosY[n] * 32))), true); o += 2;
-        v.setInt16(o, Math.max(-32767, Math.min(32767, Math.round(world.nPosZ[n] * 32))), true); o += 2;
+        v.setInt16(o, packCoordInt16(world.nPosX[n]), true); o += 2;
+        v.setInt16(o, packCoordInt16(world.nPosY[n]), true); o += 2;
+        v.setInt16(o, packCoordInt16(world.nPosZ[n]), true); o += 2;
         v.setInt16(o, packYawInt16(world.nYaw[n]), true); o += 2;
         v.setInt8(o++, Math.max(-127, Math.min(127, Math.round(world.nVelX[n] * 4))));
         v.setInt8(o++, Math.max(-127, Math.min(127, Math.round(world.nVelZ[n] * 4))));
@@ -1075,7 +1107,7 @@ export function applyTagOpsPacket(view: DataView, u8: Uint8Array, world: WorldSt
     for (let i = 0; i < list.length; i++) {
       const idx = list[i];
       if (op === TAG_OP_ACTIVE) {
-        world.bActive[idx] = a ? 1 : 0;
+        world.setBrickActive(idx, a ? 1 : 0, true);
       } else if (op === TAG_OP_COLOR) {
         world.bColR[idx] = a; world.bColG[idx] = b; world.bColB[idx] = c;
       } else if (op === TAG_OP_ALPHA) {
@@ -2005,6 +2037,7 @@ export function applySnapshotPacket(
   onDynBody?: (idx: number, x: number, y: number, z: number, qx: number, qy: number, qz: number, qw: number) => void,
   onDebris?: (id: number, x: number, y: number, z: number, qx: number, qy: number, qz: number, qw: number) => void
 ): number {
+  if (view.byteLength < 65) return 0;
   let o = 1;
   const mode = view.getUint8(o++);
   const phaseCode = view.getUint8(o++);
@@ -2071,7 +2104,7 @@ export function applySnapshotPacket(
 
   const pCount = view.getUint8(o++);
   world.pConnected.fill(0);
-  for (let k = 0; k < pCount; k++) {
+  for (let k = 0; k < pCount && o + 33 <= view.byteLength; k++) {
     const slot = view.getUint8(o++);
     const flags = view.getUint8(o++);
     const preset = view.getUint8(o++);
@@ -2225,6 +2258,7 @@ export function applySnapshotPacket(
   }
 
   // Projectiles
+  if (o + 1 > view.byteLength) return ackSeq;
   const prCount = view.getUint8(o++);
   world.prActive.fill(0);
   for (let k = 0; k < prCount && o + 21 <= view.byteLength; k++) {
@@ -2251,6 +2285,7 @@ export function applySnapshotPacket(
   }
 
   // Debris (24 bytes each; preserve unseen slots for up to 4 snapshots when partial/capped to avoid 30 Hz flicker)
+  if (o + 1 > view.byteLength) return ackSeq;
   const dCount = view.getUint8(o++);
   const isPartialDebris = dCount >= MAX_SNAP_DEBRIS;
   if (!isPartialDebris) {
@@ -2267,9 +2302,9 @@ export function applySnapshotPacket(
     const id = lo | ((hi & 3) << 8);
     const ownerSlot = ((hi >>> 2) & 15) - 1;
     const isRagdoll = (hi & 64) ? 1 : 0;
-    const x = view.getInt16(o, true) / 32; o += 2;
-    const y = view.getInt16(o, true) / 32; o += 2;
-    const z = view.getInt16(o, true) / 32; o += 2;
+    const x = unpackCoordInt16(view.getInt16(o, true)); o += 2;
+    const y = unpackCoordInt16(view.getInt16(o, true)); o += 2;
+    const z = unpackCoordInt16(view.getInt16(o, true)); o += 2;
     const hx = view.getUint8(o++) / 24;
     const hy = view.getUint8(o++) / 24;
     const hz = view.getUint8(o++) / 24;
@@ -2327,9 +2362,9 @@ export function applySnapshotPacket(
       const cg = view.getUint8(o++) / 255;
       const cb = view.getUint8(o++) / 255;
       const ca = view.getUint8(o++) / 255;
-      const bx = view.getInt16(o, true) / 32; o += 2;
-      const by = view.getInt16(o, true) / 32; o += 2;
-      const bz = view.getInt16(o, true) / 32; o += 2;
+      const bx = unpackCoordInt16(view.getInt16(o, true)); o += 2;
+      const by = unpackCoordInt16(view.getInt16(o, true)); o += 2;
+      const bz = unpackCoordInt16(view.getInt16(o, true)); o += 2;
       if (idx < world.brickCount) {
         const prevActive = world.bActive[idx];
         const prevFlags = world.bFlags[idx];
@@ -2346,9 +2381,15 @@ export function applySnapshotPacket(
           Math.abs(world.bPosZ[idx] - bz) > 0.04;
         if (activeChanged || flagsChanged || colorChanged || moved) {
           const dynChanged = (prevFlags & BF_DYNAMIC) !== (flagsFull & BF_DYNAMIC);
-          if (activeChanged) world.bActive[idx] = active;
+          if (activeChanged) world.setBrickActive(idx, active, true);
           if (flagsChanged) {
+            const clickBefore = (prevFlags & BF_CLICKABLE) !== 0;
+            const clickAfter = (flagsFull & BF_CLICKABLE) !== 0;
             world.bFlags[idx] = flagsFull;
+            if (world.bActive[idx] && clickBefore !== clickAfter) {
+              if (clickAfter) world.clickableBrickCount++;
+              else if (world.clickableBrickCount > 0) world.clickableBrickCount--;
+            }
             world.syncBrickBehaviorLists(idx);
           }
           if (colorChanged) {
@@ -2380,15 +2421,18 @@ export function applySnapshotPacket(
     const dynCount = view.getUint16(o, true); o += 2;
     for (let k = 0; k < dynCount && o + 14 <= view.byteLength; k++) {
       const idx = view.getUint16(o, true); o += 2;
-      const dx = view.getInt16(o, true) / 32; o += 2;
-      const dy = view.getInt16(o, true) / 32; o += 2;
-      const dz = view.getInt16(o, true) / 32; o += 2;
+      const dx = unpackCoordInt16(view.getInt16(o, true)); o += 2;
+      const dy = unpackCoordInt16(view.getInt16(o, true)); o += 2;
+      const dz = unpackCoordInt16(view.getInt16(o, true)); o += 2;
       if (idx < world.brickCount) {
         world.bPosX[idx] = dx;
         world.bPosY[idx] = dy;
         world.bPosZ[idx] = dz;
-        if ((world.bFlags[idx] & BF_DYNAMIC) === 0) world.markRenderStaticDirty();
-        world.bFlags[idx] |= BF_DYNAMIC;
+        if ((world.bFlags[idx] & BF_DYNAMIC) === 0) {
+          world.bFlags[idx] |= BF_DYNAMIC;
+          world.syncBrickBehaviorLists(idx);
+          world.markRenderStaticDirty();
+        }
         world.updateBrickInGrid(idx);
         const qo = idx * 4;
         o = unpackSmallestThreeQuat(view, o, world.bQuat, qo);
@@ -2428,13 +2472,14 @@ export function applySnapshotPacket(
     // Optional humanoid NPC sync
     if (o + 1 <= view.byteLength) {
       const nCount = view.getUint8(o++);
+      SEEN_NPCS_SCRATCH.fill(0);
       for (let k = 0; k < nCount && o + 16 <= view.byteLength; k++) {
         const n = view.getUint8(o++);
         const fl = view.getUint8(o++);
         const hpFrac = view.getUint8(o++) / 255;
-        const x = view.getInt16(o, true) / 32; o += 2;
-        const y = view.getInt16(o, true) / 32; o += 2;
-        const z = view.getInt16(o, true) / 32; o += 2;
+        const x = unpackCoordInt16(view.getInt16(o, true)); o += 2;
+        const y = unpackCoordInt16(view.getInt16(o, true)); o += 2;
+        const z = unpackCoordInt16(view.getInt16(o, true)); o += 2;
         const yaw = view.getInt16(o, true) / 1000; o += 2;
         const vx = view.getInt8(o++) / 4;
         const vz = view.getInt8(o++) / 4;
@@ -2445,6 +2490,7 @@ export function applySnapshotPacket(
         if (n >= world.npcCount) world.npcCount = n + 1;
         if (world.nMaxHp[n] <= 0) world.nMaxHp[n] = 100;
         const fresh = !world.nActive[n] || world.nHp[n] <= 0;
+        SEEN_NPCS_SCRATCH[n] = 1;
         world.nActive[n] = 1;
         world.nColor[n] = color;
         world.nMode[n] = (fl >> 2) & 3;
@@ -2458,6 +2504,12 @@ export function applySnapshotPacket(
         world.nVelX[n] = vx; world.nVelZ[n] = vz;
         world.nSwing[n] = swing;
         world.nHitFlash[n] = flash;
+      }
+      for (let n = 0; n < world.npcCount; n++) {
+        if (!SEEN_NPCS_SCRATCH[n]) {
+          world.nActive[n] = 0;
+          world.nHp[n] = 0;
+        }
       }
 
       // Optional teams trailer (teamScores + extended player team IDs)
@@ -2568,7 +2620,8 @@ export function reconcileLocalPlayerWithReplay(
   headSeq: number,
   srvState: Float32Array,
   buf: ReplayBuffer,
-  renderErrOut: [number, number, number]
+  renderErrOut: [number, number, number],
+  preserveLiveTool = false
 ): boolean {
   const s = localSlot;
   if (s < 0 || s >= MAX_PLAYERS) return false;
@@ -2639,6 +2692,7 @@ export function reconcileLocalPlayerWithReplay(
   const livePitch = world.inPitch[s];
   const liveBtns = world.inButtons[s];
   const livePrevBtns = world.inPrevButtons[s];
+  const liveToolSlot = world.pToolSlot[s];
 
   // Restore authoritative server state at ackSeq
   world.pPosX[s] = srvPx;
@@ -2686,6 +2740,7 @@ export function reconcileLocalPlayerWithReplay(
   world.inPitch[s] = livePitch;
   world.inButtons[s] = liveBtns;
   world.inPrevButtons[s] = livePrevBtns;
+  if (preserveLiveTool) world.pToolSlot[s] = liveToolSlot;
 
   const vdx = oldX - world.pPosX[s];
   const vdy = oldY - world.pPosY[s];
@@ -3514,9 +3569,12 @@ export class NetworkManager {
     const idx = this.peers.findIndex((p) => p.id === peerId);
     if (idx < 0) return;
     const [p] = this.peers.splice(idx, 1);
+    try { p.dc?.close(); } catch { /* ignore */ }
+    try { p.pc?.close(); } catch { /* ignore */ }
     if (p.slot > 0 && p.slot < MAX_PLAYERS) {
       this.world.pConnected[p.slot] = 0;
       this.world.pAlive[p.slot] = 0;
+      this.world.pSeatedBrick[p.slot] = -1;
       this.cb.onChat(p.slot, `${this.world.pNames[p.slot]} left the server.`);
     }
     this.cb.onPeerCountChange(this.peers.length);
@@ -3671,6 +3729,7 @@ export class NetworkManager {
     const kind = u8[0];
     const view = this.getRxView(u8);
     if (kind === PKT_WELCOME) {
+      if (u8.length < 6) return;
       let o = 1;
       const nextSlot = view.getUint8(o++);
       const mode = view.getUint8(o++);
@@ -3685,6 +3744,7 @@ export class NetworkManager {
       this.localSlot = nextSlot;
       for (let i = 0; i < MAX_PLAYERS && o < u8.length; i++) {
         const len = view.getUint8(o++);
+        if (o + len > u8.length) break;
         this.world.pNames[i] = TEXT_DEC.decode(u8.subarray(o, o + len));
         o += len;
       }
@@ -3712,7 +3772,8 @@ export class NetworkManager {
       this.cb.onRoundSync(mode, disaster, '', mapId, roundId);
       this.cb.onWelcome?.();
     } else if (kind === PKT_SNAPSHOT) {
-      const snapTick = view.byteLength >= 8 ? view.getUint32(4, true) : 0;
+      if (view.byteLength < 65) return;
+      const snapTick = view.getUint32(4, true);
       if (this.lastSnapSimTime >= 0 && snapTick < this.lastSnapSimTime && this.lastSnapSimTime - snapTick < 300) {
         return; // Drop out-of-order snapshot by monotonic tick
       }
@@ -3764,7 +3825,8 @@ export class NetworkManager {
           this.inputSeq,
           this.srvLocalStateScratch,
           this.replayBuf,
-          this.renderErrScratch
+          this.renderErrScratch,
+          true
         );
         if (hardSnapped) {
           this.predSeq.fill(0);
@@ -3778,11 +3840,14 @@ export class NetworkManager {
       this.interp.pushSnapshot(now, this.world);
       this.interp.sampleRemotePlayers(now, this.localSlot, this.world);
     } else if (kind === PKT_CHAT) {
+      if (u8.length < 3) return;
       const slot = view.getUint8(1);
       const len = view.getUint8(2);
+      if (3 + len > u8.length) return;
       const txt = TEXT_DEC.decode(u8.subarray(3, 3 + len));
       this.cb.onChat(slot, txt);
     } else if (kind === PKT_AVATAR) {
+      if (u8.length < 2) return;
       const slot = view.getUint8(1);
       if (slot >= 0 && slot < MAX_PLAYERS && u8.length >= 2 + AVATAR_BYTES) {
         this.world.setPlayerAvatar(slot, unpackAvatarBytes(u8, 2));
@@ -3795,11 +3860,13 @@ export class NetworkManager {
         }
       }
     } else if (kind === PKT_CUSTOM_TSHIRT) {
+      if (u8.length < 2) return;
       const slot = view.getUint8(1);
       if (slot >= 0 && slot < MAX_PLAYERS && shirtRes(u8.length - 2)) {
         this.world.setPlayerCustomTShirt(slot, u8.subarray(2));
       }
     } else if (kind === PKT_ROUND) {
+      if (u8.length < 8) return;
       const mode = view.getUint8(1);
       const disaster = view.getUint8(2);
       const mapId = view.getUint8(3);
@@ -3807,24 +3874,31 @@ export class NetworkManager {
       const d2 = view.getUint8(5);
       const ev = view.getUint8(6);
       const len = view.getUint8(7);
+      if (8 + len > u8.length) return;
       const txt = TEXT_DEC.decode(u8.subarray(8, 8 + len));
       this.cb.onRoundSync(mode, disaster, txt, mapId, roundId, d2, ev);
     } else if (kind === PKT_SCRIPT_HUD) {
+      if (u8.length < 3) return;
       let o = 1;
       const hudKind = view.getUint8(o++);
       const lenA = view.getUint8(o++);
+      if (o + lenA > u8.length) return;
       const textA = TEXT_DEC.decode(u8.subarray(o, o + lenA)); o += lenA;
       const lenB = o < u8.length ? view.getUint8(o++) : 0;
+      if (o + lenB > u8.length) return;
       const textB = lenB > 0 ? TEXT_DEC.decode(u8.subarray(o, o + lenB)) : '';
       if (hudKind === 5 && textA) this.cb.onPortalPlace?.(textA);
       this.cb.onScriptHud?.(hudKind, textA, textB);
     } else if (kind === PKT_REMOTE_EVENT) {
+      if (u8.length < 2) return;
       let o = 1;
       const targetSlot = view.getUint8(o++);
       if (targetSlot !== 0xff && targetSlot !== this.localSlot) return;
       const nLen = o < u8.length ? view.getUint8(o++) : 0;
+      if (o + nLen > u8.length) return;
       const evName = nLen > 0 ? TEXT_DEC.decode(u8.subarray(o, o + nLen)) : ''; o += nLen;
       const pLen = o < u8.length ? view.getUint8(o++) : 0;
+      if (o + pLen > u8.length) return;
       const payload = pLen > 0 ? TEXT_DEC.decode(u8.subarray(o, o + pLen)) : '';
       if (evName) this.cb.onRemoteEvent?.(targetSlot, evName, payload);
     } else if (kind === PKT_SCRIPT_FX && u8.length >= 19) {
@@ -3835,6 +3909,7 @@ export class NetworkManager {
       const c = view.getFloat32(o, true); o += 4;
       const d = view.getFloat32(o, true); o += 4;
       const tLen = o < u8.length ? view.getUint8(o++) : 0;
+      if (o + tLen > u8.length) return;
       const text = tLen > 0 ? TEXT_DEC.decode(u8.subarray(o, o + tLen)) : '';
       this.cb.onScriptFx?.(fxKind, a, b, c, d, text);
     } else if (kind === PKT_CHAR_LOOK) {
@@ -3874,6 +3949,24 @@ export class NetworkManager {
 
   public sendRawToSlot(slot: number, pkt: Uint8Array<ArrayBuffer>): void {
     if (this.role !== 'host') return;
+    if (this.transport === 'ws' && this.wsRoom && this.wsRoom.readyState === WebSocket.OPEN) {
+      if (2 + pkt.byteLength <= TX_WS_UNICAST_U8.byteLength) {
+        TX_WS_UNICAST_U8[0] = 0xfd;
+        TX_WS_UNICAST_U8[1] = slot & 0xff;
+        TX_WS_UNICAST_U8.set(pkt, 2);
+        const out = TX_WS_UNICAST_U8.subarray(0, 2 + pkt.byteLength);
+        this.txBytesWindow += out.byteLength;
+        this.wsRoom.send(out);
+      } else {
+        const out = new Uint8Array(2 + pkt.byteLength);
+        out[0] = 0xfd;
+        out[1] = slot & 0xff;
+        out.set(pkt, 2);
+        this.txBytesWindow += out.byteLength;
+        this.wsRoom.send(out);
+      }
+      return;
+    }
     const peer = this.peers.find((p) => p.slot === slot);
     if (!peer) return;
     if (this.bc) {

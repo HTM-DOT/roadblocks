@@ -60,6 +60,7 @@ import {
   BF_BURNING,
   BF_KILL,
   BF_START_HIDDEN,
+  BF_CLICKABLE,
   MAX_PROJECTILES,
   MAX_DEBRIS,
 } from './physics';
@@ -1001,7 +1002,8 @@ test('Workstream C P1 #7 regression: applySnapshotPacket on identical bricks pro
   applySnapshotPacket(new DataView(firstSnap.buffer, firstSnap.byteOffset, firstSnap.byteLength), client, 0);
   assert.equal(client.renderStaticVersion - verBefore, 0, 'Identical brick deltas must produce 0 renderStaticVersion bumps');
 
-  // With bDirtyCount drained and bSyncAllBricksTicks === 0, idle snapshots must NOT re-send unchanged bricks
+  // With bDirtyCount drained (after 3x loss-resilient transmit window) and bSyncAllBricksTicks === 0, idle snapshots must NOT re-send unchanged bricks
+  while (host.bDirtyCount > 0) encodeSnapshotPacket(host, 1);
   host.bSyncAllBricksTicks = 0;
   const idleSnap = new Uint8Array(encodeSnapshotPacket(host, 2));
   assert.ok(idleSnap.byteLength < firstSnap.byteLength - 300, `Idle snapshot should drop unchanged Priority 2 brick deltas (first=${firstSnap.byteLength}B, idle=${idleSnap.byteLength}B)`);
@@ -1740,4 +1742,110 @@ test('Bloco 1 #4/#11/#21/#14/#15: BloxGameEngine Shift+R vs Shift-Lock, Spectate
     if (origCancelRaf === undefined) delete (globalThis as unknown as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
     else (globalThis as unknown as { cancelAnimationFrame: unknown }).cancelAnimationFrame = origCancelRaf;
   }
+});
+
+test('Audit Block 1 (Netcode): P0 bounds checks, >1024 stud coords, bDirtyList 3x retransmit, NPC clear, clickable/grid sync, WS sendRawToSlot, removePeer close, dynList & replay pToolSlot', () => {
+  const client = new WorldState();
+  client.resetPools();
+
+  // P0: applySnapshotPacket truncated buffers must not throw RangeError
+  for (const len of [0, 1, 10, 63, 64, 80]) {
+    const buf = new Uint8Array(len);
+    if (len > 0) buf[0] = 2; // PKT_SNAPSHOT
+    if (len >= 64) buf[63] = 4; // claim 4 players with insufficient bytes
+    assert.doesNotThrow(() => applySnapshotPacket(new DataView(buf.buffer), client, 0));
+  }
+
+  // P0: handleClientPacket truncated packets must not throw
+  const nm = new NetworkManager(client, {
+    onChat: () => {},
+    onRoundSync: () => {},
+    onStatusChange: () => {},
+    onPeerCountChange: () => {},
+  });
+  const handleClient = (nm as unknown as { handleClientPacket: (u8: Uint8Array) => void }).handleClientPacket.bind(nm);
+  for (const kind of [1, 2, 3, 4, 5, 8, 9, 10, 12, 13, 14, 15]) {
+    for (const len of [1, 2, 3, 5, 7]) {
+      const p = new Uint8Array(len);
+      p[0] = kind;
+      if (len >= 3) { p[1] = 0; p[2] = 250; }
+      assert.doesNotThrow(() => handleClient(p), `kind=${kind} len=${len} must not throw`);
+    }
+  }
+
+  // P1: > ±1024 stud range for bricks, dynamic bricks, debris, and NPCs + bDirtyList 3x retransmit + NPC omission clear
+  const host = new WorldState();
+  host.resetPools();
+  client.resetPools();
+  const b0 = host.addBrick(2400, 120, -3100, 4, 4, 4, 0.5, 0.5, 0.5, 0, BF_SOLID | BF_CLICKABLE);
+  const b1 = host.addBrick(1800, 50, -2200, 4, 4, 4, 0.5, 0.5, 0.5, 0, BF_SOLID | BF_DYNAMIC);
+  client.addBrick(0, 0, 0, 4, 4, 4, 0.5, 0.5, 0.5, 0, BF_SOLID | BF_CLICKABLE);
+  client.addBrick(0, 0, 0, 4, 4, 4, 0.5, 0.5, 0.5, 0, BF_SOLID);
+  client.rebuildSpatialGrid();
+  host.bAwake[b1] = 1;
+  host.markBrickChanged(b0);
+  host.spawnDebris(2100, 40, -1900, 0, 0, 0, 1, 1, 1, 1, 0, 0);
+  host.spawnNpc(2600, 10, -2500, 1, 2);
+
+  // Drop snapshot 1 (simulate packet loss); snapshot 2 must still carry dirty brick b0!
+  const snap1 = new Uint8Array(encodeSnapshotPacket(host, 1));
+  assert.ok(snap1.byteLength > 64);
+  const snap2 = new Uint8Array(encodeSnapshotPacket(host, 2));
+  applySnapshotPacket(new DataView(snap2.buffer, snap2.byteOffset, snap2.byteLength), client, 0);
+
+  assert.ok(Math.abs(client.bPosX[b0] - 2400) <= 0.5, `Brick X >1024 must replicate (got ${client.bPosX[b0]})`);
+  assert.ok(Math.abs(client.bPosZ[b0] - -3100) <= 0.5, `Brick Z <-1024 must replicate (got ${client.bPosZ[b0]})`);
+  assert.ok(Math.abs(client.bPosX[b1] - 1800) <= 0.5, `Dyn brick X >1024 must replicate (got ${client.bPosX[b1]})`);
+  assert.ok(client.dynamicBrickCount >= 1, 'Client dynamicBrickList must track replicated dynamic bricks');
+  assert.ok(Math.abs(client.dPosX[0] - 2100) <= 0.5, `Debris X >1024 must replicate (got ${client.dPosX[0]})`);
+  assert.ok(Math.abs(client.nPosX[0] - 2600) <= 0.5, `NPC X >1024 must replicate (got ${client.nPosX[0]})`);
+  assert.equal(client.nActive[0], 1);
+
+  // Deactivate brick b0 -> client clickableBrickCount decrements
+  const clicksBefore = client.clickableBrickCount;
+  host.setBrickActive(b0, 0);
+  // Also despawn NPC 0 -> omitted NPC must be deactivated on client
+  host.nActive[0] = 0;
+  const snap3 = new Uint8Array(encodeSnapshotPacket(host, 3));
+  applySnapshotPacket(new DataView(snap3.buffer, snap3.byteOffset, snap3.byteLength), client, 0);
+  assert.equal(client.bActive[b0], 0);
+  assert.equal(client.clickableBrickCount, clicksBefore - 1, 'clickableBrickCount must update on snapshot deactivation');
+  assert.equal(client.nActive[0], 0, 'Omitted NPC must be cleared on client');
+
+  // P1: sendRawToSlot on WS transport
+  const sentWs: Uint8Array[] = [];
+  const fakeWs = { readyState: 1, send: (d: Uint8Array) => sentWs.push(new Uint8Array(d)) };
+  const origWs = (globalThis as { WebSocket?: unknown }).WebSocket;
+  (globalThis as { WebSocket?: unknown }).WebSocket = { OPEN: 1 };
+  try {
+    (nm as unknown as { role: string; transport: string; wsRoom: unknown }).role = 'host';
+    (nm as unknown as { transport: string }).transport = 'ws';
+    (nm as unknown as { wsRoom: unknown }).wsRoom = fakeWs;
+    const payload = new Uint8Array([9, 1, 2, 3]);
+    nm.sendRawToSlot(3, payload);
+    assert.equal(sentWs.length, 1);
+    assert.equal(sentWs[0][0], 0xfd);
+    assert.equal(sentWs[0][1], 3);
+    assert.equal(sentWs[0][2], 9);
+  } finally {
+    (globalThis as { WebSocket?: unknown }).WebSocket = origWs;
+  }
+
+  // P2: removePeer closes dc/pc and clears pSeatedBrick
+  let dcClosed = false;
+  let pcClosed = false;
+  client.pConnected[2] = 1;
+  client.pSeatedBrick[2] = 0;
+  (nm as unknown as { peers: Array<Record<string, unknown>> }).peers = [{
+    id: 'peer-2',
+    slot: 2,
+    dc: { close: () => { dcClosed = true; } },
+    pc: { close: () => { pcClosed = true; } },
+    lastSeq: 0,
+    lastSeenMs: 0,
+  }];
+  nm.removePeer('peer-2');
+  assert.equal(dcClosed, true);
+  assert.equal(pcClosed, true);
+  assert.equal(client.pSeatedBrick[2], -1);
 });

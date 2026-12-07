@@ -319,7 +319,7 @@ export class CustomToolEditor {
         <!-- Left Sidebar: Presets & Tool List -->
         <div class="lg:col-span-4 rbx-subpanel p-3 space-y-2.5 flex flex-col">
           <div class="flex items-center justify-between gap-1.5">
-            <div class="font-extrabold text-sm text-[#134a8a]">Custom Tools (${this.tools.length}/16)</div>
+            <div class="font-bold text-sm text-rb-blue-dark">Custom Tools (${this.tools.length}/16)</div>
             <div class="flex items-center gap-1">
               <button id="ct-undo" type="button" class="rbx-btn-grey px-2 py-1 rounded text-[11px] font-bold" ${this.undoStack.length > 0 ? '' : 'disabled'} title="Undo (Ctrl+Z)">Undo</button>
               <button id="ct-add-blank" type="button" class="rbx-btn-blue px-2.5 py-1 rounded text-[11px] font-bold">+ New Tool</button>
@@ -334,20 +334,20 @@ export class CustomToolEditor {
           </div>
           <div class="space-y-1 flex-1 overflow-y-auto max-h-[380px]">
             ${this.tools.length === 0
-              ? `<div class="p-4 text-center text-[#556375] border border-dashed border-[#c3cbd6] rounded">No custom tools yet. Click <strong>+ New Tool</strong> or pick a preset above, then equip it in Test Play!</div>`
+              ? `<div class="p-4 text-center text-rb-text-3 border border-dashed border-[#c3cbd6] rounded">No custom tools yet. Click <strong>+ New Tool</strong> or pick a preset above, then equip it in Test Play!</div>`
               : this.tools.map((t, idx) => {
                   const hex = BRICK_PALETTE[t.colorIdx]?.hex || '#ccc';
                   const isSel = idx === this.activeIdx;
                   return `
-                    <div data-ct-sel="${idx}" role="button" tabindex="0" aria-pressed="${isSel}" class="flex items-center justify-between gap-2 px-2 py-1.5 rounded border cursor-pointer ${isSel ? 'bg-[#dbeafe] border-[#196ec7]' : 'bg-white border-[#c3cbd6] hover:bg-[#f4f7fb]'}">
-                      <div class="flex items-center gap-2 min-w-0">
+                    <div class="flex items-center justify-between gap-2 px-2 py-1.5 rounded border ${isSel ? 'bg-[#dbeafe] border-rb-blue' : 'bg-white border-[#c3cbd6] hover:bg-[#f4f7fb]'}">
+                      <button data-ct-sel="${idx}" type="button" aria-pressed="${isSel}" class="flex items-center gap-2 min-w-0 flex-1 text-left cursor-pointer">
                         <span class="w-4 h-4 rounded-xs border border-black/30 shrink-0" style="background:${hex}"></span>
                         <div class="min-w-0">
                           <div class="font-bold text-[#16202c] truncate">${esc(t.name)}</div>
-                          <div data-ct-sub="${idx}" class="text-[10px] text-[#556375]">${esc(this.formatToolSubtitle(t))}</div>
+                          <div data-ct-sub="${idx}" class="text-[10px] text-rb-text-3">${esc(this.formatToolSubtitle(t))}</div>
                         </div>
-                      </div>
-                      <button data-ct-del="${idx}" type="button" class="text-[#b91c1c] font-bold px-1.5 hover:bg-[#fee2e2] rounded" title="Delete Tool" aria-label="Delete tool">×</button>
+                      </button>
+                      <button data-ct-del="${idx}" type="button" class="text-[#b91c1c] font-bold px-1.5 hover:bg-[#fee2e2] rounded shrink-0 cursor-pointer" title="Delete Tool" aria-label="Delete tool">×</button>
                     </div>
                   `;
                 }).join('')
@@ -358,13 +358,13 @@ export class CustomToolEditor {
         <!-- Right Editor -->
         <div class="lg:col-span-8 rbx-subpanel p-3.5 space-y-3">
           ${!active
-            ? `<div class="h-full flex flex-col items-center justify-center text-center text-[#556375] py-12">
-                <div class="text-sm font-extrabold text-[#134a8a] mb-1">Roadblocks Tool Creator</div>
+            ? `<div class="h-full flex flex-col items-center justify-center text-center text-rb-text-3 py-12">
+                <div class="text-sm font-bold text-rb-blue-dark mb-1">Roadblocks Tool Creator</div>
                 <p class="max-w-md">Design custom weapons, blasters, staffs, melee hammers, and heal wands with live 3D models, ballistics, and <code>When Custom Tool Used</code> script triggers.</p>
               </div>`
             : `
               <div class="flex items-center justify-between border-b border-[#d0d7e0] pb-2">
-                <div class="font-extrabold text-sm text-[#134a8a]">Editing: ${esc(active.name)}</div>
+                <div class="font-bold text-sm text-rb-blue-dark">Editing: ${esc(active.name)}</div>
                 <label class="flex items-center gap-1.5 font-bold text-[#243040] cursor-pointer" title="Automatically include in players' starter hotbar">
                   <input id="ct-starter" type="checkbox" ${active.giveByDefault !== false ? 'checked' : ''} /> Starter Hotbar
                 </label>
@@ -374,7 +374,7 @@ export class CustomToolEditor {
                   ${renderToolPreviewSvg(active)}
                 </div>
                 <div class="min-w-0 space-y-1 text-[11px] text-[#354354]">
-                  <div class="font-extrabold text-[#134a8a] capitalize">${esc(active.shape)} · ${esc(active.kind)}</div>
+                  <div class="font-bold text-rb-blue-dark capitalize">${esc(active.shape)} · ${esc(active.kind)}</div>
                   <div class="flex items-center gap-2 flex-wrap">
                     <span class="inline-flex items-center gap-1"><span class="w-3 h-3 rounded-xs border border-black/30 inline-block" style="background:${safeHex(BRICK_PALETTE[active.colorIdx]?.hex, '#94a3b8')}"></span>Primary</span>
                     <span class="inline-flex items-center gap-1"><span class="w-3 h-3 rounded-xs border border-black/30 inline-block" style="background:${safeHex(BRICK_PALETTE[active.accentColorIdx]?.hex, '#38bdf8')}"></span>Accent</span>

@@ -164,6 +164,30 @@ export function parseDiscoveryPayload(data: unknown): string | null {
   return clean;
 }
 
+function safeStorageGet(key: string): string | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key: string, value: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(key, value);
+  } catch {
+    /* ignore storage quota/security errors */
+  }
+}
+
+function safeStorageRemove(key: string): void {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.removeItem(key);
+  } catch {
+    /* ignore storage security errors */
+  }
+}
+
 const APP_MODE_KEY = 'roadblocks_app_mode_v1';
 const ONLINE_TOKEN_KEY = 'roadblocks_online_token_v1';
 const ONLINE_SERVER_URL_KEY = 'roadblocks_online_server_url_v1';
@@ -235,12 +259,12 @@ export class PlatformClient {
   private discoveredCache: { url: string; fetchedAt: number } | null = null;
 
   constructor() {
-    this.token = localStorage.getItem(ONLINE_TOKEN_KEY);
+    this.token = safeStorageGet(ONLINE_TOKEN_KEY);
     this.guestName = getOrCreateDefaultPlayerName();
 
     const params = new URLSearchParams(window.location.search);
     const qpServer = params.get('server')?.trim().replace(/\/$/, '');
-    const savedUrl = localStorage.getItem(ONLINE_SERVER_URL_KEY)?.trim().replace(/\/$/, '') || '';
+    const savedUrl = safeStorageGet(ONLINE_SERVER_URL_KEY)?.trim().replace(/\/$/, '') || '';
     if (qpServer && /^https?:\/\//i.test(qpServer)) {
       this.serverUrl = qpServer;
       this.hasCustomServerUrl = true;
@@ -263,7 +287,7 @@ export class PlatformClient {
       this.appMode = qpMode;
       try { localStorage.setItem(APP_MODE_KEY, qpMode); } catch { /* ignore */ }
     } else {
-      const savedMode = localStorage.getItem(APP_MODE_KEY);
+      const savedMode = safeStorageGet(APP_MODE_KEY);
       if (savedMode === 'online' || savedMode === 'offline') {
         this.appMode = savedMode;
       } else {
@@ -276,14 +300,14 @@ export class PlatformClient {
 
   private loadOfflineStorage(): void {
     try {
-      const lp = localStorage.getItem(OFFLINE_PLACES_KEY);
+      const lp = safeStorageGet(OFFLINE_PLACES_KEY);
       if (lp) {
         const parsed = JSON.parse(lp) as PublishedPlaceRecord[];
         if (Array.isArray(parsed)) this.offlinePlaces = parsed;
       }
     } catch { /* ignore */ }
     try {
-      const lt = localStorage.getItem(OFFLINE_TSHIRTS_KEY);
+      const lt = safeStorageGet(OFFLINE_TSHIRTS_KEY);
       if (lt) {
         const parsed = JSON.parse(lt) as CustomCatalogItem[];
         if (Array.isArray(parsed)) this.offlineTShirts = parsed;
@@ -293,7 +317,7 @@ export class PlatformClient {
 
   private saveOfflinePlaces(): void {
     try {
-      localStorage.setItem(OFFLINE_PLACES_KEY, JSON.stringify(this.offlinePlaces));
+      if (typeof localStorage !== 'undefined') localStorage.setItem(OFFLINE_PLACES_KEY, JSON.stringify(this.offlinePlaces));
     } catch {
       throw new Error('Offline storage full (browser ~5 MB limit). Publish online or reduce brick count.');
     }
@@ -317,7 +341,7 @@ export class PlatformClient {
     if (!this.token && !this.currentUser) return;
     this.token = null;
     this.currentUser = null;
-    try { localStorage.removeItem(ONLINE_TOKEN_KEY); } catch { /* ignore */ }
+    try { safeStorageRemove(ONLINE_TOKEN_KEY); } catch { /* ignore */ }
     this.friendsData = { friends: [], incoming: [], outgoing: [] };
     this.notifications = [];
     this.unreadNotifications = 0;
@@ -429,8 +453,8 @@ export class PlatformClient {
     this.serverUrl = clean;
     this.hasCustomServerUrl = Boolean(clean);
     try {
-      if (clean) localStorage.setItem(ONLINE_SERVER_URL_KEY, clean);
-      else localStorage.removeItem(ONLINE_SERVER_URL_KEY);
+      if (clean) safeStorageSet(ONLINE_SERVER_URL_KEY, clean);
+      else safeStorageRemove(ONLINE_SERVER_URL_KEY);
     } catch { /* ignore */ }
     if (this.appMode === 'online') {
       this.connect();
@@ -920,7 +944,7 @@ export class PlatformClient {
       body: JSON.stringify({ username, password, starterPreset }),
     });
     this.token = res.token;
-    localStorage.setItem(ONLINE_TOKEN_KEY, res.token);
+    safeStorageSet(ONLINE_TOKEN_KEY, res.token);
     this.currentUser = res.user;
     this.sessionExpiredMessage = '';
     this.wsBlockedByKick = false;
@@ -940,7 +964,7 @@ export class PlatformClient {
       body: JSON.stringify({ username, password }),
     });
     this.token = res.token;
-    localStorage.setItem(ONLINE_TOKEN_KEY, res.token);
+    safeStorageSet(ONLINE_TOKEN_KEY, res.token);
     this.currentUser = res.user;
     this.sessionExpiredMessage = '';
     this.wsBlockedByKick = false;
@@ -960,7 +984,7 @@ export class PlatformClient {
     }
     this.token = null;
     this.currentUser = null;
-    localStorage.removeItem(ONLINE_TOKEN_KEY);
+    safeStorageRemove(ONLINE_TOKEN_KEY);
     this.friendsData = { friends: [], incoming: [], outgoing: [] };
     this.notifications = [];
     this.unreadNotifications = 0;
@@ -1391,10 +1415,8 @@ export class PlatformClient {
   public async resetPlaceWorld(placeId: string): Promise<{ ok: boolean; version: number }> {
     if (this.isOfflineMode()) {
       try {
-        if (typeof localStorage !== 'undefined') {
-          localStorage.removeItem(this.offlineDataStoreKey(placeId));
-          localStorage.removeItem(`rb_world_offline_${placeId}`);
-        }
+        safeStorageRemove(this.offlineDataStoreKey(placeId));
+        safeStorageRemove(`rb_world_offline_${placeId}`);
       } catch { /* ignore */ }
       this.emit();
       return { ok: true, version: 1 };
@@ -1413,8 +1435,7 @@ export class PlatformClient {
   } {
     const empty = { players: {}, globals: {}, boards: {} };
     try {
-      if (typeof localStorage === 'undefined') return empty;
-      const raw = localStorage.getItem(this.offlineDataStoreKey(placeId));
+      const raw = safeStorageGet(this.offlineDataStoreKey(placeId));
       if (!raw) return empty;
       const parsed = JSON.parse(raw) as {
         players?: Record<string, Record<string, DataStorePrimitive>>;
@@ -1440,8 +1461,7 @@ export class PlatformClient {
     }
   ): void {
     try {
-      if (typeof localStorage === 'undefined') return;
-      localStorage.setItem(this.offlineDataStoreKey(placeId), JSON.stringify(payload));
+      safeStorageSet(this.offlineDataStoreKey(placeId), JSON.stringify(payload));
     } catch {
       // ignore storage quota errors
     }
@@ -1654,7 +1674,7 @@ export class PlatformClient {
   // --- Place Gamepasses (Online & Offline Sandbox) ---
   private readOfflineGamepasses(): PlaceGamepassRecord[] {
     try {
-      const raw = localStorage.getItem(OFFLINE_GAMEPASSES_KEY);
+      const raw = safeStorageGet(OFFLINE_GAMEPASSES_KEY);
       if (!raw) return [];
       const parsed = JSON.parse(raw);
       return Array.isArray(parsed) ? (parsed as PlaceGamepassRecord[]) : [];
@@ -1665,13 +1685,13 @@ export class PlatformClient {
 
   private writeOfflineGamepasses(list: PlaceGamepassRecord[]): void {
     try {
-      localStorage.setItem(OFFLINE_GAMEPASSES_KEY, JSON.stringify(list));
+      safeStorageSet(OFFLINE_GAMEPASSES_KEY, JSON.stringify(list));
     } catch { /* ignore */ }
   }
 
   private readOfflineOwnedGamepasses(): string[] {
     try {
-      const raw = localStorage.getItem(OFFLINE_OWNED_GAMEPASSES_KEY);
+      const raw = safeStorageGet(OFFLINE_OWNED_GAMEPASSES_KEY);
       if (!raw) return [];
       const parsed = JSON.parse(raw);
       return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
@@ -1682,7 +1702,7 @@ export class PlatformClient {
 
   private writeOfflineOwnedGamepasses(ids: string[]): void {
     try {
-      localStorage.setItem(OFFLINE_OWNED_GAMEPASSES_KEY, JSON.stringify(ids));
+      safeStorageSet(OFFLINE_OWNED_GAMEPASSES_KEY, JSON.stringify(ids));
     } catch { /* ignore */ }
   }
 

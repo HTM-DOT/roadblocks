@@ -52,28 +52,54 @@ export class GraphicsLayer implements IRenderer {
     return this.active.shadowRes;
   }
 
+  private static cloneCanvas(src: HTMLCanvasElement, w: number, h: number): HTMLCanvasElement {
+    const dst = document.createElement('canvas');
+    if (src.attributes) {
+      for (let i = 0; i < src.attributes.length; i++) {
+        const attr = src.attributes[i];
+        if (attr && attr.name !== 'width' && attr.name !== 'height') {
+          dst.setAttribute(attr.name, attr.value);
+        }
+      }
+    }
+    if (src.id && !dst.id) dst.id = src.id;
+    if (src.className && !dst.className) dst.className = src.className;
+    if (src.style?.cssText && !dst.style.cssText) dst.style.cssText = src.style.cssText;
+    if (typeof src.tabIndex === 'number' && src.tabIndex >= 0) dst.tabIndex = src.tabIndex;
+    dst.width = w;
+    dst.height = h;
+    return dst;
+  }
+
   public static async create(
     canvas: HTMLCanvasElement,
     preference: RendererPreference = 'auto',
     onCanvasReplaced?: (newCanvas: HTMLCanvasElement) => void
   ): Promise<GraphicsLayer | null> {
     let layer: GraphicsLayer | null = null;
+    let earlyLost = false;
     const onLost = () => {
-      layer?.handleWebGPULost();
+      if (layer) {
+        void layer.handleWebGPULost();
+      } else {
+        earlyLost = true;
+      }
     };
 
     let active: IRenderer | null = null;
     if (preference !== 'webgl2') {
       active = await WebGPURenderer.create(canvas, onLost);
+      if (active && earlyLost) {
+        active.dispose();
+        active = null;
+        earlyLost = false;
+      }
     }
     if (!active && preference !== 'webgpu') {
       active = WebGL2FallbackRenderer.create(canvas);
       // If canvas was already locked to another context, replace it with a clean canvas for WebGL2
       if (!active && canvas.parentElement) {
-        const replacement = document.createElement('canvas');
-        replacement.className = canvas.className;
-        replacement.width = canvas.width || 1280;
-        replacement.height = canvas.height || 720;
+        const replacement = GraphicsLayer.cloneCanvas(canvas, canvas.width || 1280, canvas.height || 720);
         const glRenderer = WebGL2FallbackRenderer.create(replacement);
         if (glRenderer) {
           canvas.parentElement.replaceChild(replacement, canvas);
@@ -87,6 +113,9 @@ export class GraphicsLayer implements IRenderer {
 
     layer = new GraphicsLayer(canvas, active, onCanvasReplaced);
     layer.resize(canvas.width || 1280, canvas.height || 720);
+    if (earlyLost) {
+      void layer.handleWebGPULost();
+    }
     return layer;
   }
 
@@ -114,10 +143,7 @@ export class GraphicsLayer implements IRenderer {
       // Compatibility fallback to WebGL2 on a freshly cloned canvas if WebGPU cannot recover
       const parent = this.canvas.parentElement;
       if (parent) {
-        const replacement = document.createElement('canvas');
-        replacement.className = this.canvas.className;
-        replacement.width = this.width;
-        replacement.height = this.height;
+        const replacement = GraphicsLayer.cloneCanvas(this.canvas, this.width, this.height);
         const glRenderer = WebGL2FallbackRenderer.create(replacement);
         if (glRenderer) {
           this.active.dispose();

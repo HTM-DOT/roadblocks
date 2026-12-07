@@ -37,8 +37,8 @@ function sliderHtml(c: Ctl, idx: number): string {
 }
 
 const GRID = 'grid grid-cols-2 sm:grid-cols-4 gap-x-3 gap-y-1.5';
-const HEAD = 'font-extrabold text-[#134a8a]';
-const SMALL_BTN = 'px-1.5 py-0.5 rounded bg-[#f1f5f9] border border-[#cbd5e1] hover:border-[#196ec7] font-bold text-rb-sm cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed';
+const HEAD = 'font-bold text-rb-blue-dark';
+const SMALL_BTN = 'px-1.5 py-0.5 rounded bg-[#f1f5f9] border border-[#cbd5e1] hover:border-rb-blue font-bold text-rb-sm cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed';
 
 export function renderLayerPanel(
   host: HTMLElement,
@@ -74,10 +74,10 @@ export function renderLayerPanel(
     <div class="flex items-center gap-2 pt-1">
       <span class="font-bold text-rb-sm">Envelope</span>
       <div class="inline-flex rounded border border-[#aeb7c4] overflow-hidden">
-        <button data-lp-env="adsr" type="button" class="px-2 py-0.5 font-bold text-rb-sm ${drawMode ? 'bg-white text-[#243040]' : 'bg-[#196ec7] text-white'}">ADSR</button>
-        <button data-lp-env="draw" type="button" class="px-2 py-0.5 font-bold text-rb-sm border-l border-[#aeb7c4] ${drawMode ? 'bg-[#196ec7] text-white' : 'bg-white text-[#243040]'}">Draw</button>
+        <button data-lp-env="adsr" type="button" class="px-2 py-0.5 font-bold text-rb-sm ${drawMode ? 'bg-white text-[#243040]' : 'bg-rb-blue text-white'}">ADSR</button>
+        <button data-lp-env="draw" type="button" class="px-2 py-0.5 font-bold text-rb-sm border-l border-[#aeb7c4] ${drawMode ? 'bg-rb-blue text-white' : 'bg-white text-[#243040]'}">Draw</button>
       </div>
-      ${drawMode ? '<span class="text-rb-sm text-[#556375]">Draw it on the Volume Envelope canvas below.</span>' : ''}
+      ${drawMode ? '<span class="text-rb-sm text-rb-text-3">Draw it on the Volume Envelope canvas below.</span>' : ''}
     </div>
     ${Array.isArray(layer.env) ? '' : `<div class="${GRID}">${add(adsrCtls(layer.env))}</div>`}`;
   } else if (layer.kind === 'body') {
@@ -144,7 +144,7 @@ export function renderLayerPanel(
       <div class="space-y-1">
         ${patch.layers.map((l, i) => `
           <div data-lp-select="${i}" class="flex items-center gap-1.5 px-2 py-1 rounded border cursor-pointer ${
-            i === state.selected ? 'bg-[#dbeafe] border-[#196ec7] text-[#0f3b70]' : 'bg-white border-[#c8d0db] text-[#243040] hover:bg-[#f8fafc]'
+            i === state.selected ? 'bg-[#dbeafe] border-rb-blue text-[#0f3b70]' : 'bg-white border-[#c8d0db] text-[#243040] hover:bg-[#f8fafc]'
           }">
             <span class="font-bold flex-1 truncate">${i + 1}. ${layerSummary(l)}</span>
             <button data-lp-move="${i}:-1" type="button" class="${SMALL_BTN}" title="Move up" aria-label="Move layer up" ${i === 0 ? 'disabled' : ''}>▲</button>

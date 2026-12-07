@@ -119,6 +119,7 @@ export class AnimationEditor {
   private raf = 0;
   private lastTs = 0;
   private readonly pose = new Float32Array(ANIM_CH_COUNT);
+  private disposed = false;
 
   constructor(
     host: HTMLElement,
@@ -130,6 +131,11 @@ export class AnimationEditor {
     this.anims = initial.map((a) => ({ ...a, keys: a.keys.map((k) => ({ t: k.t, p: k.p.slice() })) }));
     this.onChange = onChange;
     this.onToast = onToast;
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    this.stopPlayback();
   }
 
   public getAnimations(): CustomAnimation[] {
@@ -222,7 +228,7 @@ export class AnimationEditor {
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-3 p-3 text-xs h-full">
         <div class="lg:col-span-3 rbx-subpanel p-3 space-y-2 flex flex-col">
           <div class="flex items-center justify-between gap-1">
-            <div class="font-extrabold text-sm text-[#134a8a]">Animations (${this.anims.length}/${MAX_ANIMATIONS})</div>
+            <div class="font-bold text-sm text-rb-blue-dark">Animations (${this.anims.length}/${MAX_ANIMATIONS})</div>
             <button id="an-undo" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[11px] font-bold" ${this.undoStack.length > 0 ? '' : 'disabled'} title="Undo (Ctrl+Z)">Undo</button>
           </div>
           <div class="flex gap-1.5">
@@ -232,32 +238,32 @@ export class AnimationEditor {
           ${atAnimCap ? `<div class="text-[11px] font-bold text-[#92400e] bg-[#fffbeb] border border-[#f59e0b] rounded px-2 py-1">Limit of ${MAX_ANIMATIONS} animations reached.</div>` : ''}
           <div class="space-y-1 flex-1 overflow-y-auto max-h-[420px]">
             ${this.anims.length === 0
-              ? `<div class="p-4 text-center text-[#556375] border border-dashed border-[#c3cbd6] rounded">No animations yet. Create one, pose keyframes, then use the <strong>Play Animation</strong> block in a script.</div>`
+              ? `<div class="p-4 text-center text-rb-text-3 border border-dashed border-[#c3cbd6] rounded">No animations yet. Create one, pose keyframes, then use the <strong>Play Animation</strong> block in a script.</div>`
               : this.anims.map((x, idx) => `
-                  <div data-an-sel="${idx}" role="button" tabindex="0" aria-pressed="${idx === this.activeIdx}" class="flex items-center justify-between gap-2 px-2 py-1.5 rounded border cursor-pointer ${idx === this.activeIdx ? 'bg-[#dbeafe] border-[#196ec7]' : 'bg-white border-[#c3cbd6] hover:bg-[#f4f7fb]'}">
-                    <div class="min-w-0">
+                  <div class="flex items-center justify-between gap-2 px-2 py-1.5 rounded border ${idx === this.activeIdx ? 'bg-[#dbeafe] border-rb-blue' : 'bg-white border-[#c3cbd6] hover:bg-[#f4f7fb]'}">
+                    <button data-an-sel="${idx}" type="button" aria-pressed="${idx === this.activeIdx}" class="min-w-0 flex-1 text-left cursor-pointer">
                       <div class="font-bold text-[#16202c] truncate">${esc(x.name)}</div>
-                      <div class="text-[10px] text-[#556375]">${x.duration.toFixed(2)}s · ${x.keys.length} keys${x.loop ? ' · loop' : ''}</div>
-                    </div>
-                    <button data-an-del="${idx}" type="button" class="text-[#b91c1c] font-bold px-1.5 hover:bg-[#fee2e2] rounded" title="Delete animation" aria-label="Delete animation">×</button>
+                      <div class="text-[10px] text-rb-text-3">${x.duration.toFixed(2)}s · ${x.keys.length} keys${x.loop ? ' · loop' : ''}</div>
+                    </button>
+                    <button data-an-del="${idx}" type="button" class="text-[#b91c1c] font-bold px-1.5 hover:bg-[#fee2e2] rounded shrink-0 cursor-pointer" title="Delete animation" aria-label="Delete animation">×</button>
                   </div>`).join('')}
           </div>
         </div>
         <div class="lg:col-span-9 rbx-subpanel p-3 space-y-3">
-          ${!a ? `<div class="py-12 text-center text-[#556375]"><div class="text-sm font-extrabold text-[#134a8a] mb-1">Roadblocks Animation Editor</div><p>Pose the avatar on a timeline. Scripts play it with <code>Play Animation</code>.</p></div>` : `
+          ${!a ? `<div class="py-12 text-center text-rb-text-3"><div class="text-sm font-bold text-rb-blue-dark mb-1">Roadblocks Animation Editor</div><p>Pose the avatar on a timeline. Scripts play it with <code>Play Animation</code>.</p></div>` : `
             <div class="flex flex-wrap items-end gap-2.5 border-b border-[#d0d7e0] pb-2">
-              <div><label class="block font-bold text-[#354354] mb-0.5">Name</label>
+              <div><label for="an-name" class="block font-bold text-[#354354] mb-0.5">Name</label>
                 <input id="an-name" type="text" maxlength="32" value="${esc(a.name)}" class="bg-white border border-[#aeb7c4] rounded px-2 py-1 w-40" /></div>
-              <div><label class="block font-bold text-[#354354] mb-0.5">Duration (s)</label>
+              <div><label for="an-dur" class="block font-bold text-[#354354] mb-0.5">Duration (s)</label>
                 <input id="an-dur" type="number" min="0.1" max="30" step="0.1" value="${a.duration}" class="bg-white border border-[#aeb7c4] rounded px-2 py-1 w-20" /></div>
               <label class="flex items-center gap-1.5 font-bold text-[#243040] cursor-pointer pb-1"><input id="an-loop" type="checkbox" ${a.loop ? 'checked' : ''} /> Loop</label>
               <button id="an-play" type="button" class="rbx-btn-blue px-3 py-1 rounded font-bold">${this.playing ? 'Pause' : 'Play'}</button>
-              <div class="text-[10px] text-[#556375] pb-1">Script: <code>Play Animation "${esc(a.name)}"</code></div>
+              <div class="text-[10px] text-rb-text-3 pb-1">Script: <code>Play Animation "${esc(a.name)}"</code></div>
             </div>
             <div class="grid grid-cols-1 xl:grid-cols-2 gap-3">
               <div class="space-y-2">
                 <canvas id="an-canvas" width="360" height="240" class="w-full max-w-[360px] bg-[#eef3f9] border border-[#c3cbd6] rounded"></canvas>
-                <div class="flex justify-between text-[10px] text-[#556375] max-w-[360px] px-6"><span>Front</span><span>Side</span></div>
+                <div class="flex justify-between text-[10px] text-rb-text-3 max-w-[360px] px-6"><span>Front</span><span>Side</span></div>
                 <div>
                   <div class="flex items-center justify-between font-bold text-[#354354]"><span>Time <span id="an-time-val">${this.time.toFixed(2)}</span>s</span>
                     <span class="flex gap-1">
@@ -266,13 +272,13 @@ export class AnimationEditor {
                     </span></div>
                   <input id="an-time" type="range" min="0" max="${a.duration}" step="0.01" value="${this.time}" class="w-full" aria-label="Timeline" />
                   <div class="relative h-4 bg-[#dde4ee] rounded">
-                    ${a.keys.map((k, i) => `<button data-an-key="${i}" type="button" title="Key at ${k.t.toFixed(2)}s" aria-label="Key at ${k.t.toFixed(2)}s" class="absolute top-0 w-2.5 h-4 -ml-[5px] rounded-sm ${i === keyIdx ? 'bg-[#f59e0b]' : 'bg-[#196ec7]'}" style="left:${(k.t / a.duration) * 100}%"></button>`).join('')}
+                    ${a.keys.map((k, i) => `<button data-an-key="${i}" type="button" title="Key at ${k.t.toFixed(2)}s" aria-label="Key at ${k.t.toFixed(2)}s" class="absolute top-0 w-2.5 h-4 -ml-[5px] rounded-sm ${i === keyIdx ? 'bg-[#f59e0b]' : 'bg-rb-blue'}" style="left:${(k.t / a.duration) * 100}%"></button>`).join('')}
                   </div>
                 </div>
               </div>
               <div class="space-y-1">
                 <div class="flex items-center justify-between gap-2">
-                  <div class="text-[10px] text-[#556375]">Moving a slider keys the pose at the current time${a.keys.length >= MAX_ANIM_KEYS ? ` (limit ${MAX_ANIM_KEYS} keys reached)` : ''}.</div>
+                  <div class="text-[10px] text-rb-text-3">Moving a slider keys the pose at the current time${a.keys.length >= MAX_ANIM_KEYS ? ` (limit ${MAX_ANIM_KEYS} keys reached)` : ''}.</div>
                   <button id="an-reset-pose" type="button" class="rbx-btn-grey px-2 py-0.5 rounded text-[11px] font-bold shrink-0">Reset Pose</button>
                 </div>
                 ${ANIM_CHANNELS.map((ch, i) => {
@@ -387,10 +393,12 @@ export class AnimationEditor {
         'Delete',
         true
       );
-      if (!ok) return;
+      if (!ok || this.disposed || !this.host.isConnected) return;
+      const curIdx = this.anims.indexOf(target);
+      if (curIdx < 0) return;
       this.pushUndo();
       this.stopPlayback();
-      this.anims.splice(idx, 1);
+      this.anims.splice(curIdx, 1);
       this.emit(); this.render();
       this.onToast?.(`Deleted animation "${target.name}".`);
     }));

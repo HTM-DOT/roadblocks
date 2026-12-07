@@ -5,10 +5,18 @@
 // Usage: node lan-signal.mjs [port=3001]
 
 import http from 'node:http';
+import crypto from 'node:crypto';
 
 const PORT = Number(process.argv[2] || process.env.PORT || 3001);
+const MAX_SERVERS = 64;
+const MAX_SIGNALS_PER_SERVER = 32;
+const MAX_ROOMS = 128;
+const MAX_SSE_CLIENTS = 64;
+const MAX_BODY_BYTES = 65536;
+const ID_RE = /^[A-Za-z0-9_-]{2,32}$/;
+
 const rooms = new Map();       // legacy 4-letter rooms: code -> { offer, answer, ts }
-const servers = new Map();     // live servers: serverId -> { ...meta, ts }
+const servers = new Map();     // live servers: serverId -> { ...meta, hostToken, hostIp, ts }
 const signals = new Map();     // serverId -> Map(clientId -> { offer, answer, ts })
 const sseClients = new Set();  // connected EventSource responses
 
@@ -25,7 +33,25 @@ function sweep() {
   if (changed) broadcastServers();
 }
 
-const getPublicServers = () => [...servers.values()].filter((s) => !s.isPrivate);
+const toPublicServer = (s) => ({
+  serverId: s.serverId,
+  placeId: s.placeId,
+  serverName: s.serverName,
+  hostName: s.hostName,
+  roomCode: s.roomCode,
+  maxPlayers: s.maxPlayers,
+  players: s.players,
+  state: s.state,
+  isPrivate: s.isPrivate,
+  ts: s.ts,
+});
+const getPublicServers = () => [...servers.values()].filter((s) => !s.isPrivate).map(toPublicServer);
+const getReqIp = (req) => String(req.socket?.remoteAddress || '');
+const isAuthorizedHost = (req, srv, bodyToken) => {
+  const tok = String(bodyToken || req.headers['x-host-token'] || '');
+  if (tok && srv.hostToken) return tok === srv.hostToken;
+  return Boolean(srv.hostIp && getReqIp(req) === srv.hostIp);
+};
 
 function broadcastServers() {
   if (sseClients.size === 0) return;
@@ -35,11 +61,37 @@ function broadcastServers() {
   }
 }
 
-function readBody(req, limit = 65536) {
-  return new Promise((resolve) => {
-    let body = '';
-    req.on('data', (chunk) => { if (body.length < limit) body += chunk; });
-    req.on('end', () => resolve(body));
+function readBody(req, limit = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let bytes = 0;
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
+    req.on('data', (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buf.byteLength;
+      if (bytes > limit) {
+        const err = new Error('PAYLOAD_TOO_LARGE');
+        err.status = 413;
+        req.destroy();
+        finish(err);
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => finish(null, Buffer.concat(chunks).toString('utf8')));
+    req.on('error', (err) => finish(err));
+    req.on('aborted', () => {
+      const err = new Error('REQUEST_ABORTED');
+      err.status = 400;
+      finish(err);
+    });
   });
 }
 
@@ -48,7 +100,7 @@ const sendJson = (res, status, obj) => { res.writeHead(status, { 'Content-Type':
 const server = http.createServer(async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, X-Host-Token');
   if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return; }
 
   sweep();
@@ -59,6 +111,7 @@ const server = http.createServer(async (req, res) => {
   if (url === '/servers' && req.method === 'GET') return sendJson(res, 200, { servers: getPublicServers() });
 
   if (url === '/servers/events' && req.method === 'GET') {
+    if (sseClients.size >= MAX_SSE_CLIENTS) return sendJson(res, 503, { error: 'too many listeners' });
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
@@ -66,30 +119,47 @@ const server = http.createServer(async (req, res) => {
     });
     res.write(`data: ${JSON.stringify(getPublicServers())}\n\n`);
     sseClients.add(res);
-    req.on('close', () => sseClients.delete(res));
+    const cleanup = () => sseClients.delete(res);
+    req.on('close', cleanup);
+    res.on('close', cleanup);
+    res.on('error', cleanup);
     return;
   }
 
   // Register / Heartbeat a hosted server
   if (url === '/servers/register' && req.method === 'POST') {
-    const raw = await readBody(req);
+    let raw;
+    try { raw = await readBody(req); } catch (e) { return sendJson(res, e?.status || 400, { error: 'body read failed' }); }
     try {
       const data = JSON.parse(raw);
-      if (!data.serverId || !data.placeId) return sendJson(res, 400, { error: 'missing serverId/placeId' });
-      servers.set(data.serverId, {
-        serverId: String(data.serverId).slice(0, 32),
-        placeId: String(data.placeId).slice(0, 24),
+      const serverId = typeof data?.serverId === 'string' ? data.serverId.trim().slice(0, 32) : '';
+      const placeId = typeof data?.placeId === 'string' ? data.placeId.trim().slice(0, 24) : '';
+      if (!serverId || !placeId || !ID_RE.test(serverId)) return sendJson(res, 400, { error: 'invalid serverId/placeId' });
+      const existing = servers.get(serverId);
+      if (existing) {
+        if (!isAuthorizedHost(req, existing, data.hostToken)) {
+          return sendJson(res, 403, { error: 'forbidden' });
+        }
+      } else if (servers.size >= MAX_SERVERS) {
+        return sendJson(res, 429, { error: 'server directory full' });
+      }
+      const hostToken = existing?.hostToken || crypto.randomBytes(16).toString('hex');
+      servers.set(serverId, {
+        serverId,
+        placeId,
         serverName: String(data.serverName || 'Roadblocks Server').slice(0, 48),
         hostName: String(data.hostName || 'Host').slice(0, 20),
         roomCode: String(data.roomCode || '').toUpperCase().slice(0, 8),
         maxPlayers: Math.min(8, Math.max(2, Number(data.maxPlayers) || 8)),
-        players: Array.isArray(data.players) ? data.players.slice(0, 8) : [],
+        players: Array.isArray(data.players) ? data.players.slice(0, 8).map((p) => String(p).slice(0, 24)) : [],
         state: String(data.state || 'In Game').slice(0, 24),
         isPrivate: Boolean(data.isPrivate),
+        hostToken,
+        hostIp: existing?.hostIp || getReqIp(req),
         ts: Date.now(),
       });
       broadcastServers();
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, { ok: true, hostToken });
     } catch {
       return sendJson(res, 400, { error: 'invalid json' });
     }
@@ -97,10 +167,19 @@ const server = http.createServer(async (req, res) => {
 
   // Unregister a server cleanly on Leave Game
   if (url === '/servers/unregister' && req.method === 'POST') {
-    const raw = await readBody(req);
+    let raw;
+    try { raw = await readBody(req); } catch (e) { return sendJson(res, e?.status || 400, { error: 'body read failed' }); }
     try {
-      const { serverId } = JSON.parse(raw);
-      if (serverId) { servers.delete(serverId); signals.delete(serverId); broadcastServers(); }
+      const { serverId, hostToken } = JSON.parse(raw);
+      if (serverId) {
+        const existing = servers.get(serverId);
+        if (existing && !isAuthorizedHost(req, existing, hostToken)) {
+          return sendJson(res, 403, { error: 'forbidden' });
+        }
+        servers.delete(serverId);
+        signals.delete(serverId);
+        broadcastServers();
+      }
       return sendJson(res, 200, { ok: true });
     } catch {
       return sendJson(res, 400, { error: 'invalid json' });
@@ -112,7 +191,7 @@ const server = http.createServer(async (req, res) => {
   if (byCode && req.method === 'GET') {
     const code = byCode[1].toUpperCase();
     for (const s of servers.values()) {
-      if (s.roomCode === code) return sendJson(res, 200, { server: s });
+      if (s.roomCode === code) return sendJson(res, 200, { server: toPublicServer(s) });
     }
     return sendJson(res, 404, { error: 'not found' });
   }
@@ -124,11 +203,15 @@ const server = http.createServer(async (req, res) => {
     const sid = joinMatch[1];
     const map = signals.get(sid) || new Map();
     if (req.method === 'POST') {
-      const raw = await readBody(req);
+      let raw;
+      try { raw = await readBody(req); } catch (e) { return sendJson(res, e?.status || 400, { error: 'body read failed' }); }
       try {
         const { clientId } = JSON.parse(raw);
-        if (!clientId) return sendJson(res, 400, { error: 'missing clientId' });
-        if (!map.has(clientId)) map.set(clientId, { offer: '', answer: '', ts: Date.now() });
+        if (typeof clientId !== 'string' || !ID_RE.test(clientId)) return sendJson(res, 400, { error: 'invalid clientId' });
+        if (!map.has(clientId)) {
+          if (map.size >= MAX_SIGNALS_PER_SERVER) return sendJson(res, 429, { error: 'too many pending joins' });
+          map.set(clientId, { offer: '', answer: '', ts: Date.now() });
+        }
         signals.set(sid, map);
         return sendJson(res, 200, { ok: true });
       } catch {
@@ -136,6 +219,8 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (req.method === 'GET') {
+      const srv = servers.get(sid);
+      if (srv && !isAuthorizedHost(req, srv)) return sendJson(res, 403, { error: 'forbidden' });
       const pending = [];
       for (const [cid, entry] of map) {
         pending.push({ clientId: cid, hasOffer: !!entry.offer, hasAnswer: !!entry.answer, answer: entry.answer });
@@ -150,7 +235,13 @@ const server = http.createServer(async (req, res) => {
     const [, sid, cid, kind] = sigMatch;
     const map = signals.get(sid) || new Map();
     if (req.method === 'POST') {
-      const body = (await readBody(req)).trim();
+      if (kind.toLowerCase() === 'offer') {
+        const srv = servers.get(sid);
+        if (srv && !isAuthorizedHost(req, srv)) return sendJson(res, 403, { error: 'forbidden' });
+      }
+      let body;
+      try { body = (await readBody(req)).trim(); } catch (e) { return sendJson(res, e?.status || 400, { error: 'body read failed' }); }
+      if (!map.has(cid) && map.size >= MAX_SIGNALS_PER_SERVER) return sendJson(res, 429, { error: 'too many signals' });
       const entry = map.get(cid) || { offer: '', answer: '', ts: Date.now() };
       entry[kind.toLowerCase()] = body;
       entry.ts = Date.now();
@@ -171,7 +262,9 @@ const server = http.createServer(async (req, res) => {
     const code = roomMatch[1].toUpperCase();
     const kind = roomMatch[2].toLowerCase();
     if (req.method === 'POST') {
-      const body = (await readBody(req)).trim();
+      let body;
+      try { body = (await readBody(req)).trim(); } catch (e) { return sendJson(res, e?.status || 400, { error: 'body read failed' }); }
+      if (!rooms.has(code) && rooms.size >= MAX_ROOMS) return sendJson(res, 429, { error: 'rooms full' });
       const entry = rooms.get(code) || { offer: '', answer: '', ts: Date.now() };
       entry[kind] = body;
       entry.ts = Date.now();

@@ -95,18 +95,25 @@ function shaperCurve(res: VoiceResources, amount: number): Float32Array {
 
 /** Applies an envelope to `param` starting at `t`; returns the time the envelope reaches silence. */
 function applyEnv(param: AudioParam, env: Env, t: number, gain: number, duration: number, hold: number): number {
+  const safeDur = Math.max(0.001, Number.isFinite(duration) ? duration : 0.001);
   if (Array.isArray(env)) {
+    if (env.length === 0) return t;
+    if (env.length === 1) {
+      param.setValueAtTime(Math.max(SILENT, env[0] * gain), t);
+      param.setValueAtTime(SILENT, t + safeDur);
+      return t + safeDur;
+    }
     const vals = new Float32Array(env.length);
     for (let i = 0; i < env.length; i++) vals[i] = Math.max(SILENT, env[i] * gain);
-    param.setValueCurveAtTime(vals, t, duration);
-    param.setValueAtTime(SILENT, t + duration);
-    return t + duration;
+    param.setValueCurveAtTime(vals, t, safeDur);
+    param.setValueAtTime(SILENT, t + safeDur);
+    return t + safeDur;
   }
   const peak = Math.max(SILENT, gain);
   const attackEnd = t + Math.max(0.001, env.attack);
   param.setValueAtTime(SILENT, t);
   param.linearRampToValueAtTime(peak, attackEnd);
-  const decayEnd = attackEnd + env.decay;
+  const decayEnd = attackEnd + Math.max(0.001, Number.isFinite(env.decay) ? env.decay : 0.001);
   if (env.sustain <= 0) {
     param.exponentialRampToValueAtTime(SILENT, decayEnd);
     return decayEnd;
@@ -145,7 +152,7 @@ function scheduleLayer(
       const osc = ctx.createOscillator();
       const g = ctx.createGain();
       osc.frequency.setValueAtTime(Math.min(20000, layer.baseFreq * ratios[i] * pitchMul * (1 + (rng() * 2 - 1) * 0.015)), start);
-      const dec = layer.decay / (1 + 0.7 * i);
+      const dec = Math.max(0.001, (Number.isFinite(layer.decay) ? layer.decay : 0.001) / (1 + 0.7 * i));
       g.gain.setValueAtTime(SILENT, start);
       g.gain.linearRampToValueAtTime(Math.max(SILENT, gain / (1 + 0.9 * i)), start + 0.002);
       g.gain.exponentialRampToValueAtTime(SILENT, start + 0.002 + dec);

@@ -111,3 +111,39 @@ test('rasterizeLiveDecal renders arc and triangle cleanly inside bounds', () => 
   const aIdx = (aPy * LIVE_DECAL_TILE + 64) * 4;
   assert.ok(tile[aIdx] > 200 && tile[aIdx + 1] > 200 && tile[aIdx + 2] > 200, 'expected white arc pixel');
 });
+
+test('Block 2: rebuildLiveDecalAtlas frees atlasPixels=null when empty and rasterizes incrementally per slot', () => {
+  const faceA: LiveDecalLayer[] = [{ s: 'ellipse', p: [0, 0], d: [0.12, 0.12], c: '#ff0000' }];
+  const faceB: LiveDecalLayer[] = [{ s: 'ellipse', p: [0, 0], d: [0.12, 0.12], c: '#00ff00' }];
+  const faceA2: LiveDecalLayer[] = [{ s: 'ellipse', p: [0, 0], d: [0.12, 0.12], c: '#0000ff' }];
+  try {
+    rebuildLiveDecalAtlas(new Map([[200, faceA], [201, faceB]]), new Map());
+    const v1 = getLiveDecalAtlasVersion();
+    assert.ok(getLiveDecalAtlasPixels() !== null);
+
+    // Identical rebuild must be a no-op (no version bump)
+    rebuildLiveDecalAtlas(new Map([[200, faceA], [201, faceB]]), new Map());
+    assert.equal(getLiveDecalAtlasVersion(), v1, 'identical rebuild must not bump atlasVersion');
+
+    // Updating slot 0 only preserves slot 1 and bumps version
+    rebuildLiveDecalAtlas(new Map([[200, faceA2], [201, faceB]]), new Map());
+    const v2 = getLiveDecalAtlasVersion();
+    assert.ok(v2 > v1, 'slot update must bump atlasVersion');
+    const atlas = getLiveDecalAtlasPixels()!;
+    const idx0 = (64 * LIVE_DECAL_ATLAS_W + 64) * 4;
+    const idx1 = (64 * LIVE_DECAL_ATLAS_W + LIVE_DECAL_TILE + 64) * 4;
+    assert.equal(atlas[idx0 + 2], 255, 'slot 0 updated to blue');
+    assert.equal(atlas[idx1 + 1], 255, 'slot 1 preserved as green');
+
+    // Removing slot 1 clears slot 1 while keeping slot 0
+    rebuildLiveDecalAtlas(new Map([[200, faceA2]]), new Map());
+    assert.equal(atlas[idx0 + 2], 255, 'slot 0 still blue');
+    assert.equal(atlas[idx1 + 3], 0, 'removed slot 1 cleared to transparent');
+
+    // Clearing all frees atlasPixels back to null
+    rebuildLiveDecalAtlas(new Map(), new Map());
+    assert.equal(getLiveDecalAtlasPixels(), null, 'empty atlas must release atlasPixels to null');
+  } finally {
+    rebuildLiveDecalAtlas(new Map(), new Map());
+  }
+});

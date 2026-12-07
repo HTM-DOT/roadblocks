@@ -129,6 +129,8 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
   private readonly scratchVec2 = { x: 0, y: 0, z: 0 };
   private readonly scratchQuat = { x: 0, y: 0, z: 0, w: 1 };
   private readonly drivenSeats = new Int32Array(MAX_PLAYERS);
+  private activeDriveMotors = new Set<RAPIER_NS.RevoluteImpulseJoint>();
+  private prevDriveMotors = new Set<RAPIER_NS.RevoluteImpulseJoint>();
   private readonly vehicleChassisSet = new Set<number>();
   private readonly vehicleBfsQueue: number[] = [];
 
@@ -154,6 +156,8 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
     this.kinematicBrickList.length = 0;
     this.waterBrickList.length = 0;
     this.jointEntries.length = 0;
+    this.activeDriveMotors.clear();
+    this.prevDriveMotors.clear();
     this.jointBrickSet.clear();
     if (this.lastWorld && this.ragdolls.length > 0) {
       const lw = this.lastWorld;
@@ -206,6 +210,10 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
     this.lastWorld = world;
     if (!this.rWorld) {
       this.rWorld = new R.World({ x: 0, y: -Math.abs(world.gravity || 38), z: 0 });
+      this.lastGravity = world.gravity;
+      this.syncedBrickCount = world.brickCount;
+      this.syncedJointCount = world.joints.length;
+      world.physicsDirty = false;
     }
     const px = world.pPosX[slot];
     const py = world.pPosY[slot];
@@ -244,7 +252,7 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       joint?: [number, number, number, number, number, number];
       limits?: [number, number];
     }> = [
-      { ox: 0, oy: 3.0 * hs, hx: 1.0 * ws, hy: 1.0 * hs, hz: 0.5 * ws, col: torsoCol, mat: tshirtId > 0 ? MAT_TSHIRT : MAT_SMOOTH, param: showCustomShirt ? 255 : tshirtId },
+      { ox: 0, oy: 3.0 * hs, hx: 1.0 * ws, hy: 1.0 * hs, hz: 0.5 * ws, col: torsoCol, mat: (showCustomShirt || tshirtId > 0) ? MAT_TSHIRT : MAT_SMOOTH, param: showCustomShirt ? 255 : tshirtId },
       { ox: 0, oy: 4.55 * hs, hx: 0.62 * ws, hy: 0.62 * hs, hz: 0.62 * ws, col: headCol, mat: MAT_HEAD, param: faceId, joint: [0, 1.0 * hs, 0, 0, -0.62 * hs, 0], limits: [-0.55, 0.55] },
       { ox: -1.5 * ws, oy: 3.0 * hs, hx: 0.48 * ws, hy: 0.98 * hs, hz: 0.48 * ws, col: lArmCol, mat: MAT_SMOOTH, param: 0, joint: [-1.0 * ws, 0.85 * hs, 0, 0.48 * ws, 0.85 * hs, 0], limits: [-2.1, 1.2] },
       { ox: 1.5 * ws, oy: 3.0 * hs, hx: 0.48 * ws, hy: 0.98 * hs, hz: 0.48 * ws, col: rArmCol, mat: MAT_SMOOTH, param: 0, joint: [1.0 * ws, 0.85 * hs, 0, -0.48 * ws, 0.85 * hs, 0], limits: [-2.1, 1.2] },
@@ -347,11 +355,14 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       p[3] =  hx; p[4] = -hy; p[5] = -hz;
       p[6] = -hx; p[7] = -hy; p[8] =  hz;
       p[9] =  hx; p[10] = -hy; p[11] = hz;
-      p[12] = -hx; p[13] = hy; p[14] = -hz;
+      p[12] = -hx; p[13] = hy; p[14] = hz;
       desc = R.ColliderDesc.convexHull(p);
     }
     if (!desc) {
       desc = R.ColliderDesc.cuboid(hx, hy, hz);
+    }
+    if ((world.bFlags[i] & BF_SOLID) === 0) {
+      desc.setSensor(true);
     }
     desc.setDensity(Math.max(0.1, world.bDensity[i] || 1.0));
     desc.setFriction(Math.max(0.02, Math.min(1.5, world.bFriction[i] || 0.55)));
@@ -698,15 +709,19 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       return;
     }
     if (anchored) {
-      rb.setBodyType(R.RigidBodyType.Fixed, true);
+      const isMoving = (world.bFlags[idx] & BF_MOVING) !== 0;
+      rb.setBodyType(isMoving ? R.RigidBodyType.KinematicPositionBased : R.RigidBodyType.Fixed, true);
       this.scratchVec.x = 0;
       this.scratchVec.y = 0;
       this.scratchVec.z = 0;
       rb.setLinvel(this.scratchVec, true);
       rb.setAngvel(this.scratchVec, true);
-      this.staticColliderPresent[idx] = 1;
+      this.staticColliderPresent[idx] = isMoving ? 0 : 1;
       const pos = this.dynamicBrickList.indexOf(idx);
       if (pos >= 0) this.dynamicBrickList.splice(pos, 1);
+      if (isMoving && !this.kinematicBrickList.includes(idx)) {
+        this.kinematicBrickList.push(idx);
+      }
     } else {
       rb.setBodyType(R.RigidBodyType.Dynamic, true);
       rb.setLinearDamping(0.12);
@@ -1219,9 +1234,16 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
         for (let i = 0; i < this.dynamicBrickList.length; i++) {
           const b = this.dynamicBrickList[i];
           if (!world.bActive[b]) continue;
-          const hx = world.bHalfX[b] + PLAYER_HALF_W + 0.25;
-          const hy = world.bHalfY[b];
-          const hz = world.bHalfZ[b] + PLAYER_HALF_W + 0.25;
+          const qo = b * 4;
+          const qx = world.bQuat[qo], qy = world.bQuat[qo + 1], qz = world.bQuat[qo + 2];
+          const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
+          const bhx = world.bHalfX[b], bhy = world.bHalfY[b], bhz = world.bHalfZ[b];
+          const xx = qx * qx, yy = qy * qy, zz = qz * qz;
+          const xy = qx * qy, xz = qx * qz, yz = qy * qz;
+          const wx = qw * qx, wy = qw * qy, wz = qw * qz;
+          const hx = Math.abs(1 - 2 * (yy + zz)) * bhx + Math.abs(2 * (xy - wz)) * bhy + Math.abs(2 * (xz + wy)) * bhz + PLAYER_HALF_W + 0.25;
+          const hy = Math.abs(2 * (xy + wz)) * bhx + Math.abs(1 - 2 * (xx + zz)) * bhy + Math.abs(2 * (yz - wx)) * bhz;
+          const hz = Math.abs(2 * (xz - wy)) * bhx + Math.abs(2 * (yz + wx)) * bhy + Math.abs(1 - 2 * (xx + yy)) * bhz + PLAYER_HALF_W + 0.25;
           const tx = world.bPosX[b];
           const ty = world.bPosY[b];
           const tz = world.bPosZ[b];
@@ -1245,6 +1267,7 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
     }
 
     // 3b. VehicleSeat driving: traverse weld graph via BFS from seatB to drive coupled hinge/motor wheels & steer chassis
+    this.activeDriveMotors.clear();
     let drivenCount = 0;
     for (let p = 0; p < MAX_PLAYERS; p++) {
       if (!world.pConnected[p] || !world.pAlive[p]) continue;
@@ -1335,7 +1358,9 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
             : 18.0;
           const maxTorque = rec.motorMaxTorque ?? 24.0;
           const diffDrive = throttle + steer * sideSign * 0.65;
-          (je.handle as RAPIER_NS.RevoluteImpulseJoint).configureMotorVelocity(-diffDrive * maxSpeed * dir, maxTorque);
+          const revHandle = je.handle as RAPIER_NS.RevoluteImpulseJoint;
+          revHandle.configureMotorVelocity(-diffDrive * maxSpeed * dir, maxTorque);
+          this.activeDriveMotors.add(revHandle);
           hasDriveMotor = true;
         }
       }
@@ -1360,6 +1385,18 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
         }
       }
     }
+
+    // Zero any vehicle drive motors whose seat was vacated this tick so empty vehicles stop driving
+    if (this.prevDriveMotors.size > 0) {
+      for (const prevMotor of this.prevDriveMotors) {
+        if (!this.activeDriveMotors.has(prevMotor)) {
+          try { prevMotor.configureMotorVelocity(0, 0); } catch { /* joint removed */ }
+        }
+      }
+    }
+    const tmpMotors = this.prevDriveMotors;
+    this.prevDriveMotors = this.activeDriveMotors;
+    this.activeDriveMotors = tmpMotors;
 
     // 4. Sleeping Fast-Path: skip 2 Rapier fixed substeps when all dynamic bodies are asleep and no ragdolls/kinematics/motors are active!
     let anyAwake = this.ragdolls.length > 0 || hasActiveKinematic;

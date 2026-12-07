@@ -2353,6 +2353,7 @@ export class RoadblocksStudioEngine {
     window.addEventListener('mouseup', this.onUp);
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('blur', this.onBlur);
     window.addEventListener('resize', this.onResize);
   }
 
@@ -2403,7 +2404,7 @@ export class RoadblocksStudioEngine {
         const t = -ray.oy / ray.dy;
         this.placePartAt(this.snap(ray.ox + ray.dx * t), 0, this.snap(ray.oz + ray.dz * t));
       }
-    } else if (this.tool === 'select' || this.tool === 'move' || this.tool === 'resize' || this.tool === 'boxfill') {
+    } else if (this.tool === 'select' || this.tool === 'move' || this.tool === 'resize' || this.tool === 'rotate' || this.tool === 'boxfill') {
       if (hit) {
         if (e.shiftKey) {
           if (this.selectedIndices.has(hit.idx)) this.selectedIndices.delete(hit.idx);
@@ -2482,13 +2483,13 @@ export class RoadblocksStudioEngine {
     const isEditing = (el: HTMLElement | null) =>
       !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
     if (isEditing(target) || isEditing(active)) return;
-    if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') { e.preventDefault(); this.undo(); return; }
+    if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') { e.preventDefault(); if (e.shiftKey) this.redo(); else this.undo(); return; }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyY') { e.preventDefault(); this.redo(); return; }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyC') { e.preventDefault(); this.copySelected(); return; }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV') { e.preventDefault(); this.pasteClipboard(); return; }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyA') { e.preventDefault(); this.selectAll(); return; }
-    if (e.code === 'KeyF') { e.preventDefault(); this.focusSelected(); return; }
-    if (e.code === 'KeyR') { e.preventDefault(); this.rotateSelected(); return; }
+    if (e.code === 'KeyF' && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); this.focusSelected(); return; }
+    if (e.code === 'KeyR' && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); this.rotateSelected(); return; }
     if (e.code === 'KeyG' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); this.dropSelectedToGround(); return; }
     if (e.code === 'KeyM' && !e.ctrlKey && !e.metaKey) { e.preventDefault(); this.mirrorSelected(e.shiftKey ? 'z' : 'x'); return; }
     if (e.code === 'Delete' || e.code === 'Backspace') { this.deleteSelected(); return; }
@@ -2517,6 +2518,12 @@ export class RoadblocksStudioEngine {
   };
 
   private onKeyUp = (e: KeyboardEvent) => this.keys.delete(e.code);
+
+  private onBlur = () => {
+    this.keys.clear();
+    this.rightDrag = false;
+    if (this.drag) this.endDrag();
+  };
 
   private onResize = () => {
     if (this.disposed || !this.renderer) return;
@@ -2765,6 +2772,7 @@ export class RoadblocksStudioEngine {
       window.removeEventListener('mouseup', this.onUp);
       window.removeEventListener('keydown', this.onKeyDown);
       window.removeEventListener('keyup', this.onKeyUp);
+      window.removeEventListener('blur', this.onBlur);
       window.removeEventListener('resize', this.onResize);
     }
     this.renderer?.dispose();

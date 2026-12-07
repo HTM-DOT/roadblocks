@@ -178,8 +178,7 @@ function buildReferenceBricks(
     const qy = world.bQuat[qo + 1];
     const qz = world.bQuat[qo + 2];
     const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
-    const is90Y = Math.abs(qy) <= 1e-4 || Math.abs(Math.abs(qy) - Math.SQRT1_2) <= 1e-3 || Math.abs(Math.abs(qy) - 1) <= 1e-3;
-    const hasQuat = isDyn || Math.abs(qx) > 1e-4 || Math.abs(qz) > 1e-4 || (!is90Y && Math.abs(qy) > 1e-4);
+    const hasQuat = isDyn || Math.abs(qx) > 1e-4 || Math.abs(qy) > 1e-4 || Math.abs(qz) > 1e-4;
     const a = world.bAlpha[i];
     let r = world.bColR[i];
     let g = world.bColG[i];
@@ -1487,10 +1486,18 @@ test('10. WebGL2 compile() checks COMPILE_STATUS and LINK_STATUS and throws with
   const failCompileCanvas = {
     getContext: (id: string) => (id === 'webgl2' ? failCompileGl : null),
   } as unknown as HTMLCanvasElement;
+  const compileFn = (WebGL2FallbackRenderer.prototype as unknown as {
+    compile: (vs: string, fs: string) => WebGLProgram;
+  }).compile;
   assert.throws(
-    () => WebGL2FallbackRenderer.create(failCompileCanvas),
+    () => compileFn.call({ gl: failCompileGl }, 'vs', 'fs'),
     /syntax error in vertex shader/,
-    'WebGL2FallbackRenderer.create should throw with shader info log on compile failure'
+    'WebGL2FallbackRenderer.compile should throw with shader info log on compile failure'
+  );
+  assert.equal(
+    WebGL2FallbackRenderer.create(failCompileCanvas),
+    null,
+    'WebGL2FallbackRenderer.create should catch compile failure and return null'
   );
 
   const failLinkGl = makeBaseGl({
@@ -1501,9 +1508,14 @@ test('10. WebGL2 compile() checks COMPILE_STATUS and LINK_STATUS and throws with
     getContext: (id: string) => (id === 'webgl2' ? failLinkGl : null),
   } as unknown as HTMLCanvasElement;
   assert.throws(
-    () => WebGL2FallbackRenderer.create(failLinkCanvas),
+    () => compileFn.call({ gl: failLinkGl }, 'vs', 'fs'),
     /varying mismatch at link time/,
-    'WebGL2FallbackRenderer.create should throw with program info log on link failure'
+    'WebGL2FallbackRenderer.compile should throw with program info log on link failure'
+  );
+  assert.equal(
+    WebGL2FallbackRenderer.create(failLinkCanvas),
+    null,
+    'WebGL2FallbackRenderer.create should catch link failure and return null'
   );
 });
 
@@ -1850,20 +1862,21 @@ test('18. (P2 #21 & #22) cachedVisibleTransp geometric growth and translucent di
   assert.equal(batches.cylTranspVersion, ctVer1);
   assert.equal(batches.cwTranspVersion, cwtVer1);
 
-  // Frame 3: add dynamic particles -> static brickTransp prefix stays sorted & untouched (tail-only GPU upload!)
+  // Frame 3: add dynamic particles -> global back-to-front sort interleaves dynamic particles with static transparents
   const btFullVer1 = batches.brickTranspVersion;
   w.ptActive[0] = 1; w.ptLife[0] = 0.5; w.ptMaxLife[0] = 1.0; w.ptSize[0] = 0.5;
   w.ptPosX[0] = 0; w.ptPosY[0] = 3; w.ptPosZ[0] = 2;
   w.ptActive[1] = 1; w.ptLife[1] = 0.5; w.ptMaxLife[1] = 1.0; w.ptSize[1] = 0.5;
   w.ptPosX[1] = 0; w.ptPosY[1] = 3; w.ptPosZ[1] = -8;
   batches.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
-  assert.equal(batches.staticBrickTranspVersion, btVer1, 'dynamic particles must NOT bump staticBrickTranspVersion');
-  assert.notEqual(batches.brickTranspVersion, btFullVer1, 'brickTranspVersion must bump when dynamic particle tail changes');
-  assert.equal(batches.brickTranspCount, batches.staticBrickTranspCount + 2, '2 particles emitted into dynamic tail');
-  // Dynamic particle tail must itself be sorted back-to-front relative to camera (camZ = 38 -> z=-8 farther than z=2)
-  const p0z = batches.brickTransp[batches.staticBrickTranspCount * INSTANCE_FLOATS + 14];
-  const p1z = batches.brickTransp[(batches.staticBrickTranspCount + 1) * INSTANCE_FLOATS + 14];
-  assert.ok(p0z < p1z, `dynamic particle tail sorted farthest-first: got ${p0z} then ${p1z}`);
+  assert.notEqual(batches.staticBrickTranspVersion, btVer1, 'global brickTransp sort bumps staticBrickTranspVersion for full upload');
+  assert.notEqual(batches.brickTranspVersion, btFullVer1, 'brickTranspVersion must bump when dynamic particles are present');
+  assert.equal(batches.brickTranspCount, batches.staticBrickTranspCount + 2, '2 particles emitted into brickTransp');
+  // Global sort: farthest particle (z=-8) must be index 0 before z=0 static bricks, nearest (z=2) must be last!
+  const firstZ = batches.brickTransp[14];
+  const lastZ = batches.brickTransp[(batches.brickTranspCount - 1) * INSTANCE_FLOATS + 14];
+  assert.equal(firstZ, -8, `farthest particle (z=-8) must sort before static bricks, got ${firstZ}`);
+  assert.equal(lastZ, 2, `nearest particle (z=2) must sort after static bricks, got ${lastZ}`);
   // Other 4 translucent batches were unaffected -> versions stay unchanged!
   assert.equal(batches.wedgeTranspVersion, wtVer1);
   assert.equal(batches.sphereTranspVersion, stVer1);
@@ -2530,4 +2543,178 @@ test('32×32 shirt LOD: far camera samples at 16×16', () => {
   };
   assert.equal(count(12, true) - count(12, false), 32 * 8, 'near: full 32 rows');
   assert.equal(count(60, true) - count(60, false), 16 * 8, 'far: 16 rows of every-other-column samples');
+});
+
+test('Block 2 P1/P2: projectWorldToScreen zeroToOneDepth, sanitizeAvatar live fallback, dedupe & rotated LIVE_HAT_TOP, zero degenerate mesh triangles', async () => {
+  // 1. projectWorldToScreen zeroToOneDepth
+  const { projectWorldToScreen } = await import('./math');
+  const out = new Float32Array(3);
+  const vp = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -0.5, 1]); // maps (0,0,0) -> ndcZ = -0.5
+  assert.equal(projectWorldToScreen(out, vp, 0, 0, 0, 800, 600, false), true, 'OpenGL [-1,1] accepts ndcZ=-0.5');
+  assert.equal(projectWorldToScreen(out, vp, 0, 0, 0, 800, 600, true), false, 'WebGPU [0,1] rejects ndcZ=-0.5');
+
+  // 2. sanitizeAvatar safe fallback for unregistered live IDs >= 200
+  const av = await import('./avatar');
+  const san = av.sanitizeAvatar({ face: 205, hat: 210, tshirt: 220 });
+  assert.equal(san.face, 0, 'unregistered live face >= 200 must fall back to 0, not modulo');
+  assert.equal(san.hat, 0, 'unregistered live hat >= 200 must fall back to 0, not modulo');
+  assert.equal(san.tshirt, 0, 'unregistered live tshirt >= 200 must fall back to 0, not modulo');
+
+  // 3. registerLiveHats dedupe & rotation-aware LIVE_HAT_TOP
+  try {
+    const hatCountBefore = av.HAT_DEFS.filter((h) => h.id === 240).length;
+    assert.equal(hatCountBefore, 0);
+    av.registerLiveHats([
+      { id: 240, name: 'First', desc: '', currency: 'free', price: 0, creator: 'Klautthe', previewHex: '#ff0000', parts: [{ s: 'cyl', p: [0, 0.5, 0], d: [0.2, 0.2, 2.0], c: '#ff0000' }] },
+      { id: 240, name: 'Rotated', desc: '', currency: 'free', price: 0, creator: 'Klautthe', previewHex: '#00ff00', parts: [{ s: 'cyl', p: [0, 0.5, 0], d: [0.2, 0.2, 2.0], c: '#00ff00', r: [Math.PI / 2, 0, 0] }] },
+    ]);
+    assert.equal(av.HAT_DEFS.filter((h) => h.id === 240).length, 1, 'duplicate live hat IDs must be deduped');
+    assert.ok(av.liveHatTop(240) > 1.4, `rotated live hat top should include rotated depth (~1.5), got ${av.liveHatTop(240)}`);
+  } finally {
+    av.registerLiveHats([]);
+  }
+
+  // 4. Zero degenerate (0-area) triangles in lathe & sphere meshes
+  const meshes = await import('./meshes');
+  for (const [name, m] of [
+    ['R6Head', meshes.buildR6HeadMesh()],
+    ['Sphere', meshes.buildSphereMesh()],
+    ['Cylinder', meshes.buildCylinderMesh()],
+    ['Cone', meshes.buildConeMesh()],
+    ['Frustum', meshes.buildFrustumMesh()],
+  ] as const) {
+    let degen = 0;
+    for (let t = 0; t < m.indexCount; t += 3) {
+      const a = m.indices[t] * 8, b = m.indices[t + 1] * 8, c = m.indices[t + 2] * 8;
+      const abx = m.vertices[b] - m.vertices[a], aby = m.vertices[b + 1] - m.vertices[a + 1], abz = m.vertices[b + 2] - m.vertices[a + 2];
+      const acx = m.vertices[c] - m.vertices[a], acy = m.vertices[c + 1] - m.vertices[a + 1], acz = m.vertices[c + 2] - m.vertices[a + 2];
+      const cx = aby * acz - abz * acy, cy = abz * acx - abx * acz, cz = abx * acy - aby * acx;
+      if (Math.hypot(cx, cy, cz) < 1e-10) degen++;
+    }
+    assert.equal(degen, 0, `${name} mesh must have 0 degenerate triangles, found ${degen}`);
+  }
+});
+
+test('Block 2 P1/P2: bQuat 90deg Y preserved, MAX_HEAD_INST overflow safe, 5-segment static spheres/props, lightweight caps', () => {
+  // 1. 90-degree Y bQuat preserved even when bRotY === 0
+  const w = new WorldState();
+  const idx = w.addBrick(0, 2, 0, 4, 1, 2, 0.8, 0.2, 0.2, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w.bRotY[idx] = 0;
+  w.bQuat[idx * 4] = 0;
+  w.bQuat[idx * 4 + 1] = Math.SQRT1_2;
+  w.bQuat[idx * 4 + 2] = 0;
+  w.bQuat[idx * 4 + 3] = Math.SQRT1_2;
+  w.renderStaticVersion++;
+
+  const batches = new RenderBatches();
+  batches.buildFromWorld(w, -1);
+  // 90 deg Y rotation puts column 0 along -Z (m[0] ~= 0, m[2] ~= -4)
+  assert.ok(Math.abs(batches.brickOpaque[0]) < 1e-4, `m[0] should be ~0 for 90deg Y quat, got ${batches.brickOpaque[0]}`);
+  assert.ok(Math.abs(Math.abs(batches.brickOpaque[2]) - 4) < 1e-3, `|m[2]| should be ~4 for 90deg Y quat, got ${batches.brickOpaque[2]}`);
+
+  // 2. MAX_HEAD_INST overflow in debris must NOT leak MAT_HEAD into brickOpaque
+  const w2 = new WorldState();
+  for (let i = 0; i < 60; i++) {
+    w2.dActive[i] = 1;
+    w2.dMat[i] = 3; // MAT_HEAD
+    w2.dPosX[i] = i * 2; w2.dPosY[i] = 2; w2.dPosZ[i] = 0;
+    w2.dHalfX[i] = 0.59; w2.dHalfY[i] = 0.59; w2.dHalfZ[i] = 0.59;
+    w2.dQuat[i * 4 + 3] = 1;
+  }
+  const smallBatches = new RenderBatches({ head: 8, brickOpaque: 64, brickTransp: 32, wedgeOpaque: 16, wedgeTransp: 16, sphere: 32, prop: 32 });
+  assert.equal(smallBatches.brickOpaque.length, 64 * INSTANCE_FLOATS, 'lightweight RenderBatches caps honored');
+  smallBatches.buildFromWorld(w2, -1);
+  assert.equal(smallBatches.headCount, 8, 'headCount capped at maxHeadInst');
+  assert.equal(smallBatches.brickOpaqueCount, 0, 'overflowed MAT_HEAD debris must NOT fall through to brickOpaque');
+
+  // 3. 5-segment static spheres & props
+  const w3 = new WorldState();
+  for (let i = 0; i < 66; i++) {
+    w3.addBrick((i % 11) * 3 - 15, 2, -20 - Math.floor(i / 11) * 3, 2, 2, 2, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  const farSp = w3.addBrick(0, 10, -400, 4, 4, 4, 0.2, 0.8, 0.2, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w3.bShape[farSp] = SHAPE_SPHERE;
+  const nearSp = w3.addBrick(0, 2, -20, 2, 2, 2, 0.8, 0.2, 0.2, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w3.bShape[nearSp] = SHAPE_SPHERE;
+  const backSp = w3.addBrick(0, 2, 55, 2, 2, 2, 0.2, 0.2, 0.8, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w3.bShape[backSp] = SHAPE_SPHERE;
+
+  const cam = makeCamera(0, 25, 45, 0, 2, 0);
+  const segBatches = new RenderBatches();
+  segBatches.buildFromWorld(w3, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+  assert.equal(segBatches.spheresStaticCount, 3);
+  assert.equal(segBatches.staticSphereShadowStart, 1, 'far cam-only sphere in Seg0 [0..1)');
+  assert.equal(segBatches.staticSphereMainEnd, 2, 'behind-cam shadow-only sphere in Seg3/4 [2..3)');
+});
+
+test('Block 2 P1/P2: WebGL2 FBO status check + leak prevention, MAX_TEXTURE_SIZE shadowRes clamp, idempotent dispose & baseInstance', () => {
+  let deletedFbos = 0;
+  let deletedTexs = 0;
+  let baseInstCalls = 0;
+  const baseInstExt = {
+    drawElementsInstancedBaseVertexBaseInstanceWEBGL: () => { baseInstCalls++; },
+  };
+  const mockGl: Record<string, unknown> = {
+    VERTEX_SHADER: 0x8b31, FRAGMENT_SHADER: 0x8b30, COMPILE_STATUS: 0x8b81, LINK_STATUS: 0x8b82,
+    ARRAY_BUFFER: 0x8892, ELEMENT_ARRAY_BUFFER: 0x8893, UNIFORM_BUFFER: 0x8a11,
+    STATIC_DRAW: 0x88e4, DYNAMIC_DRAW: 0x88e8, INVALID_INDEX: 0xffffffff,
+    MAX_TEXTURE_SIZE: 0x0d33,
+    FLOAT: 0x1406, UNSIGNED_SHORT: 0x1403, UNSIGNED_BYTE: 0x1401, TRIANGLES: 0x0004,
+    DEPTH_TEST: 0x0b71, CULL_FACE: 0x0b44, BACK: 0x0405, LEQUAL: 0x0203, LESS: 0x0201, BLEND: 0x0be2,
+    SRC_ALPHA: 0x0302, ONE_MINUS_SRC_ALPHA: 0x0303, POLYGON_OFFSET_FILL: 0x8037,
+    COLOR_BUFFER_BIT: 0x4000, DEPTH_BUFFER_BIT: 0x0100, TEXTURE_2D: 0x0de1, TEXTURE1: 0x84c1, TEXTURE2: 0x84c2,
+    TEXTURE_MIN_FILTER: 0x2801, TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_WRAP_S: 0x2802, TEXTURE_WRAP_T: 0x2803, CLAMP_TO_EDGE: 0x812f, NEAREST: 0x2600,
+    LINEAR: 0x2601, DEPTH_COMPONENT24: 0x81a6, DEPTH_COMPONENT: 0x1902, UNSIGNED_INT: 0x1405,
+    FRAMEBUFFER: 0x8d40, DEPTH_ATTACHMENT: 0x8d00, NONE: 0, RGBA: 0x1908,
+    TEXTURE_COMPARE_MODE: 0x884c, COMPARE_REF_TO_TEXTURE: 0x884e, TEXTURE_COMPARE_FUNC: 0x884d,
+    FRAMEBUFFER_COMPLETE: 0x8cd5, FRAMEBUFFER_INCOMPLETE_ATTACHMENT: 0x8cd6,
+    drawingBufferWidth: 800, drawingBufferHeight: 600,
+    getParameter: (p: number) => (p === 0x0d33 ? 1024 : 0),
+    getExtension: (name: string) => (name === 'WEBGL_draw_instanced_base_vertex_base_instance' ? baseInstExt : null),
+    createShader: () => ({}), shaderSource: () => {}, compileShader: () => {},
+    getShaderParameter: () => true, getShaderInfoLog: () => '',
+    createProgram: () => ({}), attachShader: () => {}, linkProgram: () => {},
+    getProgramParameter: () => true, getProgramInfoLog: () => '', deleteShader: () => {}, deleteProgram: () => {},
+    getUniformLocation: () => ({}), getUniformBlockIndex: () => 0, uniformBlockBinding: () => {},
+    createVertexArray: () => ({}), bindVertexArray: () => {}, deleteVertexArray: () => {},
+    createBuffer: () => ({}), bindBuffer: () => {}, bindBufferBase: () => {}, bufferData: () => {}, bufferSubData: () => {}, deleteBuffer: () => {},
+    enableVertexAttribArray: () => {}, vertexAttribPointer: () => {}, vertexAttribDivisor: () => {},
+    createFramebuffer: () => ({}), bindFramebuffer: () => {}, framebufferTexture2D: () => {},
+    deleteFramebuffer: () => { deletedFbos++; },
+    createTexture: () => ({}), bindTexture: () => {}, texImage2D: () => {}, texParameteri: () => {},
+    deleteTexture: () => { deletedTexs++; },
+    checkFramebufferStatus: () => 0x8cd6, // force incomplete FBO -> must delete both FBO & tex!
+    drawBuffers: () => {}, readBuffer: () => {},
+    enable: () => {}, disable: () => {}, cullFace: () => {}, depthMask: () => {}, depthFunc: () => {},
+    blendFunc: () => {}, colorMask: () => {}, clearColor: () => {}, clear: () => {}, viewport: () => {},
+    useProgram: () => {}, uniform1i: () => {}, uniform2f: () => {}, uniformMatrix4fv: () => {},
+    activeTexture: () => {}, drawArrays: () => {}, drawElementsInstanced: () => {},
+  };
+  const mockCanvas = {
+    width: 800, height: 600,
+    getContext: (id: string) => (id === 'webgl2' ? mockGl : null),
+    addEventListener: () => {}, removeEventListener: () => {},
+  } as unknown as HTMLCanvasElement;
+
+  const r = WebGL2FallbackRenderer.create(mockCanvas);
+  assert.ok(r, 'WebGL2FallbackRenderer.create succeeds even with incomplete shadow FBO');
+  assert.equal(r.shadowRes, 1024, 'shadowRes clamped to MAX_TEXTURE_SIZE (1024)');
+  assert.equal(deletedFbos, 1, 'incomplete shadow FBO deleted without leak');
+  assert.equal(deletedTexs, 1, 'incomplete shadow texture deleted without leak');
+
+  // Verify baseInstance extension path
+  (r as unknown as { drawUploadedMeshRange: (m: unknown, first: number, count: number) => void }).drawUploadedMeshRange(
+    (r as unknown as { meshBrickOpaque: unknown }).meshBrickOpaque,
+    5,
+    3
+  );
+  assert.equal(baseInstCalls, 1, 'WEBGL_draw_instanced_base_vertex_base_instance used when available');
+
+  // Idempotent dispose sets contextLost = true and does not double-delete
+  r.dispose();
+  const delTexAfterFirst = deletedTexs;
+  r.dispose();
+  assert.equal(deletedTexs, delTexAfterFirst, 'second dispose() must be a no-op');
+  assert.equal((r as unknown as { contextLost: boolean }).contextLost, true, 'dispose() must set contextLost=true');
 });

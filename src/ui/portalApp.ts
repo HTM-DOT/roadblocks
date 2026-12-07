@@ -347,7 +347,7 @@ export class BloxPortalApp {
   private buildShell(): void {
     document.body.dataset.appMode = platformApi.isOfflineMode() ? 'offline' : 'online';
     this.root.innerHTML = `
-      <div id="portal-shell" class="min-h-screen flex flex-col bg-[#e3e6ea]">
+      <div id="portal-shell" class="min-h-screen flex flex-col bg-[var(--color-rb-bg)]">
         <header id="portal-topbar" class="rbx-topbar sticky top-0 z-[45]"></header>
         <div id="portal-cold-banner" class="hidden bg-[#1e5ba8] text-white text-xs border-b border-[#0d3466] px-4 py-1.5"></div>
         <div id="portal-live-notices"></div>
@@ -355,7 +355,7 @@ export class BloxPortalApp {
         <footer id="portal-footer" class="rbx-footer mt-8">
           <nav class="rbx-footer-links" aria-label="Footer">
             ${(['games', 'catalog', 'create', 'avatar', 'leaderboards'] as const).map((p) =>
-              `<button type="button" data-foot-nav="${p}" class="rbx-footer-link">${{ games: 'Games', catalog: 'Catalog', create: 'Create', avatar: 'Avatar', leaderboards: 'Leaderboards' }[p]}</button>`).join('')}
+              `<button type="button" data-foot-nav="${p}" class="rbx-footer-link${p === 'leaderboards' && platformApi.isOfflineMode() ? ' hidden' : ''}">${{ games: 'Games', catalog: 'Catalog', create: 'Create', avatar: 'Avatar', leaderboards: 'Leaderboards' }[p]}</button>`).join('')}
           </nav>
           <p class="rbx-footer-meta">Official accounts: <strong>Roadblocks</strong>, <strong>Klautthe</strong> and <strong>Jemni</strong></p>
           <p class="rbx-footer-meta">ROADBLOCKS · classic bricks, 3D Studio and visual block scripting</p>
@@ -442,9 +442,9 @@ export class BloxPortalApp {
     this.modalHostEl.innerHTML = `
       <div id="rb-mode-chooser" class="fixed inset-0 z-[70] bg-[#0f172ae6] flex items-center justify-center p-4">
         <div role="dialog" aria-modal="true" aria-label="Choose Roadblocks Mode" class="w-full max-w-3xl bg-[#ffffff] border-2 border-[#0f172a] rounded-md shadow-2xl overflow-hidden">
-          <div class="bg-[#134a8a] text-white px-6 py-4 flex items-center justify-between">
+          <div class="bg-rb-blue-dark text-white px-6 py-4 flex items-center justify-between">
             <div class="flex items-center gap-3">
-              <span class="bg-[#cc2419] border border-black/40 px-2.5 py-1 rounded-xs font-black tracking-wider text-base">ROADBLOCKS</span>
+              <span class="bg-rb-brand border border-black/40 px-2.5 py-1 rounded-xs font-bold tracking-wider text-base">ROADBLOCKS</span>
               <span class="text-sm font-bold text-blue-100">Choose Your Mode</span>
             </div>
             <span class="text-xs text-blue-200">Switch anytime from the top bar</span>
@@ -454,8 +454,8 @@ export class BloxPortalApp {
               <div>
                 <div class="bg-gradient-to-b from-[#1d64b3] to-[#134a8a] text-white px-4 py-3">
                   <div class="flex items-center justify-between">
-                    <span class="font-extrabold text-base">Roadblocks Online</span>
-                    <span class="px-2 py-0.5 rounded-full bg-[#15803d] text-rb-sm font-extrabold inline-flex items-center gap-1"><span class="rb-dot"></span>ONLINE</span>
+                    <span class="font-bold text-base">Roadblocks Online</span>
+                    <span class="px-2 py-0.5 rounded-full bg-[#15803d] text-rb-sm font-bold inline-flex items-center gap-1"><span class="rb-dot"></span>ONLINE</span>
                   </div>
                   <div class="text-xs text-blue-100 mt-0.5">Connected Platform &amp; Live Multiplayer</div>
                 </div>
@@ -467,7 +467,7 @@ export class BloxPortalApp {
                 </ul>
               </div>
               <div class="p-4 pt-0">
-                <button id="mc-online" type="button" class="rbx-btn-blue w-full py-2.5 rounded text-sm font-extrabold">Enter Roadblocks Online</button>
+                <button id="mc-online" type="button" class="rbx-btn-blue w-full py-2.5 rounded text-sm font-bold">Enter Roadblocks Online</button>
               </div>
             </div>
 
@@ -475,8 +475,8 @@ export class BloxPortalApp {
               <div>
                 <div class="bg-gradient-to-b from-[#343d4b] to-[#1d232c] border-t-4 border-[#f59e0b] text-white px-4 py-3">
                   <div class="flex items-center justify-between">
-                    <span class="font-extrabold text-base">Offline Sandbox</span>
-                    <span class="px-2 py-0.5 rounded-full bg-rb-warning text-rb-sm font-extrabold inline-flex items-center gap-1"><span class="rb-dot"></span>LOCAL</span>
+                    <span class="font-bold text-base">Offline Sandbox</span>
+                    <span class="px-2 py-0.5 rounded-full bg-rb-warning text-rb-sm font-bold inline-flex items-center gap-1"><span class="rb-dot"></span>LOCAL</span>
                   </div>
                   <div class="text-xs text-amber-200 mt-0.5">Zero Server Required · Local Builds &amp; Bots</div>
                 </div>
@@ -488,7 +488,7 @@ export class BloxPortalApp {
                 </ul>
               </div>
               <div class="p-4 pt-0">
-                <button id="mc-offline" type="button" class="rbx-btn-amber w-full py-2.5 rounded text-sm font-extrabold">Launch Offline Sandbox</button>
+                <button id="mc-offline" type="button" class="rbx-btn-amber w-full py-2.5 rounded text-sm font-bold">Launch Offline Sandbox</button>
               </div>
             </div>
           </div>
@@ -533,11 +533,11 @@ export class BloxPortalApp {
       const ends = n.endsAt ? (left > 86_400_000 ? Math.ceil(left / 86_400_000) + 'd left' : Math.ceil(left / 3_600_000) + 'h left') : '';
       return '<div class="text-white text-xs border-b border-black/20 px-4 py-2" style="background:' + bg + '">'
         + '<div class="max-w-[1180px] mx-auto flex flex-wrap items-center gap-x-3 gap-y-1">'
-        + '<strong class="font-extrabold">' + esc(n.title) + '</strong>'
+        + '<strong class="font-bold">' + esc(n.title) + '</strong>'
         + (n.body ? '<span class="opacity-95">' + esc(n.body) + '</span>' : '')
         + (ends ? '<span class="opacity-80 font-bold">' + ends + '</span>' : '')
         + '<span class="ml-auto flex items-center gap-2">'
-        + '<button type="button" data-live-dismiss="' + esc(n.id) + '" aria-label="Dismiss" class="opacity-80 hover:opacity-100 font-extrabold cursor-pointer px-2.5 py-1.5 min-w-[32px] min-h-[32px] inline-flex items-center justify-center">&times;</button></span>'
+        + '<button type="button" data-live-dismiss="' + esc(n.id) + '" aria-label="Dismiss" class="opacity-80 hover:opacity-100 font-bold cursor-pointer px-2.5 py-1.5 min-w-[32px] min-h-[32px] inline-flex items-center justify-center">&times;</button></span>'
         + '</div></div>';
     }).join('');
     this.liveNoticesEl.querySelectorAll<HTMLButtonElement>('[data-live-dismiss]').forEach((b) => b.addEventListener('click', () => {
@@ -624,7 +624,7 @@ export class BloxPortalApp {
           <span class="font-bold">${esc(platformApi.lastConnectError || 'Roadblocks Online server unreachable.')}</span>
           <div class="flex gap-2">
             <button id="cb-retry" type="button" class="bg-white/20 hover:bg-white/30 px-2.5 py-0.5 rounded font-bold cursor-pointer">Retry Online</button>
-            <button id="cb-offline" type="button" class="bg-[#f59e0b] text-[#111827] px-2.5 py-0.5 rounded font-extrabold cursor-pointer">Switch to Offline Sandbox</button>
+            <button id="cb-offline" type="button" class="bg-[#f59e0b] text-[#111827] px-2.5 py-0.5 rounded font-bold cursor-pointer">Switch to Offline Sandbox</button>
           </div>
         </div>
       `;
@@ -681,6 +681,8 @@ export class BloxPortalApp {
 
     this.topbarEl.className = isOffline ? 'rbx-topbar-offline sticky top-0 z-[45]' : 'rbx-topbar sticky top-0 z-[45]';
     document.body.dataset.appMode = isOffline ? 'offline' : 'online';
+    const lbFootBtn = this.root.querySelector<HTMLElement>('[data-foot-nav="leaderboards"]');
+    if (lbFootBtn) lbFootBtn.classList.toggle('hidden', isOffline);
     this.renderThemeDeco();
 
     const navBtn = (id: PortalPage, label: string, badge = 0) => {
@@ -695,17 +697,17 @@ export class BloxPortalApp {
       </button>`;
     };
 
-    const pillBg = isOffline ? 'bg-[#1a2029]' : 'bg-[#0c315e]';
+    const pillBg = isOffline ? 'bg-[#1a2029]' : 'bg-rb-navy';
 
     this.topbarEl.innerHTML = `
       <div class="max-w-[1440px] mx-auto px-2 sm:px-4 h-12 flex items-center justify-between gap-1.5 sm:gap-2">
         <div class="flex items-center gap-2 min-w-0">
           <button id="nav-brand" type="button" class="flex items-center cursor-pointer shrink-0">
-            <span class="inline-flex items-center justify-center bg-[#cc2419] border border-[#12161c] rounded-xs px-1.5 sm:px-2 py-0.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.4)]">
-              <span class="font-black text-white text-xs sm:text-sm tracking-wider">ROADBLOCKS</span>
+            <span class="inline-flex items-center justify-center bg-rb-brand border border-[#12161c] rounded-xs px-1.5 sm:px-2 py-0.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.4)]">
+              <span class="font-bold text-white text-xs sm:text-sm tracking-wider">ROADBLOCKS</span>
             </span>
           </button>
-          <button id="nav-mobile-toggle" type="button" aria-label="${mobileMenuLabel}" aria-expanded="${this.mobileMenuOpen ? 'true' : 'false'}" aria-controls="nav-mobile-drawer" class="xl:hidden relative bg-white/15 hover:bg-white/25 border border-white/25 rounded px-2.5 py-2 min-w-[36px] min-h-[36px] inline-flex items-center justify-center text-white text-xs font-black cursor-pointer">${uiIcon('menu')}${mobilePendingTotal > 0 ? `<span id="nav-mobile-badge" class="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-rb-danger text-white text-[11px] leading-4 font-bold tabular-nums">${mobilePendingTotal > 99 ? '99+' : mobilePendingTotal}</span>` : ''}</button>
+          <button id="nav-mobile-toggle" type="button" aria-label="${mobileMenuLabel}" aria-expanded="${this.mobileMenuOpen ? 'true' : 'false'}" aria-controls="nav-mobile-drawer" class="xl:hidden relative bg-white/15 hover:bg-white/25 border border-white/25 rounded px-2.5 py-2 min-w-[36px] min-h-[36px] inline-flex items-center justify-center text-white text-xs font-bold cursor-pointer">${uiIcon('menu')}${mobilePendingTotal > 0 ? `<span id="nav-mobile-badge" class="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-rb-danger text-white text-[11px] leading-4 font-bold tabular-nums">${mobilePendingTotal > 99 ? '99+' : mobilePendingTotal}</span>` : ''}</button>
           <nav class="hidden xl:flex items-center gap-0.5">
             ${navBtn('home', 'Home')}
             ${navBtn('games', 'Games')}
@@ -723,26 +725,26 @@ export class BloxPortalApp {
               <div id="nav-search-popover" class="absolute right-0 top-full mt-1.5 w-80 bg-[#0f294a] border-2 border-[#1b5fa8] rounded shadow-2xl p-2 z-50">
                 <input id="nav-desktop-search" type="search" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="nav-desktop-search-results" aria-label="Search places, items, players" placeholder="Search places, items, players..."
                   class="w-full bg-black/30 border border-white/25 rounded px-2.5 py-1.5 text-xs text-white placeholder-white/65 focus-visible:outline-2 focus-visible:outline-rb-tix focus-visible:outline-offset-1 focus:border-[#7dd3fc]" />
-                <div id="nav-desktop-search-results" role="listbox" class="hidden mt-1.5 w-full bg-white text-[#16202c] border-2 border-[#134a8a] rounded shadow-xl max-h-72 overflow-y-auto text-xs"></div>
+                <div id="nav-desktop-search-results" role="listbox" class="hidden mt-1.5 w-full bg-white text-[#16202c] border-2 border-rb-blue-dark rounded shadow-xl max-h-72 overflow-y-auto text-xs"></div>
               </div>
             ` : ''}
           </div>
           ${isOffline ? `<div class="relative hidden xl:block ml-1">
             <input id="nav-global-search" type="search" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="nav-search-results" aria-label="Search games and catalog" placeholder="Search games & catalog"
               class="w-36 2xl:w-52 bg-black/25 border border-white/25 rounded px-2.5 py-1 text-[11px] text-white placeholder-white/65 focus-visible:outline-2 focus-visible:outline-[#f59e0b] focus-visible:outline-offset-1 focus:bg-black/40 focus:border-[#f59e0b]" />
-            <div id="nav-search-results" role="listbox" class="hidden absolute left-0 top-full mt-1 w-72 bg-white text-[#16202c] border-2 ${isOffline ? 'border-[#343d4b]' : 'border-[#134a8a]'} rounded shadow-2xl z-50 max-h-80 overflow-y-auto text-xs"></div>
+            <div id="nav-search-results" role="listbox" class="hidden absolute left-0 top-full mt-1 w-72 bg-white text-[#16202c] border-2 ${isOffline ? 'border-[#343d4b]' : 'border-rb-blue-dark'} rounded shadow-2xl z-50 max-h-80 overflow-y-auto text-xs"></div>
           </div>` : ''}
         </div>
 
         <div class="flex items-center gap-1.5 shrink-0">
           ${isOffline
-            ? `<span id="nav-mode-badge" class="hidden 2xl:inline-flex items-center gap-1.5 bg-[#451a03] border border-[#f59e0b] rounded-full px-2.5 py-0.5 text-rb-sm font-extrabold text-[#fde68a]">
+            ? `<span id="nav-mode-badge" class="hidden 2xl:inline-flex items-center gap-1.5 bg-[#451a03] border border-[#f59e0b] rounded-full px-2.5 py-0.5 text-rb-sm font-bold text-[#fde68a]">
                  <span class="w-2 h-2 rounded-full bg-[#f59e0b]"></span>OFFLINE SANDBOX
                </span>
                <button id="nav-conn-pill" type="button" title="LAN &amp; Server Settings" aria-label="LAN and Server Settings" class="hidden md:inline-flex items-center gap-1 bg-[#1a2029] hover:bg-[#2a3240] border border-white/25 rounded px-2 py-1 text-[11px] font-bold text-amber-200 cursor-pointer">LAN / Server</button>
                <button id="nav-go-online" type="button" class="js-go-online hidden sm:inline-block rbx-btn-blue px-2.5 py-1 rounded text-[11px]">Go Online</button>`
             : `<button id="nav-conn-pill" type="button" title="Mode & Server Settings" aria-label="Mode and Server Settings (${platformApi.mode === 'online' ? 'Online' : 'Connecting'})"
-                 class="hidden md:inline-flex items-center gap-1.5 bg-[#0b2a52] hover:bg-[#0e3568] border border-white/25 rounded-full px-2.5 py-0.5 text-rb-sm font-extrabold text-rb-bux cursor-pointer">
+                 class="hidden md:inline-flex items-center gap-1.5 bg-[#0b2a52] hover:bg-[#0e3568] border border-white/25 rounded-full px-2.5 py-0.5 text-rb-sm font-bold text-rb-bux cursor-pointer">
                  <span class="w-2 h-2 rounded-full ${platformApi.mode === 'online' ? 'bg-[#2ecc40]' : 'bg-[#38bdf8]'}"></span>
                  <span class="hidden 2xl:inline">${platformApi.mode === 'online' ? 'ONLINE' : 'CONNECTING'}</span>
                </button>`
@@ -760,7 +762,7 @@ export class BloxPortalApp {
           <button id="nav-sound-toggle" type="button" data-no-click-sound aria-pressed="${isPortalSoundMuted()}" title="${isPortalSoundMuted() ? 'Unmute Portal UI Sounds' : 'Mute Portal UI Sounds'}" class="hidden sm:inline-flex items-center gap-1 ${pillBg} ${isOffline ? 'hover:bg-[#2a3240]' : 'hover:bg-[#11407a]'} border border-white/20 rounded px-2 py-1 text-[11px] font-bold text-white cursor-pointer">${isPortalSoundMuted() ? 'SFX Off' : 'SFX On'}</button>
 
           <button id="nav-currency-btn" type="button" title="Trade Currency (Tix -> R$)" class="flex items-center gap-1 sm:gap-2 ${pillBg} ${isOffline ? 'hover:bg-[#2a3240]' : 'hover:bg-[#11407a]'} border border-white/20 rounded px-1.5 sm:px-2.5 py-1 text-[11px] sm:text-xs font-bold text-white cursor-pointer">
-            <span class="text-[#ffdf33] tabular-nums" id="nav-tix">Tix: ${fmtNum(tix)}</span>
+            <span class="text-rb-tix tabular-nums" id="nav-tix">Tix: ${fmtNum(tix)}</span>
             <span class="text-white/30">|</span>
             <span class="text-[#5ee872] tabular-nums" id="nav-bux">R$: ${fmtNum(bux)}</span>
           </button>
@@ -788,7 +790,7 @@ export class BloxPortalApp {
           <div class="relative">
             <input id="nav-mobile-search" type="search" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="nav-mobile-search-results" aria-label="${isOffline ? 'Search games' : 'Search places, items, players'}" placeholder="${isOffline ? 'Search games...' : 'Search places, items, players...'}"
               class="w-full bg-black/30 border border-white/25 rounded px-2.5 py-1.5 text-xs text-white placeholder-white/65 focus-visible:outline-2 focus-visible:outline-offset-1 ${isOffline ? 'focus-visible:outline-[#f59e0b] focus:border-[#f59e0b]' : 'focus-visible:outline-rb-tix focus:border-[#7dd3fc]'}" />
-            <div id="nav-mobile-search-results" role="listbox" class="hidden mt-1 w-full bg-white text-[#16202c] border-2 ${isOffline ? 'border-[#343d4b]' : 'border-[#134a8a]'} rounded shadow-xl max-h-64 overflow-y-auto text-xs"></div>
+            <div id="nav-mobile-search-results" role="listbox" class="hidden mt-1 w-full bg-white text-[#16202c] border-2 ${isOffline ? 'border-[#343d4b]' : 'border-rb-blue-dark'} rounded shadow-xl max-h-64 overflow-y-auto text-xs"></div>
           </div>
           <div class="flex flex-wrap gap-1.5">
             ${isOffline || user ? `<button type="button" class="js-open-my-profile rbx-nav-tab">My Profile</button>` : ''}
@@ -884,12 +886,12 @@ export class BloxPortalApp {
             let optSeq = 0;
             const optIdPrefix = `${resultsEl.id || 'gs'}-opt`;
             if (total === 0) {
-              resultsEl.innerHTML = `<div class="p-3 text-[#556375] text-center">No matches for "${esc(q)}".</div>`;
+              resultsEl.innerHTML = `<div class="p-3 text-rb-text-3 text-center">No matches for "${esc(q)}".</div>`;
             } else {
               resultsEl.innerHTML = `
-                ${res.places.length ? `<div class="px-2.5 py-1 bg-[#eef2f6] font-extrabold text-rb-sm uppercase text-[#134a8a]">Places</div>` + res.places.map((p) => `<button id="${optIdPrefix}-${optSeq++}" role="option" aria-selected="false" data-gs-place="${esc(p.id)}" type="button" class="w-full text-left px-3 py-1.5 hover:bg-[#eff6ff] focus-visible:bg-[#eff6ff] flex justify-between cursor-pointer"><span class="font-bold truncate">${esc(p.title)}</span><span class="text-rb-sm text-[#556375] ml-2">${esc(p.genre)}</span></button>`).join('') : ''}
-                ${res.users.length ? `<div class="px-2.5 py-1 bg-[#eef2f6] font-extrabold text-rb-sm uppercase text-[#134a8a]">Players</div>` + res.users.map((u) => `<button id="${optIdPrefix}-${optSeq++}" role="option" aria-selected="false" data-gs-user="${esc(u.username)}" type="button" class="w-full text-left px-3 py-1.5 hover:bg-[#eff6ff] focus-visible:bg-[#eff6ff] font-bold cursor-pointer">${esc(u.username)}</button>`).join('') : ''}
-                ${res.catalog.length ? `<div class="px-2.5 py-1 bg-[#eef2f6] font-extrabold text-rb-sm uppercase text-[#134a8a]">Catalog</div>` + res.catalog.map((c) => `<button id="${optIdPrefix}-${optSeq++}" role="option" aria-selected="false" data-gs-item="${esc(c.key)}" type="button" class="w-full text-left px-3 py-1.5 hover:bg-[#eff6ff] focus-visible:bg-[#eff6ff] flex justify-between cursor-pointer"><span class="font-bold truncate">${esc(c.name)}</span><span class="text-rb-sm ${c.currency === 'bux' ? 'text-[#15803d]' : 'text-[#9a6700]'}">${esc(c.priceLabel || (c.price === 0 ? 'Free' : `${c.price} Tix`))}</span></button>`).join('') : ''}
+                ${res.places.length ? `<div class="px-2.5 py-1 bg-[#eef2f6] font-bold text-rb-sm uppercase text-rb-blue-dark">Places</div>` + res.places.map((p) => `<button id="${optIdPrefix}-${optSeq++}" role="option" aria-selected="false" data-gs-place="${esc(p.id)}" type="button" class="w-full text-left px-3 py-1.5 hover:bg-[#eff6ff] focus-visible:bg-[#eff6ff] flex justify-between cursor-pointer"><span class="font-bold truncate">${esc(p.title)}</span><span class="text-rb-sm text-rb-text-3 ml-2">${esc(p.genre)}</span></button>`).join('') : ''}
+                ${res.users.length ? `<div class="px-2.5 py-1 bg-[#eef2f6] font-bold text-rb-sm uppercase text-rb-blue-dark">Players</div>` + res.users.map((u) => `<button id="${optIdPrefix}-${optSeq++}" role="option" aria-selected="false" data-gs-user="${esc(u.username)}" type="button" class="w-full text-left px-3 py-1.5 hover:bg-[#eff6ff] focus-visible:bg-[#eff6ff] font-bold cursor-pointer">${esc(u.username)}</button>`).join('') : ''}
+                ${res.catalog.length ? `<div class="px-2.5 py-1 bg-[#eef2f6] font-bold text-rb-sm uppercase text-rb-blue-dark">Catalog</div>` + res.catalog.map((c) => `<button id="${optIdPrefix}-${optSeq++}" role="option" aria-selected="false" data-gs-item="${esc(c.key)}" type="button" class="w-full text-left px-3 py-1.5 hover:bg-[#eff6ff] focus-visible:bg-[#eff6ff] flex justify-between cursor-pointer"><span class="font-bold truncate">${esc(c.name)}</span><span class="text-rb-sm ${c.currency === 'bux' ? 'text-[#15803d]' : 'text-[#9a6700]'}">${esc(c.priceLabel || (c.price === 0 ? 'Free' : `${c.price} Tix`))}</span></button>`).join('') : ''}
               `;
               const pick = (fn: () => void) => (ev: MouseEvent) => {
                 ev.preventDefault();
@@ -1183,7 +1185,7 @@ export class BloxPortalApp {
           <div class="rbx-panel p-6 space-y-3">
             <div class="h-5 w-48 rounded rbx-shimmer"></div>
             <div class="h-24 w-full rounded rbx-shimmer"></div>
-            <div class="text-xs text-[#556375]">Loading ${esc(label)}...</div>
+            <div class="text-xs text-rb-text-3">Loading ${esc(label)}...</div>
           </div>
         `;
       }
@@ -1191,8 +1193,8 @@ export class BloxPortalApp {
         if (isStale()) return;
         this.mainEl.innerHTML = `
           <div class="rbx-panel p-6 text-center space-y-3">
-            <div class="text-sm font-extrabold text-[#b91c1c]">Failed to load ${esc(label)}</div>
-            <p class="text-xs text-[#556375]">${esc((err as Error)?.message || 'Unexpected error.')}</p>
+            <div class="text-sm font-bold text-[#b91c1c]">Failed to load ${esc(label)}</div>
+            <p class="text-xs text-rb-text-3">${esc((err as Error)?.message || 'Unexpected error.')}</p>
             <button id="async-retry-btn" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs">Retry</button>
           </div>
         `;
@@ -1541,32 +1543,34 @@ export class BloxPortalApp {
           </div>
 
           <div class="lg:col-span-5 grid ${isOffline ? 'grid-cols-3' : 'grid-cols-4'} gap-2">
-            <div class="rbx-subpanel p-2 text-center"><div class="text-base font-extrabold text-[#134a8a] tabular-nums">${stats.totalWins}</div><div class="text-rb-sm font-bold text-[#5a6778]">Wins</div></div>
-            <div class="rbx-subpanel p-2 text-center"><div class="text-base font-extrabold text-[#c4281c] tabular-nums">${stats.totalKos}</div><div class="text-rb-sm font-bold text-[#5a6778]">KOs</div></div>
-            <div class="rbx-subpanel p-2 text-center"><div class="text-base font-extrabold text-rb-warning tabular-nums">${unlockedBadges}/${ALL_BADGES.length}</div><div class="text-rb-sm font-bold text-[#5a6778]">Badges</div></div>
-            ${isOffline ? '' : `<div class="rbx-subpanel p-2 text-center"><div class="text-base font-extrabold text-rb-success tabular-nums">${friends.length}</div><div class="text-rb-sm font-bold text-[#5a6778]">Friends</div></div>`}
+            <div class="rbx-subpanel p-2 text-center"><div class="text-base font-bold text-rb-blue-dark tabular-nums">${stats.totalWins}</div><div class="text-rb-sm font-bold text-[#5a6778]">Wins</div></div>
+            <div class="rbx-subpanel p-2 text-center"><div class="text-base font-bold text-[#c4281c] tabular-nums">${stats.totalKos}</div><div class="text-rb-sm font-bold text-[#5a6778]">KOs</div></div>
+            <div class="rbx-subpanel p-2 text-center"><div class="text-base font-bold text-rb-warning tabular-nums">${unlockedBadges}/${ALL_BADGES.length}</div><div class="text-rb-sm font-bold text-[#5a6778]">Badges</div></div>
+            ${isOffline ? '' : `<div class="rbx-subpanel p-2 text-center"><div class="text-base font-bold text-rb-success tabular-nums">${friends.length}</div><div class="text-rb-sm font-bold text-[#5a6778]">Friends</div></div>`}
           </div>
         </section>
 
         ${!isOffline ? `<section class="rbx-panel overflow-hidden">
           <div class="rbx-panel-header px-4 py-2 text-sm flex items-center justify-between">
             <span>Friends (${friends.length})</span>
-            <button id="home-see-people" type="button" class="text-xs text-[#196ec7] hover:underline cursor-pointer">Find People &raquo;</button>
+            <button id="home-see-people" type="button" class="text-xs text-rb-blue hover:underline cursor-pointer">Find People &raquo;</button>
           </div>
           <div class="p-3.5 flex gap-3 overflow-x-auto">
             ${friends.length === 0
-              ? `<div class="text-xs text-[#556375]">${user ? 'No friends added yet — visit the People tab to connect with players.' : 'Sign in to add Friends and Follow them directly into live servers!'}</div>`
+              ? `<div class="text-xs text-rb-text-3">${user ? 'No friends added yet — visit the People tab to connect with players.' : 'Sign in to add Friends and Follow them directly into live servers!'}</div>`
               : friends.map((f, fIdx) => {
                   const fKey = `home-friend-${fIdx}`;
                   const fCached = getCachedAvatarPortraitSync(f.avatar, 'bust', f.customTShirtPixels);
                   if (!fCached) homeSpecs.set(fKey, { cfg: f.avatar, mode: 'bust', customPixels: f.customTShirtPixels });
                   return `
-                  <div class="rbx-subpanel p-2.5 w-36 shrink-0 flex flex-col items-center text-center gap-1 cursor-pointer hover:border-[#196ec7]" role="button" tabindex="0" data-open-user="${esc(f.username)}">
-                    <img ${fCached ? '' : `data-avatar-key="${fKey}"`} src="${fCached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-12 h-12 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb]" />
-                    <div class="text-xs font-extrabold text-[#143d70] truncate w-full">${esc(f.username)}</div>
+                  <div class="rbx-subpanel p-2.5 w-36 shrink-0 flex flex-col items-center text-center gap-1 hover:border-rb-blue">
+                    <button type="button" data-open-user="${esc(f.username)}" class="w-full flex flex-col items-center text-center gap-1 cursor-pointer">
+                      <img ${fCached ? '' : `data-avatar-key="${fKey}"`} src="${fCached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-12 h-12 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb]" />
+                      <div class="text-xs font-bold text-[#143d70] truncate w-full">${esc(f.username)}</div>
+                    </button>
                     ${f.presence.status === 'playing' && f.presence.roomId
                       ? `<button data-follow-room="${esc(f.presence.roomId)}" data-follow-place="${esc(f.presence.placeId || 'crossroads')}" type="button" class="rbx-btn-play w-full py-0.5 rounded text-rb-sm">Join ${esc(f.presence.placeTitle || 'Game')}</button>`
-                      : `<span class="text-rb-sm font-bold ${f.presence.status === 'online' ? 'text-[#196ec7]' : 'text-rb-text-3'}">${f.presence.status === 'online' ? 'Online' : 'Offline'}</span>`
+                      : `<span class="text-rb-sm font-bold ${f.presence.status === 'online' ? 'text-rb-blue' : 'text-rb-text-3'}">${f.presence.status === 'online' ? 'Online' : 'Offline'}</span>`
                     }
                   </div>
                 `;
@@ -1581,7 +1585,7 @@ export class BloxPortalApp {
             <section class="rbx-panel overflow-hidden">
               <div class="rbx-panel-header px-4 py-2 text-sm flex items-center justify-between">
                 <span>Continue Playing</span>
-                <button data-goto-games type="button" class="text-xs text-[#196ec7] hover:underline cursor-pointer whitespace-nowrap">Browse All &raquo;</button>
+                <button data-goto-games type="button" class="text-xs text-rb-blue hover:underline cursor-pointer whitespace-nowrap">Browse All &raquo;</button>
               </div>
               <div class="p-3.5 grid grid-cols-1 sm:grid-cols-2 ${continuePlaces.length >= 4 ? 'md:grid-cols-4' : 'md:grid-cols-3'} gap-3">
                 ${continuePlaces.map((item) => item.kind === 'official' ? this.renderOfficialCardHtml(item.place, true) : this.renderCommunityCardHtml(item.place, true)).join('')}
@@ -1591,7 +1595,7 @@ export class BloxPortalApp {
             ${favoritePlaces.length > 0 ? `<section class="rbx-panel overflow-hidden">
               <div class="rbx-panel-header px-4 py-2 text-sm flex items-center justify-between">
                 <span>Favorite Places</span>
-                <button id="home-see-favorites" type="button" class="text-xs text-[#196ec7] hover:underline cursor-pointer whitespace-nowrap">See All &raquo;</button>
+                <button id="home-see-favorites" type="button" class="text-xs text-rb-blue hover:underline cursor-pointer whitespace-nowrap">See All &raquo;</button>
               </div>
               <div class="p-3.5 grid grid-cols-1 sm:grid-cols-2 ${favoritePlaces.length >= 4 ? 'md:grid-cols-4' : 'md:grid-cols-3'} gap-3">
                 ${favoritePlaces.map((item) => item.kind === 'official' ? this.renderOfficialCardHtml(item.place, true) : this.renderCommunityCardHtml(item.place, true)).join('')}
@@ -1601,7 +1605,7 @@ export class BloxPortalApp {
             <section class="rbx-panel overflow-hidden">
               <div class="rbx-panel-header px-4 py-2 text-sm flex items-center justify-between">
                 <span>Official Places by Roadblocks</span>
-                <button data-goto-games type="button" class="text-xs text-[#196ec7] hover:underline cursor-pointer whitespace-nowrap">Browse All &raquo;</button>
+                <button data-goto-games type="button" class="text-xs text-rb-blue hover:underline cursor-pointer whitespace-nowrap">Browse All &raquo;</button>
               </div>
               <div class="p-3.5 grid grid-cols-1 sm:grid-cols-3 gap-3">
                 ${[PLACE_BY_ID.doomspire, PLACE_BY_ID.crossroads, PLACE_BY_ID.sfoth].map((p) => this.renderOfficialCardHtml(p, true)).join('')}
@@ -1611,11 +1615,11 @@ export class BloxPortalApp {
             <section class="rbx-panel overflow-hidden">
               <div class="rbx-panel-header px-4 py-2 text-sm flex items-center justify-between">
                 <span>${isOffline ? "My Offline Studio Places" : "Community Places"}</span>
-                <button id="home-build-btn" type="button" class="text-xs text-[#196ec7] hover:underline cursor-pointer whitespace-nowrap">+ Build Your Own</button>
+                <button id="home-build-btn" type="button" class="text-xs text-rb-blue hover:underline cursor-pointer whitespace-nowrap">+ Build Your Own</button>
               </div>
               <div class="p-3.5 grid grid-cols-1 sm:grid-cols-3 gap-3">
                 ${commPlaces.length === 0
-                  ? `<div class="col-span-full rbx-subpanel p-4 text-center text-xs text-[#556375]">No Places published here yet — open <strong>Create → Roadblocks Studio</strong> to build one.</div>`
+                  ? `<div class="col-span-full rbx-subpanel p-4 text-center text-xs text-rb-text-3">No Places published here yet — open <strong>Create → Roadblocks Studio</strong> to build one.</div>`
                   : commPlaces.map((p) => this.renderCommunityCardHtml(p, true)).join('')
                 }
               </div>
@@ -1634,7 +1638,7 @@ export class BloxPortalApp {
                 </form>
                 <div class="space-y-2 max-h-52 overflow-y-auto">
                   ${platformApi.feed.length === 0
-                    ? `<div class="rbx-subpanel p-3 text-center text-xs text-[#556375]">No activity posts yet.</div>`
+                    ? `<div class="rbx-subpanel p-3 text-center text-xs text-rb-text-3">No activity posts yet.</div>`
                     : platformApi.feed.slice(0, 6).map((post, pIdx) => {
                         const pKey = `home-feed-${pIdx}`;
                         const pCached = getCachedAvatarPortraitSync(post.avatar, 'bust');
@@ -1643,7 +1647,7 @@ export class BloxPortalApp {
                         <div class="rbx-subpanel p-2 flex items-start gap-2 text-xs">
                           <img ${pCached ? '' : `data-avatar-key="${pKey}"`} src="${pCached || AVATAR_PLACEHOLDER_SVG}" alt="" tabindex="-1" aria-hidden="true" class="w-8 h-8 rounded-xs border border-[#b6bec9] bg-[#9ec5eb] shrink-0 cursor-pointer" data-open-user="${esc(post.username)}" />
                           <div class="min-w-0 flex-1">
-                            <button data-open-user="${esc(post.username)}" type="button" class="font-extrabold text-[#196ec7] hover:underline cursor-pointer">${esc(post.username)}</button>
+                            <button data-open-user="${esc(post.username)}" type="button" class="font-bold text-rb-blue hover:underline cursor-pointer">${esc(post.username)}</button>
                             <p class="text-[11px] text-[#243040] break-words">${esc(post.text)}</p>
                           </div>
                         </div>
@@ -1667,12 +1671,12 @@ export class BloxPortalApp {
               </div>
               <div class="p-3 space-y-2">
                 ${liveServers.length === 0
-                  ? `<div class="rbx-subpanel p-3 text-center text-xs text-[#556375]">No live rooms active right now. Click <strong>Play</strong> on any Place to spin up a live server!</div>`
+                  ? `<div class="rbx-subpanel p-3 text-center text-xs text-rb-text-3">No live rooms active right now. Click <strong>Play</strong> on any Place to spin up a live server!</div>`
                   : liveServers.slice(0, 4).map((s) => `
                       <div class="rbx-subpanel p-2 flex items-center justify-between gap-2 text-xs">
                         <div class="min-w-0">
-                          <div class="font-extrabold text-[#134a8a] truncate">${esc(s.serverName)}</div>
-                          <div class="text-[11px] text-[#556375]">${s.players.length}/${s.maxPlayers} · ${s.transport === 'online' ? 'Online' : s.transport === 'lan' ? 'LAN' : 'Local Tab'}</div>
+                          <div class="font-bold text-rb-blue-dark truncate">${esc(s.serverName)}</div>
+                          <div class="text-[11px] text-rb-text-3">${s.players.length}/${s.maxPlayers} · ${s.transport === 'online' ? 'Online' : s.transport === 'lan' ? 'LAN' : 'Local Tab'}</div>
                         </div>
                         ${s.players.length >= s.maxPlayers
                           ? `<button type="button" disabled class="rbx-btn-grey opacity-60 cursor-not-allowed px-3 py-1 rounded text-xs">Full</button>`
@@ -1801,7 +1805,7 @@ export class BloxPortalApp {
         <div class="rbx-panel p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div>
             <h1 class="text-xl font-bold text-[#16202c]">Games Catalog</h1>
-            <p class="text-xs text-[#556375]">Explore official Places by Roadblocks and user-built Studio Places.</p>
+            <p class="text-xs text-rb-text-3">Explore official Places by Roadblocks and user-built Studio Places.</p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <input id="cat-search" type="search" aria-label="Search Places or Creators" value="${esc(this.searchQuery)}" placeholder="Search Places or Creators..."
@@ -1932,7 +1936,7 @@ export class BloxPortalApp {
       }
 
       gridEl.innerHTML = unified.length === 0
-        ? `<div class="col-span-full rbx-panel p-8 text-center text-xs text-[#556375]">No Places match your filters.</div>`
+        ? `<div class="col-span-full rbx-panel p-8 text-center text-xs text-rb-text-3">No Places match your filters.</div>`
         : unified.map((e) => e.kind === 'official' ? this.renderOfficialCardHtml(e.place, false) : this.renderCommunityCardHtml(e.place, false)).join('');
       this.wireGameCards(gridEl);
       this.hydrateVisibleThumbnails(gridEl);
@@ -2001,15 +2005,15 @@ export class BloxPortalApp {
           <div>
             <h3 class="font-bold text-sm text-[#143d70] truncate"><button type="button" data-open-place-btn="${p.id}" class="w-full text-left truncate group-hover:underline cursor-pointer">${esc(p.title)}</button></h3>
             <div class="text-[11px] text-[#5d6b7d] flex items-center gap-1">
-              <span>By <button data-creator-link="${esc(p.creator)}" type="button" class="text-[#196ec7] font-bold hover:underline cursor-pointer">${esc(p.creator)}</button></span>
+              <span>By <button data-creator-link="${esc(p.creator)}" type="button" class="text-rb-blue font-bold hover:underline cursor-pointer">${esc(p.creator)}</button></span>
               <span class="rb-official-pill">OFFICIAL</span>
             </div>
             ${compact ? '' : `<p class="text-[11px] text-[#4b5869] mt-1 line-clamp-2">${esc(p.tagline)}</p>`}
           </div>
           <div class="pt-1.5 border-t border-[#e5e9ef] space-y-1">
             <div class="flex items-center justify-between text-[11px] font-bold">
-              <span class="tabular-nums ${activePlayers > 0 ? 'text-[#1c822f]' : 'text-[#556375]'}">${activePlayers > 0 ? `${activePlayers} Playing` : '0 Playing'}</span>
-              <span class="tabular-nums text-[#556375] inline-flex items-center gap-1 whitespace-nowrap">${pct === null ? 'No ratings yet' : `${pct}% ${uiIcon('thumbUp', 'w-3.5 h-3.5')}`}</span>
+              <span class="tabular-nums ${activePlayers > 0 ? 'text-[#1c822f]' : 'text-rb-text-3'}">${activePlayers > 0 ? `${activePlayers} Playing` : '0 Playing'}</span>
+              <span class="tabular-nums text-rb-text-3 inline-flex items-center gap-1 whitespace-nowrap">${pct === null ? 'No ratings yet' : `${pct}% ${uiIcon('thumbUp', 'w-3.5 h-3.5')}`}</span>
             </div>
             ${pct === null
               ? `<div class="h-1.5 bg-[#cbd5e1] rounded-full overflow-hidden"></div>`
@@ -2034,7 +2038,7 @@ export class BloxPortalApp {
       <article class="rbx-card overflow-hidden flex flex-col group cursor-pointer border-[#7aa9e0]" data-open-place="${esc(p.id)}">
         <div class="relative aspect-video bg-[#cdd6e0] overflow-hidden border-b border-[#c4ccd6]">
           ${p.thumbDataUrl ? `<img src="${esc(p.thumbDataUrl)}" alt="${esc(p.title)}" class="w-full h-full object-cover" />` : `<div class="w-full h-full flex items-center justify-center text-xs font-bold text-[#526072]">Studio Place (${p.brickCount} bricks)</div>`}
-          <span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-rb-navy text-white">${platformApi.isOfflineMode() ? 'Offline' : 'Community'} · ${p.genre}</span>
+          <span class="absolute top-2 left-2 px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-rb-navy text-white">${platformApi.isOfflineMode() ? 'Offline' : 'Community'} · ${esc(p.genre)}</span>
           <div class="rb-quickplay-overlay pointer-events-none group-hover:pointer-events-auto absolute inset-0 bg-black/0 group-hover:bg-black/25 transition-colors flex items-center justify-center">
             <button data-quick-play="${esc(p.id)}" type="button" class="rbx-btn-play px-4 py-1.5 rounded text-xs opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto">${platformApi.isOfflineMode() ? 'Play Offline' : 'Play Online'}</button>
           </div>
@@ -2042,13 +2046,13 @@ export class BloxPortalApp {
         <div class="p-3 flex-1 flex flex-col justify-between gap-1.5">
           <div>
             <h3 class="font-bold text-sm text-[#143d70] truncate"><button type="button" data-open-place-btn="${esc(p.id)}" class="w-full text-left truncate group-hover:underline cursor-pointer">${esc(p.title)}</button></h3>
-            <div class="text-[11px] text-[#5d6b7d]">By <button data-creator-link="${esc(p.creatorName)}" type="button" class="text-[#196ec7] font-bold hover:underline cursor-pointer">${esc(p.creatorName)}</button></div>
+            <div class="text-[11px] text-[#5d6b7d]">By <button data-creator-link="${esc(p.creatorName)}" type="button" class="text-rb-blue font-bold hover:underline cursor-pointer">${esc(p.creatorName)}</button></div>
             ${compact ? '' : `<p class="text-[11px] text-[#4b5869] mt-1 line-clamp-2">${esc(p.description)}</p>`}
           </div>
           <div class="pt-1.5 border-t border-[#e5e9ef] space-y-1">
             <div class="flex items-center justify-between text-[11px] font-bold">
-              <span class="tabular-nums ${activePlayers > 0 ? 'text-[#1c822f]' : 'text-[#556375]'}">${activePlayers > 0 ? `${activePlayers} Playing` : `${p.brickCount.toLocaleString()} Bricks`}</span>
-              <span class="tabular-nums text-[#556375] inline-flex items-center gap-1 whitespace-nowrap">${pct === null ? 'No ratings yet' : `${pct}% ${uiIcon('thumbUp', 'w-3.5 h-3.5')}`}</span>
+              <span class="tabular-nums ${activePlayers > 0 ? 'text-[#1c822f]' : 'text-rb-text-3'}">${activePlayers > 0 ? `${activePlayers} Playing` : `${p.brickCount.toLocaleString()} Bricks`}</span>
+              <span class="tabular-nums text-rb-text-3 inline-flex items-center gap-1 whitespace-nowrap">${pct === null ? 'No ratings yet' : `${pct}% ${uiIcon('thumbUp', 'w-3.5 h-3.5')}`}</span>
             </div>
             ${pct === null
               ? `<div class="h-1.5 bg-[#cbd5e1] rounded-full overflow-hidden"></div>`
@@ -2152,10 +2156,10 @@ export class BloxPortalApp {
 
     this.mainEl.innerHTML = `
       <div class="space-y-4">
-        <div class="text-xs text-[#556375] flex items-center gap-1.5">
-          <button id="gd-back" type="button" class="text-[#196ec7] font-bold hover:underline cursor-pointer">Games</button>
+        <div class="text-xs text-rb-text-3 flex items-center gap-1.5">
+          <button id="gd-back" type="button" class="text-rb-blue font-bold hover:underline cursor-pointer">Games</button>
           <span>&rsaquo;</span>
-          <span class="font-bold text-[#1d2430]">${esc(title)}</span>
+          <span class="font-bold text-rb-text">${esc(title)}</span>
         </div>
 
         <section class="rbx-panel p-4 grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -2166,7 +2170,7 @@ export class BloxPortalApp {
               <button id="gd-next" type="button" aria-label="Next screenshot" class="absolute right-2 top-1/2 -translate-y-1/2 bg-black/60 text-white w-8 h-8 rounded-full font-bold cursor-pointer">&rsaquo;</button>` : ''}
             </div>
             ${official ? `<div class="grid grid-cols-3 gap-2">${official.cameraPoses.map((pose, i) => `
-              <button data-gidx="${i}" type="button" class="aspect-video rounded-xs overflow-hidden border-2 cursor-pointer ${i === this.galleryIdx ? 'border-[#196ec7]' : 'border-[#c3cbd6] opacity-80'}">
+              <button data-gidx="${i}" type="button" class="aspect-video rounded-xs overflow-hidden border-2 cursor-pointer ${i === this.galleryIdx ? 'border-rb-blue' : 'border-[#c3cbd6] opacity-80'}">
                 <img data-gthumb="${i}" src="${gallery[i] || ''}" alt="${esc(pose.label)}" class="w-full h-full object-cover bg-[#cdd6e0]" />
               </button>`).join('')}</div>` : ''}
           </div>
@@ -2175,8 +2179,8 @@ export class BloxPortalApp {
             <div class="space-y-3">
               <div>
                 <h1 class="text-2xl font-bold text-[#16202c]">${esc(title)}</h1>
-                <div class="text-xs text-[#556375] mt-1">
-                  By <button id="gd-creator" type="button" class="text-[#196ec7] font-bold hover:underline cursor-pointer">${esc(creator)}</button>
+                <div class="text-xs text-rb-text-3 mt-1">
+                  By <button id="gd-creator" type="button" class="text-rb-blue font-bold hover:underline cursor-pointer">${esc(creator)}</button>
                   ${official ? `<span class="rb-official-pill ml-1">OFFICIAL</span>` : `<span class="ml-1.5 px-1.5 py-0.5 rounded bg-rb-navy text-white text-rb-sm font-bold">Studio Place</span>`}
                 </div>
               </div>
@@ -2199,7 +2203,7 @@ export class BloxPortalApp {
                     <button id="gd-like" type="button" aria-pressed="${curVote === 'up'}" class="${curVote === 'up' ? 'rbx-btn-blue' : 'rbx-btn-grey'} px-2 py-0.5 rounded inline-flex items-center gap-1 tabular-nums" aria-label="Like">${uiIcon('thumbUp')} ${fmtNum(likes)}</button>
                     <button id="gd-dislike" type="button" aria-pressed="${curVote === 'down'}" class="${curVote === 'down' ? 'rbx-btn-red' : 'rbx-btn-grey'} px-2 py-0.5 rounded inline-flex items-center gap-1 tabular-nums" aria-label="Dislike">${uiIcon('thumbDown')} ${fmtNum(dislikes)}</button>
                   </div>
-                  <span class="tabular-nums ${pct === null ? 'text-[#556375]' : 'text-[#1c822f]'}">${pct === null ? 'No ratings yet' : `${pct}% Approval`}</span>
+                  <span class="tabular-nums ${pct === null ? 'text-rb-text-3' : 'text-[#1c822f]'}">${pct === null ? 'No ratings yet' : `${pct}% Approval`}</span>
                 </div>
                 ${pct === null
                   ? `<div class="h-2 bg-[#cbd5e1] rounded-full overflow-hidden"></div>`
@@ -2213,10 +2217,10 @@ export class BloxPortalApp {
             </div>
 
             <div class="grid grid-cols-4 border-t border-b border-[#cfd6e0] py-2.5 text-center">
-              <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Active</div><div class="text-xs font-extrabold text-[#1c822f] tabular-nums">${activePlayers}</div></div>
-              <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Visits</div><div class="text-xs font-extrabold tabular-nums">${fmtNum(visits)}</div></div>
-              <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Max</div><div class="text-xs font-extrabold tabular-nums">${maxPlayers}</div></div>
-              <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Genre</div><div class="text-xs font-extrabold text-[#196ec7]">${genre}</div></div>
+              <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Active</div><div class="text-xs font-bold text-[#1c822f] tabular-nums">${activePlayers}</div></div>
+              <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Visits</div><div class="text-xs font-bold tabular-nums">${fmtNum(visits)}</div></div>
+              <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Max</div><div class="text-xs font-bold tabular-nums">${maxPlayers}</div></div>
+              <div><div class="text-rb-sm font-bold uppercase text-[#5c6a7c]">Genre</div><div class="text-xs font-bold text-rb-blue">${esc(genre)}</div></div>
             </div>
           </div>
         </section>
@@ -2359,22 +2363,23 @@ export class BloxPortalApp {
         return raw;
       };
       const loadDataStorePanel = async () => {
-        if (!dsContent) return;
-        dsContent.innerHTML = `<div class="text-[#556375]">Loading DataStore...</div>`;
+        if (!dsContent || !dsContent.isConnected) return;
+        dsContent.innerHTML = `<div class="text-rb-text-3">Loading DataStore...</div>`;
         try {
           const snap = await platformApi.fetchPlaceDataStore(community.id);
+          if (!dsContent.isConnected) return;
           const globalEntries = Object.entries(snap.globals || {});
           const boardEntries = Object.entries(snap.leaderboards || {});
           dsContent.innerHTML = `
             <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
               <div class="space-y-2">
-                <h3 class="font-bold text-[#134a8a]">Player Data (${snap.players.length})</h3>
+                <h3 class="font-bold text-rb-blue-dark">Player Data (${snap.players.length})</h3>
                 ${snap.players.length === 0
-                  ? `<div class="rbx-subpanel p-3 text-[#556375]">No saved player keys yet.</div>`
+                  ? `<div class="rbx-subpanel p-3 text-rb-text-3">No saved player keys yet.</div>`
                   : `<div class="space-y-2 max-h-72 overflow-y-auto">
                       ${snap.players.map((pl) => `
                         <div class="rbx-subpanel p-2.5 space-y-1.5">
-                          <div class="font-extrabold text-[#16202c]">${esc(pl.username || pl.userId)} <span class="font-normal text-[11px] text-[#556375]">(${esc(pl.userId)})</span></div>
+                          <div class="font-bold text-[#16202c]">${esc(pl.username || pl.userId)} <span class="font-normal text-[11px] text-rb-text-3">(${esc(pl.userId)})</span></div>
                           <div class="divide-y divide-[#e2e7ee]">
                             ${Object.entries(pl.data).map(([k, v]) => `
                               <div class="py-1 flex items-center justify-between gap-2">
@@ -2401,9 +2406,9 @@ export class BloxPortalApp {
               </div>
               <div class="space-y-4">
                 <div class="space-y-2">
-                  <h3 class="font-bold text-[#134a8a]">Global Keys (${globalEntries.length})</h3>
+                  <h3 class="font-bold text-rb-blue-dark">Global Keys (${globalEntries.length})</h3>
                   ${globalEntries.length === 0
-                    ? `<div class="rbx-subpanel p-3 text-[#556375]">No global keys saved yet.</div>`
+                    ? `<div class="rbx-subpanel p-3 text-rb-text-3">No global keys saved yet.</div>`
                     : `<div class="rbx-subpanel p-2.5 divide-y divide-[#e2e7ee] max-h-40 overflow-y-auto">
                         ${globalEntries.map(([k, v]) => `
                           <div class="py-1 font-mono text-[11px] flex items-center justify-between gap-2">
@@ -2414,18 +2419,18 @@ export class BloxPortalApp {
                       </div>`}
                 </div>
                 <div class="space-y-2">
-                  <h3 class="font-bold text-[#134a8a]">Leaderboards (${boardEntries.length})</h3>
+                  <h3 class="font-bold text-rb-blue-dark">Leaderboards (${boardEntries.length})</h3>
                   ${boardEntries.length === 0
-                    ? `<div class="rbx-subpanel p-3 text-[#556375]">No leaderboards recorded yet.</div>`
+                    ? `<div class="rbx-subpanel p-3 text-rb-text-3">No leaderboards recorded yet.</div>`
                     : `<div class="space-y-2 max-h-56 overflow-y-auto">
                         ${boardEntries.map(([boardKey, entries]) => `
                           <div class="rbx-subpanel p-2.5 space-y-1">
                             <div class="flex items-center justify-between gap-2">
-                              <span class="font-extrabold text-[#16202c]">${esc(boardKey)}</span>
+                              <span class="font-bold text-[#16202c]">${esc(boardKey)}</span>
                               <button data-ds-clear-board="${esc(boardKey)}" type="button" class="rbx-btn-red px-2 py-0.5 rounded text-[11px]">Clear Board</button>
                             </div>
                             ${entries.length === 0
-                              ? `<div class="text-[#556375] text-[11px]">Empty</div>`
+                              ? `<div class="text-rb-text-3 text-[11px]">Empty</div>`
                               : `<div class="divide-y divide-[#e2e7ee] text-[11px]">
                                   ${entries.map((row) => `
                                     <div class="py-0.5 flex items-center justify-between">
@@ -2456,43 +2461,73 @@ export class BloxPortalApp {
           });
           dsContent.querySelectorAll<HTMLButtonElement>('[data-ds-del-u]').forEach((btn) => {
             btn.addEventListener('click', async () => {
+              if (btn.disabled) return;
               const uid = btn.dataset.dsDelU || '';
               const key = btn.dataset.dsDelK || '';
               if (!(await rbConfirm('Delete Key', `Delete key "${key}" for user "${uid}"?`, 'Delete', true))) return;
+              if (!btn.isConnected || !dsContent.isConnected) return;
+              btn.disabled = true;
+              btn.setAttribute('aria-busy', 'true');
               try {
                 await platformApi.deletePlacePlayerDataKey(community.id, uid, key);
+                if (!dsContent.isConnected) return;
                 this.showToast(`Deleted key "${key}".`);
                 void loadDataStorePanel();
               } catch (err) {
-                this.showToast((err as Error).message);
+                if (btn.isConnected) {
+                  btn.disabled = false;
+                  btn.removeAttribute('aria-busy');
+                }
+                if (dsContent.isConnected) this.showToast((err as Error).message);
               }
             });
           });
           dsContent.querySelectorAll<HTMLButtonElement>('[data-ds-clear-board]').forEach((btn) => {
             btn.addEventListener('click', async () => {
+              if (btn.disabled) return;
               const bk = btn.dataset.dsClearBoard || '';
               if (!(await rbConfirm('Clear Leaderboard', `Clear all scores on leaderboard "${bk}"?`, 'Clear', true))) return;
+              if (!btn.isConnected || !dsContent.isConnected) return;
+              btn.disabled = true;
+              btn.setAttribute('aria-busy', 'true');
               try {
                 await platformApi.clearPlaceLeaderboard(community.id, bk);
+                if (!dsContent.isConnected) return;
                 this.showToast(`Cleared leaderboard "${bk}".`);
                 void loadDataStorePanel();
               } catch (err) {
-                this.showToast((err as Error).message);
+                if (btn.isConnected) {
+                  btn.disabled = false;
+                  btn.removeAttribute('aria-busy');
+                }
+                if (dsContent.isConnected) this.showToast((err as Error).message);
               }
             });
           });
-          dsContent.querySelector('#gd-ds-set-form')?.addEventListener('submit', async (ev) => {
+          const dsForm = dsContent.querySelector<HTMLFormElement>('#gd-ds-set-form');
+          dsForm?.addEventListener('submit', async (ev) => {
             ev.preventDefault();
+            const submitBtn = dsForm.querySelector<HTMLButtonElement>('button[type="submit"]');
+            if (submitBtn?.disabled) return;
             const uid = (dsContent.querySelector('#gd-ds-uid') as HTMLInputElement).value.trim();
             const key = (dsContent.querySelector('#gd-ds-key') as HTMLInputElement).value.trim();
             const rawVal = (dsContent.querySelector('#gd-ds-val') as HTMLInputElement).value;
             if (!uid || !key) return;
+            if (submitBtn) {
+              submitBtn.disabled = true;
+              submitBtn.setAttribute('aria-busy', 'true');
+            }
             try {
               await platformApi.setPlacePlayerDataKey(community.id, uid, key, parseDsInputValue(rawVal));
+              if (!dsContent.isConnected) return;
               this.showToast(`Saved "${key}" for ${uid}.`);
               void loadDataStorePanel();
             } catch (err) {
-              this.showToast((err as Error).message);
+              if (submitBtn && submitBtn.isConnected) {
+                submitBtn.disabled = false;
+                submitBtn.removeAttribute('aria-busy');
+              }
+              if (dsContent.isConnected) this.showToast((err as Error).message);
             }
           });
         } catch (err) {
@@ -2511,22 +2546,26 @@ export class BloxPortalApp {
     const dislikeBtn = this.mainEl.querySelector<HTMLButtonElement>('#gd-dislike');
     const handleVote = async (dir: 'up' | 'down') => {
       if (likeBtn?.disabled || dislikeBtn?.disabled) return;
+      const placeId = this.activePlaceId;
       if (platformApi.isOnlineMode()) {
         if (!platformApi.isOnline()) { this.showToast('Connect to Roadblocks Online to vote.'); return; }
         if (!platformApi.currentUser) { this.showToast('Sign in to vote on Places.'); this.openAuthModal(); return; }
         if (likeBtn) likeBtn.disabled = true;
         if (dislikeBtn) dislikeBtn.disabled = true;
         try {
-          await platformApi.votePlace(this.activePlaceId, dir);
+          await platformApi.votePlace(placeId, dir);
+          if (this.page !== 'game-detail' || this.activePlaceId !== placeId) return;
           this.renderGameDetailPage();
         } catch (err) {
           if (likeBtn && likeBtn.isConnected) likeBtn.disabled = false;
           if (dislikeBtn && dislikeBtn.isConnected) dislikeBtn.disabled = false;
+          if (this.page !== 'game-detail' || this.activePlaceId !== placeId) return;
           this.showToast((err as Error).message || 'Failed to submit vote.');
         }
         return;
       } else {
-        await platformApi.votePlace(this.activePlaceId, dir);
+        await platformApi.votePlace(placeId, dir);
+        if (this.page !== 'game-detail' || this.activePlaceId !== placeId) return;
       }
       this.renderGameDetailPage();
     };
@@ -2544,7 +2583,7 @@ export class BloxPortalApp {
       }
       this.mainEl.querySelectorAll<HTMLButtonElement>('[data-gidx]').forEach((btn) => {
         const active = Number(btn.dataset.gidx) === this.galleryIdx;
-        btn.classList.toggle('border-[#196ec7]', active);
+        btn.classList.toggle('border-rb-blue', active);
         btn.classList.toggle('border-[#c3cbd6]', !active);
         btn.classList.toggle('opacity-80', !active);
       });
@@ -2600,21 +2639,21 @@ export class BloxPortalApp {
             <p class="text-[#354354] leading-relaxed">${esc(desc)}</p>
             ${official ? `
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                <div class="rbx-subpanel p-3"><h3 class="font-bold text-[#134a8a] mb-1">Rules</h3><ul class="list-disc pl-4 space-y-1">${official.rules.map((r) => `<li>${esc(r)}</li>`).join('')}</ul></div>
-                <div class="rbx-subpanel p-3"><h3 class="font-bold text-[#134a8a] mb-1">Controls</h3><ul class="list-disc pl-4 space-y-1">${official.controls.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></div>
+                <div class="rbx-subpanel p-3"><h3 class="font-bold text-rb-blue-dark mb-1">Rules</h3><ul class="list-disc pl-4 space-y-1">${official.rules.map((r) => `<li>${esc(r)}</li>`).join('')}</ul></div>
+                <div class="rbx-subpanel p-3"><h3 class="font-bold text-rb-blue-dark mb-1">Controls</h3><ul class="list-disc pl-4 space-y-1">${official.controls.map((c) => `<li>${esc(c)}</li>`).join('')}</ul></div>
               </div>
             ` : `<div class="rbx-subpanel p-3">Built with <strong>${community!.brickCount.toLocaleString()} bricks</strong> and <strong>${community!.scriptCount} script(s)</strong> in Roadblocks Studio.</div>`}
           </div>
           <div class="space-y-2">
             <h2 class="text-sm font-bold text-[#16202c]">Badges</h2>
-            ${badges.length === 0 ? `<div class="text-[#556375]">Community Place — earn Tix & KOs by playing rounds!</div>` : badges.map((b) => {
+            ${badges.length === 0 ? `<div class="text-rb-text-3">Community Place — earn Tix & KOs by playing rounds!</div>` : badges.map((b) => {
               const unlocked = !!userBadges[b.id];
               return `
                 <div class="rbx-subpanel p-2 flex items-center gap-2.5 ${unlocked ? 'border-[#2eb848] bg-[#f1fbf3]' : ''}">
                   <img data-badge-id="${esc(b.id)}" data-badge-unlocked="${unlocked ? '1' : '0'}" src="${thumbModCache ? thumbModCache.generateBadgeIcon(b, unlocked) : AVATAR_PLACEHOLDER_SVG}" alt="${esc(b.name)}" class="w-11 h-11 ${unlocked ? '' : 'opacity-60 grayscale'}" />
                   <div>
-                    <div class="font-extrabold text-[#16202c]">${esc(b.name)}</div>
-                    <div class="text-[11px] text-[#556375]">${esc(b.desc)}</div>
+                    <div class="font-bold text-[#16202c]">${esc(b.name)}</div>
+                    <div class="text-[11px] text-rb-text-3">${esc(b.desc)}</div>
                   </div>
                 </div>
               `;
@@ -2640,7 +2679,7 @@ export class BloxPortalApp {
             <button id="srv-host-btn" type="button" class="rbx-btn-blue px-3 py-1 rounded text-xs">+ Host New Server</button>
           </div>
           ${servers.length === 0
-            ? `<div class="rbx-subpanel p-4 text-xs text-[#556375] flex items-center justify-between gap-3">
+            ? `<div class="rbx-subpanel p-4 text-xs text-rb-text-3 flex items-center justify-between gap-3">
                 <span>No active servers for this Place yet. Start one now!</span>
                 <button id="srv-host-empty" type="button" class="rbx-btn-play px-4 py-1.5 rounded text-xs">Host Server</button>
               </div>`
@@ -2649,7 +2688,7 @@ export class BloxPortalApp {
 
           <div class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-[#d4dce6]">
             <div class="rbx-subpanel p-3 space-y-2 text-xs">
-              <div class="font-extrabold text-[#134a8a]">Offline / LAN / Serverless P2P</div>
+              <div class="font-bold text-rb-blue-dark">Offline / LAN / Serverless P2P</div>
               <div class="flex gap-2">
                 <input id="srv-room-code" type="text" maxlength="8" placeholder="4-Letter LAN Code" class="flex-1 rb-input px-2 py-1 uppercase font-mono" />
                 <button id="srv-join-code" type="button" class="rbx-btn-play px-3 py-1 rounded">Join Code</button>
@@ -2658,8 +2697,8 @@ export class BloxPortalApp {
             </div>
             <div class="rbx-subpanel p-3 flex items-center justify-between text-xs">
               <div>
-                <div class="font-extrabold text-[#134a8a]">Solo / Practice Mode</div>
-                <div class="text-[11px] text-[#556375]">Play offline with AI Bots immediately.</div>
+                <div class="font-bold text-rb-blue-dark">Solo / Practice Mode</div>
+                <div class="text-[11px] text-rb-text-3">Play offline with AI Bots immediately.</div>
               </div>
               <button id="srv-launch-solo" type="button" class="rbx-btn-play px-4 py-1.5 rounded">Launch Solo</button>
             </div>
@@ -2682,7 +2721,7 @@ export class BloxPortalApp {
     } else if (this.detailTab === 'gamepasses') {
       const isOff = platformApi.isOfflineMode();
       const isOwner = !!community && (isOff ? community.creatorId === 'offline-local' : (!!platformApi.currentUser && community.creatorId === platformApi.currentUser.id));
-      body.innerHTML = `<div class="text-xs text-[#556375]">Loading gamepasses...</div>`;
+      body.innerHTML = `<div class="text-xs text-rb-text-3">Loading gamepasses...</div>`;
       const isStale = () => tabSeq !== this.detailTabSeq || renderSeq !== this.renderSeq || this.detailTab !== 'gamepasses' || !body.isConnected;
       const loadPasses = async () => {
         try {
@@ -2695,7 +2734,7 @@ export class BloxPortalApp {
                 <h2 class="text-sm font-bold text-[#16202c]">Place Gamepasses (${visiblePasses.length})</h2>
               </div>
               ${visiblePasses.length === 0
-                ? `<div class="rbx-subpanel p-4 text-center text-[#556375]">${isOwner ? 'No gamepasses created for this place yet.' : 'This place has no active gamepasses right now.'}</div>`
+                ? `<div class="rbx-subpanel p-4 text-center text-rb-text-3">${isOwner ? 'No gamepasses created for this place yet.' : 'This place has no active gamepasses right now.'}</div>`
                 : `<div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                     ${visiblePasses.map((gp) => {
                       const owned = gp.owned || platformApi.ownsGamepass(gp.id, pid);
@@ -2703,7 +2742,7 @@ export class BloxPortalApp {
                         <div class="rbx-subpanel p-3 flex flex-col justify-between gap-2 ${gp.active ? '' : 'opacity-70'}">
                           <div class="space-y-1">
                             <div class="flex items-center justify-between gap-2">
-                              <span class="font-extrabold text-[#143d70] text-sm truncate">${esc(gp.name)}</span>
+                              <span class="font-bold text-[#143d70] text-sm truncate">${esc(gp.name)}</span>
                               <div class="flex items-center gap-1 shrink-0">
                                 ${!gp.active ? `<span class="rb-badge rb-badge-slate">Disabled</span>` : ''}
                                 ${owned ? `<span class="rb-badge rb-badge-green">Owned</span>` : ''}
@@ -2712,7 +2751,7 @@ export class BloxPortalApp {
                             ${gp.description ? `<p class="text-[#354354] leading-snug">${esc(gp.description)}</p>` : ''}
                           </div>
                           <div class="flex items-center justify-between gap-2 pt-2 border-t border-[#e2e7ee]">
-                            <div class="font-bold text-[#15803d] tabular-nums">${fmtNum(gp.priceBux)} R$${isOwner ? ` <span class="text-[#556375] font-normal">· ${fmtNum(gp.sales)} sold</span>` : ''}</div>
+                            <div class="font-bold text-[#15803d] tabular-nums">${fmtNum(gp.priceBux)} R$${isOwner ? ` <span class="text-rb-text-3 font-normal">· ${fmtNum(gp.sales)} sold</span>` : ''}</div>
                             <div class="flex items-center gap-1.5">
                               ${isOwner
                                 ? `<button data-gp-toggle="${esc(gp.id)}" data-gp-active="${gp.active ? '1' : '0'}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs font-bold">${gp.active ? 'Disable' : 'Enable'}</button>${gp.sales === 0 ? `<button data-gp-del="${esc(gp.id)}" data-gp-name="${esc(gp.name)}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs font-bold text-[#b91c1c]">Delete</button>` : ''}`
@@ -2728,7 +2767,7 @@ export class BloxPortalApp {
               }
               ${isOwner ? `
                 <form id="gd-gp-form" class="rbx-subpanel p-3.5 space-y-2.5">
-                  <div class="font-extrabold text-[#134a8a]">+ Create Gamepass</div>
+                  <div class="font-bold text-rb-blue-dark">+ Create Gamepass</div>
                   <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
                     <input id="gd-gp-name" type="text" required minlength="2" maxlength="40" placeholder="Gamepass name" class="rb-input px-2 py-1.5 text-xs" />
                     <input id="gd-gp-desc" type="text" maxlength="240" placeholder="Description (optional)" class="rb-input px-2 py-1.5 text-xs" />
@@ -2837,20 +2876,20 @@ export class BloxPortalApp {
           if (isStale()) return;
           body.innerHTML = `
             <div class="rbx-subpanel p-4 text-center space-y-2.5 text-xs">
-              <div class="font-extrabold text-[#b91c1c]">Failed to load gamepasses</div>
-              <p class="text-[#556375]">${esc((err as Error)?.message || 'Unexpected error.')}</p>
+              <div class="font-bold text-[#b91c1c]">Failed to load gamepasses</div>
+              <p class="text-rb-text-3">${esc((err as Error)?.message || 'Unexpected error.')}</p>
               <button id="gp-retry" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs">Retry</button>
             </div>
           `;
           body.querySelector('#gp-retry')?.addEventListener('click', () => {
-            body.innerHTML = `<div class="text-xs text-[#556375]">Loading gamepasses...</div>`;
+            body.innerHTML = `<div class="text-xs text-rb-text-3">Loading gamepasses...</div>`;
             void loadPasses();
           });
         }
       };
       void loadPasses();
     } else {
-      body.innerHTML = `<div class="text-xs text-[#556375]">Loading leaderboard & guestbook...</div>`;
+      body.innerHTML = `<div class="text-xs text-rb-text-3">Loading leaderboard & guestbook...</div>`;
       const isStale = () => tabSeq !== this.detailTabSeq || renderSeq !== this.renderSeq || this.detailTab !== 'leaderboard' || !body.isConnected;
       const loadGb = async () => {
         let onlineData: Awaited<ReturnType<typeof platformApi.fetchPlaceGuestbook>> | null = null;
@@ -2860,13 +2899,13 @@ export class BloxPortalApp {
           if (isStale()) return;
           body.innerHTML = `
             <div class="rbx-subpanel p-4 text-center space-y-2.5 text-xs">
-              <div class="font-extrabold text-[#b91c1c]">Failed to load leaderboard &amp; guestbook</div>
-              <p class="text-[#556375]">${esc((err as Error)?.message || 'Unexpected error.')}</p>
+              <div class="font-bold text-[#b91c1c]">Failed to load leaderboard &amp; guestbook</div>
+              <p class="text-rb-text-3">${esc((err as Error)?.message || 'Unexpected error.')}</p>
               <button id="gb-retry" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs">Retry</button>
             </div>
           `;
           body.querySelector('#gb-retry')?.addEventListener('click', () => {
-            body.innerHTML = `<div class="text-xs text-[#556375]">Loading leaderboard &amp; guestbook...</div>`;
+            body.innerHTML = `<div class="text-xs text-rb-text-3">Loading leaderboard &amp; guestbook...</div>`;
             void loadGb();
           });
           return;
@@ -2882,8 +2921,8 @@ export class BloxPortalApp {
               <table class="w-full border border-[#c3cbd6]">
                 <thead class="bg-[#e8edf3]"><tr><th class="text-left px-2 py-1">#</th><th class="text-left px-2 py-1">Player</th><th class="text-right px-2 py-1">Record</th></tr></thead>
                 <tbody class="divide-y divide-[#e2e7ee] bg-white">
-                  ${scores.length === 0 ? `<tr><td colspan="3" class="p-3 text-center text-[#556375]">No records yet.</td></tr>` : scores.map((s, i) => `
-                    <tr><td class="px-2 py-1 font-bold">${i + 1}</td><td class="px-2 py-1"><button data-open-user="${esc(s.name)}" class="text-[#196ec7] font-bold hover:underline cursor-pointer">${esc(s.name)}</button></td><td class="px-2 py-1 text-right font-mono font-bold">${esc(s.scoreLabel)}</td></tr>
+                  ${scores.length === 0 ? `<tr><td colspan="3" class="p-3 text-center text-rb-text-3">No records yet.</td></tr>` : scores.map((s, i) => `
+                    <tr><td class="px-2 py-1 font-bold">${i + 1}</td><td class="px-2 py-1"><button data-open-user="${esc(s.name)}" class="text-rb-blue font-bold hover:underline cursor-pointer">${esc(s.name)}</button></td><td class="px-2 py-1 text-right font-mono font-bold">${esc(s.scoreLabel)}</td></tr>
                   `).join('')}
                 </tbody>
               </table>
@@ -2891,7 +2930,7 @@ export class BloxPortalApp {
             <div class="space-y-2.5">
               <h2 class="text-sm font-bold text-[#16202c]">Guestbook Comments</h2>
               ${(!platformApi.isOnlineMode() && !official)
-                ? `<div class="rbx-subpanel p-2.5 text-[11px] text-[#556375]">Guestbook comments are only available for published Online places.</div>`
+                ? `<div class="rbx-subpanel p-2.5 text-[11px] text-rb-text-3">Guestbook comments are only available for published Online places.</div>`
                 : `<form id="gb-form" class="flex gap-2">
                      <input id="gb-input" type="text" maxlength="200" placeholder="Leave a comment..." class="flex-1 rb-input px-2 py-1" />
                      <button type="submit" class="rbx-btn-blue px-3 py-1 rounded">Post</button>
@@ -2911,8 +2950,8 @@ export class BloxPortalApp {
                     <div class="min-w-0 flex-1">
                       <div class="flex items-center justify-between gap-2">
                         <div class="flex items-center gap-2">
-                          <button data-open-user="${esc(c.author)}" class="font-extrabold text-[#196ec7] hover:underline cursor-pointer">${esc(c.author)}</button>
-                          ${dateStr ? `<span class="text-[11px] text-[#556375]">${esc(dateStr)}</span>` : ''}
+                          <button data-open-user="${esc(c.author)}" class="font-bold text-rb-blue hover:underline cursor-pointer">${esc(c.author)}</button>
+                          ${dateStr ? `<span class="text-[11px] text-rb-text-3">${esc(dateStr)}</span>` : ''}
                         </div>
                         ${(c as { id?: string }).id && platformApi.currentUser && c.author.toLowerCase() === platformApi.currentUser.username.toLowerCase()
                           ? `<button data-del-gb-comment="${esc((c as { id?: string }).id || '')}" type="button" class="text-[11px] font-bold text-[#b91c1c] hover:underline cursor-pointer">Delete</button>`
@@ -3004,7 +3043,7 @@ export class BloxPortalApp {
       ? `<span class="px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-rb-success text-white">Online Server</span>`
       : s.transport === 'lan'
         ? `<span class="px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-rb-blue text-white">LAN</span>`
-        : `<span class="px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-[#196ec7] text-white">Local Tab</span>`;
+        : `<span class="px-1.5 py-0.5 rounded-xs text-rb-sm font-bold bg-rb-blue text-white">Local Tab</span>`;
     const portraits = s.players.slice(0, 8).map((pl, idx) => {
       const cached = getCachedAvatarPortraitSync(pl.avatar, 'bust', pl.customTShirtPixels);
       const key = `srv-${s.serverId}-${idx}`;
@@ -3016,8 +3055,8 @@ export class BloxPortalApp {
         <div class="space-y-1">
           <div class="flex flex-wrap items-center gap-2">
             ${badge}
-            <span class="text-xs font-extrabold text-[#16202c]">${esc(s.serverName)}</span>
-            <span class="text-[11px] text-[#556375]">Host: <strong>${esc(s.hostName)}</strong></span>
+            <span class="text-xs font-bold text-[#16202c]">${esc(s.serverName)}</span>
+            <span class="text-[11px] text-rb-text-3">Host: <strong>${esc(s.hostName)}</strong></span>
           </div>
           <div class="flex items-center gap-2">
             <span class="text-[11px] font-bold text-[#243040] tabular-nums">${s.players.length} of ${s.maxPlayers} players</span>
@@ -3084,7 +3123,7 @@ export class BloxPortalApp {
         <section class="lg:col-span-5 rbx-panel overflow-hidden flex flex-col">
           <div class="rbx-panel-header px-4 py-2 text-sm flex items-center justify-between">
             <span>3D R6 Character Preview</span>
-            <button id="av-shop-btn" type="button" class="text-xs text-[#196ec7] hover:underline cursor-pointer">Shop Catalog &raquo;</button>
+            <button id="av-shop-btn" type="button" class="text-xs text-rb-blue hover:underline cursor-pointer">Shop Catalog &raquo;</button>
           </div>
           <div class="p-4 flex flex-col items-center gap-3">
             <div class="w-full aspect-square max-w-[360px] rounded border border-[#aeb7c4] overflow-hidden bg-[#7eb8ee] relative">
@@ -3101,7 +3140,7 @@ export class BloxPortalApp {
               </div>
             </div>
             <div class="w-full">
-              <div class="text-xs font-extrabold text-[#243040] mb-1.5">Quick Presets</div>
+              <div class="text-xs font-bold text-[#243040] mb-1.5">Quick Presets</div>
               <div class="grid grid-cols-2 gap-1.5">
                 ${CLASSIC_AVATAR_PRESETS.slice(0, 6).map((pr, i) => `<button data-preset="${i}" type="button" class="rbx-btn-grey px-2 py-1 rounded text-xs truncate">${esc(pr.name)}</button>`).join('')}
               </div>
@@ -3402,11 +3441,11 @@ export class BloxPortalApp {
   /** One item tile, same pattern as community T-shirts: preview thumbnail with the name beside it. Wear tile when owned, shop tile when not. */
   private avatarItemTile(o: { name: string; preview: string; avatarKey?: string; active?: boolean; wearAttr?: string; shopAttr?: string; price?: string }): string {
     const label = o.wearAttr ? (o.active ? 'Wearing' : 'Wear') : (o.price ?? '');
-    const labelCls = o.active ? 'text-[#196ec7]' : o.wearAttr ? 'text-[#556375]' : 'text-[#15803d]';
-    return `<button ${o.wearAttr ?? o.shopAttr} type="button" class="rbx-subpanel p-2 flex items-center gap-2.5 text-left cursor-pointer ${o.active ? 'border-2 border-[#196ec7] bg-[#eef5ff]' : ''}">
+    const labelCls = o.active ? 'text-rb-blue' : o.wearAttr ? 'text-rb-text-3' : 'text-[#15803d]';
+    return `<button ${o.wearAttr ?? o.shopAttr} type="button" class="rbx-subpanel p-2 flex items-center gap-2.5 text-left cursor-pointer ${o.active ? 'border-2 border-rb-blue bg-[#eef5ff]' : ''}">
       <img ${o.avatarKey ? `data-avatar-key="${esc(o.avatarKey)}"` : ''} src="${o.preview}" alt="" class="w-12 h-12 rounded border border-[#aeb7c4] bg-[#9ec5eb] shrink-0" />
       <span class="min-w-0 flex-1">
-        <span class="block text-xs font-extrabold truncate">${esc(o.name)}</span>
+        <span class="block text-xs font-bold truncate">${esc(o.name)}</span>
         <span class="block text-rb-sm font-bold ${labelCls}">${esc(label)}</span>
       </span>
     </button>`;
@@ -3417,10 +3456,10 @@ export class BloxPortalApp {
     return `<div class="space-y-3">
       ${owned.length > 0
         ? `<div class="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-[320px] overflow-y-auto">${owned.join('')}</div>`
-        : `<div class="rbx-subpanel p-4 text-center text-xs text-[#556375]">${esc(emptyMsg)}</div>`}
+        : `<div class="rbx-subpanel p-4 text-center text-xs text-rb-text-3">${esc(emptyMsg)}</div>`}
       ${recommended.length > 0
         ? `<div class="pt-3 border-t border-[#c3cbd6]">
-            <div class="text-xs font-extrabold text-[#243040] mb-1.5">Recommended for you</div>
+            <div class="text-xs font-bold text-[#243040] mb-1.5">Recommended for you</div>
             <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">${recommended.join('')}</div>
           </div>`
         : ''}
@@ -3471,12 +3510,12 @@ export class BloxPortalApp {
       const partBtn = (key: BodyPartKey, label: string, cls: string) => {
         const bg = hex(key);
         const textCls = contrastTextForHex(bg);
-        return `<button data-part="${key}" type="button" aria-pressed="${this.selectedPart === key}" style="background:${bg}" class="${cls} border-2 rounded-md font-extrabold text-rb-base ${textCls} cursor-pointer shadow-[inset_0_2px_0_rgba(255,255,255,0.45),inset_0_-3px_0_rgba(0,0,0,0.15)] ${this.selectedPart === key ? 'border-[#196ec7] ring-2 ring-[#5bb6ff]' : 'border-[#2b3440]'}">${label}</button>`;
+        return `<button data-part="${key}" type="button" aria-pressed="${this.selectedPart === key}" style="background:${bg}" class="${cls} border-2 rounded-md font-bold text-rb-base ${textCls} cursor-pointer shadow-[inset_0_2px_0_rgba(255,255,255,0.45),inset_0_-3px_0_rgba(0,0,0,0.15)] ${this.selectedPart === key ? 'border-rb-blue ring-2 ring-[#5bb6ff]' : 'border-[#2b3440]'}">${label}</button>`;
       };
       body.innerHTML = `
         <div class="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
           <div class="md:col-span-5 rbx-subpanel p-4 flex flex-col items-center">
-            <div class="text-xs font-extrabold mb-3">Click an R6 Limb</div>
+            <div class="text-xs font-bold mb-3">Click an R6 Limb</div>
             <div class="flex flex-col items-center gap-1.5">
               ${partBtn('head', 'Head', 'w-20 h-16')}
               <div class="flex gap-1.5">${partBtn('leftArm', 'L Arm', 'w-16 h-32')}${partBtn('torso', 'Torso', 'w-32 h-32')}${partBtn('rightArm', 'R Arm', 'w-16 h-32')}</div>
@@ -3575,7 +3614,7 @@ export class BloxPortalApp {
           <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h1 class="text-xl font-bold text-[#16202c]">Live Servers Browser</h1>
-              <p class="text-xs text-[#556375]">Shows live Online servers, same-device browser tabs, and local network (LAN) rooms.</p>
+              <p class="text-xs text-rb-text-3">Shows live Online servers, same-device browser tabs, and local network (LAN) rooms.</p>
             </div>
             <div class="flex flex-wrap items-center gap-2">
               <select id="gs-filter" aria-label="Filter servers by place" class="rb-input px-2.5 py-1.5 text-xs font-bold">
@@ -3601,7 +3640,7 @@ export class BloxPortalApp {
         </div>
         <div class="rbx-panel p-4 space-y-2.5">
           ${all.length === 0
-            ? `<div class="rbx-subpanel p-6 text-center text-xs text-[#556375]">${this.serversHideFull && rawAll.length > 0 ? 'All active servers are currently full.' : 'No live servers running right now. Click Host Server or Play on any Place to start one.'}</div>`
+            ? `<div class="rbx-subpanel p-6 text-center text-xs text-rb-text-3">${this.serversHideFull && rawAll.length > 0 ? 'All active servers are currently full.' : 'No live servers running right now. Click Host Server or Play on any Place to start one.'}</div>`
             : all.map((s) => this.renderUnifiedServerRowHtml(s)).join('')
           }
         </div>
@@ -3661,9 +3700,25 @@ export class BloxPortalApp {
   private openAuthModal(defaultTab: 'login' | 'signup' = 'login'): void {
     let tab = defaultTab;
     const triggerEl = document.activeElement as HTMLElement | null;
+    const triggerId = triggerEl?.id || null;
+    const restoreTriggerFocus = () => {
+      if (triggerEl && triggerEl.isConnected) {
+        triggerEl.focus?.();
+        return;
+      }
+      if (triggerId) {
+        const replacement = document.getElementById(triggerId);
+        if (replacement) {
+          replacement.focus?.();
+          return;
+        }
+      }
+      const fallback = this.topbarEl.querySelector<HTMLElement>('#nav-user-menu, #nav-auth-btn, button');
+      fallback?.focus?.();
+    };
     const close = () => {
       this.clearModal();
-      if (triggerEl && triggerEl.isConnected) triggerEl.focus?.();
+      restoreTriggerFocus();
     };
     const render = () => {
       this.clearModal();
@@ -3675,8 +3730,8 @@ export class BloxPortalApp {
               <button id="am-close" type="button" class="text-xs text-blue-100 hover:text-white cursor-pointer">Close</button>
             </div>
             <div class="flex bg-[#eef2f6] border-b border-[#c3cbd6] text-xs font-bold" role="tablist" aria-label="Authentication mode">
-              <button data-authtab="login" type="button" role="tab" aria-selected="${tab === 'login'}" class="flex-1 py-2 cursor-pointer ${tab === 'login' ? 'bg-white text-[#134a8a] border-b-2 border-[#196ec7]' : 'text-[#556375]'}">Log In</button>
-              <button data-authtab="signup" type="button" role="tab" aria-selected="${tab === 'signup'}" class="flex-1 py-2 cursor-pointer ${tab === 'signup' ? 'bg-white text-[#134a8a] border-b-2 border-[#196ec7]' : 'text-[#556375]'}">Sign Up</button>
+              <button data-authtab="login" type="button" role="tab" aria-selected="${tab === 'login'}" class="flex-1 py-2 cursor-pointer ${tab === 'login' ? 'bg-white text-rb-blue-dark border-b-2 border-rb-blue' : 'text-rb-text-3'}">Log In</button>
+              <button data-authtab="signup" type="button" role="tab" aria-selected="${tab === 'signup'}" class="flex-1 py-2 cursor-pointer ${tab === 'signup' ? 'bg-white text-rb-blue-dark border-b-2 border-rb-blue' : 'text-rb-text-3'}">Sign Up</button>
             </div>
             <form id="am-form" class="p-4 space-y-3 text-xs">
               ${!platformApi.isOnline() ? `<div class="bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] p-2 rounded">Server is currently Offline. You can play as Guest offline or configure your server URL.</div>` : ''}
@@ -3737,9 +3792,10 @@ export class BloxPortalApp {
             this.showToast(`Signed in as ${res.user.username}`);
           }
           succeeded = true;
-          close();
+          this.clearModal();
           this.renderTopbar();
           this.renderPage();
+          restoreTriggerFocus();
         } catch (err) {
           errEl.textContent = (err as Error).message || 'Authentication failed.';
           errEl.classList.remove('hidden');
@@ -3820,17 +3876,17 @@ export class BloxPortalApp {
             <button id="nm-close" type="button" class="text-xs text-blue-100 cursor-pointer">Close</button>
           </div>
           <div class="p-4 space-y-2 max-h-72 overflow-y-auto">
-            ${list.length === 0 ? `<div class="text-[#556375]">No notifications yet.</div>` : list.map((n) => {
-              const unreadCls = n.read ? '' : 'border-[#196ec7] bg-[#eef5ff]';
+            ${list.length === 0 ? `<div class="text-rb-text-3">No notifications yet.</div>` : list.map((n) => {
+              const unreadCls = n.read ? '' : 'border-rb-blue bg-[#eef5ff]';
               const bodyHtml = `
                 <div class="text-[#16202c] font-bold">${esc(n.text)}</div>
                 <div class="text-rb-sm text-rb-text-3 mt-0.5 flex justify-between">
                   <span>${new Date(n.createdAt).toLocaleString()}</span>
-                  ${n.linkHash ? `<span class="text-[#196ec7] font-bold">Open &raquo;</span>` : ''}
+                  ${n.linkHash ? `<span class="text-rb-blue font-bold">Open &raquo;</span>` : ''}
                 </div>
               `;
               return n.linkHash
-                ? `<button data-ntf-link="${esc(n.linkHash)}" type="button" class="w-full text-left rbx-subpanel p-2.5 ${unreadCls} hover:border-[#196ec7] cursor-pointer">${bodyHtml}</button>`
+                ? `<button data-ntf-link="${esc(n.linkHash)}" type="button" class="w-full text-left rbx-subpanel p-2.5 ${unreadCls} hover:border-rb-blue cursor-pointer">${bodyHtml}</button>`
                 : `<div class="w-full text-left rbx-subpanel p-2.5 ${unreadCls}">${bodyHtml}</div>`;
             }).join('')}
           </div>
@@ -3924,7 +3980,7 @@ export class BloxPortalApp {
           </div>
           <div class="p-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div class="rbx-subpanel p-3 space-y-2">
-              <div class="font-extrabold text-[#134a8a]">Host P2P</div>
+              <div class="font-bold text-rb-blue-dark">Host P2P</div>
               <button id="p2p-host-go" type="button" class="rbx-btn-blue w-full py-1.5 rounded">Generate Offer & QR</button>
               <canvas id="p2p-qr" width="128" height="128" class="mx-auto bg-white border hidden"></canvas>
               <textarea id="p2p-offer-out" aria-label="Generated WebRTC host offer" rows="2" readonly class="w-full rb-input p-1 font-mono text-rb-sm"></textarea>
@@ -3932,7 +3988,7 @@ export class BloxPortalApp {
               <button id="p2p-accept-ans" type="button" class="rbx-btn-play w-full py-1.5 rounded">Accept Answer</button>
             </div>
             <div class="rbx-subpanel p-3 space-y-2">
-              <div class="font-extrabold text-[#134a8a]">Join P2P</div>
+              <div class="font-bold text-rb-blue-dark">Join P2P</div>
               <textarea id="p2p-join-in" aria-label="Paste host WebRTC offer" rows="3" placeholder="Paste Host Offer..." class="w-full rb-input p-1 font-mono text-rb-sm"></textarea>
               <button id="p2p-join-go" type="button" class="rbx-btn-play w-full py-1.5 rounded">Join & Get Answer</button>
               <textarea id="p2p-join-out" aria-label="Generated WebRTC join answer" rows="3" readonly class="w-full rb-input p-1 font-mono text-rb-sm"></textarea>
@@ -3968,7 +4024,7 @@ export class BloxPortalApp {
           if (!note) {
             note = document.createElement('div');
             note.id = 'p2p-qr-note';
-            note.className = 'text-[11px] text-[#556375] mt-1';
+            note.className = 'text-[11px] text-rb-text-3 mt-1';
             qr.insertAdjacentElement('afterend', note);
           }
           note.textContent = offer.length <= 420
@@ -4041,16 +4097,16 @@ export class BloxPortalApp {
     this.clearModal();
     this.modalHostEl.innerHTML = `
       <div id="joining-modal" class="fixed inset-0 z-[60] bg-black/65 flex items-center justify-center p-4">
-        <div role="dialog" aria-modal="true" aria-label="Joining Server" class="w-full max-w-md rbx-panel overflow-hidden text-[#1d2430]">
-          <div class="rbx-modal-header px-4 py-2.5 font-extrabold text-sm flex items-center justify-between">
+        <div role="dialog" aria-modal="true" aria-label="Joining Server" class="w-full max-w-md rbx-panel overflow-hidden text-rb-text">
+          <div class="rbx-modal-header px-4 py-2.5 font-bold text-sm flex items-center justify-between">
             <span>ROADBLOCKS — Joining Server...</span>
             <span class="text-[11px] font-normal text-blue-100">Game Client</span>
           </div>
           <div class="p-5 flex flex-col items-center text-center gap-3.5">
             ${thumb ? `<img src="${esc(thumb)}" alt="" class="w-56 aspect-video object-cover rounded-xs border border-[#aeb7c4]" />` : ''}
-            <div><div class="text-base font-extrabold text-[#16202c]">${esc(title)}</div><div class="text-xs text-[#556375]">${esc(serverLabel)}</div></div>
-            <div class="flex items-center gap-2 text-xs font-bold text-[#134a8a]">
-              <span class="inline-block w-4 h-4 border-2 border-[#196ec7] border-t-transparent rounded-full animate-spin"></span>
+            <div><div class="text-base font-bold text-[#16202c]">${esc(title)}</div><div class="text-xs text-rb-text-3">${esc(serverLabel)}</div></div>
+            <div class="flex items-center gap-2 text-xs font-bold text-rb-blue-dark">
+              <span class="inline-block w-4 h-4 border-2 border-rb-blue border-t-transparent rounded-full animate-spin"></span>
               <span id="joining-status">Requesting Place...</span>
             </div>
             <button id="joining-cancel" type="button" class="rbx-btn-grey px-5 py-1.5 rounded text-xs">Cancel</button>

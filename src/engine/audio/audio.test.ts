@@ -737,3 +737,45 @@ test('Bloco 1 #9: SoundEngine mute persists across applyInitialVolume (Place swi
     else (globalThis as unknown as { localStorage: unknown }).localStorage = origStorage;
   }
 });
+
+test('Audit Block 1 (Audio): setAmbientLayer sanitizes fadeSec, patchVoice clamps zero decay, dispose cleans voiceGains', () => {
+  const ctx = new FakeAudioContext();
+  const out = ctx.createGain();
+  const noise = ctx.createBuffer(1, 1024, 44100);
+  const res = { noise: noise as unknown as AudioBuffer, reverbIn: null, waves: new Map(), shapers: new Map() };
+  assert.doesNotThrow(() => {
+    schedulePatch(
+      ctx as unknown as BaseAudioContext,
+      out as unknown as AudioNode,
+      {
+        v: 2,
+        duration: 0,
+        volume: 0.8,
+        lowpass: 8000,
+        fx: { chorus: { mix: 0, rate: 1, depth: 0 }, saturation: 0, reverb: 0 },
+        variation: { pitch: 0, gain: 0, time: 0 },
+        layers: [
+          { kind: 'tone', wave: 'sine', baseFreq: 440, gain: 0.5, offset: 0, env: { attack: 0, decay: 0, sustain: 0, release: 0 } },
+          { kind: 'body', material: 'wood', baseFreq: 220, decay: 0, gain: 0.5, offset: 0 },
+        ],
+      },
+      ctx.currentTime,
+      {},
+      res
+    );
+  });
+
+  const eng = new SoundEngine();
+  (eng as unknown as { ctx: unknown; masterGain: unknown; noiseBuf: unknown; buses: unknown }).ctx = ctx;
+  (eng as unknown as { masterGain: unknown }).masterGain = ctx.createGain();
+  (eng as unknown as { noiseBuf: unknown }).noiseBuf = res.noise;
+  (eng as unknown as { buses: unknown }).buses = { sfx: out, ui: out, music: out, ambient: out };
+  eng.setMuted(false);
+  assert.doesNotThrow(() => {
+    eng.setAmbientLayer('wind', 0.4, -2);
+    eng.setAmbientLayer('wind', 0, NaN);
+    eng.setAmbientLayer('neon', 0.3, 0);
+    eng.setAmbientLayer('neon', 0, 0);
+  });
+  assert.doesNotThrow(() => eng.dispose());
+});

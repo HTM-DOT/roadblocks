@@ -812,6 +812,20 @@ export class RoadblocksRepository {
     return place;
   }
 
+  /** Hard-deletes an account with its sessions, friendships, notifications and messages. Refuses if it still owns places. */
+  public deleteUser(userId: string): boolean {
+    const u = this.state.users[userId];
+    if (!u || u.isOfficial) return false;
+    if (Object.values(this.state.places).some((p) => p.creatorId === userId)) return false;
+    delete this.state.users[userId];
+    for (const [tok, s] of Object.entries(this.state.sessions)) if (s.userId === userId) delete this.state.sessions[tok];
+    this.state.friendships = this.state.friendships.filter((f) => f.fromUserId !== userId && f.toUserId !== userId);
+    this.state.notifications = this.state.notifications.filter((n) => n.userId !== userId);
+    if (this.state.messages) this.state.messages = this.state.messages.filter((m) => m.fromUserId !== userId && m.toUserId !== userId);
+    this.scheduleSave();
+    return true;
+  }
+
   public deletePlace(placeId: string, userId: string): boolean {
     const existing = this.state.places[placeId];
     if (!existing || existing.creatorId !== userId) return false;

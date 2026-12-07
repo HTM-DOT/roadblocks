@@ -2073,3 +2073,129 @@ test('Bloco 1 #12 & #21: ForceField spawn protection blocks SFOTH/Doomspire dama
   stepWorld(w, 1 / 30);
   assert.equal(w.pEmote[0], EMOTE_NONE, 'Moving must cancel active emote');
 });
+
+test('Audit Block 1 (Physics/Scripts/Bots): standalone ended, !isClient BF_FINISH, wedge/rotated raycast, rotated trigger, knockback PvP, NPC spawnProtect, swim anim, setCheckpointAt int, quat zero, SFOTH empty, ScriptRuntime & BotController', async () => {
+  const { BlockScriptRuntime } = await import('./scriptRuntime');
+  const { stepSinglePlayer, BF_WATER } = await import('./physics');
+  const { BotController } = await import('./bots');
+
+  // 1. Standalone roundPhase='ended' resets to 'active'
+  const w = new WorldState();
+  w.resetPools();
+  w.mode = MODE_HUB;
+  w.standalonePlace = true;
+  w.roundPhase = 'ended';
+  w.roundTimer = 0.05;
+  w.winnerSlot = 0;
+  w.winnerText = 'Winner!';
+  stepRoundLogic(w, 0.1);
+  assert.equal(w.roundPhase, 'active');
+  assert.equal(w.winnerSlot, -1);
+  assert.equal(w.winnerText, '');
+
+  // 2. BF_FINISH !isClient guard
+  w.resetPools();
+  w.mode = MODE_OBBY;
+  w.roundPhase = 'active';
+  w.addBrick(0, 0, 0, 10, 2, 10, 0.5, 0.5, 0.5, 0, BF_SOLID | BF_FINISH);
+  w.rebuildSpatialGrid();
+  w.pConnected[0] = 1; w.pAlive[0] = 1;
+  w.pPosX[0] = 0; w.pPosY[0] = 1.05; w.pPosZ[0] = 0;
+  w.pVelY[0] = -2;
+  stepSinglePlayer(w, 0, 1 / 30, undefined, true);
+  assert.equal(w.roundPhase, 'active', 'Client prediction must not end round on BF_FINISH');
+  assert.equal(w.pWins[0], 0);
+
+  // 3. rayIntersectBrick SHAPE_WEDGE (miss air above slope, hit solid below slope)
+  w.resetPools();
+  const wb = w.addBrick(0, 2, 0, 4, 4, 4, 0.5, 0.5, 0.5, 0, BF_SOLID);
+  w.bShape[wb] = SHAPE_WEDGE; // rot=0 rises toward +Z: at z=-1.5 surface is near y=0.5
+  w.rebuildSpatialGrid();
+  const missT = w.raycastBrickHit(-5, 3.5, -1.5, 1, 0, 0, 10, false);
+  assert.equal(missT, -1, 'Ray above wedge slope must miss');
+  const hitT = w.raycastBrickHit(-5, 0.5, 1.5, 1, 0, 0, 10, false);
+  assert.equal(hitT, wb, 'Ray into solid part of wedge must hit');
+
+  // 4. setCheckpointAt ignores non-integer & setBrickQuat(0,0,0,0) writes identity
+  w.setCheckpointAt(1.5, 1, 2, 3);
+  assert.equal(w.cpCount, 0);
+  w.setBrickQuat(wb, 0, 0, 0, 0);
+  assert.equal(w.bQuat[wb * 4 + 3], 1);
+
+  // 5. Explosion knockback blocked by friendlyFire & pvpDisabled
+  w.resetPools();
+  w.mode = MODE_DOOMSPIRE;
+  w.pConnected[0] = 1; w.pAlive[0] = 1; w.pTeam[0] = 0; w.pPosX[0] = 0; w.pPosY[0] = 2; w.pPosZ[0] = 0;
+  w.pConnected[1] = 1; w.pAlive[1] = 1; w.pTeam[1] = 0; w.pPosX[1] = 3; w.pPosY[1] = 2; w.pPosZ[1] = 0;
+  w.triggerExplosion(1, 2, 0, 10, 0);
+  assert.equal(w.pVelX[1], 0, 'Friendly fire must not apply explosion knockback');
+  assert.equal(w.pVelY[1], 0);
+
+  // 6. SFOTH empty round does not produce -1 KOs
+  w.resetPools();
+  w.pConnected.fill(0);
+  w.mode = MODE_SFOTH;
+  w.roundPhase = 'active';
+  w.roundTimer = 0.01;
+  stepRoundLogic(w, 0.1);
+  assert.equal(w.winnerSlot, -1);
+  assert.equal(w.pWins[0], 0);
+  assert.ok(!w.winnerText.includes('-1 KOs'));
+
+  // 7. Local swimming advances pAnimPhase
+  w.resetPools();
+  w.addBrick(0, 0, 0, 20, 10, 20, 0.2, 0.5, 0.9, 0, BF_WATER);
+  w.rebuildSpatialGrid();
+  w.pConnected[0] = 1; w.pAlive[0] = 1;
+  w.pPosX[0] = 0; w.pPosY[0] = 1; w.pPosZ[0] = 0;
+  w.pAnimPhase[0] = 0;
+  stepSinglePlayer(w, 0, 1 / 30, undefined, false);
+  assert.equal(w.pSwimming[0], 1);
+  assert.ok(w.pAnimPhase[0] > 0, 'Local swimming must advance pAnimPhase');
+
+  // 8. ScriptRuntime: ui_end_round noPlayer guard, p_tp_pos dismounts seat, ctrl_for_players restores playerSlot
+  w.resetPools();
+  w.pConnected[0] = 1; w.pAlive[0] = 1; w.pSeatedBrick[0] = 0;
+  w.pConnected[1] = 1; w.pAlive[1] = 1;
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: () => {},
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: () => {},
+    onLog: () => {},
+  });
+  rt.loadScripts([{
+    id: 's1', name: 's1', enabled: true,
+    stacks: [
+      [
+        { id: 'h1', op: 'ev_game_start', fields: {} },
+        { id: 'b1', op: 'ui_end_round', fields: { text: 'Time Up' } },
+      ],
+      [
+        { id: 'h2', op: 'ev_player_spawn', fields: {} },
+        { id: 'b2', op: 'ctrl_for_players', fields: {}, body: [
+          { id: 'b3', op: 'p_tp_pos', fields: { x: 10, y: 5, z: 10 } },
+        ] },
+        { id: 'b4', op: 'p_add_score', fields: { amt: 7 } },
+      ],
+    ],
+  }]);
+  rt.triggerGameStart();
+  rt.tick(w, 1 / 30);
+  assert.equal(w.winnerSlot, -1, 'ui_end_round with noPlayer must not credit slot 0');
+  assert.equal(w.pWins[0], 0);
+  rt.triggerPlayerSpawn(0);
+  rt.tick(w, 1 / 30);
+  assert.equal(w.pSeatedBrick[0], -1, 'p_tp_pos must dismount seated player');
+  assert.equal(w.pCustomScore[0], 7, 'ctrl_for_players must restore th.playerSlot=0 after iterating slot 1');
+  assert.equal(w.pCustomScore[1], 0);
+
+  // 9. BotController resets stuckTimer when stationary
+  const bots = new BotController();
+  w.resetPools();
+  w.pConnected[1] = 1; w.pAlive[1] = 1; w.pIsBot[1] = 1;
+  (bots as unknown as { stuckTimer: Float32Array; hasLastPos: Uint8Array }).stuckTimer[1] = 0.5;
+  (bots as unknown as { hasLastPos: Uint8Array }).hasLastPos[1] = 1;
+  bots.update(w, 1 / 30);
+  assert.ok((bots as unknown as { stuckTimer: Float32Array }).stuckTimer[1] <= 0.5);
+});
