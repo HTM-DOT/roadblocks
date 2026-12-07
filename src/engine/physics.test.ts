@@ -54,6 +54,7 @@ import {
   BF_DESTRUCTIBLE,
   PROJ_ROCKET,
   PROJ_PELLET,
+  PROJ_BOMB,
   MAT_STUDDED,
   MAT_NEON,
   BF_FOLIAGE,
@@ -2198,4 +2199,68 @@ test('Audit Block 1 (Physics/Scripts/Bots): standalone ended, !isClient BF_FINIS
   (bots as unknown as { hasLastPos: Uint8Array }).hasLastPos[1] = 1;
   bots.update(w, 1 / 30);
   assert.ok((bots as unknown as { stuckTimer: Float32Array }).stuckTimer[1] <= 0.5);
+});
+
+test('Block 2 (#2/#3/#23): rotated largeBricks querySpatialAABB, PROJ_PELLET team spawn destruction, and prBlastRadius on timer expiration', () => {
+  const w = new WorldState();
+  w.resetPools();
+
+  // #2: Rotated non-dynamic brick in largeBricks (BF_MOVING) expands query AABB by bounding radius
+  const largeB = w.addBrick(0, 10, 0, 80, 2, 4, 0.5, 0.5, 0.5, 0, BF_SOLID | BF_MOVING);
+  w.setBrickQuat(largeB, 0, 0, Math.sin(Math.PI / 8), Math.cos(Math.PI / 8)); // 45 deg around Z
+  w.rebuildSpatialGrid();
+  const gridTier = (w as unknown as { brickGridTier: Uint8Array }).brickGridTier;
+  assert.equal(gridTier[largeB], 3, 'Ultra-large static brick must reside in largeBricks tier');
+  const qCount = w.querySpatialAABB(26, 34, -2, 30, 38, 2);
+  let foundLarge = false;
+  for (let i = 0; i < qCount; i++) {
+    if (w.queryOut[i] === largeB) foundLarge = true;
+  }
+  assert.equal(foundLarge, true, 'querySpatialAABB must hit rotated static brick in largeBricks');
+
+  // #3: PROJ_PELLET destroying a BF_DESTRUCTIBLE | BF_TEAM_SPAWN brick calls markTeamSpawnDestroyed
+  w.resetPools();
+  w.mode = MODE_DOOMSPIRE;
+  w.teamSpawnAlive[1] = 1;
+  const spawnB = w.addBrick(10, 5, 0, 4, 4, 4, 1, 0.2, 0.2, 0, BF_SOLID | BF_DESTRUCTIBLE | BF_TEAM_SPAWN, 0, 1);
+  w.rebuildSpatialGrid();
+  let announcement = '';
+  w.spawnProjectile(PROJ_PELLET, 0, 0, 5, 0, 120, 0, 0, 2.0);
+  for (let t = 0; t < 15; t++) {
+    stepWorld(w, 1 / 30, {
+      onAnnouncement: (msg) => { announcement = msg; },
+    });
+  }
+  assert.equal(w.bActive[spawnB], 0, 'PROJ_PELLET must destroy BF_DESTRUCTIBLE brick');
+  assert.equal(w.teamSpawnAlive[1], 0, 'PROJ_PELLET destroying team spawn must mark teamSpawnAlive=0');
+  assert.ok(announcement.length > 0, 'PROJ_PELLET destroying team spawn must announce spawn destruction');
+
+  // #23: Timer-expiration detonation respects custom prBlastRadius and falls back to 7.5 (rocket) / 10.5 (bomb)
+  w.resetPools();
+  const farBrick = w.addBrick(18, 5, 0, 2, 2, 2, 0.8, 0.8, 0.2, 0, BF_SOLID | BF_DESTRUCTIBLE);
+  w.rebuildSpatialGrid();
+  const piCustom = w.spawnProjectile(PROJ_ROCKET, 0, 0, 5, 0, 0, 0, 0, 0.01);
+  w.prBlastRadius[piCustom] = 22;
+  stepWorld(w, 1 / 30);
+  assert.equal(w.bActive[farBrick], 0, 'Custom prBlastRadius (22) on expired PROJ_ROCKET must destroy brick at distance 18');
+
+  // Default PROJ_ROCKET (7.5): destroys brick at distance 6, spares brick at distance 9
+  w.resetPools();
+  const nearRocketBrick = w.addBrick(6, 5, 0, 2, 2, 2, 0.8, 0.8, 0.2, 0, BF_SOLID | BF_DESTRUCTIBLE);
+  const midRocketBrick = w.addBrick(9, 5, 0, 2, 2, 2, 0.8, 0.8, 0.2, 0, BF_SOLID | BF_DESTRUCTIBLE);
+  w.rebuildSpatialGrid();
+  w.spawnProjectile(PROJ_ROCKET, 0, 0, 5, 0, 0, 0, 0, 0.01);
+  stepWorld(w, 1 / 30);
+  assert.equal(w.bActive[nearRocketBrick], 0, 'Default expired PROJ_ROCKET (7.5) must destroy brick at distance 6');
+  assert.equal(w.bActive[midRocketBrick], 1, 'Default expired PROJ_ROCKET (7.5) must spare brick at distance 9');
+
+  // Default PROJ_BOMB (10.5): destroys brick at distance 9, spares brick at distance 13
+  w.resetPools();
+  const midBombBrick = w.addBrick(9, 5, 0, 2, 2, 2, 0.8, 0.8, 0.2, 0, BF_SOLID | BF_DESTRUCTIBLE);
+  const farBombBrick = w.addBrick(13, 5, 0, 2, 2, 2, 0.8, 0.8, 0.2, 0, BF_SOLID | BF_DESTRUCTIBLE);
+  w.rebuildSpatialGrid();
+  w.spawnProjectile(PROJ_BOMB, 0, 0, 5, 0, 0, 0, 0, 0.01);
+  stepWorld(w, 1 / 30);
+  assert.equal(w.bActive[midBombBrick], 0, 'Default expired PROJ_BOMB (10.5) must destroy brick at distance 9');
+  assert.equal(w.bActive[farBombBrick], 1, 'Default expired PROJ_BOMB (10.5) must spare brick at distance 13');
 });

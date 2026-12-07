@@ -186,7 +186,7 @@ export function pgSslOption(url: string): boolean | { rejectUnauthorized: boolea
   ) {
     return false;
   }
-  return { rejectUnauthorized: false };
+  return { rejectUnauthorized: process.env.PGSSL_INSECURE !== '1' };
 }
 
 export class PostgresBackend implements PersistenceBackend {
@@ -309,6 +309,7 @@ export class RoadblocksRepository {
   private backend: PersistenceBackend;
   private saveTimer: NodeJS.Timeout | null = null;
   private dirtyState = false;
+  private flushChain: Promise<void> = Promise.resolve();
   private mutationQueue: Promise<unknown> = Promise.resolve();
   private mutationLockContext = new AsyncLocalStorage<'middleware' | 'economy'>();
   private dirtyPlaceRev = new Map<string, number>();
@@ -357,7 +358,7 @@ export class RoadblocksRepository {
       // In single-instance mode, in-memory state is authoritative; reloading would race with concurrent mutations.
       // When already inside the serverless /api middleware lock, reloadFromBackend() has already run for this request.
       if (!this.isSingleInstance() && ctx !== 'middleware') {
-        await this.reloadFromBackend();
+        await this.reloadFromBackend({ throwOnError: true });
       }
       finalizeDueLimiteds(this.state);
       const result = await fn();
@@ -443,6 +444,18 @@ export class RoadblocksRepository {
     if (this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
+      if (this.backend.kind === 'postgres' && !this.isSingleInstance()) {
+        this.acquireMutationLock()
+          .then(async (release) => {
+            try {
+              if (this.isDirty()) await this.flushNow();
+            } finally {
+              release();
+            }
+          })
+          .catch((e) => console.error('[RoadblocksDB] save error:', e));
+        return;
+      }
       this.flushNow().catch((e) => console.error('[RoadblocksDB] save error:', e));
     }, 150);
   }
@@ -452,27 +465,35 @@ export class RoadblocksRepository {
       clearTimeout(this.saveTimer);
       this.saveTimer = null;
     }
-    const dirtySnapshot = new Map(this.dirtyPlaceRev);
-    const deletedSnapshot = new Map(this.deletedPlaceRev);
-    this.dirtyState = false;
-    try {
-      await this.backend.save(this.state, {
-        dirtyIds: new Set(dirtySnapshot.keys()),
-        deletedIds: new Set(deletedSnapshot.keys()),
-      });
-    } catch (err) {
-      this.dirtyState = true;
-      throw err;
-    }
-    for (const [id, rev] of dirtySnapshot) {
-      if (this.dirtyPlaceRev.get(id) === rev) this.dirtyPlaceRev.delete(id);
-    }
-    for (const [id, rev] of deletedSnapshot) {
-      if (this.deletedPlaceRev.get(id) === rev) this.deletedPlaceRev.delete(id);
-    }
+    const run = this.flushChain.then(async () => {
+      if (this.saveTimer) {
+        clearTimeout(this.saveTimer);
+        this.saveTimer = null;
+      }
+      const dirtySnapshot = new Map(this.dirtyPlaceRev);
+      const deletedSnapshot = new Map(this.deletedPlaceRev);
+      this.dirtyState = false;
+      try {
+        await this.backend.save(this.state, {
+          dirtyIds: new Set(dirtySnapshot.keys()),
+          deletedIds: new Set(deletedSnapshot.keys()),
+        });
+      } catch (err) {
+        this.dirtyState = true;
+        throw err;
+      }
+      for (const [id, rev] of dirtySnapshot) {
+        if (this.dirtyPlaceRev.get(id) === rev) this.dirtyPlaceRev.delete(id);
+      }
+      for (const [id, rev] of deletedSnapshot) {
+        if (this.deletedPlaceRev.get(id) === rev) this.deletedPlaceRev.delete(id);
+      }
+    });
+    this.flushChain = run.catch(() => {});
+    return run;
   }
 
-  public async reloadFromBackend(): Promise<void> {
+  public async reloadFromBackend(opts?: { throwOnError?: boolean }): Promise<void> {
     if (this.backend.kind !== 'postgres') return;
     if (this.isDirty()) {
       await this.flushNow();
@@ -512,6 +533,7 @@ export class RoadblocksRepository {
       }
     } catch (err) {
       console.warn('[RoadblocksDB] reload failed:', (err as Error).message);
+      if (opts?.throwOnError) throw err;
     }
   }
 
@@ -624,8 +646,10 @@ export class RoadblocksRepository {
     const sess = this.state.sessions[token];
     if (!sess) return null;
     if (sess.expiresAt < Date.now()) {
-      delete this.state.sessions[token];
-      this.scheduleSave();
+      if (this.backend.kind !== 'postgres' || this.isSingleInstance() || this.mutationLockContext.getStore()) {
+        delete this.state.sessions[token];
+        this.scheduleSave();
+      }
       return null;
     }
     const u = this.state.users[sess.userId] || null;
@@ -822,6 +846,28 @@ export class RoadblocksRepository {
     this.state.friendships = this.state.friendships.filter((f) => f.fromUserId !== userId && f.toUserId !== userId);
     this.state.notifications = this.state.notifications.filter((n) => n.userId !== userId);
     if (this.state.messages) this.state.messages = this.state.messages.filter((m) => m.fromUserId !== userId && m.toUserId !== userId);
+    if (this.state.limitedInstances) {
+      for (const inst of Object.values(this.state.limitedInstances)) {
+        if (inst && inst.ownerId === userId && inst.resalePriceBux !== null) {
+          inst.resalePriceBux = null;
+          inst.listedAt = null;
+        }
+      }
+    }
+    if (this.state.trades) {
+      const now = Date.now();
+      for (const tr of Object.values(this.state.trades)) {
+        if (tr && tr.status === 'pending' && (tr.fromUserId === userId || tr.toUserId === userId)) {
+          tr.status = 'cancelled';
+          tr.updatedAt = now;
+        }
+      }
+    }
+    for (const other of Object.values(this.state.users)) {
+      if (Array.isArray(other.blockedUsers) && other.blockedUsers.includes(userId)) {
+        other.blockedUsers = other.blockedUsers.filter((id) => id !== userId);
+      }
+    }
     this.scheduleSave();
     return true;
   }

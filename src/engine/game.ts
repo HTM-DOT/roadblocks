@@ -468,7 +468,8 @@ export class BloxGameEngine {
           this.opts.customPlace.skybox
         );
         this.world.physicsDirty = true;
-        this.gui = new GuiState(this.opts.customPlace.customGui ?? []);
+        this.bots.reset();
+        this.gui = new GuiState(sanitizeGui(this.opts.customPlace.customGui));
         this.guiLayer?.reset();
         this.roundStartMs = performance.now();
         this.scriptRuntime.loadScripts(
@@ -1001,6 +1002,7 @@ export class BloxGameEngine {
   public selectMinigame(mode: number, disasterOverride?: number, mapOverride?: number): void {
     if (this.net.role === 'client') return;
     loadMap(this.world, mode, disasterOverride, mapOverride);
+    this.bots.reset();
     this.ensureRapierIfNeeded();
     this.roundStartMs = performance.now();
     this.sound.playRoundChime();
@@ -1136,8 +1138,8 @@ export class BloxGameEngine {
 
   public equipToolSlot(slotNum: number): void {
     const s = this.net.localSlot;
-    const tools = this.world.customTools ? this.world.customTools.map((id, i) => ({ id, name: 'Tool', key: i + 1, role: '' })) : MODE_TOOLS[this.world.mode];
-    if (!tools || slotNum < 1 || slotNum > tools.length) {
+    const toolCount = this.world.customTools ? this.world.customTools.length : (MODE_TOOLS[this.world.mode]?.length ?? 0);
+    if (slotNum < 1 || slotNum > toolCount) {
       this.world.pToolSlot[s] = 0;
     } else if (this.world.pToolSlot[s] === slotNum) {
       this.world.pToolSlot[s] = 0;

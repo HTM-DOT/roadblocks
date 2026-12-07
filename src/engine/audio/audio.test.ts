@@ -5,6 +5,8 @@ import {
   assetToPatch,
   sanitizePatch,
   rollVariation,
+  CHORUS_BASE_DELAY,
+  MAX_CHORUS_DEPTH,
   MAX_PATCH_LAYERS,
   WAVE_SAMPLES,
   type ToneLayer,
@@ -778,4 +780,196 @@ test('Audit Block 1 (Audio): setAmbientLayer sanitizes fadeSec, patchVoice clamp
     eng.setAmbientLayer('neon', 0, 0);
   });
   assert.doesNotThrow(() => eng.dispose());
+});
+
+// --- Audit Block 2 (Audio) regression tests (#8, #17, #18) ---
+
+test('Bloco 2 #8: patchVoice and SoundEngine validate finite AudioParams, >= 20 Hz floors, pitchMul > 0, and spatial/volume setters', () => {
+  // Wrap FakeParam prototype-level assertions via a strict AudioContext subclass that mimics Web Audio RangeError/TypeError checks
+  class StrictFakeAudioContext extends FakeAudioContext {
+    private wrapNode(node: FakeNode): FakeNode {
+      for (const [k, v] of Object.entries(node)) {
+        if (v && typeof v === 'object' && 'ramps' in (v as Record<string, unknown>)) {
+          const p = v as FakeParam;
+          const origSet = p.setValueAtTime.bind(p);
+          const origLin = p.linearRampToValueAtTime.bind(p);
+          const origExp = p.exponentialRampToValueAtTime.bind(p);
+          const origTgt = p.setTargetAtTime.bind(p);
+          p.setValueAtTime = (val: number) => {
+            if (!Number.isFinite(val)) throw new TypeError(`non-finite setValueAtTime(${val}) on ${node.kind}.${k}`);
+            return origSet(val);
+          };
+          p.linearRampToValueAtTime = (val: number) => {
+            if (!Number.isFinite(val)) throw new TypeError(`non-finite linearRamp(${val}) on ${node.kind}.${k}`);
+            return origLin(val);
+          };
+          p.exponentialRampToValueAtTime = (val: number) => {
+            if (!Number.isFinite(val) || val <= 0) throw new RangeError(`invalid exponentialRamp target (${val}) on ${node.kind}.${k}`);
+            if (!Number.isFinite(p.value) || p.value <= 0) throw new RangeError(`invalid exponentialRamp start (${p.value}) on ${node.kind}.${k}`);
+            return origExp(val);
+          };
+          p.setTargetAtTime = (val: number) => {
+            if (!Number.isFinite(val)) throw new TypeError(`non-finite setTargetAtTime(${val}) on ${node.kind}.${k}`);
+            return origTgt(val);
+          };
+        }
+      }
+      return node;
+    }
+    override createGain() { return this.wrapNode(super.createGain()); }
+    override createOscillator() { return this.wrapNode(super.createOscillator()); }
+    override createBufferSource() { return this.wrapNode(super.createBufferSource()); }
+    override createBiquadFilter() { return this.wrapNode(super.createBiquadFilter()); }
+    override createDelay() { return this.wrapNode(super.createDelay()); }
+    override createStereoPanner() { return this.wrapNode(super.createStereoPanner()); }
+  }
+
+  const ctx = new StrictFakeAudioContext();
+  const out = ctx.createGain();
+  const res = makeRes(ctx);
+
+  const stressPatch = sanitizePatch({
+    duration: 0.25,
+    lowpass: 8000,
+    volume: 0.8,
+    layers: [
+      { kind: 'tone', wave: 'sine', baseFreq: 20, gain: 0.5, offset: 0, env: { attack: 0.01, decay: 0.1, sustain: 0.2, release: 0.05 }, vibrato: { rate: 8, depth: 40 } },
+      { kind: 'noise', filter: 'bandpass', cutoff: 25, cutoffEnd: 20, q: 2, gain: 0.4, offset: 0, env: { attack: 0.005, decay: 0.1, sustain: 0, release: 0 } },
+      { kind: 'body', material: 'wood', baseFreq: 20, decay: 0.1, gain: 0.5, offset: 0 },
+    ],
+  });
+
+  // Hostile schedulePatch opts: pitchMul <= 0 / NaN / Infinity, gain NaN / -1 / Infinity
+  for (const badOpts of [
+    { pitchMul: 0, gain: 1 },
+    { pitchMul: -2, gain: -5 },
+    { pitchMul: Number.NaN, gain: Number.NaN },
+    { pitchMul: Number.POSITIVE_INFINITY, gain: Number.POSITIVE_INFINITY },
+    { pitchMul: 0.01, gain: 0.5 },
+  ]) {
+    assert.doesNotThrow(() => {
+      schedulePatch(asCtx(ctx), asNode(out), stressPatch, 1, badOpts, res);
+    }, `schedulePatch threw for ${JSON.stringify(badOpts)}`);
+  }
+
+  // Verify all filter/oscillator frequencies respect >= 20 Hz floor (excluding LFOs whose frequency is vibrato/chorus rate)
+  for (const n of ctx.nodes) {
+    if (n.kind === 'createBiquadFilter') {
+      const freq = (n.frequency as FakeParam).value;
+      assert.ok(Number.isFinite(freq) && freq >= 20, `biquad freq must be >= 20 Hz, got ${freq}`);
+    }
+  }
+
+  // SoundEngine volume setters, spatial computation, and playFallThud with non-finite inputs
+  const g = globalThis as unknown as { window?: unknown };
+  const prevWindow = g.window;
+  const contexts: StrictFakeAudioContext[] = [];
+  class RecordingStrict extends StrictFakeAudioContext {
+    constructor() { super(); contexts.push(this); }
+  }
+  g.window = { AudioContext: RecordingStrict };
+  const eng = new SoundEngine();
+  try {
+    eng.unlock();
+    eng.setVolume(0.7);
+    eng.setVolume(Number.NaN);
+    eng.setVolume(Number.POSITIVE_INFINITY);
+    assert.equal(eng.getVolume(), 0.7, 'setVolume must ignore non-finite values');
+
+    eng.applyInitialVolume(Number.NaN);
+    assert.equal(eng.getVolume(), 0.7, 'applyInitialVolume must ignore non-finite values');
+
+    eng.setBusVolume('sfx', 0.6);
+    eng.setBusVolume('sfx', Number.NaN);
+    eng.setBusVolume('sfx', Number.NEGATIVE_INFINITY);
+    assert.equal(eng.getBusVolume('sfx'), 0.6, 'setBusVolume must ignore non-finite values');
+
+    // Invalid listener & spatial coords must not throw or poison panner/gain
+    eng.setListener(0, 0, 0, 0);
+    assert.ok(eng.playPatch(simplePatch(), { x: 10, y: 0, z: 0, maxDist: 100 }) > 0);
+    assert.doesNotThrow(() => eng.setListener(Number.NaN, 0, 0, 0));
+    assert.doesNotThrow(() => eng.setListener(0, 0, 0, Number.POSITIVE_INFINITY));
+    assert.equal(eng.playPatch(simplePatch(), { x: Number.NaN, y: 0, z: 0, maxDist: 100 }), 0);
+    assert.equal(eng.playPatch(simplePatch(), { x: Number.POSITIVE_INFINITY, y: 0, z: 0, maxDist: 100 }), 0);
+    assert.equal(eng.playPatch(simplePatch(), { x: 5, y: 0, z: 0, maxDist: Number.NaN }), 0);
+    assert.equal(eng.playPatch(simplePatch(), { x: 5, y: 0, z: 0, maxDist: -10 }), 0);
+
+    // playFallThud, playExplosion, playImpactFoley with invalid params
+    assert.doesNotThrow(() => eng.playFallThud(0, 0, 0, Number.NaN, Number.NaN));
+    assert.doesNotThrow(() => eng.playFallThud(0, 0, 0, -1, Number.POSITIVE_INFINITY));
+    assert.doesNotThrow(() => eng.playExplosion(Number.NaN, 0, 0, 0));
+    assert.doesNotThrow(() => eng.playImpactFoley(Number.NaN, 0, 0, 0));
+
+    // All stereo panners and gains must have finite values
+    const sctx = contexts[0];
+    for (const n of sctx.nodes) {
+      if (n.kind === 'createStereoPanner') {
+        const pan = (n.pan as FakeParam).value;
+        assert.ok(Number.isFinite(pan) && pan >= -1 && pan <= 1, `panner pan out of range: ${pan}`);
+      }
+      if (n.kind === 'createGain') {
+        const gv = (n.gain as FakeParam).value;
+        assert.ok(Number.isFinite(gv), `gain value must be finite, got ${gv}`);
+      }
+    }
+  } finally {
+    eng.dispose();
+    if (prevWindow === undefined) delete g.window;
+    else g.window = prevWindow;
+  }
+});
+
+test('Bloco 2 #17: fx.chorus.depth is capped strictly below base delayTime in sanitizePatch and schedulePatch', () => {
+  assert.ok(MAX_CHORUS_DEPTH < CHORUS_BASE_DELAY, 'MAX_CHORUS_DEPTH must stay strictly below CHORUS_BASE_DELAY');
+  const sanitized = sanitizePatch({
+    layers: [{ kind: 'tone', wave: 'sine', baseFreq: 440, gain: 0.5 }],
+    fx: { chorus: { mix: 0.5, rate: 2, depth: 0.02 } },
+  });
+  assert.equal(sanitized.fx.chorus.depth, MAX_CHORUS_DEPTH);
+  assert.ok(sanitized.fx.chorus.depth <= 0.011);
+
+  // Even an unsanitized patch with depth > MAX_CHORUS_DEPTH is clamped during scheduling
+  const ctx = new FakeAudioContext();
+  const unsanitized = structuredClone(sanitized);
+  unsanitized.fx.chorus.depth = 0.05;
+  schedulePatch(asCtx(ctx), asNode(ctx.destination), unsanitized, 1, {}, makeRes(ctx));
+
+  const delayNode = ctx.nodes.find((n) => n.kind === 'createDelay')!;
+  assert.ok(delayNode, 'chorus delay node must be created');
+  const baseDelay = (delayNode.delayTime as FakeParam).value;
+  const depthGainNode = ctx.nodes.find((n) => n.kind === 'createGain' && n.connections.includes(delayNode.delayTime))!;
+  assert.ok(depthGainNode, 'chorus depth gain node must modulate delayTime');
+  const scheduledDepth = (depthGainNode.gain as FakeParam).value;
+  assert.ok(scheduledDepth <= MAX_CHORUS_DEPTH, `expected scheduled depth <= ${MAX_CHORUS_DEPTH}, got ${scheduledDepth}`);
+  assert.ok(baseDelay - scheduledDepth > 0, `delayTime (${baseDelay}) - depth (${scheduledDepth}) must stay > 0`);
+});
+
+test('Bloco 2 #18: stopAll() disconnects spatial nodes after the 15ms fade-out instead of at t=0', async () => {
+  const fake = installFakeAudio();
+  const eng = new SoundEngine();
+  try {
+    eng.unlock();
+    const ctx = fake.contexts[0];
+    eng.setListener(0, 0, 0, 0);
+    assert.ok(eng.playPatch(simplePatch(), { x: 12, y: 0, z: 0, maxDist: 100 }) > 0);
+
+    const panners = ctx.nodes.filter((n) => n.kind === 'createStereoPanner');
+    assert.equal(panners.length, 1);
+    const panner = panners[0];
+    const spatialGain = panner.connections[0] as FakeNode;
+
+    eng.stopAll();
+
+    // Immediately at t=0: spatial nodes must still be connected so the 15ms fade-out is not hard-cut
+    assert.equal(panner.disconnected, false, 'panner must not disconnect at t=0 during stopAll');
+    assert.equal(spatialGain.disconnected, false, 'spatialGain must not disconnect at t=0 during stopAll');
+
+    // After the 20ms fade-out timer fires: spatial nodes must be disconnected
+    await new Promise((r) => setTimeout(r, 45));
+    assert.equal(panner.disconnected, true, 'panner must disconnect after fade-out');
+    assert.equal(spatialGain.disconnected, true, 'spatialGain must disconnect after fade-out');
+  } finally {
+    eng.dispose();
+    fake.restore();
+  }
 });

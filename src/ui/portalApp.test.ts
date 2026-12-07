@@ -702,3 +702,77 @@ test('Block 3 Audit P1 runtime: trapModalFocus LIFO stack routes Escape only to 
     else (globalThis as Record<string, unknown>).document = prevDoc;
   }
 });
+
+test('Block 3 Fixes #1-#15: concurrency guards, stale-index/disposed checks, Split undo, dirty revision, a11y & multi-touch hotbar', () => {
+  const portal = readSrc('portalApp.ts');
+  // #1 launchSeq monotonic guard in launchGame + safe activeClient cleanup
+  assert.match(portal, /private launchSeq = 0;/);
+  assert.match(portal, /const myLaunchSeq = \+\+this\.launchSeq;/);
+  assert.match(portal, /if \(myLaunchSeq !== this\.launchSeq\) return;/);
+  assert.match(portal, /if \(myLaunchSeq !== this\.launchSeq\) \{ client\.dispose\(\); if \(this\.activeClient === client\) this\.activeClient = null; return; \}/);
+  // #11b #av-save-outfit-form double-submit lock
+  assert.match(portal, /let savingOutfit = false;/);
+  assert.match(portal, /if \(savingOutfit\) return;/);
+
+  // #2 sfxEditor post-confirm disposed/connected/length guard
+  const sfx = readSrc('../studio/sfxEditor.ts');
+  assert.match(sfx, /if \(!ok \|\| this\.disposed \|\| !this\.host\.isConnected \|\| this\.assets\.length <= 1\) return;/);
+
+  // #3, #4b, #5, #8a, #9 studioViews guards
+  const sv = readSrc('studioViews.ts');
+  assert.match(sv, /let createHubRenderSeq = 0;/);
+  assert.match(sv, /const isCreateHubActive = \(\) =>/);
+  assert.match(sv, /if \(isCreateHubActive\(\)\) renderCreateHubView\(container, cb\);/);
+  assert.match(sv, /world: `\$\{studio\.mutationVersion\}\|/);
+  assert.match(sv, /if \(inScriptsPane && \(isUndoKey \|\| isRedoKey\)\)/);
+  assert.match(sv, /let dirtyRevision = 0;/);
+  assert.match(sv, /const saveStartRev = dirtyRevision;/);
+  assert.match(sv, /if \(dirtyRevision === saveStartRev\)/);
+  assert.match(sv, /let publishing = false;/);
+  assert.match(sv, /if \(publishing \|\| publishBtn\.disabled\) return;/);
+
+  // #4a, #8b, #13 studio.ts mutationVersion, scripts-pane Ctrl+Z/Y guard, copySelected onChange
+  const st = readSrc('../studio/studio.ts');
+  assert.match(st, /public mutationVersion = 0;/);
+  assert.match(st, /this\.mutationVersion \+= 1;/);
+  assert.match(st, /inScriptsPane/);
+  assert.match(st, /this\.onChange\(\);\s*return copied\.length;/);
+
+  // #6 toolEditor post-confirm disposed + relocate by id
+  const te = readSrc('../studio/toolEditor.ts');
+  assert.match(te, /private disposed = false;/);
+  assert.match(te, /if \(!ok \|\| this\.disposed \|\| !this\.host\.isConnected\) return;/);
+  assert.match(te, /this\.tools\.findIndex\(\(t\) => t\.id === targetId\)/);
+
+  // #7 blockEditor post-confirm disposed + re-read getScripts()
+  const be = readSrc('../studio/blockEditor.ts');
+  assert.match(be, /if \(!ok \|\| this\.disposed \|\| !this\.host\.isConnected \|\| !scriptId\) return;/);
+  assert.match(be, /const curStackIdx = curScript\.stacks\.findIndex\(\(st\) => st\[0\]\?\.id === hatId\);/);
+
+  // #10 platformViews openTradeCurrencyModal closed flag
+  const plat = readSrc('platformViews.ts');
+  assert.match(plat, /let closed = false;/);
+  assert.match(plat, /if \(closed\) return;/);
+  assert.match(plat, /if \(!closed\) render\(\);/);
+
+  // #11a socialViews double-submit locks + post-confirm stale check
+  const soc = readSrc('socialViews.ts');
+  assert.match(soc, /if \(isStale\?\.\(\) \|\| mySeq !== innerSeq \|\| !b\.isConnected\) return;/);
+
+  // #12 gameClient & catalogViews post-confirm disposed checks
+  const gc = readSrc('gameClient.ts');
+  assert.match(gc, /Kick Player', `Remove \$\{uname\} from this server\?`, 'Kick', true\)\)\) return;\s*if \(this\.disposed\) return;/);
+  const cat = readSrc('catalogViews.ts');
+  assert.match(cat, /Confirm Purchase', `Buy "\$\{item\.name\}" for \$\{priceDesc\}\?`, 'Buy'\)\)\) return;\s*if \(disposed\) return;/);
+  assert.match(cat, /Confirm Resale Purchase', `Buy Limited "\$\{item\.name\}"\$\{serialPart\} for \$\{pricePart\} from \$\{sellerName\}\?`, 'Buy'\)\)\) return;\s*if \(disposed\) return;/);
+
+  // #14a sfxLayerPanel keyboard accessibility
+  const lp = readSrc('../studio/sfxLayerPanel.ts');
+  assert.match(lp, /data-lp-select="\$\{i\}" role="button" tabindex="0"/);
+  assert.match(lp, /row\.addEventListener\('keydown'/);
+
+  // #15 gameClient multi-touch safe hotbar above touch HUD
+  assert.match(gc, /id="gc-hotbar"[^>]*z-\[26\][^>]*touch-manipulation select-none/);
+  assert.match(gc, /b\.addEventListener\('pointerdown'/);
+  assert.match(gc, /lastPointerEquipMs/);
+});

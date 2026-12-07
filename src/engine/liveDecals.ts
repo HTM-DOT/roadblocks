@@ -161,12 +161,14 @@ function sdTriangle(
   const d1 = (v1x - e1x * t1) ** 2 + (v1y - e1y * t1) ** 2;
   const d2 = (v2x - e2x * t2) ** 2 + (v2y - e2y * t2) ** 2;
 
-  const s = (e0x * e2y - e0y * e2x) >= 0 ? 1 : -1;
+  const cross = e0x * e2y - e0y * e2x;
+  const dist = Math.sqrt(Math.min(d0, d1, d2));
+  if (Math.abs(cross) <= 1e-12) return dist;
+  const s = cross > 0 ? 1 : -1;
   const c0 = s * (v0x * e0y - v0y * e0x);
   const c1 = s * (v1x * e1y - v1y * e1x);
   const c2 = s * (v2x * e2y - v2y * e2x);
   const inside = Math.min(c0, c1, c2) >= 0;
-  const dist = Math.sqrt(Math.min(d0, d1, d2));
   return inside ? -dist : dist;
 }
 

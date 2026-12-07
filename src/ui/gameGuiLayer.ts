@@ -313,6 +313,9 @@ export class GameGuiLayer {
         el.style.cursor = 'pointer';
         el.setAttribute('role', 'button');
         el.tabIndex = 0;
+        if (!(def.text && def.text.trim())) {
+          el.setAttribute('aria-label', def.name);
+        }
         el.addEventListener('pointerdown', stopPointer);
         el.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -441,7 +444,12 @@ export class GameGuiLayer {
   }
 
   private setText(e: Entry, v: string): void {
-    setTextEl(e.text, v.slice(0, GUI_LIMITS.maxText));
+    const clamped = v.slice(0, GUI_LIMITS.maxText);
+    setTextEl(e.text, clamped);
+    if (e.def.kind === 'button') {
+      if (clamped.trim()) e.el.removeAttribute?.('aria-label');
+      else e.el.setAttribute('aria-label', e.def.name);
+    }
   }
 
   private setVisible(e: Entry, show: boolean): void {

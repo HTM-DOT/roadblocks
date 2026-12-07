@@ -2377,3 +2377,135 @@ test('buyOfficialCatalogItem applies computeSellerPayout to legacy priceTix=1 cu
   assert.equal(buyer.tix, 9);
   assert.equal(creator.tix, 10, 'Legacy 1-Tix T-Shirt must not pay 100% (0% fee) to creator');
 });
+
+test('Block 1 #10: createTradeOffer and POST /api/trades reject blocked users (either direction)', async () => {
+  const [{ default: os }, { default: path }, { default: fs }, { startServer }] = await Promise.all([
+    import('node:os'),
+    import('node:path'),
+    import('node:fs'),
+    import('./index'),
+  ]);
+  const tmpDb = path.join(os.tmpdir(), `rb-block-trade-${Date.now()}.json`);
+  const tmpDs = path.join(os.tmpdir(), `rb-block-trade-ds-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevDs = process.env.ROADBLOCKS_DATASTORE_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  process.env.ROADBLOCKS_DATASTORE_PATH = tmpDs;
+  delete process.env.DATABASE_URL;
+  const srv = await startServer(0, { attachWs: false, disableRateLimit: true });
+  try {
+    const base = `http://127.0.0.1:${srv.port}`;
+    const suA = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'TradeBlockerA', password: 'password123' }),
+    });
+    const { token: tokA, user: userA } = (await suA.json()) as { token: string; user: { id: string } };
+    const suB = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'TradeBlockerB', password: 'password123' }),
+    });
+    const { user: userB } = (await suB.json()) as { user: { id: string } };
+
+    // Give userA a limited instance and have userB block userA
+    srv.repo.state.limitedInstances = {
+      'inst-blk-1': {
+        id: 'inst-blk-1',
+        itemKey: 'hat:1',
+        serial: 1,
+        ownerId: userA.id,
+        acquiredAt: Date.now(),
+        resalePriceBux: null,
+        listedAt: null,
+      },
+    };
+    srv.repo.findUserById(userB.id)!.blockedUsers = [userA.id];
+
+    // Unit check
+    const unitRes = createTradeOffer(srv.repo.state, srv.repo.findUserById(userA.id)!, srv.repo.findUserById(userB.id)!, {
+      offerInstanceIds: ['inst-blk-1'],
+      offerBux: 0,
+      requestInstanceIds: [],
+      requestBux: 0,
+    });
+    assert.equal(unitRes.ok, false);
+    if (!unitRes.ok) assert.equal(unitRes.status, 403);
+
+    // HTTP check
+    const httpRes = await fetch(`${base}/api/trades`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tokA}` },
+      body: JSON.stringify({ toUsername: 'TradeBlockerB', offerInstanceIds: ['inst-blk-1'], offerBux: 0, requestInstanceIds: [], requestBux: 0 }),
+    });
+    assert.equal(httpRes.status, 403);
+  } finally {
+    srv.hub.dispose(); await new Promise<void>((r) => srv.httpServer.close(() => r()));
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevDs === undefined) delete process.env.ROADBLOCKS_DATASTORE_PATH; else process.env.ROADBLOCKS_DATASTORE_PATH = prevDs;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    for (const f of [tmpDb, `${tmpDb}.admin-key`, tmpDs]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
+  }
+});
+
+test('Block 1 #19: POST /api/me/session-result restores verified session if reward application fails inside withEconomyLock', async () => {
+  const [{ default: os }, { default: path }, { default: fs }, { startServer }] = await Promise.all([
+    import('node:os'),
+    import('node:path'),
+    import('node:fs'),
+    import('./index'),
+  ]);
+  const tmpDb = path.join(os.tmpdir(), `rb-sess-restore-${Date.now()}.json`);
+  const tmpDs = path.join(os.tmpdir(), `rb-sess-restore-ds-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevDs = process.env.ROADBLOCKS_DATASTORE_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  process.env.ROADBLOCKS_DATASTORE_PATH = tmpDs;
+  delete process.env.DATABASE_URL;
+  const srv = await startServer(0, { attachWs: false, requireVerifiedSession: true, disableRateLimit: true });
+  try {
+    const base = `http://127.0.0.1:${srv.port}`;
+    const su = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'SessRestoreUser', password: 'password123' }),
+    });
+    const { token, user } = (await su.json()) as { token: string; user: { id: string } };
+
+    // Seed a verified session and simulate an error inside withEconomyLock so catch restores it
+    await srv.hub.restoreVerifiedSessionAsync(user.id, {
+      placeId: 'crossroads',
+      kos: 2,
+      wins: 1,
+      rounds: 1,
+      sentChat: false,
+      obbyBestSec: null,
+    });
+    const origAddHighScore = srv.repo.addHighScore.bind(srv.repo);
+    srv.repo.addHighScore = () => {
+      srv.repo.addHighScore = origAddHighScore;
+      throw new Error('simulated session processing error');
+    };
+
+    const badRes = await fetch(`${base}/api/me/session-result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ placeId: 'crossroads' }),
+    });
+    assert.equal(badRes.status, 500);
+
+    // Verified session must still be present (restored on error)
+    const restored = await srv.hub.consumeVerifiedSessionAsync(user.id, 'crossroads');
+    assert.ok(restored, 'verified session must be restored when withEconomyLock throws');
+    assert.equal(restored!.kos, 2);
+    assert.equal(restored!.wins, 1);
+  } finally {
+    srv.hub.dispose(); await new Promise<void>((r) => srv.httpServer.close(() => r()));
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevDs === undefined) delete process.env.ROADBLOCKS_DATASTORE_PATH; else process.env.ROADBLOCKS_DATASTORE_PATH = prevDs;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    for (const f of [tmpDb, `${tmpDb}.admin-key`, tmpDs]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
+  }
+});

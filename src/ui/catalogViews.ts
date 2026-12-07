@@ -1014,6 +1014,7 @@ export function mountCatalogItemDetailView(
     }
     const priceDesc = isItemFree(item) ? 'Free' : (item.currency === 'bux' ? `${item.price.toLocaleString('en-US')} R$` : `${item.price.toLocaleString('en-US')} Tix`);
     if (!(await rbConfirm('Confirm Purchase', `Buy "${item.name}" for ${priceDesc}?`, 'Buy'))) return;
+    if (disposed) return;
     const origLabel = buyBtn.textContent || 'Buy Now';
     buyBtn.disabled = true;
     buyBtn.setAttribute('aria-busy', 'true');
@@ -1151,6 +1152,7 @@ export function mountCatalogItemDetailView(
       const serialPart = serial !== null && !Number.isNaN(serial) ? ` #${serial}` : '';
       const pricePart = `${priceBux.toLocaleString('en-US')} R$`;
       if (!(await rbConfirm('Confirm Resale Purchase', `Buy Limited "${item.name}"${serialPart} for ${pricePart} from ${sellerName}?`, 'Buy'))) return;
+      if (disposed) return;
       btn.disabled = true;
       btn.setAttribute('aria-busy', 'true');
       btn.textContent = 'Buying...';

@@ -48,6 +48,7 @@ import {
   PKT_CUSTOM_TSHIRT,
   PKT_REMOTE_EVENT,
   PKT_PING,
+  PKT_PONG,
   PKT_CLICK_BRICK,
   decodeInputPacket,
   encodeSnapshotPacket,
@@ -59,6 +60,7 @@ import {
   encodeScriptHudPacket,
   encodeRemoteEventPacket,
   encodeScriptFxPacket,
+  encodePingPacket,
   encodePongPacket,
   encodeTagOpsPackets,
   TAG_OP_ACTIVE,
@@ -105,7 +107,7 @@ import type {
   PlayerDataMap,
   WorldStateDelta,
 } from './types';
-import { fitGlobalData, fitPlayerData, sanitizeDataStoreKey, sanitizeDataStoreValue } from './datastore';
+import { DataStoreLimitError, fitGlobalData, fitPlayerData, sanitizeDataStoreKey, sanitizeDataStoreValue } from './datastore';
 import { userOwnsGamepass } from './economy';
 import { GUI_ALL, GUI_LIMITS, GuiState, sanitizeGui, type GuiElement } from '../src/engine/gui';
 import type { RoadblocksRepository } from './db';
@@ -252,6 +254,9 @@ interface RoomPlayerState {
   jitterSkipWindowStart: number;
   jitterSkipCount: number;
   rttMs: number;
+  pendingPingToken: number | null;
+  pendingPingSentMs: number;
+  lastServerPingMs: number;
   reportedKos: number;
   reportedWins: number;
   sessionRounds: number;
@@ -367,6 +372,7 @@ export class ServerGameRoom {
   private readonly onNotifyUser: ServerGameRoomOptions['onNotifyUser'];
   private readonly onPlayerSessionEnd: ServerGameRoomOptions['onPlayerSessionEnd'];
   private readonly persistentWorld: boolean;
+  private persistenceReadyPromise: Promise<void> | null = null;
   private readonly playerData = new Map<number, PlayerDataSlot>(); // slot -> cache
   private readonly guestDsWarned = new Set<number>();
   private globalDataCache: PlayerDataMap = {};
@@ -614,17 +620,19 @@ export class ServerGameRoom {
           this.warnGuestDataStoreOnce(slot);
           return;
         }
-        if (!this.datastore || !board) return; // guests never write leaderboards
-        this.leaderboardBoards.add(board);
-        this.queueLeaderboardWrite(board, rec.userId, this.world.pNames[slot] ?? '', score);
+        const cleanBoard = sanitizeDataStoreKey(board);
+        if (!this.datastore || !cleanBoard || typeof score !== 'number' || !Number.isFinite(score)) return; // guests never write leaderboards
+        this.leaderboardBoards.add(cleanBoard);
+        this.queueLeaderboardWrite(cleanBoard, rec.userId, this.world.pNames[slot] ?? '', score);
       },
       onLeaderboardTopName: (board, pos) => this.leaderboardEntry(board, pos)?.username ?? '',
       onLeaderboardTopScore: (board, pos) => this.leaderboardEntry(board, pos)?.score ?? 0,
       onLeaderboardRank: (slot, board) => {
         const userId = this.playerData.get(slot)?.userId;
-        if (!this.datastore || !userId || !board) return 0;
-        this.touchLeaderboardBoard(board);
-        return this.leaderboardRank.get(`${board}\0${userId}`) ?? 0;
+        const cleanBoard = sanitizeDataStoreKey(board);
+        if (!this.datastore || !userId || !cleanBoard) return 0;
+        this.touchLeaderboardBoard(cleanBoard);
+        return this.leaderboardRank.get(`${cleanBoard}\0${userId}`) ?? 0;
       },
       onGlobalVarChange: (name, val) => this.recordWorldChange((d) => { (d.globalVars ??= {})[name] = val; }),
       onEnvChange: (kind, val) => this.recordWorldChange((d) => {
@@ -893,7 +901,10 @@ export class ServerGameRoom {
     isRejoin = false
   ): Promise<void> {
     this.pendingJoins.add(clientId);
-    const load = await this.fetchPlayerData(userId);
+    const [load] = await Promise.all([
+      this.fetchPlayerData(userId),
+      this.persistenceReadyPromise ?? Promise.resolve(),
+    ]);
     // removePlayer cancels loading joins; adding now would leave a ghost player occupying the slot.
     if (!this.pendingJoins.delete(clientId) || this.disposed) return;
     this.addPlayer(clientId, slot, userId, username, avatar, customTShirtPixels, load, isRejoin);
@@ -1021,6 +1032,9 @@ export class ServerGameRoom {
       jitterSkipWindowStart: now,
       jitterSkipCount: 0,
       rttMs: 0,
+      pendingPingToken: null,
+      pendingPingSentMs: 0,
+      lastServerPingMs: 0,
       reportedKos: restoredState ? restoredState.kos : 0,
       reportedWins: restoredState ? restoredState.wins : 0,
       sessionRounds: 0,
@@ -1282,10 +1296,11 @@ export class ServerGameRoom {
   }
 
   private leaderboardEntry(board: string, pos: number): LeaderboardEntry | undefined {
-    if (!this.datastore || !board) return undefined;
-    this.touchLeaderboardBoard(board);
+    const cleanBoard = sanitizeDataStoreKey(board);
+    if (!this.datastore || !cleanBoard) return undefined;
+    this.touchLeaderboardBoard(cleanBoard);
     const rank = Number.isFinite(pos) ? Math.max(1, Math.min(10, Math.floor(pos))) : 1;
-    return this.leaderboardTop.get(board)?.[rank - 1];
+    return this.leaderboardTop.get(cleanBoard)?.[rank - 1];
   }
 
   // One refresh per board in flight; requests that arrive meanwhile collapse into one follow-up refresh.
@@ -1319,7 +1334,13 @@ export class ServerGameRoom {
   }
 
   /** Restores persisted global DataStore keys and (for persistent worlds) world state. */
-  public async initPersistence(): Promise<void> {
+  public initPersistence(): Promise<void> {
+    if (this.persistenceReadyPromise) return this.persistenceReadyPromise;
+    this.persistenceReadyPromise = this.runInitPersistence();
+    return this.persistenceReadyPromise;
+  }
+
+  private async runInitPersistence(): Promise<void> {
     if (!this.datastore) return;
     if (this.datastore.loadGlobalData) {
       const savedGlobals = await this.datastore.loadGlobalData(this.placeId).catch((err) => {
@@ -1348,7 +1369,8 @@ export class ServerGameRoom {
     // Start-script writes queued during the load are superseded by the saved values; flushing them would overwrite those.
     this.pendingWorld = null;
     this.scriptRuntime.hydrateGlobalVars(saved.globalVars);
-    this.replayPersistedTagState(saved.tagState);
+    const restoredOps = this.replayPersistedTagState(saved.tagState);
+    if (restoredOps.length > 0) this.pendingTagOps.push(...restoredOps);
     this.applyEnvState(saved.envState);
     this.scriptRuntime.fireWorldLoaded();
   }
@@ -1498,7 +1520,9 @@ export class ServerGameRoom {
       try {
         await this.datastore.saveGlobalKey(this.placeId, k, val);
       } catch (err) {
-        this.dirtyGlobalKeys.add(k);
+        if (!(err instanceof DataStoreLimitError)) {
+          this.dirtyGlobalKeys.add(k);
+        }
         console.error(`[datastore] global save failed (${this.placeId}/${k}):`, err);
       }
     }
@@ -1796,16 +1820,22 @@ export class ServerGameRoom {
         p.pingCount = 0;
       }
       if (++p.pingCount > 5) return;
+      // Never trust client-reported RTT or client wall-clock timestamps for lag compensation.
       const ts = view.getFloat64(1, true);
-      if (buf.byteLength >= 11) {
-        this.updatePlayerRtt(p, view.getUint16(9, true));
-      } else if (ts > 1_000_000_000_000) {
-        const oneWay = now - ts;
-        if (oneWay >= 0 && oneWay <= 1000) {
-          this.updatePlayerRtt(p, oneWay * 2);
-        }
-      }
       this.transport.sendBinaryToClient(clientId, Buffer.from(encodePongPacket(ts)));
+      if (now - p.lastServerPingMs >= 2000) {
+        this.sendServerPing(p, now);
+      }
+      return;
+    }
+
+    if (kind === PKT_PONG && buf.byteLength >= 9) {
+      const echoed = view.getFloat64(1, true);
+      if (p.pendingPingToken !== null && echoed === p.pendingPingToken) {
+        const measuredRtt = Math.max(0, performance.now() - p.pendingPingSentMs);
+        p.pendingPingToken = null;
+        this.updatePlayerRtt(p, measuredRtt);
+      }
       return;
     }
 
@@ -2110,6 +2140,21 @@ export class ServerGameRoom {
     if (!Number.isFinite(sampleMs)) return;
     const clamped = Math.max(0, Math.min(MAX_LAG_COMP_MS, sampleMs));
     p.rttMs = p.rttMs > 0 ? p.rttMs * 0.7 + clamped * 0.3 : clamped;
+  }
+
+  private sendServerPing(p: RoomPlayerState, nowMs = Date.now()): number {
+    const token = Math.floor(Math.random() * 0x7fffffff) + 1;
+    p.pendingPingToken = token;
+    p.pendingPingSentMs = performance.now();
+    p.lastServerPingMs = nowMs;
+    this.transport.sendBinaryToClient(p.clientId, Buffer.from(encodePingPacket(token)));
+    return token;
+  }
+
+  public probePlayerRtt(clientId: string): number | null {
+    const p = this.players.get(clientId);
+    if (!p) return null;
+    return this.sendServerPing(p);
   }
 
   public setPlayerRtt(clientId: string, rttMs: number): void {

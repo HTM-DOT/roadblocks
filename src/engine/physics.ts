@@ -2047,7 +2047,7 @@ export class WorldState {
     }
     let outCount = 0;
 
-    // 1. Dynamic / moving / ultra-large bricks (use bounding radius for rotated dynamic bodies)
+    // 1. Dynamic / moving / ultra-large bricks (use bounding radius for dynamic or rotated bodies)
     const dynLen = this.largeBricks.length;
     for (let i = 0; i < dynLen; i++) {
       const b = this.largeBricks[i];
@@ -2055,7 +2055,7 @@ export class WorldState {
       let ex = this.brickWorldHalfX(b);
       let ey = this.bHalfY[b];
       let ez = this.brickWorldHalfZ(b);
-      if (this.bFlags[b] & BF_DYNAMIC) {
+      if ((this.bFlags[b] & BF_DYNAMIC) || isRotatedBrick(this, b)) {
         const rad = Math.hypot(this.bHalfX[b], ey, this.bHalfZ[b]);
         ex = rad; ey = rad; ez = rad;
       }
@@ -4861,9 +4861,12 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
     world.prTimer[i] -= dt;
     if (world.prTimer[i] <= 0) {
       if (type === PROJ_BOMB || type === PROJ_ROCKET) {
+        const rad = world.prBlastRadius[i] > 0
+          ? world.prBlastRadius[i]
+          : (type === PROJ_BOMB ? 10.5 : 7.5);
         world.triggerExplosion(
           world.prPosX[i], world.prPosY[i], world.prPosZ[i],
-          type === PROJ_BOMB ? 10.5 : 7.5,
+          rad,
           world.prOwner[i], cb
         );
       }
@@ -5152,6 +5155,7 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
         } else if (hitBrick >= 0 && (world.bFlags[hitBrick] & BF_DESTRUCTIBLE)) {
           // Slingshot chips single destructible brick loose
           world.setBrickActive(hitBrick, 0);
+          world.markTeamSpawnDestroyed(hitBrick, cb);
           cb?.onBrickDestroyed?.(hitBrick, owner);
           world.spawnDebris(
             world.bPosX[hitBrick], world.bPosY[hitBrick], world.bPosZ[hitBrick],

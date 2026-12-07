@@ -19,6 +19,7 @@ import {
   encodeInputPacket,
   encodeRemoteEventPacket,
   encodePingPacket,
+  encodePongPacket,
   encodeSnapshotPacket,
   applySnapshotPacket,
   reconcileLocalPlayerWithReplay,
@@ -1258,10 +1259,26 @@ test('Wave 2 #21: ServerGameRoom pose history rewind moves target to historical 
     assert.equal(attackerDuringRewindX, currentAttackerX, 'Attacker slot must NOT be rewound');
     assert.equal(room.world.pPosX[1], currentTargetX, 'Target exact current X must be restored after callback');
 
-    // 11-byte PKT_PING with client-reported RTT populates server-side rttMs
-    room.handleClientBinary('attacker', Buffer.from(encodePingPacket(1234.5, 120)));
+    // Block 1 #4: Client-reported RTT in PKT_PING must be ignored; RTT is measured server-side via challenge/PKT_PONG
     const internalPlayers = (room as unknown as { players: Map<string, { rttMs: number }> }).players;
-    assert.ok((internalPlayers.get('attacker')?.rttMs ?? 0) > 0, '11-byte PKT_PING must populate player rttMs');
+    room.handleClientBinary('attacker', Buffer.from(encodePingPacket(1234.5, 250)));
+    assert.equal(internalPlayers.get('attacker')?.rttMs, 0, 'Spoofed client RTT in PKT_PING must NOT populate server-side rttMs');
+
+    const token = room.probePlayerRtt('attacker');
+    assert.ok(token !== null && token > 0, 'probePlayerRtt must issue a server challenge token');
+    // Wrong token must be ignored
+    room.handleClientBinary('attacker', Buffer.from(encodePongPacket(token! + 1)));
+    assert.equal(internalPlayers.get('attacker')?.rttMs, 0, 'Mismatched PKT_PONG token must be ignored');
+    // Wait briefly and echo exact challenge token
+    await new Promise((r) => setTimeout(r, 15));
+    room.handleClientBinary('attacker', Buffer.from(encodePongPacket(token!)));
+    const measuredRtt = internalPlayers.get('attacker')?.rttMs ?? 0;
+    assert.ok(measuredRtt >= 5 && measuredRtt <= 250, `Server-measured RTT must be populated and clamped (got ${measuredRtt})`);
+    // Replaying the same token must be ignored (single-use)
+    const rttAfterFirst = internalPlayers.get('attacker')?.rttMs;
+    await new Promise((r) => setTimeout(r, 15));
+    room.handleClientBinary('attacker', Buffer.from(encodePongPacket(token!)));
+    assert.equal(internalPlayers.get('attacker')?.rttMs, rttAfterFirst, 'Replayed PKT_PONG token must be ignored');
 
     // Script/KO teleport inside lag-comp callback must NOT be reverted in finally
     room.withLagCompensatedTargets(0, 100, () => {

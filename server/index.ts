@@ -9,7 +9,7 @@ import express, { type Request, type Response } from 'express';
 import { MAX_PASSWORD_LENGTH, RoadblocksRepository, verifyPassword } from './db';
 import { WsRoomHub } from './rooms';
 import { registerAdminRoutes } from './admin';
-import { InMemoryDataStore, PostgresDataStore, sanitizeDataStoreKey, sanitizeDataStoreValue } from './datastore';
+import { DataStoreLimitError, InMemoryDataStore, PostgresDataStore, sanitizeDataStoreKey, sanitizeDataStoreValue } from './datastore';
 import {
   MAX_STUDIO_BRICKS,
   packBricks,
@@ -296,7 +296,13 @@ export async function startServer(
   // and we skip redundant per-request full reloads while still flushing mutations to Postgres.
   app.use('/api', async (req, res, next) => {
     if (repo.storageKind !== 'postgres' || repo.isSingleInstance()) { next(); return; }
-    const isMut = req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS';
+    const isMutatingGet =
+      req.method === 'GET' &&
+      (req.path === '/auth/me' ||
+        req.path === '/catalog' ||
+        req.path === '/trades' ||
+        /^\/users\/[^/]+\/limiteds$/.test(req.path));
+    const isMut = (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'OPTIONS') || isMutatingGet;
     if (!isMut) {
       await repo.waitForMutationQueue();
       await repo.reloadFromBackend();
@@ -305,6 +311,7 @@ export async function startServer(
     }
     const release = await repo.acquireMutationLock();
     let released = false;
+    let endIntercepted = false;
     const releaseOnce = () => {
       if (released) return;
       released = true;
@@ -313,7 +320,7 @@ export async function startServer(
     res.once('close', () => { if (!endIntercepted) releaseOnce(); });
 
     try {
-      await repo.reloadFromBackend();
+      await repo.reloadFromBackend({ throwOnError: true });
     } catch (err) {
       releaseOnce();
       next(err);
@@ -322,7 +329,6 @@ export async function startServer(
 
     // Intercept res.end so Postgres COMMIT completes before the HTTP response is sent to the client.
     const origEnd = res.end.bind(res);
-    let endIntercepted = false;
     res.end = ((...args: unknown[]) => {
       if (endIntercepted) {
         return (origEnd as (...a: unknown[]) => Response)(...args);
@@ -511,38 +517,55 @@ export async function startServer(
     }
 
     const requireVerifiedSession = options?.requireVerifiedSession ?? (options?.attachWs !== false);
-    let kos: number;
-    let wins: number;
-    let rounds: number;
-    let effectiveObbySec: number | undefined;
-    let effectiveSentChat: boolean;
 
-    if (requireVerifiedSession) {
-      const verified = hub.consumeVerifiedSession(auth.id, pid);
-      if (!verified) {
-        res.status(403).json({ error: 'No verified game session found for this place.' });
-        return;
-      }
-      kos = Math.max(0, Math.min(12, Math.floor(verified.kos)));
-      wins = Math.max(0, Math.min(2, Math.floor(verified.wins)));
-      rounds = Math.max(0, Math.min(2, Math.floor(verified.rounds)));
-      effectiveSentChat = verified.sentChat;
-      effectiveObbySec = verified.obbyBestSec ?? undefined;
-    } else {
-      kos = Math.max(0, Math.min(12, Math.floor(Number(deltaKos) || 0)));
-      wins = Math.max(0, Math.min(2, Math.floor(Number(deltaWins) || 0)));
-      rounds = Math.max(0, Math.min(2, Math.floor(Number(roundsPlayed) || 0)));
-      effectiveSentChat = sentChat === true;
-      effectiveObbySec = typeof obbySec === 'number' ? obbySec : undefined;
-    }
-    lastSessionSubmit.set(auth.id, nowMs);
-
-    const out = await repo.withEconomyLock(() => {
+    let out:
+      | { ok: false; status: number; error: string }
+      | {
+          ok: true;
+          userId: string;
+          user: ReturnType<typeof sanitizeUserForSelf>;
+          earnedTix: number;
+          earnedBux: number;
+          newBadges: string[];
+          streakBonus: Extract<ReturnType<typeof applySessionRewards>, { ok: true }>['streakBonus'];
+          pendingNotifs: Array<ReturnType<RoadblocksRepository['addNotification']>>;
+        };
+    try {
+      out = await repo.withEconomyLock(async () => {
       const user = repo.findUserById(auth.id);
       if (!user) return { ok: false as const, status: 401, error: 'Sign in required.' };
 
-      const reward = applySessionRewards(user, { placeId: pid, kos, wins, obbySec: effectiveObbySec }, nowMs);
-      if (!reward.ok) return { ok: false as const, status: reward.status, error: reward.error };
+      let kos: number;
+      let wins: number;
+      let rounds: number;
+      let effectiveObbySec: number | undefined;
+      let effectiveSentChat: boolean;
+      let consumedVerified: Awaited<ReturnType<typeof hub.consumeVerifiedSessionAsync>> = null;
+
+      if (requireVerifiedSession) {
+        consumedVerified = await hub.consumeVerifiedSessionAsync(auth.id, pid);
+        if (!consumedVerified) {
+          return { ok: false as const, status: 403, error: 'No verified game session found for this place.' };
+        }
+        kos = Math.max(0, Math.min(12, Math.floor(consumedVerified.kos)));
+        wins = Math.max(0, Math.min(2, Math.floor(consumedVerified.wins)));
+        rounds = Math.max(0, Math.min(2, Math.floor(consumedVerified.rounds)));
+        effectiveSentChat = consumedVerified.sentChat;
+        effectiveObbySec = consumedVerified.obbyBestSec ?? undefined;
+      } else {
+        kos = Math.max(0, Math.min(12, Math.floor(Number(deltaKos) || 0)));
+        wins = Math.max(0, Math.min(2, Math.floor(Number(deltaWins) || 0)));
+        rounds = Math.max(0, Math.min(2, Math.floor(Number(roundsPlayed) || 0)));
+        effectiveSentChat = sentChat === true;
+        effectiveObbySec = typeof obbySec === 'number' ? obbySec : undefined;
+      }
+
+      try {
+        const reward = applySessionRewards(user, { placeId: pid, kos, wins, obbySec: effectiveObbySec }, nowMs);
+        if (!reward.ok) {
+          if (consumedVerified) await hub.restoreVerifiedSessionAsync(auth.id, consumedVerified);
+          return { ok: false as const, status: reward.status, error: reward.error };
+        }
 
       const isObby = pid === 'obby';
       const effectiveKos = isObby ? 0 : kos;
@@ -608,19 +631,31 @@ export async function startServer(
         );
       }
 
-      return {
-        ok: true as const,
-        userId: user.id,
-        user: sanitizeUserForSelf(user, repo),
-        earnedTix: reward.earnedTix,
-        earnedBux: reward.earnedBux,
-        newBadges,
-        streakBonus: reward.streakBonus,
-        pendingNotifs,
-      };
+        return {
+          ok: true as const,
+          userId: user.id,
+          user: sanitizeUserForSelf(user, repo),
+          earnedTix: reward.earnedTix,
+          earnedBux: reward.earnedBux,
+          newBadges,
+          streakBonus: reward.streakBonus,
+          pendingNotifs,
+        };
+      } catch (err) {
+        if (consumedVerified) {
+          await hub.restoreVerifiedSessionAsync(auth.id, consumedVerified).catch(() => {});
+        }
+        throw err;
+      }
     });
+    } catch (err) {
+      console.error('[session-result] failed inside economy lock:', err);
+      res.status(500).json({ error: 'Could not record session result.' });
+      return;
+    }
 
     if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    lastSessionSubmit.set(auth.id, nowMs);
     for (const n of out.pendingNotifs) hub.notifyUser(out.userId, n);
     res.json({
       user: out.user,
@@ -918,7 +953,13 @@ export async function startServer(
       description: String(body.description || 'Built in Roadblocks Studio.').trim().slice(0, 400),
       genre: (['Social', 'Obby', 'Fighting', 'Destruction', 'Survival'].includes(body.genre) ? body.genre : 'Social'),
       maxPlayers: Math.min(8, Math.max(2, Number(body.maxPlayers) || 8)),
-      tools: Array.isArray(body.tools) ? body.tools.slice(0, 3).map(Number) : [1],
+      tools: Array.isArray(body.tools)
+        ? body.tools
+            .filter((v: unknown) => typeof v === 'number' || (typeof v === 'string' && v.trim() !== ''))
+            .map(Number)
+            .filter((n: number) => Number.isInteger(n) && n >= 0 && n <= 32)
+            .slice(0, 3)
+        : [1],
       brickCount: packed.rows.length,
       packedBricks: packed,
       scripts: (() => {
@@ -995,7 +1036,12 @@ export async function startServer(
           speed: Math.max(10, Math.min(140, Number(t.speed) || 60)),
           range: Math.max(2, Math.min(400, Number(t.range) || 80)),
           blastRadius: Math.max(0, Math.min(24, Number(t.blastRadius) || 0)),
-          gravityScale: Math.max(0, Math.min(2, Number(t.gravityScale) ?? 0.3)),
+          gravityScale: (() => {
+            const rawG = (typeof t.gravityScale === 'number' || (typeof t.gravityScale === 'string' && t.gravityScale.trim() !== ''))
+              ? Number(t.gravityScale)
+              : Number.NaN;
+            return Math.max(0, Math.min(2, Number.isFinite(rawG) ? rawG : 0.3));
+          })(),
           sfx: validSfx.has(t.sfx) ? t.sfx : 'Slingshot',
           giveByDefault: t.giveByDefault !== false,
           ...(typeof t.scriptEvent === 'string' && t.scriptEvent.trim() ? { scriptEvent: t.scriptEvent.trim().slice(0, 48) } : {}),
@@ -1197,6 +1243,10 @@ export async function startServer(
       hub.invalidatePlaceDataStore(place.id, { globalKey: key, globalVal: val });
       res.json({ ok: true, key, value: val });
     } catch (err) {
+      if (err instanceof DataStoreLimitError) {
+        res.status(err.status).json({ error: err.message });
+        return;
+      }
       console.error(`[datastore] update global key failed (${place.id}):`, err);
       res.status(500).json({ error: 'Could not update global DataStore key.' });
     }
@@ -1652,6 +1702,9 @@ export async function startServer(
       if (!fromUser) return { ok: false as const, status: 401, error: 'Sign in required.' };
       const toUser = repo.findUserByUsername(String(toUsername || ''));
       if (!toUser) return { ok: false as const, status: 404, error: 'Recipient not found.' };
+      if (repo.isBlockedBetween(fromUser, toUser)) {
+        return { ok: false as const, status: 403, error: 'Cannot send a trade offer to this player.' };
+      }
       const r = createTradeOffer(repo.state, fromUser, toUser, {
         offerInstanceIds: Array.isArray(offerInstanceIds) ? offerInstanceIds : [],
         offerBux: Number(offerBux) || 0,

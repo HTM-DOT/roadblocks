@@ -6,6 +6,7 @@ import {
   MAT_STUDDED,
   MAT_SMOOTH,
   MAT_NEON,
+  MAT_WATER,
   SHAPE_BOX,
   SHAPE_WEDGE,
   SHAPE_CYLINDER,
@@ -2717,4 +2718,56 @@ test('Block 2 P1/P2: WebGL2 FBO status check + leak prevention, MAX_TEXTURE_SIZE
   r.dispose();
   assert.equal(deletedTexs, delTexAfterFirst, 'second dispose() must be a no-op');
   assert.equal((r as unknown as { contextLost: boolean }).contextLost, true, 'dispose() must set contextLost=true');
+});
+
+test('Block 2 #7: MAT_WATER bricks with alpha >= 0.99 route to translucent water pass and keep WebGL2/WebGPU shader parity', async () => {
+  const w = new WorldState();
+  // Add >64 opaque bricks so spatial chunk culling + shadow frustum culling are active
+  for (let i = 0; i < 68; i++) {
+    w.addBrick((i % 10) * 4 - 18, 0, Math.floor(i / 10) * 4 - 12, 2, 1, 2, 0.5, 0.5, 0.5, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  }
+  // Static MAT_WATER bricks with alpha = 1.0 across all 5 shapes
+  w.addBrick(0, 3, 0, 8, 2, 8, 0.1, 0.5, 0.85, MAT_WATER, BF_SOLID, 1.0, 0);
+  const wWedge = w.addWedge(8, 3, 0, 4, 2, 4, 0.1, 0.5, 0.85, 0, MAT_WATER, BF_SOLID, 1.0, 0);
+  const wSphere = w.addBrick(-8, 3, 0, 3, 3, 3, 0.1, 0.5, 0.85, MAT_WATER, BF_SOLID, 1.0, 0);
+  w.bShape[wSphere] = SHAPE_SPHERE;
+  const wCyl = w.addBrick(-4, 3, 6, 3, 3, 3, 0.1, 0.5, 0.85, MAT_WATER, BF_SOLID, 1.0, 0);
+  w.bShape[wCyl] = SHAPE_CYLINDER;
+  const wCw = w.addBrick(4, 3, 6, 3, 3, 3, 0.1, 0.5, 0.85, MAT_WATER, BF_SOLID, 1.0, 0);
+  w.bShape[wCw] = SHAPE_CORNER_WEDGE;
+  // Dynamic MAT_WATER brick with alpha = 1.0
+  w.addBrick(0, 6, 4, 2, 2, 2, 0.1, 0.5, 0.85, MAT_WATER, BF_SOLID | BF_DYNAMIC, 1.0, 0);
+  assert.ok(wWedge >= 0);
+
+  const cam = makeCamera(0, 22, 36, 0, 2, 0);
+  const b = new RenderBatches();
+  b.buildFromWorld(w, -1, cam.vp, cam.camX, cam.camY, cam.camZ, cam.lvp);
+
+  // None of the MAT_WATER bricks (alpha = 1.0) should land in opaque batches
+  assert.equal(b.brickOpaqueCount, 68, 'opaque brick count must exclude MAT_WATER alpha=1.0 bricks');
+  assert.equal(b.wedgeOpaqueCount, 0, 'opaque wedge count must exclude MAT_WATER alpha=1.0 wedge');
+  assert.equal(b.sphereCount, 0, 'opaque sphere count must exclude MAT_WATER alpha=1.0 sphere');
+  assert.equal(b.propCount[PROP_CYL], 0, 'opaque cylinder count must exclude MAT_WATER alpha=1.0 cylinder');
+  assert.equal(b.propCount[PROP_CORNER_WEDGE], 0, 'opaque corner wedge count must exclude MAT_WATER alpha=1.0 corner wedge');
+
+  // All 6 MAT_WATER bricks (1 static box + 1 dynamic box, plus wedge/sphere/cyl/cw) route to translucent batches
+  assert.equal(b.brickTranspCount, 2, 'static + dynamic MAT_WATER alpha=1.0 boxes must route to brickTransp');
+  assert.equal(b.wedgeTranspCount, 1, 'MAT_WATER alpha=1.0 wedge must route to wedgeTransp');
+  assert.equal(b.sphereTranspCount, 1, 'MAT_WATER alpha=1.0 sphere must route to sphereTransp');
+  assert.equal(b.cylTranspCount, 1, 'MAT_WATER alpha=1.0 cylinder must route to cylTransp');
+  assert.equal(b.cwTranspCount, 1, 'MAT_WATER alpha=1.0 corner wedge must route to cwTransp');
+
+  // Verify shader-level parity: both WebGL2 and WebGPU evaluate MAT_WATER (11) in opaque and translucent shaders
+  // without introducing discard into the opaque pass (preserving Hardware Early-Z).
+  const { readFileSync } = await import('node:fs');
+  const glSrc = readFileSync(new URL('./rendererWebGL2.ts', import.meta.url), 'utf8');
+  const gpuSrc = readFileSync(new URL('./rendererWebGPU.ts', import.meta.url), 'utf8');
+
+  assert.ok(glSrc.includes('} else if (matType == 11) {${isTransp ?'), 'WebGL2 must evaluate MAT_WATER in both opaque and translucent shaders with discard only in transp');
+  assert.ok(gpuSrc.includes('fn applyWaterSurface('), 'WebGPU must share applyWaterSurface helper');
+  const fsOpaqueStart = gpuSrc.indexOf('fn fs_opaque(');
+  const fsAvatarStart = gpuSrc.indexOf('fn fs_avatar(');
+  const fsOpaqueBody = gpuSrc.slice(fsOpaqueStart, fsAvatarStart);
+  assert.ok(fsOpaqueBody.includes('applyWaterSurface(') && fsOpaqueBody.includes('matType == 11, false'), 'WebGPU fs_opaque must apply water surface and Fresnel without transp alpha clamp');
+  assert.ok(!fsOpaqueBody.includes('discard;'), 'WebGPU fs_opaque must keep zero discard for Hardware Early-Z');
 });

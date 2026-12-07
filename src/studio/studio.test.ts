@@ -1411,3 +1411,43 @@ test('Block 3 UX Audit P2/P3 (#10, #11, #12, #13, #14, #15): Tool SVG preview + 
   // #15: Anim MAX_ANIM_KEYS toast throttle & slider revert
   assert.ok(animSrc.includes('lastMaxKeyToastAt') && animSrc.includes('notifyMaxKeys'), 'animEditor must throttle MAX_ANIM_KEYS toast');
 });
+
+test('Studio Regression: mutationVersion increments on intermediate brick paint (not pure selection) and copySelected invokes onChange immediately', () => {
+  let changeCalls = 0;
+  const st = new RoadblocksStudioEngine(null as unknown as HTMLCanvasElement, [
+    { x: 0, y: 0, z: 0, sx: 8, sy: 2, sz: 8, colorIdx: 1, mat: MAT_STUDDED, flags: BF_SOLID },
+    { x: 10, y: 2, z: 0, sx: 4, sy: 4, sz: 4, colorIdx: 2, mat: MAT_STUDDED, flags: BF_SOLID },
+    { x: 20, y: 2, z: 0, sx: 4, sy: 4, sz: 4, colorIdx: 3, mat: MAT_STUDDED, flags: BF_SOLID },
+  ], () => { changeCalls += 1; }, []);
+
+  const initialVer = st.mutationVersion;
+
+  // Pure selection change must NOT increment mutationVersion
+  st.selectBrickByIndex(0);
+  st.selectBrickByIndex(2);
+  st.selectAll();
+  assert.equal(st.mutationVersion, initialVer, 'Pure selection changes must not increment mutationVersion');
+
+  // Painting an intermediate brick (index 1 of 3) while switching selection must increment mutationVersion
+  st.selectedIdx = 1;
+  st.paintSelected(7);
+  assert.equal(st.bricks[1].colorIdx, 7);
+  assert.equal(st.mutationVersion, initialVer + 1, 'Painting an intermediate brick must increment mutationVersion');
+
+  // Undo & redo also increment mutationVersion
+  st.undo();
+  assert.equal(st.mutationVersion, initialVer + 2, 'undo must increment mutationVersion');
+  st.redo();
+  assert.equal(st.mutationVersion, initialVer + 3, 'redo must increment mutationVersion');
+
+  // copySelected() must invoke onChange immediately without incrementing mutationVersion
+  st.selectedIdx = 1;
+  const callsBeforeCopy = changeCalls;
+  const verBeforeCopy = st.mutationVersion;
+  assert.equal(st.copySelected(), 1);
+  assert.equal(st.clipboardCount, 1);
+  assert.equal(changeCalls, callsBeforeCopy + 1, 'copySelected() must invoke onChange immediately');
+  assert.equal(st.mutationVersion, verBeforeCopy, 'copySelected() must not increment mutationVersion');
+
+  st.dispose();
+});

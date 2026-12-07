@@ -696,3 +696,147 @@ test('Audit Block 1 (Rapier): non-solid sensor collider, re-anchor BF_MOVING kin
   backend.dispose();
   b2.dispose();
 });
+
+test('Block 2 (#4): spawnPlayerRagdoll when rWorld is null syncs existing dynamic bricks and joints', async () => {
+  await initRapierPhysics();
+  const w = new WorldState();
+  w.resetPools();
+  const backend = new RapierPhysicsBackend();
+  w.physicsBackend = backend;
+
+  w.addBrick(0, -1, 0, 80, 2, 80, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  const d1 = w.addBrick(8, 12, 0, 2, 2, 2, 0.9, 0.3, 0.2, MAT_STUDDED, BF_SOLID | BF_DYNAMIC);
+  const d2 = w.addBrick(8, 14, 0, 2, 2, 2, 0.2, 0.3, 0.9, MAT_STUDDED, BF_SOLID | BF_DYNAMIC);
+  w.addJoint({ id: 'j_rag_sync', type: 'weld', brickA: d1, brickB: d2, breakForce: 9999 });
+  w.rebuildSpatialGrid();
+
+  // Do NOT call syncWorld/step before spawnPlayerRagdoll: rWorld is still null
+  w.pConnected[0] = 1;
+  w.pAlive[0] = 1;
+  w.pPosX[0] = -8;
+  w.pPosY[0] = 4;
+  w.pPosZ[0] = 0;
+
+  assert.equal(backend.spawnPlayerRagdoll(w, 0), true);
+  const internal = backend as unknown as {
+    bodyByBrick: Map<number, unknown>;
+    jointEntries: unknown[];
+    ragdolls: unknown[];
+  };
+  assert.equal(internal.bodyByBrick.has(d1), true, 'Existing dynamic brick d1 must be synced into rWorld');
+  assert.equal(internal.bodyByBrick.has(d2), true, 'Existing dynamic brick d2 must be synced into rWorld');
+  assert.equal(internal.jointEntries.length, 1, 'Existing joint must be synced into rWorld');
+  assert.equal(internal.ragdolls.length, 1, 'Ragdoll must be active');
+
+  const startY = w.bPosY[d1];
+  for (let t = 0; t < 20; t++) backend.step(w, 1 / 30);
+  assert.ok(w.bPosY[d1] < startY - 0.5, `Synced dynamic brick must fall under gravity (start=${startY}, now=${w.bPosY[d1]})`);
+  assert.equal(internal.ragdolls.length, 1, 'Ragdoll must survive subsequent steps');
+  backend.dispose();
+});
+
+test('Block 2 (#10): dynamicBrickList compaction removes Rapier bodies cleanly and setBrickActive resyncs reactivated dynamic bricks', async () => {
+  await initRapierPhysics();
+  const w = new WorldState();
+  w.resetPools();
+  const backend = new RapierPhysicsBackend();
+  w.physicsBackend = backend;
+
+  w.addBrick(0, -1, 0, 200, 2, 200, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  const dynIds: number[] = [];
+  for (let i = 0; i < 235; i++) {
+    const x = ((i % 16) - 8) * 4;
+    const z = (Math.floor(i / 16) - 8) * 4;
+    dynIds.push(w.addBrick(x, 1, z, 2, 2, 2, 0.8, 0.4, 0.2, MAT_STUDDED, BF_SOLID | BF_DYNAMIC | BF_DESTRUCTIBLE));
+  }
+  w.rebuildSpatialGrid();
+  backend.syncWorld(w);
+
+  const internal = backend as unknown as {
+    bodyByBrick: Map<number, { sleep: () => void; wakeUp: () => void }>;
+    dynamicBrickList: number[];
+  };
+  assert.equal(internal.dynamicBrickList.length, 235);
+
+  // Deactivate 10 bricks and step -> Loop 1 compacts them and removes their Rapier RigidBodies
+  for (let i = 0; i < 10; i++) {
+    w.setBrickActive(dynIds[i], 0);
+  }
+  backend.step(w, 1 / 30);
+  for (let i = 0; i < 10; i++) {
+    assert.equal(internal.bodyByBrick.has(dynIds[i]), false, 'Compacted deactivated brick must be removed from bodyByBrick');
+  }
+
+  // Put remaining bricks to sleep except the last one (so step runs) -> Loop 2 recycles sleeping rubble above cap (220)
+  for (let i = 10; i < 234; i++) {
+    internal.bodyByBrick.get(dynIds[i])?.sleep();
+    w.bAwake[dynIds[i]] = 0;
+  }
+  internal.bodyByBrick.get(dynIds[234])?.wakeUp();
+  backend.step(w, 1 / 30);
+  assert.ok(internal.dynamicBrickList.length <= 220, `dynamicBrickList should compact to <= 220, got ${internal.dynamicBrickList.length}`);
+  let recycledIdx = -1;
+  for (let i = 10; i < 234; i++) {
+    if (!w.bActive[dynIds[i]]) {
+      recycledIdx = dynIds[i];
+      assert.equal(internal.bodyByBrick.has(recycledIdx), false, 'Recycled rubble brick must be removed from bodyByBrick');
+    }
+  }
+  assert.ok(recycledIdx >= 0, 'At least one excess sleeping destructible brick must be recycled');
+
+  // Reactivating a compacted dynamic brick must recreate its RigidBody and reinsert it into dynamicBrickList
+  const reactivateIdx = dynIds[0];
+  w.bPosX[reactivateIdx] = 0;
+  w.bPosY[reactivateIdx] = 24;
+  w.bPosZ[reactivateIdx] = 0;
+  w.bVelX[reactivateIdx] = 0;
+  w.bVelY[reactivateIdx] = 0;
+  w.bVelZ[reactivateIdx] = 0;
+  w.setBrickActive(reactivateIdx, 1);
+  assert.equal(internal.bodyByBrick.has(reactivateIdx), true, 'Reactivated dynamic brick must have a Rapier RigidBody');
+  assert.equal(internal.dynamicBrickList.includes(reactivateIdx), true, 'Reactivated dynamic brick must be back in dynamicBrickList');
+
+  for (let t = 0; t < 20; t++) backend.step(w, 1 / 30);
+  assert.ok(w.bPosY[reactivateIdx] < 22, `Reactivated dynamic brick must simulate and sync position, got Y=${w.bPosY[reactivateIdx]}`);
+  backend.dispose();
+});
+
+test('Block 2 (#20): ragdoll expiration decrements debrisActiveCount (clamped >= 0) and resets dOwnerSlot to -1', async () => {
+  await initRapierPhysics();
+  const w = new WorldState();
+  w.resetPools();
+  const backend = new RapierPhysicsBackend();
+  w.physicsBackend = backend;
+
+  w.addBrick(0, -1, 0, 60, 2, 60, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+  w.rebuildSpatialGrid();
+  w.pConnected[0] = 1;
+  w.pAlive[0] = 1;
+  w.pPosX[0] = 0;
+  w.pPosY[0] = 4;
+  w.pPosZ[0] = 0;
+
+  assert.equal(backend.spawnPlayerRagdoll(w, 0), true);
+  const internal = backend as unknown as { ragdolls: Array<{ debrisSlots: number[] }> };
+  const slots = internal.ragdolls[0].debrisSlots.slice();
+  assert.equal(w.debrisActiveCount, 6);
+  assert.equal(w.dOwnerSlot[slots[0]], 0);
+  assert.equal(w.dOwnerSlot[slots[1]], 0);
+
+  // Advance past 3.0s ragdoll lifetime
+  for (let t = 0; t < 100; t++) backend.step(w, 1 / 30);
+  assert.equal(internal.ragdolls.length, 0, 'Ragdoll must expire after 3s');
+  assert.equal(w.debrisActiveCount, 0, 'debrisActiveCount must decrement back to 0 on ragdoll expiration');
+  for (const dIdx of slots) {
+    assert.equal(w.dActive[dIdx], 0);
+    assert.equal(w.dRagdollMask[dIdx], 0);
+    assert.equal(w.dOwnerSlot[dIdx], -1, 'dOwnerSlot must reset to -1 on ragdoll expiration');
+  }
+
+  // Verify clamp >= 0 even if debrisActiveCount was lower than ragdoll limb count
+  assert.equal(backend.spawnPlayerRagdoll(w, 0), true);
+  w.debrisActiveCount = 2;
+  for (let t = 0; t < 100; t++) backend.step(w, 1 / 30);
+  assert.equal(w.debrisActiveCount, 0, 'debrisActiveCount must clamp at >= 0');
+  backend.dispose();
+});

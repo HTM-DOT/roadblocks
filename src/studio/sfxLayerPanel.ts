@@ -143,7 +143,7 @@ export function renderLayerPanel(
       </div>
       <div class="space-y-1">
         ${patch.layers.map((l, i) => `
-          <div data-lp-select="${i}" class="flex items-center gap-1.5 px-2 py-1 rounded border cursor-pointer ${
+          <div data-lp-select="${i}" role="button" tabindex="0" aria-pressed="${i === state.selected}" class="flex items-center gap-1.5 px-2 py-1 rounded border cursor-pointer ${
             i === state.selected ? 'bg-[#dbeafe] border-rb-blue text-[#0f3b70]' : 'bg-white border-[#c8d0db] text-[#243040] hover:bg-[#f8fafc]'
           }">
             <span class="font-bold flex-1 truncate">${i + 1}. ${layerSummary(l)}</span>
@@ -184,12 +184,21 @@ export function renderLayerPanel(
 
   const structure = () => onEdit('structure');
   host.querySelectorAll<HTMLElement>('[data-lp-select]').forEach((row) => {
-    row.addEventListener('click', (e) => {
-      if ((e.target as Element).closest('button')) return;
+    const selectLayer = () => {
       const i = Number(row.dataset.lpSelect);
       if (i === state.selected) return;
       state.selected = i;
       structure();
+    };
+    row.addEventListener('click', (e) => {
+      if ((e.target as Element).closest('button')) return;
+      selectLayer();
+    });
+    row.addEventListener('keydown', (e) => {
+      if ((e.key === 'Enter' || e.key === ' ') && !(e.target as Element).closest('button')) {
+        e.preventDefault();
+        selectLayer();
+      }
     });
   });
   host.querySelectorAll<HTMLButtonElement>('[data-lp-add]').forEach((b) => b.addEventListener('click', () => {

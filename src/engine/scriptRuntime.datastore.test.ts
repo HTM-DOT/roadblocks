@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { BlockScriptRuntime } from './scriptRuntime';
 import { makeBlock } from '../studio/blockScript';
 import { WorldState } from './physics';
+import { PlaytestDataStore } from './playtestDataStore';
 
 test('ds_save_pvar, ds_add_pvar, ds_load_pvar work in server mode and handle missing keys', () => {
   const store = new Map<string, number | string | boolean>();
@@ -253,4 +254,42 @@ test('Track B #10: w_spawn_brick caps active tempBricks at 256 and clamps life t
   // Advancing 121s must expire all temp bricks
   rt.tick(world, 121);
   assert.equal(tempBricks.length, 0, 'all clamped temp bricks must expire after 121s');
+});
+
+test('Block 2 #14: PlaytestDataStore.loadFromStorage() clears players, globals, and boards even when !raw in localStorage', () => {
+  const storage = new Map<string, string>();
+  const origLocalStorage = (globalThis as unknown as { localStorage?: unknown }).localStorage;
+  (globalThis as unknown as { localStorage: unknown }).localStorage = {
+    getItem: (k: string) => (storage.has(k) ? storage.get(k)! : null),
+    setItem: (k: string, v: string) => { storage.set(k, v); },
+    removeItem: (k: string) => { storage.delete(k); },
+  };
+
+  try {
+    const ds = new PlaytestDataStore();
+    const hooks = ds.hooks();
+    ds.enablePersistence('place-A');
+
+    ds.setPlayerKeyDirect(0, 'coins', 250);
+    ds.saveGlobal('season', 4);
+    hooks.onLeaderboardSet?.(0, 'wins', 12);
+
+    const snapA = ds.snapshot();
+    assert.equal(snapA.players['0']?.coins, 250);
+    assert.equal(snapA.globals.season, 4);
+    assert.equal(snapA.boards.wins?.[0]?.score, 12);
+
+    // Switch to place-B which has no saved entry in localStorage (!raw)
+    ds.enablePersistence('place-B');
+    const snapB = ds.snapshot();
+    assert.deepEqual(snapB.players, {}, 'players must be cleared when switching to a place with !raw in localStorage');
+    assert.deepEqual(snapB.globals, {}, 'globals must be cleared when switching to a place with !raw in localStorage');
+    assert.deepEqual(snapB.boards, {}, 'boards must be cleared when switching to a place with !raw in localStorage');
+  } finally {
+    if (origLocalStorage === undefined) {
+      delete (globalThis as unknown as { localStorage?: unknown }).localStorage;
+    } else {
+      (globalThis as unknown as { localStorage: unknown }).localStorage = origLocalStorage;
+    }
+  }
 });

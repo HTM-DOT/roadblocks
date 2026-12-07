@@ -208,6 +208,7 @@ export class CustomToolEditor {
   private static readonly MAX_UNDO = 30;
   private undoStack: Array<{ tools: CustomToolDef[]; selectedId: string | null }> = [];
   private activeIdx = 0;
+  private disposed = false;
 
   constructor(
     host: HTMLElement,
@@ -225,6 +226,7 @@ export class CustomToolEditor {
   }
 
   public dispose(): void {
+    this.disposed = true;
     this.sfxPlayer?.dispose();
     this.sfxPlayer = null;
   }
@@ -491,13 +493,17 @@ export class CustomToolEditor {
         const idx = Number(btn.dataset.ctDel);
         const target = this.tools[idx];
         if (!target) return;
-        const ok = await rbConfirm('Delete Custom Tool', `Delete custom tool "${target.name}"?`, 'Delete', true);
-        if (!ok) return;
+        const targetId = target.id;
+        const targetName = target.name;
+        const ok = await rbConfirm('Delete Custom Tool', `Delete custom tool "${targetName}"?`, 'Delete', true);
+        if (!ok || this.disposed || !this.host.isConnected) return;
+        const curIdx = this.tools.findIndex((t) => t.id === targetId);
+        if (curIdx < 0) return;
         this.pushUndo();
-        this.tools.splice(idx, 1);
-        this.activeIdx = Math.max(0, idx - 1);
+        this.tools.splice(curIdx, 1);
+        this.activeIdx = Math.max(0, Math.min(curIdx - 1, this.tools.length - 1));
         this.emitAndRender();
-        this.onToast(`Deleted tool "${target.name}".`);
+        this.onToast(`Deleted tool "${targetName}".`);
       });
     });
     if (!active) return;

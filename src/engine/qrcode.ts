@@ -88,11 +88,16 @@ export function encodeQR(text: string): QRMatrix {
     const headerBytes = ver >= 10 ? 3 : 2;
     if (bytes.length + headerBytes <= dataCap) break;
   }
-  if (ver >= VERSIONS.length) ver = VERSIONS.length - 1;
+  if (ver >= VERSIONS.length) {
+    const maxSpec = VERSIONS[VERSIONS.length - 1];
+    const maxCap = maxSpec.total - maxSpec.ec * maxSpec.blocks - 3;
+    throw new RangeError(
+      `QR payload too large: ${bytes.length} bytes exceeds maximum capacity of ${maxCap} bytes (Version ${VERSIONS.length - 1}, ECC Level L)`
+    );
+  }
   const spec = VERSIONS[ver];
   const dataCap = spec.total - spec.ec * spec.blocks;
-  const maxBytes = dataCap - (ver >= 10 ? 3 : 2);
-  const payload = bytes.length > maxBytes ? bytes.subarray(0, maxBytes) : bytes;
+  const payload = bytes;
 
   // Pack bits (Mode 0100 Byte + length + data + terminator)
   const bits: number[] = [];
@@ -188,8 +193,9 @@ export function encodeQR(text: string): QRMatrix {
     }
   }
 
-  // Reserve format & version info
+  // Reserve format & version info (skip i === 6 to preserve timing pattern modules (8, 6) and (6, 8))
   for (let i = 0; i <= 8; i++) {
+    if (i === 6) continue;
     setFunc(8, i, false);
     setFunc(i, 8, false);
   }

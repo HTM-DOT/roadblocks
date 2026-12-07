@@ -8,6 +8,20 @@ type Booted = Awaited<ReturnType<typeof startServer>>;
 let bootPromise: Promise<Booted> | null = null;
 
 export const MAX_PROXY_BODY_BYTES = 16 * 1024 * 1024;
+export const MAX_WS_PAYLOAD_BYTES = 64 * 1024;
+
+export function extractClientIpFromRequest(request: Request): string {
+  const xff = request.headers.get('x-forwarded-for');
+  if (xff) {
+    const first = xff.split(',')[0]?.trim();
+    if (first) return first;
+  }
+  return (
+    request.headers.get('cf-connecting-ip')?.trim() ||
+    request.headers.get('x-real-ip')?.trim() ||
+    ''
+  );
+}
 
 export async function readBoundedBody(
   request: Request,
@@ -67,20 +81,34 @@ function ensureBooted(): Promise<Booted> {
   return bootPromise;
 }
 
-class NeonWsAdapter extends EventEmitter {
+export class NeonWsAdapter extends EventEmitter {
   private sock: globalThis.WebSocket;
   private keepalive: ReturnType<typeof setInterval>;
+  private maxPayloadBytes: number;
 
-  constructor(sock: globalThis.WebSocket) {
+  constructor(sock: globalThis.WebSocket, maxPayloadBytes = MAX_WS_PAYLOAD_BYTES) {
     super();
     this.sock = sock;
+    this.maxPayloadBytes = maxPayloadBytes;
 
     sock.addEventListener('message', (event) => {
       if (typeof event.data === 'string') {
+        if (Buffer.byteLength(event.data, 'utf8') > this.maxPayloadBytes) {
+          this.close(1009, 'Message too big');
+          return;
+        }
         this.emit('message', event.data, false);
       } else if (event.data instanceof ArrayBuffer) {
+        if (event.data.byteLength > this.maxPayloadBytes) {
+          this.close(1009, 'Message too big');
+          return;
+        }
         this.emit('message', Buffer.from(event.data), true);
       } else if (ArrayBuffer.isView(event.data)) {
+        if (event.data.byteLength > this.maxPayloadBytes) {
+          this.close(1009, 'Message too big');
+          return;
+        }
         this.emit('message', Buffer.from(event.data.buffer, event.data.byteOffset, event.data.byteLength), true);
       }
     });
@@ -137,8 +165,12 @@ export default {
     if (request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
       const { socket, response } = upgradeWebSocket(request);
       const adapter = new NeonWsAdapter(socket);
+      const clientIp = extractClientIpFromRequest(request);
+      const syntheticReq = clientIp
+        ? ({ headers: { 'x-forwarded-for': clientIp }, socket: { remoteAddress: clientIp } } as unknown as import('node:http').IncomingMessage)
+        : undefined;
       socket.addEventListener('open', () => {
-        booted.hub.handleConnection(adapter as unknown as WsSocket);
+        booted.hub.handleConnection(adapter as unknown as WsSocket, syntheticReq);
       });
       return response;
     }

@@ -211,7 +211,15 @@ function parseCreateHubPlaceJson(text: string): PublishedPlaceRecord {
   };
 }
 
+let createHubRenderSeq = 0;
+
 export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallbacks): void {
+  const renderSeq = String(++createHubRenderSeq);
+  container.dataset.createHubSeq = renderSeq;
+  const isCreateHubActive = () =>
+    container.isConnected &&
+    container.dataset.createHubSeq === renderSeq &&
+    !!container.querySelector('#cr-new-place');
   const isOffline = platformApi.isOfflineMode();
   const user = platformApi.currentUser;
   const uname = platformApi.getActiveUsername();
@@ -368,9 +376,11 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
       if (b.disabled) return;
       if (!platformApi.isOfflineMode() && !platformApi.currentUser) { cb.onRequireAuth(); return; }
       b.disabled = true;
+      b.setAttribute('aria-busy', 'true');
       try {
         const full = await platformApi.fetchPlaceFull(b.dataset.dupPlace!);
         if (!full) { cb.onToast('Place not found.'); return; }
+        if (!isCreateHubActive()) return;
         const bricks = full.packedBricks ? unpackBricks(full.packedBricks) : (full.bricks || []);
         const copyTitle = `${(full.title || 'Untitled').slice(0, 41)} (Copy)`;
         const saved = await platformApi.publishPlace({
@@ -394,11 +404,14 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
           thumbDataUrl: full.thumbDataUrl,
         });
         cb.onToast(`Duplicated "${saved.title}"!`);
-        renderCreateHubView(container, cb);
+        if (isCreateHubActive()) renderCreateHubView(container, cb);
       } catch (err) {
         cb.onToast((err as Error).message || 'Failed to duplicate Place.');
       } finally {
-        b.disabled = false;
+        if (b.isConnected) {
+          b.disabled = false;
+          b.removeAttribute('aria-busy');
+        }
       }
     });
   });
@@ -416,26 +429,43 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
   });
   container.querySelectorAll<HTMLButtonElement>('[data-del-place]').forEach((b) => {
     b.addEventListener('click', async () => {
+      if (b.disabled) return;
       const title = b.dataset.delTitle || 'this Place';
       if (!(await rbConfirm('Delete Place', `Permanently delete "${title}"? This cannot be undone.`, 'Delete', true))) return;
+      if (!isCreateHubActive() || b.disabled) return;
+      b.disabled = true;
+      b.setAttribute('aria-busy', 'true');
       try {
         await platformApi.deletePlace(b.dataset.delPlace!);
         cb.onToast(`Deleted "${title}".`);
-        renderCreateHubView(container, cb);
+        if (isCreateHubActive()) renderCreateHubView(container, cb);
       } catch (err) {
         cb.onToast((err as Error).message);
+      } finally {
+        if (b.isConnected) {
+          b.disabled = false;
+          b.removeAttribute('aria-busy');
+        }
       }
     });
   });
   container.querySelectorAll<HTMLButtonElement>('[data-import-draft]').forEach((b) => {
     b.addEventListener('click', async () => {
+      if (b.disabled) return;
       if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
+      b.disabled = true;
+      b.setAttribute('aria-busy', 'true');
       try {
         const saved = await platformApi.importOfflinePlaceToOnline(b.dataset.importDraft!);
         cb.onToast(`Imported & published "${saved.title}" online!`);
-        renderCreateHubView(container, cb);
+        if (isCreateHubActive()) renderCreateHubView(container, cb);
       } catch (err) {
         cb.onToast((err as Error).message);
+      } finally {
+        if (b.isConnected) {
+          b.disabled = false;
+          b.removeAttribute('aria-busy');
+        }
       }
     });
   });
@@ -452,14 +482,23 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
   container.querySelectorAll<HTMLButtonElement>('[data-del-tsh]').forEach((b) => {
     b.addEventListener('click', async (e) => {
       e.stopPropagation();
+      if (b.disabled) return;
       const name = b.dataset.delTshName || 'this T-Shirt';
       if (!(await rbConfirm('Delete T-Shirt', `Permanently delete "${name}"? This cannot be undone.`, 'Delete', true))) return;
+      if (!isCreateHubActive() || b.disabled) return;
+      b.disabled = true;
+      b.setAttribute('aria-busy', 'true');
       try {
         await platformApi.deleteCustomTShirt(b.dataset.delTsh!);
         cb.onToast(`Deleted "${name}".`);
-        renderCreateHubView(container, cb);
+        if (isCreateHubActive()) renderCreateHubView(container, cb);
       } catch (err) {
         cb.onToast((err as Error).message || 'Failed to delete T-Shirt.');
+      } finally {
+        if (b.isConnected) {
+          b.disabled = false;
+          b.removeAttribute('aria-busy');
+        }
       }
     });
   });
@@ -470,14 +509,18 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
       const item = offlineTShirts.find((x) => x.id === b.dataset.pubOffTsh);
       if (!item) return;
       b.disabled = true;
+      b.setAttribute('aria-busy', 'true');
       try {
         const saved = await platformApi.publishOfflineTShirt(item);
         cb.onToast(`Published "${saved.name}" online!`);
-        renderCreateHubView(container, cb);
+        if (isCreateHubActive()) renderCreateHubView(container, cb);
       } catch (err) {
         cb.onToast((err as Error).message || 'Failed to publish T-Shirt.');
       } finally {
-        b.disabled = false;
+        if (b.isConnected) {
+          b.disabled = false;
+          b.removeAttribute('aria-busy');
+        }
       }
     });
   });
@@ -558,7 +601,9 @@ export function mountBloxStudioView(
   let explorerQuery = '';
   let explorerShowAll = false;
   let isDirty = false;
+  let dirtyRevision = 0;
   let isSaving = false;
+  let disposed = false;
   let autosaveQuotaWarned = false;
   let studioReady = false;
   let markDirtyRef: (() => void) | null = null;
@@ -1056,7 +1101,7 @@ export function mountBloxStudioView(
     const jointsSig = JSON.stringify(studio.joints);
     const teamsSig = JSON.stringify(studio.teams);
     return {
-      world: `${n}|${jointsSig}|${scriptsSig}|${teamsSig}|${studio.skybox}|${studio.killPlaneY}|${bSig(first)}|${bSig(last)}`,
+      world: `${studio.mutationVersion}|${n}|${jointsSig}|${scriptsSig}|${teamsSig}|${studio.skybox}|${studio.killPlaneY}|${bSig(first)}|${bSig(last)}`,
       selKey: sortedSel.join(','),
       selSig: sortedSel.map((idx) => bSig(studio.bricks[idx] ?? null)).join(';'),
     };
@@ -1850,14 +1895,26 @@ export function mountBloxStudioView(
       void savePlace(false);
       return;
     }
-    if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ' && !e.shiftKey && !isTextInput) {
+    const activeEl = (typeof document !== 'undefined' ? document.activeElement : null) as HTMLElement | null;
+    const inScriptsPane =
+      viewMode === 'split' &&
+      ((!!target && paneScripts.contains(target)) || (!!activeEl && paneScripts.contains(activeEl)));
+    const isUndoKey = (e.ctrlKey || e.metaKey) && e.code === 'KeyZ' && !e.shiftKey && !isTextInput;
+    const isRedoKey = (e.ctrlKey || e.metaKey) && ((e.code === 'KeyZ' && e.shiftKey) || e.code === 'KeyY') && !isTextInput;
+    if (inScriptsPane && (isUndoKey || isRedoKey)) {
+      if (isUndoKey) blockEditor?.undo();
+      else (blockEditor as { redo?: () => boolean } | null)?.redo?.();
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    if (isUndoKey) {
       let handled = false;
       if (viewMode === 'scripts') handled = !!blockEditor?.undo();
       else if (viewMode === 'gui') handled = guiEditor.undo();
       else if (viewMode === 'sfx') handled = sfxEditor.undo();
       else if (viewMode === 'anims') handled = animEditor.undo();
       else if (viewMode === 'tools') handled = toolEditor.undo();
-      else if (viewMode === 'split' && target && paneScripts.contains(target)) handled = !!blockEditor?.undo();
       if (handled) {
         e.preventDefault();
         e.stopImmediatePropagation();
@@ -2123,6 +2180,7 @@ export function mountBloxStudioView(
     }
   });
   const setDirty = (dirty: boolean) => {
+    if (dirty) dirtyRevision += 1;
     isDirty = dirty;
     dirtyBadgeEl?.classList.toggle('hidden', !dirty);
   };
@@ -2140,12 +2198,14 @@ export function mountBloxStudioView(
 
   const savePlace = async (openDetailAfter: boolean) => {
     if (isSaving) return;
+    if (disposed) return;
     if (platformApi.isOnlineMode() && !platformApi.currentUser) {
       cb.onRequireAuth();
       return;
     }
     isSaving = true;
     setSaveButtonsBusy(true);
+    const saveStartRev = dirtyRevision;
     const draft = getDraftPlace();
     try {
       const saved = await platformApi.publishPlace({
@@ -2171,8 +2231,11 @@ export function mountBloxStudioView(
         thumbDataUrl: draft.thumbDataUrl,
       } as Parameters<typeof platformApi.publishPlace>[0]);
       savedPlaceId = saved.id;
-      setDirty(false);
-      clearAutosave();
+      if (dirtyRevision === saveStartRev) {
+        setDirty(false);
+        clearAutosave();
+      }
+      if (disposed) return;
       if (openDetailAfter) {
         cb.onToast(isOffline ? `Saved "${saved.title}" locally in Offline Sandbox.` : `Published "${saved.title}" online.`);
         cb.onOpenPlaceDetail(saved.id);
@@ -2180,10 +2243,10 @@ export function mountBloxStudioView(
         cb.onToast(isOffline ? `Saved "${saved.title}" locally.` : `Saved "${saved.title}".`);
       }
     } catch (err) {
-      cb.onToast((err as Error).message);
+      if (!disposed) cb.onToast((err as Error).message);
     } finally {
       isSaving = false;
-      setSaveButtonsBusy(false);
+      if (!disposed) setSaveButtonsBusy(false);
     }
   };
 
@@ -2357,6 +2420,7 @@ export function mountBloxStudioView(
   return {
     studio,
     dispose: () => {
+      disposed = true;
       if (autosaveTimer !== null || isDirty) {
         writeAutosaveNow();
       }
@@ -2730,19 +2794,33 @@ export function mountTShirtMakerView(
     img.src = url;
   });
 
-  $('#tm-publish').addEventListener('click', async () => {
+  let disposed = false;
+  let publishing = false;
+  const publishBtn = $<HTMLButtonElement>('#tm-publish');
+  publishBtn.addEventListener('click', async () => {
+    if (publishing || publishBtn.disabled) return;
     if (platformApi.isOnlineMode() && !platformApi.currentUser) {
       cb.onRequireAuth();
       return;
     }
     const name = $<HTMLInputElement>('#tm-name').value.trim() || 'Custom Pixel Tee';
     const price = Math.max(0, Math.min(100, Number($<HTMLInputElement>('#tm-price').value) || 0));
+    publishing = true;
+    publishBtn.disabled = true;
+    publishBtn.setAttribute('aria-busy', 'true');
     try {
       const item = await platformApi.publishCustomTShirt(name, 'Custom 32×32 pixel-art T-Shirt.', price, [...pixels]);
+      if (disposed) return;
       cb.onToast(`Saved "${item.name}"!`);
       cb.onOpenCatalogItem(`custom-tshirt:${item.id}`);
     } catch (err) {
-      cb.onToast((err as Error).message);
+      if (!disposed) cb.onToast((err as Error).message);
+    } finally {
+      publishing = false;
+      if (!disposed && publishBtn.isConnected) {
+        publishBtn.disabled = false;
+        publishBtn.removeAttribute('aria-busy');
+      }
     }
   });
 
@@ -2751,6 +2829,7 @@ export function mountTShirtMakerView(
 
   return {
     dispose: () => {
+      disposed = true;
       grid.removeEventListener('pointerdown', onPointerDown);
       grid.removeEventListener('pointermove', onPointerMove);
       grid.removeEventListener('pointerleave', onPointerLeave);

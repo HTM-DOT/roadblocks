@@ -1092,6 +1092,7 @@ export function applyTagOpsPacket(view: DataView, u8: Uint8Array, world: WorldSt
       a = view.getFloat32(o, true); o += 4;
       b = view.getFloat32(o, true); o += 4;
       c = view.getFloat32(o, true); o += 4;
+      if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(c)) continue;
     } else if (op === TAG_OP_ALPHA) {
       if (o + 1 > u8.length) break;
       a = view.getUint8(o++) / 255;
@@ -1131,6 +1132,7 @@ export function applyTagOpsPacket(view: DataView, u8: Uint8Array, world: WorldSt
           world.bFlags[idx] |= BF_DYNAMIC | BF_SOLID;
           world.updateBrickInGrid(idx);
         }
+        world.syncBrickBehaviorLists(idx);
       } else if (op === TAG_OP_KILL) {
         if (a) world.bFlags[idx] |= BF_KILL;
         else world.bFlags[idx] &= ~BF_KILL;
@@ -2450,7 +2452,7 @@ export function applySnapshotPacket(
     for (let k = 0; k < seatCount && o + 3 <= view.byteLength; k++) {
       const slot = view.getUint8(o++);
       const bIdx = view.getUint16(o, true); o += 2;
-      if (slot < MAX_PLAYERS) world.pSeatedBrick[slot] = bIdx;
+      if (slot < MAX_PLAYERS && bIdx < world.brickCount) world.pSeatedBrick[slot] = bIdx;
     }
   }
 
@@ -2764,12 +2766,18 @@ export function reconcileLocalPlayerWithReplay(
   return false;
 }
 
+function isSeqNewer(seq: number, prevSeq: number): boolean {
+  const diff = ((seq >>> 0) - (prevSeq >>> 0)) >>> 0;
+  return diff > 0 && diff < 0x80000000;
+}
+
 interface PeerConn {
   id: string;
   slot: number;
   pc?: RTCPeerConnection;
   dc?: RTCDataChannel;
   lastSeq: number;
+  hasInput?: boolean;
   lastSeenMs: number;
 }
 
@@ -2879,6 +2887,8 @@ export class NetworkManager {
   public renderErrX = 0;
   public renderErrY = 0;
   public renderErrZ = 0;
+  // Snapshot arrival time source; tests replace it with simulated time for deterministic interpolation.
+  public clock: () => number = () => performance.now();
   private clientJoinName = 'Player2';
   private clientJoinPreset = 1;
   private clientJoinAvatar: AvatarConfig = defaultAvatar();
@@ -2888,6 +2898,7 @@ export class NetworkManager {
   private lastJoinSendMs = 0;
   private lanPollTimer = 0;
   private lanUrl = 'http://localhost:3001';
+  private connGen = 0;
 
   private txBytesWindow = 0;
   private rxBytesWindow = 0;
@@ -2926,6 +2937,7 @@ export class NetworkManager {
   }
 
   public disconnectAll(): void {
+    this.connGen++;
     if (this.lanPollTimer) {
       window.clearInterval(this.lanPollTimer);
       this.lanPollTimer = 0;
@@ -3203,28 +3215,48 @@ export class NetworkManager {
   public async hostLanRoom(roomCode: string, signalUrl = 'http://localhost:3001'): Promise<void> {
     this.lanUrl = signalUrl.replace(/\/$/, '');
     this.roomCode = roomCode.toUpperCase().slice(0, 4);
+    if (this.lanPollTimer) {
+      window.clearInterval(this.lanPollTimer);
+      this.lanPollTimer = 0;
+    }
     const offerCode = await this.createWebRTCHostOffer();
+    if (this.role !== 'host' || !this.pendingHostPC) return;
+    const gen = this.connGen;
+    const pendingPc = this.pendingHostPC;
+    const room = this.roomCode;
     this.transport = 'lan';
-    await fetch(`${this.lanUrl}/room/${this.roomCode}/offer`, {
+    await fetch(`${this.lanUrl}/room/${room}/offer`, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain' },
       body: offerCode,
     });
-    this.setStatus(`LAN Room ${this.roomCode} Ready`);
-    this.lanPollTimer = window.setInterval(async () => {
-      if (!this.pendingHostPC) return;
+    if (this.connGen !== gen || this.role !== 'host' || this.transport !== 'lan' || this.pendingHostPC !== pendingPc) return;
+    if (this.lanPollTimer) {
+      window.clearInterval(this.lanPollTimer);
+      this.lanPollTimer = 0;
+    }
+    this.setStatus(`LAN Room ${room} Ready`);
+    const timerId = window.setInterval(async () => {
+      if (this.connGen !== gen || this.role !== 'host' || this.transport !== 'lan' || this.pendingHostPC !== pendingPc) {
+        window.clearInterval(timerId);
+        if (this.lanPollTimer === timerId) this.lanPollTimer = 0;
+        return;
+      }
       try {
-        const res = await fetch(`${this.lanUrl}/room/${this.roomCode}/answer`);
+        const res = await fetch(`${this.lanUrl}/room/${room}/answer`);
+        if (this.connGen !== gen || this.role !== 'host' || this.transport !== 'lan' || this.pendingHostPC !== pendingPc) return;
         if (res.status === 200) {
           const ans = await res.text();
+          if (this.connGen !== gen || this.role !== 'host' || this.transport !== 'lan' || this.pendingHostPC !== pendingPc) return;
           if (ans.length > 10) {
             await this.acceptWebRTCAnswer(ans);
-            window.clearInterval(this.lanPollTimer);
-            this.lanPollTimer = 0;
+            window.clearInterval(timerId);
+            if (this.lanPollTimer === timerId) this.lanPollTimer = 0;
           }
         }
       } catch { /* ignore poll errors */ }
     }, 1000);
+    this.lanPollTimer = timerId;
   }
 
   public async joinLanRoom(roomCode: string, playerName: string, preset: number, signalUrl = 'http://localhost:3001', avatar?: AvatarConfig): Promise<void> {
@@ -3248,20 +3280,33 @@ export class NetworkManager {
   public startLanDirectorySignaling(serverId: string, signalUrl: string): void {
     this.lanUrl = signalUrl.replace(/\/$/, '');
     this.lanDirServerId = serverId;
-    if (this.lanDirTimer) window.clearInterval(this.lanDirTimer);
+    if (this.lanDirTimer) {
+      window.clearInterval(this.lanDirTimer);
+      this.lanDirTimer = 0;
+    }
+    if (this.role !== 'host' || !this.lanDirServerId) return;
+    const gen = this.connGen;
     const handled = new Set<string>();
     const answered = new Set<string>();
-    this.lanDirTimer = window.setInterval(async () => {
-      if (this.role !== 'host' || !this.lanDirServerId) return;
+    const timerId = window.setInterval(async () => {
+      if (this.connGen !== gen || this.role !== 'host' || this.lanDirServerId !== serverId) {
+        window.clearInterval(timerId);
+        if (this.lanDirTimer === timerId) this.lanDirTimer = 0;
+        return;
+      }
       try {
-        const res = await fetch(`${this.lanUrl}/signal/${encodeURIComponent(this.lanDirServerId)}/joins`);
+        const res = await fetch(`${this.lanUrl}/signal/${encodeURIComponent(serverId)}/joins`);
+        if (this.connGen !== gen || this.role !== 'host' || this.lanDirServerId !== serverId) return;
         if (!res.ok) return;
         const data = (await res.json()) as { pending?: Array<{ clientId: string; hasOffer: boolean; hasAnswer: boolean; answer: string }> };
+        if (this.connGen !== gen || this.role !== 'host' || this.lanDirServerId !== serverId) return;
         for (const item of data.pending || []) {
+          if (this.connGen !== gen || this.role !== 'host' || this.lanDirServerId !== serverId) return;
           if (!item.hasOffer && !handled.has(item.clientId)) {
             handled.add(item.clientId);
             const offer = await this.createLanClientOffer(item.clientId);
-            await fetch(`${this.lanUrl}/signal/${encodeURIComponent(this.lanDirServerId)}/${encodeURIComponent(item.clientId)}/offer`, {
+            if (this.connGen !== gen || this.role !== 'host' || this.lanDirServerId !== serverId) return;
+            await fetch(`${this.lanUrl}/signal/${encodeURIComponent(serverId)}/${encodeURIComponent(item.clientId)}/offer`, {
               method: 'POST',
               headers: { 'Content-Type': 'text/plain' },
               body: offer,
@@ -3271,6 +3316,7 @@ export class NetworkManager {
             if (pc) {
               answered.add(item.clientId);
               const desc = await decompressSDP(item.answer);
+              if (this.connGen !== gen || this.role !== 'host' || this.lanDirServerId !== serverId) return;
               await pc.setRemoteDescription(desc);
               this.lanPendingClients.delete(item.clientId);
             }
@@ -3278,6 +3324,7 @@ export class NetworkManager {
         }
       } catch { /* ignore transient poll errors */ }
     }, 450);
+    this.lanDirTimer = timerId;
   }
 
   private async createLanClientOffer(clientId: string): Promise<string> {
@@ -3559,7 +3606,7 @@ export class NetworkManager {
       this.world.spawnPlayerAtMapSpawn(slot);
     }
 
-    const peer: PeerConn = { id: peerId, slot, pc, dc, lastSeq: 0, lastSeenMs: performance.now() };
+    const peer: PeerConn = { id: peerId, slot, pc, dc, lastSeq: 0, hasInput: false, lastSeenMs: performance.now() };
     this.peers.push(peer);
     this.cb.onPeerCountChange(this.peers.length);
     return peer;
@@ -3654,7 +3701,11 @@ export class NetworkManager {
       if (!peer) return;
       peer.lastSeenMs = performance.now();
       const inp = decodeInputPacket(view);
-      peer.lastSeq = inp.seq;
+      const seq = inp.seq >>> 0;
+      const hasInput = peer.hasInput ?? (peer.lastSeq !== 0);
+      if (hasInput && !isSeqNewer(seq, peer.lastSeq)) return;
+      peer.hasInput = true;
+      peer.lastSeq = seq;
       const s = peer.slot;
       let mx = Number.isFinite(inp.moveX) ? Math.max(-1, Math.min(1, inp.moveX)) : 0;
       let mz = Number.isFinite(inp.moveZ) ? Math.max(-1, Math.min(1, inp.moveZ)) : 0;
@@ -3732,6 +3783,7 @@ export class NetworkManager {
       if (u8.length < 6) return;
       let o = 1;
       const nextSlot = view.getUint8(o++);
+      if (nextSlot >= MAX_PLAYERS) return;
       const mode = view.getUint8(o++);
       const disaster = view.getUint8(o++);
       const mapId = view.getUint8(o++);
@@ -3783,7 +3835,7 @@ export class NetworkManager {
       this.appliedCorrScratch[0] = 0;
       this.appliedCorrScratch[1] = 0;
       this.appliedCorrScratch[2] = 0;
-      const now = performance.now();
+      const now = this.clock();
       this.snapNowMs = now;
       this.debrisInterp.beginSnapshot();
       applySnapshotPacket(
@@ -3842,6 +3894,7 @@ export class NetworkManager {
     } else if (kind === PKT_CHAT) {
       if (u8.length < 3) return;
       const slot = view.getUint8(1);
+      if (slot >= MAX_PLAYERS) return;
       const len = view.getUint8(2);
       if (3 + len > u8.length) return;
       const txt = TEXT_DEC.decode(u8.subarray(3, 3 + len));

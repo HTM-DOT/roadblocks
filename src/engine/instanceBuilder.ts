@@ -22,6 +22,7 @@ import {
   MAT_NEON,
   MAT_HEAD,
   MAT_TSHIRT,
+  MAT_WATER,
   MAT_CONTACT_SHADOW,
   EMOTE_DANCE,
   EMOTE_WAVE,
@@ -697,7 +698,7 @@ export class RenderBatches {
   ): void {
     let buf: Float32Array;
     let idx: number;
-    if (a < 0.99) {
+    if (a < 0.99 || mat === MAT_WATER) {
       if (kind === PROP_SPHERE) {
         if (this.sphereTranspCount >= this.maxSphereTranspInst) return;
         buf = this.sphereTransp; idx = this.sphereTranspCount++;
@@ -838,7 +839,7 @@ export class RenderBatches {
   ): void {
     let buf: Float32Array;
     let idx: number;
-    if (a < 0.99) {
+    if (a < 0.99 || mat === MAT_WATER) {
       if (this.sphereTranspCount >= this.maxSphereTranspInst) return;
       buf = this.sphereTransp; idx = this.sphereTranspCount++;
     } else {
@@ -892,7 +893,7 @@ export class RenderBatches {
   ): void {
     let buf: Float32Array;
     let idx: number;
-    if (a < 0.99) {
+    if (a < 0.99 || mat === MAT_WATER) {
       if (kind === PROP_SPHERE) {
         if (this.sphereTranspCount >= this.maxSphereTranspInst) return;
         buf = this.sphereTransp; idx = this.sphereTranspCount++;
@@ -1105,11 +1106,12 @@ export class RenderBatches {
       const a = world.bAlpha[b];
       const shape = world.bShape[b];
       const cr = world.bColR[b], cg = world.bColG[b], cb = world.bColB[b], mat = world.bMat[b];
+      const accOpaque = a >= 0.99 && mat !== MAT_WATER;
       if (shape === SHAPE_SPHERE) this.pushPropQuat(PROP_SPHERE, wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat, this.accSphereCap);
       else if (shape === SHAPE_CYLINDER) this.pushPropQuat(PROP_CYL, wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat, this.accPropCap);
       else if (shape === SHAPE_CORNER_WEDGE) this.pushPropQuat(PROP_CORNER_WEDGE, wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat, this.accPropCap);
-      else if (shape === SHAPE_WEDGE) this.pushWedgeQuat(a >= 0.99, wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat);
-      else this.pushBrickQuat(wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat, a >= 0.99);
+      else if (shape === SHAPE_WEDGE) this.pushWedgeQuat(accOpaque, wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat);
+      else this.pushBrickQuat(wx, wy, wz, rx, ry, rz, rw, sx, sY, sz, cr, cg, cb, a, mat, accOpaque);
     }
   }
 
@@ -2185,7 +2187,7 @@ export class RenderBatches {
         chunk = chunks[chunkId];
       }
 
-      const opaque = bAlpha[i] >= 0.99;
+      const opaque = bAlpha[i] >= 0.99 && bMat[i] !== MAT_WATER;
       const shape = bShape[i];
       let kind: number;
       if (shape === SHAPE_SPHERE) kind = opaque ? SB_SO : SB_ST;
@@ -2306,7 +2308,7 @@ export class RenderBatches {
       if (cz + ez > maxZ[c]) maxZ[c] = cz + ez;
 
       const a = bAlpha[i];
-      const opaque = a >= 0.99;
+      const opaque = a >= 0.99 && bMat[i] !== MAT_WATER;
       if (opaque) {
         if (cx - ex < ominX[c]) ominX[c] = cx - ex;
         if (cx + ex > omaxX[c]) omaxX[c] = cx + ex;
@@ -2462,7 +2464,7 @@ export class RenderBatches {
         ex = whx + 0.25; ey = hy + 0.25; ez = whz + 0.25;
       }
       if (!this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, this.frustumPlanes)) {
-        const castsVisibleShadow = a >= 0.99 && (
+        const castsVisibleShadow = a >= 0.99 && mat !== MAT_WATER && (
           (hasShadowFrustum && this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, this.shadowFrustumPlanes)) ||
           (hasNearShadowFrustum && this.aabbInFrustumFast(cx, cy, cz, ex, ey, ez, this.nearShadowFrustumPlanes))
         );
@@ -2473,6 +2475,7 @@ export class RenderBatches {
       }
     }
 
+    const isOpaque = a >= 0.99 && mat !== MAT_WATER;
     const isStaticBrick = (flags & STATIC_EXCL_FLAGS) === 0;
     const sphereCap = isStaticBrick ? this.maxStaticSphereInst : this.maxSphereInst;
     const propCap = isStaticBrick ? this.maxStaticPropInst : this.maxPropInst;
@@ -2497,16 +2500,16 @@ export class RenderBatches {
       }
     } else if (shape === SHAPE_WEDGE) {
       if (hasQuat) {
-        this.pushWedgeQuat(a >= 0.99, cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
+        this.pushWedgeQuat(isOpaque, cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
       } else {
-        this.pushWedgeRot90(a >= 0.99, cx, cy, cz, rot, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
+        this.pushWedgeRot90(isOpaque, cx, cy, cz, rot, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
       }
     } else if (hasQuat) {
-      this.pushBrickQuat(cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, a, mat, a >= 0.99);
+      this.pushBrickQuat(cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, a, mat, isOpaque);
     } else if (rot !== 0) {
-      this.pushBrickRot90(a >= 0.99, cx, cy, cz, rot, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
+      this.pushBrickRot90(isOpaque, cx, cy, cz, rot, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
     } else {
-      this.pushBrickAABB(a >= 0.99, cx, cy, cz, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
+      this.pushBrickAABB(isOpaque, cx, cy, cz, hx * 2, hy * 2, hz * 2, r, g, b, a, mat);
     }
   }
 

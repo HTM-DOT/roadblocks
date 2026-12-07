@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 
 const PORT = Number(process.argv[2] || process.env.PORT || 3001);
 const MAX_SERVERS = 64;
+const MAX_SIGNAL_SERVERS = Math.max(1, Number(process.env.MAX_SIGNAL_SERVERS) || MAX_SERVERS);
 const MAX_SIGNALS_PER_SERVER = 32;
 const MAX_ROOMS = 128;
 const MAX_SSE_CLIENTS = 64;
@@ -28,9 +29,43 @@ function sweep() {
   }
   for (const [sid, map] of signals) {
     for (const [cid, entry] of map) if (now - entry.ts > 60_000) map.delete(cid);
-    if (map.size === 0 && !servers.has(sid)) signals.delete(sid);
+    if (map.size === 0 || !servers.has(sid)) signals.delete(sid);
   }
   if (changed) broadcastServers();
+}
+
+const DEFAULT_AVATAR = { head: 0, torso: 1, leftArm: 0, rightArm: 0, leftLeg: 2, rightLeg: 2, face: 0, hat: 0, tshirt: 0 };
+
+function sanitizeAvatar(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const clampInt = (v, min, max, fallback) => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.trunc(n))) : fallback;
+  };
+  return {
+    head: clampInt(src.head, 0, 23, DEFAULT_AVATAR.head),
+    torso: clampInt(src.torso, 0, 23, DEFAULT_AVATAR.torso),
+    leftArm: clampInt(src.leftArm, 0, 23, DEFAULT_AVATAR.leftArm),
+    rightArm: clampInt(src.rightArm, 0, 23, DEFAULT_AVATAR.rightArm),
+    leftLeg: clampInt(src.leftLeg, 0, 23, DEFAULT_AVATAR.leftLeg),
+    rightLeg: clampInt(src.rightLeg, 0, 23, DEFAULT_AVATAR.rightLeg),
+    face: clampInt(src.face, 0, 255, DEFAULT_AVATAR.face),
+    hat: clampInt(src.hat, 0, 255, DEFAULT_AVATAR.hat),
+    tshirt: clampInt(src.tshirt, 0, 255, DEFAULT_AVATAR.tshirt),
+  };
+}
+
+function sanitizePlayer(p) {
+  if (typeof p === 'string') {
+    const name = p.trim().slice(0, 24);
+    if (!name) return null;
+    return { name, avatar: { ...DEFAULT_AVATAR } };
+  }
+  if (!p || typeof p !== 'object') return null;
+  const name = (typeof p.name === 'string' ? p.name.trim() : '').slice(0, 24) || 'Player';
+  const info = { name, avatar: sanitizeAvatar(p.avatar) };
+  if (p.isBot === true) info.isBot = true;
+  return info;
 }
 
 const toPublicServer = (s) => ({
@@ -151,7 +186,7 @@ const server = http.createServer(async (req, res) => {
         hostName: String(data.hostName || 'Host').slice(0, 20),
         roomCode: String(data.roomCode || '').toUpperCase().slice(0, 8),
         maxPlayers: Math.min(8, Math.max(2, Number(data.maxPlayers) || 8)),
-        players: Array.isArray(data.players) ? data.players.slice(0, 8).map((p) => String(p).slice(0, 24)) : [],
+        players: Array.isArray(data.players) ? data.players.slice(0, 8).map(sanitizePlayer).filter(Boolean) : [],
         state: String(data.state || 'In Game').slice(0, 24),
         isPrivate: Boolean(data.isPrivate),
         hostToken,
@@ -201,6 +236,8 @@ const server = http.createServer(async (req, res) => {
   const joinMatch = /^\/signal\/([A-Za-z0-9_-]{2,32})\/joins?$/i.exec(url);
   if (joinMatch) {
     const sid = joinMatch[1];
+    const srv = servers.get(sid);
+    if (!srv) return sendJson(res, 404, { error: 'server not found' });
     const map = signals.get(sid) || new Map();
     if (req.method === 'POST') {
       let raw;
@@ -208,6 +245,9 @@ const server = http.createServer(async (req, res) => {
       try {
         const { clientId } = JSON.parse(raw);
         if (typeof clientId !== 'string' || !ID_RE.test(clientId)) return sendJson(res, 400, { error: 'invalid clientId' });
+        if (!signals.has(sid) && signals.size >= MAX_SIGNAL_SERVERS) {
+          return sendJson(res, 429, { error: 'too many signal queues' });
+        }
         if (!map.has(clientId)) {
           if (map.size >= MAX_SIGNALS_PER_SERVER) return sendJson(res, 429, { error: 'too many pending joins' });
           map.set(clientId, { offer: '', answer: '', ts: Date.now() });
@@ -219,8 +259,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (req.method === 'GET') {
-      const srv = servers.get(sid);
-      if (srv && !isAuthorizedHost(req, srv)) return sendJson(res, 403, { error: 'forbidden' });
+      if (!isAuthorizedHost(req, srv)) return sendJson(res, 403, { error: 'forbidden' });
       const pending = [];
       for (const [cid, entry] of map) {
         pending.push({ clientId: cid, hasOffer: !!entry.offer, hasAnswer: !!entry.answer, answer: entry.answer });
@@ -233,14 +272,18 @@ const server = http.createServer(async (req, res) => {
   const sigMatch = /^\/signal\/([A-Za-z0-9_-]{2,32})\/([A-Za-z0-9_-]{2,32})\/(offer|answer)$/i.exec(url);
   if (sigMatch) {
     const [, sid, cid, kind] = sigMatch;
+    const srv = servers.get(sid);
+    if (!srv) return sendJson(res, 404, { error: 'server not found' });
     const map = signals.get(sid) || new Map();
     if (req.method === 'POST') {
       if (kind.toLowerCase() === 'offer') {
-        const srv = servers.get(sid);
-        if (srv && !isAuthorizedHost(req, srv)) return sendJson(res, 403, { error: 'forbidden' });
+        if (!isAuthorizedHost(req, srv)) return sendJson(res, 403, { error: 'forbidden' });
       }
       let body;
       try { body = (await readBody(req)).trim(); } catch (e) { return sendJson(res, e?.status || 400, { error: 'body read failed' }); }
+      if (!signals.has(sid) && signals.size >= MAX_SIGNAL_SERVERS) {
+        return sendJson(res, 429, { error: 'too many signal queues' });
+      }
       if (!map.has(cid) && map.size >= MAX_SIGNALS_PER_SERVER) return sendJson(res, 429, { error: 'too many signals' });
       const entry = map.get(cid) || { offer: '', answer: '', ts: Date.now() };
       entry[kind.toLowerCase()] = body;

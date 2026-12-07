@@ -170,6 +170,7 @@ export class SoundEngine {
   }
 
   public setBusVolume(name: BusName, v: number): void {
+    if (!Number.isFinite(v)) return;
     this.busVolume[name] = Math.max(0, Math.min(1, v));
     if (this.buses) this.buses[name].gain.value = this.busVolume[name];
   }
@@ -195,7 +196,8 @@ export class SoundEngine {
     const cooldownKey = opts.key
       ? (hasPos ? `${opts.key}@${Math.round(opts.x! / 24)},${Math.round(opts.z! / 24)}` : opts.key)
       : undefined;
-    if (cooldownKey && opts.cooldownMs) {
+    const cooldownMs = typeof opts.cooldownMs === 'number' && Number.isFinite(opts.cooldownMs) && opts.cooldownMs > 0 ? opts.cooldownMs : 0;
+    if (cooldownKey && cooldownMs) {
       const until = this.cooldowns.get(cooldownKey);
       if (until !== undefined && now < until) return 0;
     }
@@ -205,8 +207,8 @@ export class SoundEngine {
       ? bus
       : this.spatialOut(ctx, bus, opts.x!, opts.y!, opts.z!, opts.maxDist ?? 115, estDuration + 0.6);
     if (!out) return 0;
-    if (cooldownKey && opts.cooldownMs) {
-      this.cooldowns.set(cooldownKey, now + opts.cooldownMs / 1000);
+    if (cooldownKey && cooldownMs) {
+      this.cooldowns.set(cooldownKey, now + cooldownMs / 1000);
       if (this.cooldowns.size > 64) {
         for (const [k, until] of this.cooldowns) {
           if (until <= now) this.cooldowns.delete(k);
@@ -228,7 +230,7 @@ export class SoundEngine {
     const ctx = this.ready();
     if (!ctx || !this.buses) return;
     const destBus = this.buses[bus];
-    const duration = Math.max(0.05, buf.duration || 0.5);
+    const duration = Number.isFinite(buf.duration) && buf.duration > 0 ? Math.max(0.05, buf.duration) : 0.5;
     const out = pos
       ? this.spatialOut(ctx, destBus, pos[0], pos[1], pos[2], 115, duration + 0.1)
       : destBus;
@@ -292,7 +294,8 @@ export class SoundEngine {
     }
     const now = ctx.currentTime;
     current.gain.gain.cancelScheduledValues(now);
-    current.gain.gain.setValueAtTime(Math.max(0.0001, current.gain.gain.value), now);
+    const curMusicGain = Number.isFinite(current.gain.gain.value) ? current.gain.gain.value : 0.0001;
+    current.gain.gain.setValueAtTime(Math.max(0.0001, curMusicGain), now);
     current.gain.gain.linearRampToValueAtTime(0.0001, now + fade);
     this.scheduleTimer(() => {
       try { current.src.stop(); } catch { /* ignore */ }
@@ -315,12 +318,22 @@ export class SoundEngine {
         }
       }
     }
-    for (let i = 0; i < this.activeSpatialVoices.length; i++) {
-      const v = this.activeSpatialVoices[i];
-      try { v.panner?.disconnect(); } catch { /* ignore */ }
-      try { v.gain.disconnect(); } catch { /* ignore */ }
-    }
+    const spatialToDisconnect = this.activeSpatialVoices.slice();
     this.activeSpatialVoices.length = 0;
+    if (spatialToDisconnect.length > 0) {
+      const disconnectSpatial = () => {
+        for (let i = 0; i < spatialToDisconnect.length; i++) {
+          const v = spatialToDisconnect[i];
+          try { v.panner?.disconnect(); } catch { /* ignore */ }
+          try { v.gain.disconnect(); } catch { /* ignore */ }
+        }
+      };
+      if (this.ctx) {
+        this.scheduleTimer(disconnectSpatial, 20);
+      } else {
+        disconnectSpatial();
+      }
+    }
     this.cooldowns.clear();
     this.stopMusic(0.15);
     this.stopAllAmbient();
@@ -361,8 +374,9 @@ export class SoundEngine {
   }
 
   private fadeOut(g: GainNode, now: number): void {
+    const cur = Number.isFinite(g.gain.value) ? Math.max(0, g.gain.value) : 0;
     g.gain.cancelScheduledValues(now);
-    g.gain.setValueAtTime(g.gain.value, now);
+    g.gain.setValueAtTime(cur, now);
     g.gain.linearRampToValueAtTime(0.0001, now + 0.015);
   }
 
@@ -394,7 +408,9 @@ export class SoundEngine {
 
   /** Applies initial Place/settings volume without unmuting a user who explicitly muted audio. */
   public applyInitialVolume(v: number): void {
-    this.volume = Math.max(0, Math.min(1, v));
+    if (Number.isFinite(v)) {
+      this.volume = Math.max(0, Math.min(1, v));
+    }
     if (this.volume <= 0.001) {
       this.muted = true;
     } else if (SoundEngine.readPersistedMuted()) {
@@ -407,6 +423,7 @@ export class SoundEngine {
   }
 
   public setVolume(v: number): void {
+    if (!Number.isFinite(v)) return;
     this.volume = Math.max(0, Math.min(1, v));
     this.muted = this.volume <= 0.001;
     SoundEngine.writePersistedMuted(this.muted);
@@ -421,6 +438,7 @@ export class SoundEngine {
   }
 
   public setListener(x: number, y: number, z: number, yaw: number): void {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z) || !Number.isFinite(yaw)) return;
     this.listenerX = x;
     this.listenerY = y;
     this.listenerZ = z;
@@ -430,9 +448,11 @@ export class SoundEngine {
     for (let i = 0; i < this.activeSpatialVoices.length; i++) {
       const v = this.activeSpatialVoices[i];
       this.computeSpatial(v.x, v.y, v.z, v.refDist, v.maxDist);
-      v.gain.gain.setTargetAtTime(this.spatialAtten * v.baseGain, now, 0.015);
+      const targetGain = Number.isFinite(this.spatialAtten * v.baseGain) ? Math.max(0, this.spatialAtten * v.baseGain) : 0;
+      v.gain.gain.setTargetAtTime(targetGain, now, 0.015);
       if (v.panner) {
-        v.panner.pan.setTargetAtTime(this.spatialPan, now, 0.015);
+        const targetPan = Number.isFinite(this.spatialPan) ? Math.max(-1, Math.min(1, this.spatialPan)) : 0;
+        v.panner.pan.setTargetAtTime(targetPan, now, 0.015);
       }
     }
   }
@@ -492,26 +512,36 @@ export class SoundEngine {
   }
 
   private computeSpatial(x: number, y: number, z: number, refDist: number, maxDist: number): void {
+    if (
+      !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z) ||
+      !Number.isFinite(refDist) || !Number.isFinite(maxDist) || maxDist <= 0
+    ) {
+      this.spatialAtten = 0;
+      this.spatialPan = 0;
+      return;
+    }
     const dx = x - this.listenerX;
     const dy = y - this.listenerY;
     const dz = z - this.listenerZ;
     const dist = Math.hypot(dx, dy, dz);
-    if (dist >= maxDist) {
+    if (!Number.isFinite(dist) || dist >= maxDist) {
       this.spatialAtten = 0;
       this.spatialPan = 0;
       return;
     }
 
-    const span = Math.max(0.001, maxDist - refDist);
-    const norm = dist <= refDist ? 1.0 : Math.max(0, 1 - (dist - refDist) / span);
-    this.spatialAtten = norm * norm;
+    const safeRef = Math.max(0, refDist);
+    const span = Math.max(0.001, maxDist - safeRef);
+    const norm = dist <= safeRef ? 1.0 : Math.max(0, 1 - (dist - safeRef) / span);
+    this.spatialAtten = Number.isFinite(norm) ? norm * norm : 0;
 
     const horiz = Math.hypot(dx, dz);
     let pan = 0;
-    if (horiz > 0.5) {
+    if (Number.isFinite(horiz) && horiz > 0.5) {
       const rx = Math.cos(this.listenerYaw);
       const rz = -Math.sin(this.listenerYaw);
-      pan = Math.max(-0.92, Math.min(0.92, (dx * rx + dz * rz) / Math.max(horiz, 6)));
+      const rawPan = (dx * rx + dz * rz) / Math.max(horiz, 6);
+      pan = Number.isFinite(rawPan) ? Math.max(-0.92, Math.min(0.92, rawPan)) : 0;
     }
     this.spatialPan = pan;
   }
@@ -531,24 +561,27 @@ export class SoundEngine {
     baseGain = 1,
     refDist = 12,
   ): AudioNode | null {
+    const safeBaseGain = Number.isFinite(baseGain) ? Math.max(0, baseGain) : 1;
     this.computeSpatial(x, y, z, refDist, maxDist);
-    if (this.spatialAtten <= 0.01) return null;
+    if (!Number.isFinite(this.spatialAtten) || this.spatialAtten <= 0.01) return null;
 
     const spatialGain = ctx.createGain();
-    spatialGain.gain.value = this.spatialAtten * baseGain;
+    const initGain = this.spatialAtten * safeBaseGain;
+    spatialGain.gain.value = Number.isFinite(initGain) ? Math.max(0, initGain) : 0;
 
     let panner: StereoPannerNode | null = null;
     if (typeof ctx.createStereoPanner === 'function') {
       panner = ctx.createStereoPanner();
-      panner.pan.value = this.spatialPan;
+      panner.pan.value = Number.isFinite(this.spatialPan) ? Math.max(-1, Math.min(1, this.spatialPan)) : 0;
       panner.connect(spatialGain);
     }
     spatialGain.connect(dest);
 
-    const entry: SpatialVoice = { panner, gain: spatialGain, x, y, z, refDist, maxDist, baseGain };
+    const entry: SpatialVoice = { panner, gain: spatialGain, x, y, z, refDist, maxDist, baseGain: safeBaseGain };
     this.activeSpatialVoices.push(entry);
 
-    const cleanupMs = Math.max(120, Math.ceil((durationSec + 0.08) * 1000));
+    const safeDur = Number.isFinite(durationSec) ? Math.max(0, durationSec) : 0.5;
+    const cleanupMs = Math.max(120, Math.ceil((safeDur + 0.08) * 1000));
     this.scheduleTimer(() => {
       const idx = this.activeSpatialVoices.indexOf(entry);
       if (idx !== -1) this.activeSpatialVoices.splice(idx, 1);
@@ -571,7 +604,8 @@ export class SoundEngine {
   public playRocketLaunch(x?: number, y?: number, z?: number): void { this.playPreset('rocket', x, y, z, { maxDist: 110 }); }
   public playSlingshot(x?: number, y?: number, z?: number): void { this.playPreset('slingshot', x, y, z, { maxDist: 80 }); }
   public playExplosion(intensity = 1.0, x?: number, y?: number, z?: number): void {
-    this.playPreset('explosion', x, y, z, { maxDist: 165, gain: Math.min(1, intensity), key: 'explosion', cooldownMs: 40 });
+    const safeIntensity = Number.isFinite(intensity) ? Math.max(0, Math.min(1, intensity)) : 1.0;
+    this.playPreset('explosion', x, y, z, { maxDist: 165, gain: safeIntensity, key: 'explosion', cooldownMs: 40 });
   }
   public playBrickClatter(x?: number, y?: number, z?: number): void {
     this.playPreset('clatter', x, y, z, { maxDist: 85, key: 'clatter', cooldownMs: 50 });
@@ -588,12 +622,15 @@ export class SoundEngine {
   public playSplash(x?: number, y?: number, z?: number): void { this.playPreset('splash', x, y, z, { maxDist: 70 }); }
 
   public playFallThud(x?: number, y?: number, z?: number, pitch = 1, gainScale = 1): void {
-    this.playPreset('fallThud', x, y, z, { maxDist: 90, pitchMul: pitch, gain: gainScale });
+    const safePitch = Number.isFinite(pitch) && pitch > 0 ? Math.max(0.25, Math.min(4, pitch)) : 1;
+    const safeGain = Number.isFinite(gainScale) ? Math.max(0, Math.min(2, gainScale)) : 1;
+    this.playPreset('fallThud', x, y, z, { maxDist: 90, pitchMul: safePitch, gain: safeGain });
   }
 
   /** Velocity-proportional physical foley; the floor material picks the toy body. */
   public playImpactFoley(speed: number, mat: number, x?: number, y?: number, z?: number): void {
-    const gain = Math.max(0.08, Math.min(1.0, (speed - 5) / 28));
+    const safeSpeed = Number.isFinite(speed) ? speed : 5;
+    const gain = Math.max(0.08, Math.min(1.0, (safeSpeed - 5) / 28));
     this.playPreset(impactPresetForMaterial(mat), x, y, z, { maxDist: 110, gain, key: 'foley', cooldownMs: 45 });
   }
 
@@ -620,7 +657,8 @@ export class SoundEngine {
           try { old.src.stop(); old.src.disconnect(); old.filter.disconnect(); old.gain.disconnect(); } catch { /* ignore */ }
         } else {
           old.gain.gain.cancelScheduledValues(now);
-          old.gain.gain.setValueAtTime(Math.max(0.0001, old.gain.gain.value), now);
+          const oldGainVal = Number.isFinite(old.gain.gain.value) ? old.gain.gain.value : 0.0001;
+          old.gain.gain.setValueAtTime(Math.max(0.0001, oldGainVal), now);
           old.gain.gain.linearRampToValueAtTime(0.0001, now + fade);
           this.scheduleTimer(() => {
             try { old.src.stop(); old.src.disconnect(); old.filter.disconnect(); old.gain.disconnect(); } catch { /* ignore */ }
@@ -668,7 +706,8 @@ export class SoundEngine {
     if (fade <= 0.001) {
       entry.gain.gain.setValueAtTime(clamped, now);
     } else {
-      entry.gain.gain.setValueAtTime(Math.max(0.0001, entry.gain.gain.value), now);
+      const curAmbientVal = Number.isFinite(entry.gain.gain.value) ? entry.gain.gain.value : 0.0001;
+      entry.gain.gain.setValueAtTime(Math.max(0.0001, curAmbientVal), now);
       entry.gain.gain.linearRampToValueAtTime(clamped, now + fade);
     }
   }

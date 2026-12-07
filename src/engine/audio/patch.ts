@@ -6,6 +6,8 @@ import type { CustomSfxAsset } from '../../../server/types';
 export const WAVE_SAMPLES = 64;
 export const CURVE_POINTS = 32;
 export const MAX_PATCH_LAYERS = 4;
+export const CHORUS_BASE_DELAY = 0.012;
+export const MAX_CHORUS_DEPTH = 0.011;
 
 export type Material = 'plastic' | 'rubber' | 'wood' | 'metal';
 
@@ -175,7 +177,7 @@ export function sanitizePatch(input: unknown): SoundPatch {
     layers,
     fx: {
       saturation: num(fx.saturation, 0, 1, 0),
-      chorus: { mix: num(chorus.mix, 0, 1, 0), rate: num(chorus.rate, 0.1, 10, 1.5), depth: num(chorus.depth, 0, 0.02, 0.004) },
+      chorus: { mix: num(chorus.mix, 0, 1, 0), rate: num(chorus.rate, 0.1, 10, 1.5), depth: num(chorus.depth, 0, MAX_CHORUS_DEPTH, 0.004) },
       reverb: num(fx.reverb, 0, 1, 0),
     },
     variation: {

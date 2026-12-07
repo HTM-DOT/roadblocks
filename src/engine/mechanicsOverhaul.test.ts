@@ -56,6 +56,8 @@ import {
 } from './netcode';
 import { BlockScriptRuntime } from './scriptRuntime';
 import { PlaytestDataStore, PLAYER_MAX_KEYS, GLOBAL_MAX_KEYS } from './playtestDataStore';
+import { BotController } from './bots';
+import { sanitizeGui, type GuiElement } from './gui';
 import { defaultAvatar } from './avatar';
 import { STUDIO_PARTS, buildPrefabBricks } from '../studio/studio';
 import { BLOCK_CATEGORIES, BLOCK_SPECS, makeBlock } from '../studio/blockScript';
@@ -1227,4 +1229,206 @@ test('Studio makeCarDemoTemplate drives forward and turns via revoluteWithAxes &
   w.inMoveX[0] = -1;
   for (let f = 0; f < 60; f++) stepWorld(w, 1 / 60);
   assert.ok(Math.abs(w.bPosX[seatIdx] - preX) > 0.5);
+});
+
+test('Block 2 #16, #21, #24: BotController.reset(), onResetMap customGui sanitization, and zero-alloc equipToolSlot', async () => {
+  // #16a: Direct BotController.reset() clears all internal per-bot state
+  const bots = new BotController();
+  const bState = bots as unknown as {
+    goalX: Float32Array;
+    goalZ: Float32Array;
+    goalBrick: Int32Array;
+    retargetTimer: Float32Array;
+    chatCooldown: Float32Array;
+    lastPosX: Float32Array;
+    lastPosZ: Float32Array;
+    hasLastPos: Uint8Array;
+    stuckTimer: Float32Array;
+    unstuckTimer: Float32Array;
+    unstuckDirX: Float32Array;
+    unstuckDirZ: Float32Array;
+    steerCacheX: Float32Array;
+    steerCacheZ: Float32Array;
+    steerCacheBtns: Uint8Array;
+    steerCacheInX: Float32Array;
+    steerCacheInZ: Float32Array;
+    steerCacheTick: Int32Array;
+  };
+  bState.goalX[1] = 42;
+  bState.goalZ[1] = -18;
+  bState.goalBrick[1] = 77;
+  bState.retargetTimer[1] = 2.5;
+  bState.chatCooldown[1] = 0.1;
+  bState.lastPosX[1] = 9;
+  bState.lastPosZ[1] = 11;
+  bState.hasLastPos[1] = 1;
+  bState.stuckTimer[1] = 3.0;
+  bState.unstuckTimer[1] = 1.2;
+  bState.unstuckDirX[1] = 0.8;
+  bState.unstuckDirZ[1] = -0.6;
+  bState.steerCacheX[1] = 0.5;
+  bState.steerCacheZ[1] = 0.5;
+  bState.steerCacheBtns[1] = 3;
+  bState.steerCacheInX[1] = 1;
+  bState.steerCacheInZ[1] = 1;
+  bState.steerCacheTick[1] = 500;
+
+  bots.reset();
+  assert.equal(bState.goalX[1], 0);
+  assert.equal(bState.goalZ[1], 0);
+  assert.equal(bState.goalBrick[1], -1);
+  assert.equal(bState.retargetTimer[1], 0);
+  assert.equal(bState.chatCooldown[1], 6 + 1 * 3.5);
+  assert.equal(bState.lastPosX[1], 0);
+  assert.equal(bState.lastPosZ[1], 0);
+  assert.equal(bState.hasLastPos[1], 0);
+  assert.equal(bState.stuckTimer[1], 0);
+  assert.equal(bState.unstuckTimer[1], 0);
+  assert.equal(bState.unstuckDirX[1], 0);
+  assert.equal(bState.unstuckDirZ[1], 0);
+  assert.equal(bState.steerCacheX[1], 0);
+  assert.equal(bState.steerCacheZ[1], 0);
+  assert.equal(bState.steerCacheBtns[1], 0);
+  assert.equal(bState.steerCacheInX[1], 0);
+  assert.equal(bState.steerCacheInZ[1], 0);
+  assert.equal(bState.steerCacheTick[1], -100);
+
+  // #16b, #21, #24 via BloxGameEngine
+  const { BloxGameEngine } = await import('./game');
+  const listeners = new Map<string, Set<(...a: unknown[]) => void>>();
+  const addL = (t: string, fn: (...a: unknown[]) => void) => {
+    if (!listeners.has(t)) listeners.set(t, new Set());
+    listeners.get(t)!.add(fn);
+  };
+  const remL = (t: string, fn: (...a: unknown[]) => void) => { listeners.get(t)?.delete(fn); };
+
+  const origWin = (globalThis as unknown as { window?: unknown }).window;
+  const origDoc = (globalThis as unknown as { document?: unknown }).document;
+  const origRaf = (globalThis as unknown as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+  const origCancelRaf = (globalThis as unknown as { cancelAnimationFrame?: unknown }).cancelAnimationFrame;
+
+  (globalThis as unknown as { window: unknown }).window = {
+    location: { search: '' },
+    innerWidth: 1280,
+    innerHeight: 720,
+    devicePixelRatio: 1,
+    addEventListener: addL,
+    removeEventListener: remL,
+  };
+  (globalThis as unknown as { document: unknown }).document = {
+    body: { dataset: {} },
+    hidden: false,
+    pointerLockElement: null,
+    activeElement: null,
+    addEventListener: addL,
+    removeEventListener: remL,
+    exitPointerLock: () => {},
+  };
+  (globalThis as unknown as { requestAnimationFrame: unknown }).requestAnimationFrame = () => 1;
+  (globalThis as unknown as { cancelAnimationFrame: unknown }).cancelAnimationFrame = () => {};
+
+  const fakeCanvas = {
+    width: 1280,
+    height: 720,
+    style: { cursor: '' },
+    parentElement: null,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    focus: () => {},
+  } as unknown as HTMLCanvasElement;
+
+  const dirtyGui = [
+    { id: '', name: 'DropMeEmptyId', kind: 'text' },
+    { id: 'bad-kind', name: 'DropMeKind', kind: 'not_a_kind' },
+    { id: 'ok1', name: 'ScoreLbl', kind: 'text', x: 999, y: -50, bg: 'not-hex', text: 'Hi' },
+  ] as unknown as GuiElement[];
+
+  const engine = new BloxGameEngine(fakeCanvas, {
+    onPhaseChange: () => {},
+    onChat: () => {},
+    onAnnouncement: () => {},
+    onSyncHud: () => {},
+    onProjectLabels: () => {},
+  }, {
+    customPlace: {
+      title: 'Block 2 Reset Test',
+      bricks: [{ x: 0, y: 0, z: 0, sx: 20, sy: 2, sz: 20, colorIdx: 1, mat: MAT_STUDDED, flags: BF_SOLID }],
+      tools: [TOOL_ROCKET, TOOL_SLINGSHOT],
+      customGui: dirtyGui,
+      scripts: [{
+        id: 's-reset',
+        name: 'Resetter',
+        enabled: true,
+        runContext: 'server',
+        stacks: [[
+          makeBlock('ev_player_chat', { text: 'do_reset' }),
+          makeBlock('w_reset_map'),
+        ]],
+      }],
+    },
+  });
+
+  try {
+    const internal = engine as unknown as {
+      bots: BotController;
+      gui: { byName: Map<string, GuiElement>; snapshot: (slot: number) => Record<string, { visible: boolean; text?: string }> };
+      world: WorldState;
+      scriptRuntime: BlockScriptRuntime;
+    };
+
+    let botResetCalls = 0;
+    const origReset = internal.bots.reset.bind(internal.bots);
+    internal.bots.reset = () => {
+      botResetCalls++;
+      origReset();
+    };
+
+    // #16 + #21: Trigger onResetMap via w_reset_map
+    internal.scriptRuntime.triggerChat(0, 'do_reset');
+    internal.scriptRuntime.tick(internal.world, 1 / 30);
+    assert.equal(botResetCalls, 1, 'onResetMap must invoke bots.reset()');
+
+    const expectedGui = sanitizeGui(dirtyGui);
+    const byName = internal.gui.byName;
+    assert.equal(byName.size, expectedGui.length, 'onResetMap must drop invalid customGui elements via sanitizeGui');
+    const cleanElem = byName.get('ScoreLbl');
+    assert.ok(cleanElem, 'valid customGui element must survive sanitizeGui');
+    assert.equal(cleanElem.id, 'ok1');
+    assert.equal(cleanElem.x, 100, 'onResetMap must clamp customGui coordinates via sanitizeGui');
+    assert.equal(cleanElem.y, 0);
+    assert.equal(cleanElem.bg, undefined, 'onResetMap must strip invalid bg hex via sanitizeGui');
+
+    // #16: selectMinigame must also invoke bots.reset()
+    engine.selectMinigame(1);
+    assert.equal(botResetCalls, 2, 'selectMinigame must invoke bots.reset()');
+
+    // #24: equipToolSlot must use world.customTools.length without calling .map(...)
+    const guardedTools = [TOOL_ROCKET, TOOL_SLINGSHOT];
+    let mapCalled = false;
+    Object.defineProperty(guardedTools, 'map', {
+      value: () => {
+        mapCalled = true;
+        throw new Error('equipToolSlot must not call customTools.map');
+      },
+    });
+    internal.world.customTools = guardedTools;
+    internal.world.pToolSlot[0] = 0;
+
+    engine.equipToolSlot(1);
+    assert.equal(mapCalled, false, 'equipToolSlot must not allocate via customTools.map');
+    assert.equal(internal.world.pToolSlot[0], 1);
+    engine.equipToolSlot(2);
+    assert.equal(internal.world.pToolSlot[0], 2);
+    engine.equipToolSlot(2); // toggle off
+    assert.equal(internal.world.pToolSlot[0], 0);
+    engine.equipToolSlot(5); // out of range
+    assert.equal(internal.world.pToolSlot[0], 0);
+  } finally {
+    engine.dispose();
+    (globalThis as unknown as { window?: unknown }).window = origWin;
+    (globalThis as unknown as { document?: unknown }).document = origDoc;
+    (globalThis as unknown as { requestAnimationFrame?: unknown }).requestAnimationFrame = origRaf;
+    (globalThis as unknown as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = origCancelRaf;
+  }
 });

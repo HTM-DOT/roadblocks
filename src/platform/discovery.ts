@@ -4,7 +4,7 @@
 //  2. Optional LAN Directory (lan-signal.mjs HTTP + SSE) for local Wi-Fi/LAN discovery
 // Completely functional offline without lan-signal.mjs!
 
-import type { AvatarConfig } from '../engine/avatar';
+import { defaultAvatar, type AvatarConfig } from '../engine/avatar';
 
 export interface ServerPlayerInfo {
   name: string;
@@ -29,6 +29,49 @@ export interface DiscoveredServer {
 
 export type LanStatusKind = 'offline' | 'local-tabs' | 'lan-connected';
 
+function sanitizeAvatarConfig(raw: unknown): AvatarConfig {
+  const base = defaultAvatar();
+  if (!raw || typeof raw !== 'object') return base;
+  const src = raw as Record<string, unknown>;
+  const clampInt = (v: unknown, min: number, max: number, fallback: number): number => {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.trunc(n))) : fallback;
+  };
+  return {
+    head: clampInt(src.head, 0, 23, base.head),
+    torso: clampInt(src.torso, 0, 23, base.torso),
+    leftArm: clampInt(src.leftArm, 0, 23, base.leftArm),
+    rightArm: clampInt(src.rightArm, 0, 23, base.rightArm),
+    leftLeg: clampInt(src.leftLeg, 0, 23, base.leftLeg),
+    rightLeg: clampInt(src.rightLeg, 0, 23, base.rightLeg),
+    face: clampInt(src.face, 0, 255, base.face),
+    hat: clampInt(src.hat, 0, 255, base.hat),
+    tshirt: clampInt(src.tshirt, 0, 255, base.tshirt),
+  };
+}
+
+export function normalizeServerPlayers(raw: unknown): ServerPlayerInfo[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ServerPlayerInfo[] = [];
+  for (const item of raw.slice(0, 8)) {
+    if (typeof item === 'string') {
+      const name = item.trim().slice(0, 24);
+      if (name) out.push({ name, avatar: defaultAvatar() });
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const name = (typeof rec.name === 'string' ? rec.name.trim() : '').slice(0, 24) || 'Player';
+    const info: ServerPlayerInfo = {
+      name,
+      avatar: sanitizeAvatarConfig(rec.avatar),
+    };
+    if (rec.isBot === true) info.isBot = true;
+    out.push(info);
+  }
+  return out;
+}
+
 interface DirectoryBeacon {
   kind: 'BEACON' | 'CLOSED' | 'QUERY';
   server?: Omit<DiscoveredServer, 'transport' | 'pingMs' | 'lastSeenMs'>;
@@ -48,6 +91,7 @@ export class ServerDiscovery {
   private sse: EventSource | null = null;
   private sweepTimer = 0;
   private lanPollTimer = 0;
+  private lanPollTimeoutMs = 2500;
   private listeners = new Set<ChangeListener>();
 
   // Currently hosted server by THIS tab (if any)
@@ -79,6 +123,7 @@ export class ServerDiscovery {
           if (!msg.server.isPrivate) {
             this.localServers.set(msg.server.serverId, {
               ...msg.server,
+              players: normalizeServerPlayers(msg.server.players),
               transport: 'local-tab',
               pingMs: 1,
               lastSeenMs: Date.now(),
@@ -156,20 +201,27 @@ export class ServerDiscovery {
   }
 
   private async pollLanOnce(): Promise<void> {
-    if (!this.lanUrl) return;
+    const targetUrl = this.lanUrl;
+    if (!targetUrl) return;
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), this.lanPollTimeoutMs);
     try {
-      const res = await fetch(`${this.lanUrl}/servers`);
+      const res = await fetch(`${targetUrl}/servers`, { signal: ctrl.signal });
       if (!res.ok) throw new Error('poll fail');
       const data = (await res.json()) as { servers?: Array<Omit<DiscoveredServer, 'transport' | 'pingMs' | 'lastSeenMs'>> };
+      if (this.lanUrl !== targetUrl) return;
       this.lanConnected = true;
       this.applyLanList(data.servers || []);
       this.emit();
     } catch {
+      if (this.lanUrl !== targetUrl) return;
       if (this.lanConnected) {
         this.lanConnected = false;
         this.lanServers.clear();
         this.emit();
       }
+    } finally {
+      window.clearTimeout(timer);
     }
   }
 
@@ -180,6 +232,7 @@ export class ServerDiscovery {
       if (this.hostedServer && s.serverId === this.hostedServer.serverId) continue;
       this.lanServers.set(s.serverId, {
         ...s,
+        players: normalizeServerPlayers(s.players),
         transport: 'lan',
         pingMs: 8,
         lastSeenMs: now,
@@ -311,7 +364,7 @@ export class ServerDiscovery {
       if (!res.ok) return null;
       const data = (await res.json()) as { server?: Omit<DiscoveredServer, 'transport' | 'pingMs' | 'lastSeenMs'> };
       if (!data.server) return null;
-      return { ...data.server, transport: 'lan', pingMs: 8, lastSeenMs: Date.now() };
+      return { ...data.server, players: normalizeServerPlayers(data.server.players), transport: 'lan', pingMs: 8, lastSeenMs: Date.now() };
     } catch {
       return null;
     }

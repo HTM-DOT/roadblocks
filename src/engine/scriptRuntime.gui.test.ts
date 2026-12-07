@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BlockScriptRuntime } from './scriptRuntime';
 import { BLOCK_SPECS, makeBlock } from '../studio/blockScript';
-import { BF_SOLID, BF_TEAM_SPAWN, MAT_STUDDED, WorldState } from './physics';
+import { BF_DYNAMIC, BF_INTERACT, BF_SOLID, BF_TEAM_SPAWN, MAT_STUDDED, WorldState } from './physics';
 import { GUI_ALL, type GuiOp } from './gui';
 
 function makeRuntime() {
@@ -760,4 +760,209 @@ test('Track A #1 & #2: op_join/var_set/pvar_set cap string length and key counts
   rt.clearPlayerVars(0);
   assert.equal(pvars[0].size, 0, 'clearPlayerVars(0) must clear slot 0 vars');
   assert.ok(pvars[1].size > 0, 'clearPlayerVars(0) must not touch slot 1 vars');
+});
+
+test('Block 2 #5: w_reset_map during tick() aborts old thread immediately and runs new threads[0] without skipping', () => {
+  const world = new WorldState();
+  const events: string[] = [];
+  let resetCount = 0;
+
+  const scripts = [{
+    id: 'reset-flow',
+    name: 'ResetFlow',
+    enabled: true,
+    runContext: 'server' as const,
+    stacks: [
+      [
+        makeBlock('ev_game_start'),
+        makeBlock('var_set', { name: 'started', val: 1 }),
+        makeBlock('ui_banner', { text: 'NEW_GAME_START' }),
+      ],
+      [
+        makeBlock('ev_round_start'),
+        makeBlock('var_set', { name: 'roundStarted', val: 1 }),
+        makeBlock('ui_banner', { text: 'NEW_ROUND_START' }),
+      ],
+      [
+        makeBlock('ev_player_chat', { text: 'reset' }),
+        makeBlock('ui_banner', { text: 'BEFORE_RESET' }),
+        makeBlock('w_reset_map'),
+        makeBlock('ui_banner', { text: 'AFTER_RESET_MUST_NOT_RUN' }),
+        makeBlock('var_set', { name: 'leakedAfterReset', val: 1 }),
+      ],
+    ],
+  }];
+
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: (t) => { events.push(t); },
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: () => {},
+    onResetMap: () => {
+      resetCount++;
+      // Mirrors BloxGameEngine.onResetMap: reload scripts and fire game/round start synchronously during tick()
+      rt.loadScripts(scripts, 'server');
+      rt.triggerGameStart();
+      rt.triggerRoundStart();
+    },
+  });
+
+  rt.loadScripts(scripts, 'server');
+  rt.triggerChat(0, 'reset');
+  rt.tick(world, 1 / 30);
+
+  assert.equal(resetCount, 1);
+  assert.deepEqual(events, ['BEFORE_RESET', 'NEW_GAME_START', 'NEW_ROUND_START']);
+  assert.equal(rt.getGlobalVar('started'), 1, 'new threads[0] (ev_game_start) must execute without being skipped');
+  assert.equal(rt.getGlobalVar('roundStarted'), 1, 'new threads[1] (ev_round_start) must execute in FIFO order');
+  assert.equal(rt.getGlobalVar('leakedAfterReset'), undefined, 'old thread must stop immediately after w_reset_map');
+
+  // Also verify direct rt.reset() + triggerGameStart() called from a hook during tick()
+  events.length = 0;
+  let directResetDone = false;
+  const rtDirect = new BlockScriptRuntime({
+    onAnnouncement: (t) => {
+      events.push(t);
+      if (t === 'TRIGGER_DIRECT_RESET' && !directResetDone) {
+        directResetDone = true;
+        rtDirect.reset();
+        rtDirect.triggerGameStart();
+      }
+    },
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: () => {},
+  });
+  rtDirect.loadScripts([{
+    id: 'direct-reset',
+    name: 'DirectReset',
+    enabled: true,
+    runContext: 'server',
+    stacks: [
+      [
+        makeBlock('ev_game_start'),
+        makeBlock('ui_banner', { text: 'DIRECT_NEW_THREAD_0' }),
+        makeBlock('var_set', { name: 'directNewRan', val: 1 }),
+      ],
+      [
+        makeBlock('ev_player_chat', { text: 'go' }),
+        makeBlock('ui_banner', { text: 'TRIGGER_DIRECT_RESET' }),
+        makeBlock('ui_banner', { text: 'OLD_THREAD_CONTINUATION' }),
+        makeBlock('var_set', { name: 'oldContinued', val: 1 }),
+      ],
+    ],
+  }], 'server');
+  rtDirect.triggerChat(0, 'go');
+  rtDirect.tick(world, 1 / 30);
+
+  assert.deepEqual(events, ['TRIGGER_DIRECT_RESET', 'DIRECT_NEW_THREAD_0']);
+  assert.equal(rtDirect.getGlobalVar('directNewRan'), 1, 'direct reset() during tick() must run new threads[0]');
+  assert.equal(rtDirect.getGlobalVar('oldContinued'), undefined, 'direct reset() during tick() must abort old thread');
+});
+
+test('Block 2 #13: w_spawn_brick recycling a slot restores anchored state and clears tag and prompt', () => {
+  const { rt } = makeRuntime();
+  const world = new WorldState();
+  const anchoredCalls: Array<{ idx: number; anchored: boolean }> = [];
+  world.physicsBackend = {
+    isReady: () => true,
+    setBrickAnchored: (_w: WorldState, idx: number, anchored: boolean) => { anchoredCalls.push({ idx, anchored }); },
+    updateBrickTransform: () => {},
+    updateBrickSize: () => {},
+  } as unknown as WorldState['physicsBackend'];
+
+  rt.loadScripts([{
+    id: 'recycle-brick',
+    name: 'RecycleBrick',
+    enabled: true,
+    runContext: 'server',
+    stacks: [[
+      makeBlock('ev_player_chat', { text: 'spawn' }),
+      makeBlock('w_spawn_brick', { x: 2, y: 6, z: 2, colorIdx: 1, life: 0.5 }),
+    ]],
+  }], 'server');
+
+  // Spawn first temp brick
+  rt.triggerChat(0, 'spawn');
+  rt.tick(world, 1 / 30);
+  const idx = world.brickCount - 1;
+  assert.ok(idx >= 0);
+
+  // Mutate the temp brick: unanchor it, add a tag, and add an interaction prompt
+  world.setBrickAnchored(idx, false);
+  world.setBrickTag(idx, 'stale_tag');
+  world.setBrickPrompt(idx, 'Press E to Hack');
+  assert.ok((world.bFlags[idx] & BF_DYNAMIC) !== 0);
+  assert.equal(world.getBrickTag(idx), 'stale_tag');
+  assert.equal(world.getBrickPrompt(idx), 'Press E to Hack');
+  assert.ok((world.bFlags[idx] & BF_INTERACT) !== 0);
+
+  // Expire the temp brick so its slot enters freeTempBrickSlots
+  rt.tick(world, 1.0);
+  assert.equal(world.bActive[idx], 0);
+
+  // Spawn again: must recycle the same slot, restore anchored=true, and clear tag & prompt
+  anchoredCalls.length = 0;
+  const countBeforeRecycle = world.brickCount;
+  rt.triggerChat(0, 'spawn');
+  rt.tick(world, 1 / 30);
+
+  assert.equal(world.brickCount, countBeforeRecycle, 'must recycle existing slot without growing brickCount');
+  assert.equal(world.bActive[idx], 1);
+  assert.equal(world.bFlags[idx] & BF_DYNAMIC, 0, 'recycled brick must be anchored (BF_DYNAMIC cleared)');
+  assert.equal(world.bFlags[idx] & BF_INTERACT, 0, 'recycled brick must clear BF_INTERACT');
+  assert.equal(world.getBrickTag(idx), '', 'recycled brick must clear tag');
+  assert.equal(world.getBricksByTag('stale_tag').length, 0, 'stale tag index must not contain recycled brick');
+  assert.equal(world.getBrickPrompt(idx), '', 'recycled brick must clear prompt');
+  assert.ok(
+    anchoredCalls.some((c) => c.idx === idx && c.anchored === true),
+    'recycled brick must call world.setBrickAnchored(idx, true)'
+  );
+});
+
+test('Block 2 #22: BlockScriptRuntime.reset() zeroes everyHats[i].acc and charDirty', () => {
+  const world = new WorldState();
+  world.pConnected[0] = 1;
+  world.pAlive[0] = 1;
+  const charLooks: number[] = [];
+  let everyRuns = 0;
+
+  const rt = new BlockScriptRuntime({
+    onAnnouncement: (t) => { if (t === 'EVERY_TICK') everyRuns++; },
+    onSystemChat: () => {},
+    onHudStat: () => {},
+    onAwardTix: () => {},
+    onCharLook: (slot) => { charLooks.push(slot); },
+  });
+
+  rt.loadScripts([{
+    id: 'reset-state',
+    name: 'ResetState',
+    enabled: true,
+    runContext: 'server',
+    stacks: [
+      [
+        makeBlock('ev_every_sec', { sec: 1.0 }),
+        makeBlock('ui_banner', { text: 'EVERY_TICK' }),
+      ],
+    ],
+  }], 'server');
+
+  // Accumulate 0.8s toward the 1.0s periodic hat without firing yet
+  rt.tick(world, 0.8);
+  assert.equal(everyRuns, 0);
+  const internals = rt as unknown as { everyHats: Array<{ acc: number }>; charDirty: number };
+  assert.ok(internals.everyHats[0].acc > 0.7);
+  internals.charDirty = 1 << 0;
+
+  // Reset must zero both everyHats[i].acc and charDirty
+  rt.reset();
+  assert.equal(internals.everyHats[0].acc, 0, 'reset() must zero everyHats[i].acc');
+  assert.equal(internals.charDirty, 0, 'reset() must zero charDirty');
+
+  // Ticking 0.3s after reset must NOT fire the 1.0s hat (would have fired at 0.8+0.3=1.1s if acc wasn't zeroed)
+  // and must NOT emit stale onCharLook
+  rt.tick(world, 0.3);
+  assert.equal(everyRuns, 0, 'every hat must require a full period after reset()');
+  assert.deepEqual(charLooks, [], 'stale charDirty must not flush onCharLook after reset()');
 });

@@ -9,6 +9,7 @@ import { ServerGameRoom } from './gameRoom';
 import { InMemoryDataStore } from './datastore';
 import { BF_SOLID } from '../src/engine/physics';
 import { defaultAvatar } from '../src/engine/avatar';
+import { PKT_WELCOME } from '../src/engine/netcode';
 import { PKT_SCRIPT_HUD } from '../src/engine/netcode';
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -327,5 +328,79 @@ test('DataStore leaderboard writes: 10 rapid sets reach the backend at most twic
     assert.ok(written.length <= 2, `expected at most 2 backend writes, got ${written.length}`);
     assert.equal(written[written.length - 1], 10);
     room.dispose();
+  });
+});
+
+test('Block 1 #8: addPlayerAsync awaits initPersistence before welcome and replayPersistedTagState enqueues pendingTagOps', async () => {
+  await withRepo(async (repo) => {
+    const store = new InMemoryDataStore();
+    await store.mergeWorldDelta('ds-p8', {
+      version: 1,
+      tagState: { gate: { active: 0 } },
+    });
+    const origLoadWorld = store.loadWorldState.bind(store);
+    let releaseWorldLoad!: () => void;
+    const worldLoadStarted = new Promise<void>((r) => {
+      store.loadWorldState = async (pid) => {
+        r();
+        await new Promise<void>((res) => { releaseWorldLoad = res; });
+        return origLoadWorld(pid);
+      };
+    });
+
+    const user = repo.createUser('PersistJoiner', 'secret123');
+    repo.upsertPlace({
+      id: 'ds-p8',
+      creatorId: user.id,
+      creatorName: user.username,
+      title: 'Persistent Wait Place',
+      description: '',
+      genre: 'Social',
+      maxPlayers: 8,
+      tools: [1],
+      brickCount: 1,
+      packedBricks: packBricks([
+        { x: 0, y: 1, z: 0, sx: 4, sy: 1, sz: 4, colorIdx: 1, mat: 0, flags: 1, tag: 'gate' },
+      ]),
+      scripts: [],
+      persistentWorld: true,
+      thumbCamera: { eye: [28, 18, 28], target: [0, 4, 0] },
+      thumbDataUrl: '',
+      visits: 0,
+      likes: 0,
+      dislikes: 0,
+      favorites: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    let welcomeSent = false;
+    const room = new ServerGameRoom(
+      'srv-p8',
+      'ds-p8',
+      repo,
+      {
+        sendBinaryToClient: (_cid, data) => {
+          if (data[0] === PKT_WELCOME) welcomeSent = true;
+        },
+        broadcastBinaryToRoom: () => {},
+      },
+      false,
+      { datastore: store }
+    );
+
+    const initP = room.initPersistence();
+    const joinP = room.addPlayerAsync('c1', 0, user.id, user.username, defaultAvatar());
+    await worldLoadStarted;
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(welcomeSent, false, 'PKT_WELCOME must not be sent before initPersistence completes');
+
+    releaseWorldLoad();
+    await Promise.all([initP, joinP]);
+    assert.equal(welcomeSent, true, 'PKT_WELCOME must be sent after initPersistence resolves');
+    assert.equal(room.world.bActive[0], 0, 'persisted tagState must be applied before welcome');
+    const pendingTagOps = (room as unknown as { pendingTagOps: unknown[] }).pendingTagOps;
+    assert.ok(pendingTagOps.length > 0, 'replayPersistedTagState ops must be enqueued in pendingTagOps');
+    await room.dispose();
   });
 });

@@ -892,14 +892,18 @@ export class CustomSfxEditor {
         const target = this.assets.find((a) => a.id === delId);
         if (!target) return;
         const ok = await rbConfirm('Delete Custom SFX', `Delete audio asset "${target.name}"?`, 'Delete', true);
-        if (!ok) return;
+        if (!ok || this.disposed || !this.host.isConnected || this.assets.length <= 1) return;
+        const liveTarget = this.assets.find((a) => a.id === delId);
+        if (!liveTarget) return;
         this.clearPlay5Timers();
         this.pushUndo();
         this.assets = this.assets.filter((a) => a.id !== delId);
-        if (!this.assets.some((a) => a.id === this.selectedId)) this.selectedId = this.assets[0].id;
+        if (this.assets.length > 0 && !this.assets.some((a) => a.id === this.selectedId)) {
+          this.selectedId = this.assets[0]?.id ?? this.selectedId;
+        }
         this.emitChange();
         this.render();
-        this.onToast(`Deleted SFX "${target.name}".`);
+        this.onToast(`Deleted SFX "${liveTarget.name}".`);
       });
     });
 

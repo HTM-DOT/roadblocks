@@ -239,7 +239,10 @@ export async function renderPeopleDirectoryView(
     container.querySelectorAll<HTMLButtonElement>('[data-add-friend]').forEach((b) => {
       b.addEventListener('click', async (e) => {
         e.stopPropagation();
+        if (b.disabled) return;
         if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
+        b.disabled = true;
+        b.setAttribute('aria-busy', 'true');
         try {
           await platformApi.sendFriendRequest(b.dataset.addFriend!);
           if (isStale?.() || mySeq !== innerSeq) return;
@@ -247,6 +250,11 @@ export async function renderPeopleDirectoryView(
           load();
         } catch (err) {
           cb.onToast((err as Error).message);
+        } finally {
+          if (b.isConnected) {
+            b.disabled = false;
+            b.removeAttribute('aria-busy');
+          }
         }
       });
     });
@@ -258,6 +266,9 @@ export async function renderPeopleDirectoryView(
     });
     container.querySelectorAll<HTMLButtonElement>('[data-fr-acc]').forEach((b) => {
       b.addEventListener('click', async () => {
+        if (b.disabled) return;
+        b.disabled = true;
+        b.setAttribute('aria-busy', 'true');
         try {
           await platformApi.respondFriendRequest(b.dataset.frAcc!, 'accept');
           if (isStale?.() || mySeq !== innerSeq) return;
@@ -265,25 +276,43 @@ export async function renderPeopleDirectoryView(
           load();
         } catch (err) {
           cb.onToast((err as Error).message);
+        } finally {
+          if (b.isConnected) {
+            b.disabled = false;
+            b.removeAttribute('aria-busy');
+          }
         }
       });
     });
     container.querySelectorAll<HTMLButtonElement>('[data-fr-dec]').forEach((b) => {
       b.addEventListener('click', async () => {
+        if (b.disabled) return;
+        b.disabled = true;
+        b.setAttribute('aria-busy', 'true');
         try {
           await platformApi.respondFriendRequest(b.dataset.frDec!, 'decline');
           if (isStale?.() || mySeq !== innerSeq) return;
           load();
         } catch (err) {
           cb.onToast((err as Error).message);
+        } finally {
+          if (b.isConnected) {
+            b.disabled = false;
+            b.removeAttribute('aria-busy');
+          }
         }
       });
     });
     container.querySelectorAll<HTMLButtonElement>('[data-fr-cancel]').forEach((b) => {
       b.addEventListener('click', async () => {
+        if (b.disabled) return;
         const reqId = b.dataset.frCancel!;
         const uname = b.dataset.frUser || 'this player';
         if (!(await rbConfirm('Cancel Friend Request', `Cancel your pending friend request to ${uname}?`, 'Cancel Request', true))) return;
+        if (isStale?.() || mySeq !== innerSeq || !b.isConnected) return;
+        if (b.disabled) return;
+        b.disabled = true;
+        b.setAttribute('aria-busy', 'true');
         const apiExt = platformApi as unknown as { cancelFriendRequest?: (id: string) => Promise<void> };
         try {
           if (typeof apiExt.cancelFriendRequest === 'function') {
@@ -296,6 +325,11 @@ export async function renderPeopleDirectoryView(
           load();
         } catch (err) {
           cb.onToast((err as Error).message || 'Failed to cancel friend request.');
+        } finally {
+          if (b.isConnected) {
+            b.disabled = false;
+            b.removeAttribute('aria-busy');
+          }
         }
       });
     });

@@ -204,6 +204,9 @@ export class PlaytestDataStore {
     if (!key) return;
     try {
       if (typeof localStorage === 'undefined') return;
+      this.players.clear();
+      this.globals.clear();
+      this.boards.clear();
       const raw = localStorage.getItem(key);
       if (!raw) return;
       const parsed = JSON.parse(raw) as {
@@ -212,9 +215,6 @@ export class PlaytestDataStore {
         boards?: Record<string, unknown>;
       };
       if (!parsed || typeof parsed !== 'object') return;
-      this.players.clear();
-      this.globals.clear();
-      this.boards.clear();
 
       if (parsed.players && typeof parsed.players === 'object') {
         for (const [slotStr, rec] of Object.entries(parsed.players)) {

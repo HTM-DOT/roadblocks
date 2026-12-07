@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { InMemoryDataStore, PostgresDataStore, sanitizeDataStoreValue } from './datastore';
+import { DataStoreLimitError, InMemoryDataStore, PostgresDataStore, sanitizeDataStoreValue } from './datastore';
 
 test('sanitizes strings to 256 chars and rejects NaN/Infinity/objects', () => {
   assert.equal((sanitizeDataStoreValue('a'.repeat(400)) as string).length, 256);
@@ -107,4 +107,47 @@ test('file-backed InMemoryDataStore survives a restart: player data, leaderboard
       try { fs.unlinkSync(f); } catch { /* not written */ }
     }
   }
+});
+
+test('Block 1 #15: leaderboard rejects reserved/oversized board keys and non-finite scores', async () => {
+  const ds = new InMemoryDataStore();
+  await ds.setLeaderboardScore('p1', '__proto__', 'u1', 'Alice', 100);
+  await ds.setLeaderboardScore('p1', 'constructor', 'u1', 'Alice', 100);
+  await ds.setLeaderboardScore('p1', 'prototype', 'u1', 'Alice', 100);
+  await ds.setLeaderboardScore('p1', 'x'.repeat(80), 'u1', 'Alice', 100);
+  await ds.setLeaderboardScore('p1', 'validBoard', 'u1', 'Alice', Number.NaN);
+  await ds.setLeaderboardScore('p1', 'validBoard', 'u1', 'Alice', Number.POSITIVE_INFINITY);
+  await ds.setLeaderboardScore('p1', 'validBoard', 'u2', 'Bob', 42);
+  const boards = await ds.listPlaceLeaderboards('p1', 10);
+  assert.deepEqual(Object.keys(boards), ['validBoard']);
+  assert.equal(boards.validBoard.length, 1);
+  assert.equal(boards.validBoard[0].username, 'Bob');
+  assert.equal(boards.validBoard[0].score, 42);
+});
+
+test('Block 1 #16: saveGlobalKey throws DataStoreLimitError (413) when GLOBAL_MAX_KEYS or GLOBAL_MAX_BYTES is exceeded', async () => {
+  const ds = new InMemoryDataStore();
+  for (let i = 0; i < 128; i++) {
+    await ds.saveGlobalKey('p-cap', `k${i}`, i);
+  }
+  await assert.rejects(
+    () => ds.saveGlobalKey('p-cap', 'k128', 128),
+    (err: unknown) => err instanceof DataStoreLimitError && err.status === 413
+  );
+  const globals = await ds.loadGlobalData('p-cap');
+  assert.equal(Object.keys(globals).length, 128);
+  assert.equal(globals.k128, undefined);
+
+  // PostgresDataStore throws DataStoreLimitError when UPDATE returns 0 rows
+  const fakePool = {
+    async query(sql: string) {
+      if (sql.includes('UPDATE roadblocks_world_state')) return { rows: [] };
+      return { rows: [] };
+    },
+  };
+  const pgDs = new PostgresDataStore(fakePool);
+  await assert.rejects(
+    () => pgDs.saveGlobalKey('p-pg', 'overflowKey', 'val'),
+    (err: unknown) => err instanceof DataStoreLimitError && err.status === 413
+  );
 });

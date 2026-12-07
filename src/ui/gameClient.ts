@@ -725,7 +725,7 @@ export class InPageGameClient implements HudBridge {
         </div>
 
         <!-- Bottom-Center 1-3 Tool Hotbar -->
-        <div id="gc-hotbar" data-no-click-sound role="toolbar" aria-label="Tool hotbar" class="fixed bottom-4 left-1/2 -translate-x-1/2 max-w-[calc(100vw-16px)] overflow-x-auto flex items-end gap-2 px-1 z-20"></div>
+        <div id="gc-hotbar" data-no-click-sound role="toolbar" aria-label="Tool hotbar" class="fixed bottom-4 left-1/2 -translate-x-1/2 max-w-[calc(100vw-16px)] overflow-x-auto flex items-end gap-2 px-1 z-[26] touch-manipulation select-none"></div>
 
         <!-- ESC / CLASSIC PLATFORM MENU OVERLAY -->
         <div id="gc-menu-overlay" role="dialog" aria-modal="true" aria-label="Game menu" class="fixed inset-0 z-40 bg-black/60 flex items-center justify-center p-4 hidden">
@@ -1498,6 +1498,7 @@ export class InPageGameClient implements HudBridge {
           const slot = Number(btn.dataset.plKick);
           const uname = btn.dataset.plName || 'Player';
           if (!(await rbConfirm('Kick Player', `Remove ${uname} from this server?`, 'Kick', true))) return;
+          if (this.disposed) return;
           const engHooks = this.engine as unknown as Bloco1EngineHooks;
           const netHooks = this.engine.net as unknown as { kickPlayer?: (slot: number, name: string) => void };
           if (typeof engHooks.kickPlayer === 'function') {
@@ -2097,7 +2098,7 @@ export class InPageGameClient implements HudBridge {
           }
           return `
             <button data-slot="${t.key}" type="button" tabindex="-1"
-              class="${active ? 'classic-slot-active' : 'classic-slot'} w-12 h-12 sm:w-16 sm:h-16 rounded flex flex-col items-center justify-center relative overflow-hidden cursor-pointer">
+              class="${active ? 'classic-slot-active' : 'classic-slot'} w-12 h-12 sm:w-16 sm:h-16 rounded flex flex-col items-center justify-center relative overflow-hidden cursor-pointer touch-manipulation select-none">
               <span class="hud-slot-key absolute top-0.5 left-1.5 text-rb-sm font-mono font-bold text-white/80 z-[2]">${t.key}</span>
               ${iconHtml}
               <span class="hud-slot-label text-rb-sm font-bold text-white hud-text-shadow truncate max-w-[44px] sm:max-w-[58px] mt-0.5 z-[2]">${escapeHtml(t.name.split(' ')[0])}</span>
@@ -2107,7 +2108,19 @@ export class InPageGameClient implements HudBridge {
         })
         .join('');
       this.hotbarEl.querySelectorAll<HTMLButtonElement>('button[data-slot]').forEach((b) => {
-        b.addEventListener('click', () => this.engine.equipToolSlot(Number(b.dataset.slot)));
+        let lastPointerEquipMs = 0;
+        const slotNum = Number(b.dataset.slot);
+        b.addEventListener('pointerdown', (e) => {
+          if (e.pointerType !== 'touch' && (!e.isPrimary || e.button !== 0)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          lastPointerEquipMs = performance.now();
+          this.engine.equipToolSlot(slotNum);
+        });
+        b.addEventListener('click', () => {
+          if (performance.now() - lastPointerEquipMs < 400) return;
+          this.engine.equipToolSlot(slotNum);
+        });
       });
     }
 

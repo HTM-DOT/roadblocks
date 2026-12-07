@@ -43,12 +43,20 @@ interface ConnectedTestClient {
   ws: WebSocket;
   welcomes: number;
   ackGaps: string[];
+  ackRegress: string[];
+  ack: number;
   snapsRx: number;
   sfxRx: number[];
   sendJson: (obj: Record<string, unknown>) => void;
   reqRoom: (type: 'create_room' | 'join_room', params: Record<string, unknown>) => Promise<{ serverId: string; isHost: boolean; slot: number }>;
   attach: (roomRes: { isHost: boolean; slot: number }) => void;
   close: () => Promise<void>;
+}
+
+// Snapshots may coalesce, so wait until the last sent input is acked instead of counting per-tick gaps.
+async function waitForFinalAck(c: ConnectedTestClient, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (c.ack < c.net.inputSeq && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
 }
 
 async function createWsGameClient(url: string, label: string, initialMode = MODE_DOOMSPIRE): Promise<ConnectedTestClient> {
@@ -91,6 +99,7 @@ async function createWsGameClient(url: string, label: string, initialMode = MODE
   let snapsRx = 0;
   let prevAck = 0;
   const ackGaps: string[] = [];
+  const ackRegress: string[] = [];
 
   await new Promise<void>((resolve, reject) => {
     const onErr = (err: Error) => reject(err);
@@ -108,6 +117,7 @@ async function createWsGameClient(url: string, label: string, initialMode = MODE
           if (prevAck > 0 && ack > prevAck + 1) {
             ackGaps.push(`${prevAck}->${ack}`);
           }
+          if (ack < prevAck) ackRegress.push(`${prevAck}->${ack}`);
           if (ack > prevAck) prevAck = ack;
         }
         if (binReady) net.handleWebSocketBinary(ab);
@@ -170,6 +180,8 @@ async function createWsGameClient(url: string, label: string, initialMode = MODE
     ws,
     get welcomes() { return welcomes; },
     ackGaps,
+    ackRegress,
+    get ack() { return prevAck; },
     get snapsRx() { return snapsRx; },
     sfxRx,
     sendJson,
@@ -283,7 +295,9 @@ test('Real Multiplayer E2E (Single-Isolate, 3 WebSocket Clients): zero duplicate
     for (let i = 0; i < clients.length; i++) {
       const c = clients[i];
       assert.equal(c.welcomes, 1, `${c.label} must receive exactly 1 PKT_WELCOME (no duplicate welcome snap)`);
-      assert.equal(c.ackGaps.length, 0, `${c.label} must have 0 ackSeq gaps, got: ${c.ackGaps.join(',')}`);
+      await waitForFinalAck(c);
+      assert.deepEqual(c.ackRegress, [], `${c.label} acks must never go backwards`);
+      assert.equal(c.ack, c.net.inputSeq, `${c.label} must have every input acked (ack=${c.ack}, sent=${c.net.inputSeq})`);
       assert.ok(c.snapsRx >= 35, `${c.label} must receive steady 30Hz snapshots (got ${c.snapsRx})`);
       assert.ok(maxRenderErr[i] < 0.35, `${c.label} maxRenderErr must stay tiny (<0.35), got ${maxRenderErr[i]}`);
       assert.equal(c.world.pAlive[c.net.localSlot], 1, `${c.label} must remain alive`);
@@ -351,9 +365,14 @@ test('Real Multiplayer E2E (Multi-Isolate, P1 on Isolate A + P2 on Isolate B): p
     const maxRenderErr = [0, 0];
     let p2SawP1Rocket = false;
     let p2SawDebris = false;
+    // Simulated clock: snapshot arrival and interpolation use sim time, not wall time
+    let simNow = 0;
+    c1.net.clock = () => simNow;
+    c2.net.clock = () => simNow;
 
     for (let tick = 0; tick < 60; tick++) {
-      const now = performance.now();
+      const now = tick * FIXED_DT * 1000;
+      simNow = now;
       for (let i = 0; i < 2; i++) {
         const c = clients[i];
         const s = c.net.localSlot;
@@ -387,7 +406,9 @@ test('Real Multiplayer E2E (Multi-Isolate, P1 on Isolate A + P2 on Isolate B): p
     }
 
     assert.equal(c2.welcomes, 1, 'Cross-isolate P2 must receive PKT_WELCOME cleanly via awaited listener');
-    assert.equal(c2.ackGaps.length, 0, `Cross-isolate P2 must have ZERO dropped/reordered inputs (ackGaps=${c2.ackGaps.join(',')})`);
+    await waitForFinalAck(c2);
+    assert.deepEqual(c2.ackRegress, [], 'Cross-isolate P2 acks must never go backwards (reordering)');
+    assert.equal(c2.ack, c2.net.inputSeq, `Cross-isolate P2 must have every input acked, none dropped (ack=${c2.ack}, sent=${c2.net.inputSeq})`);
     assert.ok(maxRenderErr[1] < 0.35, `Cross-isolate P2 maxRenderErr must stay tiny like P1 (got ${maxRenderErr[1]})`);
     assert.ok(c2.snapsRx >= 30, `Cross-isolate P2 must receive steady snapshots (got ${c2.snapsRx})`);
     assert.ok(p2SawP1Rocket, 'Cross-isolate P2 must see P1 fired projectile');
@@ -1047,5 +1068,158 @@ test('Bloco 3 #2: server serializes control messages per WS client so auth compl
     if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
     if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
     try { fs.unlinkSync(tmpDb); } catch { /* ignore */ }
+  }
+});
+
+test('Block 1 #5/#12/#13/#21: cross-isolate verified session sync, sessionTokens cleanup, invalid placeId rejection, and controlQueue cap', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-block1-mp-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  delete process.env.DATABASE_URL;
+
+  const repo = await RoadblocksRepository.init();
+  const user = repo.createUser('CrossIsoUser', 'password123');
+  const token = repo.createSession(user.id);
+
+  // Shared in-memory bus connecting Isolate A and Isolate B
+  const subscribers: Array<(raw: string) => void> = [];
+  const makeBus = (): BusAdapter => ({
+    async publish(payloads: string[]) {
+      for (const p of payloads) {
+        for (const fn of subscribers) fn(p);
+      }
+    },
+    async subscribe(fn: (raw: string) => void) {
+      subscribers.push(fn);
+    },
+  });
+  const sharedRooms = new Map<string, SharedRoom>();
+  const srvA = http.createServer();
+  const srvB = http.createServer();
+  const hubA = new WsRoomHub(srvA, repo, { busAdapter: makeBus(), sharedRoomsMap: sharedRooms, emptyRoomGraceMs: 0 });
+  const hubB = new WsRoomHub(srvB, repo, { busAdapter: makeBus(), sharedRoomsMap: sharedRooms, emptyRoomGraceMs: 0 });
+
+  await new Promise<void>((r) => srvA.listen(0, '127.0.0.1', r));
+  await new Promise<void>((r) => srvB.listen(0, '127.0.0.1', r));
+  const portA = (srvA.address() as { port: number }).port;
+
+  try {
+    const ws = new WebSocket(`ws://127.0.0.1:${portA}/ws`);
+    const msgs: Array<Record<string, unknown>> = [];
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    ws.on('message', (data, isBin) => {
+      if (!isBin) {
+        try { msgs.push(JSON.parse(data.toString())); } catch { /* ignore */ }
+      }
+    });
+    const waitForType = (type: string, startIdx = 0) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const deadline = Date.now() + 3000;
+        const poll = () => {
+          for (let i = startIdx; i < msgs.length; i++) {
+            if (msgs[i].type === type) { resolve(msgs[i]); return; }
+          }
+          if (Date.now() > deadline) { reject(new Error(`timeout waiting for ${type}`)); return; }
+          setTimeout(poll, 10);
+        };
+        poll();
+      });
+
+    // Ensure hubB subscribed to bus
+    await (hubB as unknown as { ensureListener: () => Promise<void> }).ensureListener();
+
+    ws.send(JSON.stringify({ type: 'auth', token }));
+    await waitForType('auth_ok');
+
+    // #13: Reject create_room for nonexistent placeId
+    const idxBeforeBad = msgs.length;
+    ws.send(JSON.stringify({ type: 'create_room', placeId: 'comm-does-not-exist-999' }));
+    const errMsg = await waitForType('room_error', idxBeforeBad);
+    assert.match(String(errMsg.error), /Place not found/i);
+
+    // Wait 4.1s rate limit or reset lastCreateRoomMs on client to create valid room
+    for (const c of (hubA as unknown as { clients: Map<string, { lastCreateRoomMs?: number }> }).clients.values()) {
+      c.lastCreateRoomMs = 0;
+    }
+
+    // Create a valid room on Isolate A
+    const idxBeforeJoin = msgs.length;
+    ws.send(JSON.stringify({ type: 'create_room', placeId: 'crossroads' }));
+    const joined = await waitForType('room_joined', idxBeforeJoin);
+    const sessionToken = String(joined.sessionToken);
+    const tokensMap = (hubA as unknown as { sessionTokens: Map<string, unknown> }).sessionTokens;
+    assert.ok(tokensMap.has(sessionToken), 'sessionToken must be stored on create_room');
+
+    // #21: Flood > 50 pings synchronously; controlQueue pending depth must stay bounded <= 32
+    for (let i = 0; i < 60; i++) {
+      ws.send(JSON.stringify({ type: 'ping', ts: i }));
+    }
+    for (const c of (hubA as unknown as { clients: Map<string, { ctrlPending?: number }> }).clients.values()) {
+      assert.ok((c.ctrlPending ?? 0) <= 32, `ctrlPending must be capped at 32 (got ${c.ctrlPending})`);
+    }
+
+    // Leave room permanently -> #12 cleans up sessionToken AND #5 syncs ended session to Isolate B
+    ws.send(JSON.stringify({ type: 'leave_room' }));
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(tokensMap.has(sessionToken), false, 'sessionToken must be removed after permanent leave / room close');
+
+    // #5: Isolate B can consume the verified session recorded on Isolate A
+    const consumedOnB = await hubB.consumeVerifiedSessionAsync(user.id, 'crossroads');
+    assert.ok(consumedOnB, 'Isolate B must receive and consume verified session synced from Isolate A');
+    assert.equal(consumedOnB!.placeId, 'crossroads');
+
+    // Consuming a second time must return null
+    const consumedAgain = await hubB.consumeVerifiedSessionAsync(user.id, 'crossroads');
+    assert.equal(consumedAgain, null, 'Verified session must not be double-consumed');
+
+    // #5 Postgres non-doubling regression: when both local recentEndedSessions and PG row hold the same ended session,
+    // consumeVerifiedSessionAsync must return 1x stats (never 2x).
+    const pgRows = new Map<string, { summary: unknown }>();
+    const fakePgPool = {
+      async query(sql: string, params?: unknown[]) {
+        if (sql.includes('INSERT INTO roadblocks_verified_sessions') && params) {
+          pgRows.set(String(params[0]), { summary: JSON.parse(String(params[3])) });
+          return { rows: [] };
+        }
+        if (sql.includes('DELETE FROM roadblocks_verified_sessions') && params) {
+          const row = pgRows.get(String(params[0]));
+          pgRows.delete(String(params[0]));
+          return { rows: row ? [row] : [] };
+        }
+        return { rows: [] };
+      },
+      end: async () => {},
+    };
+    const hubPg = new WsRoomHub(null, repo, { emptyRoomGraceMs: 0 });
+    (hubPg as unknown as { pgPool: unknown; pgReady: boolean }).pgPool = fakePgPool;
+    (hubPg as unknown as { pgPool: unknown; pgReady: boolean }).pgReady = true;
+    await hubPg.restoreVerifiedSessionAsync(user.id, {
+      placeId: 'sfoth',
+      kos: 3,
+      wins: 1,
+      rounds: 1,
+      sentChat: true,
+      obbyBestSec: null,
+    });
+    const oncePg = await hubPg.consumeVerifiedSessionAsync(user.id, 'sfoth');
+    assert.ok(oncePg, 'Postgres-backed consumeVerifiedSessionAsync must return the persisted summary');
+    assert.equal(oncePg!.kos, 3, 'kos must be 1x (not doubled across local cache + Postgres)');
+    assert.equal(oncePg!.wins, 1, 'wins must be 1x');
+    assert.equal(oncePg!.rounds, 1, 'rounds must be 1x');
+    hubPg.dispose();
+
+    ws.close();
+  } finally {
+    hubA.dispose();
+    hubB.dispose();
+    await new Promise<void>((r) => srvA.close(() => r()));
+    await new Promise<void>((r) => srvB.close(() => r()));
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    for (const f of [tmpDb, `${tmpDb}.admin-key`]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
   }
 });

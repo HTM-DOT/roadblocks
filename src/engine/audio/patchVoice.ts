@@ -1,7 +1,9 @@
 // Schedules one SoundPatch onto Web Audio nodes. Called per triggered sound (event-driven), never per frame.
 
 import {
+  CHORUS_BASE_DELAY,
   MATERIAL_RATIOS,
+  MAX_CHORUS_DEPTH,
   rollVariation,
   type Env,
   type PatchLayer,
@@ -93,36 +95,48 @@ function shaperCurve(res: VoiceResources, amount: number): Float32Array {
   return c;
 }
 
+function clampFinite(v: number, lo: number, hi: number, def: number): number {
+  return Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : def;
+}
+
 /** Applies an envelope to `param` starting at `t`; returns the time the envelope reaches silence. */
 function applyEnv(param: AudioParam, env: Env, t: number, gain: number, duration: number, hold: number): number {
+  const safeT = Number.isFinite(t) ? t : 0;
   const safeDur = Math.max(0.001, Number.isFinite(duration) ? duration : 0.001);
+  const safeGain = Number.isFinite(gain) ? Math.max(0, gain) : 0;
+  const safeHold = Number.isFinite(hold) ? Math.max(0, hold) : 0;
   if (Array.isArray(env)) {
-    if (env.length === 0) return t;
+    if (env.length === 0) return safeT;
     if (env.length === 1) {
-      param.setValueAtTime(Math.max(SILENT, env[0] * gain), t);
-      param.setValueAtTime(SILENT, t + safeDur);
-      return t + safeDur;
+      const v0 = Number.isFinite(env[0]) ? env[0] : 0;
+      param.setValueAtTime(Math.max(SILENT, v0 * safeGain), safeT);
+      param.setValueAtTime(SILENT, safeT + safeDur);
+      return safeT + safeDur;
     }
     const vals = new Float32Array(env.length);
-    for (let i = 0; i < env.length; i++) vals[i] = Math.max(SILENT, env[i] * gain);
-    param.setValueCurveAtTime(vals, t, safeDur);
-    param.setValueAtTime(SILENT, t + safeDur);
-    return t + safeDur;
+    for (let i = 0; i < env.length; i++) {
+      const ev = Number.isFinite(env[i]) ? env[i] : 0;
+      vals[i] = Math.max(SILENT, ev * safeGain);
+    }
+    param.setValueCurveAtTime(vals, safeT, safeDur);
+    param.setValueAtTime(SILENT, safeT + safeDur);
+    return safeT + safeDur;
   }
-  const peak = Math.max(SILENT, gain);
-  const attackEnd = t + Math.max(0.001, env.attack);
-  param.setValueAtTime(SILENT, t);
+  const peak = Math.max(SILENT, safeGain);
+  const attackEnd = safeT + Math.max(0.001, Number.isFinite(env.attack) ? env.attack : 0.001);
+  param.setValueAtTime(SILENT, safeT);
   param.linearRampToValueAtTime(peak, attackEnd);
   const decayEnd = attackEnd + Math.max(0.001, Number.isFinite(env.decay) ? env.decay : 0.001);
-  if (env.sustain <= 0) {
+  const sustain = clampFinite(env.sustain, 0, 1, 0);
+  if (sustain <= 0) {
     param.exponentialRampToValueAtTime(SILENT, decayEnd);
     return decayEnd;
   }
-  const sus = Math.max(SILENT, peak * env.sustain);
+  const sus = Math.max(SILENT, peak * sustain);
   param.exponentialRampToValueAtTime(sus, decayEnd);
-  const releaseStart = Math.max(decayEnd, t + Math.max(duration, hold));
+  const releaseStart = Math.max(decayEnd, safeT + Math.max(safeDur, safeHold));
   param.setValueAtTime(sus, releaseStart);
-  const end = releaseStart + Math.max(0.005, env.release);
+  const end = releaseStart + Math.max(0.005, Number.isFinite(env.release) ? env.release : 0.005);
   param.exponentialRampToValueAtTime(SILENT, end);
   return end;
 }
@@ -140,8 +154,12 @@ function scheduleLayer(
   res: VoiceResources,
   sources: AudioScheduledSourceNode[],
 ): number {
-  const start = t + layer.offset;
-  const gain = layer.gain * gainMul;
+  const start = (Number.isFinite(t) ? t : 0) + (Number.isFinite(layer.offset) ? Math.max(0, layer.offset) : 0);
+  const safePitchMul = Number.isFinite(pitchMul) && pitchMul > 0 ? pitchMul : 1;
+  const rawGain = (Number.isFinite(layer.gain) ? layer.gain : 0) * (Number.isFinite(gainMul) ? gainMul : 1);
+  const gain = Number.isFinite(rawGain) ? Math.max(0, rawGain) : 0;
+  const safeDur = Math.max(0.001, Number.isFinite(duration) ? duration : 0.001);
+  const safeHold = Number.isFinite(hold) ? Math.max(0, hold) : 0;
 
   if (layer.kind === 'body') {
     const ratios = Array.isArray(layer.material) ? layer.material : MATERIAL_RATIOS[layer.material];
@@ -151,7 +169,8 @@ function scheduleLayer(
       voiceOscCount++;
       const osc = ctx.createOscillator();
       const g = ctx.createGain();
-      osc.frequency.setValueAtTime(Math.min(20000, layer.baseFreq * ratios[i] * pitchMul * (1 + (rng() * 2 - 1) * 0.015)), start);
+      const freq = clampFinite(layer.baseFreq * ratios[i] * safePitchMul * (1 + (rng() * 2 - 1) * 0.015), 20, 20000, 440);
+      osc.frequency.setValueAtTime(freq, start);
       const dec = Math.max(0.001, (Number.isFinite(layer.decay) ? layer.decay : 0.001) / (1 + 0.7 * i));
       g.gain.setValueAtTime(SILENT, start);
       g.gain.linearRampToValueAtTime(Math.max(SILENT, gain / (1 + 0.9 * i)), start + 0.002);
@@ -186,21 +205,29 @@ function scheduleLayer(
     } else {
       osc.type = layer.wave === 'saw' ? 'sawtooth' : layer.wave;
     }
-    const base = layer.baseFreq * pitchMul;
-    if (layer.pitchCurve) {
+    const base = clampFinite(layer.baseFreq * safePitchMul, 20, 12000, 440);
+    if (layer.pitchCurve && layer.pitchCurve.length >= 2) {
       const vals = new Float32Array(layer.pitchCurve.length);
-      for (let i = 0; i < vals.length; i++) vals[i] = Math.max(20, Math.min(12000, base * Math.pow(2, layer.pitchCurve[i] / 12)));
-      osc.frequency.setValueCurveAtTime(vals, start, duration);
+      for (let i = 0; i < vals.length; i++) {
+        const semi = Number.isFinite(layer.pitchCurve[i]) ? layer.pitchCurve[i] : 0;
+        vals[i] = clampFinite(base * Math.pow(2, semi / 12), 20, 12000, base);
+      }
+      osc.frequency.setValueCurveAtTime(vals, start, safeDur);
+    } else if (layer.pitchCurve && layer.pitchCurve.length === 1) {
+      const semi = Number.isFinite(layer.pitchCurve[0]) ? layer.pitchCurve[0] : 0;
+      osc.frequency.setValueAtTime(clampFinite(base * Math.pow(2, semi / 12), 20, 12000, base), start);
     } else {
-      osc.frequency.setValueAtTime(Math.max(20, Math.min(12000, base)), start);
+      osc.frequency.setValueAtTime(base, start);
     }
-    const end = applyEnv(g.gain, layer.env, start, gain, duration, hold);
-    if (layer.vibrato && layer.vibrato.depth > 0 && voiceOscCount < MAX_OSCILLATORS_PER_VOICE) {
+    const end = applyEnv(g.gain, layer.env, start, gain, safeDur, safeHold);
+    if (layer.vibrato && Number.isFinite(layer.vibrato.depth) && layer.vibrato.depth > 0 && voiceOscCount < MAX_OSCILLATORS_PER_VOICE) {
       voiceOscCount++;
       const lfo = ctx.createOscillator();
       const lg = ctx.createGain();
-      lfo.frequency.setValueAtTime(layer.vibrato.rate, start);
-      lg.gain.setValueAtTime(layer.vibrato.depth * pitchMul, start);
+      const vibRate = clampFinite(layer.vibrato.rate, 0.1, 60, 6);
+      const vibDepth = clampFinite(layer.vibrato.depth * safePitchMul, SILENT, 20000, SILENT);
+      lfo.frequency.setValueAtTime(vibRate, start);
+      lg.gain.setValueAtTime(vibDepth, start);
       lg.gain.exponentialRampToValueAtTime(SILENT, Math.max(start + 0.01, end));
       lfo.connect(lg);
       lg.connect(osc.frequency);
@@ -223,12 +250,14 @@ function scheduleLayer(
   src.playbackRate.setValueAtTime(0.8 + rng() * 0.4, start);
   const f = ctx.createBiquadFilter();
   f.type = layer.filter;
-  f.Q.setValueAtTime(layer.q, start);
-  f.frequency.setValueAtTime(Math.min(18000, layer.cutoff * pitchMul), start);
+  f.Q.setValueAtTime(clampFinite(layer.q, 0.0001, 30, 1), start);
+  const safeCutoff = clampFinite(layer.cutoff * safePitchMul, 20, 18000, 2000);
+  f.frequency.setValueAtTime(safeCutoff, start);
   const g = ctx.createGain();
-  const end = applyEnv(g.gain, layer.env, start, gain, duration, hold);
-  if (layer.cutoffEnd !== undefined) {
-    f.frequency.exponentialRampToValueAtTime(Math.max(20, Math.min(18000, layer.cutoffEnd * pitchMul)), Math.max(start + 0.005, end));
+  const end = applyEnv(g.gain, layer.env, start, gain, safeDur, safeHold);
+  if (layer.cutoffEnd !== undefined && Number.isFinite(layer.cutoffEnd)) {
+    const safeCutoffEnd = clampFinite(layer.cutoffEnd * safePitchMul, 20, 18000, safeCutoff);
+    f.frequency.exponentialRampToValueAtTime(safeCutoffEnd, Math.max(start + 0.005, end));
   }
   src.connect(f);
   f.connect(g);
@@ -256,41 +285,50 @@ export function schedulePatch(
   const sources: AudioScheduledSourceNode[] = [];
   const rng = opts.rng ?? Math.random;
   rollVariation(patch, rng, roll);
-  let pitchMul = roll.pitchMul * (opts.pitchMul ?? 1);
-  if (opts.noteFreq) {
+  const optPitch = typeof opts.pitchMul === 'number' && Number.isFinite(opts.pitchMul) && opts.pitchMul > 0 ? opts.pitchMul : 1;
+  const rollPitch = Number.isFinite(roll.pitchMul) && roll.pitchMul > 0 ? roll.pitchMul : 1;
+  let pitchMul = rollPitch * optPitch;
+  if (typeof opts.noteFreq === 'number' && Number.isFinite(opts.noteFreq) && opts.noteFreq > 0) {
     const base = firstPitchedFreq(patch);
-    if (base > 0) pitchMul *= opts.noteFreq / base;
+    if (Number.isFinite(base) && base > 0) pitchMul *= opts.noteFreq / base;
   }
-  const gainMul = roll.gainMul;
-  const t0 = t + roll.timeOffset;
-  const hold = opts.holdSec ?? 0;
+  if (!Number.isFinite(pitchMul) || pitchMul <= 0) pitchMul = 1;
 
+  const gainMul = clampFinite(roll.gainMul, 0, 2, 1);
+  const safeT = Number.isFinite(t) ? t : 0;
+  const t0 = safeT + (Number.isFinite(roll.timeOffset) ? Math.max(0, roll.timeOffset) : 0);
+  const hold = typeof opts.holdSec === 'number' && Number.isFinite(opts.holdSec) ? Math.max(0, opts.holdSec) : 0;
+  const safeDuration = Math.max(0.001, Number.isFinite(patch.duration) ? patch.duration : 0.35);
+
+  const patchVol = clampFinite(patch.volume, 0, 1, 0.75);
+  const optGain = typeof opts.gain === 'number' && Number.isFinite(opts.gain) ? Math.max(0, opts.gain) : 1;
   const voiceGain = ctx.createGain();
-  voiceGain.gain.setValueAtTime(patch.volume * gainMul * (opts.gain ?? 1), t0);
+  voiceGain.gain.setValueAtTime(clampFinite(patchVol * gainMul * optGain, 0, 4, 0), t0);
   voiceGain.connect(out);
   let head: AudioNode = voiceGain;
   let lfo: OscillatorNode | null = null;
 
   const ch = patch.fx.chorus;
-  if (ch.mix > 0) {
+  const chorusMix = clampFinite(ch.mix, 0, 1, 0);
+  if (chorusMix > 0) {
     const input = ctx.createGain();
     const dry = ctx.createGain();
-    dry.gain.setValueAtTime(1 - ch.mix * 0.5, t0);
+    dry.gain.setValueAtTime(1 - chorusMix * 0.5, t0);
     const delay = ctx.createDelay(0.05);
-    delay.delayTime.setValueAtTime(0.012, t0);
+    delay.delayTime.setValueAtTime(CHORUS_BASE_DELAY, t0);
     if (voiceOscCount < MAX_OSCILLATORS_PER_VOICE) {
       voiceOscCount++;
       lfo = ctx.createOscillator();
       const depth = ctx.createGain();
-      lfo.frequency.setValueAtTime(ch.rate, t0);
-      depth.gain.setValueAtTime(ch.depth, t0);
+      lfo.frequency.setValueAtTime(clampFinite(ch.rate, 0.1, 10, 1.5), t0);
+      depth.gain.setValueAtTime(clampFinite(ch.depth, 0, MAX_CHORUS_DEPTH, 0.004), t0);
       lfo.connect(depth);
       depth.connect(delay.delayTime);
       lfo.start(t0);
       sources.push(lfo);
     }
     const wet = ctx.createGain();
-    wet.gain.setValueAtTime(ch.mix, t0);
+    wet.gain.setValueAtTime(chorusMix, t0);
     input.connect(dry);
     dry.connect(head);
     input.connect(delay);
@@ -298,40 +336,45 @@ export function schedulePatch(
     wet.connect(head);
     head = input;
   }
-  if (patch.fx.saturation > 0) {
+  const saturation = clampFinite(patch.fx.saturation, 0, 1, 0);
+  if (saturation > 0) {
     const ws = ctx.createWaveShaper();
-    ws.curve = shaperCurve(res, patch.fx.saturation) as Float32Array<ArrayBuffer>;
+    ws.curve = shaperCurve(res, saturation) as Float32Array<ArrayBuffer>;
     ws.connect(head);
     head = ws;
   }
   const lp = ctx.createBiquadFilter();
   lp.type = 'lowpass';
-  lp.frequency.setValueAtTime(patch.lowpass, t0);
+  lp.frequency.setValueAtTime(clampFinite(patch.lowpass, 20, 20000, 12000), t0);
   lp.connect(head);
 
-  if (patch.fx.reverb > 0 && res.reverbIn) {
+  const reverb = clampFinite(patch.fx.reverb, 0, 1, 0);
+  if (reverb > 0 && res.reverbIn) {
     const send = ctx.createGain();
-    send.gain.setValueAtTime(patch.fx.reverb, t0);
+    send.gain.setValueAtTime(reverb, t0);
     voiceGain.connect(send);
     send.connect(res.reverbIn);
   }
 
-  let end = t0 + patch.duration;
+  let end = t0 + safeDuration;
   const sc = patch.scatter;
   for (let i = 0; i < patch.layers.length; i++) {
     if (sc && sc.layers.includes(i)) continue;
-    end = Math.max(end, scheduleLayer(ctx, lp, patch.layers[i], t0, pitchMul, 1, patch.duration, hold, rng, res, sources));
+    end = Math.max(end, scheduleLayer(ctx, lp, patch.layers[i], t0, pitchMul, 1, safeDuration, hold, rng, res, sources));
   }
   if (sc) {
     const n = sc.count[0] + Math.floor(rng() * (sc.count[1] - sc.count[0] + 1));
-    let tk = t0 + sc.delay;
+    let tk = t0 + (Number.isFinite(sc.delay) ? Math.max(0, sc.delay) : 0);
     for (let k = 0; k < n; k++) {
-      const pm = pitchMul * (sc.pitch[0] + rng() * (sc.pitch[1] - sc.pitch[0]));
-      const gm = 1 / (1 + sc.gainFalloff * k);
+      const rawPm = pitchMul * (sc.pitch[0] + rng() * (sc.pitch[1] - sc.pitch[0]));
+      const pm = Number.isFinite(rawPm) && rawPm > 0 ? rawPm : pitchMul;
+      const rawGm = 1 / (1 + (Number.isFinite(sc.gainFalloff) ? Math.max(0, sc.gainFalloff) : 0) * k);
+      const gm = Number.isFinite(rawGm) ? Math.max(0, rawGm) : 1;
       for (const idx of sc.layers) {
-        end = Math.max(end, scheduleLayer(ctx, lp, patch.layers[idx], tk, pm, gm, patch.duration, hold, rng, res, sources));
+        end = Math.max(end, scheduleLayer(ctx, lp, patch.layers[idx], tk, pm, gm, safeDuration, hold, rng, res, sources));
       }
-      tk += sc.interval[0] + rng() * (sc.interval[1] - sc.interval[0]);
+      const step = sc.interval[0] + rng() * (sc.interval[1] - sc.interval[0]);
+      tk += Number.isFinite(step) ? Math.max(0, step) : 0.04;
     }
   }
   lfo?.stop(end + 0.05);

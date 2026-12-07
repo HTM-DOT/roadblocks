@@ -209,7 +209,9 @@ export function openTradeCurrencyModal(
   const prevFocus = document.activeElement as HTMLElement | null;
   const prevFocusId = prevFocus?.id || null;
   let releaseFocusTrap: (() => void) | null = null;
+  let closed = false;
   const cleanup = () => {
+    closed = true;
     if (releaseFocusTrap) {
       releaseFocusTrap();
       releaseFocusTrap = null;
@@ -227,6 +229,7 @@ export function openTradeCurrencyModal(
   };
 
   const render = () => {
+    if (closed) return;
     if (releaseFocusTrap) {
       releaseFocusTrap();
       releaseFocusTrap = null;
@@ -317,10 +320,12 @@ export function openTradeCurrencyModal(
         succeeded = true;
         onToast(`Converted ${res.spentLabel} into ${res.gainedLabel}.`);
         onCompleted();
-        render();
+        if (!closed) render();
       } catch (err) {
-        errEl.textContent = (err as Error).message || 'Currency conversion failed.';
-        errEl.classList.remove('hidden');
+        if (!closed) {
+          errEl.textContent = (err as Error).message || 'Currency conversion failed.';
+          errEl.classList.remove('hidden');
+        }
       } finally {
         if (!succeeded && submitBtn && submitBtn.isConnected) {
           submitBtn.disabled = false;

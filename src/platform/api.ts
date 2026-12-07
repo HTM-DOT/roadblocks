@@ -346,6 +346,7 @@ export class PlatformClient {
     this.notifications = [];
     this.unreadNotifications = 0;
     this.pendingInboundTradesCount = 0;
+    this.fullPlaceCache.clear();
     this.sessionExpiredMessage = reason;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.wsAuthReady = false;
@@ -652,6 +653,7 @@ export class PlatformClient {
       if (this.currentUser) {
         await this.refreshSocial();
       }
+      this.fullPlaceCache.clear();
       this.communityPlaces = placesRes.communityPlaces || [];
       this.officialCounters = placesRes.officialCounters || {};
       this.customCatalog = catRes.customItems || [];
@@ -946,6 +948,7 @@ export class PlatformClient {
     this.token = res.token;
     safeStorageSet(ONLINE_TOKEN_KEY, res.token);
     this.currentUser = res.user;
+    this.fullPlaceCache.clear();
     this.sessionExpiredMessage = '';
     this.wsBlockedByKick = false;
     this.dailyStipendBanner = res.dailyStipendAwarded;
@@ -966,6 +969,7 @@ export class PlatformClient {
     this.token = res.token;
     safeStorageSet(ONLINE_TOKEN_KEY, res.token);
     this.currentUser = res.user;
+    this.fullPlaceCache.clear();
     this.sessionExpiredMessage = '';
     this.wsBlockedByKick = false;
     this.dailyStipendBanner = res.dailyStipendAwarded;
@@ -989,6 +993,7 @@ export class PlatformClient {
     this.notifications = [];
     this.unreadNotifications = 0;
     this.pendingInboundTradesCount = 0;
+    this.fullPlaceCache.clear();
     this.sessionExpiredMessage = '';
     this.wsBlockedByKick = false;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -1205,7 +1210,11 @@ export class PlatformClient {
       return this.offlinePlaces.find((p) => p.id === placeId) || null;
     }
     const cached = this.fullPlaceCache.get(placeId);
-    if (cached) return cached;
+    if (cached) {
+      const summary = this.communityPlaces.find((p) => p.id === placeId);
+      if (!summary || summary.updatedAt === cached.updatedAt) return cached;
+      this.fullPlaceCache.delete(placeId);
+    }
     if (!this.isOnline()) return null;
     try {
       const res = await this.apiFetch<{ place: PublishedPlaceRecord }>(`/api/places/${encodeURIComponent(placeId)}`);

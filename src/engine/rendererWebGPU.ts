@@ -1335,6 +1335,33 @@ fn applyFogAndTonemap(litIn: vec3<f32>, dist: f32, V: vec3<f32>) -> vec3<f32> {
   return clamp(pow(clamp(softLit, vec3<f32>(0.0), vec3<f32>(1.35)), vec3<f32>(0.96)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn applyWaterSurface(
+  inSurf: MatSurface,
+  worldPos: vec3<f32>,
+  localPos: vec3<f32>,
+  localNorm: vec3<f32>,
+  params: vec4<f32>
+) -> MatSurface {
+  // Animated Water (MAT_WATER): dual-layer ripples, caustics & edge foam (no discard -> Early-Z safe)
+  var surf = inSurf;
+  let wt = frame.camPos.w;
+  let wp = worldPos.xz;
+  let w1 = sin(wp.x * 0.55 + wt * 2.1 + cos(wp.y * 0.42 - wt * 1.3));
+  let w2 = cos(wp.y * 0.65 - wt * 1.7 + sin(wp.x * 0.38 + wt * 1.1));
+  if (localNorm.y > 0.7) {
+    surf.N = normalize(surf.N + vec3<f32>(w1 * 0.09, 0.0, w2 * 0.09));
+    let caustic = smoothstep(0.35, 0.95, (w1 + w2) * 0.5 + 0.5);
+    surf.baseCol = mix(surf.baseCol * 0.88, surf.baseCol + vec3<f32>(0.14, 0.22, 0.26), caustic * 0.38);
+    let ex = (0.5 - abs(localPos.x)) * params.y;
+    let ez = (0.5 - abs(localPos.z)) * params.w;
+    let foam = 1.0 - smoothstep(0.05, 0.42, min(ex, ez));
+    surf.baseCol = mix(surf.baseCol, vec3<f32>(0.88, 0.96, 1.0), foam * 0.55);
+  }
+  surf.specPower = 96.0;
+  surf.specStrength = 0.85;
+  return surf;
+}
+
 fn shadeSurface(
   matType: i32,
   worldPos: vec3<f32>,
@@ -1342,7 +1369,8 @@ fn shadeSurface(
   lightPosFar: vec3<f32>,
   surf: MatSurface,
   inAlpha: f32,
-  isWater: bool
+  isWater: bool,
+  isTransp: bool
 ) -> vec4<f32> {
   let toCam = frame.camPos.xyz - worldPos;
   let dist = length(toCam);
@@ -1377,7 +1405,9 @@ fn shadeSurface(
     let f1 = 1.0 - max(dot(N, V), 0.0);
     let fresnel = f1 * f1 * f1;
     lit = mix(lit, frame.skyHorizon.xyz * 0.95 + sunCol * 0.15, fresnel * 0.52);
-    outAlpha = clamp(inAlpha + fresnel * 0.26, 0.35, 0.94);
+    if (isTransp) {
+      outAlpha = clamp(inAlpha + fresnel * 0.26, 0.35, 0.94);
+    }
   }
 
   let plCount = i32(frame.pointLightInfo.x + 0.5);
@@ -1416,8 +1446,11 @@ fn fs_opaque(in: VSOut) -> @location(0) vec4<f32> {
   let studFw = max(fwidth(lx), fwidth(lz));
   let studAA = 1.0 - smoothstep(0.18, 0.56, studFw);
 
-  let surf = evalWorldMaterial(matType, in.localPos, in.localNorm, scale, in.tanX, in.tanZ, lx, ly, lz, studAA, in.color.rgb, normalize(in.worldNorm));
-  return shadeSurface(matType, in.worldPos, in.lightPos, in.lightPosFar, surf, in.color.a, false);
+  var surf = evalWorldMaterial(matType, in.localPos, in.localNorm, scale, in.tanX, in.tanZ, lx, ly, lz, studAA, in.color.rgb, normalize(in.worldNorm));
+  if (matType == 11) {
+    surf = applyWaterSurface(surf, in.worldPos, in.localPos, in.localNorm, in.params);
+  }
+  return shadeSurface(matType, in.worldPos, in.lightPos, in.lightPosFar, surf, in.color.a, matType == 11, false);
 }
 
 // Specialized Avatar/Head/TShirt fragment shader (no discard -> Hardware Early-Z)
@@ -1444,7 +1477,7 @@ fn fs_avatar(in: VSOut) -> @location(0) vec4<f32> {
       surf.baseCol = evalTShirt(in.localPos, in.localNorm, surf.baseCol, tshirtId);
     }
   }
-  return shadeSurface(matType, in.worldPos, in.lightPos, in.lightPosFar, surf, in.color.a, false);
+  return shadeSurface(matType, in.worldPos, in.lightPos, in.lightPosFar, surf, in.color.a, false, false);
 }
 
 // Specialized Transparent/Water/ContactShadow fragment shader (no evalClassicFace/evalTShirt)
@@ -1486,25 +1519,10 @@ fn fs_transp(in: VSOut, @builtin(front_facing) isFront: bool) -> @location(0) ve
         discard;
       }
     }
-    // Animated Water (MAT_WATER): dual-layer ripples, caustics & edge foam
-    let wt = frame.camPos.w;
-    let wp = in.worldPos.xz;
-    let w1 = sin(wp.x * 0.55 + wt * 2.1 + cos(wp.y * 0.42 - wt * 1.3));
-    let w2 = cos(wp.y * 0.65 - wt * 1.7 + sin(wp.x * 0.38 + wt * 1.1));
-    if (in.localNorm.y > 0.7) {
-      surf.N = normalize(surf.N + vec3<f32>(w1 * 0.09, 0.0, w2 * 0.09));
-      let caustic = smoothstep(0.35, 0.95, (w1 + w2) * 0.5 + 0.5);
-      surf.baseCol = mix(surf.baseCol * 0.88, surf.baseCol + vec3<f32>(0.14, 0.22, 0.26), caustic * 0.38);
-      let ex = (0.5 - abs(in.localPos.x)) * in.params.y;
-      let ez = (0.5 - abs(in.localPos.z)) * in.params.w;
-      let foam = 1.0 - smoothstep(0.05, 0.42, min(ex, ez));
-      surf.baseCol = mix(surf.baseCol, vec3<f32>(0.88, 0.96, 1.0), foam * 0.55);
-    }
-    surf.specPower = 96.0;
-    surf.specStrength = 0.85;
+    surf = applyWaterSurface(surf, in.worldPos, in.localPos, in.localNorm, in.params);
   }
 
-  return shadeSurface(matType, in.worldPos, in.lightPos, in.lightPosFar, surf, in.color.a, matType == 11);
+  return shadeSurface(matType, in.worldPos, in.lightPos, in.lightPosFar, surf, in.color.a, matType == 11, true);
 }
 `;
 

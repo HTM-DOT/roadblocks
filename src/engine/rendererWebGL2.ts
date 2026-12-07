@@ -1298,7 +1298,7 @@ void main() {
       float decal = clamp(ring + rays * 0.85 + center, 0.0, 1.0);
       baseCol = mix(baseCol, vec3(0.98, 0.99, 1.0), decal * 0.88);
     }
-  }${isTransp ? ` else if (matType == 11) {
+  } else if (matType == 11) {${isTransp ? `
     // Discard exterior back-faces of water volumes (eliminates interior bottom/wall sky-fresnel
     // shimmer & seam double-blending) while keeping underwater back-faces visible (+0.45 margin).
     if (!gl_FrontFacing) {
@@ -1309,7 +1309,7 @@ void main() {
       if (abs(camLocal.x) > sc.x * 0.5 + 0.45 || abs(camLocal.y) > sc.y * 0.5 + 0.45 || abs(camLocal.z) > sc.z * 0.5 + 0.45) {
         discard;
       }
-    }
+    }` : ''}
     // Animated Water (MAT_WATER): dual-layer ripples, caustics & edge foam
     float wt = uCamPos.w;
     vec2 wp = vWorldPos.xz;
@@ -1326,7 +1326,7 @@ void main() {
     }
     specPow = 96.0;
     specStr = 0.85;
-  }` : ''}
+  }
 
   vec3 toCam = uCamPos.xyz - vWorldPos;
   float dist = length(toCam);
@@ -1352,13 +1352,13 @@ void main() {
   }
 
   vec3 lit = baseCol * (ambient + sunCol * ndotl * shadow * 0.88) + sunCol * spec;
-  ${isTransp ? `float outAlpha = vColor.a;
+  float outAlpha = vColor.a;
   if (matType == 11) {
     float f1 = 1.0 - max(dot(N, V), 0.0);
     float fresnel = f1 * f1 * f1;
-    lit = mix(lit, uSkyHorizon.xyz * 0.95 + sunCol * 0.15, fresnel * 0.52);
-    outAlpha = clamp(vColor.a + fresnel * 0.26, 0.35, 0.94);
-  }` : ''}
+    lit = mix(lit, uSkyHorizon.xyz * 0.95 + sunCol * 0.15, fresnel * 0.52);${isTransp ? `
+    outAlpha = clamp(vColor.a + fresnel * 0.26, 0.35, 0.94);` : ''}
+  }
 
   // Distance LOD: skip point light loop beyond 220 studs
   int plCount = int(uPointLightMeta.x + 0.5);
@@ -1383,7 +1383,7 @@ void main() {
 
   lit = mix(lit, baseCol * 1.15, emissive);
 
-  fragColor = vec4(applyFogAndTonemap(lit, dist, V), ${isTransp ? 'outAlpha' : 'vColor.a'});
+  fragColor = vec4(applyFogAndTonemap(lit, dist, V), outAlpha);
 }
 `;
 }

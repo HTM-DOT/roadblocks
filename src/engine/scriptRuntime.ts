@@ -279,6 +279,7 @@ export class BlockScriptRuntime {
   private tixAwardedThisRound = 0;
   private lastClickedTag = '';
   private charDirty = 0; // bitmask of slots whose look changed this tick
+  private resetGen = 0; // incremented on reset()/loadScripts() to abort active tick loop cleanly
   private lastEventData = '';
   private curThreadOps = 0;
   private curGlobalOps = 0;
@@ -349,7 +350,10 @@ export class BlockScriptRuntime {
     if (mode) this.mode = mode;
     this.allScripts = docs.filter((d) => d && d.enabled);
     this.scripts = this.filterScriptsForMode(this.allScripts, this.mode);
+    for (let i = 0; i < this.threads.length; i++) this.threads[i].stopped = true;
     this.threads = [];
+    this.resetGen++;
+    this.charDirty = 0;
     this.globals.clear();
     for (let i = 0; i < this.playerVars.length; i++) this.playerVars[i].clear();
     this.rebuildHatIndex();
@@ -376,7 +380,11 @@ export class BlockScriptRuntime {
   }
 
   public reset(): void {
+    for (let i = 0; i < this.threads.length; i++) this.threads[i].stopped = true;
     this.threads = [];
+    this.resetGen++;
+    for (let i = 0; i < this.everyHats.length; i++) this.everyHats[i].acc = 0;
+    this.charDirty = 0;
     this.globals.clear();
     for (let i = 0; i < this.playerVars.length; i++) this.playerVars[i].clear();
     this.touchCooldowns.clear();
@@ -727,7 +735,9 @@ export class BlockScriptRuntime {
     }
 
     // Advance active coroutine threads in deterministic FIFO order under per-thread (500) and global (4000) op/tick safety budgets
-    const initialCount = this.threads.length;
+    let gen = this.resetGen;
+    let resetsThisTick = 0;
+    let initialCount = this.threads.length;
     for (let ti = 0; ti < initialCount && ti < this.threads.length; ti++) {
       if (this.curGlobalOps >= MAX_GLOBAL_OPS_PER_TICK) break;
       const th = this.threads[ti];
@@ -737,6 +747,7 @@ export class BlockScriptRuntime {
         continue;
       }
       this.curThreadOps = 0;
+      let restarted = false;
       while (!th.stopped && th.waitSec <= 0 && th.frames.length > 0) {
         if (++this.curThreadOps > MAX_OPS_PER_THREAD_TICK) {
           this.throttledLoopCount++;
@@ -791,6 +802,20 @@ export class BlockScriptRuntime {
         }
         const node = top.nodes[top.ip++];
         this.execStatement(node, world, th, simCb);
+        if (this.resetGen !== gen) {
+          th.stopped = true;
+          gen = this.resetGen;
+          restarted = true;
+          break;
+        }
+      }
+      if (restarted) {
+        if (++resetsThisTick > 4) {
+          this.log('[Guard] Map reset limit reached in a single tick — yielding remaining threads.');
+          break;
+        }
+        initialCount = this.threads.length;
+        ti = -1;
       }
     }
 
@@ -1541,6 +1566,9 @@ export class BlockScriptRuntime {
           world.bRotY[idx] = 0;
           const qo = idx * 4;
           world.bQuat[qo] = 0; world.bQuat[qo + 1] = 0; world.bQuat[qo + 2] = 0; world.bQuat[qo + 3] = 1;
+          world.setBrickTag(idx, '');
+          world.setBrickPrompt(idx, '');
+          world.setBrickAnchored(idx, true);
           world.syncBrickBehaviorLists(idx);
           world.setBrickActive(idx, 1);
           world.updateBrickInGrid(idx);

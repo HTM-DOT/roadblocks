@@ -129,7 +129,16 @@ test('pgSslOption disables TLS for Fly private network and sslmode=disable, enab
   assert.equal(pgSslOption('postgres://u:p@roadblocks-db.internal:5432/db'), false);
   assert.equal(pgSslOption('postgres://u:p@roadblocks-db.flycast:5432/db'), false);
   assert.equal(pgSslOption('postgres://u:p@db.example.com:5432/db?sslmode=disable'), false);
-  assert.deepEqual(pgSslOption('postgres://u:p@ep-cool.us-east-1.aws.neon.tech/neondb'), { rejectUnauthorized: false });
+  const prevInsecure = process.env.PGSSL_INSECURE;
+  try {
+    delete process.env.PGSSL_INSECURE;
+    assert.deepEqual(pgSslOption('postgres://u:p@ep-cool.us-east-1.aws.neon.tech/neondb'), { rejectUnauthorized: true });
+    process.env.PGSSL_INSECURE = '1';
+    assert.deepEqual(pgSslOption('postgres://u:p@ep-cool.us-east-1.aws.neon.tech/neondb'), { rejectUnauthorized: false });
+  } finally {
+    if (prevInsecure === undefined) delete process.env.PGSSL_INSECURE;
+    else process.env.PGSSL_INSECURE = prevInsecure;
+  }
 });
 
 test('deleteUser removes the account, its sessions and friendships; refuses owners of places', async () => {
@@ -1136,4 +1145,259 @@ test('Bloco 2 #1/#3/#4/#6: vehicles motor+driveRole, private inviteCode/friends,
     if (prevOfficialPw === undefined) delete process.env.OFFICIAL_ADMIN_PASSWORD; else process.env.OFFICIAL_ADMIN_PASSWORD = prevOfficialPw;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('Block 1 #1/#2/#3: client abort during reloadFromBackend does not deadlock, reload error aborts mutation without overwrite, and flushNow is single-flight', async () => {
+  const pool = new FakePgPool();
+  const backend = new PostgresBackend('postgres://fake', pool);
+  const repo = await RoadblocksRepository.initWithBackend(backend);
+
+  // #3: flushNow serializes concurrent calls (single-flight)
+  let activeSaves = 0;
+  let maxConcurrentSaves = 0;
+  const origSave = backend.save.bind(backend);
+  backend.save = async (state, opts) => {
+    activeSaves++;
+    maxConcurrentSaves = Math.max(maxConcurrentSaves, activeSaves);
+    await new Promise((r) => setTimeout(r, 25));
+    try {
+      await origSave(state, opts);
+    } finally {
+      activeSaves--;
+    }
+  };
+  await Promise.all([repo.flushNow(), repo.flushNow(), repo.flushNow()]);
+  assert.equal(maxConcurrentSaves, 1, 'flushNow must serialize concurrent backend.save calls');
+  backend.save = origSave;
+
+  // #2: reloadFromBackend({ throwOnError: true }) propagates backend.load failure
+  const origLoad = backend.load.bind(backend);
+  backend.load = async () => {
+    throw new Error('simulated PG load outage');
+  };
+  await assert.rejects(() => repo.reloadFromBackend({ throwOnError: true }), /simulated PG load outage/);
+  backend.load = origLoad;
+
+  // #1 & #2 & #3 HTTP middleware tests with Postgres repo
+  const prevSingle = process.env.ROADBLOCKS_SINGLE_INSTANCE;
+  delete process.env.ROADBLOCKS_SINGLE_INSTANCE;
+  const { startServer } = await import('./index');
+  const srv = await startServer(0, { repo, attachWs: false, disableRateLimit: true });
+  try {
+    const base = `http://127.0.0.1:${srv.port}`;
+    // Create a user first
+    const signup = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'AbortTestUser', password: 'password123' }),
+    });
+    assert.equal(signup.status, 201);
+    const { token } = (await signup.json()) as { token: string };
+
+    // #1: Abort a mutation while reloadFromBackend is awaiting -> must not throw TDZ or deadlock mutationQueue
+    let releaseSlowLoad!: () => void;
+    const slowLoadStarted = new Promise<void>((r) => {
+      const origReload = repo.reloadFromBackend.bind(repo);
+      repo.reloadFromBackend = async (opts) => {
+        r();
+        await new Promise<void>((res) => { releaseSlowLoad = res; });
+        repo.reloadFromBackend = origReload;
+        return origReload(opts);
+      };
+    });
+    const ac = new AbortController();
+    const abortedReq = fetch(`${base}/api/me/profile`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ bio: 'Aborted' }),
+      signal: ac.signal,
+    }).catch(() => null);
+    await slowLoadStarted;
+    ac.abort();
+    await new Promise((r) => setTimeout(r, 30));
+    releaseSlowLoad();
+    await abortedReq;
+
+    // Subsequent mutation must complete promptly (proves mutationQueue did NOT deadlock)
+    const afterAbort = await fetch(`${base}/api/me/profile`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ bio: 'AfterAbortOK' }),
+    });
+    assert.equal(afterAbort.status, 200);
+    const afterBody = (await afterAbort.json()) as { user: { bio: string } };
+    assert.equal(afterBody.user.bio, 'AfterAbortOK');
+
+    // #2: Backend load error on mutation returns 500 and NEVER calls backend.save
+    let savesDuringFailedReload = 0;
+    const origSave2 = backend.save.bind(backend);
+    const origLoad2 = backend.load.bind(backend);
+    backend.save = async (s, o) => {
+      savesDuringFailedReload++;
+      return origSave2(s, o);
+    };
+    backend.load = async () => {
+      throw new Error('pg read failure');
+    };
+    const failedMut = await fetch(`${base}/api/me/profile`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ bio: 'ShouldNotOverwrite' }),
+    });
+    assert.equal(failedMut.status, 500);
+    assert.equal(savesDuringFailedReload, 0, 'failed reloadFromBackend must not save stale state to Postgres');
+    backend.save = origSave2;
+    backend.load = origLoad2;
+
+    // #3: GET /api/auth/me runs under mutation lock in Postgres multi-instance mode
+    const meRes = await fetch(`${base}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(meRes.status, 200);
+
+    // #3: Expired session in getUserByToken does not dirty state outside mutation lock in Postgres multi-instance mode
+    repo.state.sessions['expired-tok-test'] = {
+      token: 'expired-tok-test',
+      userId: 'u-nonexistent',
+      createdAt: Date.now() - 10_000,
+      expiresAt: Date.now() - 1000,
+    };
+    await repo.flushNow();
+    assert.equal(repo.isDirty(), false);
+    assert.equal(repo.getUserByToken('expired-tok-test'), null);
+    assert.equal(repo.isDirty(), false, 'expired session check outside lock in Postgres multi-instance must not dirty snapshot');
+  } finally {
+    if (prevSingle === undefined) delete process.env.ROADBLOCKS_SINGLE_INSTANCE;
+    else process.env.ROADBLOCKS_SINGLE_INSTANCE = prevSingle;
+    srv.hub.dispose(); await new Promise<void>((r) => srv.httpServer.close(() => r()));
+  }
+});
+
+test('Block 1 #11: deleteUser clears resalePriceBux on limitedInstances, cancels pending trades, and removes blockedUsers references', async () => {
+  const repo = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', new FakePgPool()));
+  const victim = repo.createUser('DelVictim1', 'secret123');
+  const peer = repo.createUser('DelPeer1', 'secret123');
+  peer.blockedUsers = [victim.id, 'other-id'];
+  repo.state.limitedInstances = {
+    'inst-del-1': {
+      id: 'inst-del-1',
+      itemKey: 'hat:1',
+      serial: 1,
+      ownerId: victim.id,
+      acquiredAt: Date.now(),
+      resalePriceBux: 250,
+      listedAt: Date.now(),
+    },
+  };
+  repo.state.trades = {
+    'tr-del-1': {
+      id: 'tr-del-1',
+      fromUserId: victim.id,
+      toUserId: peer.id,
+      offerInstanceIds: ['inst-del-1'],
+      offerBux: 0,
+      requestInstanceIds: [],
+      requestBux: 10,
+      status: 'pending',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      expiresAt: Date.now() + 60_000,
+    },
+  };
+  assert.equal(repo.deleteUser(victim.id), true);
+  assert.equal(repo.state.limitedInstances['inst-del-1'].resalePriceBux, null);
+  assert.equal(repo.state.limitedInstances['inst-del-1'].listedAt, null);
+  assert.equal(repo.state.trades['tr-del-1'].status, 'cancelled');
+  assert.deepEqual(peer.blockedUsers, ['other-id']);
+});
+
+test('Block 1 #6: NeonWsAdapter enforces 64 KB maxPayload and extractClientIpFromRequest extracts client IP', async () => {
+  const { NeonWsAdapter, MAX_WS_PAYLOAD_BYTES, extractClientIpFromRequest } = await import('./neon-function');
+  const listeners = new Map<string, Array<(ev: unknown) => void>>();
+  let closedCode: number | undefined;
+  let closedReason: string | undefined;
+  const fakeSock = {
+    readyState: 1,
+    addEventListener(type: string, fn: (ev: unknown) => void) {
+      const arr = listeners.get(type) ?? [];
+      arr.push(fn);
+      listeners.set(type, arr);
+    },
+    send() {},
+    close(code?: number, reason?: string) {
+      closedCode = code;
+      closedReason = reason;
+    },
+  };
+  const adapter = new NeonWsAdapter(fakeSock as unknown as globalThis.WebSocket);
+  let received = 0;
+  adapter.on('message', () => { received++; });
+
+  // Oversized string (> 64 KB) must close with 1009 without emitting 'message'
+  const bigStr = 'x'.repeat(MAX_WS_PAYLOAD_BYTES + 10);
+  for (const fn of listeners.get('message') ?? []) fn({ data: bigStr });
+  assert.equal(received, 0, 'oversized WS payload must not emit message');
+  assert.equal(closedCode, 1009);
+  assert.equal(closedReason, 'Message too big');
+  adapter.close();
+
+  // IP extraction
+  const req1 = new Request('https://example.com/ws', { headers: { 'x-forwarded-for': '203.0.113.5, 10.0.0.1' } });
+  assert.equal(extractClientIpFromRequest(req1), '203.0.113.5');
+  const req2 = new Request('https://example.com/ws', { headers: { 'cf-connecting-ip': '198.51.100.7' } });
+  assert.equal(extractClientIpFromRequest(req2), '198.51.100.7');
+});
+
+test('Block 1 #14: POST /api/places filters NaN from tools and defaults invalid customTools.gravityScale to 0.3', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-place-sanitize-${Date.now()}.json`);
+  const tmpDs = path.join(os.tmpdir(), `rb-place-sanitize-ds-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevDs = process.env.ROADBLOCKS_DATASTORE_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  process.env.ROADBLOCKS_DATASTORE_PATH = tmpDs;
+  delete process.env.DATABASE_URL;
+  const { startServer } = await import('./index');
+  const srv = await startServer(0, { attachWs: false, disableRateLimit: true });
+  try {
+    const base = `http://127.0.0.1:${srv.port}`;
+    const su = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'ToolSanitizer', password: 'password123' }),
+    });
+    const { token } = (await su.json()) as { token: string };
+    const pub = await fetch(`${base}/api/places`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({
+        title: 'Sanitize Test',
+        bricks: [{ x: 0, y: 1, z: 0, sx: 4, sy: 1, sz: 4, colorIdx: 1, mat: 0, flags: 1 }],
+        tools: ['bad', null, '', 2, 999, 1],
+        customTools: [
+          { name: 'Ray', kind: 'projectile', gravityScale: undefined },
+          { name: 'NullG', kind: 'projectile', gravityScale: null },
+          { name: 'Drop', kind: 'projectile', gravityScale: 0 },
+        ],
+      }),
+    });
+    assert.equal(pub.status, 201);
+    const { place } = (await pub.json()) as { place: { tools: number[]; customTools: Array<{ gravityScale: number }> } };
+    assert.deepEqual(place.tools, [2, 1]);
+    assert.equal(place.customTools[0].gravityScale, 0.3, 'undefined/NaN gravityScale must default to 0.3');
+    assert.equal(place.customTools[1].gravityScale, 0.3, 'null gravityScale must default to 0.3');
+    assert.equal(place.customTools[2].gravityScale, 0, 'explicit 0 gravityScale must be preserved');
+  } finally {
+    srv.hub.dispose(); await new Promise<void>((r) => srv.httpServer.close(() => r()));
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevDs === undefined) delete process.env.ROADBLOCKS_DATASTORE_PATH; else process.env.ROADBLOCKS_DATASTORE_PATH = prevDs;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    for (const f of [tmpDb, `${tmpDb}.admin-key`, tmpDs]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
+  }
+});
+
+test('Block 1 #20: scripts/host-pc.mjs includes data/roadblocks-datastore.json in backupDatabase', () => {
+  const src = fs.readFileSync(path.resolve(process.cwd(), 'scripts', 'host-pc.mjs'), 'utf8');
+  assert.ok(src.includes("roadblocks-datastore.json"), 'host-pc.mjs must reference roadblocks-datastore.json');
+  assert.ok(src.includes("backupFileWithRetention(DATASTORE_FILE"), 'backupDatabase must back up DATASTORE_FILE');
 });

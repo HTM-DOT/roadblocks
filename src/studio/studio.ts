@@ -406,6 +406,7 @@ export class RoadblocksStudioEngine {
   private jointSeq = 0;
   public commandHistory: string[] = [];
   private worldDirty = true;
+  public mutationVersion = 0;
 
   // Input state
   private keys = new Set<string>();
@@ -477,6 +478,9 @@ export class RoadblocksStudioEngine {
 
   public setSkybox(preset: SkyboxPresetName | string): void {
     const valid: SkyboxPresetName = (preset && preset in SKYBOX_PRESETS) ? (preset as SkyboxPresetName) : 'classic';
+    if (valid !== this.skybox) {
+      this.mutationVersion += 1;
+    }
     this.skybox = valid;
     this.world.skyboxPreset = valid;
     this.onChange();
@@ -520,6 +524,7 @@ export class RoadblocksStudioEngine {
   }
 
   private markDirty(patchedIndices?: Iterable<number>): void {
+    this.mutationVersion += 1;
     if (patchedIndices) this.patchWorldBricks(patchedIndices);
     else this.worldDirty = true;
     this.onChange();
@@ -1141,6 +1146,7 @@ export class RoadblocksStudioEngine {
         this.clipboardJoints.push({ ...cloneJoint(j), brickA: a, brickB: b });
       }
     }
+    this.onChange();
     return copied.length;
   }
 
@@ -2483,6 +2489,11 @@ export class RoadblocksStudioEngine {
     const isEditing = (el: HTMLElement | null) =>
       !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable);
     if (isEditing(target) || isEditing(active)) return;
+    const inScriptsPane = !!(
+      target?.closest?.('#st-scripts-pane, #st-pane-scripts') ||
+      active?.closest?.('#st-scripts-pane, #st-pane-scripts')
+    );
+    if ((e.ctrlKey || e.metaKey) && (e.code === 'KeyZ' || e.code === 'KeyY') && inScriptsPane) return;
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyZ') { e.preventDefault(); if (e.shiftKey) this.redo(); else this.undo(); return; }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyY') { e.preventDefault(); this.redo(); return; }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyC') { e.preventDefault(); this.copySelected(); return; }

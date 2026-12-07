@@ -1722,3 +1722,462 @@ test('Bloco 2 #5/#6: publishPlace copyLocked, listPlaceGamepasses apiFetch, impo
     if (prevStorage !== undefined) (globalThis as unknown as { localStorage: Storage }).localStorage = prevStorage;
   }
 });
+
+test('Block 1 Cluster C #7: PlatformClient invalidates fullPlaceCache on auth/hydrate transitions and checks updatedAt against communityPlaces', async () => {
+  const mem = new Map<string, string>();
+  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevFetch = globalThis.fetch;
+  (globalThis as unknown as { localStorage: Storage }).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => { mem.set(k, String(v)); },
+    removeItem: (k: string) => { mem.delete(k); },
+    clear: () => { mem.clear(); },
+    key: (i: number) => Array.from(mem.keys())[i] ?? null,
+    get length() { return mem.size; },
+  } as Storage;
+  (globalThis as unknown as { window: unknown }).window = {
+    location: { origin: 'http://localhost:3000', protocol: 'http:', host: 'localhost:3000', hostname: 'localhost', search: '' },
+  };
+
+  try {
+    const { PlatformClient } = await import('./api');
+    const { store } = await import('./store');
+    const client = new PlatformClient();
+    client.appMode = 'online';
+    client.mode = 'online';
+    client.serverUrl = 'http://127.0.0.1:9999';
+    client.token = 'tok-1';
+
+    let placeVersion = 1;
+    let placeFetchCount = 0;
+    const sampleUser = {
+      id: 'usr-c7',
+      username: 'CacheTester',
+      createdAt: 1,
+      tix: 50,
+      roadbux: 10,
+      bio: '',
+      statusBlurb: '',
+      avatar: store.get().avatar,
+      customTShirtId: null,
+      customTShirtPixels: null,
+      ownedHats: [],
+      ownedFaces: [],
+      ownedTShirts: [],
+      ownedCustomTShirts: [],
+      badges: {},
+      favorites: [],
+      votes: {},
+      stats: { totalWins: 0, totalKos: 0, roundsPlayed: 0, obbyBestSec: null, visitsByPlace: {}, recentlyPlayed: [] },
+    };
+
+    const makeSummary = (ver: number) => ({
+      id: 'comm-cache1',
+      creatorId: 'usr-c7',
+      creatorName: 'CacheTester',
+      title: `Place v${ver}`,
+      description: '',
+      genre: 'Obby' as const,
+      maxPlayers: 8,
+      tools: [],
+      brickCount: 1,
+      scriptCount: 0,
+      thumbDataUrl: '',
+      visits: 0,
+      likes: 0,
+      dislikes: 0,
+      favorites: 0,
+      createdAt: 100,
+      updatedAt: ver * 1000,
+    });
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/places/comm-cache1')) {
+        placeFetchCount++;
+        const s = makeSummary(placeVersion);
+        return new Response(JSON.stringify({
+          place: {
+            ...s,
+            bricks: [{ x: 0, y: 1, z: 0, sx: 4, sy: 2, sz: 4, colorIdx: placeVersion, mat: 0, flags: 1 }],
+            thumbCamera: { eye: [10, 10, 10], target: [0, 0, 0] },
+          },
+        }), { status: 200 });
+      }
+      if (url.endsWith('/api/auth/me')) {
+        return new Response(JSON.stringify({ user: sampleUser, dailyStipendAwarded: false }), { status: 200 });
+      }
+      if (url.endsWith('/api/places')) {
+        return new Response(JSON.stringify({ communityPlaces: [makeSummary(placeVersion)], officialCounters: {} }), { status: 200 });
+      }
+      if (url.endsWith('/api/catalog')) {
+        return new Response(JSON.stringify({ customItems: [], sales: {} }), { status: 200 });
+      }
+      if (url.endsWith('/api/feed')) {
+        return new Response(JSON.stringify({ feed: [] }), { status: 200 });
+      }
+      if (url.endsWith('/api/servers')) {
+        return new Response(JSON.stringify({ servers: [] }), { status: 200 });
+      }
+      if (url.endsWith('/api/live')) {
+        return new Response(JSON.stringify({ items: [], notices: [], theme: 'none' }), { status: 200 });
+      }
+      if (url.endsWith('/api/friends')) {
+        return new Response(JSON.stringify({ friends: [], incoming: [], outgoing: [] }), { status: 200 });
+      }
+      if (url.endsWith('/api/notifications')) {
+        return new Response(JSON.stringify({ notifications: [], unread: 0 }), { status: 200 });
+      }
+      if (url.endsWith('/api/trades')) {
+        return new Response(JSON.stringify({ trades: [] }), { status: 200 });
+      }
+      if (url.endsWith('/api/auth/login') || url.endsWith('/api/auth/signup')) {
+        return new Response(JSON.stringify({ token: 'tok-next', user: sampleUser, dailyStipendAwarded: false }), { status: 200 });
+      }
+      if (url.endsWith('/api/auth/logout')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (url.endsWith('/api/places/comm-expired-check/gamepasses')) {
+        return new Response(JSON.stringify({ error: 'Invalid or expired session.' }), { status: 401 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const cache = (client as unknown as { fullPlaceCache: Map<string, unknown> }).fullPlaceCache;
+    client.communityPlaces = [makeSummary(1)];
+
+    // 1. Initial fetch populates cache; second fetch with matching updatedAt hits cache
+    const p1 = await client.fetchPlaceFull('comm-cache1');
+    assert.equal(p1?.title, 'Place v1');
+    assert.equal(placeFetchCount, 1);
+    const p1Cached = await client.fetchPlaceFull('comm-cache1');
+    assert.equal(p1Cached?.title, 'Place v1');
+    assert.equal(placeFetchCount, 1);
+
+    // 2. When communityPlaces has newer updatedAt, fetchPlaceFull invalidates and refetches
+    placeVersion = 2;
+    client.communityPlaces = [makeSummary(2)];
+    const p2 = await client.fetchPlaceFull('comm-cache1');
+    assert.equal(p2?.title, 'Place v2');
+    assert.equal(placeFetchCount, 2);
+
+    // 3. hydrateOnlineState clears fullPlaceCache
+    assert.equal(cache.size, 1);
+    await client.hydrateOnlineState();
+    assert.equal(cache.size, 0, 'hydrateOnlineState must clear fullPlaceCache');
+
+    // 4. login clears fullPlaceCache
+    await client.fetchPlaceFull('comm-cache1');
+    assert.equal(cache.size, 1);
+    await client.login('CacheTester', 'secret123');
+    assert.equal(cache.size, 0, 'login must clear fullPlaceCache');
+
+    // 5. signup clears fullPlaceCache
+    await client.fetchPlaceFull('comm-cache1');
+    assert.equal(cache.size, 1);
+    await client.signup('CacheTester2', 'secret123');
+    assert.equal(cache.size, 0, 'signup must clear fullPlaceCache');
+
+    // 6. logout clears fullPlaceCache
+    await client.fetchPlaceFull('comm-cache1');
+    assert.equal(cache.size, 1);
+    await client.logout();
+    assert.equal(cache.size, 0, 'logout must clear fullPlaceCache');
+
+    // 7. handleExpiredSession (triggered by 401) clears fullPlaceCache
+    client.token = 'tok-expired';
+    client.currentUser = sampleUser;
+    await client.fetchPlaceFull('comm-cache1');
+    assert.equal(cache.size, 1);
+    await assert.rejects(() => client.listPlaceGamepasses('comm-expired-check'), /expired session/i);
+    assert.equal(cache.size, 0, 'handleExpiredSession must clear fullPlaceCache');
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevWindow !== undefined) (globalThis as unknown as { window: unknown }).window = prevWindow;
+    if (prevStorage !== undefined) (globalThis as unknown as { localStorage: Storage }).localStorage = prevStorage;
+  }
+});
+
+test('Block 1 Cluster C #9/#17: lan-signal.mjs preserves sanitized ServerPlayerInfo, enforces registered serverId + host auth, and caps global signals.size', async () => {
+  const net = await import('node:net');
+  const { spawn } = await import('node:child_process');
+  const path = await import('node:path');
+
+  const getFreePort = () =>
+    new Promise<number>((resolve, reject) => {
+      const srv = net.createServer();
+      srv.unref();
+      srv.on('error', reject);
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        const port = typeof addr === 'object' && addr ? addr.port : 0;
+        srv.close(() => resolve(port));
+      });
+    });
+
+  const port = await getFreePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const scriptPath = path.resolve(process.cwd(), 'lan-signal.mjs');
+  const child = spawn(process.execPath, [scriptPath, String(port)], {
+    env: { ...process.env, MAX_SIGNAL_SERVERS: '2' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  try {
+    // Wait until server is ready
+    await new Promise<void>((resolve, reject) => {
+      const deadline = setTimeout(() => reject(new Error('lan-signal.mjs failed to start in time')), 4000);
+      const onData = (chunk: Buffer) => {
+        if (chunk.toString('utf8').includes('Listening on')) {
+          clearTimeout(deadline);
+          child.stdout?.off('data', onData);
+          resolve();
+        }
+      };
+      child.stdout?.on('data', onData);
+      child.once('exit', (code) => {
+        clearTimeout(deadline);
+        reject(new Error(`lan-signal.mjs exited early with code ${code}`));
+      });
+    });
+
+    // #9: Register server with ServerPlayerInfo objects + legacy string player
+    const regRes = await fetch(`${baseUrl}/servers/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        serverId: 'srv-alpha',
+        placeId: 'crossroads',
+        serverName: 'Alpha LAN',
+        hostName: 'Alice',
+        roomCode: 'ALPH',
+        maxPlayers: 8,
+        players: [
+          {
+            name: 'Alice',
+            avatar: { head: 3, torso: 1, leftArm: 0, rightArm: 0, leftLeg: 2, rightLeg: 2, face: 4, hat: 205, tshirt: 12 },
+          },
+          {
+            name: 'BotOne',
+            avatar: { head: 99, torso: -5, leftArm: 2, rightArm: 2, leftLeg: 1, rightLeg: 1, face: 1, hat: 300, tshirt: 3 },
+            isBot: true,
+          },
+          'LegacyBob',
+        ],
+      }),
+    });
+    assert.equal(regRes.status, 200);
+    const { hostToken } = (await regRes.json()) as { ok: boolean; hostToken: string };
+    assert.ok(hostToken.length >= 16);
+
+    const listRes = await fetch(`${baseUrl}/servers`);
+    assert.equal(listRes.status, 200);
+    const listData = (await listRes.json()) as { servers: Array<{ serverId: string; players: Array<{ name: string; avatar: Record<string, number>; isBot?: boolean }> }> };
+    const alpha = listData.servers.find((s) => s.serverId === 'srv-alpha');
+    assert.ok(alpha, 'Registered server should appear in GET /servers');
+    assert.equal(alpha.players.length, 3);
+    assert.equal(alpha.players[0].name, 'Alice');
+    assert.equal(alpha.players[0].avatar.head, 3);
+    assert.equal(alpha.players[0].avatar.hat, 205);
+    assert.equal(alpha.players[0].isBot, undefined);
+    assert.equal(alpha.players[1].name, 'BotOne');
+    assert.equal(alpha.players[1].avatar.head, 23, 'avatar body color clamped to palette max');
+    assert.equal(alpha.players[1].avatar.torso, 0, 'negative avatar color clamped to 0');
+    assert.equal(alpha.players[1].avatar.hat, 255, 'avatar hat clamped to 255');
+    assert.equal(alpha.players[1].isBot, true);
+    assert.equal(alpha.players[2].name, 'LegacyBob');
+    assert.equal(alpha.players[2].avatar.torso, 1);
+
+    // #17: Unregistered serverId rejected with 404 across all /signal endpoints
+    const unknownJoin = await fetch(`${baseUrl}/signal/unknown-srv/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId: 'cli-1' }),
+    });
+    assert.equal(unknownJoin.status, 404);
+    assert.equal((await fetch(`${baseUrl}/signal/unknown-srv/joins`)).status, 404);
+    const unknownOffer = await fetch(`${baseUrl}/signal/unknown-srv/cli-1/offer`, {
+      method: 'POST',
+      body: 'sdp-offer',
+    });
+    assert.equal(unknownOffer.status, 404);
+    assert.equal((await fetch(`${baseUrl}/signal/unknown-srv/cli-1/offer`)).status, 404);
+
+    // #17: Authorized host check preserved on GET /joins and POST /offer
+    const okJoin = await fetch(`${baseUrl}/signal/srv-alpha/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId: 'cli-1' }),
+    });
+    assert.equal(okJoin.status, 200);
+    const badHostJoins = await fetch(`${baseUrl}/signal/srv-alpha/joins`, {
+      headers: { 'X-Host-Token': 'wrong-token' },
+    });
+    assert.equal(badHostJoins.status, 403);
+    const goodHostJoins = await fetch(`${baseUrl}/signal/srv-alpha/joins`, {
+      headers: { 'X-Host-Token': hostToken },
+    });
+    assert.equal(goodHostJoins.status, 200);
+    const badHostOffer = await fetch(`${baseUrl}/signal/srv-alpha/cli-1/offer`, {
+      method: 'POST',
+      headers: { 'X-Host-Token': 'wrong-token' },
+      body: 'sdp-offer',
+    });
+    assert.equal(badHostOffer.status, 403);
+    const goodHostOffer = await fetch(`${baseUrl}/signal/srv-alpha/cli-1/offer`, {
+      method: 'POST',
+      headers: { 'X-Host-Token': hostToken },
+      body: 'sdp-offer',
+    });
+    assert.equal(goodHostOffer.status, 200);
+
+    // #17: Global signals.size cap (MAX_SIGNAL_SERVERS=2) rejects 3rd distinct server with 429
+    for (const sid of ['srv-beta', 'srv-gamma']) {
+      const r = await fetch(`${baseUrl}/servers/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ serverId: sid, placeId: 'crossroads', serverName: sid, hostName: 'Host', players: [] }),
+      });
+      assert.equal(r.status, 200);
+    }
+    const betaJoin = await fetch(`${baseUrl}/signal/srv-beta/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId: 'cli-2' }),
+    });
+    assert.equal(betaJoin.status, 200);
+    const gammaJoin = await fetch(`${baseUrl}/signal/srv-gamma/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId: 'cli-3' }),
+    });
+    assert.equal(gammaJoin.status, 429);
+    const gammaAnswer = await fetch(`${baseUrl}/signal/srv-gamma/cli-3/answer`, {
+      method: 'POST',
+      body: 'sdp-answer',
+    });
+    assert.equal(gammaAnswer.status, 429);
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise<void>((resolve) => {
+      child.once('exit', () => resolve());
+      setTimeout(resolve, 1000);
+    });
+  }
+});
+
+test('Block 1 Cluster C #9/#22: ServerDiscovery normalizes legacy & object players, aborts timed-out pollLanOnce, and ignores stale lanUrl responses', async () => {
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const prevFetch = globalThis.fetch;
+  (globalThis as unknown as { window: unknown }).window = {
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+  };
+
+  const { ServerDiscovery, normalizeServerPlayers } = await import('./discovery');
+  const disc = new ServerDiscovery('');
+
+  try {
+    // #9: normalizeServerPlayers handles both legacy strings and sanitized ServerPlayerInfo objects
+    const normalized = normalizeServerPlayers([
+      'LegacyName',
+      { name: 'Builder', avatar: { head: 5, torso: 6, leftArm: 7, rightArm: 8, leftLeg: 9, rightLeg: 10, face: 2, hat: 210, tshirt: 4 }, isBot: true },
+      { name: 'Malformed', avatar: null },
+      null,
+    ]);
+    assert.equal(normalized.length, 3);
+    assert.equal(normalized[0].name, 'LegacyName');
+    assert.equal(normalized[0].avatar.torso, 1);
+    assert.equal(normalized[1].name, 'Builder');
+    assert.equal(normalized[1].avatar.hat, 210);
+    assert.equal(normalized[1].isBot, true);
+    assert.equal(normalized[2].name, 'Malformed');
+    assert.equal(normalized[2].avatar.head, 0);
+
+    // #22a: pollLanOnce aborts via AbortController timeout and clears lanConnected
+    const internal = disc as unknown as {
+      lanUrl: string;
+      lanConnected: boolean;
+      lanPollTimeoutMs: number;
+      pollLanOnce: () => Promise<void>;
+    };
+    internal.lanUrl = 'http://lan-slow.local:3001';
+    internal.lanConnected = true;
+    internal.lanPollTimeoutMs = 40;
+    let sawAbortSignal = false;
+    let aborted = false;
+    globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        if (init?.signal) {
+          sawAbortSignal = true;
+          init.signal.addEventListener('abort', () => {
+            aborted = true;
+            reject(new Error('Aborted'));
+          });
+        }
+      })) as typeof fetch;
+
+    await internal.pollLanOnce();
+    assert.equal(sawAbortSignal, true, 'pollLanOnce must pass AbortController signal to fetch');
+    assert.equal(aborted, true, 'pollLanOnce must abort when timeout expires');
+    assert.equal(disc.isLanConnected(), false, 'timed-out pollLanOnce must mark LAN disconnected');
+
+    // #22b: pollLanOnce ignores stale response if this.lanUrl changed while fetch was in flight
+    internal.lanUrl = 'http://lan-old.local:3001';
+    internal.lanConnected = true;
+    internal.lanPollTimeoutMs = 2000;
+    let resolveOldFetch!: (r: Response) => void;
+    globalThis.fetch = (() =>
+      new Promise<Response>((resolve) => {
+        resolveOldFetch = resolve;
+      })) as typeof fetch;
+
+    const oldPollPromise = internal.pollLanOnce();
+    // Switch lanUrl before the old fetch resolves
+    internal.lanUrl = 'http://lan-new.local:3002';
+    resolveOldFetch(
+      new Response(
+        JSON.stringify({
+          servers: [
+            {
+              serverId: 'stale-srv',
+              placeId: 'crossroads',
+              serverName: 'Stale',
+              hostName: 'OldHost',
+              roomCode: 'OLD1',
+              maxPlayers: 8,
+              players: ['OldPlayer'],
+              state: 'In Game',
+            },
+          ],
+        }),
+        { status: 200 }
+      )
+    );
+    await oldPollPromise;
+    assert.equal(disc.getAllServers().length, 0, 'stale pollLanOnce response must not be applied after lanUrl changed');
+
+    // #22c: pollLanOnce error for stale lanUrl must not clear new lanConnected state
+    internal.lanUrl = 'http://lan-old.local:3001';
+    internal.lanConnected = true;
+    let rejectOldFetch!: (e: Error) => void;
+    globalThis.fetch = (() =>
+      new Promise<Response>((_resolve, reject) => {
+        rejectOldFetch = reject;
+      })) as typeof fetch;
+
+    const oldErrPoll = internal.pollLanOnce();
+    internal.lanUrl = 'http://lan-new.local:3002';
+    internal.lanConnected = true;
+    rejectOldFetch(new Error('network down'));
+    await oldErrPoll;
+    assert.equal(disc.isLanConnected(), true, 'stale pollLanOnce error must not clear new lanUrl connection state');
+  } finally {
+    disc.dispose();
+    globalThis.fetch = prevFetch;
+    if (prevWindow !== undefined) (globalThis as unknown as { window: unknown }).window = prevWindow;
+  }
+});

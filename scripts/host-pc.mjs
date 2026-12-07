@@ -10,6 +10,7 @@ import path from 'node:path';
 const ROOT = process.cwd();
 const PORT = Number(process.env.PORT || 3000);
 const DATA_FILE = path.join(ROOT, 'data', 'roadblocks.json');
+const DATASTORE_FILE = path.join(ROOT, 'data', 'roadblocks-datastore.json');
 const BACKUP_DIR = path.join(ROOT, 'data', 'backups');
 const MAX_BACKUPS = 10;
 const DISCOVERY_BRANCH = 'server-endpoint';
@@ -49,22 +50,27 @@ function findTailscaleFunnel() {
   }
 }
 
+function backupFileWithRetention(srcFile, prefix, stamp) {
+  if (!fs.existsSync(srcFile)) return;
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  const dest = path.join(BACKUP_DIR, `${prefix}-${stamp}.json`);
+  fs.copyFileSync(srcFile, dest);
+  const files = fs
+    .readdirSync(BACKUP_DIR)
+    .filter((f) => f.startsWith(`${prefix}-`) && f.endsWith('.json') && (prefix !== 'roadblocks' || !f.startsWith('roadblocks-datastore-')))
+    .sort();
+  while (files.length > MAX_BACKUPS) {
+    const old = files.shift();
+    if (old) fs.unlinkSync(path.join(BACKUP_DIR, old));
+  }
+  console.log(`[host-pc] Backup saved: data/backups/${path.basename(dest)}`);
+}
+
 function backupDatabase() {
-  if (!fs.existsSync(DATA_FILE)) return;
   try {
-    fs.mkdirSync(BACKUP_DIR, { recursive: true });
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    const dest = path.join(BACKUP_DIR, `roadblocks-${stamp}.json`);
-    fs.copyFileSync(DATA_FILE, dest);
-    const files = fs
-      .readdirSync(BACKUP_DIR)
-      .filter((f) => f.startsWith('roadblocks-') && f.endsWith('.json'))
-      .sort();
-    while (files.length > MAX_BACKUPS) {
-      const old = files.shift();
-      if (old) fs.unlinkSync(path.join(BACKUP_DIR, old));
-    }
-    console.log(`[host-pc] Backup saved: data/backups/${path.basename(dest)}`);
+    backupFileWithRetention(DATA_FILE, 'roadblocks', stamp);
+    backupFileWithRetention(DATASTORE_FILE, 'roadblocks-datastore', stamp);
   } catch (err) {
     console.warn('[host-pc] Backup warning:', err instanceof Error ? err.message : String(err));
   }

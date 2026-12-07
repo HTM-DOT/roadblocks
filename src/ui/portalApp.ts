@@ -196,6 +196,7 @@ export class BloxPortalApp {
   private activeStudioHandle: StudioMountHandle | null = null;
   private activeClient: InPageGameClient | null = null;
   private joiningCancelled = false;
+  private launchSeq = 0;
   private renderSeq = 0;
   private detailTabSeq = 0;
   private thumbHydrateSeq = 0;
@@ -3294,16 +3295,31 @@ export class BloxPortalApp {
       const outfits = platformApi.getActiveOutfits();
       host.innerHTML = renderSavedOutfitsPanelHtml(outfits);
       cancelOutfitsHydrate = hydrateSavedOutfitsAvatars(host, outfits);
-      host.querySelector('#av-save-outfit-form')?.addEventListener('submit', async (e) => {
+      const saveOutfitForm = host.querySelector<HTMLFormElement>('#av-save-outfit-form');
+      let savingOutfit = false;
+      saveOutfitForm?.addEventListener('submit', async (e) => {
         e.preventDefault();
+        if (savingOutfit) return;
         if (!platformApi.isOfflineMode() && !platformApi.currentUser) { this.openAuthModal(); return; }
         const inp = host.querySelector('#av-outfit-name') as HTMLInputElement;
+        const submitBtn = saveOutfitForm.querySelector<HTMLButtonElement>('button[type="submit"]');
+        savingOutfit = true;
+        if (submitBtn) {
+          submitBtn.disabled = true;
+          submitBtn.setAttribute('aria-busy', 'true');
+        }
         try {
           const saved = await platformApi.saveCurrentOutfit(inp.value);
           this.showToast(`Saved outfit "${saved.name}"!`);
           wireOutfits();
         } catch (err) {
           this.showToast((err as Error).message);
+        } finally {
+          savingOutfit = false;
+          if (submitBtn && submitBtn.isConnected) {
+            submitBtn.disabled = false;
+            submitBtn.removeAttribute('aria-busy');
+          }
         }
       });
       host.querySelectorAll<HTMLButtonElement>('[data-wear-outfit]').forEach((btn) => {
@@ -4153,6 +4169,7 @@ export class BloxPortalApp {
   }
 
   public async launchGame(req: LaunchRequest, keepModal = false): Promise<void> {
+    const myLaunchSeq = ++this.launchSeq;
     if (this.activeClient) { this.activeClient.dispose(); this.activeClient = null; }
     this.teardownActiveView();
     thumbModCache?.disposeThumbnailRenderer();
@@ -4160,6 +4177,9 @@ export class BloxPortalApp {
 
     const official = PLACE_BY_ID[req.placeId as PlaceId];
     const customPlace = req.customPlace || (official ? (await loadOfficialPlaceRecord(official.id)) || undefined : (await platformApi.fetchPlaceFull(req.placeId)) || undefined);
+    if (myLaunchSeq !== this.launchSeq) return;
+    if (this.joiningCancelled) { this.renderPage(); return; }
+
     const title = customPlace?.title || official?.title || req.placeId;
     const thumb = customPlace?.thumbDataUrl || (official ? getCachedPlaceThumbSync(official.id, 0) || '' : '');
     const serverLabel = req.serverName || req.targetServer?.serverName || (req.mode.startsWith('ws') ? 'Roadblocks Online Server' : 'Solo + AI Bots');
@@ -4170,18 +4190,20 @@ export class BloxPortalApp {
     });
 
     await new Promise((r) => window.setTimeout(r, 100));
+    if (myLaunchSeq !== this.launchSeq) return;
     if (this.joiningCancelled) { this.renderPage(); return; }
     setStatus(`Connecting to ${serverLabel}...`);
 
     const wasStudioTest = !!req.isStudioTest;
     const { InPageGameClient } = await import('./gameClient');
+    if (myLaunchSeq !== this.launchSeq) return;
     if (this.joiningCancelled) { this.renderPage(); return; }
     const client = new InPageGameClient(
       document.body,
       { ...req, customPlace },
       this.discovery,
       (summary: SessionSummary) => {
-        this.activeClient = null;
+        if (this.activeClient === client) this.activeClient = null;
         if (wasStudioTest) {
           this.navigate('studio', { studioPlace: this.editingStudioPlace });
         } else {
@@ -4192,7 +4214,7 @@ export class BloxPortalApp {
         }
       },
       (targetPlaceId: string) => {
-        this.activeClient = null;
+        if (this.activeClient === client) this.activeClient = null;
         this.playBestServer(targetPlaceId);
       },
       (summary: SessionSummary) => {
@@ -4202,22 +4224,27 @@ export class BloxPortalApp {
       }
     );
 
+    const prevClient = this.activeClient as InPageGameClient | null;
+    if (prevClient) { prevClient.dispose(); this.activeClient = null; }
     this.activeClient = client;
     try {
       await client.start();
     } catch (err) {
       client.dispose();
-      this.activeClient = null;
+      if (this.activeClient === client) this.activeClient = null;
+      if (myLaunchSeq !== this.launchSeq) return;
       if (!keepModal) this.clearModal();
       this.renderPage();
       this.showToast(`Connection failed: ${(err as Error).message}`);
       return;
     }
 
+    if (myLaunchSeq !== this.launchSeq) { client.dispose(); if (this.activeClient === client) this.activeClient = null; return; }
     if (this.joiningCancelled) { client.dispose(); if (this.activeClient === client) this.activeClient = null; this.renderPage(); return; }
     if (!keepModal) {
       setStatus('Loading 3D Brickworld...');
       await new Promise((r) => window.setTimeout(r, 110));
+      if (myLaunchSeq !== this.launchSeq) { client.dispose(); if (this.activeClient === client) this.activeClient = null; return; }
       if (this.joiningCancelled) { client.dispose(); if (this.activeClient === client) this.activeClient = null; this.renderPage(); return; }
       this.clearModal();
     }

@@ -33,10 +33,13 @@ interface WsClient {
   kicked?: boolean;
   voluntaryLeave?: boolean;
   controlQueue?: Promise<void>;
+  ctrlPending?: number;
 }
 
 const MAX_BUS_QUEUE = 512;
 const BIN_MAX_FRAMES_PER_SEC = 120;
+const MAX_CTRL_QUEUE_DEPTH = 32;
+const MAX_SESSION_TOKENS = 4096;
 
 interface SharedMember {
   id: string;
@@ -103,6 +106,8 @@ type BusMessage =
   | { kind: 'room_dispose'; from: string; seq?: number; roomId: string }
   | { kind: 'json'; from: string; seq?: number; toClientId?: string; toUserId?: string; data: unknown }
   | { kind: 'gamepass_grant'; from: string; seq?: number; userId: string; passId: string }
+  | { kind: 'verified_session'; from: string; seq?: number; userId: string; summary: PlayerRoomSessionSummary }
+  | { kind: 'verified_session_consumed'; from: string; seq?: number; userId: string; placeId: string }
   | { kind: 'chunk'; from: string; seq?: number; id: string; idx: number; total: number; data: string };
 
 let ephemeralHmacSecret: string | null = null;
@@ -282,6 +287,7 @@ export class WsRoomHub {
     this.rxChunks.clear();
     this.lastRxBinSeq.clear();
     this.recentEndedSessions.clear();
+    this.sessionTokens.clear();
     for (const gr of this.gameRooms.values()) {
       void gr.dispose();
     }
@@ -434,6 +440,13 @@ export class WsRoomHub {
           CREATE TABLE IF NOT EXISTS roadblocks_live_rooms (
             server_id TEXT PRIMARY KEY,
             payload JSONB NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+          );
+          CREATE TABLE IF NOT EXISTS roadblocks_verified_sessions (
+            session_key TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL,
+            place_id TEXT NOT NULL,
+            summary JSONB NOT NULL,
             updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
           );
         `);
@@ -677,6 +690,16 @@ export class WsRoomHub {
 
     if (msg.kind === 'datastore_invalidate') {
       this.invalidatePlaceDataStoreLocal(msg.placeId, msg.opts);
+      return;
+    }
+
+    if (msg.kind === 'verified_session') {
+      this.mergeEndedSessionLocal(msg.userId, msg.summary);
+      return;
+    }
+
+    if (msg.kind === 'verified_session_consumed') {
+      this.recentEndedSessions.delete(`${msg.userId}:${msg.placeId}`);
       return;
     }
 
@@ -1036,13 +1059,29 @@ export class WsRoomHub {
         this.handleBinaryFrame(client, data);
       } else {
         const raw = data.toString();
+        let isLeaveRoom = false;
         try {
           const peek = JSON.parse(raw) as { type?: unknown };
-          if (peek && peek.type === 'leave_room') client.voluntaryLeave = true;
+          if (peek && peek.type === 'leave_room') {
+            client.voluntaryLeave = true;
+            isLeaveRoom = true;
+          }
         } catch { /* ignore */ }
+        const now = Date.now();
+        if (!client.ctrlWindowStart || now - client.ctrlWindowStart >= 1000) {
+          client.ctrlWindowStart = now;
+          client.ctrlCount = 0;
+        }
+        if (!isLeaveRoom && ++(client.ctrlCount!) > 30) return;
+        const pending = client.ctrlPending || 0;
+        if (!isLeaveRoom && pending >= MAX_CTRL_QUEUE_DEPTH) return;
+        client.ctrlPending = pending + 1;
         client.controlQueue = (client.controlQueue ?? Promise.resolve())
           .then(() => this.handleControlMessage(client, raw))
-          .catch(() => { /* isolate per-message errors so client queue never stalls */ });
+          .catch(() => { /* isolate per-message errors so client queue never stalls */ })
+          .finally(() => {
+            client.ctrlPending = Math.max(0, (client.ctrlPending || 1) - 1);
+          });
       }
     });
 
@@ -1158,11 +1197,6 @@ export class WsRoomHub {
   private async handleControlMessage(client: WsClient, raw: string): Promise<void> {
     if (!this.isClientConnected(client)) return;
     const now = Date.now();
-    if (!client.ctrlWindowStart || now - client.ctrlWindowStart >= 1000) {
-      client.ctrlWindowStart = now;
-      client.ctrlCount = 0;
-    }
-    if (++(client.ctrlCount!) > 30) return;
 
     let msg: Record<string, unknown>;
     try {
@@ -1247,6 +1281,10 @@ export class WsRoomHub {
         await this.repo.reloadFromBackend();
         if (!this.isClientConnected(client)) return;
       }
+      if (!PLACE_BY_ID[placeId as PlaceId] && !this.repo.state.places[placeId]) {
+        this.sendJson(client.ws, { type: 'room_error', error: 'Place not found.' });
+        return;
+      }
       const placeTitle = String(msg.placeTitle || placeId).slice(0, 48);
       const serverName = String(msg.serverName || `${client.username}'s ${placeTitle}`).slice(0, 48);
       const maxPlayers = Math.min(MAX_PLAYERS, Math.max(2, Number(msg.maxPlayers) || MAX_PLAYERS));
@@ -1283,7 +1321,7 @@ export class WsRoomHub {
 
       // Spawn authoritative ServerGameRoom on this isolate (runs physics + server-only scripts!)
       const gameRoom = this.createGameRoom(serverId, placeId);
-      this.sessionTokens.set(sessionToken, {
+      this.storeSessionToken(sessionToken, {
         serverId,
         slot: 0,
         clientId: client.id,
@@ -1388,7 +1426,7 @@ export class WsRoomHub {
       client.roomJoined = true;
       client.voluntaryLeave = false;
 
-      this.sessionTokens.set(sessionToken, {
+      this.storeSessionToken(sessionToken, {
         serverId: room.serverId,
         slot: freeSlot,
         clientId: client.id,
@@ -1691,6 +1729,7 @@ export class WsRoomHub {
       return { action: 'delete', result: true };
     });
     if (!deleted) return;
+    this.deleteSessionTokensForRoom(serverId);
     const localGameRoom = this.gameRooms.get(serverId);
     if (localGameRoom) {
       this.gameRooms.delete(serverId);
@@ -1761,6 +1800,9 @@ export class WsRoomHub {
       };
     });
     if (!leaveRes.found) return;
+    if (!useGrace) {
+      this.deleteSessionTokensForClient(client.id, leaveRes.serverId);
+    }
 
     const localGameRoom = this.gameRooms.get(leaveRes.serverId);
     if (localGameRoom) {
@@ -1774,6 +1816,7 @@ export class WsRoomHub {
         this.scheduleEmptyRoomDisposal(leaveRes.serverId, leaveRes.wasServerHost);
       } else {
         this.cancelEmptyRoomGraceTimer(leaveRes.serverId);
+        this.deleteSessionTokensForRoom(leaveRes.serverId);
         if (localGameRoom) {
           this.gameRooms.delete(leaveRes.serverId);
           await localGameRoom.dispose();
@@ -1833,21 +1876,62 @@ export class WsRoomHub {
     return list;
   }
 
-  private recordEndedSession(userId: string, summary: PlayerRoomSessionSummary): void {
+  private storeSessionToken(
+    token: string,
+    entry: { serverId: string; slot: number; clientId: string; userId: string | null; username: string; avatar: AvatarConfig; customTShirtPixels: number[] | null; expiresAt: number }
+  ): void {
+    const now = Date.now();
+    if (this.sessionTokens.size >= MAX_SESSION_TOKENS) {
+      for (const [k, v] of this.sessionTokens.entries()) {
+        if (now > v.expiresAt) this.sessionTokens.delete(k);
+      }
+      while (this.sessionTokens.size >= MAX_SESSION_TOKENS) {
+        const oldest = this.sessionTokens.keys().next().value;
+        if (oldest === undefined) break;
+        this.sessionTokens.delete(oldest);
+      }
+    }
+    this.sessionTokens.delete(token);
+    this.sessionTokens.set(token, entry);
+  }
+
+  private deleteSessionTokensForRoom(serverId: string): void {
+    for (const [tok, rec] of this.sessionTokens.entries()) {
+      if (rec.serverId === serverId) this.sessionTokens.delete(tok);
+    }
+  }
+
+  private deleteSessionTokensForClient(clientId: string, serverId?: string): void {
+    for (const [tok, rec] of this.sessionTokens.entries()) {
+      if (rec.clientId === clientId && (!serverId || rec.serverId === serverId)) {
+        this.sessionTokens.delete(tok);
+      }
+    }
+  }
+
+  private mergeSessionSummaries(a: PlayerRoomSessionSummary, b: PlayerRoomSessionSummary): PlayerRoomSessionSummary {
+    return {
+      placeId: a.placeId,
+      kos: a.kos + b.kos,
+      wins: a.wins + b.wins,
+      rounds: a.rounds + b.rounds,
+      sentChat: a.sentChat || b.sentChat,
+      obbyBestSec:
+        a.obbyBestSec === null
+          ? b.obbyBestSec
+          : b.obbyBestSec === null
+            ? a.obbyBestSec
+            : Math.min(a.obbyBestSec, b.obbyBestSec),
+    };
+  }
+
+  private mergeEndedSessionLocal(userId: string, summary: PlayerRoomSessionSummary): void {
     const now = Date.now();
     const key = `${userId}:${summary.placeId}`;
     const existing = this.recentEndedSessions.get(key);
     if (existing && now - existing.endedAt <= 60_000) {
-      existing.kos += summary.kos;
-      existing.wins += summary.wins;
-      existing.rounds += summary.rounds;
-      existing.sentChat = existing.sentChat || summary.sentChat;
-      if (summary.obbyBestSec !== null) {
-        existing.obbyBestSec = existing.obbyBestSec === null
-          ? summary.obbyBestSec
-          : Math.min(existing.obbyBestSec, summary.obbyBestSec);
-      }
-      existing.endedAt = now;
+      const merged = this.mergeSessionSummaries(existing, summary);
+      this.recentEndedSessions.set(key, { ...merged, endedAt: now });
       return;
     }
     if (this.recentEndedSessions.size >= 512) {
@@ -1861,6 +1945,114 @@ export class WsRoomHub {
       }
     }
     this.recentEndedSessions.set(key, { ...summary, endedAt: now });
+  }
+
+  private async persistEndedSessionToPg(userId: string, summary: PlayerRoomSessionSummary): Promise<void> {
+    if (!(await this.ensurePgSchema())) return;
+    const key = `${userId}:${summary.placeId}`;
+    try {
+      await this.pgPool!.query(
+        `INSERT INTO roadblocks_verified_sessions (session_key, user_id, place_id, summary, updated_at)
+         VALUES ($1, $2, $3, $4::jsonb, NOW())
+         ON CONFLICT (session_key) DO UPDATE SET
+           summary = CASE
+             WHEN roadblocks_verified_sessions.updated_at > NOW() - INTERVAL '60 seconds' THEN
+               jsonb_build_object(
+                 'placeId', EXCLUDED.summary->>'placeId',
+                 'kos', COALESCE((roadblocks_verified_sessions.summary->>'kos')::int, 0) + COALESCE((EXCLUDED.summary->>'kos')::int, 0),
+                 'wins', COALESCE((roadblocks_verified_sessions.summary->>'wins')::int, 0) + COALESCE((EXCLUDED.summary->>'wins')::int, 0),
+                 'rounds', COALESCE((roadblocks_verified_sessions.summary->>'rounds')::int, 0) + COALESCE((EXCLUDED.summary->>'rounds')::int, 0),
+                 'sentChat', COALESCE((roadblocks_verified_sessions.summary->>'sentChat')::boolean, false) OR COALESCE((EXCLUDED.summary->>'sentChat')::boolean, false),
+                 'obbyBestSec', CASE
+                   WHEN roadblocks_verified_sessions.summary->>'obbyBestSec' IS NULL THEN EXCLUDED.summary->'obbyBestSec'
+                   WHEN EXCLUDED.summary->>'obbyBestSec' IS NULL THEN roadblocks_verified_sessions.summary->'obbyBestSec'
+                   ELSE to_jsonb(LEAST((roadblocks_verified_sessions.summary->>'obbyBestSec')::double precision, (EXCLUDED.summary->>'obbyBestSec')::double precision))
+                 END
+               )
+             ELSE EXCLUDED.summary
+           END,
+           updated_at = NOW()`,
+        [key, userId, summary.placeId, JSON.stringify(summary)]
+      );
+    } catch (err) {
+      console.warn('[WsRoomHub] persistEndedSessionToPg failed:', (err as Error).message);
+    }
+  }
+
+  private recordEndedSession(userId: string, summary: PlayerRoomSessionSummary): void {
+    this.mergeEndedSessionLocal(userId, summary);
+    if (this.pgPool) {
+      void this.persistEndedSessionToPg(userId, summary);
+    }
+    if (this.busAdapter || this.pgPool) {
+      this.publishBus({ kind: 'verified_session', from: this.isolateId, userId, summary });
+    }
+  }
+
+  private consumeActiveRoomSessionLocal(userId: string, placeId: string): PlayerRoomSessionSummary | null {
+    for (const gr of this.gameRooms.values()) {
+      if (gr.placeId !== placeId) continue;
+      const active = gr.consumePlayerSessionSummary(userId);
+      if (active) return active;
+    }
+    return null;
+  }
+
+  private consumeEndedSessionLocal(userId: string, placeId: string): PlayerRoomSessionSummary | null {
+    const now = Date.now();
+    const key = `${userId}:${placeId}`;
+    const recentRaw = this.recentEndedSessions.get(key);
+    if (recentRaw) this.recentEndedSessions.delete(key);
+    if (!recentRaw || now - recentRaw.endedAt > 60_000) return null;
+    return {
+      placeId: recentRaw.placeId,
+      kos: recentRaw.kos,
+      wins: recentRaw.wins,
+      rounds: recentRaw.rounds,
+      sentChat: recentRaw.sentChat,
+      obbyBestSec: recentRaw.obbyBestSec,
+    };
+  }
+
+  public async consumeVerifiedSessionAsync(userId: string, placeId: string): Promise<PlayerRoomSessionSummary | null> {
+    if (!userId || !placeId) return null;
+    const active = this.consumeActiveRoomSessionLocal(userId, placeId);
+    const localEnded = this.consumeEndedSessionLocal(userId, placeId);
+    let pgEnded: PlayerRoomSessionSummary | null = null;
+    if (this.pgPool && (await this.ensurePgSchema())) {
+      const key = `${userId}:${placeId}`;
+      try {
+        const res = await this.pgPool.query(
+          `DELETE FROM roadblocks_verified_sessions
+           WHERE session_key = $1 AND updated_at > NOW() - INTERVAL '60 seconds'
+           RETURNING summary`,
+          [key]
+        );
+        if (res.rows[0]?.summary) {
+          pgEnded = res.rows[0].summary as PlayerRoomSessionSummary;
+        }
+      } catch (err) {
+        console.warn('[WsRoomHub] consumeVerifiedSessionAsync PG query failed:', (err as Error).message);
+      }
+    }
+    // Postgres is authoritative for ended sessions when present; never sum localEnded + pgEnded (avoids 2x inflation).
+    const ended = pgEnded ?? localEnded;
+    const result = active && ended ? this.mergeSessionSummaries(active, ended) : (active ?? ended);
+    if (result && (this.busAdapter || this.pgPool)) {
+      this.publishBus({ kind: 'verified_session_consumed', from: this.isolateId, userId, placeId });
+    }
+    return result;
+  }
+
+  public async restoreVerifiedSessionAsync(userId: string, summary: PlayerRoomSessionSummary): Promise<void> {
+    if (!userId || !summary?.placeId) return;
+    this.mergeEndedSessionLocal(userId, summary);
+    if (this.pgPool) {
+      await this.persistEndedSessionToPg(userId, summary);
+    }
+    if (this.busAdapter || this.pgPool) {
+      this.publishBus({ kind: 'verified_session', from: this.isolateId, userId, summary });
+    }
   }
 
   public consumeVerifiedSession(userId: string, placeId: string): PlayerRoomSessionSummary | null {

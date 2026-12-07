@@ -13,6 +13,7 @@ import {
   sanitizeLiveDecalLayers,
   type LiveDecalLayer,
 } from './liveDecals';
+import { encodeQR } from './qrcode';
 
 test('sanitizeLiveDecalLayers validates all 5 shapes and rejects invalid inputs', () => {
   const valid: LiveDecalLayer[] = [
@@ -146,4 +147,48 @@ test('Block 2: rebuildLiveDecalAtlas frees atlasPixels=null when empty and raste
   } finally {
     rebuildLiveDecalAtlas(new Map(), new Map());
   }
+});
+
+test('Block 2 #19: degenerate triangles in sdTriangle do not fill the tile', () => {
+  const cases: { name: string; layer: LiveDecalLayer }[] = [
+    { name: 'all vertices coincident', layer: { s: 'tri', p: [0, 0], p2: [0, 0], p3: [0, 0], c: '#ff0000' } },
+    { name: 'two vertices coincident', layer: { s: 'tri', p: [-0.2, 0], p2: [-0.2, 0], p3: [0.2, 0], c: '#00ff00' } },
+    { name: 'collinear zero-area vertices', layer: { s: 'tri', p: [-0.25, 0], p2: [0, 0], p3: [0.25, 0], c: '#0000ff' } },
+  ];
+  for (const tc of cases) {
+    const tile = rasterizeLiveDecal([tc.layer], LIVE_DECAL_TSHIRT_RANGE, LIVE_DECAL_TILE);
+    let nonZeroAlpha = 0;
+    for (let i = 3; i < tile.length; i += 4) {
+      if (tile[i] > 0) nonZeroAlpha++;
+    }
+    assert.equal(nonZeroAlpha, 0, `${tc.name} must not fill any pixels (got ${nonZeroAlpha})`);
+  }
+});
+
+test('Block 2 #1 & #9: QR encoder preserves timing pattern at (8,6)/(6,8) and rejects payloads > 458 bytes', () => {
+  // #1: Verify timing pattern modules (8, 6) and (6, 8) and full timing rows/cols across versions
+  for (const payload of ['HI', 'Z_TEST_WEBRTC_SDP_INVITE_CODE_12345', 'X'.repeat(200), 'A'.repeat(458)]) {
+    const qr = encodeQR(payload);
+    assert.equal(qr.modules[6 * qr.size + 8], 1, `timing module (8,6) must be dark for len=${payload.length}`);
+    assert.equal(qr.modules[8 * qr.size + 6], 1, `timing module (6,8) must be dark for len=${payload.length}`);
+    for (let i = 8; i < qr.size - 8; i++) {
+      const expected = i % 2 === 0 ? 1 : 0;
+      assert.equal(qr.modules[6 * qr.size + i], expected, `horizontal timing (${i},6) mismatch for len=${payload.length}`);
+      assert.equal(qr.modules[i * qr.size + 6], expected, `vertical timing (6,${i}) mismatch for len=${payload.length}`);
+    }
+  }
+
+  // #9: Exact max capacity (458 bytes) succeeds; >458 bytes throws explicit RangeError
+  assert.doesNotThrow(() => encodeQR('A'.repeat(458)));
+  assert.throws(
+    () => encodeQR('A'.repeat(459)),
+    (err: unknown) => err instanceof RangeError && /459 bytes exceeds maximum capacity of 458 bytes/.test(err.message),
+    '459-byte ASCII payload must throw RangeError instead of silently truncating'
+  );
+  // Multi-byte UTF-8: 230 x 'é' = 460 UTF-8 bytes > 458
+  assert.throws(
+    () => encodeQR('é'.repeat(230)),
+    (err: unknown) => err instanceof RangeError && /460 bytes exceeds maximum capacity of 458 bytes/.test(err.message),
+    'multi-byte UTF-8 payload exceeding 458 bytes must throw RangeError'
+  );
 });

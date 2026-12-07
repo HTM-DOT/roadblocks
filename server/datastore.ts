@@ -24,6 +24,14 @@ const TAG_MAX_KEYS = 512;
 const TAG_MAX_BYTES = 64 * 1024;
 const RESERVED_DATASTORE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
+export class DataStoreLimitError extends Error {
+  public readonly status = 413;
+  constructor(message = 'Global DataStore limit exceeded.') {
+    super(message);
+    this.name = 'DataStoreLimitError';
+  }
+}
+
 export function sanitizeDataStoreKey(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const k = raw.trim();
@@ -208,17 +216,18 @@ export class InMemoryDataStore implements DataStoreBackend {
   }
 
   public async setLeaderboardScore(placeId: string, boardKey: string, userId: string, username: string, score: number): Promise<void> {
-    if (!Number.isFinite(score)) return;
+    const cleanBoard = sanitizeDataStoreKey(boardKey);
+    if (!cleanBoard || !Number.isFinite(score)) return;
     let places = this.boards.get(placeId);
     if (!places) {
       places = new Map();
       this.boards.set(placeId, places);
     }
-    let board = places.get(boardKey);
+    let board = places.get(cleanBoard);
     if (!board) {
       if (places.size >= BOARDS_MAX_PER_PLACE) return;
       board = new Map();
-      places.set(boardKey, board);
+      places.set(cleanBoard, board);
     }
     board.set(userId, { username, score, seq: ++this.seq });
     this.scheduleSave();
@@ -302,7 +311,14 @@ export class InMemoryDataStore implements DataStoreBackend {
     const out: Record<string, LeaderboardEntry[]> = {};
     if (!places) return out;
     for (const boardKey of places.keys()) {
-      out[boardKey] = await this.getLeaderboardTop(placeId, boardKey, topLimit);
+      const cleanBoard = sanitizeDataStoreKey(boardKey);
+      if (!cleanBoard) continue;
+      Object.defineProperty(out, cleanBoard, {
+        value: await this.getLeaderboardTop(placeId, cleanBoard, topLimit),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   }
@@ -319,12 +335,17 @@ export class InMemoryDataStore implements DataStoreBackend {
     if (val === null) {
       if (!Object.prototype.hasOwnProperty.call(next, cleanKey)) return;
       delete next[cleanKey];
-    } else {
-      const cleanVal = sanitizeDataStoreValue(val);
-      if (cleanVal === null) return;
-      Object.defineProperty(next, cleanKey, { value: cleanVal, enumerable: true, writable: true, configurable: true });
+      w.globalVars = next;
+      this.scheduleSave();
+      return;
     }
-    w.globalVars = fitRecord(primitiveEntries(next), GLOBAL_MAX_KEYS, GLOBAL_MAX_BYTES);
+    const cleanVal = sanitizeDataStoreValue(val);
+    if (cleanVal === null) return;
+    Object.defineProperty(next, cleanKey, { value: cleanVal, enumerable: true, writable: true, configurable: true });
+    if (Object.keys(next).length > GLOBAL_MAX_KEYS || Buffer.byteLength(JSON.stringify(next), 'utf8') > GLOBAL_MAX_BYTES) {
+      throw new DataStoreLimitError(`Global DataStore limit exceeded (max ${GLOBAL_MAX_KEYS} keys / ${GLOBAL_MAX_BYTES} bytes).`);
+    }
+    w.globalVars = next;
     this.scheduleSave();
   }
 }
@@ -406,20 +427,21 @@ export class PostgresDataStore implements DataStoreBackend {
 
   // shortcut: board-count check and insert are not one transaction, so two racing first-writes can exceed 8 boards; upgrade to a CTE/advisory lock if that matters.
   public async setLeaderboardScore(placeId: string, boardKey: string, userId: string, username: string, score: number): Promise<void> {
-    if (!Number.isFinite(score)) return;
+    const cleanBoard = sanitizeDataStoreKey(boardKey);
+    if (!cleanBoard || !Number.isFinite(score)) return;
     await this.ensureTables();
     const boards = await this.pool.query(
       `SELECT DISTINCT board_key FROM roadblocks_place_leaderboard WHERE place_id = $1`,
       [placeId]
     );
-    const known = boards.rows.some((r) => r.board_key === boardKey);
+    const known = boards.rows.some((r) => r.board_key === cleanBoard);
     if (!known && boards.rows.length >= BOARDS_MAX_PER_PLACE) return;
     await this.pool.query(
       `INSERT INTO roadblocks_place_leaderboard (place_id, board_key, user_id, username, score, updated_at)
        VALUES ($1, $2, $3, $4, $5, NOW())
        ON CONFLICT (place_id, board_key, user_id)
        DO UPDATE SET username = EXCLUDED.username, score = EXCLUDED.score, updated_at = NOW()`,
-      [placeId, boardKey, userId, username, score]
+      [placeId, cleanBoard, userId, username, score]
     );
   }
 
@@ -554,8 +576,14 @@ export class PostgresDataStore implements DataStoreBackend {
     );
     const out: Record<string, LeaderboardEntry[]> = {};
     for (const r of res.rows) {
-      const bk = String(r.board_key);
-      out[bk] = await this.getLeaderboardTop(placeId, bk, topLimit);
+      const bk = sanitizeDataStoreKey(String(r.board_key));
+      if (!bk) continue;
+      Object.defineProperty(out, bk, {
+        value: await this.getLeaderboardTop(placeId, bk, topLimit),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     return out;
   }
@@ -583,14 +611,18 @@ export class PostgresDataStore implements DataStoreBackend {
     const cleanVal = sanitizeDataStoreValue(val);
     if (cleanVal === null) return;
     const patch = JSON.stringify({ [cleanKey]: cleanVal });
-    await this.pool.query(
+    const res = await this.pool.query(
       `UPDATE roadblocks_world_state
        SET global_vars = global_vars || $2::jsonb,
            updated_at = NOW()
        WHERE place_id = $1
          AND (SELECT COUNT(*) FROM jsonb_object_keys(global_vars || $2::jsonb)) <= ${GLOBAL_MAX_KEYS}
-         AND octet_length((global_vars || $2::jsonb)::text) <= ${GLOBAL_MAX_BYTES}`,
+         AND octet_length((global_vars || $2::jsonb)::text) <= ${GLOBAL_MAX_BYTES}
+       RETURNING place_id`,
       [placeId, patch]
     );
+    if (!res.rows || res.rows.length === 0) {
+      throw new DataStoreLimitError(`Global DataStore limit exceeded (max ${GLOBAL_MAX_KEYS} keys / ${GLOBAL_MAX_BYTES} bytes).`);
+    }
   }
 }

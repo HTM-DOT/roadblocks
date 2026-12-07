@@ -591,6 +591,12 @@ export function createTradeOffer(
   const { limitedInstances, trades } = ensureMaps(state);
   if (fromUser.id === toUser.id) return { ok: false, status: 400, error: 'Cannot trade with yourself.' };
   if (fromUser.isOfficial || toUser.isOfficial) return { ok: false, status: 400, error: 'Official accounts cannot trade.' };
+  if (
+    (Array.isArray(fromUser.blockedUsers) && fromUser.blockedUsers.includes(toUser.id)) ||
+    (Array.isArray(toUser.blockedUsers) && toUser.blockedUsers.includes(fromUser.id))
+  ) {
+    return { ok: false, status: 403, error: 'Cannot send a trade offer to this player.' };
+  }
 
   expireTrades(state, nowMs);
   let userPendingOutgoing = 0;

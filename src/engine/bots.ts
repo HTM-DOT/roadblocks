@@ -66,6 +66,32 @@ export class BotController {
     }
   }
 
+  public reset(): void {
+    this.goalX.fill(0);
+    this.goalZ.fill(0);
+    this.goalBrick.fill(-1);
+    this.retargetTimer.fill(0);
+    this.lastPosX.fill(0);
+    this.lastPosZ.fill(0);
+    this.hasLastPos.fill(0);
+    this.stuckTimer.fill(0);
+    this.unstuckTimer.fill(0);
+    this.unstuckDirX.fill(0);
+    this.unstuckDirZ.fill(0);
+    this.steerOut.fill(0);
+    this.steerCacheX.fill(0);
+    this.steerCacheZ.fill(0);
+    this.steerCacheBtns.fill(0);
+    this.steerCacheInX.fill(0);
+    this.steerCacheInZ.fill(0);
+    this.steerCacheTick.fill(-100);
+    this.patrolOut[0] = 0;
+    this.patrolOut[1] = 0;
+    for (let i = 0; i < MAX_PLAYERS; i++) {
+      this.chatCooldown[i] = 6 + i * 3.5;
+    }
+  }
+
   public update(
     world: WorldState,
     dt: number,

@@ -19,6 +19,8 @@ import {
   TAG_OP_POS,
   TAG_OP_ANCHORED,
   TAG_OP_KILL,
+  TAG_OP_SCALE,
+  PKT_WELCOME,
   PKT_JOIN,
   PKT_CHAT,
   PKT_LEAVE,
@@ -61,6 +63,7 @@ import {
   BF_KILL,
   BF_START_HIDDEN,
   BF_CLICKABLE,
+  MAX_PLAYERS,
   MAX_PROJECTILES,
   MAX_DEBRIS,
 } from './physics';
@@ -520,6 +523,7 @@ test('pSeatedBrick snapshot roundtrip preserves brick indices >= 32768 without I
   const snap = encodeSnapshotPacket(host, 10);
   const client = new WorldState();
   client.resetPools();
+  client.brickCount = 40_001;
   applySnapshotPacket(new DataView(snap.buffer, snap.byteOffset, snap.byteLength), client, 1);
 
   assert.equal(client.pSeatedBrick[0], 40_000, 'pSeatedBrick must use Uint16 on wire so indices 32768..65534 do not wrap negative');
@@ -1848,4 +1852,237 @@ test('Audit Block 1 (Netcode): P0 bounds checks, >1024 stud coords, bDirtyList 3
   assert.equal(dcClosed, true);
   assert.equal(pcClosed, true);
   assert.equal(client.pSeatedBrick[2], -1);
+});
+
+test('Block 2 #6: handleHostPacket enforces modular uint32 sequence ordering on PKT_INPUT including first packet and wraparound', () => {
+  const world = new WorldState();
+  world.resetPools();
+  const net = new NetworkManager(world, {
+    onChat: () => {},
+    onRoundSync: () => {},
+    onStatusChange: () => {},
+    onPeerCountChange: () => {},
+  });
+  const peers = (net as unknown as { peers: Array<{ id: string; slot: number; lastSeq: number; hasInput?: boolean; lastSeenMs: number }> }).peers;
+  peers.push({ id: 'peer-rtc', slot: 1, lastSeq: 0, hasInput: false, lastSeenMs: 0 });
+  const handleHost = (net as unknown as { handleHostPacket: (id: string, u8: Uint8Array, reply: (d: Uint8Array) => void) => void }).handleHostPacket.bind(net);
+
+  // First packet with seq=0 must be accepted when peer has not received input yet
+  handleHost('peer-rtc', new Uint8Array(encodeInputPacket(0, 0.5, 0, 1.0, 0.1, 1, 2)), () => {});
+  assert.equal(peers[0].lastSeq, 0);
+  assert.equal(peers[0].hasInput, true);
+  assert.ok(Math.abs(world.inMoveX[1] - 0.5) < 1e-4);
+
+  // Duplicate seq=0 must be dropped
+  handleHost('peer-rtc', new Uint8Array(encodeInputPacket(0, -1, 0, 2.0, 0.2, 2, 3)), () => {});
+  assert.ok(Math.abs(world.inMoveX[1] - 0.5) < 1e-4, 'Duplicate seq must not overwrite input');
+
+  // Newer seq=10 accepted
+  handleHost('peer-rtc', new Uint8Array(encodeInputPacket(10, 0.8, 0, 1.5, 0.2, 4, 3)), () => {});
+  assert.equal(peers[0].lastSeq, 10);
+  assert.ok(Math.abs(world.inMoveX[1] - 0.8) < 1e-4);
+
+  // Stale out-of-order seq=9 must be dropped
+  handleHost('peer-rtc', new Uint8Array(encodeInputPacket(9, -0.9, 0, 0.0, 0.0, 0, 0)), () => {});
+  assert.equal(peers[0].lastSeq, 10);
+  assert.ok(Math.abs(world.inMoveX[1] - 0.8) < 1e-4, 'Out-of-order stale seq must be dropped');
+
+  // Uint32 wraparound: 0xFFFFFFFE -> 0xFFFFFFFF -> 0 -> 2
+  peers.push({ id: 'peer-wrap', slot: 2, lastSeq: 0, hasInput: false, lastSeenMs: 0 });
+  handleHost('peer-wrap', new Uint8Array(encodeInputPacket(0xfffffffe, 0.25, 0, 0, 0, 0, 1)), () => {});
+  assert.equal(peers[1].lastSeq, 0xfffffffe);
+  assert.ok(Math.abs(world.inMoveX[2] - 0.25) < 1e-4);
+
+  handleHost('peer-wrap', new Uint8Array(encodeInputPacket(0xffffffff, 0.5, 0, 0, 0, 0, 2)), () => {});
+  assert.equal(peers[1].lastSeq, 0xffffffff);
+  assert.ok(Math.abs(world.inMoveX[2] - 0.5) < 1e-4);
+
+  handleHost('peer-wrap', new Uint8Array(encodeInputPacket(0, 0.75, 0, 0, 0, 0, 3)), () => {});
+  assert.equal(peers[1].lastSeq, 0);
+  assert.ok(Math.abs(world.inMoveX[2] - 0.75) < 1e-4);
+
+  handleHost('peer-wrap', new Uint8Array(encodeInputPacket(2, 1.0, 0, 0, 0, 0, 4)), () => {});
+  assert.equal(peers[1].lastSeq, 2);
+  assert.ok(Math.abs(world.inMoveX[2] - 1.0) < 1e-4);
+
+  // Pre-wrap stale packet 0xFFFFFFFF after seq=2 must be rejected
+  handleHost('peer-wrap', new Uint8Array(encodeInputPacket(0xffffffff, -1.0, 0, 0, 0, 0, 0)), () => {});
+  assert.equal(peers[1].lastSeq, 2);
+  assert.ok(Math.abs(world.inMoveX[2] - 1.0) < 1e-4, 'Stale pre-wrap seq must be rejected');
+});
+
+test('Block 2 #11 & #25: bounds validation in PKT_WELCOME, PKT_SNAPSHOT pSeatedBrick, applyTagOpsPacket finite floats, and PKT_CHAT slot', () => {
+  const world = new WorldState();
+  world.resetPools();
+  const b0 = world.addBrick(10, 5, 20, 4, 4, 4, 0.5, 0.5, 0.5, 0, 1);
+  world.setBrickTag(b0, 'target');
+
+  let welcomeCount = 0;
+  let roundSyncCount = 0;
+  const chats: Array<{ slot: number; txt: string }> = [];
+  const net = new NetworkManager(world, {
+    onChat: (slot, txt) => chats.push({ slot, txt }),
+    onRoundSync: () => { roundSyncCount++; },
+    onStatusChange: () => {},
+    onPeerCountChange: () => {},
+    onWelcome: () => { welcomeCount++; },
+  });
+  const handleClient = (net as unknown as { handleClientPacket: (u8: Uint8Array) => void }).handleClientPacket.bind(net);
+
+  // #11a: PKT_WELCOME with nextSlot >= MAX_PLAYERS must be rejected
+  net.localSlot = 1;
+  const badWelcome = new Uint8Array([PKT_WELCOME, MAX_PLAYERS, 0, 0, 0, 0]);
+  handleClient(badWelcome);
+  assert.equal(net.localSlot, 1, 'Out-of-range nextSlot must not overwrite localSlot');
+  assert.equal(welcomeCount, 0);
+  assert.equal(roundSyncCount, 0);
+
+  // #11b: PKT_SNAPSHOT pSeatedBrick with bIdx >= world.brickCount must be ignored
+  const host = new WorldState();
+  host.resetPools();
+  host.pConnected[0] = 1;
+  host.pAlive[0] = 1;
+  host.pConnected[1] = 1;
+  host.pAlive[1] = 1;
+  host.pSeatedBrick[0] = 0;
+  host.pSeatedBrick[1] = 999; // >= world.brickCount (which is 1)
+  const snap = encodeSnapshotPacket(host, 1);
+  applySnapshotPacket(new DataView(snap.buffer, snap.byteOffset, snap.byteLength), world, 0);
+  assert.equal(world.pSeatedBrick[0], 0, 'Valid bIdx < brickCount must be accepted');
+  assert.equal(world.pSeatedBrick[1], -1, 'Out-of-range bIdx >= brickCount must remain -1');
+
+  // #11c: applyTagOpsPacket must skip non-finite a/b/c for MOVE/POS/SCALE without corrupting brick
+  const pkts = encodeTagOpsPackets([
+    { tag: 'target', op: TAG_OP_MOVE, a: Number.NaN, b: 1, c: 2 },
+    { tag: 'target', op: TAG_OP_POS, a: 1, b: Number.POSITIVE_INFINITY, c: 2 },
+    { tag: 'target', op: TAG_OP_SCALE, a: 2, b: 2, c: Number.NEGATIVE_INFINITY },
+    { tag: 'target', op: TAG_OP_MOVE, a: 3, b: -1, c: 4 },
+  ]);
+  let applied = 0;
+  for (const p of pkts) applied += applyTagOpsPacket(new DataView(p.buffer, p.byteOffset, p.byteLength), p, world);
+  assert.equal(applied, 1, 'Only the single finite op should be applied');
+  assert.ok(Math.abs(world.bPosX[b0] - 13) < 1e-4);
+  assert.ok(Math.abs(world.bPosY[b0] - 4) < 1e-4);
+  assert.ok(Math.abs(world.bPosZ[b0] - 24) < 1e-4);
+  assert.ok(Math.abs(world.bHalfX[b0] - 2) < 1e-4);
+  assert.ok(Math.abs(world.bHalfY[b0] - 2) < 1e-4);
+  assert.ok(Math.abs(world.bHalfZ[b0] - 2) < 1e-4);
+
+  // #25: PKT_CHAT with slot >= MAX_PLAYERS must not invoke onChat
+  const badChat = new Uint8Array([PKT_CHAT, MAX_PLAYERS, 2, 0x68, 0x69]);
+  handleClient(badChat);
+  assert.equal(chats.length, 0, 'PKT_CHAT with slot >= MAX_PLAYERS must be ignored');
+
+  const goodChat = new Uint8Array(encodeChatPacket(2, 'hello'));
+  handleClient(goodChat);
+  assert.equal(chats.length, 1);
+  assert.equal(chats[0].slot, 2);
+  assert.equal(chats[0].txt, 'hello');
+});
+
+test('Block 2 #12: applyTagOpsPacket TAG_OP_ANCHORED calls syncBrickBehaviorLists on BF_DYNAMIC changes', () => {
+  const world = new WorldState();
+  world.resetPools();
+  const b0 = world.addBrick(0, 5, 0, 4, 4, 4, 0.5, 0.5, 0.5, 0, 1);
+  world.setBrickTag(b0, 'crate');
+  assert.equal(world.dynamicBrickCount, 0);
+
+  // Unanchor -> sets BF_DYNAMIC and adds to dynamicBrickList
+  const unanchorPkts = encodeTagOpsPackets([{ tag: 'crate', op: TAG_OP_ANCHORED, a: 0, b: 0, c: 0 }]);
+  for (const p of unanchorPkts) applyTagOpsPacket(new DataView(p.buffer, p.byteOffset, p.byteLength), p, world);
+  assert.ok((world.bFlags[b0] & BF_DYNAMIC) !== 0, 'Unanchoring must set BF_DYNAMIC');
+  assert.equal(world.dynamicBrickCount, 1, 'Unanchoring must sync dynamicBrickList');
+
+  // Re-anchor -> clears BF_DYNAMIC and removes from dynamicBrickList
+  const anchorPkts = encodeTagOpsPackets([{ tag: 'crate', op: TAG_OP_ANCHORED, a: 1, b: 0, c: 0 }]);
+  for (const p of anchorPkts) applyTagOpsPacket(new DataView(p.buffer, p.byteOffset, p.byteLength), p, world);
+  assert.equal(world.bFlags[b0] & BF_DYNAMIC, 0, 'Re-anchoring must clear BF_DYNAMIC');
+  assert.equal(world.dynamicBrickCount, 0, 'Re-anchoring must remove brick from dynamicBrickList');
+});
+
+test('Block 2 #15: hostLanRoom and startLanDirectorySignaling guard connection generation across awaits and avoid setInterval leaks', async () => {
+  const origWin = (globalThis as { window?: unknown }).window;
+  const origFetch = globalThis.fetch;
+  let nextTimerId = 1;
+  const activeTimers = new Map<number, () => Promise<void> | void>();
+
+  (globalThis as { window?: unknown }).window = {
+    setInterval: (fn: () => Promise<void> | void) => {
+      const id = nextTimerId++;
+      activeTimers.set(id, fn);
+      return id;
+    },
+    clearInterval: (id: number) => {
+      activeTimers.delete(id);
+    },
+  };
+
+  try {
+    const world = new WorldState();
+    world.resetPools();
+    const net = new NetworkManager(world, {
+      onChat: () => {},
+      onRoundSync: () => {},
+      onStatusChange: () => {},
+      onPeerCountChange: () => {},
+    });
+
+    // 1) hostLanRoom: disconnectAll() during awaited fetch must not leak a poll timer
+    let resolveOfferPost!: () => void;
+    const offerPostPromise = new Promise<void>((r) => { resolveOfferPost = r; });
+    globalThis.fetch = (async () => {
+      await offerPostPromise;
+      return { ok: true, status: 200, text: async () => '' } as Response;
+    }) as typeof fetch;
+
+    (net as unknown as { createWebRTCHostOffer: () => Promise<string> }).createWebRTCHostOffer = async () => {
+      net.role = 'host';
+      net.transport = 'webrtc';
+      (net as unknown as { pendingHostPC: unknown }).pendingHostPC = { close: () => {} };
+      return 'FAKE-OFFER';
+    };
+
+    const hostPromise = net.hostLanRoom('ABCD', 'http://localhost:3001');
+    await Promise.resolve();
+    net.disconnectAll();
+    resolveOfferPost();
+    await hostPromise;
+
+    assert.equal(activeTimers.size, 0, 'hostLanRoom must not leak setInterval when disconnectAll() runs before fetch resolves');
+
+    // 2) startLanDirectorySignaling: replacing timer clears previous interval, and disconnectAll() during in-flight poll aborts offer creation
+    let resolveJoins!: () => void;
+    const joinsPromise = new Promise<void>((r) => { resolveJoins = r; });
+    let offerCreated = false;
+    (net as unknown as { createLanClientOffer: () => Promise<string> }).createLanClientOffer = async () => {
+      offerCreated = true;
+      return 'FAKE-CLIENT-OFFER';
+    };
+    globalThis.fetch = (async () => {
+      await joinsPromise;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({ pending: [{ clientId: 'c1', hasOffer: false, hasAnswer: false, answer: '' }] }),
+      } as Response;
+    }) as typeof fetch;
+
+    net.role = 'host';
+    net.startLanDirectorySignaling('srv-1', 'http://localhost:3001');
+    assert.equal(activeTimers.size, 1);
+    net.startLanDirectorySignaling('srv-1', 'http://localhost:3001');
+    assert.equal(activeTimers.size, 1, 'Restarting startLanDirectorySignaling must clear previous interval');
+
+    const pollFn = Array.from(activeTimers.values())[0];
+    const pollExec = pollFn();
+    net.disconnectAll();
+    assert.equal(activeTimers.size, 0, 'disconnectAll must clear lanDirTimer');
+    resolveJoins();
+    await pollExec;
+    assert.equal(offerCreated, false, 'In-flight directory poll must abort after disconnectAll()');
+  } finally {
+    if (origWin === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = origWin;
+    globalThis.fetch = origFetch;
+  }
 });

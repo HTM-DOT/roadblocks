@@ -933,6 +933,8 @@ export class VisualBlockEditor {
     del.onclick = async (e) => {
       e.stopPropagation();
       if (isHat && allStacks && stackIdx !== undefined) {
+        const hatId = node.id;
+        const scriptId = allScripts.find((sc) => sc.stacks === allStacks)?.id ?? allScripts[this.activeScriptIdx]?.id;
         const count = parentList.length;
         const ok = await rbConfirm(
           'Delete Block Stack',
@@ -940,10 +942,15 @@ export class VisualBlockEditor {
           'Delete',
           true
         );
-        if (!ok) return;
-        this.pushUndoSnapshot(allScripts);
-        allStacks.splice(stackIdx, 1);
-        this.commit(allScripts);
+        if (!ok || this.disposed || !this.host.isConnected || !scriptId) return;
+        const latest = this.cb.getScripts();
+        const curScript = latest.find((sc) => sc.id === scriptId);
+        if (!curScript) return;
+        const curStackIdx = curScript.stacks.findIndex((st) => st[0]?.id === hatId);
+        if (curStackIdx < 0) return;
+        this.pushUndoSnapshot(latest);
+        curScript.stacks.splice(curStackIdx, 1);
+        this.commit(latest);
         this.cb.onToast?.('Deleted block stack.');
         return;
       }

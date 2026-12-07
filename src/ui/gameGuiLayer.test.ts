@@ -55,6 +55,10 @@ class MockEl {
     return this.attrs.get(name) ?? null;
   }
 
+  removeAttribute(name: string): void {
+    this.attrs.delete(name);
+  }
+
   appendChild(child: MockEl): MockEl {
     child.parent = this;
     this.children.push(child);
@@ -622,4 +626,33 @@ test('Block 2 audit #1-#7, #9: HUD multi-touch, spectate hooks, loading error tr
   assert.match(clientSrc, /querySelector\('#m-fav'\)[^;]*\?\.focus\(\)/, 'Esc menu Favorite toggle must restore focus');
   assert.match(clientSrc, /querySelector\('#m-mute-sfx'\)[^;]*\?\.focus\(\)/, 'Esc menu Mute Audio toggle must restore focus');
   assert.match(clientSrc, /\[data-pl-mute\][\s\S]{0,200}target\?\.focus\(\)/, 'Esc menu Mute Chat toggle must restore focus');
+});
+
+test('GameGuiLayer icon-only button falls back to aria-label=def.name and updates with setText', () => {
+  withMockDom((host) => {
+    const layer = new GameGuiLayer(
+      host as unknown as HTMLElement,
+      [
+        base({ id: 'iconBtn', name: 'MuteAudioBtn', kind: 'button', icon: 'star' }),
+        base({ id: 'blankBtn', name: 'CloseModalBtn', kind: 'button', text: '   ' }),
+        base({ id: 'txtBtn', name: 'PlayBtn', kind: 'button', text: 'Play' }),
+      ],
+      () => {},
+    );
+
+    const [iconEl, blankEl, txtEl] = host.children;
+    assert.equal(iconEl.getAttribute('aria-label'), 'MuteAudioBtn', 'icon-only button without text gets aria-label=def.name');
+    assert.equal(blankEl.getAttribute('aria-label'), 'CloseModalBtn', 'whitespace-only button gets aria-label=def.name');
+    assert.equal(txtEl.getAttribute('aria-label'), null, 'button with visible text does not override accessible name with aria-label');
+
+    // Clearing text dynamically restores aria-label fallback
+    layer.applyOp({ t: 'text', n: 'PlayBtn', v: '' });
+    assert.equal(txtEl.getAttribute('aria-label'), 'PlayBtn', 'clearing button text restores aria-label=def.name');
+
+    // Setting visible text dynamically removes fallback aria-label
+    layer.applyOp({ t: 'text', n: 'MuteAudioBtn', v: 'Mute' });
+    assert.equal(iconEl.getAttribute('aria-label'), null, 'setting visible button text removes fallback aria-label');
+
+    layer.destroy();
+  });
 });
