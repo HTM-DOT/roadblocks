@@ -1,5 +1,4 @@
 import tailwindcss from '@tailwindcss/vite';
-import fs from 'fs';
 import path from 'path';
 import { defineConfig, type Plugin } from 'vite';
 
@@ -46,19 +45,6 @@ export default defineConfig(() => {
     plugins: [
       tailwindcss(),
       ...(isSingleFile ? [singleFileOfflinePlugin()] : []),
-      {
-        name: 'copy-unbundled-src-assets',
-        apply: 'build' as const,
-        closeBundle(error?: Error): void {
-          if (error) return;
-          const distDir = path.resolve(__dirname, 'dist');
-          const srcAssets = path.resolve(__dirname, 'src/assets');
-          const distAssets = path.resolve(distDir, 'src/assets');
-          if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
-            fs.cpSync(srcAssets, distAssets, { recursive: true, force: true });
-          }
-        },
-      },
     ],
     build: {
       target: 'es2022',

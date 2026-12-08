@@ -129,8 +129,8 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
   private readonly scratchVec2 = { x: 0, y: 0, z: 0 };
   private readonly scratchQuat = { x: 0, y: 0, z: 0, w: 1 };
   private readonly drivenSeats = new Int32Array(MAX_PLAYERS);
-  private activeDriveMotors = new Set<RAPIER_NS.RevoluteImpulseJoint>();
-  private prevDriveMotors = new Set<RAPIER_NS.RevoluteImpulseJoint>();
+  private activeDriveMotors = new Set<JointHandleEntry>();
+  private prevDriveMotors = new Set<JointHandleEntry>();
   private readonly vehicleChassisSet = new Set<number>();
   private readonly vehicleBfsQueue: number[] = [];
 
@@ -217,6 +217,12 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       this.gravityVec.z = 0;
       this.rWorld = new R.World(this.gravityVec);
       this.lastGravity = world.gravity;
+      for (let i = 0; i < world.movingBricks.length; i++) {
+        const mb = world.movingBricks[i];
+        if (world.bActive[mb] && (world.bFlags[mb] & BF_MOVING)) {
+          this.insertBrickBody(world, mb);
+        }
+      }
       this.syncedBrickCount = world.brickCount;
       this.syncedJointCount = world.joints.length;
       world.physicsDirty = false;
@@ -372,7 +378,8 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
     }
     desc.setDensity(Math.max(0.1, world.bDensity[i] || 1.0));
     desc.setFriction(Math.max(0.02, Math.min(1.5, world.bFriction[i] || 0.55)));
-    desc.setRestitution(Math.max(0.0, Math.min(0.95, world.bRestitution[i] || 0.12)));
+    const rawRest = world.bRestitution[i];
+    desc.setRestitution(Math.max(0.0, Math.min(0.95, Number.isFinite(rawRest) ? rawRest : 0.12)));
     return desc;
   }
 
@@ -798,7 +805,17 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       }
       return;
     }
-    if (rb.isEnabled() !== active) rb.setEnabled(active);
+    const wasEnabled = rb.isEnabled();
+    if (wasEnabled !== active) rb.setEnabled(active);
+    if (!active && wasEnabled && !rb.isDynamic()) {
+      const lw = this.lastWorld;
+      for (let i = 0; i < this.dynamicBrickList.length; i++) {
+        const db = this.dynamicBrickList[i];
+        if (lw && !lw.bActive[db]) continue;
+        const drb = this.bodyByBrick.get(db);
+        if (drb && drb.isDynamic()) drb.wakeUp();
+      }
+    }
     if (active && rb.isDynamic() && !this.dynamicBrickList.includes(idx)) {
       this.dynamicBrickList.push(idx);
     }
@@ -1123,6 +1140,12 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       this.gravityVec.z = 0;
       this.rWorld.gravity = this.gravityVec;
       this.lastGravity = world.gravity;
+      for (let i = 0; i < this.dynamicBrickList.length; i++) {
+        const db = this.dynamicBrickList[i];
+        if (!world.bActive[db]) continue;
+        const drb = this.bodyByBrick.get(db);
+        if (drb && drb.isDynamic()) drb.wakeUp();
+      }
     }
 
     // 1. Sync kinematic moving bricks & dynamic active flags -> Rapier (skips fixed bodies)
@@ -1154,62 +1177,108 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
     }
 
     // 2. Water Buoyancy (Archimedes upward force + water drag for BF_WATER volumes)
-    if (this.waterBrickList.length > 0) {
-      const wMinX = this.waterMinX, wMaxX = this.waterMaxX;
-      const wMinY = this.waterMinY, wMaxY = this.waterMaxY;
-      const wMinZ = this.waterMinZ, wMaxZ = this.waterMaxZ;
+    if (this.waterBrickList.length > 0 && this.dynamicBrickList.length > 0) {
+      // Recompute active water union AABB so moved/deactivated water bricks never leave stale bounds
+      let wMinX = Infinity, wMinY = Infinity, wMinZ = Infinity;
+      let wMaxX = -Infinity, wMaxY = -Infinity, wMaxZ = -Infinity;
+      let activeWaterCount = 0;
+      for (let w = 0; w < this.waterBrickList.length; w++) {
+        const wb = this.waterBrickList[w];
+        if (!world.bActive[wb] || !(world.bFlags[wb] & BF_WATER)) continue;
+        activeWaterCount++;
+        const wqo = wb * 4;
+        const wqx = world.bQuat[wqo], wqy = world.bQuat[wqo + 1], wqz = world.bQuat[wqo + 2];
+        const wqw = (wqx === 0 && wqy === 0 && wqz === 0 && world.bQuat[wqo + 3] === 0) ? 1 : world.bQuat[wqo + 3];
+        const lhx = world.bHalfX[wb], lhy = world.bHalfY[wb], lhz = world.bHalfZ[wb];
+        const wxx = wqx * wqx, wyy = wqy * wqy, wzz = wqz * wqz;
+        const wxy = wqx * wqy, wxz = wqx * wqz, wyz = wqy * wqz;
+        const wwx = wqw * wqx, wwy = wqw * wqy, wwz = wqw * wqz;
+        const whx = Math.abs(1 - 2 * (wyy + wzz)) * lhx + Math.abs(2 * (wxy - wwz)) * lhy + Math.abs(2 * (wxz + wwy)) * lhz;
+        const why = Math.abs(2 * (wxy + wwz)) * lhx + Math.abs(1 - 2 * (wxx + wzz)) * lhy + Math.abs(2 * (wyz - wwx)) * lhz;
+        const whz = Math.abs(2 * (wxz - wwy)) * lhx + Math.abs(2 * (wyz + wwx)) * lhy + Math.abs(1 - 2 * (wxx + wyy)) * lhz;
+        const x0 = world.bPosX[wb] - whx, x1 = world.bPosX[wb] + whx;
+        const y0 = world.bPosY[wb] - why, y1 = world.bPosY[wb] + why;
+        const z0 = world.bPosZ[wb] - whz, z1 = world.bPosZ[wb] + whz;
+        if (x0 < wMinX) wMinX = x0;
+        if (y0 < wMinY) wMinY = y0;
+        if (z0 < wMinZ) wMinZ = z0;
+        if (x1 > wMaxX) wMaxX = x1;
+        if (y1 > wMaxY) wMaxY = y1;
+        if (z1 > wMaxZ) wMaxZ = z1;
+      }
+      this.waterMinX = wMinX; this.waterMinY = wMinY; this.waterMinZ = wMinZ;
+      this.waterMaxX = wMaxX; this.waterMaxY = wMaxY; this.waterMaxZ = wMaxZ;
 
-      for (let i = 0; i < this.dynamicBrickList.length; i++) {
-        const b = this.dynamicBrickList[i];
-        if (!world.bActive[b]) continue;
-        const bx = world.bPosX[b];
-        const by = world.bPosY[b];
-        const bz = world.bPosZ[b];
-        const hx = world.bHalfX[b];
-        const hy = world.bHalfY[b];
-        const hz = world.bHalfZ[b];
-        // O(1) union-AABB fast-reject before touching WASM or scanning waterBrickList
-        if (
-          bx + hx < wMinX || bx - hx > wMaxX ||
-          by + hy < wMinY || by - hy > wMaxY ||
-          bz + hz < wMinZ || bz - hz > wMaxZ
-        ) continue;
-
-        const rb = this.bodyByBrick.get(b);
-        if (!rb || !rb.isDynamic()) continue;
-        const bMinY = by - hy;
-        const bMaxY = by + hy;
-
-        for (let w = 0; w < this.waterBrickList.length; w++) {
-          const wb = this.waterBrickList[w];
-          if (!world.bActive[wb]) continue;
-          const whx = world.brickWorldHalfX(wb);
-          const why = world.bHalfY[wb];
-          const whz = world.brickWorldHalfZ(wb);
-          const wTop = world.bPosY[wb] + why;
-          const wBot = world.bPosY[wb] - why;
+      if (activeWaterCount > 0) {
+        for (let i = 0; i < this.dynamicBrickList.length; i++) {
+          const b = this.dynamicBrickList[i];
+          if (!world.bActive[b]) continue;
+          const bx = world.bPosX[b];
+          const by = world.bPosY[b];
+          const bz = world.bPosZ[b];
+          const qo = b * 4;
+          const qx = world.bQuat[qo], qy = world.bQuat[qo + 1], qz = world.bQuat[qo + 2];
+          const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
+          const bhx = world.bHalfX[b], bhy = world.bHalfY[b], bhz = world.bHalfZ[b];
+          const xx = qx * qx, yy = qy * qy, zz = qz * qz;
+          const xy = qx * qy, xz = qx * qz, yz = qy * qz;
+          const wx = qw * qx, wy = qw * qy, wz = qw * qz;
+          const hx = Math.abs(1 - 2 * (yy + zz)) * bhx + Math.abs(2 * (xy - wz)) * bhy + Math.abs(2 * (xz + wy)) * bhz;
+          const hy = Math.abs(2 * (xy + wz)) * bhx + Math.abs(1 - 2 * (xx + zz)) * bhy + Math.abs(2 * (yz - wx)) * bhz;
+          const hz = Math.abs(2 * (xz - wy)) * bhx + Math.abs(2 * (yz + wx)) * bhy + Math.abs(1 - 2 * (xx + yy)) * bhz;
+          // O(1) union-AABB fast-reject before touching WASM or scanning waterBrickList
           if (
-            Math.abs(bx - world.bPosX[wb]) > whx + hx ||
-            Math.abs(bz - world.bPosZ[wb]) > whz + hz ||
-            bMinY >= wTop || bMaxY <= wBot
+            bx + hx < wMinX || bx - hx > wMaxX ||
+            by + hy < wMinY || by - hy > wMaxY ||
+            bz + hz < wMinZ || bz - hz > wMaxZ
           ) continue;
 
-          const submerged = Math.max(0, Math.min(1, (wTop - bMinY) / Math.max(0.1, hy * 2)));
-          if (submerged > 0.01) {
+          const rb = this.bodyByBrick.get(b);
+          if (!rb || !rb.isDynamic()) continue;
+          const bMinY = by - hy;
+          const bMaxY = by + hy;
+
+          let maxSubmerged = 0;
+          for (let w = 0; w < this.waterBrickList.length; w++) {
+            const wb = this.waterBrickList[w];
+            if (!world.bActive[wb] || !(world.bFlags[wb] & BF_WATER)) continue;
+            const wqo = wb * 4;
+            const wqx = world.bQuat[wqo], wqy = world.bQuat[wqo + 1], wqz = world.bQuat[wqo + 2];
+            const wqw = (wqx === 0 && wqy === 0 && wqz === 0 && world.bQuat[wqo + 3] === 0) ? 1 : world.bQuat[wqo + 3];
+            const lhx = world.bHalfX[wb], lhy = world.bHalfY[wb], lhz = world.bHalfZ[wb];
+            const wxx = wqx * wqx, wyy = wqy * wqy, wzz = wqz * wqz;
+            const wxy = wqx * wqy, wxz = wqx * wqz, wyz = wqy * wqz;
+            const wwx = wqw * wqx, wwy = wqw * wqy, wwz = wqw * wqz;
+            const whx = Math.abs(1 - 2 * (wyy + wzz)) * lhx + Math.abs(2 * (wxy - wwz)) * lhy + Math.abs(2 * (wxz + wwy)) * lhz;
+            const why = Math.abs(2 * (wxy + wwz)) * lhx + Math.abs(1 - 2 * (wxx + wzz)) * lhy + Math.abs(2 * (wyz - wwx)) * lhz;
+            const whz = Math.abs(2 * (wxz - wwy)) * lhx + Math.abs(2 * (wyz + wwx)) * lhy + Math.abs(1 - 2 * (wxx + wyy)) * lhz;
+            const wTop = world.bPosY[wb] + why;
+            const wBot = world.bPosY[wb] - why;
+            if (
+              Math.abs(bx - world.bPosX[wb]) > whx + hx ||
+              Math.abs(bz - world.bPosZ[wb]) > whz + hz ||
+              bMinY >= wTop || bMaxY <= wBot
+            ) continue;
+
+            const submerged = Math.max(0, Math.min(1, (wTop - bMinY) / Math.max(0.1, hy * 2)));
+            if (submerged > maxSubmerged) maxSubmerged = submerged;
+          }
+
+          if (maxSubmerged > 0.01) {
             const mass = rb.mass();
             // Buoyancy > gravity when density < waterDensity (1.45), so wood/plastic floats!
             const waterDensity = 1.65;
             const bodyDensity = Math.max(0.2, world.bDensity[b] || 1.0);
-            const buoyForce = mass * world.gravity * (waterDensity / bodyDensity) * submerged;
+            const buoyForce = mass * world.gravity * (waterDensity / bodyDensity) * maxSubmerged;
             const lv = rb.linvel();
             const av = rb.angvel();
-            const drag = 2.6 * submerged * mass;
+            const drag = 2.6 * maxSubmerged * mass;
             rb.wakeUp();
             this.scratchVec.x = -lv.x * drag * dt;
             this.scratchVec.y = (buoyForce - lv.y * drag * 1.4) * dt;
             this.scratchVec.z = -lv.z * drag * dt;
             rb.applyImpulse(this.scratchVec, true);
-            const angDamp = Math.max(0, 1 - 2.2 * submerged * dt);
+            const angDamp = Math.max(0, 1 - 2.2 * maxSubmerged * dt);
             this.scratchVec.x = av.x * angDamp;
             this.scratchVec.y = av.y * angDamp;
             this.scratchVec.z = av.z * angDamp;
@@ -1219,7 +1288,7 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
             const r = rb.rotation();
             const upX = 2 * (r.x * r.y - r.w * r.z);
             const upZ = 2 * (r.y * r.z + r.w * r.x);
-            const restore = mass * submerged * Math.max(1.5, (hx + hz) * 0.5) * 4.5 * dt;
+            const restore = mass * maxSubmerged * Math.max(1.5, (hx + hz) * 0.5) * 4.5 * dt;
             this.scratchVec.x = -upZ * restore;
             this.scratchVec.y = 0;
             this.scratchVec.z = upX * restore;
@@ -1369,7 +1438,7 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
           const diffDrive = throttle + steer * sideSign * 0.65;
           const revHandle = je.handle as RAPIER_NS.RevoluteImpulseJoint;
           revHandle.configureMotorVelocity(-diffDrive * maxSpeed * dir, maxTorque);
-          this.activeDriveMotors.add(revHandle);
+          this.activeDriveMotors.add(je);
           hasDriveMotor = true;
         }
       }
@@ -1395,11 +1464,19 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
       }
     }
 
-    // Zero any vehicle drive motors whose seat was vacated this tick so empty vehicles stop driving
+    // Zero vehicle drive motors whose seat was vacated this tick, while restoring pre-configured continuous motor hinges
     if (this.prevDriveMotors.size > 0) {
-      for (const prevMotor of this.prevDriveMotors) {
-        if (!this.activeDriveMotors.has(prevMotor)) {
-          try { prevMotor.configureMotorVelocity(0, 0); } catch { /* joint removed */ }
+      for (const prevEntry of this.prevDriveMotors) {
+        if (!this.activeDriveMotors.has(prevEntry)) {
+          const rec = prevEntry.record;
+          const revHandle = prevEntry.handle as RAPIER_NS.RevoluteImpulseJoint;
+          try {
+            if (!rec.broken && rec.driveRole !== 'drive' && typeof rec.motorSpeed === 'number' && Math.abs(rec.motorSpeed) > 0.001) {
+              revHandle.configureMotorVelocity(rec.motorSpeed, rec.motorMaxTorque ?? 24.0);
+            } else {
+              revHandle.configureMotorVelocity(0, 0);
+            }
+          } catch { /* joint removed */ }
         }
       }
     }
@@ -1536,14 +1613,30 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
         world.markTeamSpawnDestroyed(b, cb);
       }
 
-      // Void cleanup for fallen dynamic bricks
+      // Void cleanup for fallen dynamic bricks (immediately remove Rapier body & joints to prevent leaks)
       if (t.y < world.killPlaneY - 30) {
         if (world.bFlags[b] & BF_TEAM_SPAWN) {
           world.markTeamSpawnDestroyed(b, cb);
         }
+        this.rWorld.removeRigidBody(rb);
+        this.bodyByBrick.delete(b);
+        this.staticColliderPresent[b] = 0;
+        this.hasStreamed[b] = 0;
+        if (this.jointEntries.length > 0) {
+          for (let j = this.jointEntries.length - 1; j >= 0; j--) {
+            const rec = this.jointEntries[j].record;
+            if (rec.brickA === b || rec.brickB === b) {
+              rec.broken = true;
+              this.jointEntries.splice(j, 1);
+            }
+          }
+        }
         world.setBrickActive(b, 0);
-        rb.setEnabled(false);
         world.bAwake[b] = 0;
+        const lastIdx = this.dynamicBrickList.length - 1;
+        this.dynamicBrickList[i] = this.dynamicBrickList[lastIdx];
+        this.dynamicBrickList.length = lastIdx;
+        i--;
         continue;
       }
 
@@ -1578,6 +1671,7 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
             for (let j = this.jointEntries.length - 1; j >= 0; j--) {
               const rec = this.jointEntries[j].record;
               if (rec.brickA === b || rec.brickB === b) {
+                rec.broken = true;
                 this.jointEntries.splice(j, 1);
               }
             }
@@ -1609,6 +1703,7 @@ export class RapierPhysicsBackend implements PhysicsBackendLike {
               for (let j = this.jointEntries.length - 1; j >= 0; j--) {
                 const rec = this.jointEntries[j].record;
                 if (rec.brickA === b || rec.brickB === b) {
+                  rec.broken = true;
                   this.jointEntries.splice(j, 1);
                 }
               }

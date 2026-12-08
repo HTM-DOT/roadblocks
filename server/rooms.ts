@@ -34,6 +34,8 @@ interface WsClient {
   voluntaryLeave?: boolean;
   controlQueue?: Promise<void>;
   ctrlPending?: number;
+  leaveRoomQueued?: boolean;
+  ip?: string;
 }
 
 const MAX_BUS_QUEUE = 512;
@@ -66,6 +68,7 @@ export interface SharedRoom {
   inviteCode?: string;
   members: Record<string, SharedMember>;
   createdAt: number;
+  emptySince?: number;
 }
 
 export interface BusAdapter {
@@ -108,6 +111,11 @@ type BusMessage =
   | { kind: 'gamepass_grant'; from: string; seq?: number; userId: string; passId: string }
   | { kind: 'verified_session'; from: string; seq?: number; userId: string; summary: PlayerRoomSessionSummary }
   | { kind: 'verified_session_consumed'; from: string; seq?: number; userId: string; placeId: string }
+  | { kind: 'consume_active_session_req'; from: string; seq?: number; reqId: string; userId: string; placeId: string }
+  | { kind: 'consume_active_session_res'; from: string; seq?: number; reqId: string; toIsolateId: string; summary: PlayerRoomSessionSummary }
+  | { kind: 'disconnect_user'; from: string; seq?: number; userId: string; reason: string; revokedAt: number; revokedTokens?: Array<{ tok: string; expiresAt: number }> }
+  | { kind: 'room_avatar_update'; from: string; seq?: number; roomId: string; clientId: string; avatar: AvatarConfig; customTShirtPixels?: number[] | null }
+  | { kind: 'client_left_room'; from: string; seq?: number; roomId: string; clientId: string }
   | { kind: 'chunk'; from: string; seq?: number; id: string; idx: number; total: number; data: string };
 
 let ephemeralHmacSecret: string | null = null;
@@ -119,10 +127,34 @@ export const RELAY_UNICAST_TO_CLIENT = 0xfd;
 const BUS_CHANNEL = 'roadblocks_bus';
 const ROOM_TTL_MS = 45 * 1000; // Auto-expire ghost rooms if host stops heartbeating for 45s
 export const MAX_ACTIVE_ROOMS = 64;
+export const MAX_GUEST_ROOMS = 8;
+const MAX_GUEST_ROOMS_PER_IP = 4;
 export const MAX_WS_PER_IP = 24;
+export const MAX_BUS_BINARY_BYTES = 256 * 1024;
 const MAX_RX_BIN_SEQ = 4096;
 const BROADCAST_COALESCE_MS = 150;
 const DEFAULT_EMPTY_ROOM_GRACE_MS = 12_000;
+const ACTIVE_SESSION_QUERY_TIMEOUT_MS = 350;
+
+export function isAllowedWsOrigin(origin: string | undefined, hostHeader?: string): boolean {
+  if (!origin) return true; // Non-browser clients omit Origin; browsers always send Origin on WS handshakes
+  try {
+    const u = new URL(origin);
+    const h = u.hostname.toLowerCase();
+    if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return true;
+    const allowed = new Set<string>(['https://htm-dot.github.io']);
+    for (const o of (process.env.ALLOWED_ORIGINS || '').split(',')) {
+      const clean = o.trim().toLowerCase().replace(/\/$/, '');
+      if (clean) allowed.add(clean);
+    }
+    if (allowed.has(u.origin.toLowerCase())) return true;
+    if (process.env.ALLOW_TRYCLOUDFLARE === '1' && h.endsWith('.trycloudflare.com')) return true;
+    if (hostHeader && u.host.toLowerCase() === hostHeader.toLowerCase()) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 export function encodeBusBinary(buf: Buffer): { b64: string; z?: 1 } {
   if (buf.length >= 192) {
@@ -136,7 +168,10 @@ export function encodeBusBinary(buf: Buffer): { b64: string; z?: 1 } {
 
 export function decodeBusBinary(b64: string, z?: number): Buffer {
   const raw = Buffer.from(b64, 'base64');
-  return z === 1 ? inflateRawSync(raw) : raw;
+  if (raw.length > MAX_BUS_BINARY_BYTES) {
+    throw new Error(`Bus binary payload exceeds max size (${MAX_BUS_BINARY_BYTES} bytes)`);
+  }
+  return z === 1 ? inflateRawSync(raw, { maxOutputLength: MAX_BUS_BINARY_BYTES }) : raw;
 }
 
 export class WsRoomHub {
@@ -149,6 +184,8 @@ export class WsRoomHub {
   private pendingPgSessionWrites = new Map<string, Promise<boolean>>();
   private sessionTokens = new Map<string, { serverId: string; slot: number; clientId: string; userId: string | null; username: string; avatar: AvatarConfig; customTShirtPixels: number[] | null; expiresAt: number }>();
   private revokedSessionTokens = new Map<string, number>();
+  private revokedUserBefore = new Map<string, number>();
+  private pendingActiveSessionReqs = new Map<string, { resolve: (s: PlayerRoomSessionSummary | null) => void; timer: ReturnType<typeof setTimeout> }>();
   private lastBroadcastPresenceKey: string | null = null;
   private isolateId = 'iso-' + crypto.randomBytes(4).toString('hex');
 
@@ -191,7 +228,13 @@ export class WsRoomHub {
       ? opts.emptyRoomGraceMs
       : DEFAULT_EMPTY_ROOM_GRACE_MS;
     if (httpServer) {
-      this.wss = new WebSocketServer({ server: httpServer, path: '/ws', maxPayload: 64 * 1024, perMessageDeflate: false });
+      this.wss = new WebSocketServer({
+        server: httpServer,
+        path: '/ws',
+        maxPayload: 64 * 1024,
+        perMessageDeflate: false,
+        verifyClient: (info: { origin: string; req: IncomingMessage }) => isAllowedWsOrigin(info.origin || info.req.headers.origin, info.req.headers.host),
+      });
       this.wss.on('connection', (ws, req) => this.handleConnection(ws, req));
     }
     const dbUrl = process.env.DATABASE_URL?.trim();
@@ -218,6 +261,9 @@ export class WsRoomHub {
       }
       for (const [tok, exp] of this.revokedSessionTokens.entries()) {
         if (now > exp) this.revokedSessionTokens.delete(tok);
+      }
+      for (const [uid, revokedAt] of this.revokedUserBefore.entries()) {
+        if (now - revokedAt > 24 * 60 * 60 * 1000) this.revokedUserBefore.delete(uid);
       }
       for (const [ck, c] of this.rxChunks.entries()) {
         if (now - c.createdAt > 15_000) this.rxChunks.delete(ck);
@@ -295,6 +341,12 @@ export class WsRoomHub {
     this.recentEndedSessions.clear();
     this.sessionTokens.clear();
     this.revokedSessionTokens.clear();
+    this.revokedUserBefore.clear();
+    for (const pending of this.pendingActiveSessionReqs.values()) {
+      clearTimeout(pending.timer);
+      pending.resolve(null);
+    }
+    this.pendingActiveSessionReqs.clear();
     this.pendingPgSessionWrites.clear();
     for (const gr of this.gameRooms.values()) {
       void gr.dispose();
@@ -573,6 +625,34 @@ export class WsRoomHub {
       },
       onNotifyUser: (userId, payload) => this.notifyUser(userId, payload),
       onPlayerSessionEnd: (userId, summary) => this.recordEndedSession(userId, summary),
+      onPlayerLeave: (clientId) => {
+        const localClient = this.clients.get(clientId);
+        if (localClient) {
+          localClient.voluntaryLeave = true;
+          void this.leaveRoom(localClient);
+        } else {
+          gameRoom.removePlayer(clientId);
+          void this.removeRemoteMemberFromRoom(serverId, clientId);
+        }
+      },
+      onPlayerAvatarUpdate: (clientId, avatar, customTShirtPixels) => {
+        const localClient = this.clients.get(clientId);
+        if (localClient) {
+          if (avatar) localClient.avatar = { ...avatar };
+          if (customTShirtPixels !== undefined) localClient.customTShirtPixels = customTShirtPixels;
+        }
+        void this.mutateRoomAtomically(serverId, (room) => {
+          if (!room || !room.members[clientId]) return { action: 'noop', result: false };
+          room.members[clientId] = {
+            ...room.members[clientId],
+            ...(avatar ? { avatar: { ...avatar } } : {}),
+            ...(customTShirtPixels !== undefined ? { customTShirtPixels } : {}),
+          };
+          return { action: 'save', room, result: true };
+        }).then((updated) => {
+          if (updated) this.broadcastRooms();
+        });
+      },
     });
     this.gameRooms.set(serverId, gameRoom);
     void gameRoom.initPersistence().catch((e) => console.error('[world] initPersistence failed', placeId, e));
@@ -719,6 +799,65 @@ export class WsRoomHub {
       return;
     }
 
+    if (msg.kind === 'consume_active_session_req') {
+      const summary = this.consumeActiveRoomSessionLocal(msg.userId, msg.placeId);
+      if (summary) {
+        this.publishBus({
+          kind: 'consume_active_session_res',
+          from: this.isolateId,
+          reqId: msg.reqId,
+          toIsolateId: msg.from,
+          summary,
+        });
+      }
+      return;
+    }
+
+    if (msg.kind === 'consume_active_session_res') {
+      if (msg.toIsolateId === this.isolateId) {
+        const pending = this.pendingActiveSessionReqs.get(msg.reqId);
+        if (pending) {
+          clearTimeout(pending.timer);
+          this.pendingActiveSessionReqs.delete(msg.reqId);
+          pending.resolve(msg.summary);
+        }
+      }
+      return;
+    }
+
+    if (msg.kind === 'disconnect_user') {
+      this.disconnectUserLocal(msg.userId, msg.reason, msg.revokedAt, msg.revokedTokens);
+      return;
+    }
+
+    if (msg.kind === 'room_avatar_update') {
+      const r = this.rooms.get(msg.roomId);
+      if (r && r.members[msg.clientId]) {
+        r.members[msg.clientId] = {
+          ...r.members[msg.clientId],
+          avatar: { ...msg.avatar },
+          ...(msg.customTShirtPixels !== undefined ? { customTShirtPixels: msg.customTShirtPixels } : {}),
+        };
+      }
+      const gr = this.gameRooms.get(msg.roomId);
+      if (gr) {
+        gr.updatePlayerAvatar(msg.clientId, msg.avatar, msg.customTShirtPixels);
+      }
+      return;
+    }
+
+    if (msg.kind === 'client_left_room') {
+      const localClient = this.clients.get(msg.clientId);
+      if (localClient && localClient.roomId === msg.roomId) {
+        localClient.roomId = null;
+        localClient.slot = 0;
+        localClient.roomJoined = false;
+        localClient.voluntaryLeave = true;
+        this.deleteSessionTokensForClient(localClient.id, msg.roomId);
+      }
+      return;
+    }
+
     if (msg.kind === 'gamepass_grant') {
       const user = this.repo.findUserById(msg.userId);
       if (user) {
@@ -755,12 +894,12 @@ export class WsRoomHub {
       if (msg.toClientId) {
         const target = this.clients.get(msg.toClientId);
         if (target && target.ws.readyState === WebSocket.OPEN) {
-          target.ws.send(buf, { binary: true });
+          try { target.ws.send(buf, { binary: true }); } catch { /* ignore */ }
         }
       } else if (msg.roomId) {
         for (const c of this.clients.values()) {
           if (c.roomId === msg.roomId && c.id !== msg.excludeClientId && c.ws.readyState === WebSocket.OPEN) {
-            c.ws.send(buf, { binary: true });
+            try { c.ws.send(buf, { binary: true }); } catch { /* ignore */ }
           }
         }
       }
@@ -829,11 +968,20 @@ export class WsRoomHub {
     }
   }
 
+  private isRoomAliveInCache(r: SharedRoom | null | undefined, now: number): boolean {
+    if (!r || !r.serverId || !r.members) return false;
+    if (Object.keys(r.members).length > 0) return true;
+    if (this.emptyRoomGraceTimers.has(r.serverId)) return true;
+    if (typeof r.emptySince === 'number' && now - r.emptySince <= this.emptyRoomGraceMs + 5000) return true;
+    return false;
+  }
+
   public async refreshRoomsFromDb(): Promise<void> {
+    const now = Date.now();
     if (this.sharedRoomsMap) {
       const next = new Map<string, SharedRoom>();
       for (const [sid, r] of this.sharedRoomsMap.entries()) {
-        if (r && r.members && Object.keys(r.members).length > 0) {
+        if (this.isRoomAliveInCache(r, now)) {
           next.set(sid, structuredClone(r));
         }
       }
@@ -842,13 +990,13 @@ export class WsRoomHub {
     }
     if (!(await this.ensurePgSchema())) return;
     try {
-      const cutoff = new Date(Date.now() - ROOM_TTL_MS).toISOString();
+      const cutoff = new Date(now - ROOM_TTL_MS).toISOString();
       await this.pgPool!.query(`DELETE FROM roadblocks_live_rooms WHERE updated_at < $1`, [cutoff]);
       const res = await this.pgPool!.query(`SELECT payload FROM roadblocks_live_rooms`);
       const next = new Map<string, SharedRoom>();
       for (const row of res.rows) {
         const r = row.payload as SharedRoom;
-        if (r && r.serverId && r.members && Object.keys(r.members).length > 0) {
+        if (this.isRoomAliveInCache(r, now)) {
           next.set(r.serverId, r);
         }
       }
@@ -1073,6 +1221,7 @@ export class WsRoomHub {
       roomId: null,
       slot: 0,
       lastPingMs: Date.now(),
+      ip: clientIp || undefined,
     };
     this.clients.set(cid, client);
     void this.ensureListener();
@@ -1096,8 +1245,8 @@ export class WsRoomHub {
         try {
           const peek = JSON.parse(raw) as { type?: unknown };
           if (peek && peek.type === 'leave_room') {
-            client.voluntaryLeave = true;
             isLeaveRoom = true;
+            if (client.roomId !== null) client.voluntaryLeave = true;
           }
         } catch { /* ignore */ }
         const now = Date.now();
@@ -1105,14 +1254,20 @@ export class WsRoomHub {
           client.ctrlWindowStart = now;
           client.ctrlCount = 0;
         }
-        if (!isLeaveRoom && ++(client.ctrlCount!) > 30) return;
         const pending = client.ctrlPending || 0;
-        if (!isLeaveRoom && pending >= MAX_CTRL_QUEUE_DEPTH) return;
+        const allowLeaveBypass = isLeaveRoom && client.roomId !== null && !client.leaveRoomQueued;
+        if (!allowLeaveBypass) {
+          if (++(client.ctrlCount!) > 30) return;
+          if (pending >= MAX_CTRL_QUEUE_DEPTH) return;
+        } else {
+          client.leaveRoomQueued = true;
+        }
         client.ctrlPending = pending + 1;
         client.controlQueue = (client.controlQueue ?? Promise.resolve())
           .then(() => this.handleControlMessage(client, raw))
           .catch(() => { /* isolate per-message errors so client queue never stalls */ })
           .finally(() => {
+            if (allowLeaveBypass) client.leaveRoomQueued = false;
             client.ctrlPending = Math.max(0, (client.ctrlPending || 1) - 1);
           });
       }
@@ -1144,7 +1299,7 @@ export class WsRoomHub {
 
   private sendJson(ws: WebSocket, obj: unknown): void {
     if (ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify(obj));
+      try { ws.send(JSON.stringify(obj)); } catch { /* ignore */ }
     }
   }
 
@@ -1168,7 +1323,7 @@ export class WsRoomHub {
     const local = this.clients.get(clientId);
     if (local) {
       if (local.ws.readyState === WebSocket.OPEN) {
-        local.ws.send(buf, { binary: true });
+        try { local.ws.send(buf, { binary: true }); } catch { /* ignore */ }
       }
     } else if (this.pgPool || this.busAdapter) {
       const enc = preEncoded ?? encodeBusBinary(buf);
@@ -1204,13 +1359,14 @@ export class WsRoomHub {
   }
 
   private signRoomToken(serverId: string, slot: number, userId: string | null): string {
-    const exp = Date.now() + 24 * 60 * 60 * 1000;
-    const payload = Buffer.from(JSON.stringify({ s: serverId, l: slot, u: userId || '', e: exp })).toString('base64url');
+    const iat = Date.now();
+    const exp = iat + 24 * 60 * 60 * 1000;
+    const payload = Buffer.from(JSON.stringify({ s: serverId, l: slot, u: userId || '', i: iat, e: exp })).toString('base64url');
     const sig = crypto.createHmac('sha256', this.getTokenSecret()).update(payload).digest('base64url');
     return `${payload}.${sig}`;
   }
 
-  private verifyRoomToken(token: string, expectedServerId: string): { slot: number; userId: string } | null {
+  private verifyRoomToken(token: string, expectedServerId: string): { slot: number; userId: string; iat: number } | null {
     const parts = token.split('.');
     if (parts.length !== 2) return null;
     const [payload, sig] = parts;
@@ -1219,9 +1375,10 @@ export class WsRoomHub {
     const b = Buffer.from(expected);
     if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
     try {
-      const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { s: string; l: number; u: string; e: number };
+      const data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { s: string; l: number; u: string; i?: number; e: number };
       if (data.s !== expectedServerId || Date.now() > data.e) return null;
-      return { slot: data.l, userId: data.u };
+      const iat = typeof data.i === 'number' ? data.i : (data.e - 24 * 60 * 60 * 1000);
+      return { slot: data.l, userId: data.u, iat };
     } catch {
       return null;
     }
@@ -1287,12 +1444,28 @@ export class WsRoomHub {
         client.customTShirtPixels = null;
       }
       if (client.roomId) {
-        const updated = await this.mutateRoomAtomically(client.roomId, (room) => {
+        const roomId = client.roomId;
+        const updated = await this.mutateRoomAtomically(roomId, (room) => {
           if (!room || !room.members[client.id]) return { action: 'noop', result: false };
           room.members[client.id] = this.toSharedMember(client);
           return { action: 'save', room, result: true };
         });
-        if (updated) this.broadcastRooms();
+        if (updated) {
+          const localGameRoom = this.gameRooms.get(roomId);
+          if (localGameRoom) {
+            localGameRoom.updatePlayerAvatar(client.id, client.avatar, client.customTShirtPixels);
+          } else if (this.pgPool || this.busAdapter) {
+            this.publishBus({
+              kind: 'room_avatar_update',
+              from: this.isolateId,
+              roomId,
+              clientId: client.id,
+              avatar: client.avatar,
+              customTShirtPixels: client.customTShirtPixels,
+            });
+          }
+          this.broadcastRooms();
+        }
       }
       return;
     }
@@ -1305,22 +1478,44 @@ export class WsRoomHub {
       client.lastCreateRoomMs = now;
       await this.leaveRoom(client);
       if (!this.isClientConnected(client)) return;
+      if (this.sharedRoomsMap || this.pgPool) {
+        await this.refreshRoomsFromDb();
+        if (!this.isClientConnected(client)) return;
+      }
       if (this.rooms.size >= MAX_ACTIVE_ROOMS) {
         this.sendJson(client.ws, { type: 'room_error', error: 'Maximum active servers reached. Please try again later.' });
         return;
       }
+      if (!client.userId) {
+        let guestRooms = 0;
+        let guestIpRooms = 0;
+        for (const r of this.rooms.values()) {
+          if (!r.creatorUserId) {
+            guestRooms++;
+            if (client.ip && r.creatorClientId && this.clients.get(r.creatorClientId)?.ip === client.ip) {
+              guestIpRooms++;
+            }
+          }
+        }
+        if (guestRooms >= MAX_GUEST_ROOMS || (client.ip && guestIpRooms >= MAX_GUEST_ROOMS_PER_IP)) {
+          this.sendJson(client.ws, { type: 'room_error', error: 'Guest server limit reached. Sign in to create more servers.' });
+          return;
+        }
+      }
       const placeId = String(msg.placeId || 'crossroads').slice(0, 48);
-      if (!PLACE_BY_ID[placeId as PlaceId] && !this.repo.state.places[placeId]) {
+      const hasValidPlace = (pid: string): boolean =>
+        Object.hasOwn(PLACE_BY_ID, pid) || Object.hasOwn(this.repo.state.places, pid);
+      if (!hasValidPlace(placeId)) {
         await this.repo.reloadFromBackend();
         if (!this.isClientConnected(client)) return;
       }
-      if (!PLACE_BY_ID[placeId as PlaceId] && !this.repo.state.places[placeId]) {
+      if (!hasValidPlace(placeId)) {
         this.sendJson(client.ws, { type: 'room_error', error: 'Place not found.' });
         return;
       }
       const placeTitle = String(msg.placeTitle || placeId).slice(0, 48);
       const serverName = String(msg.serverName || `${client.username}'s ${placeTitle}`).slice(0, 48);
-      const maxPlayers = Math.min(MAX_PLAYERS, Math.max(2, Number(msg.maxPlayers) || MAX_PLAYERS));
+      const maxPlayers = Math.min(MAX_PLAYERS, Math.max(2, Math.trunc(Number(msg.maxPlayers)) || MAX_PLAYERS));
       const isPrivate = Boolean(msg.isPrivate);
       const inviteCode = isPrivate ? crypto.randomBytes(6).toString('hex') : undefined;
       const serverId = 'wsrv-' + crypto.randomBytes(6).toString('hex');
@@ -1444,6 +1639,7 @@ export class WsRoomHub {
         client.slot = freeSlot;
         const member = this.toSharedMember(client);
         room.members[client.id] = member;
+        delete room.emptySince;
         return { action: 'save', room, result: { ok: true, room, freeSlot, member, sessionToken } };
       });
       if (!this.isClientConnected(client)) {
@@ -1514,7 +1710,8 @@ export class WsRoomHub {
         return;
       }
       const revokedExp = this.revokedSessionTokens.get(tok);
-      if (revokedExp && Date.now() <= revokedExp) {
+      const revokedBefore = clientUserId ? this.revokedUserBefore.get(clientUserId) : undefined;
+      if ((revokedExp && Date.now() <= revokedExp) || (revokedBefore !== undefined && verified.iat <= revokedBefore)) {
         this.sendJson(client.ws, { type: 'room_error', error: 'Reconnect token has been revoked.' });
         return;
       }
@@ -1582,6 +1779,7 @@ export class WsRoomHub {
         client.slot = slot;
         const member = this.toSharedMember(client);
         room.members[client.id] = member;
+        delete room.emptySince;
         return { action: 'save', room, result: { ok: true, room, slot, member } };
       });
       if (!this.isClientConnected(client)) {
@@ -1645,7 +1843,7 @@ export class WsRoomHub {
       const local = this.clients.get(m.id);
       if (local) {
         if (local.ws.readyState === WebSocket.OPEN) {
-          local.ws.send(buf, { binary: true });
+          try { local.ws.send(buf, { binary: true }); } catch { /* ignore */ }
         }
       } else {
         hasRemote = true;
@@ -1677,7 +1875,19 @@ export class WsRoomHub {
     if (sender.binCount > BIN_MAX_FRAMES_PER_SEC) return;
     const room = this.rooms.get(sender.roomId);
     if (!room) return;
-    const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
+    let buf: Buffer;
+    if (Buffer.isBuffer(raw)) {
+      buf = raw;
+    } else if (Array.isArray(raw)) {
+      buf = Buffer.concat(raw);
+    } else if (raw instanceof ArrayBuffer) {
+      buf = Buffer.from(raw);
+    } else if (ArrayBuffer.isView(raw as unknown)) {
+      const view = raw as unknown as ArrayBufferView;
+      buf = Buffer.from(view.buffer, view.byteOffset, view.byteLength);
+    } else {
+      return;
+    }
     if (buf.length === 0 || buf.length > 8192) return;
 
     // Authoritative ServerGameRoom path (no browser host!)
@@ -1732,7 +1942,7 @@ export class WsRoomHub {
           const local = this.clients.get(m.id);
           if (local) {
             if (local.ws.readyState === WebSocket.OPEN) {
-              local.ws.send(buf, { binary: true });
+              try { local.ws.send(buf, { binary: true }); } catch { /* ignore */ }
             }
           } else {
             hasRemote = true;
@@ -1831,6 +2041,7 @@ export class WsRoomHub {
       const wasP2pHost = room.hostClientId === client.id;
       if (remaining.length === 0) {
         if (useGrace) {
+          room.emptySince = Date.now();
           return {
             action: 'save',
             room,
@@ -1894,6 +2105,34 @@ export class WsRoomHub {
     } else if (!leaveRes.wasServerHost) {
       const pkt = Buffer.from([RELAY_FROM_CLIENT, oldSlot, 8]);
       this.deliverBinaryToClient(leaveRes.hostClientId, pkt);
+    }
+    this.broadcastRooms();
+    this.broadcastPresence();
+  }
+
+  private async removeRemoteMemberFromRoom(serverId: string, clientId: string): Promise<void> {
+    const leaveRes = await this.mutateRoomAtomically<{ found: boolean; empty: boolean }>(serverId, (room) => {
+      if (!room || !room.members[clientId]) return { action: 'noop', result: { found: false, empty: false } };
+      delete room.members[clientId];
+      const remaining = Object.values(room.members);
+      if (remaining.length === 0) {
+        return { action: 'delete', result: { found: true, empty: true } };
+      }
+      return { action: 'save', room, result: { found: true, empty: false } };
+    });
+    if (!leaveRes.found) return;
+    this.deleteSessionTokensForClient(clientId, serverId);
+    if (leaveRes.empty) {
+      this.cancelEmptyRoomGraceTimer(serverId);
+      this.deleteSessionTokensForRoom(serverId);
+      const localGameRoom = this.gameRooms.get(serverId);
+      if (localGameRoom) {
+        this.gameRooms.delete(serverId);
+        await localGameRoom.dispose();
+      }
+    }
+    if (this.pgPool || this.busAdapter) {
+      this.publishBus({ kind: 'client_left_room', from: this.isolateId, roomId: serverId, clientId });
     }
     this.broadcastRooms();
     this.broadcastPresence();
@@ -1986,13 +2225,16 @@ export class WsRoomHub {
     }
   }
 
-  private deleteSessionTokensForUser(userId: string, serverId?: string): void {
+  private deleteSessionTokensForUser(userId: string, serverId?: string): Array<{ tok: string; expiresAt: number }> {
+    const revoked: Array<{ tok: string; expiresAt: number }> = [];
     for (const [tok, rec] of this.sessionTokens.entries()) {
       if (rec.userId === userId && (!serverId || rec.serverId === serverId)) {
         this.sessionTokens.delete(tok);
         this.markTokenRevoked(tok, rec.expiresAt);
+        revoked.push({ tok, expiresAt: rec.expiresAt });
       }
     }
+    return revoked;
   }
 
   private mergeSessionSummaries(a: PlayerRoomSessionSummary, b: PlayerRoomSessionSummary): PlayerRoomSessionSummary {
@@ -2117,6 +2359,22 @@ export class WsRoomHub {
     };
   }
 
+  private async consumeActiveRoomSessionRemote(userId: string, placeId: string): Promise<PlayerRoomSessionSummary | null> {
+    if (this.disposed || (!this.busAdapter && !this.pgPool)) return null;
+    await this.ensureListener();
+    if (this.disposed) return null;
+    const reqId = `${this.isolateId}-${crypto.randomBytes(6).toString('hex')}`;
+    return new Promise<PlayerRoomSessionSummary | null>((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingActiveSessionReqs.delete(reqId);
+        resolve(null);
+      }, ACTIVE_SESSION_QUERY_TIMEOUT_MS);
+      timer.unref?.();
+      this.pendingActiveSessionReqs.set(reqId, { resolve, timer });
+      this.publishBus({ kind: 'consume_active_session_req', from: this.isolateId, reqId, userId, placeId });
+    });
+  }
+
   public async consumeVerifiedSessionAsync(userId: string, placeId: string): Promise<PlayerRoomSessionSummary | null> {
     if (!userId || !placeId) return null;
     const key = `${userId}:${placeId}`;
@@ -2124,7 +2382,7 @@ export class WsRoomHub {
     if (pendingWrite) {
       await pendingWrite.catch(() => false);
     }
-    const active = this.consumeActiveRoomSessionLocal(userId, placeId);
+    let active = this.consumeActiveRoomSessionLocal(userId, placeId);
     const localRecBefore = this.recentEndedSessions.get(key);
     const wasPersistedToPg = Boolean(localRecBefore?.persistedToPg);
     const localEnded = this.consumeEndedSessionLocal(userId, placeId);
@@ -2149,6 +2407,19 @@ export class WsRoomHub {
     // Postgres is authoritative once persisted; never fall back to localEnded after a successful PG write + query
     // (otherwise an already-consumed PG session could be double-claimed locally).
     const ended = pgEnded ?? (pgQueriedOk && wasPersistedToPg ? null : localEnded);
+    if (!active && (this.busAdapter || this.pgPool)) {
+      let inRemoteRoom = false;
+      for (const r of this.rooms.values()) {
+        if (r.placeId !== placeId) continue;
+        if (Object.values(r.members).some((m) => m.userId === userId)) {
+          inRemoteRoom = true;
+          break;
+        }
+      }
+      if (inRemoteRoom || !ended) {
+        active = await this.consumeActiveRoomSessionRemote(userId, placeId);
+      }
+    }
     const result = active && ended ? this.mergeSessionSummaries(active, ended) : (active ?? ended);
     if (result && (this.busAdapter || this.pgPool)) {
       this.publishBus({ kind: 'verified_session_consumed', from: this.isolateId, userId, placeId });
@@ -2224,19 +2495,58 @@ export class WsRoomHub {
   }
 
   public notifyUser(userId: string, payload: unknown): void {
-    let deliveredLocal = false;
     for (const c of this.clients.values()) {
       if (c.userId === userId) {
         this.sendJson(c.ws, { type: 'notification', data: payload });
-        deliveredLocal = true;
       }
     }
-    if (!deliveredLocal) {
+    if (this.pgPool || this.busAdapter) {
       this.publishBus({ kind: 'json', from: this.isolateId, toUserId: userId, data: { type: 'notification', data: payload } });
     }
   }
 
   /** Admin portal: every room on this isolate, private ones included. */
+  public closeRoomsForPlace(placeId: string, reason = 'This Place was deleted.'): void {
+    const affectedRoomIds = new Set<string>();
+    for (const [sid, rm] of Array.from(this.rooms.entries())) {
+      if (rm.placeId === placeId) affectedRoomIds.add(sid);
+    }
+    for (const [sid, gr] of Array.from(this.gameRooms.entries())) {
+      if (gr.placeId === placeId) affectedRoomIds.add(sid);
+    }
+    for (const sid of affectedRoomIds) {
+      const rm = this.rooms.get(sid);
+      if (rm) {
+        const timer = this.emptyRoomGraceTimers.get(sid);
+        if (timer) {
+          clearTimeout(timer);
+          this.emptyRoomGraceTimers.delete(sid);
+        }
+        for (const mem of Object.values(rm.members || {})) {
+          const client = this.clients.get(mem.id);
+          if (client) {
+            client.kicked = true;
+            client.roomId = null;
+            client.slot = -1;
+            try { client.ws.close(4003, reason); } catch { /* ignore */ }
+          }
+        }
+        this.rooms.delete(sid);
+      }
+      const gr = this.gameRooms.get(sid);
+      if (gr) {
+        try { gr.dispose(); } catch { /* ignore */ }
+        this.gameRooms.delete(sid);
+      }
+      void this.deleteRoomFromDb(sid);
+      this.publishBus({ kind: 'room_dispose', from: this.isolateId, roomId: sid });
+    }
+    if (affectedRoomIds.size > 0) {
+      this.broadcastRooms();
+      this.broadcastPresence();
+    }
+  }
+
   public adminListRooms(): Array<{ serverId: string; placeId: string; placeTitle: string; serverName: string; isPrivate: boolean; maxPlayers: number; createdAt: number; members: Array<{ userId: string | null; username: string }> }> {
     return [...this.rooms.values()].map((r) => ({
       serverId: r.serverId,
@@ -2250,19 +2560,48 @@ export class WsRoomHub {
     }));
   }
 
-  /** Admin portal: closes every socket of a user (the close handler removes them from rooms). */
-  public disconnectUser(userId: string, reason: string): number {
-    this.deleteSessionTokensForUser(userId);
-    let n = 0;
+  private disconnectUserLocal(
+    userId: string,
+    reason: string,
+    revokedAt: number,
+    revokedTokens?: Array<{ tok: string; expiresAt: number }>
+  ): { closed: number; revoked: Array<{ tok: string; expiresAt: number }> } {
+    const prevRevokedAt = this.revokedUserBefore.get(userId) ?? 0;
+    this.revokedUserBefore.set(userId, Math.max(prevRevokedAt, revokedAt));
+    const revoked = this.deleteSessionTokensForUser(userId);
+    if (revokedTokens) {
+      for (const rt of revokedTokens) {
+        this.sessionTokens.delete(rt.tok);
+        this.markTokenRevoked(rt.tok, rt.expiresAt);
+      }
+    }
+    let closed = 0;
     for (const c of this.clients.values()) {
       if (c.userId === userId) {
         c.kicked = true;
         this.sendJson(c.ws, { type: 'notification', data: { kind: 'system', text: reason } });
         c.ws.close(4003, reason.slice(0, 100));
-        n++;
+        closed++;
       }
     }
-    return n;
+    return { closed, revoked };
+  }
+
+  /** Admin portal: closes every socket of a user across all isolates (the close handler removes them from rooms). */
+  public disconnectUser(userId: string, reason: string): number {
+    const revokedAt = Date.now();
+    const { closed, revoked } = this.disconnectUserLocal(userId, reason, revokedAt);
+    if (this.pgPool || this.busAdapter) {
+      this.publishBus({
+        kind: 'disconnect_user',
+        from: this.isolateId,
+        userId,
+        reason,
+        revokedAt,
+        ...(revoked.length > 0 ? { revokedTokens: revoked } : {}),
+      });
+    }
+    return closed;
   }
 
   public notifyGamepassGrant(userId: string, passId: string): void {
@@ -2274,7 +2613,7 @@ export class WsRoomHub {
     const payload = JSON.stringify({ type: 'rooms_update', servers: this.getPublicServers() });
     for (const c of this.clients.values()) {
       if (c.ws.readyState === WebSocket.OPEN) {
-        c.ws.send(payload);
+        try { c.ws.send(payload); } catch { /* ignore */ }
       }
     }
   }
@@ -2311,7 +2650,7 @@ export class WsRoomHub {
     const payload = JSON.stringify({ type: 'presence_list', onlineUsers: sortedIds });
     for (const c of this.clients.values()) {
       if (c.ws.readyState === WebSocket.OPEN) {
-        c.ws.send(payload);
+        try { c.ws.send(payload); } catch { /* ignore */ }
       }
     }
   }

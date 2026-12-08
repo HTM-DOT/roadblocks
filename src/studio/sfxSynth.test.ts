@@ -255,3 +255,72 @@ test('withPatch sanitizes a hostile imported patch', () => {
   (a as { patch: unknown }).patch = {};
   assert.equal(withPatch(a).patch!.layers.length, 1);
 });
+
+// --- Sub-block E regression tests (RB-042, RB-043, RB-044, RB-045, RB-167, RB-168) ---
+
+test('RB-042: adsrToCurve preserves decay when sustain is 0 and when release >= duration', () => {
+  const c1 = adsrToCurve({ attack: 0.005, decay: 0.25, sustain: 0, release: 0.05 }, 0.25);
+  assert.ok(c1[16] > 0.2, `mid-decay sample should remain audible, got ${c1[16]}`);
+  assert.ok(c1[26] > 0.05, `release tail should taper instead of cliffing to 0, got ${c1[26]}`);
+  const c2 = adsrToCurve({ attack: 0.005, decay: 0.25, sustain: 0, release: 0.5 }, 0.25);
+  assert.ok(Math.max(...c2) > 0.5, `release >= duration must not silence the curve, got max=${Math.max(...c2)}`);
+});
+
+test('RB-043: parseMidiFile reports tick-0 tempo instead of default 120 BPM', () => {
+  // 150 BPM = 400,000 us/beat = 0x061A80
+  const header = [
+    0x4d, 0x54, 0x68, 0x64,
+    0x00, 0x00, 0x00, 0x06,
+    0x00, 0x01,
+    0x00, 0x01,
+    0x01, 0xe0,
+  ];
+  const trk = [
+    0x00, 0xff, 0x51, 0x03, 0x06, 0x1a, 0x80,
+    0x00, 0x90, 60, 100,
+    0x83, 0x60, 0x80, 60, 0,
+    0x00, 0xff, 0x2f, 0x00,
+  ];
+  const buf = new Uint8Array([
+    ...header,
+    0x4d, 0x54, 0x72, 0x6b,
+    0, 0, 0, trk.length,
+    ...trk,
+  ]).buffer;
+  const parsed = parseMidiFile(buf);
+  assert.equal(parsed.bpm, 150);
+});
+
+test('RB-044, RB-045, RB-167, RB-168: CustomSfxPlayer sanitizes MIDI notes/drums and tracks/cleans preview and MIDI nodes', () => {
+  const fake = installFakeAudio();
+  try {
+    const engine = new SoundEngine();
+    engine.unlock();
+    const player = new CustomSfxPlayer(engine);
+    const midi = createSfxAsset('EdgeMidi', 'midi');
+    midi.midiNotes = [
+      { pitch: 36, start: 0, duration: 0.1, velocity: 0, channel: 9, track: 0 },
+      { pitch: 42, start: 0.05, duration: 0.1, velocity: -0.5, channel: 9, track: 0 },
+      { pitch: Number.NaN, start: 0, duration: 0.1, velocity: 0.8, channel: 0, track: 0 },
+      { pitch: 99999, start: 0, duration: 0.1, velocity: 0.8, channel: 0, track: 0 },
+      { pitch: 60, start: Number.NaN, duration: 0.1, velocity: 0.8, channel: 0, track: 0 },
+      { pitch: 64, start: 0, duration: 0.1, velocity: 0.8, channel: 0, track: 0 },
+    ];
+    const dur = player.playAsset(midi, true);
+    assert.ok(dur > 0);
+    // Preview tracking for MIDI and Wave modes
+    const ctx = fake.contexts[0];
+    const stoppedBefore = ctx.stopped;
+    player.playNotePreview(midi, 60, 0.2);
+    player.stop();
+    assert.ok(ctx.stopped > stoppedBefore, 'stop() must stop active MIDI note preview oscillator');
+    const wave = createSfxAsset('PreviewWave', 'wave');
+    player.playNotePreview(wave, 69, 0.2);
+    assert.ok((player as unknown as { activeNodes: unknown[] }).activeNodes.length > 0, 'wave note preview must be tracked in activeNodes');
+    player.dispose();
+    assert.equal((player as unknown as { activeNodes: unknown[] }).activeNodes.length, 0);
+    assert.equal((player as unknown as { activeMidiNodes: unknown[] }).activeMidiNodes.length, 0);
+  } finally {
+    fake.restore();
+  }
+});

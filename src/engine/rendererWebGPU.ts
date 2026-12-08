@@ -1392,10 +1392,14 @@ fn shadeSurface(
   let sunCol = frame.sunColor.xyz;
   var spec = 0.0;
   if (ndotl > 0.01 && shadow > 0.001) {
-    let H = normalize(L + V);
-    let ndoth = max(dot(N, H), 0.0);
-    if (ndoth > 0.0) {
-      spec = pow(ndoth, surf.specPower) * surf.specStrength * shadow;
+    let halfSum = L + V;
+    let halfLen = length(halfSum);
+    if (halfLen > 1e-4) {
+      let H = halfSum / halfLen;
+      let ndoth = max(dot(N, H), 0.0);
+      if (ndoth > 0.0) {
+        spec = pow(ndoth, surf.specPower) * surf.specStrength * shadow;
+      }
     }
   }
 
@@ -1604,7 +1608,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
       if (rnd > thresh) {
         let sf = fract(suv) - vec2<f32>(0.5, 0.5);
         let tw = 0.65 + 0.35 * sin(frame.camPos.w * 2.5 + rnd * 90.0);
-        let star = smoothstep(0.28, 0.04, length(sf)) * tw * smoothstep(-0.02, 0.16, dir.y);
+        let star = (1.0 - smoothstep(0.04, 0.28, length(sf))) * tw * smoothstep(-0.02, 0.16, dir.y);
         sky += vec3<f32>(0.88, 0.93, 1.0) * star * 1.15;
       }
     }
@@ -2265,16 +2269,21 @@ export class WebGPURenderer implements IRenderer {
         ctx.configure({ device, format, alphaMode: 'premultiplied' });
       }
 
-      const maxTexDim = Math.max(1024, Math.min(8192, adapter.limits?.maxTextureDimension2D ?? 8192));
-      const shadowRes = Math.min(DEFAULT_SHADOW_RES, maxTexDim, isFallback ? 1024 : DEFAULT_SHADOW_RES);
+      try {
+        const maxTexDim = Math.max(1024, Math.min(8192, adapter.limits?.maxTextureDimension2D ?? 8192));
+        const shadowRes = Math.min(DEFAULT_SHADOW_RES, maxTexDim, isFallback ? 1024 : DEFAULT_SHADOW_RES);
 
-      const r = new WebGPURenderer(
-        device, ctx, format, hasTimestamps, isFallback, sampleCount, shadowRes, maxTexDim,
-        pipes.shadowPipe, pipes.shadowPipeFar, pipes.opaquePipe, pipes.avatarPipe, pipes.transpPipe, pipes.skyPipe,
-        onDeviceLost
-      );
-      r.resize(canvas.width || 1280, canvas.height || 720);
-      return r;
+        const r = new WebGPURenderer(
+          device, ctx, format, hasTimestamps, isFallback, sampleCount, shadowRes, maxTexDim,
+          pipes.shadowPipe, pipes.shadowPipeFar, pipes.opaquePipe, pipes.avatarPipe, pipes.transpPipe, pipes.skyPipe,
+          onDeviceLost
+        );
+        r.resize(canvas.width || 1280, canvas.height || 720);
+        return r;
+      } catch (initErr) {
+        try { ctx.unconfigure?.(); } catch { /* ignore */ }
+        throw initErr;
+      }
     } catch (err) {
       console.warn('[Roadblocks WebGPU] Init failed, falling back:', err);
       device?.destroy?.();

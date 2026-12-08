@@ -8,6 +8,10 @@ import type { CustomToolDef, PlaceTeamDef } from '../../server/types';
 import type { CharLook, CustomAnimation } from './charLook';
 
 const EMPTY_IDS: readonly number[] = Object.freeze([]) as readonly number[];
+const SINGLE_BRICK_LIST = new Int32Array(1);
+function clampFinite(v: number, lo: number, hi: number, fallback: number): number {
+  return Number.isFinite(v) ? clamp(v, lo, hi) : fallback;
+}
 
 export const MAX_BRICKS = 65_535;
 export const MAX_SPAWNS = 64;
@@ -667,6 +671,7 @@ export class WorldState {
   public pClimbing = new Uint8Array(MAX_PLAYERS);
   public pSwimming = new Uint8Array(MAX_PLAYERS);
   public pWaterSurfaceY = new Float32Array(MAX_PLAYERS);
+  pSwimLeapCd = new Float32Array(MAX_PLAYERS);
   public pCoyote = new Float32Array(MAX_PLAYERS);
   public pJumpBuf = new Float32Array(MAX_PLAYERS);
   public pRespawn = new Float32Array(MAX_PLAYERS);
@@ -1003,6 +1008,7 @@ export class WorldState {
     this.pSeatCooldown.fill(0);
     this.pSwimming.fill(0);
     this.pWaterSurfaceY.fill(0);
+    this.pSwimLeapCd.fill(0);
     this.resetTeams();
   }
 
@@ -1542,17 +1548,34 @@ export class WorldState {
       return (tExit < 0 || tEnter > tExit || tEnter <= 0) ? -1 : tEnter;
     }
     if (shape === SHAPE_CORNER_WEDGE) {
-      const hx = ox + dx * tmin;
-      const hyP = oy + dy * tmin;
-      const hz = oz + dz * tmin;
-      if (hyP > getCornerWedgeSurfaceY(this, i, hx, hz) + 0.05) {
-        const tMid = (tmin + tmax) * 0.5;
-        const my = oy + dy * tMid;
-        if (my > getCornerWedgeSurfaceY(this, i, ox + dx * tMid, oz + dz * tMid) + 0.05) {
-          return -1;
-        }
-        return tMid;
+      const rot = this.bRotY[i] & 3;
+      const inv2X = 1 / Math.max(0.001, whx * 2);
+      const inv2Z = 1 / Math.max(0.001, whz * 2);
+      let u10 = 0, du1 = 0, u20 = 0, du2 = 0;
+      if (rot === 0) {
+        u10 = (oz - (bz - whz)) * inv2Z; du1 = dz * inv2Z;
+        u20 = ((bx + whx) - ox) * inv2X; du2 = -dx * inv2X;
+      } else if (rot === 1) {
+        u10 = (ox - (bx - whx)) * inv2X; du1 = dx * inv2X;
+        u20 = (oz - (bz - whz)) * inv2Z; du2 = dz * inv2Z;
+      } else if (rot === 2) {
+        u10 = ((bz + whz) - oz) * inv2Z; du1 = -dz * inv2Z;
+        u20 = (ox - (bx - whx)) * inv2X; du2 = dx * inv2X;
+      } else {
+        u10 = ((bx + whx) - ox) * inv2X; du1 = -dx * inv2X;
+        u20 = ((bz + whz) - oz) * inv2Z; du2 = -dz * inv2Z;
       }
+      const h2 = 2 * hy;
+      let tEnter = tmin, tExit = tmax;
+      const g10 = (oy - (by - hy)) - h2 * u10;
+      const dg1 = dy - h2 * du1;
+      if (Math.abs(dg1) < 1e-9) { if (g10 > 0) return -1; }
+      else { const tp = -g10 / dg1; if (dg1 > 0) tExit = Math.min(tExit, tp); else tEnter = Math.max(tEnter, tp); }
+      const g20 = (oy - (by - hy)) - h2 * u20;
+      const dg2 = dy - h2 * du2;
+      if (Math.abs(dg2) < 1e-9) { if (g20 > 0) return -1; }
+      else { const tp = -g20 / dg2; if (dg2 > 0) tExit = Math.min(tExit, tp); else tEnter = Math.max(tEnter, tp); }
+      return (tExit < 0 || tEnter > tExit || tEnter <= 0) ? -1 : tEnter;
     }
     return tmin;
   }
@@ -1717,16 +1740,44 @@ export class WorldState {
     const bx = this.bPosX[bestIdx];
     const by = this.bPosY[bestIdx];
     const bz = this.bPosZ[bestIdx];
-    const whx = this.brickWorldHalfX(bestIdx);
-    const hy = this.bHalfY[bestIdx];
-    const whz = this.brickWorldHalfZ(bestIdx);
-    const rx = Math.abs((hx - bx) / Math.max(0.01, whx));
-    const ry = Math.abs((hyP - by) / Math.max(0.01, hy));
-    const rz = Math.abs((hz - bz) / Math.max(0.01, whz));
     let bnx = 0, bny = 1, bnz = 0;
-    if (ry >= rx && ry >= rz) { bnx = 0; bny = hyP > by ? 1 : -1; bnz = 0; }
-    else if (rx >= rz) { bnx = hx > bx ? 1 : -1; bny = 0; bnz = 0; }
-    else { bnx = 0; bny = 0; bnz = hz > bz ? 1 : -1; }
+    if (isRotatedBrick(this, bestIdx)) {
+      const qo = bestIdx * 4;
+      const qx = this.bQuat[qo], qy = this.bQuat[qo + 1], qz = this.bQuat[qo + 2];
+      const qw = (qx === 0 && qy === 0 && qz === 0 && this.bQuat[qo + 3] === 0) ? 1 : this.bQuat[qo + 3];
+      const relX = hx - bx, relY = hyP - by, relZ = hz - bz;
+      // Rotate hit offset into brick local space via conjugate quaternion (-qx, -qy, -qz, qw)
+      const tX = 2 * (-qy * relZ + qz * relY);
+      const tY = 2 * (-qz * relX + qx * relZ);
+      const tZ = 2 * (-qx * relY + qy * relX);
+      const lx = relX + qw * tX + (-qy * tZ + qz * tY);
+      const ly = relY + qw * tY + (-qz * tX + qx * tZ);
+      const lz = relZ + qw * tZ + (-qx * tY + qy * tX);
+      const rx = Math.abs(lx / Math.max(0.01, this.bHalfX[bestIdx]));
+      const ry = Math.abs(ly / Math.max(0.01, this.bHalfY[bestIdx]));
+      const rz = Math.abs(lz / Math.max(0.01, this.bHalfZ[bestIdx]));
+      let lnx = 0, lny = 0, lnz = 0;
+      if (ry >= rx && ry >= rz) { lny = ly >= 0 ? 1 : -1; }
+      else if (rx >= rz) { lnx = lx >= 0 ? 1 : -1; }
+      else { lnz = lz >= 0 ? 1 : -1; }
+      // Rotate local face normal back to world space via quaternion (qx, qy, qz, qw)
+      const nX = 2 * (qy * lnz - qz * lny);
+      const nY = 2 * (qz * lnx - qx * lnz);
+      const nZ = 2 * (qx * lny - qy * lnx);
+      bnx = lnx + qw * nX + (qy * nZ - qz * nY);
+      bny = lny + qw * nY + (qz * nX - qx * nZ);
+      bnz = lnz + qw * nZ + (qx * nY - qy * nX);
+    } else {
+      const whx = this.brickWorldHalfX(bestIdx);
+      const hy = this.bHalfY[bestIdx];
+      const whz = this.brickWorldHalfZ(bestIdx);
+      const rx = Math.abs((hx - bx) / Math.max(0.01, whx));
+      const ry = Math.abs((hyP - by) / Math.max(0.01, hy));
+      const rz = Math.abs((hz - bz) / Math.max(0.01, whz));
+      if (ry >= rx && ry >= rz) { bnx = 0; bny = hyP > by ? 1 : -1; bnz = 0; }
+      else if (rx >= rz) { bnx = hx > bx ? 1 : -1; bny = 0; bnz = 0; }
+      else { bnx = 0; bny = 0; bnz = hz > bz ? 1 : -1; }
+    }
 
     out.brickIdx = bestIdx;
     out.dist = bestT;
@@ -2003,7 +2054,12 @@ export class WorldState {
     }
     const flags = this.bFlags[b];
     if (!(flags & GRID_INTERACT_MASK) && this.bTagIdx[b] === 0) {
+      const prevTier = this.brickGridTier[b];
       this.removeFromDynamicGridList(b);
+      this.brickGridTier[b] = 0;
+      if (prevTier === 1 || prevTier === 2) {
+        this.staleGridNodes++;
+      }
       return;
     }
     const prevTier = this.brickGridTier[b];
@@ -2342,6 +2398,7 @@ export class WorldState {
     this.pClimbing[slot] = 0;
     this.pSwimming[slot] = 0;
     this.pWaterSurfaceY[slot] = 0;
+    this.pSwimLeapCd[slot] = 0;
     this.pCoyote[slot] = 0;
     this.pJumpBuf[slot] = 0;
     this.pRespawn[slot] = 0;
@@ -2478,6 +2535,7 @@ export class WorldState {
     this.pClimbing[slot] = 0;
     this.pSwimming[slot] = 0;
     this.pWaterSurfaceY[slot] = 0;
+    this.pSwimLeapCd[slot] = 0;
     this.pCoyote[slot] = 0;
     this.pJumpBuf[slot] = 0;
     this.pRespawn[slot] = 0;
@@ -2515,26 +2573,29 @@ export class WorldState {
     this.pSeatCooldown[slot] = 0.5;
     this.pSwimming[slot] = 0;
     this.pWaterSurfaceY[slot] = 0;
+    this.pSwimLeapCd[slot] = 0;
     this.pSpawnProtect[slot] = 0;
     this.pEmote[slot] = EMOTE_NONE;
     this.pEmoteTimer[slot] = 0;
 
-    // Credit KO if recent attacker
     const killer = attacker >= 0 ? attacker : (this.simTime - this.pLastHitTime[slot] < 5.0 ? this.pLastAttacker[slot] : -1);
-    if (killer >= 0 && killer !== slot && killer < MAX_PLAYERS) {
-      this.pKos[killer]++;
-      this.pRoundKos[killer]++;
-      cb?.onKillFeed?.(slot, killer);
-      cb?.onPlayerKo?.(killer, slot);
-    }
+    if (!isClient) {
+      // Credit KO if recent attacker
+      if (killer >= 0 && killer !== slot && killer < MAX_PLAYERS) {
+        this.pKos[killer]++;
+        this.pRoundKos[killer]++;
+        cb?.onKillFeed?.(slot, killer);
+        cb?.onPlayerKo?.(killer, slot);
+      }
 
-    // Elimination rules for survival modes
-    if (this.mode === MODE_SPLEEF || (this.mode === MODE_DISASTER && this.roundPhase === 'active' && this.disasterPhase === DISASTER_PHASE_ACTIVE)) {
-      this.pEliminated[slot] = 1;
-    } else if (this.mode === MODE_DOOMSPIRE) {
-      const tm = this.pTeam[slot];
-      if (tm >= 0 && tm < 4 && !this.teamSpawnAlive[tm]) {
+      // Elimination rules for survival modes
+      if (this.mode === MODE_SPLEEF || (this.mode === MODE_DISASTER && this.roundPhase === 'active' && this.disasterPhase === DISASTER_PHASE_ACTIVE)) {
         this.pEliminated[slot] = 1;
+      } else if (this.mode === MODE_DOOMSPIRE) {
+        const tm = this.pTeam[slot];
+        if (tm >= 0 && tm < 4 && !this.teamSpawnAlive[tm]) {
+          this.pEliminated[slot] = 1;
+        }
       }
     }
 
@@ -3109,8 +3170,8 @@ export class WorldState {
       if (!def) return;
       const sfxId = CUSTOM_SFX_MAP[def.sfx] ?? SFX_SLASH;
       const col = getBrickRGB(def.colorIdx);
-      const dmg = clamp(def.damage, 0, 200);
-      this.pCooldown[slot] = clamp(def.cooldown, 0.1, 10);
+      const dmg = clampFinite(def.damage, 0, 200, 0);
+      this.pCooldown[slot] = clampFinite(def.cooldown, 0.1, 10, 0.5);
       this.pSwingTimer[slot] = def.kind === 'melee' ? 0.28 : 0.16;
 
       if (def.kind === 'melee') {
@@ -3121,7 +3182,7 @@ export class WorldState {
         }
         cb?.onSfx?.(sfxId, px, py + 2.5, pz, slot);
         if (!isClient && dmg > 0) {
-          const reach = clamp(def.range, 2, 16);
+          const reach = clampFinite(def.range, 2, 16, 6);
           const hx = px + Math.sin(yaw) * 2.2;
           const hy = py + 2.4;
           const hz = pz + Math.cos(yaw) * 2.2;
@@ -3146,7 +3207,7 @@ export class WorldState {
           }
         }
       } else if (def.kind === 'beam') {
-        const range = clamp(def.range, 10, 400);
+        const range = clampFinite(def.range, 10, 400, 100);
         const mx0 = px + fx * 1.5, my0 = py + 3.0 + fy * 1.5, mz0 = pz + fz * 1.5;
         const bHitIdx = this.raycastBrickHit(mx0, my0, mz0, fx, fy, fz, range, false);
         let bestD = bHitIdx >= 0 ? this.rayHitT : range;
@@ -3190,10 +3251,12 @@ export class WorldState {
             this.pLastHitTime[hitP] = this.simTime;
             this.pHp[hitP] -= dmg;
             if (this.pHp[hitP] <= 0) this.killPlayer(hitP, slot, cb);
-          } else if (def.blastRadius > 0 && bHitIdx >= 0) {
+          }
+          const beamBlast = Number.isFinite(def.blastRadius) ? def.blastRadius : 0;
+          if (beamBlast > 0 && (hitN >= 0 || hitP >= 0 || bHitIdx >= 0)) {
             this.triggerExplosion(
-              mx0 + fx * this.rayHitT, my0 + fy * this.rayHitT, mz0 + fz * this.rayHitT,
-              clamp(def.blastRadius, 2, 24), slot, cb
+              mx0 + fx * bestD, my0 + fy * bestD, mz0 + fz * bestD,
+              clamp(beamBlast, 2, 24), slot, cb
             );
           }
         }
@@ -3209,18 +3272,20 @@ export class WorldState {
         }
       } else {
         // projectile or explosive
-        const spd = clamp(def.speed, 10, 140);
+        const spd = clampFinite(def.speed, 10, 140, 60);
+        const gravScale = clampFinite(def.gravityScale, 0, 2, 0);
+        const projRange = clampFinite(def.range, 10, 400, 120);
         const sx = px + fx * 1.55, sy = py + 3.0 + fy * 1.55, sz = pz + fz * 1.55;
-        const vx = fx * spd, vy = fy * spd + (def.gravityScale > 0 ? 4.0 * def.gravityScale * cosP : 0), vz = fz * spd;
+        const vx = fx * spd, vy = fy * spd + (gravScale > 0 ? 4.0 * gravScale * cosP : 0), vz = fz * spd;
         const pType = def.kind === 'explosive' ? PROJ_ROCKET : PROJ_PELLET;
-        const life = clamp(def.range / Math.max(10, spd), 0.5, 6.0);
+        const life = clamp(projRange / Math.max(10, spd), 0.5, 6.0);
         if (isClient) {
           cb?.onLocalProjectilePred?.(pType, slot, sx, sy, sz, vx, vy, vz, life);
         } else {
           const pi = this.spawnProjectile(pType, slot, sx, sy, sz, vx, vy, vz, life);
           this.prDamage[pi] = dmg;
-          this.prGravity[pi] = clamp(def.gravityScale, 0, 2);
-          this.prBlastRadius[pi] = def.kind === 'explosive' ? clamp(def.blastRadius, 2, 24) : 0;
+          this.prGravity[pi] = gravScale;
+          this.prBlastRadius[pi] = def.kind === 'explosive' ? clampFinite(def.blastRadius, 2, 24, 8) : 0;
           this.prColorIdx[pi] = def.colorIdx + 1;
         }
         cb?.onSfx?.(sfxId, px, py + 2.8, pz, slot);
@@ -3274,12 +3339,14 @@ export function stepWorld(world: WorldState, dt: number, cb?: SimCallbacks, isCl
     const flags = world.bFlags[i];
     if (!(flags & BF_VANISHING)) continue;
     if (!world.bActive[i]) {
-      // Vanishing platforms respawn after 2.6s (authoritative server/solo only)
+      // Vanishing platforms respawn after 2.6s only when armed (bTimer > 0), preserving BF_START_HIDDEN / script hides
       if (!isClient) {
-        world.bTimer[i] -= dt;
-        if (world.bTimer[i] <= 0) {
-          world.setBrickActive(i, 1);
-          world.bTimer[i] = 0;
+        if (world.bTimer[i] > 0) {
+          world.bTimer[i] -= dt;
+          if (world.bTimer[i] <= 0) {
+            world.setBrickActive(i, 1);
+            world.bTimer[i] = 0;
+          }
         }
       } else {
         world.bTimer[i] = 0;
@@ -3525,12 +3592,19 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
       const spz = world.bPosZ[seatB] + upZ * upOff;
 
       if (btns & BTN_JUMP) {
-        // Eject cleanly along rotated up and return immediately so local vehicle input isn't applied as walk velocity
+        // Eject cleanly along rotated up, or straight up above the seat if the vehicle is overturned
         world.pSeatedBrick[i] = -1;
         world.pSeatCooldown[i] = 0.75;
-        world.pPosX[i] = spx + upX * 1.2;
-        world.pPosY[i] = spy + upY * 1.2;
-        world.pPosZ[i] = spz + upZ * 1.2;
+        if (upY >= 0.25) {
+          world.pPosX[i] = spx + upX * 1.2;
+          world.pPosY[i] = spy + upY * 1.2;
+          world.pPosZ[i] = spz + upZ * 1.2;
+        } else {
+          const clearY = Math.max(world.bHalfX[seatB], world.bHalfY[seatB], world.bHalfZ[seatB]) + 1.2;
+          world.pPosX[i] = world.bPosX[seatB];
+          world.pPosY[i] = world.bPosY[seatB] + clearY;
+          world.pPosZ[i] = world.bPosZ[seatB];
+        }
         world.pVelX[i] = world.bVelX[seatB];
         world.pVelY[i] = 15.0;
         world.pVelZ[i] = world.bVelZ[seatB];
@@ -3588,6 +3662,18 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
           world.winnerText = `${world.pNames[i]} finished the Obby first!`;
           cb?.onSfx?.(SFX_CHIME, spx, spy, spz, i);
           cb?.onRoundEnd?.(world.pNames[i], world.mode);
+        }
+      }
+      if (
+        (world.hazardFluidActive || ((world.mode === MODE_DISASTER || world.disasterModeEnabled) && world.disasterPhase === DISASTER_PHASE_ACTIVE && world.isActiveDisaster(DISASTER_ACID))) &&
+        !world.isPlayerDisasterImmune(i) &&
+        spy < world.acidLevel - 0.3
+      ) {
+        world.pHp[i] -= dt * 55;
+        world.pHitFlash[i] = 0.15;
+        if (world.pHp[i] <= 0) {
+          world.killPlayer(i, -1, isClient ? undefined : cb, isClient);
+          return;
         }
       }
       if (spy < world.killPlaneY) {
@@ -3666,6 +3752,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     }
   }
 
+  if (world.pSwimLeapCd[i] > 0) world.pSwimLeapCd[i] = Math.max(0, world.pSwimLeapCd[i] - dt);
   let wasClimbing = false;
   if (inWater) {
     world.pSwimming[i] = 1;
@@ -3685,11 +3772,18 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     const curPy = world.pPosY[i];
     if (btns & BTN_JUMP) {
       if (curPy + 2.6 >= waterTop - 0.5) {
-        // Surface water-exit leap
-        world.pVelY[i] = 23.5;
-        world.pSwimming[i] = 0;
-        world.pSquashY[i] = 1.18;
-        cb?.onSfx?.(SFX_JUMP, world.pPosX[i], curPy, world.pPosZ[i], i);
+        if (world.pSwimLeapCd[i] <= 0) {
+          // Surface water-exit leap with cooldown so holding Jump to swim up exits smoothly without 30 Hz SFX_JUMP spam under a low ceiling
+          world.pVelY[i] = 23.5;
+          world.pSwimming[i] = 0;
+          world.pSwimLeapCd[i] = 0.45;
+          world.pSquashY[i] = 1.18;
+          cb?.onSfx?.(SFX_JUMP, world.pPosX[i], curPy, world.pPosZ[i], i);
+        } else {
+          const targetY = waterTop - 2.6;
+          const buoyVel = clamp((targetY - curPy) * 3.5, -4.5, 5.5);
+          world.pVelY[i] += (buoyVel - world.pVelY[i]) * swimBlend;
+        }
       } else {
         // Swim upward
         world.pVelY[i] += (10.5 - world.pVelY[i]) * Math.min(1, dt * 6.0);
@@ -3773,6 +3867,7 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     pz += world.bVelZ[prevStand] * dt;
   }
 
+  const prevClimbBrick = wasClimbing ? world.pClimbBrick[i] : -1;
   world.pGrounded[i] = 0;
   world.pClimbing[i] = 0;
   world.pStandingBrick[i] = -1;
@@ -3883,10 +3978,20 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     if (!(flags & (BF_SOLID | BF_TRUSS))) continue;
     if (!overlapPlayerBrick(px, py, pz, world, b)) continue;
     if (flags & BF_TRUSS) {
+      const keepNorm = (flags & BF_SOLID) === 0 && prevClimbBrick === b && (world.pClimbNormX[i] !== 0 || world.pClimbNormZ[i] !== 0);
       world.pClimbing[i] = 1;
       world.pClimbBrick[i] = b;
-      world.pClimbNormX[i] = prevPx <= world.bPosX[b] ? -1 : 1;
-      world.pClimbNormZ[i] = 0;
+      if (!keepNorm) {
+        const tRx = (prevPx - world.bPosX[b]) / Math.max(0.05, world.brickWorldHalfX(b));
+        const tRz = (pz - world.bPosZ[b]) / Math.max(0.05, world.brickWorldHalfZ(b));
+        if (Math.abs(tRx) >= Math.abs(tRz)) {
+          world.pClimbNormX[i] = tRx <= 0 ? -1 : 1;
+          world.pClimbNormZ[i] = 0;
+        } else {
+          world.pClimbNormX[i] = 0;
+          world.pClimbNormZ[i] = tRz <= 0 ? -1 : 1;
+        }
+      }
       if (!(flags & BF_SOLID)) continue;
     }
     const shape = world.bShape[b];
@@ -3958,10 +4063,20 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
     if (!(flags & (BF_SOLID | BF_TRUSS))) continue;
     if (!overlapPlayerBrick(px, py, pz, world, b)) continue;
     if (flags & BF_TRUSS) {
+      const keepNorm = (flags & BF_SOLID) === 0 && prevClimbBrick === b && (world.pClimbNormX[i] !== 0 || world.pClimbNormZ[i] !== 0);
       world.pClimbing[i] = 1;
       world.pClimbBrick[i] = b;
-      world.pClimbNormX[i] = 0;
-      world.pClimbNormZ[i] = prevPz <= world.bPosZ[b] ? -1 : 1;
+      if (!keepNorm) {
+        const tRx = (prevPx - world.bPosX[b]) / Math.max(0.05, world.brickWorldHalfX(b));
+        const tRz = (prevPz - world.bPosZ[b]) / Math.max(0.05, world.brickWorldHalfZ(b));
+        if (Math.abs(tRx) >= Math.abs(tRz)) {
+          world.pClimbNormX[i] = tRx <= 0 ? -1 : 1;
+          world.pClimbNormZ[i] = 0;
+        } else {
+          world.pClimbNormX[i] = 0;
+          world.pClimbNormZ[i] = tRz <= 0 ? -1 : 1;
+        }
+      }
       if (!(flags & BF_SOLID)) continue;
     }
     const shape = world.bShape[b];
@@ -4137,36 +4252,40 @@ export function stepSinglePlayer(world: WorldState, i: number, dt: number, cb?: 
         hitVerticalStop = true;
       }
     }
-    if (hitVerticalStop) break;
-  }
-
-  // Resolve OBB collisions against any rotated solid brick (static, kinematic, or dynamic with non-axis-aligned bQuat)
-  for (let c = 0; c < candCount; c++) {
-    const b = cands[c];
-    if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID) || !isRotatedBrick(world, b)) continue;
-    if (resolvePlayerOBB(px, py, pz, world, b)) {
-      px += obbOut[0];
-      py += obbOut[1];
-      pz += obbOut[2];
-      const wnx = obbOut[3], wny = obbOut[4], wnz = obbOut[5];
-      if (wny > 0.5 && world.pVelY[i] <= 0) {
-        world.pVelY[i] = 0;
-        world.pGrounded[i] = 1;
-        stoodBrick = b;
-        landedThisTick = true;
-        if (world.bFlags[b] & BF_BOUNCE) landedBounce = true;
-      } else if (wny < -0.5 && world.pVelY[i] > 0) {
-        world.pVelY[i] = 0;
-      }
-      if ((world.bFlags[b] & BF_SEAT) && (wny > 0.5 || world.bPosY[b] + world.bHalfY[b] <= py + 1.5)) {
-        trySeatPlayerOnBrick(world, i, b);
-      }
-      const vn = world.pVelX[i] * wnx + world.pVelZ[i] * wnz;
-      if (vn < 0) {
-        world.pVelX[i] -= vn * wnx;
-        world.pVelZ[i] -= vn * wnz;
+    // Resolve OBB collisions against rotated solid bricks inside each Y substep to prevent thin-slab tunneling
+    for (let c = 0; c < candCount; c++) {
+      const b = cands[c];
+      if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID) || !isRotatedBrick(world, b)) continue;
+      if (resolvePlayerOBB(px, py, pz, world, b)) {
+        px += obbOut[0];
+        py += obbOut[1];
+        pz += obbOut[2];
+        const wnx = obbOut[3], wny = obbOut[4], wnz = obbOut[5];
+        if (wny > 0.5 && world.pVelY[i] <= 0) {
+          if (!wasGrounded && preLandVelY < -14) {
+            world.pSquashY[i] = 0.80;
+          }
+          world.pVelY[i] = 0;
+          world.pGrounded[i] = 1;
+          stoodBrick = b;
+          landedThisTick = true;
+          hitVerticalStop = true;
+          if (world.bFlags[b] & BF_BOUNCE) landedBounce = true;
+        } else if (wny < -0.5 && world.pVelY[i] > 0) {
+          world.pVelY[i] = 0;
+          hitVerticalStop = true;
+        }
+        if ((world.bFlags[b] & BF_SEAT) && (wny > 0.5 || world.bPosY[b] + world.bHalfY[b] <= py + 1.5)) {
+          trySeatPlayerOnBrick(world, i, b);
+        }
+        const vn = world.pVelX[i] * wnx + world.pVelZ[i] * wnz;
+        if (vn < 0) {
+          world.pVelX[i] -= vn * wnx;
+          world.pVelZ[i] -= vn * wnz;
+        }
       }
     }
+    if (hitVerticalStop) break;
   }
 
   // Downward slope snap fallback when stepping off the edge of a wedge or corner wedge onto lower part of the same slope
@@ -4558,6 +4677,7 @@ function moveNpc(world: WorldState, n: number, dt: number): boolean {
   const c = world.queryOut;
   let blocked = false;
   for (let axis = 0; axis < 2; axis++) {
+    const prevAxisPos = axis === 0 ? px : pz;
     if (axis === 0) px += dx; else pz += dz;
     for (let k = 0; k < cnt; k++) {
       const b = c[k];
@@ -4575,52 +4695,121 @@ function moveNpc(world: WorldState, n: number, dt: number): boolean {
       blocked = true;
       if (axis === 0) {
         const whx = world.brickWorldHalfX(b);
-        px = px < world.bPosX[b] ? world.bPosX[b] - whx - PLAYER_HALF_W - 0.002 : world.bPosX[b] + whx + PLAYER_HALF_W + 0.002;
+        px = prevAxisPos <= world.bPosX[b] ? world.bPosX[b] - whx - PLAYER_HALF_W - 0.002 : world.bPosX[b] + whx + PLAYER_HALF_W + 0.002;
         world.nVelX[n] = 0;
       } else {
         const whz = world.brickWorldHalfZ(b);
-        pz = pz < world.bPosZ[b] ? world.bPosZ[b] - whz - PLAYER_HALF_W - 0.002 : world.bPosZ[b] + whz + PLAYER_HALF_W + 0.002;
+        pz = prevAxisPos <= world.bPosZ[b] ? world.bPosZ[b] - whz - PLAYER_HALF_W - 0.002 : world.bPosZ[b] + whz + PLAYER_HALF_W + 0.002;
         world.nVelZ[n] = 0;
       }
     }
   }
-  py += dy;
   world.nGrounded[n] = 0;
-  for (let k = 0; k < cnt; k++) {
-    const b = c[k];
-    if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID)) continue;
-    if (!overlapPlayerBrick(px, py, pz, world, b)) continue;
-    if (world.nVelY[n] <= 0) {
-      py = world.bPosY[b] + world.bHalfY[b] + 0.002;
-      world.nGrounded[n] = 1;
-    } else {
-      py = world.bPosY[b] - world.bHalfY[b] - PLAYER_HEIGHT - 0.002;
-    }
-    world.nVelY[n] = 0;
-  }
-  for (let k = 0; k < cnt; k++) {
-    const b = c[k];
-    if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID) || !isRotatedBrick(world, b)) continue;
-    if (resolvePlayerOBB(px, py, pz, world, b)) {
-      px += obbOut[0];
-      py += obbOut[1];
-      pz += obbOut[2];
-      const wnx = obbOut[3], wny = obbOut[4], wnz = obbOut[5];
-      if (wny > 0.5 && world.nVelY[n] <= 0) {
-        world.nVelY[n] = 0;
+  const ySubsteps = Math.abs(dy) > 0.5 ? Math.min(16, Math.ceil(Math.abs(dy) / 0.5)) : 1;
+  const subDy = dy / ySubsteps;
+  for (let sub = 0; sub < ySubsteps; sub++) {
+    const prevPy = py;
+    py += subDy;
+    let hitVerticalStop = false;
+    for (let k = 0; k < cnt; k++) {
+      const b = c[k];
+      if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID)) continue;
+      if (!overlapPlayerBrick(px, py, pz, world, b)) continue;
+      const bx = world.bPosX[b], by = world.bPosY[b], bz = world.bPosZ[b];
+      const hy = world.bHalfY[b];
+      const whx = world.brickWorldHalfX(b), whz = world.brickWorldHalfZ(b);
+      const penLeft = (px + PLAYER_HALF_W) - (bx - whx);
+      const penRight = (bx + whx) - (px - PLAYER_HALF_W);
+      const penX = Math.min(penLeft, penRight);
+      const penBack = (pz + PLAYER_HALF_W) - (bz - whz);
+      const penFront = (bz + whz) - (pz - PLAYER_HALF_W);
+      const penZ = Math.min(penBack, penFront);
+      if (world.nVelY[n] <= 0) {
+        const surfY = by + hy;
+        const penUp = surfY - py;
+        if (prevPy < surfY - 0.9 && !(penUp <= penX && penUp <= penZ)) {
+          blocked = true;
+          if (penX <= penZ) {
+            if (penLeft < penRight) {
+              px = bx - whx - PLAYER_HALF_W - 0.002;
+              if (world.nVelX[n] > 0) world.nVelX[n] = 0;
+            } else {
+              px = bx + whx + PLAYER_HALF_W + 0.002;
+              if (world.nVelX[n] < 0) world.nVelX[n] = 0;
+            }
+          } else {
+            if (penBack < penFront) {
+              pz = bz - whz - PLAYER_HALF_W - 0.002;
+              if (world.nVelZ[n] > 0) world.nVelZ[n] = 0;
+            } else {
+              pz = bz + whz + PLAYER_HALF_W + 0.002;
+              if (world.nVelZ[n] < 0) world.nVelZ[n] = 0;
+            }
+          }
+          continue;
+        }
+        py = surfY + 0.002;
         world.nGrounded[n] = 1;
-      } else if (wny < -0.5 && world.nVelY[n] > 0) {
         world.nVelY[n] = 0;
+        hitVerticalStop = true;
+      } else {
+        const botY = by - hy;
+        const penDown = (py + PLAYER_HEIGHT) - botY;
+        if (prevPy + PLAYER_HEIGHT > botY + 0.9 && !(penDown <= penX && penDown <= penZ)) {
+          if (py < by && Math.min(penX, penZ) < 1.5) {
+            blocked = true;
+            if (penX <= penZ) {
+              if (penLeft < penRight) {
+                px = bx - whx - PLAYER_HALF_W - 0.002;
+                if (world.nVelX[n] > 0) world.nVelX[n] = 0;
+              } else {
+                px = bx + whx + PLAYER_HALF_W + 0.002;
+                if (world.nVelX[n] < 0) world.nVelX[n] = 0;
+              }
+            } else {
+              if (penBack < penFront) {
+                pz = bz - whz - PLAYER_HALF_W - 0.002;
+                if (world.nVelZ[n] > 0) world.nVelZ[n] = 0;
+              } else {
+                pz = bz + whz + PLAYER_HALF_W + 0.002;
+                if (world.nVelZ[n] < 0) world.nVelZ[n] = 0;
+              }
+            }
+          }
+          continue;
+        }
+        py = botY - PLAYER_HEIGHT - 0.002;
+        world.nVelY[n] = 0;
+        hitVerticalStop = true;
       }
-      if (Math.abs(wnx) > 0.35 || Math.abs(wnz) > 0.35) {
-        blocked = true;
-        const vn = world.nVelX[n] * wnx + world.nVelZ[n] * wnz;
-        if (vn < 0) {
-          world.nVelX[n] -= vn * wnx;
-          world.nVelZ[n] -= vn * wnz;
+    }
+    for (let k = 0; k < cnt; k++) {
+      const b = c[k];
+      if (!world.bActive[b] || !(world.bFlags[b] & BF_SOLID) || !isRotatedBrick(world, b)) continue;
+      if (resolvePlayerOBB(px, py, pz, world, b)) {
+        px += obbOut[0];
+        py += obbOut[1];
+        pz += obbOut[2];
+        const wnx = obbOut[3], wny = obbOut[4], wnz = obbOut[5];
+        if (wny > 0.5 && world.nVelY[n] <= 0) {
+          world.nVelY[n] = 0;
+          world.nGrounded[n] = 1;
+          hitVerticalStop = true;
+        } else if (wny < -0.5 && world.nVelY[n] > 0) {
+          world.nVelY[n] = 0;
+          hitVerticalStop = true;
+        }
+        if (Math.abs(wnx) > 0.35 || Math.abs(wnz) > 0.35) {
+          blocked = true;
+          const vn = world.nVelX[n] * wnx + world.nVelZ[n] * wnz;
+          if (vn < 0) {
+            world.nVelX[n] -= vn * wnx;
+            world.nVelZ[n] -= vn * wnz;
+          }
         }
       }
     }
+    if (hitVerticalStop) break;
   }
   world.nPosX[n] = px; world.nPosY[n] = py; world.nPosZ[n] = pz;
   return blocked;
@@ -5127,10 +5316,70 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
 
     if (hitBrick >= 0 || hitPlayer >= 0 || hitNpc >= 0) {
       if (type === PROJ_BOMB) {
-        // Timebomb bounces & stays ticking
-        world.prVelY[i] = Math.abs(world.prVelY[i]) * 0.45;
-        world.prVelX[i] *= 0.6;
-        world.prVelZ[i] *= 0.6;
+        // Timebomb bounces along surface normal & stays ticking (never climbs vertical walls)
+        const vx = world.prVelX[i];
+        const vy = world.prVelY[i];
+        const vz = world.prVelZ[i];
+        if (hitBrick >= 0) {
+          const bx = world.bPosX[hitBrick], by = world.bPosY[hitBrick], bz = world.bPosZ[hitBrick];
+          let bnx = 0, bny = 1, bnz = 0;
+          if (isRotatedBrick(world, hitBrick)) {
+            const qo = hitBrick * 4;
+            const qx = world.bQuat[qo], qy = world.bQuat[qo + 1], qz = world.bQuat[qo + 2];
+            const qw = (qx === 0 && qy === 0 && qz === 0 && world.bQuat[qo + 3] === 0) ? 1 : world.bQuat[qo + 3];
+            const relX = hitX - bx, relY = hitY - by, relZ = hitZ - bz;
+            const tX = 2 * (-qy * relZ + qz * relY);
+            const tY = 2 * (-qz * relX + qx * relZ);
+            const tZ = 2 * (-qx * relY + qy * relX);
+            const lx = relX + qw * tX + (-qy * tZ + qz * tY);
+            const ly = relY + qw * tY + (-qz * tX + qx * tZ);
+            const lz = relZ + qw * tZ + (-qx * tY + qy * tX);
+            const rx = Math.abs(lx / Math.max(0.01, world.bHalfX[hitBrick]));
+            const ry = Math.abs(ly / Math.max(0.01, world.bHalfY[hitBrick]));
+            const rz = Math.abs(lz / Math.max(0.01, world.bHalfZ[hitBrick]));
+            let lnx = 0, lny = 0, lnz = 0;
+            if (ry >= rx && ry >= rz) { lny = ly >= 0 ? 1 : -1; }
+            else if (rx >= rz) { lnx = lx >= 0 ? 1 : -1; }
+            else { lnz = lz >= 0 ? 1 : -1; }
+            const nX = 2 * (qy * lnz - qz * lny);
+            const nY = 2 * (qz * lnx - qx * lnz);
+            const nZ = 2 * (qx * lny - qy * lnx);
+            bnx = lnx + qw * nX + (qy * nZ - qz * nY);
+            bny = lny + qw * nY + (qz * nX - qx * nZ);
+            bnz = lnz + qw * nZ + (qx * nY - qy * nX);
+          } else {
+            const whx = world.brickWorldHalfX(hitBrick);
+            const hy = world.bHalfY[hitBrick];
+            const whz = world.brickWorldHalfZ(hitBrick);
+            const rx = Math.abs((hitX - bx) / Math.max(0.01, whx));
+            const ry = Math.abs((hitY - by) / Math.max(0.01, hy));
+            const rz = Math.abs((hitZ - bz) / Math.max(0.01, whz));
+            if (ry >= rx && ry >= rz) { bnx = 0; bny = hitY >= by ? 1 : -1; bnz = 0; }
+            else if (rx >= rz) { bnx = hitX >= bx ? 1 : -1; bny = 0; bnz = 0; }
+            else { bnx = 0; bny = 0; bnz = hitZ >= bz ? 1 : -1; }
+          }
+          const vn = vx * bnx + vy * bny + vz * bnz;
+          if (vn < 0) {
+            const rest = Math.abs(bny) > 0.5 ? 0.45 : 0.55;
+            const refX = vx - (1 + rest) * vn * bnx;
+            const refY = vy - (1 + rest) * vn * bny;
+            const refZ = vz - (1 + rest) * vn * bnz;
+            world.prVelX[i] = refX * (Math.abs(bnx) > 0.5 ? 1.0 : 0.72);
+            world.prVelY[i] = refY * (Math.abs(bny) > 0.5 ? 1.0 : 0.85);
+            world.prVelZ[i] = refZ * (Math.abs(bnz) > 0.5 ? 1.0 : 0.72);
+          } else {
+            world.prVelX[i] = vx * 0.6;
+            world.prVelY[i] = vy * 0.6;
+            world.prVelZ[i] = vz * 0.6;
+          }
+          world.prPosX[i] = ox + bnx * 0.08;
+          world.prPosY[i] = oy + bny * 0.08;
+          world.prPosZ[i] = oz + bnz * 0.08;
+        } else {
+          world.prVelX[i] = -vx * 0.5;
+          world.prVelY[i] = Math.max(vy * 0.5, 2.0);
+          world.prVelZ[i] = -vz * 0.5;
+        }
         continue;
       }
       if (type === PROJ_ROCKET || type === PROJ_METEOR || type === PROJ_LAVA) {
@@ -5142,11 +5391,22 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
         if (hitBrick >= 0 && (world.bFlags[hitBrick] & BF_SPLEEF)) {
           world.bTimer[hitBrick] = 0.05; // break tile almost immediately!
         }
-        if (hitPlayer >= 0 && world.pSpawnProtect[hitPlayer] <= 0) {
-          world.pVelX[hitPlayer] += world.prVelX[i] * 0.25;
-          world.pVelY[hitPlayer] += 6.0;
-          world.pVelZ[hitPlayer] += world.prVelZ[i] * 0.25;
-          world.pHitFlash[hitPlayer] = 0.14;
+        if (hitPlayer >= 0) {
+          const ffBlocked =
+            owner >= 0 &&
+            owner !== hitPlayer &&
+            (world.mode === MODE_DOOMSPIRE || world.teamDamageDisabled) &&
+            world.pTeam[hitPlayer] === world.pTeam[owner];
+          if (!ffBlocked && !world.pvpDisabled && world.mode !== MODE_DISASTER && world.pSpawnProtect[hitPlayer] <= 0) {
+            world.pVelX[hitPlayer] += world.prVelX[i] * 0.25;
+            world.pVelY[hitPlayer] += 6.0;
+            world.pVelZ[hitPlayer] += world.prVelZ[i] * 0.25;
+            world.pHitFlash[hitPlayer] = 0.14;
+            if (owner >= 0 && owner !== hitPlayer) {
+              world.pLastAttacker[hitPlayer] = owner;
+              world.pLastHitTime[hitPlayer] = world.simTime;
+            }
+          }
         }
       } else if (type === PROJ_PELLET) {
         if (hitPlayer >= 0) {
@@ -5167,9 +5427,12 @@ function stepProjectiles(world: WorldState, dt: number, cb?: SimCallbacks): void
           }
         } else if (hitBrick >= 0 && (world.bFlags[hitBrick] & BF_DESTRUCTIBLE)) {
           // Slingshot chips single destructible brick loose
+          world.breakJointsForBrick(hitBrick);
           world.setBrickActive(hitBrick, 0);
           world.markTeamSpawnDestroyed(hitBrick, cb);
           cb?.onBrickDestroyed?.(hitBrick, owner);
+          SINGLE_BRICK_LIST[0] = hitBrick;
+          world.collapseUnsupportedBricks(SINGLE_BRICK_LIST, 1);
           world.spawnDebris(
             world.bPosX[hitBrick], world.bPosY[hitBrick], world.bPosZ[hitBrick],
             world.prVelX[i] * 0.2, 6, world.prVelZ[i] * 0.2,
@@ -5451,7 +5714,10 @@ function stepSingleDisaster(world: WorldState, d: number, dt: number, mult: numb
         if (!world.bActive[b] || !(world.bFlags[b] & BF_DESTRUCTIBLE)) continue;
         const dist = Math.hypot(world.bPosX[b] - world.tornadoX, world.bPosZ[b] - world.tornadoZ);
         if (dist < 9.5) {
+          world.breakJointsForBrick(b);
           world.setBrickActive(b, 0);
+          world.markTeamSpawnDestroyed(b, cb);
+          cb?.onBrickDestroyed?.(b, -1);
           world.spawnDebris(
             world.bPosX[b], world.bPosY[b], world.bPosZ[b],
             (world.rand() - 0.5) * 14, 18 + world.rand() * 14, (world.rand() - 0.5) * 14,
@@ -5483,7 +5749,10 @@ function stepSingleDisaster(world: WorldState, d: number, dt: number, mult: numb
       for (let attempt = 0; attempt < 8; attempt++) {
         const b = Math.floor(world.rand() * world.brickCount);
         if (world.bActive[b] && (world.bFlags[b] & BF_DESTRUCTIBLE)) {
+          world.breakJointsForBrick(b);
           world.setBrickActive(b, 0);
+          world.markTeamSpawnDestroyed(b, cb);
+          cb?.onBrickDestroyed?.(b, -1);
           world.spawnDebris(
             world.bPosX[b], world.bPosY[b], world.bPosZ[b],
             (world.rand() - 0.5) * 8, 4, (world.rand() - 0.5) * 8,
@@ -5548,7 +5817,10 @@ function stepSingleDisaster(world: WorldState, d: number, dt: number, mult: numb
           Math.abs(world.bPosX[b] - world.tsunamiX) < 6.5 &&
           Math.abs(world.bPosZ[b]) < 38
         ) {
+          world.breakJointsForBrick(b);
           world.setBrickActive(b, 0);
+          world.markTeamSpawnDestroyed(b, cb);
+          cb?.onBrickDestroyed?.(b, -1);
           world.spawnDebris(
             world.bPosX[b], world.bPosY[b], world.bPosZ[b],
             world.tsunamiDir * (14 + world.rand() * 10), 7 + world.rand() * 6, (world.rand() - 0.5) * 8,
@@ -5693,7 +5965,10 @@ function stepSingleDisaster(world: WorldState, d: number, dt: number, mult: numb
       for (let attempt = 0; attempt < 8; attempt++) {
         const b = Math.floor(world.rand() * world.brickCount);
         if (world.bActive[b] && (world.bFlags[b] & BF_DESTRUCTIBLE)) {
+          world.breakJointsForBrick(b);
           world.setBrickActive(b, 0);
+          world.markTeamSpawnDestroyed(b, cb);
+          cb?.onBrickDestroyed?.(b, -1);
           world.spawnDebris(
             world.bPosX[b], world.bPosY[b], world.bPosZ[b],
             wx * 18, 6 + world.rand() * 6, wz * 18,
@@ -5754,7 +6029,10 @@ function stepSingleDisaster(world: WorldState, d: number, dt: number, mult: numb
         world.bFlags[b] &= ~BF_BURNING;
         world.inBurningBricks[b] = 0;
         world.burningBricks[k] = world.burningBricks[--world.burningBrickCount];
+        world.breakJointsForBrick(b);
         world.setBrickActive(b, 0);
+        world.markTeamSpawnDestroyed(b, cb);
+        cb?.onBrickDestroyed?.(b, -1);
         world.spawnDebris(
           world.bPosX[b], world.bPosY[b], world.bPosZ[b],
           (world.rand() - 0.5) * 6, 4, (world.rand() - 0.5) * 6,
@@ -5954,7 +6232,7 @@ export function stepRoundLogic(world: WorldState, dt: number, cb?: SimCallbacks)
     }
   }
 
-  if (world.mode === MODE_SPLEEF && totalConnected > 1 && aliveCount <= 1) {
+  if (world.mode === MODE_SPLEEF && ((totalConnected > 1 && aliveCount <= 1) || (totalConnected === 1 && aliveCount === 0))) {
     world.roundPhase = 'ended';
     world.roundTimer = 5.0;
     if (lastAlive >= 0) {
@@ -6024,6 +6302,47 @@ export function stepRoundLogic(world: WorldState, dt: number, cb?: SimCallbacks)
         world.winnerSlot = -1;
         world.winnerText = 'Round Over — No winner!';
         cb?.onRoundEnd?.('No one', world.mode);
+      }
+    } else if (world.mode === MODE_DOOMSPIRE) {
+      const tNames = ['Red', 'Blue', 'Yellow', 'Green'];
+      let bestTeam = -1;
+      let bestScore = -1;
+      let isTie = false;
+      for (let t = 0; t < 4; t++) {
+        let teamAlive = 0;
+        let teamKos = 0;
+        let teamConnected = 0;
+        for (let i = 0; i < MAX_PLAYERS; i++) {
+          if (!world.pConnected[i] || world.pTeam[i] !== t) continue;
+          teamConnected++;
+          if (!world.pEliminated[i]) teamAlive++;
+          teamKos += world.pRoundKos[i];
+        }
+        if (teamConnected === 0 && !world.teamSpawnAlive[t]) continue;
+        const score = (world.teamSpawnAlive[t] ? 10000 : 0) + teamAlive * 100 + teamKos;
+        if (score > bestScore) {
+          bestScore = score;
+          bestTeam = t;
+          isTie = false;
+        } else if (score === bestScore) {
+          isTie = true;
+        }
+      }
+      if (bestTeam >= 0 && !isTie) {
+        let leadSlot = -1;
+        for (let i = 0; i < MAX_PLAYERS; i++) {
+          if (world.pConnected[i] && world.pTeam[i] === bestTeam) {
+            world.pWins[i]++;
+            if (leadSlot < 0) leadSlot = i;
+          }
+        }
+        world.winnerSlot = leadSlot;
+        world.winnerText = `${tNames[bestTeam]} Team wins Doomspire!`;
+        cb?.onRoundEnd?.(`${tNames[bestTeam]} Team`, world.mode);
+      } else {
+        world.winnerSlot = -1;
+        world.winnerText = 'Time up — Doomspire Draw!';
+        cb?.onRoundEnd?.('Draw', world.mode);
       }
     } else {
       let best = lastAlive >= 0 ? lastAlive : 0;

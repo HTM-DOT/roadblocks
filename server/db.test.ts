@@ -1539,3 +1539,113 @@ test('Block 1 Audit #4/#8: NeonWsAdapter handles pre-open error without throwing
     else process.env.TRUST_PROXY = prevTrust;
   }
 });
+
+test('Block 2 SUB1 (RB-003, RB-004, RB-052, RB-053): cold-start lock/no-op flush, stale debounced save guard, withEconomyLock rollback, official account preservation', async () => {
+  // RB-003: Warm Postgres initWithBackend acquires advisory lock and does NOT overwrite roadblocks_state when unchanged
+  const pool = new FakePgPool();
+  const repo1 = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', pool));
+  const officialId = Object.values(repo1.state.users).find((u) => u.isOfficial)!.id;
+  repo1.state.users[officialId].createdAt = 123456789;
+  repo1.state.users[officialId].stats.totalWins = 7;
+  repo1.state.users[officialId].favorites = ['crossroads'];
+  await repo1.flushNow();
+
+  const queriesBeforeColdStart = pool.queries.length;
+  const repo2 = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', pool));
+  const coldStartQueries = pool.queries.slice(queriesBeforeColdStart).map((q) => q.sql.replace(/\s+/g, ' ').trim());
+  assert.ok(coldStartQueries.some((q) => q.startsWith('SELECT pg_advisory_xact_lock')), 'RB-003: initWithBackend must acquire pg_advisory_xact_lock');
+  assert.equal(coldStartQueries.some((q) => q.startsWith('INSERT INTO roadblocks_state')), false, 'RB-003: unchanged warm DB must not flush roadblocks_state');
+
+  // RB-053: Official account persisted fields survive initWithBackend and reloadFromBackend
+  assert.equal(repo2.state.users[officialId].createdAt, 123456789);
+  assert.equal(repo2.state.users[officialId].stats.totalWins, 7);
+  assert.deepEqual(repo2.state.users[officialId].favorites, ['crossroads']);
+  await repo2.reloadFromBackend({ throwOnError: true });
+  assert.equal(repo2.state.users[officialId].createdAt, 123456789);
+  assert.equal(repo2.state.users[officialId].stats.totalWins, 7);
+
+  // RB-052: withEconomyLock reverts in-memory state when fn() throws
+  const alice = repo2.createUser('RollbackAlice', 'secret123');
+  await repo2.flushNow();
+  const prevBux = repo2.state.users[alice.id].roadbux;
+  await assert.rejects(
+    () => repo2.withEconomyLock(() => {
+      repo2.state.users[alice.id].roadbux += 9999;
+      throw new Error('boom inside economy lock');
+    }),
+    /boom inside economy lock/
+  );
+  assert.equal(repo2.state.users[alice.id].roadbux, prevBux, 'RB-052: in-memory state must be reverted on throw');
+
+  // RB-004: Multi-instance Postgres debounced scheduleSave skips stale overwrite when peer isolate committed newer state
+  const peerRepo = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', pool));
+  // Mutate repo2 outside lock so a 150ms debounced save is scheduled on stale base
+  repo2.state.users[alice.id].bio = 'stale bio from isolate A';
+  repo2.scheduleSave();
+  // Peer isolate commits a new signup before repo2's 150ms timer fires
+  const peerBob = peerRepo.createUser('PeerBob004', 'secret123');
+  await peerRepo.flushNow();
+  // Wait for repo2's 150ms debounced timer to fire and settle
+  await new Promise((r) => setTimeout(r, 260));
+  await repo2.waitForMutationQueue();
+  assert.ok((pool.stateRow as { users?: Record<string, unknown> })?.users?.[peerBob.id], 'RB-004: peer commit must not be overwritten by stale debounced save');
+  assert.ok(repo2.state.users[peerBob.id], 'RB-004: stale isolate should reload fresher peer state');
+});
+
+test('Block 2 SUB1 (RB-184, RB-185, RB-186, RB-187): pgSslOption hostname, session/notif/msg caps, deleteUser full cleanup', async () => {
+  // RB-185: password or db name containing localhost/.internal must not disable TLS
+  assert.deepEqual(
+    pgSslOption('postgres://user:localhost_pass@ep-prod.neon.tech:5432/my.internal_db'),
+    { rejectUnauthorized: true }
+  );
+  assert.equal(pgSslOption('postgres://user:pass@127.0.0.1:5432/db'), false);
+
+  const repo = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', new FakePgPool()));
+  const u1 = repo.createUser('CapUserOne', 'secret123');
+  const u2 = repo.createUser('CapUserTwo', 'secret123');
+
+  // RB-186: per-user session cap (10)
+  for (let i = 0; i < 15; i++) repo.createSession(u1.id);
+  const u1Sessions = Object.values(repo.state.sessions).filter((s) => s.userId === u1.id);
+  assert.equal(u1Sessions.length, 10, 'RB-186: per-user active sessions capped at 10');
+
+  // RB-187: deleteUser reclaims limitedInstances, cleans unpurchased customCatalog, and removes legacy comments
+  repo.state.limitedInstances!['inst-rb187'] = {
+    id: 'inst-rb187',
+    itemKey: 'hat:15',
+    ownerId: u1.id,
+    serial: 1,
+    resalePriceBux: 500,
+    listedAt: Date.now(),
+    acquiredAt: Date.now(),
+  };
+  repo.addCustomCatalogItem({
+    id: 'ctsh-rb187',
+    kind: 'tshirt',
+    creatorId: u1.id,
+    creatorName: u1.username,
+    name: 'Orphan Shirt',
+    description: 'desc',
+    priceTix: 10,
+    pixels16: new Array(256).fill(1),
+    sales: 0,
+    createdAt: Date.now(),
+  });
+  // Legacy comment without authorId
+  repo.addGuestbookEntry('crossroads', u1.username, u1.avatar, 'legacy comment');
+  repo.addItemComment('hat:1', u1.username, u1.avatar, 'legacy item comment');
+  assert.equal(repo.deleteUser(u1.id), true);
+  assert.notEqual(repo.state.limitedInstances!['inst-rb187'].ownerId, u1.id);
+  assert.equal(repo.state.limitedInstances!['inst-rb187'].resalePriceBux, null);
+  assert.equal(repo.state.customCatalog['ctsh-rb187'], undefined);
+  assert.equal((repo.state.guestbook['crossroads'] || []).length, 0);
+  assert.equal((repo.state.itemComments['hat:1'] || []).length, 0);
+
+  // RB-184: global cap on notifications and messages
+  for (let i = 0; i < 105; i++) {
+    repo.addNotification(u2.id, 'stipend', `notif ${i}`);
+    repo.addMessage(u2, u2, `subj ${i}`, `body ${i}`);
+  }
+  assert.ok(repo.state.notifications.length <= 100);
+  assert.ok(repo.state.messages!.length <= 100);
+});

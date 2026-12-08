@@ -840,3 +840,159 @@ test('Block 2 (#20): ragdoll expiration decrements debrisActiveCount (clamped >=
   assert.equal(w.debrisActiveCount, 0, 'debrisActiveCount must clamp at >= 0');
   backend.dispose();
 });
+
+test('Sub-block B Rapier (RB-027..RB-029, RB-132..RB-135): wake on gravity/static disable, eviction breaks joints, zero restitution, buoyancy, motor restore, void cleanup & ragdoll moving bricks', async () => {
+  await initRapierPhysics();
+
+  // RB-029: restitution=0 is preserved on Rapier collider (not replaced with 0.12)
+  {
+    const w = new WorldState();
+    w.resetPools();
+    const backend = new RapierPhysicsBackend();
+    w.physicsBackend = backend;
+    const b = w.addBrick(0, 5, 0, 2, 2, 2, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID | BF_DYNAMIC);
+    w.bRestitution[b] = 0;
+    w.rebuildSpatialGrid();
+    backend.syncWorld(w);
+    const rb = (backend as unknown as { bodyByBrick: Map<number, { collider: (i: number) => { restitution: () => number } }> }).bodyByBrick.get(b);
+    assert.ok(rb, 'Dynamic brick must have Rapier body');
+    assert.equal(rb!.collider(0).restitution(), 0, 'Zero restitution must not fall back to 0.12');
+    backend.dispose();
+  }
+
+  // RB-027: Disabling supporting static brick and changing gravity wake sleeping dynamic bodies
+  {
+    const w = new WorldState();
+    w.resetPools();
+    const backend = new RapierPhysicsBackend();
+    w.physicsBackend = backend;
+    const floor = w.addBrick(0, 0, 0, 20, 2, 20, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    const box = w.addBrick(0, 2.0, 0, 2, 2, 2, 0.8, 0.2, 0.2, MAT_STUDDED, BF_SOLID | BF_DYNAMIC);
+    w.rebuildSpatialGrid();
+    for (let t = 0; t < 120; t++) stepWorld(w, 1 / 30);
+    const restedY = w.bPosY[box];
+    // Disable supporting floor -> sleeping box must wake and fall
+    w.setBrickActive(floor, 0);
+    for (let t = 0; t < 20; t++) stepWorld(w, 1 / 30);
+    assert.ok(w.bPosY[box] < restedY - 1.0, `Sleeping dynamic box must wake and fall when supporting floor is disabled (rested=${restedY}, now=${w.bPosY[box]})`);
+    backend.dispose();
+  }
+
+  // RB-028: Evicting dynamic bricks when dynamicBrickList > 220 marks world.joints broken
+  {
+    const w = new WorldState();
+    w.resetPools();
+    const backend = new RapierPhysicsBackend();
+    w.physicsBackend = backend;
+    w.addBrick(0, -1, 0, 400, 2, 400, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    const first = w.addBrick(0, 1, 0, 1, 1, 1, 0.6, 0.6, 0.6, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE | BF_DYNAMIC);
+    const second = w.addBrick(1.2, 1, 0, 1, 1, 1, 0.6, 0.6, 0.6, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE | BF_DYNAMIC);
+    const jRec = w.addJoint({ type: 'weld', brickA: first, brickB: second });
+    for (let k = 0; k < 228; k++) {
+      w.addBrick(-100 + (k % 25) * 4, 0.5, -100 + Math.floor(k / 25) * 4, 1, 1, 1, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE | BF_DYNAMIC);
+    }
+    w.rebuildSpatialGrid();
+    backend.syncWorld(w);
+    w.setBrickActive(first, 0); // mark inactive so section 6 eviction removes it
+    for (let t = 0; t < 5; t++) stepWorld(w, 1 / 30);
+    assert.equal(jRec.broken, true, 'Evicting dynamic brick must mark its world.joints record as broken');
+    backend.dispose();
+  }
+
+  // RB-132: Overlapping water bricks do not double-apply buoyancy, and deactivating water updates bounds
+  {
+    const w = new WorldState();
+    w.resetPools();
+    const backend = new RapierPhysicsBackend();
+    w.physicsBackend = backend;
+    const w1 = w.addBrick(0, 0, 0, 20, 10, 20, 0.1, 0.4, 0.9, MAT_STUDDED, BF_WATER);
+    const w2 = w.addBrick(0, 0, 0, 20, 10, 20, 0.1, 0.4, 0.9, MAT_STUDDED, BF_WATER);
+    const b1 = w.addBrick(0, 2, 0, 2, 2, 2, 0.8, 0.6, 0.2, MAT_STUDDED, BF_SOLID | BF_DYNAMIC);
+    w.rebuildSpatialGrid();
+    backend.step(w, 1 / 30);
+    const vyDouble = w.bVelY[b1];
+
+    // Compare against single water brick
+    const wSingle = new WorldState();
+    wSingle.resetPools();
+    const bSingle = new RapierPhysicsBackend();
+    wSingle.physicsBackend = bSingle;
+    wSingle.addBrick(0, 0, 0, 20, 10, 20, 0.1, 0.4, 0.9, MAT_STUDDED, BF_WATER);
+    const sb1 = wSingle.addBrick(0, 2, 0, 2, 2, 2, 0.8, 0.6, 0.2, MAT_STUDDED, BF_SOLID | BF_DYNAMIC);
+    wSingle.rebuildSpatialGrid();
+    bSingle.step(wSingle, 1 / 30);
+    const vySingle = wSingle.bVelY[sb1];
+    assert.ok(Math.abs(vyDouble - vySingle) < 0.05, `Overlapping water bricks must not double buoyancy (overlap=${vyDouble}, single=${vySingle})`);
+
+    // Deactivating both water bricks updates waterMin/Max to empty
+    w.setBrickActive(w1, 0);
+    w.setBrickActive(w2, 0);
+    backend.step(w, 1 / 30);
+    const internal = backend as unknown as { waterMinX: number };
+    assert.equal(internal.waterMinX, Infinity, 'Deactivating all water bricks must reset waterMinX to Infinity');
+    backend.dispose();
+    bSingle.dispose();
+  }
+
+  // RB-133: Exiting VehicleSeat restores pre-configured continuous motorSpeed hinge
+  {
+    const w = new WorldState();
+    w.resetPools();
+    const backend = new RapierPhysicsBackend();
+    w.physicsBackend = backend;
+    w.addBrick(0, -1, 0, 60, 2, 60, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    const seat = w.addBrick(0, 2, 0, 4, 1, 4, 0.8, 0.2, 0.2, MAT_STUDDED, BF_SOLID | BF_DYNAMIC | BF_SEAT);
+    const spinner = w.addBrick(0, 4, 0, 4, 0.5, 0.5, 0.2, 0.8, 0.2, MAT_STUDDED, BF_SOLID | BF_DYNAMIC);
+    w.addJoint({ type: 'hinge', brickA: seat, brickB: spinner, axis: [0, 1, 0], motorSpeed: 6.0, motorMaxTorque: 30.0 });
+    w.rebuildSpatialGrid();
+    w.pConnected[0] = 1; w.pAlive[0] = 1; w.pSeatedBrick[0] = seat;
+    for (let t = 0; t < 4; t++) stepWorld(w, 1 / 30);
+    // Exit seat
+    w.inButtons[0] = BTN_JUMP;
+    stepWorld(w, 1 / 30);
+    w.inButtons[0] = 0;
+    const qBefore = w.bQuat[spinner * 4 + 1];
+    for (let t = 0; t < 15; t++) stepWorld(w, 1 / 30);
+    const qAfter = w.bQuat[spinner * 4 + 1];
+    assert.ok(Math.abs(qAfter - qBefore) > 0.05, 'Pre-configured continuous motorSpeed hinge must keep spinning after exiting VehicleSeat');
+    backend.dispose();
+  }
+
+  // RB-134: Void-fallen dynamic brick immediately removes Rapier body, dynamicBrickList entry, and joints (count <= 220)
+  {
+    const w = new WorldState();
+    w.resetPools();
+    const backend = new RapierPhysicsBackend();
+    w.physicsBackend = backend;
+    const fallen = w.addBrick(0, w.killPlaneY - 40, 0, 2, 2, 2, 0.8, 0.2, 0.2, MAT_STUDDED, BF_SOLID | BF_DYNAMIC);
+    const other = w.addBrick(0, 10, 0, 2, 2, 2, 0.2, 0.8, 0.2, MAT_STUDDED, BF_SOLID | BF_DYNAMIC);
+    const jRec = w.addJoint({ type: 'rope', brickA: fallen, brickB: other, restLength: 100 });
+    w.rebuildSpatialGrid();
+    stepWorld(w, 1 / 30);
+    const internal = backend as unknown as { bodyByBrick: Map<number, unknown>; dynamicBrickList: number[]; jointEntries: unknown[] };
+    assert.equal(w.bActive[fallen], 0, 'Void-fallen brick must be deactivated');
+    assert.equal(internal.bodyByBrick.has(fallen), false, 'Void-fallen brick must immediately remove Rapier body');
+    assert.equal(internal.dynamicBrickList.includes(fallen), false, 'Void-fallen brick must be removed from dynamicBrickList');
+    assert.equal(jRec.broken, true, 'Void-fallen brick must mark attached joints broken');
+    assert.equal(internal.jointEntries.length, 0, 'Void-fallen brick must remove attached jointEntries');
+    backend.dispose();
+  }
+
+  // RB-135: Lazy rWorld creation in spawnPlayerRagdoll inserts BF_MOVING kinematic bricks
+  {
+    const w = new WorldState();
+    w.resetPools();
+    const backend = new RapierPhysicsBackend();
+    w.physicsBackend = backend;
+    const plat = w.addBrick(0, 2, 0, 10, 1, 10, 0.2, 0.7, 0.2, MAT_STUDDED, BF_SOLID | BF_MOVING);
+    w.bMoveAxis[plat] = 1; w.bMoveAmp[plat] = 4; w.bMoveFreq[plat] = 1;
+    w.rebuildSpatialGrid();
+    backend.syncWorld(w); // No BF_DYNAMIC/BF_WATER/BF_SEAT -> rWorld stays null
+    w.pConnected[0] = 1; w.pAlive[0] = 1; w.pPosX[0] = 0; w.pPosY[0] = 4; w.pPosZ[0] = 0;
+    assert.equal(backend.spawnPlayerRagdoll(w, 0), true);
+    const internal = backend as unknown as { bodyByBrick: Map<number, unknown>; kinematicBrickList: number[] };
+    assert.equal(internal.bodyByBrick.has(plat), true, 'Lazy rWorld in spawnPlayerRagdoll must insert BF_MOVING brick');
+    assert.equal(internal.kinematicBrickList.includes(plat), true, 'BF_MOVING brick must be registered in kinematicBrickList');
+    backend.dispose();
+  }
+});

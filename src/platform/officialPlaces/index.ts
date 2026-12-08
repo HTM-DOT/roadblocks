@@ -50,6 +50,11 @@ export const OFFICIAL_PLACE_JSON_BY_ID: Record<PlaceId, OfficialPlaceJson> = {
   spleef: spleefJson as unknown as OfficialPlaceJson,
 };
 
+function cloneJson<T>(val: T): T {
+  if (val === undefined || val === null) return val;
+  return typeof structuredClone === 'function' ? structuredClone(val) : (JSON.parse(JSON.stringify(val)) as T);
+}
+
 export function getOfficialPlaceRecord(id: PlaceId): PublishedPlaceRecord | null {
   const src = OFFICIAL_PLACE_JSON_BY_ID[id];
   if (!src) return null;
@@ -63,16 +68,16 @@ export function getOfficialPlaceRecord(id: PlaceId): PublishedPlaceRecord | null
     maxPlayers: src.maxPlayers,
     tools: [...src.tools],
     brickCount: src.packedBricks.rows.length,
-    packedBricks: src.packedBricks,
-    scripts: src.scripts,
-    customSfx: src.customSfx,
-    customTools: src.customTools,
-    customGui: src.customGui,
-    joints: src.joints,
+    packedBricks: cloneJson(src.packedBricks),
+    scripts: cloneJson(src.scripts),
+    customSfx: cloneJson(src.customSfx),
+    customTools: cloneJson(src.customTools),
+    customGui: cloneJson(src.customGui),
+    joints: cloneJson(src.joints),
     killPlaneY: src.killPlaneY,
-    corridor: src.corridor,
+    corridor: src.corridor ? cloneJson(src.corridor) : undefined,
     copyLocked: false,
-    thumbCamera: src.thumbCamera,
+    thumbCamera: cloneJson(src.thumbCamera),
     thumbDataUrl: '',
     visits: 0,
     likes: 0,

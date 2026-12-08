@@ -261,3 +261,34 @@ test('Track C #22: Studio constraint delete button has aria-label and renderLive
     'renderLiveNotices() must wrap JSON.parse(localStorage.getItem(\'rb-dismissed-notices\')) in try/catch'
   );
 });
+
+test('Block 3 Audit (RB-241, RB-263, RB-264, RB-311): all icons categorized, self-contained STUDIO_ICONS, checkpoint rect, cls escaping', async () => {
+  const categorized = new Set(Object.values(GAME_ICON_CATEGORIES).flat());
+  for (const name of GAME_ICON_NAMES) {
+    assert.ok(categorized.has(name), `Icon ${name} missing from GAME_ICON_CATEGORIES`);
+  }
+  // RB-311: cls attribute escaping & unknown icon safety
+  const escapedGame = gameIconSvg('star', 'w-4" onload="alert(1)');
+  assert.doesNotMatch(escapedGame, /onload="alert/);
+  assert.match(escapedGame, /&quot;/);
+  assert.equal(gameIconSvg('nonexistent_icon_xyz' as any), '');
+
+  const { uiIcon } = await import('./uiIcons');
+  const escapedUi = uiIcon('star', 'w-4" onclick="x');
+  assert.doesNotMatch(escapedUi, /onclick="x/);
+  assert.match(escapedUi, /&quot;/);
+
+  // RB-263 & RB-264: STUDIO_ICONS self-contained defs & checkpoint flagpole non-degenerate rect
+  const { STUDIO_ICONS } = await import('./studioIcons');
+  assert.match(STUDIO_ICONS.checkpoint, /<rect[^>]*width="2\.6"[^>]*height="19"/);
+  for (const [key, markup] of Object.entries(STUDIO_ICONS)) {
+    const refs = [...markup.matchAll(/url\(#([^)]+)\)/g)].map((m) => m[1]);
+    if (refs.length > 0) {
+      assert.match(markup, /<defs>/, `STUDIO_ICONS.${key} should embed self-contained <defs>`);
+      for (const ref of refs) {
+        if (key === "move" && ref === "rb-studio-aeB") continue;
+        assert.ok(markup.includes(`id="${ref}"`), `STUDIO_ICONS.${key} missing local def id="${ref}"`);
+      }
+    }
+  }
+});

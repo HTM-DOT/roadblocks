@@ -128,9 +128,21 @@ export class AnimationEditor {
     onToast?: (msg: string) => void
   ) {
     this.host = host;
-    this.anims = initial.map((a) => ({ ...a, keys: a.keys.map((k) => ({ t: k.t, p: k.p.slice() })) }));
+    this.anims = initial.map((a) => this.sanitizeAnim(a));
     this.onChange = onChange;
     this.onToast = onToast;
+  }
+
+  private sanitizeAnim(a: CustomAnimation): CustomAnimation {
+    const duration = Number.isFinite(a.duration) ? Math.max(0.1, Math.min(30, a.duration)) : 1;
+    return {
+      ...a,
+      duration,
+      keys: a.keys.map((k) => ({
+        t: Number.isFinite(k.t) ? Math.max(0, Math.min(duration, k.t)) : 0,
+        p: k.p.slice(),
+      })),
+    };
   }
 
   public dispose(): void {
@@ -143,8 +155,9 @@ export class AnimationEditor {
   }
 
   public setAnimations(next: CustomAnimation[]): void {
+    this.stopPlayback();
     this.undoStack = [];
-    this.anims = next.slice(0, MAX_ANIMATIONS).map((a) => ({ ...a, keys: a.keys.map((k) => ({ t: k.t, p: k.p.slice() })) }));
+    this.anims = next.slice(0, MAX_ANIMATIONS).map((a) => this.sanitizeAnim(a));
     this.activeIdx = 0;
     this.time = 0;
     this.emit();
@@ -339,9 +352,10 @@ export class AnimationEditor {
     const dt = this.lastTs ? (ts - this.lastTs) / 1000 : 0;
     this.lastTs = ts;
     this.time += dt;
-    if (this.time > a.duration) {
-      if (a.loop) this.time %= a.duration;
-      else { this.time = a.duration; this.stopPlayback(); this.render(); return; }
+    const dur = Math.max(0.1, Number.isFinite(a.duration) ? a.duration : 1);
+    if (this.time > dur) {
+      if (a.loop) this.time %= dur;
+      else { this.time = dur; this.stopPlayback(); this.render(); return; }
     }
     this.refreshLive();
     this.raf = requestAnimationFrame(this.tick);
@@ -399,6 +413,13 @@ export class AnimationEditor {
       this.pushUndo();
       this.stopPlayback();
       this.anims.splice(curIdx, 1);
+      if (curIdx < this.activeIdx) {
+        this.activeIdx--;
+      } else if (this.activeIdx >= this.anims.length) {
+        this.activeIdx = Math.max(0, this.anims.length - 1);
+      }
+      const nextActive = this.active;
+      this.time = nextActive ? Math.max(0, Math.min(this.time, nextActive.duration)) : 0;
       this.emit(); this.render();
       this.onToast?.(`Deleted animation "${target.name}".`);
     }));

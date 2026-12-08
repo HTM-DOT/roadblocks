@@ -84,8 +84,10 @@ function onModalStackKeyDown(e: KeyboardEvent): void {
     if (e.ctrlKey || e.metaKey || e.altKey || /^F(?:[1-9]|1[0-2])$/.test(e.key)) {
       return;
     }
-    if ((e.key === 'Enter' || e.key === ' ') && dialogEl.contains(e.target as Node)) {
-      e.stopPropagation();
+    if (
+      (e.key === 'Enter' || e.key === ' ' || e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End')
+      && e.target && dialogEl.contains(e.target as Node)
+    ) {
       return;
     }
     e.preventDefault();

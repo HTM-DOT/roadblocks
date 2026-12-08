@@ -1,6 +1,6 @@
 // Creator-facing game icons (faces, hands, elements, weapons, loot) in the same glossy style as
 // uiIcons.ts. Every icon is a 20x20 inline SVG built from the shared helpers; no image files.
-import { GOLD, GOLD_LINE, ICONS, SKIN, Stops, gloss, line, linear, nextIconPrefix, radial } from './uiIcons';
+import { GOLD, GOLD_LINE, ICONS, SKIN, Stops, escAttr, gloss, line, linear, nextIconPrefix, radial } from './uiIcons';
 
 const EYES = `<circle cx="7.2" cy="8.4" r="1.1" fill="#3a2200"/><circle cx="12.8" cy="8.4" r="1.1" fill="#3a2200"/>`;
 const MOUTH = (d: string) => `<path d="${d}" fill="none" stroke="#6b3a00" stroke-width="1.2" stroke-linecap="round"/>`;
@@ -581,9 +581,11 @@ export const GAME_ICON_CATEGORIES: Record<string, GameIconName[]> = {
   animals: ['cat', 'dog', 'bird', 'fish', 'dragon', 'snake', 'bunny', 'turtle'],
   objects: ['crown', 'trophy', 'bag', 'map', 'compass', 'clock', 'gift', 'lightbulb'],
   symbols: ['heart', 'heartBroken', 'plus', 'minus', 'arrowUp', 'arrowDown', 'arrowLeft', 'arrowRight', 'lock', 'unlock', 'gear', 'info', 'warning', 'question'],
+  ui: ['menu', 'search', 'bell', 'mail', 'play', 'close', 'stop', 'check', 'caret'],
 };
 
 /** Inline SVG icon, same output contract as uiIcon; decorative (aria-hidden). */
 export function gameIconSvg(name: GameIconName, cls = 'w-4 h-4'): string {
-  return `<svg viewBox="0 0 20 20" class="rb-icon ${cls}" aria-hidden="true" focusable="false">${GAME_ICON_DEFS[name](nextIconPrefix())}</svg>`;
+  if (!Object.hasOwn(GAME_ICON_DEFS, name)) return '';
+  return `<svg viewBox="0 0 20 20" class="rb-icon ${escAttr(cls)}" aria-hidden="true" focusable="false">${GAME_ICON_DEFS[name](nextIconPrefix())}</svg>`;
 }

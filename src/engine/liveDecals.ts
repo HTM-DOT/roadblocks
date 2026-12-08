@@ -336,16 +336,14 @@ export function rebuildLiveDecalAtlas(
   }
 
   let changed = false;
-  if (!atlasPixels) {
-    atlasPixels = new Uint8Array(LIVE_DECAL_ATLAS_W * LIVE_DECAL_ATLAS_H * 4);
+  if (!atlasPixels && slotSignatures.size > 0) {
     slotSignatures.clear();
-    changed = true;
   }
 
   const activeSlots = new Set<number>();
 
   for (const [id, layers] of faces) {
-    if (id < LIVE_DECAL_MIN_ID || id > LIVE_DECAL_MAX_ID) continue;
+    if (!Number.isInteger(id) || id < LIVE_DECAL_MIN_ID || id > LIVE_DECAL_MAX_ID) continue;
     const slot = id - LIVE_DECAL_MIN_ID;
     activeSlots.add(slot);
     const sig = JSON.stringify(layers);
@@ -357,7 +355,7 @@ export function rebuildLiveDecalAtlas(
   }
 
   for (const [id, layers] of tshirts) {
-    if (id < LIVE_DECAL_MIN_ID || id > LIVE_DECAL_MAX_ID) continue;
+    if (!Number.isInteger(id) || id < LIVE_DECAL_MIN_ID || id > LIVE_DECAL_MAX_ID) continue;
     const slot = LIVE_DECAL_TSHIRT_OFFSET + (id - LIVE_DECAL_MIN_ID);
     activeSlots.add(slot);
     const sig = JSON.stringify(layers);
@@ -377,9 +375,11 @@ export function rebuildLiveDecalAtlas(
   }
 
   if (activeSlots.size === 0) {
-    atlasPixels = null;
-    slotSignatures.clear();
-    changed = true;
+    if (atlasPixels !== null || slotSignatures.size > 0) {
+      atlasPixels = null;
+      slotSignatures.clear();
+      changed = true;
+    }
   }
 
   if (changed) {

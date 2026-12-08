@@ -71,6 +71,7 @@ export class SoundEngine {
   private cleanupTimers = new Set<ReturnType<typeof setTimeout>>();
   private activeSpatialVoices: SpatialVoice[] = [];
   private musicNode: { src: AudioBufferSourceNode; gain: GainNode } | null = null;
+  private pendingMusic: { buf: AudioBuffer; fadeSec: number } | null = null;
 
   // 3D spatial listener state (updated each frame from active camera)
   private listenerX = 0;
@@ -255,9 +256,13 @@ export class SoundEngine {
 
   /** Plays a looping music buffer on the 'music' bus, crossfading cleanly from any active music track. */
   public playMusicBuffer(buf: AudioBuffer, fadeSec = 0.5): void {
-    const ctx = this.ready();
-    if (!ctx || !this.buses) return;
     const fade = Number.isFinite(fadeSec) ? Math.max(0, fadeSec) : 0;
+    const ctx = this.ready();
+    if (!ctx || !this.buses) {
+      this.pendingMusic = { buf, fadeSec: fade };
+      return;
+    }
+    this.pendingMusic = null;
     if (this.musicNode) {
       this.stopMusic(fade);
     }
@@ -281,6 +286,7 @@ export class SoundEngine {
 
   /** Stops and disconnects the active looping music track, optionally fading out over fadeSec. */
   public stopMusic(fadeSec = 0.3): void {
+    this.pendingMusic = null;
     const current = this.musicNode;
     if (!current) return;
     this.musicNode = null;
@@ -715,6 +721,11 @@ export class SoundEngine {
   public reconcileAmbient(): void {
     for (const [k, g] of this.desiredAmbient.entries()) {
       this.setAmbientLayer(k, g, 0.35);
+    }
+    if (this.pendingMusic && this.ready()) {
+      const pending = this.pendingMusic;
+      this.pendingMusic = null;
+      this.playMusicBuffer(pending.buf, pending.fadeSec);
     }
   }
 

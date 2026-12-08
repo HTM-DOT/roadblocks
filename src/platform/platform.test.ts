@@ -2334,3 +2334,150 @@ test('Block 1 Audit #5/#12/#13: refreshSocial coalescing + presence_list debounc
     if (prevWindow !== undefined) (globalThis as unknown as { window: unknown }).window = prevWindow;
   }
 });
+
+test('Block 2 SUB4 P1 regressions (RB-070..RB-076) and key P2 guards', async () => {
+  const prevStorage = (globalThis as unknown as { localStorage?: Storage }).localStorage;
+  const prevWindow = (globalThis as unknown as { window?: unknown }).window;
+  const prevFetch = globalThis.fetch;
+  const prevWs = (globalThis as unknown as { WebSocket?: unknown }).WebSocket;
+
+  const mem = new Map<string, string>();
+  let quotaFailKey: string | null = null;
+  const mockStorage: Storage = {
+    get length() { return mem.size; },
+    clear() { mem.clear(); },
+    getItem(k: string) { return mem.has(k) ? mem.get(k)! : null; },
+    key(i: number) { return Array.from(mem.keys())[i] ?? null; },
+    removeItem(k: string) { mem.delete(k); },
+    setItem(k: string, v: string) {
+      if (quotaFailKey && k === quotaFailKey) {
+        throw new Error('QuotaExceededError');
+      }
+      mem.set(k, String(v));
+    },
+  };
+
+  (globalThis as unknown as { localStorage: Storage }).localStorage = mockStorage;
+  (globalThis as unknown as { window: unknown }).window = {
+    location: { search: '', hostname: 'play.example.com', protocol: 'https:', origin: 'https://play.example.com' },
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+  };
+
+  try {
+    const { store, OfflineSandboxStore } = await import('./store');
+    const { PlatformClient } = await import('./api');
+    const { ServerDiscovery } = await import('./discovery');
+
+    // RB-076: spendCurrency rejects negative and NaN amounts; RB-231: unknown face/tshirt return false; RB-230: load() sanitizes corrupted numbers
+    const beforeTix = store.get().tix;
+    const beforeBux = store.get().roadbux;
+    assert.equal(store.spendCurrency(-50, 0), false, 'spendCurrency must reject negative tix');
+    assert.equal(store.spendCurrency(0, -10), false, 'spendCurrency must reject negative roadbux');
+    assert.equal(store.spendCurrency(Number.NaN, 0), false, 'spendCurrency must reject NaN tix');
+    assert.equal(store.spendCurrency(0, Number.NaN), false, 'spendCurrency must reject NaN roadbux');
+    assert.equal(store.get().tix, beforeTix);
+    assert.equal(store.get().roadbux, beforeBux);
+    assert.equal(store.isFaceUnlocked(99999), false, 'unknown face ID must not be treated as unlocked');
+    assert.equal(store.isTShirtUnlocked(99999), false, 'unknown tshirt ID must not be treated as unlocked');
+
+    mem.set('roadblocks_offline_profile_v1', JSON.stringify({
+      tix: 'corrupted',
+      roadbux: -20,
+      stats: { totalWins: 'NaN', totalKos: -5, roundsPlayed: null, obbyBestSec: 'fast' },
+    }));
+    const sanitizedStore = new OfflineSandboxStore();
+    assert.equal(typeof sanitizedStore.get().tix, 'number');
+    assert.ok(Number.isFinite(sanitizedStore.get().tix) && sanitizedStore.get().tix >= 0);
+    assert.ok(Number.isFinite(sanitizedStore.get().roadbux) && sanitizedStore.get().roadbux >= 0);
+    assert.equal(sanitizedStore.get().stats.totalWins, 0);
+    assert.equal(sanitizedStore.get().stats.totalKos, 0);
+    assert.equal(sanitizedStore.get().stats.roundsPlayed, 0);
+    assert.equal(sanitizedStore.get().stats.obbyBestSec, null);
+    assert.ok(sanitizedStore.get().settings.lanSignalUrl.startsWith('https://'), 'RB-229: default lanSignalUrl must use https on HTTPS origin');
+
+    // RB-070: Offline buyPlaceGamepass must not deduct Roadbux when localStorage is full
+    const client = new PlatformClient();
+    await client.chooseMode('offline');
+    const gp = await client.createPlaceGamepass('offline-p1', { name: 'VIP Sword', priceBux: 5 });
+    store.get().roadbux = 50;
+    quotaFailKey = 'roadblocks_offline_owned_gamepasses_v1';
+    await assert.rejects(() => client.buyPlaceGamepass(gp.id), /storage full/i);
+    assert.equal(store.get().roadbux, 50, 'RB-070: Roadbux must NOT be deducted when localStorage write fails');
+    assert.equal(client.ownsGamepass(gp.id, 'offline-p1'), false, 'RB-070: gamepass must not appear owned after failed persistence');
+    quotaFailKey = null;
+
+    // RB-071: Online-mode disconnect must NOT leak Offline Sandbox data in fetchLeaderboards or searchGlobal
+    store.get().stats.totalWins = 9;
+    store.get().stats.totalKos = 25;
+    client.appMode = 'online';
+    client.mode = 'offline';
+    const lbDisconnected = await client.fetchLeaderboards();
+    assert.deepEqual(lbDisconnected, { topWins: [], topKos: [], topObby: [], topPlaces: [] }, 'RB-071: fetchLeaderboards must not leak offline store when online mode is disconnected');
+    const searchDisconnected = await client.searchGlobal('Crossroads');
+    assert.deepEqual(searchDisconnected, { places: [], users: [], catalog: [] }, 'RB-071: searchGlobal must not leak offline data when online mode is disconnected');
+
+    // RB-072: setServerUrl validates ^https?:// and restores window.location.origin when cleared
+    client.appMode = 'offline';
+    const prevServerUrl = client.serverUrl;
+    client.setServerUrl('javascript:alert(1)');
+    assert.equal(client.serverUrl, prevServerUrl, 'RB-072: invalid server URL must be rejected without mutating serverUrl');
+    assert.equal(mockStorage.getItem('roadblocks_online_server_url_v1'), null, 'RB-072: invalid server URL must not be saved to localStorage');
+    client.setServerUrl('https://custom.example.com/');
+    assert.equal(client.serverUrl, 'https://custom.example.com');
+    client.setServerUrl('');
+    assert.equal(client.serverUrl, 'https://play.example.com', 'RB-072: clearing serverUrl must restore window.location.origin on non-static host');
+
+    // RB-073: connect() aborts when chooseMode('offline') is called while connect() is in flight
+    let resolveHealth!: (v: Response) => void;
+    globalThis.fetch = (() => new Promise<Response>((r) => { resolveHealth = r; })) as typeof fetch;
+    client.appMode = 'online';
+    const connectPromise = client.connect();
+    await client.chooseMode('offline');
+    resolveHealth({ ok: true, status: 200, json: async () => ({ ok: true }), text: async () => JSON.stringify({ ok: true }) } as Response);
+    const connected = await connectPromise;
+    assert.equal(connected, false, 'RB-073: stale connect() must return false after switching to offline');
+    assert.equal(client.appMode, 'offline');
+    assert.equal(client.mode, 'offline');
+
+    // RB-074: apiFetch throws on invalid JSON on HTTP 200
+    client.appMode = 'online';
+    client.mode = 'online';
+    client.serverUrl = 'https://play.example.com';
+    globalThis.fetch = (async () => ({
+      ok: true,
+      status: 200,
+      text: async () => '<html><body>SPA Fallback</body></html>',
+    }) as Response) as typeof fetch;
+    await assert.rejects(
+      () => client.fetchPlaceGuestbook('crossroads'),
+      /invalid JSON/i,
+      'RB-074 & RB-213: invalid JSON on 200 must reject and propagate out of fetchPlaceGuestbook'
+    );
+
+    // RB-075: ServerDiscovery.connectLanDirectory ignores stale response when superseded by disconnect/new URL
+    let resolveStaleLan!: (v: Response) => void;
+    globalThis.fetch = (() => new Promise<Response>((r) => { resolveStaleLan = r; })) as typeof fetch;
+    const disc = new ServerDiscovery('');
+    const pStale = disc.connectLanDirectory('http://10.0.0.1:3001');
+    const pClear = disc.connectLanDirectory('');
+    await pClear;
+    resolveStaleLan({
+      ok: true,
+      status: 200,
+      json: async () => ({ servers: [{ serverId: 's-stale', placeId: 'crossroads', serverName: 'Stale', hostName: 'H', roomCode: 'AAAA', maxPlayers: 8, players: [], state: 'In Game' }] }),
+    } as Response);
+    const staleOk = await pStale;
+    assert.equal(staleOk, false, 'RB-075: superseded connectLanDirectory must return false');
+    assert.equal(disc.isLanConnected(), false, 'RB-075: stale connectLanDirectory must not flip lanConnected to true');
+    assert.equal(disc.getAllServers().length, 0, 'RB-075: stale connectLanDirectory must not populate lanServers');
+    disc.dispose();
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevWs !== undefined) (globalThis as unknown as { WebSocket: unknown }).WebSocket = prevWs;
+    if (prevStorage !== undefined) (globalThis as unknown as { localStorage: Storage }).localStorage = prevStorage;
+    if (prevWindow !== undefined) (globalThis as unknown as { window: unknown }).window = prevWindow;
+  }
+});

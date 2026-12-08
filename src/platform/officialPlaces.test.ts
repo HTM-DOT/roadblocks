@@ -532,3 +532,36 @@ test('Regression (LAN Host): NetworkManager.sendRawToSlot unicasts only to the m
   assert.equal(sentToSlot2.length, 1, 'slot 2 peer must receive the unicast packet');
   assert.deepEqual(sentToSlot2[0], pkt);
 });
+
+test('Block 2 SUB4 (RB-226/RB-227/RB-228): official place loaders return isolated clones and PLACES rules match quests.ts payouts', async () => {
+  const { getOfficialPlaceRecord } = await import('./officialPlaces/index');
+  const { loadOfficialPlaceRecord } = await import('./officialPlaces/lazy');
+  const { PLACE_BY_ID } = await import('./places');
+
+  // RB-226: getOfficialPlaceRecord clones mutable fields
+  const recA = getOfficialPlaceRecord('crossroads');
+  assert.ok(recA);
+  const origScriptCount = recA.scripts!.length;
+  const origBrickRows = recA.packedBricks!.rows.length;
+  recA.scripts!.push({ id: 'mut-1', name: 'Mutated', enabled: true, stacks: [] });
+  recA.packedBricks!.rows.pop();
+  recA.thumbCamera.eye = [999, 999, 999];
+  const recB = getOfficialPlaceRecord('crossroads');
+  assert.ok(recB);
+  assert.equal(recB.scripts!.length, origScriptCount, 'getOfficialPlaceRecord must not leak scripts mutations');
+  assert.equal(recB.packedBricks!.rows.length, origBrickRows, 'getOfficialPlaceRecord must not leak packedBricks mutations');
+  assert.notDeepEqual(recB.thumbCamera.eye, [999, 999, 999], 'getOfficialPlaceRecord must not leak thumbCamera mutations');
+
+  // RB-227: loadOfficialPlaceRecord clones mutable fields
+  const lazyA = await loadOfficialPlaceRecord('obby');
+  assert.ok(lazyA);
+  const origLazyScripts = lazyA.scripts!.length;
+  lazyA.scripts!.push({ id: 'mut-lazy', name: 'MutatedLazy', enabled: true, stacks: [] });
+  const lazyB = await loadOfficialPlaceRecord('obby');
+  assert.ok(lazyB);
+  assert.equal(lazyB.scripts!.length, origLazyScripts, 'loadOfficialPlaceRecord must not leak scripts mutations');
+
+  // RB-228: PLACES reward copy matches computeSessionRewardRaw (+4 Tix/KO, +15 Tix Obby)
+  assert.ok(PLACE_BY_ID.crossroads.rules.some((r) => r.includes('+4 Tix per KO')), 'Crossroads rules must state +4 Tix per KO');
+  assert.ok(PLACE_BY_ID.obby.rules.some((r) => r.includes('+15 Tix')), 'Obby rules must state +15 Tix');
+});

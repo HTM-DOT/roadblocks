@@ -223,6 +223,7 @@ export class GuiEditor {
   private resizeObs: ResizeObserver | null = null;
   private previewScale = 1;
   private activeDragCleanup: (() => void) | null = null;
+  private destroyed = false;
 
   constructor(
     host: HTMLElement,
@@ -274,6 +275,7 @@ export class GuiEditor {
   }
 
   public destroy(): void {
+    this.destroyed = true;
     this.activeDragCleanup?.();
     this.activeDragCleanup = null;
     this.resizeObs?.disconnect();
@@ -664,10 +666,37 @@ export class GuiEditor {
       } else {
         const useOw = start.w === 0 && start.ow > 0;
         const useOh = start.h === 0 && (start.oh > 0 || useOw);
-        p = {
-          ...(useOw ? { ow: Math.max(8, Math.round((start.ow || startBoxW) + dxPx)) } : { w: Math.max(1, start.w + dx) }),
-          ...(useOh ? { oh: Math.max(8, Math.round((start.oh || startBoxH) + dyPx)) } : { h: Math.max(1, start.h + dy) }),
-        };
+        const ax = start.anchor === 'tr' || start.anchor === 'r' || start.anchor === 'br'
+          ? 1
+          : start.anchor === 't' || start.anchor === 'c' || start.anchor === 'b'
+            ? 0.5
+            : 0;
+        const ay = start.anchor === 'bl' || start.anchor === 'b' || start.anchor === 'br'
+          ? 1
+          : start.anchor === 'l' || start.anchor === 'c' || start.anchor === 'r'
+            ? 0.5
+            : 0;
+        p = {};
+        if (useOw) {
+          const baseOw = start.ow || startBoxW;
+          const nextOw = Math.max(8, Math.round(baseOw + dxPx));
+          p.ow = nextOw;
+          if (ax !== 0) p.ox = Math.round(start.ox + (nextOw - baseOw) * ax);
+        } else {
+          const nextW = Math.max(1, start.w + dx);
+          p.w = nextW;
+          if (ax !== 0) p.x = start.x + (nextW - start.w) * ax;
+        }
+        if (useOh) {
+          const baseOh = start.oh || startBoxH;
+          const nextOh = Math.max(8, Math.round(baseOh + dyPx));
+          p.oh = nextOh;
+          if (ay !== 0) p.oy = Math.round(start.oy + (nextOh - baseOh) * ay);
+        } else {
+          const nextH = Math.max(1, start.h + dy);
+          p.h = nextH;
+          if (ay !== 0) p.y = start.y + (nextH - start.h) * ay;
+        }
       }
       this.els = sanitizeGui(this.els.map((e) => (e.id === id ? { ...e, ...p } : e)));
       const live = this.els.find((e) => e.id === id);
@@ -675,15 +704,20 @@ export class GuiEditor {
       if (live && box) Object.assign(box.style, anchorStyle(live));
       this.drawPreview();
     };
-    const cleanup = () => {
+    const cleanup = (rollback = true) => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onFinish);
       window.removeEventListener('pointercancel', onFinish);
       if (this.activeDragCleanup === cleanup) this.activeDragCleanup = null;
+      if (rollback && moved) {
+        moved = false;
+        this.els = sanitizeGui(this.cloneElements(preDragSnapshot.els));
+      }
     };
     const onFinish = () => {
-      cleanup();
-      if (moved) this.commit(this.els, preDragSnapshot);
+      const didMove = moved;
+      cleanup(false);
+      if (didMove) this.commit(this.els, preDragSnapshot);
     };
     this.activeDragCleanup = cleanup;
     window.addEventListener('pointermove', onMove);
@@ -803,6 +837,8 @@ export class GuiEditor {
       for (const c of this.els) if (c.parent === e.id && c.template) addOption(tpl, c.name, c.name);
       tpl.value = e.gridTemplate ?? '';
     }
+    const iq = props.querySelector<HTMLInputElement>('#gu-iq');
+    if (iq) iq.value = this.iconQuery;
     this.renderIcons(e);
   }
 
@@ -889,11 +925,14 @@ export class GuiEditor {
         ? `Delete "${sel.name}" and its ${childCount} child element${childCount === 1 ? '' : 's'}?`
         : `Delete "${sel.name}"?`;
       const ok = await rbConfirm('Delete UI Element', msg, 'Delete', true);
-      if (!ok) return;
+      if (!ok || this.destroyed || !this.host.isConnected) return;
+      const liveSel = this.els.find((e) => e.id === id);
+      if (!liveSel) return;
+      const liveDrop = subtreeIds(this.els, id);
       const prev: GuiUndoEntry = { els: this.cloneElements(this.els), selId: this.selId };
       this.selId = null;
-      if (this.commit(this.els.filter((e) => !drop.has(e.id)), prev)) {
-        this.onToast?.(`Deleted "${sel.name}".`);
+      if (this.commit(this.els.filter((e) => !liveDrop.has(e.id)), prev)) {
+        this.onToast?.(`Deleted "${liveSel.name}".`);
       } else {
         this.selId = prev.selId;
         this.renderPreservingFocus();

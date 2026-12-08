@@ -10,9 +10,10 @@ import {
   sanitizePlaceForPlay,
   type PublishedPlaceRecord,
 } from './types';
-import { RoadblocksRepository } from './db';
-import { ServerGameRoom, userHourlyScriptTix, pruneExpiredScriptTix } from './gameRoom';
-import { encodeBusBinary, decodeBusBinary, WsRoomHub, type BusAdapter, type SharedRoom } from './rooms';
+import { RoadblocksRepository , LocalFileBackend } from './db';
+import { ServerGameRoom, userHourlyScriptTix, pruneExpiredScriptTix , enforceOwnedAvatar } from './gameRoom';
+import { deflateRawSync } from 'node:zlib';
+import { encodeBusBinary, decodeBusBinary, MAX_BUS_BINARY_BYTES, MAX_GUEST_ROOMS, isAllowedWsOrigin, WsRoomHub, type BusAdapter, type SharedRoom } from './rooms';
 import crypto from 'node:crypto';
 import {
   NetworkManager,
@@ -33,6 +34,10 @@ import {
   PKT_CLICK_BRICK,
   PKT_CHAT,
   PKT_SCRIPT_HUD,
+  PKT_AVATAR,
+  PKT_LEAVE,
+  encodeAvatarPacket,
+  encodeCustomTShirtPacket,
 } from '../src/engine/netcode';
 import { WorldState, stepWorld, stepSinglePlayer, BF_SOLID, BF_DYNAMIC, BF_SEAT, BF_CLICKABLE, BTN_JUMP, BTN_SHIFTLOCK, MOVE_SPEED, JUMP_VEL } from '../src/engine/physics';
 import { loadCustomPlace, loadMap } from '../src/engine/maps';
@@ -1867,5 +1872,255 @@ test('Block 1 Audit #7: Global DataStore overflow does not add rejected key to d
     if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
     if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
     fs.rmSync(tmpDb, { force: true });
+  }
+});
+
+test('Block 2 SUB3 RB-008/RB-065/RB-064/RB-066: decompression bomb cap, Buffer[] binary frame, prototype placeId + guest cap, and WS Origin check', async () => {
+  // RB-008: Decompression bomb exceeding MAX_BUS_BINARY_BYTES must throw
+  const bombPlain = Buffer.alloc(MAX_BUS_BINARY_BYTES + 64 * 1024, 0x41);
+  const bombDeflated = deflateRawSync(bombPlain, { level: 9 });
+  assert.ok(bombDeflated.length < 4096, 'bomb should compress very small');
+  assert.throws(
+    () => decodeBusBinary(bombDeflated.toString('base64'), 1),
+    /larger than|maxOutputLength|too large|exceeds/i,
+    'RB-008: decodeBusBinary must reject decompression bombs exceeding MAX_BUS_BINARY_BYTES'
+  );
+  // Valid compressed payload under limit still roundtrips
+  const okBuf = Buffer.alloc(4096, 0x42);
+  const enc = encodeBusBinary(okBuf);
+  assert.equal(decodeBusBinary(enc.b64, enc.z).length, okBuf.length);
+
+  // RB-066: Origin verification helper
+  assert.equal(isAllowedWsOrigin(undefined), true, 'non-browser client without Origin is allowed');
+  assert.equal(isAllowedWsOrigin('http://localhost:5173'), true, 'localhost Origin is allowed');
+  assert.equal(isAllowedWsOrigin('https://htm-dot.github.io'), true, 'default allowed Origin is allowed');
+  assert.equal(isAllowedWsOrigin('https://evil-attacker.example', 'play.roadblocks.online'), false, 'third-party Origin must be rejected');
+  assert.equal(isAllowedWsOrigin('https://play.roadblocks.online', 'play.roadblocks.online'), true, 'same-host Origin is allowed');
+
+  // RB-064 + RB-065: Prototype placeId rejection, guest room cap, and Buffer[] binary frames
+  const tmpDb = path.join(os.tmpdir(), `rb-sub3-gr-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  delete process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  const repo = await RoadblocksRepository.init();
+  const hub = new WsRoomHub(null, repo);
+  try {
+    const makeFakeWs = () => {
+      const sent: Array<Record<string, unknown>> = [];
+      return {
+        sent,
+        ws: {
+          readyState: 1,
+          send: (d: unknown) => {
+            if (typeof d === 'string') sent.push(JSON.parse(d));
+          },
+          close: () => {},
+        },
+      };
+    };
+    const handleCtrl = (hub as unknown as { handleControlMessage: (c: unknown, raw: string) => Promise<void> }).handleControlMessage.bind(hub);
+    const handleBin = (hub as unknown as { handleBinaryFrame: (c: unknown, raw: unknown) => void }).handleBinaryFrame.bind(hub);
+    const hubClients = (hub as unknown as { clients: Map<string, unknown> }).clients;
+
+    // Prototype keys must be rejected
+    const protoWs = makeFakeWs();
+    const protoClient: Record<string, unknown> = { id: 'c-proto', ws: protoWs.ws, userId: null, username: 'ProtoGuest', avatar: defaultAvatar(), customTShirtPixels: null, roomId: null, slot: 0, lastPingMs: Date.now() };
+    hubClients.set('c-proto', protoClient);
+    await handleCtrl(protoClient, JSON.stringify({ type: 'create_room', placeId: '__proto__' }));
+    assert.ok(protoWs.sent.some((m) => m.type === 'room_error' && m.error === 'Place not found.'), 'RB-064: __proto__ placeId must be rejected');
+    protoClient.lastCreateRoomMs = 0;
+    await handleCtrl(protoClient, JSON.stringify({ type: 'create_room', placeId: 'constructor' }));
+    assert.equal(protoWs.sent.filter((m) => m.type === 'room_error' && m.error === 'Place not found.').length, 2, 'RB-064: constructor placeId must be rejected');
+
+    // Guest room cap: MAX_GUEST_ROOMS guests can create rooms, next guest is blocked
+    let firstServerId = '';
+    let firstGuest: Record<string, unknown> | null = null;
+    for (let i = 0; i < MAX_GUEST_ROOMS; i++) {
+      const w = makeFakeWs();
+      const g = { id: `g-cap-${i}`, ws: w.ws, userId: null, username: `Guest${i}`, avatar: defaultAvatar(), customTShirtPixels: null, roomId: null, slot: 0, lastPingMs: Date.now() };
+      hubClients.set(g.id, g);
+      await handleCtrl(g, JSON.stringify({ type: 'create_room', placeId: 'crossroads' }));
+      const joined = w.sent.find((m) => m.type === 'room_joined');
+      assert.ok(joined, `guest ${i} should create room`);
+      if (i === 0) {
+        firstServerId = String(joined.serverId);
+        firstGuest = g;
+      }
+    }
+    const extraWs = makeFakeWs();
+    const extraGuest = { id: 'g-cap-overflow', ws: extraWs.ws, userId: null, username: 'ExtraGuest', avatar: defaultAvatar(), customTShirtPixels: null, roomId: null, slot: 0, lastPingMs: Date.now() };
+    hubClients.set(extraGuest.id, extraGuest);
+    await handleCtrl(extraGuest, JSON.stringify({ type: 'create_room', placeId: 'crossroads' }));
+    assert.ok(extraWs.sent.some((m) => m.type === 'room_error' && String(m.error).includes('Guest server limit')), 'RB-064: guest exceeding MAX_GUEST_ROOMS must be blocked');
+
+    // RB-065: Fragmented Buffer[] binary frame must not throw
+    const pingPkt = Buffer.from(encodePingPacket(42));
+    const frag: Buffer[] = [pingPkt.subarray(0, 3), pingPkt.subarray(3)];
+    assert.doesNotThrow(() => handleBin(firstGuest, frag), 'RB-065: fragmented Buffer[] binary frame must not throw');
+
+    // RB-055: Binary PKT_LEAVE removes player from SharedRoom.members as well as ServerGameRoom
+    const roomsMap = (hub as unknown as { rooms: Map<string, SharedRoom> }).rooms;
+    assert.ok(roomsMap.get(firstServerId)?.members['g-cap-0'], 'member should exist before PKT_LEAVE');
+    handleBin(firstGuest, Buffer.from([PKT_LEAVE]));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(roomsMap.has(firstServerId), false, 'RB-055: solo room should be removed from hub.rooms after binary PKT_LEAVE');
+  } finally {
+    hub.dispose();
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    fs.rmSync(tmpDb, { force: true });
+  }
+});
+
+test('Block 2 SUB3 RB-191/192/193/194/196/198/295/296: ServerGameRoom regression checks', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-sub3-sgr-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  delete process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  const repo = await RoadblocksRepository.init();
+  const user = repo.createUser('Sub3Tester', 'Password123!');
+  user.customTShirtId = 'ts-sub3';
+  user.ownedCustomTShirts = ['ts-sub3'];
+  repo.state.customCatalog['ts-sub3'] = {
+    id: 'ts-sub3',
+    kind: 'tshirt',
+    name: 'Sub3 Shirt',
+    description: '',
+    creatorId: user.id,
+    creatorName: user.username,
+    priceTix: 0,
+    pixels16: new Array(256).fill(3),
+    createdAt: Date.now(),
+    sales: 0,
+  };
+  let lbFailOnce = true;
+  let lbWrites = 0;
+  const endedSummaries: Array<Record<string, unknown>> = [];
+  const remoteEvents: Array<{ name: string; payload: string }> = [];
+  const fakeDatastore = {
+    loadPlayerData: async () => ({}),
+    savePlayerData: async () => {},
+    loadWorldState: async () => null,
+    mergeWorldDelta: async () => ({ applied: true, currentVersion: 1 }),
+    resetWorldState: async () => 1,
+    setLeaderboardScore: async () => {
+      lbWrites++;
+      if (lbFailOnce) {
+        lbFailOnce = false;
+        throw new Error('transient db error');
+      }
+    },
+    getLeaderboardTop: async () => [],
+    getLeaderboardRank: async () => 0,
+  };
+  const room = new ServerGameRoom(
+    'srv-sub3-sgr',
+    'crossroads',
+    repo,
+    { sendBinaryToClient: () => {}, broadcastBinaryToRoom: () => {} },
+    false,
+    {
+      datastore: fakeDatastore as unknown as NonNullable<ConstructorParameters<typeof ServerGameRoom>[5]>['datastore'],
+      onPlayerSessionEnd: (_uid, summary) => endedSummaries.push(summary as unknown as Record<string, unknown>),
+    }
+  );
+  try {
+    room.addPlayer('c1', 0, user.id, user.username, defaultAvatar());
+    const p1 = (room as unknown as { players: Map<string, Record<string, unknown>> }).players.get('c1')!;
+    p1.joinedAtMs = Date.now() - 30_000;
+    p1.lastActiveInputMs = Date.now();
+
+    // RB-196: 0 and negative onAwardTix must NOT grant +1 Tix; banned user must NOT receive Tix
+    const hooks = (room as unknown as { scriptRuntime: { hooks?: { onAwardTix?: (s: number, a: number) => void } } }).scriptRuntime.hooks;
+    const tixBefore = user.tix;
+    hooks?.onAwardTix?.(0, 0);
+    hooks?.onAwardTix?.(0, -5);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(user.tix, tixBefore, 'RB-196: 0/negative amount must not award Tix');
+    user.ban = { reason: 'test', until: null, at: Date.now() };
+    hooks?.onAwardTix?.(0, 2);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(user.tix, tixBefore, 'RB-196: banned user must not receive Tix');
+    delete user.ban;
+
+    // RB-194: PKT_CUSTOM_TSHIRT immediately after PKT_AVATAR must succeed
+    room.handleClientBinary('c1', Buffer.from(encodeAvatarPacket(0, defaultAvatar(), user.username)));
+    room.handleClientBinary('c1', Buffer.from(encodeCustomTShirtPacket(0, new Array(256).fill(3))));
+    assert.equal(room.world.pHasCustomTShirt[0], 1, 'RB-194: PKT_CUSTOM_TSHIRT after PKT_AVATAR must not be dropped');
+
+    // RB-295: Zero-payload PKT_REMOTE_EVENT omitting trailing pLen byte must fire
+    const origTrigger = room.scriptRuntime.triggerServerEvent.bind(room.scriptRuntime);
+    room.scriptRuntime.triggerServerEvent = (_slot, name, payload) => {
+      remoteEvents.push({ name, payload });
+      return origTrigger(_slot, name, payload);
+    };
+    const evNameBytes = Buffer.from('pingEv', 'utf8');
+    const zeroPayloadPkt = Buffer.concat([Buffer.from([PKT_REMOTE_EVENT, 0, evNameBytes.length]), evNameBytes]);
+    room.handleClientBinary('c1', zeroPayloadPkt);
+    assert.equal(remoteEvents.length, 1, 'RB-295: zero-payload PKT_REMOTE_EVENT without trailing pLen must be accepted');
+    assert.equal(remoteEvents[0].name, 'pingEv');
+    assert.equal(remoteEvents[0].payload, '');
+
+    // RB-193: Zero-movement PKT_INPUT spam must be capped at 35/sec (not bypassed by isRelease)
+    let seq = 1;
+    p1.inputWindowStart = Date.now();
+    p1.inputCount = 0;
+    for (let i = 0; i < 60; i++) {
+      room.handleClientBinary('c1', Buffer.from(encodeInputPacket(0, 0, i * 0.1, 0, 0, 0, seq++)));
+    }
+    assert.ok((p1.lastQueuedSeq as number) <= 36, `RB-193: zero-movement spam must be rate-limited (got lastQueuedSeq=${p1.lastQueuedSeq})`);
+
+    // RB-191: Failed leaderboard write must retry on flushAllPersistence
+    const queueLb = (room as unknown as { queueLeaderboardWrite: (b: string, u: string, n: string, s: number) => void }).queueLeaderboardWrite.bind(room);
+    queueLb('wins', user.id, user.username, 10);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(lbWrites, 1);
+    await room.flushAllPersistence();
+    assert.equal(lbWrites, 2, 'RB-191: failed leaderboard write must be retried on flushAllPersistence');
+
+    // RB-192: Partial replayPersistedTagState must preserve previously synced tag properties
+    const replay = (room as unknown as { replayPersistedTagState: (t: Record<string, unknown>) => unknown[] }).replayPersistedTagState.bind(room);
+    const latestTags = (room as unknown as { latestTagState: Map<string, Record<string, unknown>> }).latestTagState;
+    replay({ door: { active: 0, alpha: 0.5 } });
+    replay({ door: { color: [1, 0, 0] } });
+    assert.equal(latestTags.get('door')?.active, 0, 'RB-192: partial delta must preserve prior active property');
+    assert.equal(latestTags.get('door')?.alpha, 0.5, 'RB-192: partial delta must preserve prior alpha property');
+    assert.deepEqual(latestTags.get('door')?.color, [1, 0, 0]);
+
+    // RB-198: Active-slot rejoin must report existing player's unreported KOs before replacing slot
+    room.world.pKos[0] = 4;
+    room.addPlayer('c2-rejoin', 0, user.id, user.username, defaultAvatar(), null, undefined, true);
+    assert.ok(endedSummaries.some((s) => s.kos === 4), 'RB-198: active-slot rejoin must flush unreported KOs to onPlayerSessionEnd');
+  } finally {
+    await room.dispose();
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    fs.rmSync(tmpDb, { force: true });
+  }
+});
+
+test('Harsh Critic regressions: enforceOwnedAvatar blocks undefined Live IDs, closeRoomsForPlace disposes room, neon-function checks WS Origin', async () => {
+  const tmpFile = path.join(os.tmpdir(), `rb-hc-reg-${Date.now()}.json`);
+  const repo = await RoadblocksRepository.initWithBackend(new LocalFileBackend(tmpFile));
+  try {
+    const baseAv = { ...defaultAvatar(), hat: 222, face: 222, tshirt: 222 };
+    const guestAv = enforceOwnedAvatar(repo, null, baseAv);
+    assert.equal(guestAv.hat, 0);
+    assert.equal(guestAv.face, 0);
+    assert.equal(guestAv.tshirt, 0);
+
+    const u = repo.createUser('avatarOwnerTest', 'StrongPass123!');
+    assert.ok(u);
+    const userAv = enforceOwnedAvatar(repo, u.id, baseAv);
+    assert.equal(userAv.hat, u.avatar.hat);
+    assert.equal(userAv.face, u.avatar.face);
+    assert.equal(userAv.tshirt, u.avatar.tshirt);
+
+    const neonSrc = fs.readFileSync(path.resolve('server/neon-function.ts'), 'utf8');
+    assert.ok(neonSrc.includes('isAllowedWsOrigin(origin, hostHeader)'));
+  } finally {
+    try { fs.unlinkSync(tmpFile); } catch { /* ignore */ }
   }
 });

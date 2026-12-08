@@ -342,22 +342,28 @@ export function registerLiveHats(defs: readonly HatDef[], notify = true): void {
   for (const def of deduped.values()) {
     all.push(def);
     let top = 0;
-    LIVE_HAT_PARTS.set(def.id, def.parts!.map((q) => {
+    const compiled: LiveHatCompiledPart[] = [];
+    for (let pi = 0; pi < def.parts!.length; pi++) {
+      const q = def.parts![pi];
+      const k = LIVE_SHAPES.indexOf(q.s);
+      if (k < 0) continue;
       const rx = q.r?.[0] ?? 0;
       const ry = q.r?.[1] ?? 0;
       const rz = q.r?.[2] ?? 0;
       const cx = Math.cos(rx), sx = Math.sin(rx);
       const cz = Math.cos(rz), sz = Math.sin(rz);
-      const halfY = 0.5 * (Math.abs(cx * sz) * q.d[0] + Math.abs(cx * cz) * q.d[1] + Math.abs(sx) * q.d[2]);
+      const hyScale = q.s === 'torus' ? 0.08 : 0.5;
+      const halfY = Math.abs(cx * sz) * 0.5 * q.d[0] + Math.abs(cx * cz) * hyScale * q.d[1] + Math.abs(sx) * 0.5 * q.d[2];
       top = Math.max(top, q.p[1] + halfY);
-      return {
-        k: LIVE_SHAPES.indexOf(q.s),
+      compiled.push({
+        k,
         x: q.p[0], y: q.p[1], z: q.p[2], w: q.d[0], h: q.d[1], d: q.d[2],
         c: hexRgb(q.c),
         mat: q.m === 'neon' ? 2 : 1, // MAT_NEON / MAT_SMOOTH (physics.ts)
         rx, ry, rz,
-      };
-    }));
+      });
+    }
+    LIVE_HAT_PARTS.set(def.id, compiled);
     LIVE_HAT_TOP.set(def.id, top);
   }
   if (notify) notifyLiveItemsChanged();
@@ -681,6 +687,7 @@ export function avatarKey(cfg: AvatarConfig, customTShirtKey = ''): string {
 }
 
 export function getBrickRGB(idx: number): RGB {
-  const safe = ((idx % BRICK_PALETTE.length) + BRICK_PALETTE.length) % BRICK_PALETTE.length;
+  const n = Number.isFinite(idx) ? Math.trunc(idx) : 0;
+  const safe = ((n % BRICK_PALETTE.length) + BRICK_PALETTE.length) % BRICK_PALETTE.length;
   return BRICK_PALETTE[safe].rgb;
 }

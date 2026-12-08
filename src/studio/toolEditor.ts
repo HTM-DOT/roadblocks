@@ -501,7 +501,11 @@ export class CustomToolEditor {
         if (curIdx < 0) return;
         this.pushUndo();
         this.tools.splice(curIdx, 1);
-        this.activeIdx = Math.max(0, Math.min(curIdx - 1, this.tools.length - 1));
+        if (curIdx < this.activeIdx) {
+          this.activeIdx--;
+        } else if (this.activeIdx >= this.tools.length) {
+          this.activeIdx = Math.max(0, this.tools.length - 1);
+        }
         this.emitAndRender();
         this.onToast(`Deleted tool "${targetName}".`);
       });
@@ -564,18 +568,25 @@ export class CustomToolEditor {
       this.updateActiveSidebarSubtitle(active);
       this.onChange(this.getTools());
     });
+    const clampNumInput = (el: HTMLInputElement, min: number, max: number, fallback: number): number => {
+      const raw = el.value.trim();
+      const parsed = raw === '' ? fallback : Number(raw);
+      const val = Math.max(min, Math.min(max, Number.isFinite(parsed) ? parsed : fallback));
+      el.value = String(val);
+      return val;
+    };
     dmgInput?.addEventListener('change', (e) => {
       if (!dmgUndoPushed) this.pushUndo();
       dmgUndoPushed = false;
-      active.damage = Math.max(0, Math.min(200, Number((e.target as HTMLInputElement).value) || 0));
+      active.damage = clampNumInput(e.target as HTMLInputElement, 0, 200, 0);
       this.updateActiveSidebarSubtitle(active);
       this.onChange(this.getTools());
     });
-    this.host.querySelector('#ct-cd')?.addEventListener('change', (e) => { this.pushUndo(); active.cooldown = Math.max(0.1, Math.min(10, Number((e.target as HTMLInputElement).value) || 0.5)); this.onChange(this.getTools()); });
-    this.host.querySelector('#ct-spd')?.addEventListener('change', (e) => { this.pushUndo(); active.speed = Math.max(10, Math.min(140, Number((e.target as HTMLInputElement).value) || 60)); this.onChange(this.getTools()); });
-    this.host.querySelector('#ct-rng')?.addEventListener('change', (e) => { this.pushUndo(); active.range = Math.max(2, Math.min(400, Number((e.target as HTMLInputElement).value) || 80)); this.onChange(this.getTools()); });
-    this.host.querySelector('#ct-blast')?.addEventListener('change', (e) => { this.pushUndo(); active.blastRadius = Math.max(0, Math.min(24, Number((e.target as HTMLInputElement).value) || 0)); this.onChange(this.getTools()); });
-    this.host.querySelector('#ct-grav')?.addEventListener('change', (e) => { this.pushUndo(); active.gravityScale = Math.max(0, Math.min(2, Number((e.target as HTMLInputElement).value) || 0)); this.onChange(this.getTools()); });
+    this.host.querySelector('#ct-cd')?.addEventListener('change', (e) => { this.pushUndo(); active.cooldown = clampNumInput(e.target as HTMLInputElement, 0.1, 10, 0.5); this.onChange(this.getTools()); });
+    this.host.querySelector('#ct-spd')?.addEventListener('change', (e) => { this.pushUndo(); active.speed = clampNumInput(e.target as HTMLInputElement, 10, 140, 60); this.onChange(this.getTools()); });
+    this.host.querySelector('#ct-rng')?.addEventListener('change', (e) => { this.pushUndo(); active.range = clampNumInput(e.target as HTMLInputElement, 2, 400, 80); this.onChange(this.getTools()); });
+    this.host.querySelector('#ct-blast')?.addEventListener('change', (e) => { this.pushUndo(); active.blastRadius = clampNumInput(e.target as HTMLInputElement, 0, 24, 0); this.onChange(this.getTools()); });
+    this.host.querySelector('#ct-grav')?.addEventListener('change', (e) => { this.pushUndo(); active.gravityScale = clampNumInput(e.target as HTMLInputElement, 0, 2, 0); this.onChange(this.getTools()); });
     this.host.querySelector('#ct-sfx')?.addEventListener('change', (e) => { this.pushUndo(); active.sfx = (e.target as HTMLSelectElement).value as CustomToolDef['sfx']; this.onChange(this.getTools()); });
     this.host.querySelector('#ct-sfx-play')?.addEventListener('click', () => {
       this.auditionSfx(String(active.sfx || 'Interact'));

@@ -465,7 +465,11 @@ export function parseMidiFile(buffer: ArrayBuffer): ParsedMidiResult {
     if (start + duration > maxEnd) maxEnd = start + duration;
   }
 
-  const primaryUs = tempos.find((t) => t.tick === 0)?.usPerBeat || tempos[0]?.usPerBeat || 500_000;
+  let primaryUs = tempos[0]?.usPerBeat || 500_000;
+  for (let i = 0; i < tempos.length; i++) {
+    if (tempos[i].tick === 0) primaryUs = tempos[i].usPerBeat;
+    else break;
+  }
   const bpm = Math.round(60_000_000 / primaryUs);
 
   return {
@@ -495,6 +499,7 @@ export class CustomSfxPlayer {
   private noiseBuf: AudioBuffer | null = null;
   private activeNodes: AudioNode[] = [];
   private activeMidiNodes: AudioNode[] = [];
+  private midiCleanupTimer: ReturnType<typeof setTimeout> | null = null;
   private lastAssetPlayMs = new Map<string, number>();
   private muted = false;
   private volume = 0.85;
@@ -544,6 +549,10 @@ export class CustomSfxPlayer {
   }
 
   public stopMidi(): void {
+    if (this.midiCleanupTimer !== null) {
+      clearTimeout(this.midiCleanupTimer);
+      this.midiCleanupTimer = null;
+    }
     for (const node of this.activeMidiNodes) {
       try {
         if ('stop' in node && typeof (node as AudioScheduledSourceNode).stop === 'function') {
@@ -587,13 +596,21 @@ export class CustomSfxPlayer {
   public playNotePreview(asset: CustomSfxAsset, midiNote: number, duration = 0.22): void {
     const ctx = this.ensureAudio();
     if (!ctx || !this.masterGain) return;
+    const safeNote = Number.isFinite(midiNote) ? Math.max(0, Math.min(127, midiNote)) : 60;
+    const safeDur = Number.isFinite(duration) ? Math.max(0.02, duration) : 0.22;
     const now = ctx.currentTime;
     if (asset.kind === 'wave') {
       // Layered patch retuned to the key.
       const res = this.engine.getVoiceResources();
       if (!res) return;
-      const { end, voiceGain } = schedulePatch(ctx, this.masterGain, patchForAsset(asset), now, { gain: 0.5, noteFreq: midiNoteToFreq(midiNote), holdSec: duration }, res);
-      setTimeout(() => voiceGain.disconnect(), Math.ceil((end - ctx.currentTime) * 1000) + 100);
+      const { end, voiceGain } = schedulePatch(ctx, this.masterGain, patchForAsset(asset), now, { gain: 0.5, noteFreq: midiNoteToFreq(safeNote), holdSec: safeDur }, res);
+      this.activeNodes.push(voiceGain);
+      setTimeout(() => {
+        const idx = this.activeNodes.indexOf(voiceGain);
+        if (idx < 0) return;
+        this.activeNodes.splice(idx, 1);
+        try { voiceGain.disconnect(); } catch { /* ignore */ }
+      }, Math.max(0, Math.ceil((end - ctx.currentTime) * 1000)) + 100);
       return;
     }
     const osc = ctx.createOscillator();
@@ -601,7 +618,7 @@ export class CustomSfxPlayer {
     const gain = ctx.createGain();
 
     osc.setPeriodicWave(createPeriodicWaveFromSamples(ctx, asset.wave));
-    osc.frequency.setValueAtTime(midiNoteToFreq(midiNote), now);
+    osc.frequency.setValueAtTime(midiNoteToFreq(safeNote), now);
 
     filter.type = 'lowpass';
     filter.frequency.setValueAtTime(Math.max(200, Math.min(18000, asset.filterHz || 10000)), now);
@@ -609,13 +626,23 @@ export class CustomSfxPlayer {
     const vol = Math.max(0.05, Math.min(1, asset.volume ?? 0.75)) * 0.36;
     gain.gain.setValueAtTime(0.001, now);
     gain.gain.linearRampToValueAtTime(vol, now + 0.012);
-    gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + safeDur);
 
     osc.connect(filter);
     filter.connect(gain);
     gain.connect(this.masterGain);
     osc.start(now);
-    osc.stop(now + duration + 0.02);
+    osc.stop(now + safeDur + 0.02);
+
+    const previewNodes: AudioNode[] = [osc, filter, gain];
+    this.activeNodes.push(...previewNodes);
+    setTimeout(() => {
+      for (const node of previewNodes) {
+        const idx = this.activeNodes.indexOf(node);
+        if (idx >= 0) this.activeNodes.splice(idx, 1);
+        try { node.disconnect(); } catch { /* ignore */ }
+      }
+    }, Math.ceil((safeDur + 0.02) * 1000) + 100);
   }
 
   /** Plays a full CustomSfxAsset (either hand-drawn 'wave' SFX or imported 'midi' sequence). */
@@ -666,26 +693,37 @@ export class CustomSfxPlayer {
     const notes = asset.midiNotes || [];
     const speed = Math.max(0.25, Math.min(4, asset.midiSpeed || 1));
     const trimStart = Math.max(0, asset.midiTrimStart || 0);
-    const rawMax = notes.reduce((m, n) => Math.max(m, n.start + n.duration), 0.5);
-    const trimEnd = Math.max(trimStart + 0.1, asset.midiTrimEnd ?? rawMax);
+    const rawMax = notes.reduce(
+      (m, n) => (Number.isFinite(n.start) && Number.isFinite(n.duration) && n.duration > 0 ? Math.max(m, n.start + n.duration) : m),
+      0.5
+    );
+    const trimEnd = Math.max(trimStart + 0.1, Number.isFinite(asset.midiTrimEnd) ? asset.midiTrimEnd! : rawMax);
     const muted = new Set(asset.midiMutedTracks || []);
     const timbre = asset.midiTimbre || 'custom';
     const vol = Math.max(0.05, Math.min(1, asset.volume ?? 0.75)) * 0.26;
+
+    const scheduled: AudioNode[] = [];
+    this.activeMidiNodes = scheduled;
 
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
     filter.frequency.setValueAtTime(Math.max(300, Math.min(18000, asset.filterHz || 11000)), now);
     filter.connect(this.masterGain!);
-    this.activeMidiNodes.push(filter);
+    scheduled.push(filter);
 
     const customWave = timbre === 'custom' ? createPeriodicWaveFromSamples(ctx, asset.wave) : null;
     let maxPlayEnd = 0;
+    let maxNodeEnd = 0.15;
 
     for (let i = 0; i < notes.length; i++) {
       const n = notes[i];
       if (muted.has(n.track)) continue;
+      if (!Number.isFinite(n.start) || !Number.isFinite(n.duration) || !Number.isFinite(n.pitch)) continue;
+      if (n.duration <= 0) continue;
       if (n.start + n.duration < trimStart || n.start > trimEnd) continue;
 
+      const clampedPitch = Math.max(0, Math.min(127, n.pitch));
+      const vel = Number.isFinite(n.velocity) ? Math.max(0, n.velocity) : 0;
       const relStart = Math.max(0, n.start - trimStart) / speed;
       const relDur = Math.max(0.03, Math.min(n.duration, trimEnd - Math.max(n.start, trimStart)) / speed);
       const t0 = now + relStart;
@@ -694,9 +732,13 @@ export class CustomSfxPlayer {
 
       if (n.channel === 9) {
         // Synthesize GM percussion hit (kick / snare / hihat)
-        this.scheduleMidiDrum(ctx, filter, n.pitch, t0, n.velocity * vol * 1.4);
+        this.scheduleMidiDrum(ctx, filter, clampedPitch, t0, vel * vol * 1.4);
+        if (relStart + 0.16 > maxNodeEnd) maxNodeEnd = relStart + 0.16;
         continue;
       }
+
+      const freq = midiNoteToFreq(clampedPitch);
+      if (!Number.isFinite(freq) || freq <= 0) continue;
 
       const osc = ctx.createOscillator();
       const g = ctx.createGain();
@@ -712,8 +754,8 @@ export class CustomSfxPlayer {
         osc.type = 'sawtooth';
       }
 
-      osc.frequency.setValueAtTime(midiNoteToFreq(n.pitch), t0);
-      const amp = Math.max(0.01, n.velocity * vol);
+      osc.frequency.setValueAtTime(freq, t0);
+      const amp = Math.max(0.01, vel * vol);
       const release = timbre === 'bell' ? 0.16 : timbre === 'piano' ? 0.1 : 0.04;
       g.gain.setValueAtTime(0.0005, t0);
       g.gain.linearRampToValueAtTime(amp, t0 + 0.008);
@@ -728,10 +770,22 @@ export class CustomSfxPlayer {
       g.connect(filter);
       osc.start(t0);
       osc.stop(t1 + release + 0.02);
-      this.activeMidiNodes.push(osc, g);
+      scheduled.push(osc, g);
+      if (relStart + relDur + release + 0.02 > maxNodeEnd) maxNodeEnd = relStart + relDur + release + 0.02;
     }
 
     const totalDur = Math.max(0.15, maxPlayEnd + 0.08);
+    if (this.midiCleanupTimer !== null) clearTimeout(this.midiCleanupTimer);
+    const cleanupDelayMs = Math.max(50, Math.ceil((now + Math.max(totalDur, maxNodeEnd) - ctx.currentTime) * 1000) + 100);
+    this.midiCleanupTimer = setTimeout(() => {
+      this.midiCleanupTimer = null;
+      if (this.activeMidiNodes !== scheduled) return;
+      for (const node of scheduled) {
+        try { node.disconnect(); } catch { /* ignore */ }
+      }
+      this.activeMidiNodes = [];
+    }, cleanupDelayMs);
+
     this.playStartCtxTime = now;
     this.playDuration = totalDur;
     this.isPlayingFlag = true;
@@ -739,6 +793,7 @@ export class CustomSfxPlayer {
   }
 
   private scheduleMidiDrum(ctx: AudioContext, dest: AudioNode, pitch: number, t0: number, amp: number): void {
+    const safeAmp = Math.max(0.01, Number.isFinite(amp) ? amp : 0.01);
     if (pitch <= 36) {
       // Kick drum
       const osc = ctx.createOscillator();
@@ -746,7 +801,7 @@ export class CustomSfxPlayer {
       osc.type = 'sine';
       osc.frequency.setValueAtTime(145, t0);
       osc.frequency.exponentialRampToValueAtTime(42, t0 + 0.11);
-      g.gain.setValueAtTime(amp, t0);
+      g.gain.setValueAtTime(safeAmp, t0);
       g.gain.exponentialRampToValueAtTime(0.001, t0 + 0.13);
       osc.connect(g);
       g.connect(dest);
@@ -762,7 +817,7 @@ export class CustomSfxPlayer {
       bp.frequency.setValueAtTime(pitch >= 42 ? 6000 : 1800, t0);
       const g = ctx.createGain();
       const dur = pitch >= 42 ? 0.055 : 0.12;
-      g.gain.setValueAtTime(amp * 0.85, t0);
+      g.gain.setValueAtTime(safeAmp * 0.85, t0);
       g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
       src.connect(bp);
       bp.connect(g);

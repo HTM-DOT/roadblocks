@@ -2304,3 +2304,350 @@ test('Block 2 #3: RoadblocksGame.dispose() clears window.__ROADBLOCKS__ and wind
     else (globalThis as { cancelAnimationFrame?: unknown }).cancelAnimationFrame = origCancelRaf;
   }
 });
+
+test('Sub-block C RB-001 & RB-016: WS host oversized late-join reply does not overflow TX_WS_UNICAST_U8 and honors senderSlot', () => {
+  const world = new WorldState();
+  const net = new NetworkManager(world, {
+    onStatusChange: () => {},
+    onChat: () => {},
+    onRoundSync: () => {},
+    onPeerCountChange: () => {},
+  });
+
+  // Ensure WebSocket.OPEN is defined in Node
+  const origWS = (globalThis as { WebSocket?: unknown }).WebSocket;
+  (globalThis as { WebSocket?: unknown }).WebSocket = { OPEN: 1 };
+
+  const sent: Uint8Array[] = [];
+  const fakeWs = {
+    readyState: 1,
+    bufferedAmount: 0,
+    send(data: Uint8Array) {
+      sent.push(new Uint8Array(data));
+    },
+  } as unknown as WebSocket;
+
+  try {
+    net.attachWebSocketRoom(fakeWs, true, 0, 'Host', world.getPlayerAvatar(0));
+
+    // Accumulate enough late-join tag ops to exceed 1028 bytes (TX_WS_UNICAST_U8)
+    for (let i = 0; i < 120; i++) {
+      net.recordTagOp(TAG_OP_POS, `platform_tag_${i}`, i * 1.5, 10, -i);
+    }
+    sent.length = 0;
+
+    // Simulate a late-joining WS client assigned server slot 4 (not slot 1!)
+    const joinInner = new Uint8Array([PKT_JOIN, 0, 4, 66, 111, 98, 52, 0]); // "Bob4"
+    const wsFrame = new Uint8Array(2 + joinInner.length);
+    wsFrame[0] = 0xfe;
+    wsFrame[1] = 4; // senderSlot = 4
+    wsFrame.set(joinInner, 2);
+
+    assert.doesNotThrow(() => {
+      net.handleWebSocketBinary(wsFrame.buffer);
+    }, 'RB-001: oversized late-join PKT_TAG_OP reply must not throw RangeError');
+
+    const oversizedUnicast = sent.find((p) => p[0] === 0xfd && p[1] === 4 && p.byteLength > 1028);
+    assert.ok(oversizedUnicast, 'RB-001: oversized >1028B reply must be framed with [0xFD, senderSlot, ...]');
+    assert.equal(oversizedUnicast[2], PKT_TAG_OP, 'oversized reply payload must be PKT_TAG_OP');
+
+    // RB-016: tickNetwork must route snapshots to slot 4, not slot 1
+    sent.length = 0;
+    net.tickNetwork(1000);
+    const snapFrame = sent.find((p) => p[0] === 0xfd && p[2] === 2);
+    assert.ok(snapFrame, 'tickNetwork must emit framed snapshot');
+    assert.equal(snapFrame[1], 4, 'RB-016: snapshot unicast header must address server-assigned senderSlot 4');
+    assert.equal(world.pConnected[4], 1, 'RB-016: player must be connected in slot 4');
+    assert.equal(world.pConnected[1], 0, 'RB-016: slot 1 must remain unused when senderSlot is 4');
+  } finally {
+    net.disconnectAll();
+    if (origWS === undefined) delete (globalThis as { WebSocket?: unknown }).WebSocket;
+    else (globalThis as { WebSocket?: unknown }).WebSocket = origWS;
+  }
+});
+
+test('Sub-block C RB-014: >24 active projectiles do not flicker on partial snapshots and ProjectileInterpolator keeps srvActive', () => {
+  const srv = new WorldState();
+  const cli = new WorldState();
+  const interp = new ProjectileInterpolator();
+
+  // Activate 30 projectiles on server (> MAX_SNAP_PROJ = 24)
+  for (let i = 0; i < 30; i++) {
+    srv.prActive[i] = 1;
+    srv.prType[i] = PROJ_ROCKET;
+    srv.prOwner[i] = 0;
+    srv.prPosX[i] = i * 2;
+    srv.prPosY[i] = 10;
+    srv.prPosZ[i] = 0;
+    srv.prVelX[i] = 10;
+    srv.prVelY[i] = 0;
+    srv.prVelZ[i] = 0;
+  }
+
+  // Tick 1: receives first 24 projectiles (0..23)
+  const snap1 = encodeSnapshotPacket(srv, 1);
+  applySnapshotPacket(new DataView(snap1.buffer, snap1.byteOffset, snap1.byteLength), cli, 1);
+  interp.onSnapshot(100, cli, 1);
+
+  // Tick 2: round-robin wraps (24..29, 0..17); projectiles 18..23 are NOT in snap2
+  const snap2 = encodeSnapshotPacket(srv, 2);
+  applySnapshotPacket(new DataView(snap2.buffer, snap2.byteOffset, snap2.byteLength), cli, 1);
+  interp.onSnapshot(133, cli, 1);
+
+  // All 30 projectiles must remain active (zero 30 Hz flicker!)
+  let activeCount = 0;
+  for (let i = 0; i < 30; i++) {
+    if (cli.prActive[i]) activeCount++;
+  }
+  assert.equal(activeCount, 30, 'RB-014: all 30 projectiles must remain active across partial snapshots');
+  assert.equal(interp.applyForRender(150, cli), true);
+  interp.restoreAfterRender(cli);
+
+  // If projectile 29 disappears on server while >=24 others remain, it evicts after 4 misses
+  srv.prActive[29] = 0;
+  for (let t = 0; t < 5; t++) {
+    const sn = encodeSnapshotPacket(srv, 3 + t);
+    applySnapshotPacket(new DataView(sn.buffer, sn.byteOffset, sn.byteLength), cli, 1);
+  }
+  assert.equal(cli.prActive[29], 0, 'RB-014: truly vanished projectile must be evicted after 4 misses');
+});
+
+test('Sub-block C RB-015: reconcileLocalPlayerWithReplay preserves cooldowns, animPhase, squashY, climb/swim/standing states', () => {
+  const world = new WorldState();
+  const s = 1;
+  world.pConnected[s] = 1;
+  world.pAlive[s] = 1;
+  world.pPosX[s] = 10;
+  world.pPosY[s] = 5;
+  world.pPosZ[s] = 0;
+
+  world.pSeatCooldown[s] = 0.75;
+  world.pDebrisHitCooldown[s] = 0.45;
+  world.pAnimPhase[s] = 2.35;
+  world.pSquashY[s] = 0.82;
+  world.pClimbing[s] = 1;
+  world.pSwimming[s] = 1;
+  world.pClimbBrick[s] = 42;
+  world.pStandingBrick[s] = 17;
+
+  const buf: ReplayBuffer = {
+    predSeq: new Uint32Array(64),
+    predX: new Float32Array(64),
+    predY: new Float32Array(64),
+    predZ: new Float32Array(64),
+    predMoveX: new Float32Array(64),
+    predMoveZ: new Float32Array(64),
+    predYaw: new Float32Array(64),
+    predPitch: new Float32Array(64),
+    predButtons: new Uint8Array(64),
+    predPrevButtons: new Uint8Array(64),
+    predCoyote: new Float32Array(64),
+    predJumpBuf: new Float32Array(64),
+    predToolSlot: new Uint8Array(64),
+    predSeatedBrick: new Int32Array(64).fill(-1),
+  };
+
+  for (let seq = 1; seq <= 25; seq++) {
+    const i = seq & 63;
+    buf.predSeq[i] = seq;
+    buf.predX[i] = seq * 0.5;
+    buf.predY[i] = 5;
+    buf.predZ[i] = 0;
+    buf.predMoveX[i] = 1;
+    buf.predMoveZ[i] = 0;
+  }
+
+  // Trigger misprediction at ackSeq = 1 (server at x=2.0 vs predicted 0.5 -> >0.25)
+  const srvState = new Float32Array([2.0, 5.0, 0.0, 0.0, 0.0, 0.0, 1]);
+  const renderErr: [number, number, number] = [0, 0, 0];
+  reconcileLocalPlayerWithReplay(world, s, 1, 25, srvState, buf, renderErr, true);
+
+  assert.equal(world.pSeatCooldown[s], Math.fround(0.75), 'pSeatCooldown must be preserved across replay');
+  assert.equal(world.pDebrisHitCooldown[s], Math.fround(0.45), 'pDebrisHitCooldown must be preserved across replay');
+  assert.equal(world.pAnimPhase[s], Math.fround(2.35), 'pAnimPhase must be preserved across replay');
+  assert.equal(world.pSquashY[s], Math.fround(0.82), 'pSquashY must be preserved across replay');
+  assert.equal(world.pClimbing[s], 1, 'pClimbing must be preserved across replay');
+  assert.equal(world.pSwimming[s], 1, 'pSwimming must be preserved across replay');
+  assert.equal(world.pClimbBrick[s], 42, 'pClimbBrick must be preserved across replay');
+  assert.equal(world.pStandingBrick[s], 17, 'pStandingBrick must be preserved across replay');
+});
+
+test('Sub-block C RB-017, RB-018, RB-116, RB-118, RB-119, RB-282, RB-283 regressions', () => {
+  // RB-017 & RB-118 & RB-119: UTF-8 PKT_REMOTE_EVENT, PKT_CHAT, and PKT_INPUT button latching
+  const hostWorld = new WorldState();
+  const remoteEvents: Array<{ slot: number; name: string; payload: string }> = [];
+  const chats: Array<{ slot: number; text: string }> = [];
+  const hostNet = new NetworkManager(hostWorld, {
+    onStatusChange: () => {},
+    onChat: (slot, text) => chats.push({ slot, text }),
+    onRoundSync: () => {},
+    onPeerCountChange: () => {},
+    onRemoteEvent: (slot, name, payload) => remoteEvents.push({ slot, name, payload }),
+  });
+  const handleHost = (hostNet as unknown as {
+    handleHostPacket: (peerId: string, u8: Uint8Array, reply: (p: Uint8Array) => void) => void;
+  }).handleHostPacket.bind(hostNet);
+
+  // Join peer
+  handleHost('p1', new Uint8Array([PKT_JOIN, 0, 2, 80, 49, 0]), () => {});
+
+  // RB-017: 20 multi-byte UTF-8 emojis = 80 UTF-8 bytes (>48 bytes!)
+  const utf8Name = '🔥'.repeat(20);
+  const remotePkt = encodeRemoteEventPacket(0xff, utf8Name, 'ok-payload');
+  handleHost('p1', remotePkt, () => {});
+  assert.equal(remoteEvents.length, 1);
+  assert.equal(remoteEvents[0].name, utf8Name, 'RB-017: full multi-byte UTF-8 event name must decode');
+  assert.equal(remoteEvents[0].payload, 'ok-payload', 'RB-017: payload after >48-byte UTF-8 name must not desync');
+
+  // RB-119: Multi-byte UTF-8 chat >120 bytes must not produce U+FFFD
+  const utf8Chat = 'é'.repeat(80); // 160 UTF-8 bytes, 80 chars
+  const chatPkt = encodeChatPacket(1, utf8Chat);
+  chats.length = 0;
+  handleHost('p1', chatPkt, () => {});
+  assert.equal(chats.length, 1);
+  assert.equal(chats[0].text.includes('�'), false, 'RB-119: chat decode must not produce U+FFFD');
+  assert.equal(chats[0].text, utf8Chat);
+
+  // RB-118: Two PKT_INPUT packets in same host tick latch edge-triggered BTN_JUMP
+  hostWorld.tick = 50;
+  const inpJump = encodeInputPacket(1, 0, 0, 0, 0, 1 /* BTN_JUMP */, 0);
+  handleHost('p1', inpJump, () => {});
+  const inpRelease = encodeInputPacket(2, 0, 0, 0, 0, 0, 0);
+  handleHost('p1', inpRelease, () => {});
+  assert.equal(hostWorld.inButtons[1] & 1, 1, 'RB-118: BTN_JUMP tap must remain latched within same host tick');
+  // Next host tick clears latched button when release arrives
+  hostWorld.tick = 51;
+  const inpNext = encodeInputPacket(3, 0, 0, 0, 0, 0, 0);
+  handleHost('p1', inpNext, () => {});
+  assert.equal(hostWorld.inButtons[1] & 1, 0, 'RB-118: BTN_JUMP must clear on subsequent host tick');
+  hostNet.disconnectAll();
+
+  // RB-018: Map/round change mid-PKT_SNAPSHOT snaps local player immediately on that snapshot
+  const srvWorld = new WorldState();
+  srvWorld.mode = MODE_SFOTH;
+  srvWorld.pConnected[1] = 1;
+  srvWorld.pAlive[1] = 1;
+  srvWorld.pPosX[1] = 77;
+  srvWorld.pPosY[1] = 22;
+  srvWorld.pPosZ[1] = -33;
+  const cliWorld = new WorldState();
+  cliWorld.mode = MODE_DOOMSPIRE;
+  cliWorld.pConnected[1] = 1;
+  cliWorld.pAlive[1] = 1;
+  cliWorld.pPosX[1] = 0;
+  cliWorld.pPosY[1] = 5;
+  cliWorld.pPosZ[1] = 0;
+  const cliNet = new NetworkManager(cliWorld, {
+    onStatusChange: () => {},
+    onChat: () => {},
+    onRoundSync: (m) => { cliWorld.mode = m; },
+    onPeerCountChange: () => {},
+  });
+  (cliNet as unknown as { role: string; localSlot: number; clientWelcomed: boolean; localHasFirstSnap: boolean }).role = 'client';
+  (cliNet as unknown as { localSlot: number }).localSlot = 1;
+  (cliNet as unknown as { clientWelcomed: boolean }).clientWelcomed = true;
+  (cliNet as unknown as { localHasFirstSnap: boolean }).localHasFirstSnap = true;
+  const mapChangeSnap = encodeSnapshotPacket(srvWorld, 1);
+  (cliNet as unknown as { handleClientPacket: (u8: Uint8Array) => void }).handleClientPacket(mapChangeSnap);
+  assert.ok(Math.abs(cliWorld.pPosX[1] - 77) < 0.1, `RB-018: local X must snap to 77, got ${cliWorld.pPosX[1]}`);
+  assert.ok(Math.abs(cliWorld.pPosY[1] - 22) < 0.1, `RB-018: local Y must snap to 22, got ${cliWorld.pPosY[1]}`);
+  assert.ok(Math.abs(cliWorld.pPosZ[1] - -33) < 0.1, `RB-018: local Z must snap to -33, got ${cliWorld.pPosZ[1]}`);
+  cliNet.disconnectAll();
+
+  // RB-116 & RB-282: applyTagOpsPacket syncs physicsBackend and TAG_OP_ALPHA allows 0
+  const tagWorld = new WorldState();
+  const bIdx = tagWorld.addBrick(0, 5, 0, 2, 2, 2, 0, 0, 1);
+  tagWorld.setBrickTag(bIdx, 'sync_brick');
+  const pbCalls: string[] = [];
+  tagWorld.physicsBackend = {
+    isReady: () => true,
+    setBrickSolid: (idx: number, solid: boolean) => pbCalls.push(`solid:${idx}:${solid}`),
+    updateBrickTransform: (_w: WorldState, idx: number) => pbCalls.push(`transform:${idx}`),
+    updateBrickSize: (_w: WorldState, idx: number) => pbCalls.push(`size:${idx}`),
+    setBrickAnchored: (_w: WorldState, idx: number, anchored: boolean) => pbCalls.push(`anchored:${idx}:${anchored}`),
+  } as unknown as WorldState['physicsBackend'];
+
+  const tagChunks = encodeTagOpsPackets([
+    { op: TAG_OP_ALPHA, tag: 'sync_brick', a: 0, b: 0, c: 0 },
+    { op: TAG_OP_SOLID, tag: 'sync_brick', a: 0, b: 0, c: 0 },
+    { op: TAG_OP_MOVE, tag: 'sync_brick', a: 2, b: 0, c: 0 },
+    { op: TAG_OP_POS, tag: 'sync_brick', a: 10, b: 10, c: 10 },
+    { op: TAG_OP_SCALE, tag: 'sync_brick', a: 4, b: 4, c: 4 },
+    { op: TAG_OP_ANCHORED, tag: 'sync_brick', a: 0, b: 0, c: 0 },
+  ]);
+  for (const ch of tagChunks) {
+    applyTagOpsPacket(new DataView(ch.buffer, ch.byteOffset, ch.byteLength), ch, tagWorld);
+  }
+  assert.equal(tagWorld.bAlpha[bIdx], 0, 'RB-282: TAG_OP_ALPHA with 0 must replicate as exact 0');
+  assert.deepEqual(
+    pbCalls,
+    [`solid:${bIdx}:false`, `transform:${bIdx}`, `transform:${bIdx}`, `size:${bIdx}`, `anchored:${bIdx}:false`],
+    'RB-116: applyTagOpsPacket must sync physicsBackend for solid, move, pos, scale, and anchored'
+  );
+
+  // RB-283: WS backpressure skips incrementing inputSeq / recording predSeq
+  const origWS = (globalThis as { WebSocket?: unknown }).WebSocket;
+  (globalThis as { WebSocket?: unknown }).WebSocket = { OPEN: 1 };
+  const bpWorld = new WorldState();
+  bpWorld.inMoveX[1] = 1;
+  bpWorld.inMoveZ[1] = 0;
+  bpWorld.inButtons[1] = 0;
+  const bpSent: Uint8Array[] = [];
+  const bpWs = {
+    readyState: 1,
+    bufferedAmount: 8192, // > 4096 backpressure threshold
+    send(d: Uint8Array) { bpSent.push(new Uint8Array(d)); },
+  } as unknown as WebSocket;
+  const bpNet = new NetworkManager(bpWorld, {
+    onStatusChange: () => {},
+    onChat: () => {},
+    onRoundSync: () => {},
+    onPeerCountChange: () => {},
+  });
+  try {
+    bpNet.attachWebSocketRoom(bpWs, false, 1, 'Cli', bpWorld.getPlayerAvatar(0));
+    bpWorld.inMoveX[1] = 1;
+    bpWorld.inMoveZ[1] = 0;
+    bpWorld.inButtons[1] = 0;
+    (bpNet as unknown as { clientWelcomed: boolean; localHasFirstSnap: boolean }).clientWelcomed = true;
+    (bpNet as unknown as { localHasFirstSnap: boolean }).localHasFirstSnap = true;
+    bpSent.length = 0;
+    const seqBefore = (bpNet as unknown as { inputSeq: number }).inputSeq;
+    bpNet.tickNetwork(1000);
+    const seqAfter = (bpNet as unknown as { inputSeq: number }).inputSeq;
+    assert.equal(bpSent.filter((p) => p[0] === 1).length, 0, 'RB-283: non-critical PKT_INPUT must be skipped under WS backpressure');
+    assert.equal(seqAfter, seqBefore, 'RB-283: inputSeq must NOT increment when input is dropped by backpressure');
+  } finally {
+    bpNet.disconnectAll();
+    if (origWS === undefined) delete (globalThis as { WebSocket?: unknown }).WebSocket;
+    else (globalThis as { WebSocket?: unknown }).WebSocket = origWS;
+  }
+});
+
+test('Sub-block C RB-117: disconnectAll() mid-handshake aborts joinLanRoom without overwriting Offline / Solo status', async () => {
+  const world = new WorldState();
+  let lastStatus = '';
+  const net = new NetworkManager(world, {
+    onStatusChange: (s) => { lastStatus = s; },
+    onChat: () => {},
+    onRoundSync: () => {},
+    onPeerCountChange: () => {},
+  });
+  const origFetch = globalThis.fetch;
+  let fetchCount = 0;
+  try {
+    globalThis.fetch = (async () => {
+      fetchCount++;
+      // Disconnect mid-flight while awaiting the offer fetch
+      net.disconnectAll();
+      return new Response('dummy-offer', { status: 200 });
+    }) as typeof fetch;
+
+    await net.joinLanRoom('ABCD', 'Tester', 0, 'http://localhost:3001');
+    assert.equal(fetchCount, 1, 'RB-117: must not POST answer after disconnectAll()');
+    assert.equal(lastStatus, 'Offline / Solo', 'RB-117: must not overwrite Offline / Solo status after abort');
+  } finally {
+    globalThis.fetch = origFetch;
+    net.disconnectAll();
+  }
+});

@@ -319,6 +319,7 @@ export function openTradeCurrencyModal(
         const res = await platformApi.exchangeCurrency('tix_to_bux', u);
         succeeded = true;
         onToast(`Converted ${res.spentLabel} into ${res.gainedLabel}.`);
+        if (closed) return;
         onCompleted();
         if (!closed) render();
       } catch (err) {
@@ -413,6 +414,30 @@ export function hydrateSavedOutfitsAvatars(host: HTMLElement, outfits: readonly 
  * Private Messages / Inbox Page (#/messages).
  */
 const savedMessageDraft = { to: '', subject: '', body: '' };
+let savedMessageDraftUserId: string | null = null;
+
+export function clearSavedMessageDraft(): void {
+  savedMessageDraft.to = '';
+  savedMessageDraft.subject = '';
+  savedMessageDraft.body = '';
+  savedMessageDraftUserId = platformApi.currentUser?.id ?? null;
+}
+
+function syncDraftOwner(): void {
+  const uid = platformApi.currentUser?.id ?? null;
+  if (uid !== savedMessageDraftUserId) {
+    savedMessageDraft.to = '';
+    savedMessageDraft.subject = '';
+    savedMessageDraft.body = '';
+    savedMessageDraftUserId = uid;
+  }
+}
+
+if (typeof platformApi.subscribe === 'function') {
+  platformApi.subscribe(() => {
+    syncDraftOwner();
+  });
+}
 
 export async function renderMessagesView(
   container: HTMLElement,
@@ -420,6 +445,7 @@ export async function renderMessagesView(
   cb: PlatformViewCallbacks,
   isStale?: () => boolean
 ): Promise<void> {
+  syncDraftOwner();
   if (!platformApi.isOnline()) {
     container.innerHTML = `
       <div class="rbx-panel p-8 text-center space-y-3">
@@ -446,6 +472,7 @@ export async function renderMessagesView(
     return;
   }
 
+  syncDraftOwner();
   let activeTab: 'inbox' | 'sent' | 'compose' = initialComposeTo ? 'compose' : 'inbox';
   let composeTo = initialComposeTo || savedMessageDraft.to;
   let composeSubject = savedMessageDraft.subject;
@@ -453,6 +480,7 @@ export async function renderMessagesView(
   let innerSeq = 0;
   let cachedData: Awaited<ReturnType<typeof platformApi.fetchMessages>> | null = null;
   const syncComposeDraftFromDom = () => {
+    syncDraftOwner();
     const toEl = container.querySelector<HTMLInputElement>('#pm-to');
     const subjEl = container.querySelector<HTMLInputElement>('#pm-subj');
     const bodyEl = container.querySelector<HTMLTextAreaElement>('#pm-body');
@@ -623,22 +651,28 @@ export async function renderMessagesView(
       b.addEventListener('click', async () => {
         if (b.disabled) return;
         const msgId = b.dataset.delMsg!;
-        if (!(await rbConfirm('Delete Message', 'Permanently delete this private message?', 'Delete', true))) return;
-        const apiExt = platformApi as unknown as { deleteMessage?: (id: string) => Promise<void> };
-        if (typeof apiExt.deleteMessage !== 'function') {
-          cb.onToast('Deleting messages is not available on this server right now.');
-          return;
-        }
         b.disabled = true;
+        let succeeded = false;
         try {
+          if (!(await rbConfirm('Delete Message', 'Permanently delete this private message?', 'Delete', true))) return;
+          if (isStale?.() || mySeq !== innerSeq) return;
+          const apiExt = platformApi as unknown as { deleteMessage?: (id: string) => Promise<void> };
+          if (typeof apiExt.deleteMessage !== 'function') {
+            cb.onToast('Deleting messages is not available on this server right now.');
+            return;
+          }
           await apiExt.deleteMessage(msgId);
+          succeeded = true;
           if (isStale?.() || mySeq !== innerSeq) return;
           cb.onRefreshTopbar();
           cb.onToast('Message deleted.');
           void load();
         } catch (err) {
-          if (b.isConnected) b.disabled = false;
-          cb.onToast((err as Error).message || 'Failed to delete message.');
+          if (!isStale?.() && mySeq === innerSeq) {
+            cb.onToast((err as Error).message || 'Failed to delete message.');
+          }
+        } finally {
+          if (!succeeded && b.isConnected) b.disabled = false;
         }
       });
     });
@@ -669,6 +703,7 @@ export async function renderMessagesView(
     });
     container.querySelectorAll<HTMLButtonElement>('[data-reply-to]').forEach((b) => {
       b.addEventListener('click', () => {
+        syncDraftOwner();
         const nextTo = b.dataset.replyTo || '';
         if (savedMessageDraft.to && savedMessageDraft.to.toLowerCase() !== nextTo.toLowerCase()) {
           composeBody = '';
@@ -755,90 +790,127 @@ export async function renderLeaderboardsView(
   container: HTMLElement,
   cb: PlatformViewCallbacks,
   isStale?: () => boolean
-): Promise<void> {
-  const data = await platformApi.fetchLeaderboards();
-  if (isStale?.()) return;
+): Promise<(() => void) | void> {
+  let disposed = false;
+  let innerSeq = 0;
+  let cancelLb: (() => void) | null = null;
 
-  const lbSpecs = new Map<string, AvatarHydrationSpec>();
-  let lbSeq = 0;
-  const renderPlayerList = (
-    title: string,
-    unit: string,
-    rows: Array<{ username: string; value: number; label?: string; avatar: any; customTShirtPixels?: number[] | null }>
-  ) => `
-    <section class="rbx-panel overflow-hidden">
-      <div class="rbx-panel-header px-4 py-2 text-sm">${esc(title)}</div>
-      <div class="p-3 divide-y divide-[#e2e8f0] text-xs">
-        ${rows.length === 0
-          ? `<div class="py-5 text-center text-rb-text-3">No records yet. Play rounds to claim the #1 spot!</div>`
-          : rows.map((r, i) => {
-              const key = `lb-${lbSeq++}`;
-              const cached = thumbModCache?.getCachedAvatarPortrait(r.avatar, 'bust', r.customTShirtPixels) || null;
-              if (!cached) lbSpecs.set(key, { cfg: r.avatar, mode: 'bust', customPixels: r.customTShirtPixels });
-              return `
-              <div class="py-2 flex items-center justify-between gap-2">
-                <div class="flex items-center gap-2.5 min-w-0 cursor-pointer" role="button" tabindex="0" data-open-user="${esc(r.username)}">
-                  <span class="w-6 text-center font-mono font-bold tabular-nums ${i === 0 ? 'text-[#854d0e]' : i === 1 ? 'text-rb-text-3' : i === 2 ? 'text-rb-warning' : 'text-rb-text-3'}">#${i + 1}</span>
-                  <img ${cached ? '' : `data-avatar-key="${key}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-8 h-8 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0" />
-                  <span class="font-bold text-rb-blue hover:underline truncate">${esc(r.username)}</span>
-                </div>
-                <span class="font-mono font-bold text-[#16202c] shrink-0 tabular-nums">${esc(r.label || `${r.value} ${unit}`)}</span>
-              </div>
-            `;
-            }).join('')
-        }
-      </div>
-    </section>
-  `;
+  const load = async () => {
+    const mySeq = ++innerSeq;
+    let data: Awaited<ReturnType<typeof platformApi.fetchLeaderboards>>;
+    try {
+      data = await platformApi.fetchLeaderboards();
+    } catch (err) {
+      if (disposed || isStale?.() || mySeq !== innerSeq) return;
+      container.innerHTML = `
+        <div class="rbx-panel p-6 text-center space-y-3">
+          <div class="text-sm font-bold text-[#b91c1c]">Failed to load Leaderboards</div>
+          <p class="text-xs text-rb-text-3">${esc((err as Error)?.message || 'Unexpected error.')}</p>
+          <button id="lb-retry" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs">Retry</button>
+        </div>
+      `;
+      container.querySelector('#lb-retry')?.addEventListener('click', () => { void load(); });
+      return;
+    }
+    if (disposed || isStale?.() || mySeq !== innerSeq) return;
 
-  container.innerHTML = `
-    <div class="space-y-4">
-      <div class="rbx-panel p-4">
-        <h1 class="text-xl font-bold text-[#16202c]">Global Leaderboards</h1>
-        <p class="text-xs text-rb-text-3">Live rankings computed directly from real player matches and Place visits.</p>
-      </div>
-      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        ${renderPlayerList('Top Round Winners', 'Wins', data.topWins)}
-        ${renderPlayerList('Top Brickbattle KOs', 'KOs', data.topKos)}
-        ${renderPlayerList('Fastest Mega Fun Obby', '', data.topObby)}
-        <section class="rbx-panel overflow-hidden">
-          <div class="rbx-panel-header px-4 py-2 text-sm">Most Visited Places</div>
-          <div class="p-3 divide-y divide-[#e2e8f0] text-xs">
-            ${data.topPlaces.length === 0
-              ? `<div class="py-5 text-center text-rb-text-3">No Place visits recorded yet.</div>`
-              : data.topPlaces.map((p, i) => `
-                  <div class="py-2 flex items-center justify-between gap-2 cursor-pointer hover:bg-[#f8fafc] px-1 rounded" role="button" tabindex="0" data-open-place="${esc(p.id)}">
-                    <div class="flex items-center gap-2 min-w-0">
-                      <span class="w-6 text-center font-mono font-bold text-rb-text-3 tabular-nums">#${i + 1}</span>
-                      <div class="min-w-0">
-                        <div class="font-bold text-[#143d70] truncate">${esc(p.title)}</div>
-                        <div class="text-[11px] text-rb-text-3">by ${esc(p.creatorName)}</div>
-                      </div>
-                    </div>
-                    <span class="font-mono font-bold text-[#16202c] shrink-0 tabular-nums">${p.visits.toLocaleString()} visits</span>
+    if (cancelLb) {
+      cancelLb();
+      cancelLb = null;
+    }
+    const lbSpecs = new Map<string, AvatarHydrationSpec>();
+    let lbSeq = 0;
+    const renderPlayerList = (
+      title: string,
+      unit: string,
+      rows: Array<{ username: string; value: number; label?: string; avatar: any; customTShirtPixels?: number[] | null }>
+    ) => `
+      <section class="rbx-panel overflow-hidden">
+        <div class="rbx-panel-header px-4 py-2 text-sm">${esc(title)}</div>
+        <div class="p-3 divide-y divide-[#e2e8f0] text-xs">
+          ${rows.length === 0
+            ? `<div class="py-5 text-center text-rb-text-3">No records yet. Play rounds to claim the #1 spot!</div>`
+            : rows.map((r, i) => {
+                const key = `lb-${lbSeq++}`;
+                const cached = thumbModCache?.getCachedAvatarPortrait(r.avatar, 'bust', r.customTShirtPixels) || null;
+                if (!cached) lbSpecs.set(key, { cfg: r.avatar, mode: 'bust', customPixels: r.customTShirtPixels });
+                return `
+                <div class="py-2 flex items-center justify-between gap-2">
+                  <div class="flex items-center gap-2.5 min-w-0 cursor-pointer" role="button" tabindex="0" data-open-user="${esc(r.username)}">
+                    <span class="w-6 text-center font-mono font-bold tabular-nums ${i === 0 ? 'text-[#854d0e]' : i === 1 ? 'text-rb-text-3' : i === 2 ? 'text-rb-warning' : 'text-rb-text-3'}">#${i + 1}</span>
+                    <img ${cached ? '' : `data-avatar-key="${key}"`} src="${cached || AVATAR_PLACEHOLDER_SVG}" alt="" class="w-8 h-8 rounded-xs border border-[#aeb7c4] bg-[#9ec5eb] shrink-0" />
+                    <span class="font-bold text-rb-blue hover:underline truncate">${esc(r.username)}</span>
                   </div>
-                `).join('')
-            }
-          </div>
-        </section>
-      </div>
-    </div>
-  `;
+                  <span class="font-mono font-bold text-[#16202c] shrink-0 tabular-nums">${esc(r.label || `${r.value} ${unit}`)}</span>
+                </div>
+              `;
+              }).join('')
+          }
+        </div>
+      </section>
+    `;
 
-  container.querySelectorAll<HTMLElement>('[data-open-user]').forEach((el) => {
-    const open = () => cb.onOpenUser(el.dataset.openUser!);
-    el.addEventListener('click', open);
-    bindKeyActivate(el, open);
-  });
-  container.querySelectorAll<HTMLElement>('[data-open-place]').forEach((el) => {
-    const open = () => cb.onOpenPlace(el.dataset.openPlace!);
-    el.addEventListener('click', open);
-    bindKeyActivate(el, open);
-  });
-  if (lbSpecs.size > 0) {
-    void loadThumbnails().then((m) => {
-      if (isStale?.() || !container.isConnected) return;
-      m.hydrateAvatarImages(container, lbSpecs);
+    container.innerHTML = `
+      <div class="space-y-4">
+        <div class="rbx-panel p-4">
+          <h1 class="text-xl font-bold text-[#16202c]">Global Leaderboards</h1>
+          <p class="text-xs text-rb-text-3">Live rankings computed directly from real player matches and Place visits.</p>
+        </div>
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          ${renderPlayerList('Top Round Winners', 'Wins', data.topWins)}
+          ${renderPlayerList('Top Brickbattle KOs', 'KOs', data.topKos)}
+          ${renderPlayerList('Fastest Mega Fun Obby', '', data.topObby)}
+          <section class="rbx-panel overflow-hidden">
+            <div class="rbx-panel-header px-4 py-2 text-sm">Most Visited Places</div>
+            <div class="p-3 divide-y divide-[#e2e8f0] text-xs">
+              ${data.topPlaces.length === 0
+                ? `<div class="py-5 text-center text-rb-text-3">No Place visits recorded yet.</div>`
+                : data.topPlaces.map((p, i) => `
+                    <div class="py-2 flex items-center justify-between gap-2 cursor-pointer hover:bg-[#f8fafc] px-1 rounded" role="button" tabindex="0" data-open-place="${esc(p.id)}">
+                      <div class="flex items-center gap-2 min-w-0">
+                        <span class="w-6 text-center font-mono font-bold text-rb-text-3 tabular-nums">#${i + 1}</span>
+                        <div class="min-w-0">
+                          <div class="font-bold text-[#143d70] truncate">${esc(p.title)}</div>
+                          <div class="text-[11px] text-rb-text-3">by ${esc(p.creatorName)}</div>
+                        </div>
+                      </div>
+                      <span class="font-mono font-bold text-[#16202c] shrink-0 tabular-nums">${p.visits.toLocaleString()} visits</span>
+                    </div>
+                  `).join('')
+              }
+            </div>
+          </section>
+        </div>
+      </div>
+    `;
+
+    container.querySelectorAll<HTMLElement>('[data-open-user]').forEach((el) => {
+      const open = () => cb.onOpenUser(el.dataset.openUser!);
+      el.addEventListener('click', open);
+      bindKeyActivate(el, open);
     });
-  }
+    container.querySelectorAll<HTMLElement>('[data-open-place]').forEach((el) => {
+      const open = () => cb.onOpenPlace(el.dataset.openPlace!);
+      el.addEventListener('click', open);
+      bindKeyActivate(el, open);
+    });
+    if (lbSpecs.size > 0) {
+      void loadThumbnails().then((m) => {
+        if (disposed || isStale?.() || mySeq !== innerSeq || !container.isConnected) return;
+        const handle = m.hydrateAvatarImages(container, lbSpecs);
+        if (disposed || isStale?.() || mySeq !== innerSeq) {
+          handle();
+          return;
+        }
+        cancelLb = handle;
+      });
+    }
+  };
+
+  await load();
+  return () => {
+    disposed = true;
+    cancelLb?.();
+    cancelLb = null;
+  };
 }

@@ -973,3 +973,77 @@ test('Bloco 2 #18: stopAll() disconnects spatial nodes after the 15ms fade-out i
     fake.restore();
   }
 });
+
+test('Sub-block C RB-273: playMusicBuffer queues track while muted/locked and starts on unmute/unlock; stopMusic cancels pending', async () => {
+  const fake = installFakeAudio();
+  const eng = new SoundEngine();
+  try {
+    const ctx = eng.ensureContext()!;
+    fake.contexts[0].state = 'suspended';
+    const fakeBuf = ctx.createBuffer(2, 1024, 44100);
+
+    // 1. Before unlock (suspended context): playMusicBuffer queues without starting immediately
+    eng.playMusicBuffer(fakeBuf, 0.2);
+    assert.equal(
+      fake.contexts[0].nodes.filter((n) => n.kind === 'createBufferSource').length,
+      0,
+      'music source must not start while context is suspended'
+    );
+
+    // Unlock resumes context -> pending music starts automatically
+    eng.unlock();
+    await Promise.resolve();
+    assert.equal(
+      fake.contexts[0].nodes.filter((n) => n.kind === 'createBufferSource').length,
+      1,
+      'queued music must start automatically on unlock()'
+    );
+
+    // 2. While muted: playMusicBuffer queues track and starts on setMuted(false)
+    eng.stopMusic(0);
+    eng.setMuted(true);
+    const fakeBuf2 = ctx.createBuffer(2, 1024, 44100);
+    eng.playMusicBuffer(fakeBuf2, 0.1);
+    assert.equal(
+      fake.contexts[0].nodes.filter((n) => n.kind === 'createBufferSource').length,
+      1,
+      'music source must not start while muted'
+    );
+    eng.setMuted(false);
+    assert.equal(
+      fake.contexts[0].nodes.filter((n) => n.kind === 'createBufferSource').length,
+      2,
+      'queued music must start automatically on setMuted(false)'
+    );
+
+    // 3. stopMusic() while muted cancels any pending track so unmute does not start it
+    eng.stopMusic(0);
+    eng.setMuted(true);
+    eng.playMusicBuffer(fakeBuf2, 0.1);
+    eng.stopMusic(0);
+    eng.setMuted(false);
+    assert.equal(
+      fake.contexts[0].nodes.filter((n) => n.kind === 'createBufferSource').length,
+      2,
+      'stopMusic() while muted must clear pending music'
+    );
+  } finally {
+    eng.dispose();
+    fake.restore();
+  }
+});
+
+test('Sub-block C RB-274: sanitizeCustomSfxList rejects inverted or zero-length midiTrimStart >= midiTrimEnd', () => {
+  const out = sanitizeCustomSfxList([
+    { id: 'inv', name: 'Inverted', kind: 'midi', midiTrimStart: 12, midiTrimEnd: 4 },
+    { id: 'eq', name: 'ZeroLen', kind: 'midi', midiTrimStart: 5, midiTrimEnd: 5 },
+    { id: 'ok', name: 'Valid', kind: 'midi', midiTrimStart: 1.5, midiTrimEnd: 8.25 },
+  ]);
+  assert.equal(out.length, 3);
+  assert.equal(out[0].midiTrimStart, undefined, 'inverted trimStart must be cleared');
+  assert.equal(out[0].midiTrimEnd, undefined, 'inverted trimEnd must be cleared');
+  assert.equal(out[1].midiTrimStart, undefined, 'equal trimStart must be cleared');
+  assert.equal(out[1].midiTrimEnd, undefined, 'equal trimEnd must be cleared');
+  assert.equal(out[2].midiTrimStart, 1.5);
+  assert.equal(out[2].midiTrimEnd, 8.25);
+});

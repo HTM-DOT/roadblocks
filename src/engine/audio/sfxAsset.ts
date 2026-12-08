@@ -65,6 +65,10 @@ export function sanitizeCustomSfxList(raw: unknown): CustomSfxAsset[] {
     if (typeof v.midiTrimEnd === 'number' && Number.isFinite(v.midiTrimEnd)) {
       a.midiTrimEnd = num(v.midiTrimEnd, 0, 600, 0);
     }
+    if (a.midiTrimStart !== undefined && a.midiTrimEnd !== undefined && a.midiTrimStart >= a.midiTrimEnd) {
+      delete a.midiTrimStart;
+      delete a.midiTrimEnd;
+    }
     if (Array.isArray(v.midiMutedTracks)) {
       a.midiMutedTracks = v.midiMutedTracks
         .filter((t): t is number => typeof t === 'number' && Number.isInteger(t) && t >= 0 && t < 64)

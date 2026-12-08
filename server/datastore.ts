@@ -18,6 +18,7 @@ import type {
 const PLAYER_MAX_KEYS = 64;
 const PLAYER_MAX_BYTES = 16 * 1024;
 const BOARDS_MAX_PER_PLACE = 8;
+const LEADERBOARD_USERNAME_MAX_LEN = 32;
 const GLOBAL_MAX_KEYS = 128;
 const GLOBAL_MAX_BYTES = 16 * 1024;
 const TAG_MAX_KEYS = 512;
@@ -44,6 +45,12 @@ export function sanitizeDataStoreValue(val: unknown): DataStorePrimitive | null 
   if (typeof val === 'number') return Number.isFinite(val) ? val : null;
   if (typeof val === 'boolean') return val;
   return null;
+}
+
+function sanitizeLeaderboardUsername(raw: unknown): string {
+  if (typeof raw !== 'string') return 'Player';
+  const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, '').trim().slice(0, LEADERBOARD_USERNAME_MAX_LEN);
+  return cleaned || 'Player';
 }
 
 // Shared with the in-session player cache so live writes obey the same caps as persisted saves.
@@ -90,13 +97,69 @@ function sanitizeEnvState(e: PersistedEnvState | undefined): PersistedEnvState {
   return out;
 }
 
+function sanitizeVec3(v: unknown): [number, number, number] | null {
+  if (!Array.isArray(v) || v.length !== 3) return null;
+  const [x, y, z] = v;
+  if (typeof x !== 'number' || typeof y !== 'number' || typeof z !== 'number') return null;
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
+  return [x, y, z];
+}
+
+function sanitizeTagEntry(raw: unknown): PersistedTagEntry | null {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const src = raw as Record<string, unknown>;
+  const out: PersistedTagEntry = {};
+  let hasField = false;
+
+  const copyFinite = (k: 'active' | 'alpha' | 'solid' | 'anchored' | 'kill' | 'mat' | 'rot'): void => {
+    if (Object.prototype.hasOwnProperty.call(src, k)) {
+      const v = src[k];
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        out[k] = v;
+        hasField = true;
+      }
+    }
+  };
+  const copyVec3 = (k: 'color' | 'pos' | 'moveOffset' | 'scale'): void => {
+    if (Object.prototype.hasOwnProperty.call(src, k)) {
+      const vec = sanitizeVec3(src[k]);
+      if (vec) {
+        out[k] = vec;
+        hasField = true;
+      }
+    }
+  };
+
+  copyFinite('active');
+  copyVec3('color');
+  copyFinite('alpha');
+  copyFinite('solid');
+  copyVec3('pos');
+  copyVec3('moveOffset');
+  copyFinite('anchored');
+  copyFinite('kill');
+  copyFinite('mat');
+  copyVec3('scale');
+  copyFinite('rot');
+  if (Object.prototype.hasOwnProperty.call(src, 'prompt') && typeof src.prompt === 'string') {
+    out.prompt = src.prompt.slice(0, 256);
+    hasField = true;
+  }
+
+  return hasField ? out : null;
+}
+
 function sanitizeWorldDelta(delta: WorldStateDelta) {
-  const tagEntries = Object.entries(delta.tagState ?? {}).filter(
-    ([, v]) => v !== null && typeof v === 'object' && !Array.isArray(v)
-  );
+  const tagEntries: Array<[string, PersistedTagEntry]> = [];
+  for (const [k, v] of Object.entries(delta.tagState ?? {})) {
+    const cleanKey = sanitizeDataStoreKey(k);
+    if (!cleanKey) continue;
+    const cleanEntry = sanitizeTagEntry(v);
+    if (cleanEntry) tagEntries.push([cleanKey, cleanEntry]);
+  }
   return {
     globalVars: fitRecord(primitiveEntries(delta.globalVars), GLOBAL_MAX_KEYS, GLOBAL_MAX_BYTES),
-    tagState: fitRecord(tagEntries, TAG_MAX_KEYS, TAG_MAX_BYTES) as Record<string, PersistedTagEntry>,
+    tagState: fitRecord(tagEntries, TAG_MAX_KEYS, TAG_MAX_BYTES),
     envState: sanitizeEnvState(delta.envState),
   };
 }
@@ -201,7 +264,9 @@ export class InMemoryDataStore implements DataStoreBackend {
   }
 
   private ranked(placeId: string, boardKey: string): Array<[string, BoardEntry]> {
-    const board = this.boards.get(placeId)?.get(boardKey);
+    const cleanBoard = sanitizeDataStoreKey(boardKey);
+    if (!cleanBoard) return [];
+    const board = this.boards.get(placeId)?.get(cleanBoard);
     if (!board) return [];
     return [...board.entries()].sort((a, b) => b[1].score - a[1].score || a[1].seq - b[1].seq);
   }
@@ -218,6 +283,7 @@ export class InMemoryDataStore implements DataStoreBackend {
   public async setLeaderboardScore(placeId: string, boardKey: string, userId: string, username: string, score: number): Promise<void> {
     const cleanBoard = sanitizeDataStoreKey(boardKey);
     if (!cleanBoard || !Number.isFinite(score)) return;
+    const cleanUsername = sanitizeLeaderboardUsername(username);
     let places = this.boards.get(placeId);
     if (!places) {
       places = new Map();
@@ -229,7 +295,7 @@ export class InMemoryDataStore implements DataStoreBackend {
       board = new Map();
       places.set(cleanBoard, board);
     }
-    board.set(userId, { username, score, seq: ++this.seq });
+    board.set(userId, { username: cleanUsername, score, seq: ++this.seq });
     this.scheduleSave();
   }
 
@@ -248,7 +314,7 @@ export class InMemoryDataStore implements DataStoreBackend {
     return structuredClone(this.world(placeId));
   }
 
-  public async mergeWorldDelta(placeId: string, delta: WorldStateDelta): Promise<{ applied: boolean; currentVersion: number }> {
+  public async mergeWorldDelta(placeId: string, delta: WorldStateDelta): Promise<{ applied: boolean; currentVersion: number; quotaExceeded?: boolean }> {
     const w = this.world(placeId);
     if (delta.version !== w.version) return { applied: false, currentVersion: w.version };
     const d = sanitizeWorldDelta(delta);
@@ -300,8 +366,10 @@ export class InMemoryDataStore implements DataStoreBackend {
   }
 
   public async clearLeaderboard(placeId: string, boardKey: string): Promise<void> {
+    const cleanBoard = sanitizeDataStoreKey(boardKey);
+    if (!cleanBoard) return;
     const places = this.boards.get(placeId);
-    if (!places || !places.delete(boardKey)) return;
+    if (!places || !places.delete(cleanBoard)) return;
     if (places.size === 0) this.boards.delete(placeId);
     this.scheduleSave();
   }
@@ -392,7 +460,7 @@ export class PostgresDataStore implements DataStoreBackend {
     `);
     await this.pool.query(`
       CREATE INDEX IF NOT EXISTS roadblocks_place_leaderboard_rank_idx
-        ON roadblocks_place_leaderboard (place_id, board_key, score DESC, updated_at ASC);
+        ON roadblocks_place_leaderboard (place_id, board_key, score DESC, updated_at ASC, user_id ASC);
     `);
     await this.pool.query(`
       CREATE TABLE IF NOT EXISTS roadblocks_world_state (
@@ -429,6 +497,7 @@ export class PostgresDataStore implements DataStoreBackend {
   public async setLeaderboardScore(placeId: string, boardKey: string, userId: string, username: string, score: number): Promise<void> {
     const cleanBoard = sanitizeDataStoreKey(boardKey);
     if (!cleanBoard || !Number.isFinite(score)) return;
+    const cleanUsername = sanitizeLeaderboardUsername(username);
     await this.ensureTables();
     const boards = await this.pool.query(
       `SELECT DISTINCT board_key FROM roadblocks_place_leaderboard WHERE place_id = $1`,
@@ -441,17 +510,19 @@ export class PostgresDataStore implements DataStoreBackend {
        VALUES ($1, $2, $3, $4, $5, NOW())
        ON CONFLICT (place_id, board_key, user_id)
        DO UPDATE SET username = EXCLUDED.username, score = EXCLUDED.score, updated_at = NOW()`,
-      [placeId, cleanBoard, userId, username, score]
+      [placeId, cleanBoard, userId, cleanUsername, score]
     );
   }
 
   public async getLeaderboardTop(placeId: string, boardKey: string, limit = 10): Promise<LeaderboardEntry[]> {
+    const cleanBoard = sanitizeDataStoreKey(boardKey);
+    if (!cleanBoard) return [];
     await this.ensureTables();
     const res = await this.pool.query(
       `SELECT user_id, username, score FROM roadblocks_place_leaderboard
        WHERE place_id = $1 AND board_key = $2
-       ORDER BY score DESC, updated_at ASC LIMIT $3`,
-      [placeId, boardKey, clampLimit(limit)]
+       ORDER BY score DESC, updated_at ASC, user_id ASC LIMIT $3`,
+      [placeId, cleanBoard, clampLimit(limit)]
     );
     return res.rows.map((r, i) => ({
       userId: String(r.user_id),
@@ -462,16 +533,22 @@ export class PostgresDataStore implements DataStoreBackend {
   }
 
   public async getLeaderboardRank(placeId: string, boardKey: string, userId: string): Promise<number> {
+    const cleanBoard = sanitizeDataStoreKey(boardKey);
+    if (!cleanBoard) return 0;
     await this.ensureTables();
     const res = await this.pool.query(
       `SELECT (
          SELECT COUNT(*) FROM roadblocks_place_leaderboard o
          WHERE o.place_id = me.place_id AND o.board_key = me.board_key
-           AND (o.score > me.score OR (o.score = me.score AND o.updated_at < me.updated_at))
+           AND (
+             o.score > me.score
+             OR (o.score = me.score AND o.updated_at < me.updated_at)
+             OR (o.score = me.score AND o.updated_at = me.updated_at AND o.user_id < me.user_id)
+           )
        ) + 1 AS rank
        FROM roadblocks_place_leaderboard me
        WHERE me.place_id = $1 AND me.board_key = $2 AND me.user_id = $3`,
-      [placeId, boardKey, userId]
+      [placeId, cleanBoard, userId]
     );
     return res.rows[0] ? Number(res.rows[0].rank) : 0;
   }
@@ -492,14 +569,13 @@ export class PostgresDataStore implements DataStoreBackend {
     };
   }
 
-  public async mergeWorldDelta(placeId: string, delta: WorldStateDelta): Promise<{ applied: boolean; currentVersion: number }> {
+  public async mergeWorldDelta(placeId: string, delta: WorldStateDelta): Promise<{ applied: boolean; currentVersion: number; quotaExceeded?: boolean }> {
     await this.ensureTables();
     await this.pool.query(
       `INSERT INTO roadblocks_world_state (place_id) VALUES ($1) ON CONFLICT (place_id) DO NOTHING`,
       [placeId]
     );
     const d = sanitizeWorldDelta(delta);
-    // The cap guard makes PG reject an over-cap merge whole (in-memory trims overflow keys instead).
     const res = Number.isInteger(delta.version)
       ? await this.pool.query(
           `UPDATE roadblocks_world_state
@@ -517,8 +593,51 @@ export class PostgresDataStore implements DataStoreBackend {
         )
       : { rows: [] as Array<Record<string, unknown>> };
     if (res.rows[0]) return { applied: true, currentVersion: Number(res.rows[0].version) };
-    const cur = await this.pool.query(`SELECT version FROM roadblocks_world_state WHERE place_id = $1`, [placeId]);
-    return { applied: false, currentVersion: Number(cur.rows[0]?.version ?? 1) };
+
+    const cur = await this.pool.query(
+      `SELECT version, global_vars, tag_state FROM roadblocks_world_state WHERE place_id = $1`,
+      [placeId]
+    );
+    const curRow = cur.rows[0];
+    const currentVersion = Number(curRow?.version ?? 1);
+    if (!Number.isInteger(delta.version) || currentVersion !== delta.version) {
+      return { applied: false, currentVersion };
+    }
+
+    // Version matched, so the fast-path UPDATE hit a key/byte cap. Trim overflow keys just like
+    // InMemoryDataStore when current row state is available; otherwise surface quotaExceeded explicitly.
+    if (curRow && curRow.global_vars !== undefined && curRow.tag_state !== undefined) {
+      const mergedGlobal = fitRecord(
+        Object.entries({ ...(curRow.global_vars as Record<string, DataStorePrimitive>), ...d.globalVars }),
+        GLOBAL_MAX_KEYS,
+        GLOBAL_MAX_BYTES
+      );
+      const mergedTag = fitRecord(
+        Object.entries({ ...(curRow.tag_state as Record<string, PersistedTagEntry>), ...d.tagState }),
+        TAG_MAX_KEYS,
+        TAG_MAX_BYTES
+      );
+      const trimmedRes = await this.pool.query(
+        `UPDATE roadblocks_world_state
+         SET global_vars = $2::jsonb,
+             tag_state = $3::jsonb,
+             env_state = env_state || $4::jsonb,
+             updated_at = NOW()
+         WHERE place_id = $1 AND version = $5
+         RETURNING version`,
+        [placeId, JSON.stringify(mergedGlobal), JSON.stringify(mergedTag), JSON.stringify(d.envState), delta.version]
+      );
+      if (trimmedRes.rows[0]) {
+        return { applied: true, currentVersion: Number(trimmedRes.rows[0].version) };
+      }
+      const after = await this.pool.query(`SELECT version FROM roadblocks_world_state WHERE place_id = $1`, [placeId]);
+      const latestVersion = Number(after.rows[0]?.version ?? currentVersion);
+      if (latestVersion !== delta.version) {
+        return { applied: false, currentVersion: latestVersion };
+      }
+    }
+
+    return { applied: false, currentVersion, quotaExceeded: true };
   }
 
   public async resetWorldState(placeId: string): Promise<number> {
@@ -561,10 +680,12 @@ export class PostgresDataStore implements DataStoreBackend {
   }
 
   public async clearLeaderboard(placeId: string, boardKey: string): Promise<void> {
+    const cleanBoard = sanitizeDataStoreKey(boardKey);
+    if (!cleanBoard) return;
     await this.ensureTables();
     await this.pool.query(
       `DELETE FROM roadblocks_place_leaderboard WHERE place_id = $1 AND board_key = $2`,
-      [placeId, boardKey]
+      [placeId, cleanBoard]
     );
   }
 

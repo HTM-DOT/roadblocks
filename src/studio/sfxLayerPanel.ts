@@ -96,6 +96,7 @@ export function renderLayerPanel(
       ])}</div>`;
   } else {
     const env = Array.isArray(layer.env) ? null : layer.env;
+    const drawMode = env === null;
     kindHtml = `<div class="${GRID}">
       <label class="space-y-0.5 block"><div class="font-bold text-rb-sm">Filter</div>
         <select data-lp-filter class="w-full bg-white border border-[#aeb7c4] rounded px-1.5 py-0.5 text-[11px] font-bold">
@@ -112,6 +113,14 @@ export function renderLayerPanel(
           : []),
         { label: 'Q', min: 0.1, max: 30, step: 0.1, get: () => layer.q, set: (v) => { layer.q = v; }, fmt: (v) => v.toFixed(1) },
       ])}</div>
+      <div class="flex items-center gap-2 pt-1">
+        <span class="font-bold text-rb-sm">Envelope</span>
+        <div class="inline-flex rounded border border-[#aeb7c4] overflow-hidden">
+          <button data-lp-env="adsr" type="button" class="px-2 py-0.5 font-bold text-rb-sm ${drawMode ? 'bg-white text-[#243040]' : 'bg-rb-blue text-white'}">ADSR</button>
+          <button data-lp-env="draw" type="button" class="px-2 py-0.5 font-bold text-rb-sm border-l border-[#aeb7c4] ${drawMode ? 'bg-rb-blue text-white' : 'bg-white text-[#243040]'}">Draw</button>
+        </div>
+        ${drawMode ? '<span class="text-rb-sm text-rb-text-3">Draw it on the Volume Envelope canvas below.</span>' : ''}
+      </div>
       ${env ? `<div class="${GRID}">${add(adsrCtls(env))}</div>` : ''}`;
   }
 
@@ -204,10 +213,10 @@ export function renderLayerPanel(
     if (moveLayer(patch, i, d as -1 | 1)) { if (state.selected === i) state.selected = i + d; else if (state.selected === i + d) state.selected = i; structure(); }
   }));
   host.querySelectorAll<HTMLButtonElement>('[data-lp-env]').forEach((b) => b.addEventListener('click', () => {
-    if (layer.kind !== 'tone') return;
+    if (layer.kind !== 'tone' && layer.kind !== 'noise') return;
     const wantDraw = b.dataset.lpEnv === 'draw';
     if (wantDraw === Array.isArray(layer.env)) return;
-    layer.env = wantDraw ? adsrToCurve(layer.env as Adsr, patch.duration) : { ...((layerTemplate('tone') as { env: Adsr }).env) };
+    layer.env = wantDraw ? adsrToCurve(layer.env as Adsr, patch.duration) : { ...((layerTemplate(layer.kind) as { env: Adsr }).env) };
     structure();
   }));
   host.querySelector<HTMLSelectElement>('[data-lp-material]')?.addEventListener('change', (e) => {

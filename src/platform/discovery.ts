@@ -88,6 +88,7 @@ export class ServerDiscovery {
   private lanServers = new Map<string, DiscoveredServer>();
   private lanUrl = '';
   private lanConnected = false;
+  private lanConnectGen = 0;
   private sse: EventSource | null = null;
   private sweepTimer = 0;
   private lanPollTimer = 0;
@@ -151,6 +152,7 @@ export class ServerDiscovery {
 
   public async connectLanDirectory(rawUrl: string): Promise<boolean> {
     const clean = rawUrl.trim().replace(/\/$/, '').replace(/^ws(s?):\/\//i, 'http$1://');
+    const gen = ++this.lanConnectGen;
     this.lanUrl = clean;
     this.closeLanConnection();
     if (!clean) {
@@ -158,23 +160,26 @@ export class ServerDiscovery {
       return false;
     }
 
+    const ctrl = new AbortController();
+    const t = window.setTimeout(() => ctrl.abort(), 1600);
     try {
-      const ctrl = new AbortController();
-      const t = window.setTimeout(() => ctrl.abort(), 1600);
       const res = await fetch(`${clean}/servers`, { signal: ctrl.signal });
-      window.clearTimeout(t);
       if (!res.ok) throw new Error('LAN health failed');
       const data = (await res.json()) as { servers?: Array<Omit<DiscoveredServer, 'transport' | 'pingMs' | 'lastSeenMs'>> };
+      if (gen !== this.lanConnectGen || this.lanUrl !== clean) return false;
       this.lanConnected = true;
       this.applyLanList(data.servers || []);
       this.openLanSse();
       this.emit();
       return true;
     } catch {
+      if (gen !== this.lanConnectGen || this.lanUrl !== clean) return false;
       this.lanConnected = false;
       this.lanServers.clear();
       this.emit();
       return false;
+    } finally {
+      window.clearTimeout(t);
     }
   }
 
@@ -349,10 +354,15 @@ export class ServerDiscovery {
 
   public updateHostedServer(patch: Partial<Omit<DiscoveredServer, 'transport' | 'pingMs' | 'lastSeenMs'>>): void {
     if (!this.hostedServer) return;
+    const wasPrivate = Boolean(this.hostedServer.isPrivate);
     this.hostedServer = { ...this.hostedServer, ...patch };
-    if (this.bc && !this.hostedServer.isPrivate) {
+    if (this.bc) {
       try {
-        this.bc.postMessage({ kind: 'BEACON', server: this.hostedServer, tabId: this.tabId } satisfies DirectoryBeacon);
+        if (!this.hostedServer.isPrivate) {
+          this.bc.postMessage({ kind: 'BEACON', server: this.hostedServer, tabId: this.tabId } satisfies DirectoryBeacon);
+        } else if (!wasPrivate) {
+          this.bc.postMessage({ kind: 'CLOSED', serverId: this.hostedServer.serverId, tabId: this.tabId } satisfies DirectoryBeacon);
+        }
       } catch { /* ignore */ }
     }
     this.postLanRegister(this.hostedServer);
@@ -376,7 +386,7 @@ export class ServerDiscovery {
           this.bc.postMessage({ kind: 'CLOSED', serverId: sid, tabId: this.tabId } satisfies DirectoryBeacon);
         } catch { /* ignore */ }
       }
-      if (targetUrl) {
+      if (targetUrl && (this.lanConnected || tok || pendingReg)) {
         const sendUnregister = (resolvedTok: string | null) => {
           const headers: Record<string, string> = { 'Content-Type': 'application/json' };
           if (resolvedTok) headers['X-Host-Token'] = resolvedTok;
@@ -404,14 +414,18 @@ export class ServerDiscovery {
       if (s.roomCode === clean) return s;
     }
     if (!this.lanUrl) return null;
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), this.lanPollTimeoutMs);
     try {
-      const res = await fetch(`${this.lanUrl}/servers/code/${encodeURIComponent(clean)}`);
+      const res = await fetch(`${this.lanUrl}/servers/code/${encodeURIComponent(clean)}`, { signal: ctrl.signal });
       if (!res.ok) return null;
       const data = (await res.json()) as { server?: Omit<DiscoveredServer, 'transport' | 'pingMs' | 'lastSeenMs'> };
       if (!data.server) return null;
       return { ...data.server, players: normalizeServerPlayers(data.server.players), transport: 'lan', pingMs: 8, lastSeenMs: Date.now() };
     } catch {
       return null;
+    } finally {
+      window.clearTimeout(timer);
     }
   }
 

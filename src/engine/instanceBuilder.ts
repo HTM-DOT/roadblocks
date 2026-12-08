@@ -235,7 +235,7 @@ function safeBulkCopy(
   }
   const dstOff = dstCount * INSTANCE_FLOATS;
   const copyFloats = avail * INSTANCE_FLOATS;
-  dst.set(src.subarray(0, copyFloats), dstOff);
+  for (let i = 0; i < copyFloats; i++) dst[dstOff + i] = src[i];
   return maxInst;
 }
 
@@ -835,7 +835,8 @@ export class RenderBatches {
     sx: number, sy: number, sz: number,
     r: number, g: number, b: number, a: number,
     mat: number,
-    maxCap = this.maxSphereInst
+    maxCap = this.maxSphereInst,
+    rotY = 0
   ): void {
     let buf: Float32Array;
     let idx: number;
@@ -847,7 +848,7 @@ export class RenderBatches {
       buf = this.spheres; idx = this.sphereCount++;
     }
     const o = idx * INSTANCE_FLOATS;
-    mat4FromPosEulerScale(buf, o, px, py, pz, 0, 0, 0, sx, sy, sz);
+    writeRotYMat4(buf, o, px, py, pz, rotY & 3, sx, sy, sz);
     buf[o + 16] = r;
     buf[o + 17] = g;
     buf[o + 18] = b;
@@ -1027,9 +1028,9 @@ export class RenderBatches {
     // Column 1 of mat4FromPosEulerScale(rx=a, ry=yaw, rz=r): the limb's local +Y in world space
     const yx = -cy * sr + sn * sa * cr, yy = ca * cr, yz = sn * sr + cy * sa * cr;
     this.limbYx = yx; this.limbYy = yy; this.limbYz = yz;
-    this.limbCx = px + (lx * cy - half * yx) * sxz;
+    this.limbCx = px + lx * cy * sxz - half * yx * sy;
     this.limbCy = py + (pivotY - half * yy) * sy;
-    this.limbCz = pz + (-lx * sn - half * yz) * sxz;
+    this.limbCz = pz - lx * sn * sxz - half * yz * sy;
     this.pushBrick(
       true, this.limbCx, this.limbCy, this.limbCz, a, yaw, r, 0.98 * sxz, len * sy, 0.98 * sxz,
       c[0] + (1 - c[0]) * fl, c[1] + (1 - c[1]) * fl, c[2] + (1 - c[2]) * fl, 1.0, MAT_SMOOTH
@@ -1071,18 +1072,23 @@ export class RenderBatches {
     const n = list.length < MAX_ACCESSORY_BRICKS ? list.length : MAX_ACCESSORY_BRICKS;
     if (n === 0) return;
     let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+    let activeCount = 0;
     for (let k = 0; k < n; k++) {
       const b = list[k];
+      if (!world.bActive[b]) continue;
+      activeCount++;
       const x = world.bPosX[b], y = world.bPosY[b], z = world.bPosZ[b];
       const hx = world.bHalfX[b], hy = world.bHalfY[b], hz = world.bHalfZ[b];
       if (x - hx < minX) minX = x - hx; if (x + hx > maxX) maxX = x + hx;
       if (y - hy < minY) minY = y - hy; if (y + hy > maxY) maxY = y + hy;
       if (z - hz < minZ) minZ = z - hz; if (z + hz > maxZ) maxZ = z + hz;
     }
+    if (activeCount === 0) return;
     const ax = (minX + maxX) * 0.5, ay = (minY + maxY) * 0.5, az = (minZ + maxZ) * 0.5;
     const qx = this.fqx, qy = this.fqy, qz = this.fqz, qw = this.fqw;
     for (let k = 0; k < n; k++) {
       const b = list[k];
+      if (!world.bActive[b]) continue;
       // Local offset in the part frame (+x right, +y up, +z forward), scaled with the body
       const lx = (world.bPosX[b] - ax + acc.x) * sxz, ly = (world.bPosY[b] - ay + acc.y) * sy, lz = (world.bPosZ[b] - az + acc.z) * sxz;
       // v' = v + 2w(q×v) + 2q×(q×v)
@@ -1090,12 +1096,13 @@ export class RenderBatches {
       const wx = ox + lx + qw * tx + (qy * tz - qz * ty);
       const wy = oy + ly + qw * ty + (qz * tx - qx * tz);
       const wz = oz + lz + qw * tz + (qx * ty - qy * tx);
-      // Brick orientation: its quaternion, else its 90° Y steps
+      // Brick orientation: non-identity quaternion, else its 90° Y steps
       const bo = b * 4;
       let bx = world.bQuat[bo], by = world.bQuat[bo + 1], bz = world.bQuat[bo + 2], bw = world.bQuat[bo + 3];
-      if (bx === 0 && by === 0 && bz === 0 && bw === 0) {
+      const hasQuat = Math.abs(bx) > 1e-4 || Math.abs(by) > 1e-4 || Math.abs(bz) > 1e-4;
+      if (!hasQuat) {
         const h = (world.bRotY[b] & 3) * (Math.PI / 4);
-        by = Math.sin(h); bw = Math.cos(h);
+        bx = 0; by = Math.sin(h); bz = 0; bw = Math.cos(h);
       }
       // frame · brick
       const rx = qw * bx + qx * bw + qy * bz - qz * by;
@@ -1136,7 +1143,7 @@ export class RenderBatches {
   private tseg(kind: number, x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, dia: number, c: RGB, mat = MAT_SMOOTH): void {
     const dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
     const L = Math.hypot(dx, dy, dz) || 1;
-    this.tp(kind, (x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5, dia, L, dia, c, mat, Math.atan2(dz, dy), Math.asin(-dx / L));
+    this.tp(kind, (x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5, dia, L, dia, c, mat, Math.atan2(dz, dy), Math.asin(clamp(-dx / L, -1, 1)));
   }
 
   /** Linked Sword: steel blade with a darker fuller and bright edge, gunmetal crossguard with gold caps and a ruby, leather grip. */
@@ -1291,7 +1298,7 @@ export class RenderBatches {
   private hatSeg(k: number, x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, dia: number, c: RGB, mat = MAT_SMOOTH, depth = dia): void {
     const dx = x1 - x0, dy = y1 - y0, dz = z1 - z0;
     const L = Math.hypot(dx, dy, dz) || 1;
-    this.hatQ(k, (x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5, dia, L, depth, c, mat, Math.atan2(dz, dy), Math.asin(-dx / L));
+    this.hatQ(k, (x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5, dia, L, depth, c, mat, Math.atan2(dz, dy), Math.asin(clamp(-dx / L, -1, 1)));
   }
 
   private hatStar(lx: number, ly: number, lz: number, size: number): void {
@@ -1789,7 +1796,7 @@ export class RenderBatches {
         const a = simTime * 2.2 + i * Math.PI;
         const ox = Math.cos(a) * 0.69, oz = Math.sin(a) * 0.69;
         this.hatQ(E, ox, hy, oz, 0.18, 0.18, 0.18, C_STEEL);
-        this.hatQ(E, ox, hy, oz, 0.11, 0.11, 0.20, C_PLASMA_CYAN, MAT_NEON, 0, 0, a);
+        this.hatQ(E, ox, hy, oz, 0.11, 0.11, 0.20, C_PLASMA_CYAN, MAT_NEON, 0, 0, -a);
       }
     } else if (hatId === 23) {
       // Paladin Plume Helm: polished steel greathelm (y >= -0.58), deeply anchored T-visor (zero lateral air gap & zero z-fighting),
@@ -1977,7 +1984,8 @@ export class RenderBatches {
     srcRes: number,
     px: number, torsoY: number, pz: number,
     yaw: number, cy: number, siny: number,
-    sxz: number, sy: number
+    sxz: number, sy: number,
+    qx = 0, qy = 0, qz = 0, qw = 1, useQuat = false
   ): void {
     // LOD: far 32×32 shirts sample every other cell (same instance cost as 16×16)
     let step = 1;
@@ -1999,7 +2007,8 @@ export class RenderBatches {
 
     for (let row = 0; row < res; row++) {
       let col = 0;
-      const ly = torsoY + ((half - 0.5 - row) * cellH) * sy;
+      const localY = ((half - 0.5 - row) * cellH) * sy;
+      const ly = torsoY + localY;
       while (col < res) {
         const val = pixels[baseOff + row * rowStride + col * step];
         if (val === 0) { col++; continue; }
@@ -2009,14 +2018,31 @@ export class RenderBatches {
         const centerCol = (col + runEnd) * 0.5 - half;
         const lx = centerCol * cellW;
         const rgb = getBrickRGB(val - 1);
-        this.pushBrick(
-          true,
-          px + (lx * cy + fzSin) * sxz, ly, pz + (-lx * siny + fzCos) * sxz,
-          0, yaw, 0,
-          (runLen * cellW + 0.004) * sxz, (cellH + 0.004) * sy, 0.03 * sxz,
-          rgb[0], rgb[1], rgb[2], 1.0,
-          MAT_SMOOTH
-        );
+        const tw = (runLen * cellW + 0.004) * sxz;
+        const th = (cellH + 0.004) * sy;
+        const td = 0.03 * sxz;
+        if (useQuat) {
+          const vx = lx * sxz, vy = localY, vz = frontZ * sxz;
+          const tx = 2 * (qy * vz - qz * vy), ty = 2 * (qz * vx - qx * vz), tz = 2 * (qx * vy - qy * vx);
+          this.pushBrickQuat(
+            px + vx + qw * tx + (qy * tz - qz * ty),
+            torsoY + vy + qw * ty + (qz * tx - qx * tz),
+            pz + vz + qw * tz + (qx * ty - qy * tx),
+            qx, qy, qz, qw,
+            tw, th, td,
+            rgb[0], rgb[1], rgb[2], 1.0,
+            MAT_SMOOTH, true
+          );
+        } else {
+          this.pushBrick(
+            true,
+            px + (lx * cy + fzSin) * sxz, ly, pz + (-lx * siny + fzCos) * sxz,
+            0, yaw, 0,
+            tw, th, td,
+            rgb[0], rgb[1], rgb[2], 1.0,
+            MAT_SMOOTH
+          );
+        }
         col = runEnd;
       }
     }
@@ -2328,7 +2354,7 @@ export class RenderBatches {
         if (hasQuat) {
           mat4FromPosQuatScale(buf, o, cx, cy, cz, qx, qy, qz, qw, sx, sy, sz);
         } else {
-          writeRotYMat4(buf, o, cx, cy, cz, 0, sx, sy, sz);
+          writeRotYMat4(buf, o, cx, cy, cz, rot, sx, sy, sz);
         }
       } else if (hasQuat) {
         mat4FromPosQuatScale(buf, o, cx, cy, cz, qx, qy, qz, qw, sx, sy, sz);
@@ -2484,7 +2510,7 @@ export class RenderBatches {
       if (hasQuat) {
         this.pushPropQuat(PROP_SPHERE, cx, cy, cz, qx, qy, qz, qw, hx * 2, hy * 2, hz * 2, r, g, b, a, mat, sphereCap);
       } else {
-        this.pushSphere(cx, cy, cz, hx * 2, hy * 2, hz * 2, r, g, b, a, mat, sphereCap);
+        this.pushSphere(cx, cy, cz, hx * 2, hy * 2, hz * 2, r, g, b, a, mat, sphereCap, rot);
       }
     } else if (shape === SHAPE_CYLINDER) {
       if (hasQuat) {
@@ -3237,8 +3263,23 @@ export class RenderBatches {
           const cp = Math.cos(pitch), sp = Math.sin(pitch);
           const fx = siny * cp, fy = sp, fz = cy * cp;
           const rx = -cy, rz = siny;
-          const seatDrop = world.pSeatedBrick[i] >= 0 ? 1.35 : 0;
-          const eyeX = world.pPosX[i], eyeY = world.pPosY[i] + 4.45 - seatDrop, eyeZ = world.pPosZ[i];
+          const fpLook = world.pLook[i];
+          const fpSy = fpLook ? fpLook.h : 1;
+          let fpRootY = 0;
+          if (fpLook && fpLook.anim) {
+            if (this.lookAnimSrc[i] !== fpLook || this.lookAnimList !== world.customAnims) {
+              if (this.lookAnimList !== world.customAnims) this.lookAnimSrc.fill(null);
+              this.lookAnimList = world.customAnims;
+              this.lookAnimSrc[i] = fpLook;
+              this.lookAnimRef[i] = findAnimation(world.customAnims, fpLook.anim);
+            }
+            const fpAnim = this.lookAnimRef[i];
+            if (fpAnim && sampleAnimation(fpAnim, world.simTime - world.pLookAnimStart[i], this.animPose)) {
+              fpRootY = this.animPose[10] * fpSy;
+            }
+          }
+          const seatDrop = world.pSeatedBrick[i] >= 0 ? 1.35 * fpSy : 0;
+          const eyeX = world.pPosX[i], eyeY = world.pPosY[i] + 4.45 * fpSy + fpRootY - seatDrop, eyeZ = world.pPosZ[i];
           const lungeBoost = world.pLungeTimer[i] > 0 ? 0.55 : 0;
           const swingAng = world.pSwingTimer[i] > 0 ? -0.95 + (1 - world.pSwingTimer[i] / 0.28) * 1.45 : 0;
           const vx = eyeX + fx * (1.25 + lungeBoost) + rx * 0.62;
@@ -3446,9 +3487,9 @@ export class RenderBatches {
 
       // Equipped tool at the right fist (pivot - 1.82 along the arm = center - 0.90); tool follows arm pitch, not roll
       if (tool !== 0) {
-        const hx = this.limbCx - 0.90 * this.limbYx * sxz;
+        const hx = this.limbCx - 0.90 * this.limbYx * sy;
         const hy = this.limbCy - 0.90 * this.limbYy * sy;
-        const hz = this.limbCz - 0.90 * this.limbYz * sxz;
+        const hz = this.limbCz - 0.90 * this.limbYz * sy;
 
         // Tool frame = the fist, rotated with the arm: +y up, +z forward when the arm points forward.
         this.beginTool(hx, hy, hz, rightArmRot + Math.PI * 0.5, yaw);
@@ -3635,7 +3676,7 @@ export class RenderBatches {
             const sxz = world.dHalfX[i];
             const sy = world.dHalfY[i];
             if (needCustomShirt) {
-              this.pushCustomTShirt(world.pCustomTShirt, owner * SHIRT_MAX_PX, world.pShirtRes[owner], world.dPosX[i], world.dPosY[i], world.dPosZ[i], rYaw, Math.cos(rYaw), Math.sin(rYaw), sxz, sy);
+              this.pushCustomTShirt(world.pCustomTShirt, owner * SHIRT_MAX_PX, world.pShirtRes[owner], world.dPosX[i], world.dPosY[i], world.dPosZ[i], rYaw, Math.cos(rYaw), Math.sin(rYaw), sxz, sy, qx, qy, qz, qw, true);
             }
             if (hasTorsoAcc && look) {
               this.pushPartAccessories(world, look.acc, 'torso', world.dPosX[i], world.dPosY[i], world.dPosZ[i], rYaw, rPitch, rRoll, sxz, sy);

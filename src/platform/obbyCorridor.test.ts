@@ -312,3 +312,36 @@ test('obby.json base has >= 300 bricks, grounded start spawns, finish >= 360, sa
     assert.ok(found >= 0, `missing checkpoint tag cp_${i} in loaded WorldState`);
   }
 });
+
+test('Block 2 SUB4 (RB-224/RB-225/RB-301): sessionShapeErrors validates vertical ampY, moving swept overlaps, and wall inner face', () => {
+  const entry = [0, -0.75, 0, 4, 1.5, 4, KIND_SOLID, 1] as const;
+
+  // RB-224: vertical moving platform sweeping above 14 or below -2 / lava top
+  const badAmpYHigh = sessionShapeErrors([
+    entry,
+    [0, 12, 12, 4, 1.5, 4, KIND_MOVING, 2, 0, 0, 0, 2, 3, 1, 0],
+  ]);
+  assert.ok(badAmpYHigh.some((e) => e.includes('top outside [-2, 14]')), 'must reject vertical moving platform sweeping above 14');
+
+  const badAmpYLava = sessionShapeErrors([
+    entry,
+    [0, -2.25, 12, 4, 1.5, 4, KIND_MOVING, 2, 0, 0, 0, 2, 2, 1, 0],
+  ]);
+  assert.ok(badAmpYLava.some((e) => e.includes('sweeps below lava top')), 'must reject vertical moving platform sweeping into lava');
+
+  // RB-225: moving platform swept volume overlapping adjacent solid platform
+  const badSweptOverlap = sessionShapeErrors([
+    entry,
+    [0, -0.75, 10, 4, 1.5, 4, KIND_SOLID, 1],
+    [6, -0.75, 10, 4, 1.5, 4, KIND_MOVING, 2, 0, 0, 0, 1, 3, 1, 0],
+  ]);
+  assert.ok(badSweptOverlap.some((e) => e.includes('overlap in 3D')), 'must reject moving platform whose swept volume overlaps a walkable box');
+
+  // RB-301: thick wall whose center is >= CORRIDOR_HALF_WIDTH but inner face intrudes
+  const badThickWall = sessionShapeErrors([
+    entry,
+    [0, -0.75, 10, 4, 1.5, 4, KIND_SOLID, 1],
+    [12.5, 10, 20, 4, 24, 40, KIND_WALL, 23],
+  ]);
+  assert.ok(badThickWall.some((e) => e.includes('wall box') && e.includes('inside corridor width')), 'must reject wall whose inner face intrudes into corridor');
+});

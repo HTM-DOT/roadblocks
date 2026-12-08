@@ -47,7 +47,7 @@
 
   body[data-mode="portal"] {
     overflow-y: auto;
-    overflow-x: hidden;
+    overflow-x: clip;
     background: var(--color-rb-bg);
     color: var(--color-rb-text);
   }
@@ -220,13 +220,13 @@ body[data-app-mode="offline"] .rbx-modal-header {
   border: 2px solid var(--color-rb-border);
   border-radius: 6px;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.07);
-  transition: transform 110ms ease, box-shadow 110ms ease, border-color 110ms ease;
+  transition: background-color 110ms ease, box-shadow 110ms ease, border-color 110ms ease;
 }
 
 .rbx-card:hover {
+  background: #f8fbff;
   border-color: #2173c9;
-  transform: translateY(-2px);
-  box-shadow: 0 5px 0 rgba(17, 68, 128, 0.12), 0 6px 14px rgba(17, 68, 128, 0.18);
+  box-shadow: 0 1px 4px rgba(17, 68, 128, 0.16);
 }
 
 /* Cartoon pass buttons: chunky 2px borders, 6px corners, 12% top gloss, WCAG AA >= 4.5:1 */
@@ -293,9 +293,11 @@ body[data-app-mode="offline"] .rbx-modal-header {
 .rb-input { background: #ffffff; border: 2px solid var(--color-rb-border); border-radius: 5px; padding: 3px 6px; font-size: 12px; color: #16202c; }
 .rb-input-sm { background: #ffffff; border: 2px solid var(--color-rb-border); border-radius: 5px; padding: 2px 6px; font-size: 11px; color: var(--color-rb-text); }
 
-.rb-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: var(--radius-rb); font-size: var(--text-rb-sm); font-weight: 700; line-height: 1.25; background: var(--color-rb-text-2); color: #ffffff; }
-.rb-badge-green { background: var(--color-rb-success); }
-.rb-badge-slate { background: var(--color-rb-text-2); }
+@layer components {
+  .rb-badge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border-radius: var(--radius-rb); font-size: var(--text-rb-sm); font-weight: 700; line-height: 1.25; background: var(--color-rb-text-2); color: #ffffff; }
+  .rb-badge-green { background: var(--color-rb-success); }
+  .rb-badge-slate { background: var(--color-rb-text-2); }
+}
 
 .rbx-tab-btn {
   padding: 8px 16px;
@@ -305,7 +307,7 @@ body[data-app-mode="offline"] .rbx-modal-header {
   border-bottom: 3px solid transparent;
   cursor: pointer;
 }
-.rbx-tab-btn:hover { color: var(--color-rb-text); }
+.rbx-tab-btn:not(.rbx-tab-btn-active):hover { color: var(--color-rb-text); }
 .rbx-tab-strip { display: flex; flex-wrap: wrap; border-bottom: 1px solid var(--color-rb-border); }
 .rbx-tab-btn-active {
   color: #135ca8;
@@ -769,11 +771,13 @@ body[data-app-mode="offline"] .rbx-modal-header {
     width: calc(100vw - 9.75rem);
     max-width: 190px;
   }
-  #gc-health-panel {
+  #gc-health-panel,
+  #blox-game-client.is-touch-hud #gc-health-panel {
     right: 0.5rem;
     width: 7.25rem;
   }
-  #gc-leaderboard {
+  #gc-leaderboard,
+  #blox-game-client.is-touch-hud #gc-leaderboard {
     top: 6.25rem;
     right: 0.5rem;
     width: 11.5rem;
@@ -816,7 +820,8 @@ body[data-app-mode="offline"] .rbx-modal-header {
   #gc-net-banner:not(.hidden) ~ #gc-announce {
     top: 5.25rem;
   }
-  #gc-health-panel {
+  #gc-health-panel,
+  #blox-game-client.is-touch-hud #gc-health-panel {
     top: 2.75rem;
     right: 0.75rem;
     bottom: auto;
@@ -832,7 +837,8 @@ body[data-app-mode="offline"] .rbx-modal-header {
   #gc-chat-list {
     height: 4.25rem;
   }
-  #gc-leaderboard {
+  #gc-leaderboard,
+  #blox-game-client.is-touch-hud #gc-leaderboard {
     top: 5.25rem;
     right: 0.75rem;
     width: 11.5rem;
@@ -1146,24 +1152,26 @@ body[data-app-mode="offline"] .rbx-modal-header {
   color: #264266;
   white-space: nowrap;
 }
-.aero-btn {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 1px;
-  min-width: 42px;
-  padding: 3px 4px 2px;
-  border: 1px solid transparent;
-  border-radius: 5px;
-  background: transparent;
-  color: #1d3554;
-  font-size: 11px;
-  font-weight: 700;
-  line-height: 1.1;
-  cursor: pointer;
-  transition: box-shadow 120ms ease, background 120ms ease, border-color 120ms ease;
+@layer components {
+  .aero-btn {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 1px;
+    min-width: 42px;
+    padding: 3px 4px 2px;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    background: transparent;
+    color: #1d3554;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.1;
+    cursor: pointer;
+    transition: box-shadow 120ms ease, background 120ms ease, border-color 120ms ease;
+  }
 }
 .aero-btn svg { width: 24px; height: 24px; filter: drop-shadow(0 1px 1px rgba(0, 30, 70, 0.3)); }
 .aero-btn:hover {
@@ -1216,19 +1224,21 @@ body[data-app-mode="offline"] .rbx-modal-header {
   font-weight: 700;
   color: #1d3554;
 }
-.aero-part {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  padding: 3px 6px;
-  border: 1px solid #c4d3e6;
-  border-radius: 5px;
-  background: linear-gradient(180deg, #ffffff 0%, #eef4fb 50%, #e2ecf8 51%, #f3f7fc 100%);
-  color: #1d3554;
-  font-weight: 700;
-  text-align: left;
-  cursor: pointer;
+@layer components {
+  .aero-part {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    padding: 3px 6px;
+    border: 1px solid #c4d3e6;
+    border-radius: 5px;
+    background: linear-gradient(180deg, #ffffff 0%, #eef4fb 50%, #e2ecf8 51%, #f3f7fc 100%);
+    color: #1d3554;
+    font-weight: 700;
+    text-align: left;
+    cursor: pointer;
+  }
 }
 .aero-part svg { width: 22px; height: 22px; flex: none; filter: drop-shadow(0 1px 1px rgba(0, 30, 70, 0.25)); }
 .aero-part:hover { border-color: #7fb4ea; box-shadow: 0 0 6px rgba(80, 170, 255, 0.45); }
@@ -1269,7 +1279,7 @@ body[data-app-mode="offline"] .rbx-modal-header {
 .aero-menu > summary::-webkit-details-marker { display: none; }
 .aero-menu[open] > summary { border-color: #2f6fb8; background: linear-gradient(180deg, #d9eeff 0%, #9dcfff 48%, #6fb2f5 52%, #a8d7ff 100%); }
 .aero-menu-list { position: absolute; right: 0; top: calc(100% + 4px); z-index: 40; min-width: 170px; padding: 4px; display: flex; flex-direction: column; gap: 2px; background: #f6fbff; border: 1px solid #8fb0d6; border-radius: 6px; box-shadow: 0 6px 18px rgba(20, 60, 110, 0.28); }
-@media (max-width: 639px) { .aero-menu-list { left: 0; right: auto; } }
+@media (max-width: 639px) { .aero-menu-list { right: 0; left: auto; max-width: calc(100vw - 16px); } }
 .aero-menu-list > * { display: block; padding: 6px 10px; border-radius: 4px; font-size: 12px; font-weight: 700; color: #1d3554; text-align: left; cursor: pointer; }
 .aero-menu-list > *:hover { background: #ddefff; }
 .st-part-cats { display: flex; flex-wrap: wrap; gap: 3px; margin-bottom: 5px; }
@@ -1307,7 +1317,9 @@ body[data-app-mode="offline"] .rbx-modal-header {
 .rb-chip:hover { background: var(--color-rb-surface-2); color: var(--color-rb-text); }
 .rb-chip-active, .rb-chip-active:hover { background: var(--color-rb-blue); border-color: #0e4682; color: #ffffff; }
 /* Inline icons sit on the text baseline (Tailwind preflight makes svg display:block). */
-.rb-icon { display: inline-block; vertical-align: -0.2em; flex-shrink: 0; overflow: visible; }
+@layer components {
+  .rb-icon { display: inline-block; vertical-align: -0.2em; flex-shrink: 0; overflow: visible; }
+}
 
 /* Studio full-height workspace panes on desktop */
 @media (min-width: 1024px) {
@@ -1364,8 +1376,9 @@ body[data-app-mode="offline"] .rbx-modal-header :focus-visible {
   outline-color: #f59e0b;
 }
 #portal-shell:has(.rbx-topbar-offline) .rbx-card:hover {
+  background: #fffdf7;
   border-color: #d97706;
-  box-shadow: 0 3px 10px rgba(180, 83, 9, 0.18);
+  box-shadow: 0 1px 4px rgba(180, 83, 9, 0.16);
 }
 #portal-shell:has(.rbx-topbar-offline) .rbx-tab-btn-active {
   background: linear-gradient(180deg, var(--color-rb-warning) 0%, #92400e 100%);
@@ -1425,59 +1438,59 @@ html[data-theme="newyear"]   { --th-1: #22357a; --th-2: #162563; --th-3: #0c1846
 
 /* Site: re-point the shared tokens, then the chrome that hardcodes the cobalt gradient. */
 html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) {
-  --color-rb-blue: var(--th-2);
-  --color-rb-blue-dark: var(--th-3);
-  --color-rb-navy: var(--th-3);
-  --color-rb-bg: var(--th-bg);
+  --color-rb-blue: var(--th-2, #196ec7);
+  --color-rb-blue-dark: var(--th-3, #134a8a);
+  --color-rb-navy: var(--th-3, #0c315e);
+  --color-rb-bg: var(--th-bg, #e3e6ea);
 }
 html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .rbx-topbar {
-  background: linear-gradient(180deg, var(--th-1) 0%, var(--th-2) 52%, var(--th-3) 100%);
-  border-bottom-color: var(--th-edge);
+  background: linear-gradient(180deg, var(--th-1, #1d64b3) 0%, var(--th-2, #134a8a) 52%, var(--th-3, #0e3b70) 100%);
+  border-bottom-color: var(--th-edge, #09264a);
 }
 html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .rbx-footer {
-  background: linear-gradient(180deg, var(--th-2) 0%, var(--th-3) 100%);
-  border-top-color: var(--th-edge);
+  background: linear-gradient(180deg, var(--th-2, #134a8a) 0%, var(--th-3, #0c315e) 100%);
+  border-top-color: var(--th-edge, #09264a);
 }
 html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .rbx-modal-header {
-  background: linear-gradient(180deg, var(--th-1) 0%, var(--th-2) 52%, var(--th-3) 100%);
-  border-bottom-color: var(--th-edge);
+  background: linear-gradient(180deg, var(--th-1, #1d64b3) 0%, var(--th-2, #134a8a) 52%, var(--th-3, #0e3b70) 100%);
+  border-bottom-color: var(--th-edge, #09264a);
 }
 html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) #portal-cold-banner {
-  background: var(--th-2);
-  border-bottom-color: var(--th-edge);
+  background: var(--th-2, #134a8a);
+  border-bottom-color: var(--th-edge, #09264a);
 }
 html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .rbx-btn-blue {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 50%, rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, var(--th-1) 0%, var(--th-2) 55%, var(--th-3) 100%);
-  border-color: var(--th-edge);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.02) 50%, rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, var(--th-1, #1560b3) 0%, var(--th-2, #104e94) 55%, var(--th-3, #0c3d75) 100%);
+  border-color: var(--th-edge, #0b3d72);
 }
 html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .rbx-btn-blue:hover {
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.18) 0%, rgba(255, 255, 255, 0.04) 50%, rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, var(--th-1) 0%, var(--th-2) 60%, var(--th-3) 100%);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.18) 0%, rgba(255, 255, 255, 0.04) 50%, rgba(255, 255, 255, 0) 50%), linear-gradient(180deg, var(--th-1, #1560b3) 0%, var(--th-2, #104e94) 60%, var(--th-3, #0c3d75) 100%);
 }
 html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .rbx-tab-btn-active {
-  color: var(--th-2);
-  border-bottom-color: var(--th-1);
+  color: var(--th-2, #135ca8);
+  border-bottom-color: var(--th-1, #196ec7);
 }
 html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .rb-chip-active {
-  background: var(--th-2);
-  border-color: var(--th-edge);
+  background: var(--th-2, #196ec7);
+  border-color: var(--th-edge, #0e4682);
   color: #ffffff;
 }
 html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .rbx-card:hover {
-  border-color: var(--th-1);
+  border-color: var(--th-1, #2173c9);
 }
-html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .rbx-panel-header { box-shadow: inset 0 3px 0 var(--th-1); }
+html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .rbx-panel-header { box-shadow: inset 0 3px 0 var(--th-1, #1d64b3); }
 
 /* In-game: only the basic HUD chrome changes color. */
 html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .hud-panel,
 html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .hud-topbar {
-  background: linear-gradient(180deg, color-mix(in srgb, var(--th-1) 94%, transparent) 0%, color-mix(in srgb, var(--th-2) 94%, transparent) 52%, color-mix(in srgb, var(--th-3) 96%, transparent) 100%);
-  border-color: var(--th-edge);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--th-1, #1d64b3) 94%, transparent) 0%, color-mix(in srgb, var(--th-2, #134a8a) 94%, transparent) 52%, color-mix(in srgb, var(--th-3, #0e3b70) 96%, transparent) 100%);
+  border-color: var(--th-edge, #09264a);
 }
-html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .hud-panel-cap { border-bottom-color: var(--th-edge); }
-html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .hud-hp-track { border-color: var(--th-edge); }
+html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .hud-panel-cap { border-bottom-color: var(--th-edge, #09264a); }
+html[data-theme]:not([data-theme=""]):not(:has(body[data-app-mode="offline"])) .hud-hp-track { border-color: var(--th-edge, #09264a); }
 
 /* Light falling decoration (portal only; built in PortalApp.renderThemeDeco). */
-#portal-theme-deco { position: fixed; inset: 0; z-index: 40; pointer-events: none; overflow: hidden; }
+#portal-theme-deco { position: fixed; inset: 0; z-index: 5; pointer-events: none; overflow: hidden; }
 body[data-mode="game"] #portal-theme-deco,
 body[data-app-mode="offline"] #portal-theme-deco { display: none; }
 .rb-theme-particle {

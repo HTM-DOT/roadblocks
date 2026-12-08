@@ -118,10 +118,27 @@ export function sampleAnimation(anim: CustomAnimation, t: number, out: Float32Ar
   else if (t > anim.duration) return false;
   let hi = 0;
   while (hi < keys.length && keys[hi].t < t) hi++;
-  const b = keys[Math.min(hi, keys.length - 1)];
-  const a = keys[Math.max(0, hi - 1)];
-  const span = b.t - a.t;
-  let f = span > 1e-6 ? (t - a.t) / span : 1;
+  let a = keys[0];
+  let b = keys[0];
+  let span = 0;
+  let dt = 0;
+  if (anim.loop && keys.length > 1 && hi === keys.length) {
+    a = keys[keys.length - 1];
+    b = keys[0];
+    span = (anim.duration - a.t) + b.t;
+    dt = t - a.t;
+  } else if (anim.loop && keys.length > 1 && hi === 0 && t < keys[0].t) {
+    a = keys[keys.length - 1];
+    b = keys[0];
+    span = (anim.duration - a.t) + b.t;
+    dt = (anim.duration - a.t) + t;
+  } else {
+    b = keys[Math.min(hi, keys.length - 1)];
+    a = keys[Math.max(0, hi - 1)];
+    span = b.t - a.t;
+    dt = t - a.t;
+  }
+  let f = span > 1e-6 ? dt / span : 1;
   f = f < 0 ? 0 : f > 1 ? 1 : f;
   f = f * f * (3 - 2 * f);
   for (let i = 0; i < ANIM_CH_COUNT; i++) out[i] = a.p[i] + (b.p[i] - a.p[i]) * f;

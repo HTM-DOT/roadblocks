@@ -149,7 +149,18 @@ export function nextIconPrefix(): string {
   return `rbi${++seq}`;
 }
 
+/** Escape HTML attribute values (used for icon class names). */
+export function escAttr(s: string): string {
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 /** Inline SVG icon; decorative (aria-hidden) — give the parent button its own label. */
 export function uiIcon(name: UiIconName, cls = 'w-4 h-4'): string {
-  return `<svg viewBox="0 0 20 20" class="rb-icon ${cls}" aria-hidden="true" focusable="false">${ICONS[name](nextIconPrefix())}</svg>`;
+  if (!Object.prototype.hasOwnProperty.call(ICONS, name)) return '';
+  return `<svg viewBox="0 0 20 20" class="rb-icon ${escAttr(cls)}" aria-hidden="true" focusable="false">${ICONS[name](nextIconPrefix())}</svg>`;
 }

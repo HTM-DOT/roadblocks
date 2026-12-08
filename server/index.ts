@@ -6,10 +6,10 @@ import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import express, { type Request, type Response } from 'express';
-import { MAX_PASSWORD_LENGTH, RoadblocksRepository, verifyPassword } from './db';
+import { MAX_PASSWORD_LENGTH, RoadblocksRepository, hashPassword, verifyPassword } from './db';
 import { WsRoomHub } from './rooms';
-import { registerAdminRoutes } from './admin';
-import { DataStoreLimitError, InMemoryDataStore, PostgresDataStore, sanitizeDataStoreKey, sanitizeDataStoreValue } from './datastore';
+import { isDirectLocalRequest, registerAdminRoutes } from './admin';
+import { DataStoreLimitError, InMemoryDataStore, PostgresDataStore, fitPlayerData, sanitizeDataStoreKey, sanitizeDataStoreValue } from './datastore';
 import {
   MAX_STUDIO_BRICKS,
   packBricks,
@@ -78,19 +78,40 @@ function extractToken(req: Request): string | undefined {
   return m ? m[1] : undefined;
 }
 
-function isHttpsRequest(req: Request): boolean {
-  const xfp = req.headers['x-forwarded-proto'];
-  const proto = Array.isArray(xfp) ? xfp[0] : String(xfp || '').split(',')[0].trim().toLowerCase();
-  return Boolean(req.secure || proto === 'https');
+const hasOwn = <T extends object>(obj: T | null | undefined, key: string): boolean =>
+  Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, key);
+
+const getOwn = <T>(obj: Record<string, T> | null | undefined, key: string): T | undefined =>
+  hasOwn(obj, key) ? obj![key] : undefined;
+
+const RESERVED_PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_PLACES_PER_USER = 25;
+const MAX_PLACES_GLOBAL = 1000;
+const DUMMY_PASSWORD_HASH = hashPassword('roadblocks-dummy-timing-guard');
+
+function parsePagination(query: Request['query'], defaultLimit = 50, maxLimit = 100): { limit: number; offset: number } {
+  const rawLimit = Number(query.limit);
+  const rawOffset = Number(query.offset);
+  const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(maxLimit, Math.max(1, Math.trunc(rawLimit))) : defaultLimit;
+  const offset = Number.isFinite(rawOffset) && rawOffset >= 0 ? Math.trunc(rawOffset) : 0;
+  return { limit, offset };
 }
 
-function setSessionCookie(req: Request, res: Response, token: string): void {
-  const secureAttr = isHttpsRequest(req) ? '; Secure' : '';
+function isHttpsRequest(req: Request, trustProxy: boolean): boolean {
+  if (req.secure) return true;
+  if (!trustProxy) return false;
+  const xfp = req.headers['x-forwarded-proto'];
+  const proto = Array.isArray(xfp) ? xfp[0] : String(xfp || '').split(',')[0].trim().toLowerCase();
+  return proto === 'https';
+}
+
+function setSessionCookie(req: Request, res: Response, token: string, trustProxy: boolean): void {
+  const secureAttr = isHttpsRequest(req, trustProxy) ? '; Secure' : '';
   res.setHeader('Set-Cookie', `roadblocks_session=${token}; Path=/; HttpOnly; SameSite=Lax${secureAttr}; Max-Age=${30 * 86400}`);
 }
 
-function clearSessionCookie(req: Request, res: Response): void {
-  const secureAttr = isHttpsRequest(req) ? '; Secure' : '';
+function clearSessionCookie(req: Request, res: Response, trustProxy: boolean): void {
+  const secureAttr = isHttpsRequest(req, trustProxy) ? '; Secure' : '';
   res.setHeader('Set-Cookie', `roadblocks_session=; Path=/; HttpOnly; SameSite=Lax${secureAttr}; Max-Age=0`);
 }
 
@@ -312,6 +333,7 @@ export async function startServer(
     let endIntercepted = false;
     let reloading = true;
     let abortedDuringReload = false;
+    let clientAborted = false;
     let pgTx: Awaited<ReturnType<typeof repo.beginPgStateLock>> = null;
     const releaseOnce = async (mode: 'commit' | 'rollback' = 'rollback') => {
       if (released) return;
@@ -335,7 +357,11 @@ export async function startServer(
         abortedDuringReload = true;
         return;
       }
-      if (!endIntercepted) void releaseOnce('rollback').catch(() => {});
+      if (!endIntercepted) {
+        // Do NOT release mutationQueue or roll back pgTx while the async route handler is still running.
+        // Mark aborted so res.end rolls back cleanly once the handler completes.
+        clientAborted = true;
+      }
     });
 
     await repo.runWithMutationLockContext(async () => {
@@ -354,6 +380,8 @@ export async function startServer(
         return;
       }
 
+      const preRequestSnap = repo.takeStateSnapshot();
+
       // Intercept res.end so Postgres COMMIT completes before the HTTP response is sent to the client.
       const origEnd = res.end.bind(res);
       res.end = ((...args: unknown[]) => {
@@ -361,6 +389,14 @@ export async function startServer(
           return (origEnd as (...a: unknown[]) => Response)(...args);
         }
         endIntercepted = true;
+        if (clientAborted || res.statusCode >= 400) {
+          repo.restoreStateSnapshot(preRequestSnap);
+          releaseOnce('rollback').then(
+            () => { (origEnd as (...a: unknown[]) => Response)(...args); },
+            () => { (origEnd as (...a: unknown[]) => Response)(...args); }
+          );
+          return res;
+        }
         if (!repo.isDirty()) {
           releaseOnce('commit').then(
             () => { (origEnd as (...a: unknown[]) => Response)(...args); },
@@ -376,6 +412,7 @@ export async function startServer(
             },
             (err) => {
               console.error('[RoadblocksDB] flush failed before response:', (err as Error).message);
+              repo.restoreStateSnapshot(preRequestSnap);
               releaseOnce('rollback').catch(() => {}).finally(() => {
                 if (!res.headersSent) {
                   res.statusCode = 500;
@@ -416,7 +453,7 @@ export async function startServer(
       const { username, password, starterPreset } = req.body || {};
       const user = repo.createUser(String(username || ''), String(password || ''), Number(starterPreset) || 0);
       const token = repo.createSession(user.id);
-      setSessionCookie(req, res, token);
+      setSessionCookie(req, res, token, trustProxy);
       res.status(201).json({ token, user: sanitizeUserForSelf(user, repo), dailyStipendAwarded: false });
     } catch (err) {
       res.status(400).json({ error: (err as Error).message });
@@ -432,6 +469,7 @@ export async function startServer(
     }
     const user = repo.findUserByUsername(String(username || ''));
     if (!user) {
+      verifyPassword(pw, DUMMY_PASSWORD_HASH.salt, DUMMY_PASSWORD_HASH.hash);
       res.status(401).json({ error: 'Invalid username or password.' });
       return;
     }
@@ -440,6 +478,7 @@ export async function startServer(
       const a = Buffer.from(pw, 'utf8');
       const b = Buffer.from(adminPw, 'utf8');
       if (!adminPw || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+        verifyPassword(pw, DUMMY_PASSWORD_HASH.salt, DUMMY_PASSWORD_HASH.hash);
         res.status(401).json({ error: 'Invalid username or password.' });
         return;
       }
@@ -454,14 +493,14 @@ export async function startServer(
     }
     const dailyStipendAwarded = repo.claimDailyStipend(user);
     const token = repo.createSession(user.id);
-    setSessionCookie(req, res, token);
+    setSessionCookie(req, res, token, trustProxy);
     res.json({ token, user: sanitizeUserForSelf(user, repo), dailyStipendAwarded });
   });
 
   app.post('/api/auth/logout', (req, res) => {
     const token = extractToken(req);
     if (token) repo.deleteSession(token);
-    clearSessionCookie(req, res);
+    clearSessionCookie(req, res, trustProxy);
     res.json({ ok: true });
   });
 
@@ -505,15 +544,15 @@ export async function startServer(
       const hatDef = HAT_DEFS.find((h) => h.id === next.hat);
       const faceDef = FACE_DEFS.find((f) => f.id === next.face);
       const tshirtDef = TSHIRT_DEFS.find((t) => t.id === next.tshirt);
-      if (!user.ownedHats.includes(next.hat) && hatDef && !isItemFree(hatDef)) next.hat = user.avatar.hat;
-      if (!user.ownedFaces.includes(next.face) && faceDef && !isItemFree(faceDef)) next.face = user.avatar.face;
-      if (!user.ownedTShirts.includes(next.tshirt) && tshirtDef && !isItemFree(tshirtDef)) next.tshirt = user.avatar.tshirt;
+      if (!hatDef || (!user.ownedHats.includes(next.hat) && !isItemFree(hatDef))) next.hat = user.avatar.hat;
+      if (!faceDef || (!user.ownedFaces.includes(next.face) && !isItemFree(faceDef))) next.face = user.avatar.face;
+      if (!tshirtDef || (!user.ownedTShirts.includes(next.tshirt) && !isItemFree(tshirtDef))) next.tshirt = user.avatar.tshirt;
       user.avatar = next;
     }
     if (customTShirtId === null) {
       user.customTShirtId = null;
     } else if (typeof customTShirtId === 'string') {
-      const item = repo.state.customCatalog[customTShirtId];
+      const item = getOwn(repo.state.customCatalog, customTShirtId);
       if (item && (user.ownedCustomTShirts.includes(customTShirtId) || item.creatorId === user.id || item.priceTix === 0)) {
         user.customTShirtId = customTShirtId;
         user.avatar.tshirt = 0;
@@ -541,8 +580,8 @@ export async function startServer(
     }
     const { placeId, deltaKos = 0, deltaWins = 0, roundsPlayed = 0, sentChat = false, obbySec } = req.body || {};
     const pid = String(placeId || '').trim();
-    const isOfficialPlace = Boolean(PLACE_BY_ID[pid as PlaceId]);
-    if (!pid || (!isOfficialPlace && !repo.state.places[pid])) {
+    const isOfficialPlace = hasOwn(PLACE_BY_ID, pid);
+    if (!pid || (!isOfficialPlace && !hasOwn(repo.state.places, pid))) {
       res.status(404).json({ error: 'Place not found.' });
       return;
     }
@@ -700,6 +739,7 @@ export async function startServer(
   // --- People & Profiles ---
   app.get('/api/users', (req, res) => {
     const q = String(req.query.q || '').trim().toLowerCase();
+    const { limit, offset } = parsePagination(req.query);
     const list = Object.values(repo.state.users)
       .filter((u) => !q || u.usernameLower.includes(q))
       .map((u) => toPublicSummary(u, repo, hub))
@@ -707,7 +747,8 @@ export async function startServer(
         const rank = (s: string) => (s === 'playing' ? 2 : s === 'online' ? 1 : 0);
         return rank(b.presence.status) - rank(a.presence.status) || Number(!!b.isOfficial) - Number(!!a.isOfficial);
       });
-    res.json({ users: list });
+    const page = list.slice(offset, offset + limit);
+    res.json({ users: page, total: list.length, limit, offset, hasMore: offset + limit < list.length });
   });
 
   app.get('/api/users/:username', (req, res) => {
@@ -777,7 +818,7 @@ export async function startServer(
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in required.' }); return; }
     const { requestId, action } = req.body || {};
-    const idx = repo.state.friendships.findIndex((f) => f.id === requestId && f.toUserId === user.id);
+    const idx = repo.state.friendships.findIndex((f) => f.id === requestId && f.toUserId === user.id && f.status === 'pending');
     if (idx < 0) { res.status(404).json({ error: 'Friend request not found.' }); return; }
     const fr = repo.state.friendships[idx];
     if (action === 'accept') {
@@ -884,21 +925,30 @@ export async function startServer(
   });
 
   // --- Places (12,000-brick Compact Packed Storage + Scripts) ---
-  app.get('/api/places', (_req, res) => {
+  app.get('/api/places', (req, res) => {
     // Return lightweight catalog summaries (without sending 12,000 brick rows in list view!)
-    const community = Object.values(repo.state.places)
+    const { limit, offset } = parsePagination(req.query);
+    const allCommunity = Object.values(repo.state.places)
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .map((p) => sanitizePlaceForPublicSummary(p));
-    res.json({ communityPlaces: community, officialCounters: repo.state.officialCounters });
+    const page = allCommunity.slice(offset, offset + limit);
+    res.json({
+      communityPlaces: page,
+      officialCounters: repo.state.officialCounters,
+      total: allCommunity.length,
+      limit,
+      offset,
+      hasMore: offset + limit < allCommunity.length,
+    });
   });
 
   app.get('/api/places/:id', (req, res) => {
     const id = req.params.id;
-    let p = repo.state.places[id];
+    let p = getOwn(repo.state.places, id);
     if (!p) {
-      const official = getOfficialPlaceRecord(id as PlaceId);
+      const official = hasOwn(PLACE_BY_ID, id) ? getOfficialPlaceRecord(id as PlaceId) : undefined;
       if (official) {
-        const c = repo.state.officialCounters[id] || { visits: 0, likes: 0, dislikes: 0, favorites: 0 };
+        const c = getOwn(repo.state.officialCounters, id) || { visits: 0, likes: 0, dislikes: 0, favorites: 0 };
         p = { ...official, visits: c.visits, likes: c.likes, dislikes: c.dislikes, favorites: c.favorites };
       }
     }
@@ -920,6 +970,7 @@ export async function startServer(
       const cleanPrompts = Array.isArray(packed.prompts)
         ? packed.prompts.slice(0, 1024).map((p: unknown) => String(p || '').trim().slice(0, 48))
         : undefined;
+      const clampNum = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
       const cleanRows = packed.rows
         .slice(0, MAX_STUDIO_BRICKS)
         .filter((r: unknown): r is number[] =>
@@ -928,7 +979,31 @@ export async function startServer(
           r.every((v) => typeof v === 'number' && Number.isFinite(v)) &&
           r[3] > 0 && r[4] > 0 && r[5] > 0
         )
-        .map((r: number[]) => r.slice(0, 19));
+        .map((r: number[]) => {
+          const row = r.slice(0, 19);
+          row[0] = clampNum(row[0], -4096, 4096);
+          row[1] = clampNum(row[1], -4096, 4096);
+          row[2] = clampNum(row[2], -4096, 4096);
+          row[3] = clampNum(row[3], 0.05, 1024);
+          row[4] = clampNum(row[4], 0.05, 1024);
+          row[5] = clampNum(row[5], 0.05, 1024);
+          row[6] = clampNum(Math.trunc(row[6]), 0, 63);
+          row[7] = clampNum(Math.trunc(row[7]), 0, 31);
+          row[8] = row[8] | 0;
+          row[9] = clampNum(row[9], 0, 1);
+          row[10] = clampNum(Math.trunc(row[10]), -10000, 10000);
+          row[11] = clampNum(Math.trunc(row[11]), 0, 7);
+          row[12] = clampNum(row[12], -512, 512);
+          row[13] = clampNum(row[13], -32, 32);
+          row[14] = clampNum(row[14], -100, 100);
+          row[15] = Number.isInteger(row[15]) && row[15] >= 0 && row[15] < cleanTags.length ? row[15] : -1;
+          if (row.length > 16) row[16] = clampNum(Math.trunc(row[16]), 0, 16);
+          if (row.length > 17) row[17] = ((Math.trunc(row[17]) % 4) + 4) % 4;
+          if (row.length > 18) {
+            row[18] = cleanPrompts && Number.isInteger(row[18]) && row[18] >= 0 && row[18] < cleanPrompts.length ? row[18] : -1;
+          }
+          return row;
+        });
       const cleanPhys: NonNullable<typeof packed.phys> = {};
       if (packed.phys && typeof packed.phys === 'object') {
         for (const [kStr, val] of Object.entries(packed.phys)) {
@@ -955,11 +1030,25 @@ export async function startServer(
         ...(Object.keys(cleanPhys).length > 0 ? { phys: cleanPhys } : {}),
       };
     } else if (Array.isArray(body.bricks)) {
-      const cleanBricks = body.bricks.slice(0, MAX_STUDIO_BRICKS).filter((b: any) =>
-        b && Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.z) &&
-        Number.isFinite(b.sx) && Number.isFinite(b.sy) && Number.isFinite(b.sz) &&
-        b.sx > 0 && b.sy > 0 && b.sz > 0
-      );
+      const clampNum = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+      const cleanBricks = body.bricks
+        .slice(0, MAX_STUDIO_BRICKS)
+        .filter((b: any) =>
+          b && Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.z) &&
+          Number.isFinite(b.sx) && Number.isFinite(b.sy) && Number.isFinite(b.sz) &&
+          b.sx > 0 && b.sy > 0 && b.sz > 0
+        )
+        .map((b: any) => ({
+          ...b,
+          x: clampNum(b.x, -4096, 4096),
+          y: clampNum(b.y, -4096, 4096),
+          z: clampNum(b.z, -4096, 4096),
+          sx: clampNum(b.sx, 0.05, 1024),
+          sy: clampNum(b.sy, 0.05, 1024),
+          sz: clampNum(b.sz, 0.05, 1024),
+          colorIdx: clampNum(Math.trunc(Number(b.colorIdx) || 0), 0, 63),
+          mat: clampNum(Math.trunc(Number(b.mat) || 0), 0, 31),
+        }));
       packed = packBricks(cleanBricks);
     }
     if (!packed || packed.rows.length === 0) {
@@ -968,10 +1057,21 @@ export async function startServer(
     }
 
     const existingId = typeof body.id === 'string' && body.id.startsWith('comm-') ? body.id : null;
-    const existing = existingId ? repo.state.places[existingId] : null;
+    const existing = existingId ? getOwn(repo.state.places, existingId) ?? null : null;
     if (existing && existing.creatorId !== user.id) {
       res.status(403).json({ error: 'You can only update your own Place.' });
       return;
+    }
+    if (!existing) {
+      const userPlaceCount = Object.values(repo.state.places).filter((p) => p.creatorId === user.id).length;
+      if (!user.isOfficial && userPlaceCount >= MAX_PLACES_PER_USER) {
+        res.status(400).json({ error: `Maximum of ${MAX_PLACES_PER_USER} published Places per account reached. Delete an existing Place first.` });
+        return;
+      }
+      if (Object.keys(repo.state.places).length >= MAX_PLACES_GLOBAL) {
+        res.status(503).json({ error: 'Community Place storage limit reached. Please try again later.' });
+        return;
+      }
     }
 
     const id = existing ? existing.id : 'comm-' + crypto.randomBytes(5).toString('hex');
@@ -983,7 +1083,7 @@ export async function startServer(
       title: String(body.title || `${user.username}'s Place`).trim().slice(0, 48),
       description: String(body.description || 'Built in Roadblocks Studio.').trim().slice(0, 400),
       genre: (['Social', 'Obby', 'Fighting', 'Destruction', 'Survival'].includes(body.genre) ? body.genre : 'Social'),
-      maxPlayers: Math.min(8, Math.max(2, Number(body.maxPlayers) || 8)),
+      maxPlayers: Math.min(8, Math.max(2, Math.trunc(Number(body.maxPlayers)) || 8)),
       tools: Array.isArray(body.tools)
         ? body.tools
             .filter((v: unknown) => typeof v === 'number' || (typeof v === 'string' && v.trim() !== ''))
@@ -1004,9 +1104,11 @@ export async function startServer(
           const fields: Record<string, string | number | boolean> = {};
           if (n.fields && typeof n.fields === 'object') {
             for (const [fk, fv] of Object.entries(n.fields).slice(0, 12)) {
-              if (typeof fv === 'number' && Number.isFinite(fv)) fields[fk.slice(0, 24)] = fv;
-              else if (typeof fv === 'boolean') fields[fk.slice(0, 24)] = fv;
-              else if (typeof fv === 'string') fields[fk.slice(0, 24)] = fv.slice(0, 160);
+              const key = fk.slice(0, 24);
+              if (!key || RESERVED_PROTO_KEYS.has(key)) continue;
+              if (typeof fv === 'number' && Number.isFinite(fv)) fields[key] = fv;
+              else if (typeof fv === 'boolean') fields[key] = fv;
+              else if (typeof fv === 'string') fields[key] = fv.slice(0, 160);
             }
           }
           const out: Record<string, unknown> = {
@@ -1017,8 +1119,10 @@ export async function startServer(
           if (n.inputs && typeof n.inputs === 'object') {
             const inputs: Record<string, unknown> = {};
             for (const [ik, iv] of Object.entries(n.inputs).slice(0, 6)) {
+              const key = ik.slice(0, 24);
+              if (!key || RESERVED_PROTO_KEYS.has(key)) continue;
               const cn = sanitizeNode(iv, depth + 1, counter);
-              if (cn) inputs[ik.slice(0, 24)] = cn;
+              if (cn) inputs[key] = cn;
             }
             if (Object.keys(inputs).length > 0) out.inputs = inputs;
           }
@@ -1159,10 +1263,26 @@ export async function startServer(
     res.status(existing ? 200 : 201).json({ place: rec });
   });
 
+  const dsPlayerLocks = new Map<string, Promise<unknown>>();
+  const withDsPlayerLock = async <T>(lockKey: string, fn: () => Promise<T>): Promise<T> => {
+    const prev = dsPlayerLocks.get(lockKey) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const tail = prev.then(() => gate);
+    dsPlayerLocks.set(lockKey, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (dsPlayerLocks.get(lockKey) === tail) dsPlayerLocks.delete(lockKey);
+    }
+  };
+
   app.post('/api/places/:id/world/reset', rateLimit('worldreset', 5, 60_000), async (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to reset a world.' }); return; }
-    const place = repo.state.places[req.params.id];
+    const place = getOwn(repo.state.places, req.params.id);
     if (!place) { res.status(404).json({ error: 'Place not found.' }); return; }
     if (place.creatorId !== user.id) { res.status(403).json({ error: 'Only the creator can reset this world.' }); return; }
     try {
@@ -1178,7 +1298,7 @@ export async function startServer(
   app.get('/api/places/:id/datastore', rateLimit('dsread', 30, 60_000), async (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to inspect DataStore.' }); return; }
-    const place = repo.state.places[req.params.id];
+    const place = getOwn(repo.state.places, req.params.id);
     if (!place) { res.status(404).json({ error: 'Place not found.' }); return; }
     if (place.creatorId !== user.id) { res.status(403).json({ error: 'Only the creator can inspect this Place DataStore.' }); return; }
     try {
@@ -1202,7 +1322,7 @@ export async function startServer(
   app.put('/api/places/:id/datastore/player/:userId', rateLimit('dswrite', 30, 60_000), async (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to edit DataStore.' }); return; }
-    const place = repo.state.places[req.params.id];
+    const place = getOwn(repo.state.places, req.params.id);
     if (!place) { res.status(404).json({ error: 'Place not found.' }); return; }
     if (place.creatorId !== user.id) { res.status(403).json({ error: 'Only the creator can edit this Place DataStore.' }); return; }
     const targetUserId = String(req.params.userId || '').trim().slice(0, 64);
@@ -1211,10 +1331,18 @@ export async function startServer(
     if (!targetUserId || !key) { res.status(400).json({ error: 'Invalid userId or key.' }); return; }
     if (val === null) { res.status(400).json({ error: 'Value must be a string, finite number, or boolean.' }); return; }
     try {
-      const cur = await datastore.loadPlayerData(place.id, targetUserId);
-      Object.defineProperty(cur, key, { value: val, enumerable: true, writable: true, configurable: true });
-      await datastore.savePlayerData(place.id, targetUserId, cur);
-      hub.invalidatePlaceDataStore(place.id, { userId: targetUserId, key, val });
+      const outcome = await withDsPlayerLock(`${place.id}:${targetUserId}`, async () => {
+        const cur = await datastore.loadPlayerData(place.id, targetUserId);
+        Object.defineProperty(cur, key, { value: val, enumerable: true, writable: true, configurable: true });
+        const fitted = fitPlayerData(cur);
+        if (!hasOwn(fitted, key) || fitted[key] !== val) {
+          return { ok: false as const, status: 413, error: 'Player DataStore limit exceeded (max 64 keys / 16 KB).' };
+        }
+        await datastore.savePlayerData(place.id, targetUserId, fitted);
+        hub.invalidatePlaceDataStore(place.id, { userId: targetUserId, key, val });
+        return { ok: true as const };
+      });
+      if (!outcome.ok) { res.status(outcome.status).json({ error: outcome.error }); return; }
       res.json({ ok: true, key, value: val });
     } catch (err) {
       console.error(`[datastore] update key failed (${place.id}):`, err);
@@ -1225,15 +1353,17 @@ export async function startServer(
   app.delete('/api/places/:id/datastore/player/:userId/:key', rateLimit('dswrite', 30, 60_000), async (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to edit DataStore.' }); return; }
-    const place = repo.state.places[req.params.id];
+    const place = getOwn(repo.state.places, req.params.id);
     if (!place) { res.status(404).json({ error: 'Place not found.' }); return; }
     if (place.creatorId !== user.id) { res.status(403).json({ error: 'Only the creator can edit this Place DataStore.' }); return; }
     const targetUserId = String(req.params.userId || '').trim().slice(0, 64);
     const key = sanitizeDataStoreKey(req.params.key);
     if (!targetUserId || !key) { res.status(400).json({ error: 'Invalid userId or key.' }); return; }
     try {
-      await datastore.deletePlayerKey(place.id, targetUserId, key);
-      hub.invalidatePlaceDataStore(place.id, { userId: targetUserId, key, val: null });
+      await withDsPlayerLock(`${place.id}:${targetUserId}`, async () => {
+        await datastore.deletePlayerKey(place.id, targetUserId, key);
+        hub.invalidatePlaceDataStore(place.id, { userId: targetUserId, key, val: null });
+      });
       res.json({ ok: true });
     } catch (err) {
       console.error(`[datastore] delete key failed (${place.id}):`, err);
@@ -1244,7 +1374,7 @@ export async function startServer(
   app.delete('/api/places/:id/datastore/leaderboard/:boardKey', rateLimit('dswrite', 20, 60_000), async (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to edit DataStore.' }); return; }
-    const place = repo.state.places[req.params.id];
+    const place = getOwn(repo.state.places, req.params.id);
     if (!place) { res.status(404).json({ error: 'Place not found.' }); return; }
     if (place.creatorId !== user.id) { res.status(403).json({ error: 'Only the creator can edit this Place DataStore.' }); return; }
     const boardKey = sanitizeDataStoreKey(req.params.boardKey);
@@ -1262,7 +1392,7 @@ export async function startServer(
   app.put('/api/places/:id/datastore/global', rateLimit('dswrite', 30, 60_000), async (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to edit DataStore.' }); return; }
-    const place = repo.state.places[req.params.id];
+    const place = getOwn(repo.state.places, req.params.id);
     if (!place) { res.status(404).json({ error: 'Place not found.' }); return; }
     if (place.creatorId !== user.id) { res.status(403).json({ error: 'Only the creator can edit this Place DataStore.' }); return; }
     const key = sanitizeDataStoreKey(req.body?.key);
@@ -1286,7 +1416,7 @@ export async function startServer(
   app.delete('/api/places/:id/datastore/global/:key', rateLimit('dswrite', 30, 60_000), async (req, res) => {
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to edit DataStore.' }); return; }
-    const place = repo.state.places[req.params.id];
+    const place = getOwn(repo.state.places, req.params.id);
     if (!place) { res.status(404).json({ error: 'Place not found.' }); return; }
     if (place.creatorId !== user.id) { res.status(403).json({ error: 'Only the creator can edit this Place DataStore.' }); return; }
     const key = sanitizeDataStoreKey(req.params.key);
@@ -1304,9 +1434,9 @@ export async function startServer(
   app.post('/api/places/:id/visit', rateLimit('visit', 20, 60_000), async (req, res) => {
     const pid = req.params.id;
     const auth = authUser(req);
-    if (repo.state.places[pid] && auth) {
+    if (hasOwn(repo.state.places, pid) && auth) {
       const out = await repo.withEconomyLock(() => {
-        const place = repo.state.places[pid];
+        const place = getOwn(repo.state.places, pid);
         if (!place) return { found: false as const };
         place.visits++;
         const user = repo.findUserById(auth.id);
@@ -1333,12 +1463,12 @@ export async function startServer(
       res.json({ ok: true });
       return;
     }
-    const comm = repo.state.places[pid];
+    const comm = getOwn(repo.state.places, pid);
     if (comm) {
       comm.visits++;
       repo.markPlaceDirty(pid);
-    } else if (PLACE_BY_ID[pid as keyof typeof PLACE_BY_ID]) {
-      const c = repo.state.officialCounters[pid] || { visits: 0, likes: 0, dislikes: 0, favorites: 0 };
+    } else if (hasOwn(PLACE_BY_ID, pid)) {
+      const c = getOwn(repo.state.officialCounters, pid) || { visits: 0, likes: 0, dislikes: 0, favorites: 0 };
       c.visits++;
       repo.state.officialCounters[pid] = c;
     } else {
@@ -1357,14 +1487,16 @@ export async function startServer(
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to vote.' }); return; }
     const pid = req.params.id;
-    const comm = repo.state.places[pid];
-    if (!comm && !PLACE_BY_ID[pid as keyof typeof PLACE_BY_ID]) {
+    const comm = getOwn(repo.state.places, pid);
+    if (!comm && !hasOwn(PLACE_BY_ID, pid)) {
       res.status(404).json({ error: 'Place not found.' });
       return;
     }
     const vote = req.body?.vote === 'down' ? 'down' : 'up';
-    const prev = user.votes[pid];
-    const counter = comm || (repo.state.officialCounters[pid] ||= { visits: 0, likes: 0, dislikes: 0, favorites: 0 });
+    const prev = getOwn(user.votes, pid);
+    const counter = comm || (hasOwn(repo.state.officialCounters, pid)
+      ? repo.state.officialCounters[pid]
+      : (repo.state.officialCounters[pid] = { visits: 0, likes: 0, dislikes: 0, favorites: 0 }));
     if (prev === 'up') counter.likes = Math.max(0, counter.likes - 1);
     if (prev === 'down') counter.dislikes = Math.max(0, counter.dislikes - 1);
     if (prev === vote) delete user.votes[pid];
@@ -1382,12 +1514,14 @@ export async function startServer(
     const user = authUser(req);
     if (!user) { res.status(401).json({ error: 'Sign in to favorite.' }); return; }
     const pid = req.params.id;
-    const comm = repo.state.places[pid];
-    if (!comm && !PLACE_BY_ID[pid as keyof typeof PLACE_BY_ID]) {
+    const comm = getOwn(repo.state.places, pid);
+    if (!comm && !hasOwn(PLACE_BY_ID, pid)) {
       res.status(404).json({ error: 'Place not found.' });
       return;
     }
-    const counter = comm || (repo.state.officialCounters[pid] ||= { visits: 0, likes: 0, dislikes: 0, favorites: 0 });
+    const counter = comm || (hasOwn(repo.state.officialCounters, pid)
+      ? repo.state.officialCounters[pid]
+      : (repo.state.officialCounters[pid] = { visits: 0, likes: 0, dislikes: 0, favorites: 0 }));
     const idx = user.favorites.indexOf(pid);
     let favorited = false;
     if (idx >= 0) {
@@ -1405,8 +1539,8 @@ export async function startServer(
 
   app.get('/api/places/:id/guestbook', (req, res) => {
     res.json({
-      comments: repo.state.guestbook[req.params.id] || [],
-      scores: repo.state.highScores[req.params.id] || [],
+      comments: getOwn(repo.state.guestbook, req.params.id) || [],
+      scores: getOwn(repo.state.highScores, req.params.id) || [],
     });
   });
 
@@ -1415,7 +1549,7 @@ export async function startServer(
     if (!user) { res.status(401).json({ error: 'Sign in to post comments.' }); return; }
     const pid = String(req.params.id || '').trim();
     if (!pid || pid.length > 64) { res.status(400).json({ error: 'Invalid place ID.' }); return; }
-    if (!repo.state.places[pid] && !PLACE_BY_ID[pid as PlaceId]) {
+    if (!hasOwn(repo.state.places, pid) && !hasOwn(PLACE_BY_ID, pid)) {
       res.status(404).json({ error: 'Place not found.' });
       return;
     }
@@ -1435,7 +1569,7 @@ export async function startServer(
 
   // --- Place Gamepasses ---
   app.get('/api/places/:id/gamepasses', (req, res) => {
-    if (!repo.state.places[req.params.id]) {
+    if (!hasOwn(repo.state.places, req.params.id)) {
       res.status(404).json({ error: 'Place not found.' });
       return;
     }
@@ -1514,11 +1648,12 @@ export async function startServer(
   });
 
   // --- Catalog & Custom 16x16 T-Shirts ---
-  app.get('/api/catalog', (_req, res) => {
+  app.get('/api/catalog', (req, res) => {
     if (finalizeDueLimiteds(repo.state)) repo.scheduleSave();
+    const { limit, offset } = parsePagination(req.query);
     const limitedMeta = repo.state.limitedMeta || {};
     const instances = Object.values(repo.state.limitedInstances || {});
-    const resaleListings = instances
+    const allResaleListings = instances
       .filter((i) => i.resalePriceBux !== null)
       .map((i) => ({
         instanceId: i.id,
@@ -1534,12 +1669,17 @@ export async function startServer(
     for (const [k, m] of Object.entries(limitedMeta)) {
       rapByItem[k] = computeRap(m.recentSales);
     }
+    const allCustomItems = Object.values(repo.state.customCatalog).sort((a, b) => b.createdAt - a.createdAt);
     res.json({
-      customItems: Object.values(repo.state.customCatalog).sort((a, b) => b.createdAt - a.createdAt),
+      customItems: allCustomItems.slice(offset, offset + limit),
       sales: repo.state.catalogSales,
       limitedMeta,
-      resaleListings,
+      resaleListings: allResaleListings.slice(offset, offset + limit),
       rapByItem,
+      totalCustomItems: allCustomItems.length,
+      totalResaleListings: allResaleListings.length,
+      limit,
+      offset,
     });
   });
 
@@ -1625,24 +1765,33 @@ export async function startServer(
     if (!auth) { res.status(401).json({ error: 'Sign in to purchase items.' }); return; }
     const { kind, itemId } = req.body || {};
 
-    const out = await repo.withEconomyLock(() => {
-      const user = repo.findUserById(auth.id);
-      if (!user) return { ok: false as const, status: 401, error: 'Sign in to purchase items.' };
-      const r = buyOfficialCatalogItem(repo.state, user, kind, itemId);
-      if (!r.ok) return r;
-      if (r.creatorPayout) {
-        const n = repo.addNotification(
-          r.creatorPayout.creatorId,
-          'sale',
-          `${user.username} bought your T-Shirt "${r.creatorPayout.itemName}"! You earned +${r.creatorPayout.payoutTix} Tix (70% creator share).`
-        );
-        hub.notifyUser(r.creatorPayout.creatorId, n);
-      }
-      return { ok: true as const, user: sanitizeUserForSelf(user, repo), instance: r.instance, instances: r.instances };
-    });
+    try {
+      const out = await repo.withEconomyLock(() => {
+        const user = repo.findUserById(auth.id);
+        if (!user) return { ok: false as const, status: 401, error: 'Sign in to purchase items.' };
+        const r = buyOfficialCatalogItem(repo.state, user, kind, itemId);
+        if (!r.ok) return r;
+        let saleNotification: { creatorId: string; notification: ReturnType<RoadblocksRepository['addNotification']> } | undefined;
+        if (r.creatorPayout) {
+          const n = repo.addNotification(
+            r.creatorPayout.creatorId,
+            'sale',
+            `${user.username} bought your T-Shirt "${r.creatorPayout.itemName}"! You earned +${r.creatorPayout.payoutTix} Tix (70% creator share).`
+          );
+          saleNotification = { creatorId: r.creatorPayout.creatorId, notification: n };
+        }
+        return { ok: true as const, user: sanitizeUserForSelf(user, repo), instance: r.instance, instances: r.instances, saleNotification };
+      });
 
-    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
-    res.json({ ok: true, user: out.user, instance: out.instance, instances: out.instances });
+      if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+      if (out.saleNotification) {
+        hub.notifyUser(out.saleNotification.creatorId, out.saleNotification.notification);
+      }
+      res.json({ ok: true, user: out.user, instance: out.instance, instances: out.instances });
+    } catch (err) {
+      console.error('[catalog/buy] persistence failed:', (err as Error).message);
+      res.status(500).json({ error: 'Database persistence failed. Please try again.' });
+    }
   });
 
   app.post('/api/catalog/resale', rateLimit('economy', 30, 60_000), async (req, res) => {
@@ -1677,25 +1826,35 @@ export async function startServer(
   app.post('/api/catalog/resale/:instanceId/buy', rateLimit('economy', 30, 60_000), async (req, res) => {
     const auth = authUser(req);
     if (!auth) { res.status(401).json({ error: 'Sign in to buy resale items.' }); return; }
-    const out = await repo.withEconomyLock(() => {
-      const buyer = repo.findUserById(auth.id);
-      if (!buyer) return { ok: false as const, status: 401, error: 'Sign in required.' };
-      const r = buyResaleInstance(repo.state, buyer, req.params.instanceId);
-      if (!r.ok) return r;
-      const itemName = getOfficialItemDef(r.instance.itemKey)?.name || r.instance.itemKey;
-      const serialTag = r.instance.serial !== null ? ` (#${r.instance.serial})` : '';
-      const n = repo.addNotification(
-        r.sellerId,
-        'sale',
-        `${buyer.username} bought your Limited ${itemName}${serialTag} for ${r.priceBux} R$! You received +${r.sellerNet} R$ (after 30% fee).`,
-        buyer.username,
-        `#catalog/${encodeURIComponent(r.instance.itemKey)}`
-      );
-      hub.notifyUser(r.sellerId, n);
-      return { ok: true as const, instance: r.instance, user: sanitizeUserForSelf(buyer, repo) };
-    });
-    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
-    res.json({ ok: true, instance: out.instance, user: out.user });
+    try {
+      const out = await repo.withEconomyLock(() => {
+        const buyer = repo.findUserById(auth.id);
+        if (!buyer) return { ok: false as const, status: 401, error: 'Sign in required.' };
+        const r = buyResaleInstance(repo.state, buyer, req.params.instanceId);
+        if (!r.ok) return r;
+        const itemName = getOfficialItemDef(r.instance.itemKey)?.name || r.instance.itemKey;
+        const serialTag = r.instance.serial !== null ? ` (#${r.instance.serial})` : '';
+        const n = repo.addNotification(
+          r.sellerId,
+          'sale',
+          `${buyer.username} bought your Limited ${itemName}${serialTag} for ${r.priceBux} R$! You received +${r.sellerNet} R$ (after 30% fee).`,
+          buyer.username,
+          `#catalog/${encodeURIComponent(r.instance.itemKey)}`
+        );
+        return {
+          ok: true as const,
+          instance: r.instance,
+          user: sanitizeUserForSelf(buyer, repo),
+          saleNotification: { sellerId: r.sellerId, notification: n },
+        };
+      });
+      if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+      hub.notifyUser(out.saleNotification.sellerId, out.saleNotification.notification);
+      res.json({ ok: true, instance: out.instance, user: out.user });
+    } catch (err) {
+      console.error('[catalog/resale/buy] persistence failed:', (err as Error).message);
+      res.status(500).json({ error: 'Database persistence failed. Please try again.' });
+    }
   });
 
   app.get('/api/users/:username/limiteds', (req, res) => {
@@ -1735,62 +1894,78 @@ export async function startServer(
     const auth = authUser(req);
     if (!auth) { res.status(401).json({ error: 'Sign in required.' }); return; }
     const { toUsername, offerInstanceIds, offerBux, requestInstanceIds, requestBux } = req.body || {};
-    const out = await repo.withEconomyLock(() => {
-      const fromUser = repo.findUserById(auth.id);
-      if (!fromUser) return { ok: false as const, status: 401, error: 'Sign in required.' };
-      const toUser = repo.findUserByUsername(String(toUsername || ''));
-      if (!toUser) return { ok: false as const, status: 404, error: 'Recipient not found.' };
-      if (repo.isBlockedBetween(fromUser, toUser)) {
-        return { ok: false as const, status: 403, error: 'Cannot send a trade offer to this player.' };
-      }
-      const r = createTradeOffer(repo.state, fromUser, toUser, {
-        offerInstanceIds: Array.isArray(offerInstanceIds) ? offerInstanceIds : [],
-        offerBux: Number(offerBux) || 0,
-        requestInstanceIds: Array.isArray(requestInstanceIds) ? requestInstanceIds : [],
-        requestBux: Number(requestBux) || 0,
+    try {
+      const out = await repo.withEconomyLock(() => {
+        const fromUser = repo.findUserById(auth.id);
+        if (!fromUser) return { ok: false as const, status: 401, error: 'Sign in required.' };
+        const toUser = repo.findUserByUsername(String(toUsername || ''));
+        if (!toUser) return { ok: false as const, status: 404, error: 'Recipient not found.' };
+        if (repo.isBlockedBetween(fromUser, toUser)) {
+          return { ok: false as const, status: 403, error: 'Cannot send a trade offer to this player.' };
+        }
+        const r = createTradeOffer(repo.state, fromUser, toUser, {
+          offerInstanceIds: offerInstanceIds as string[],
+          offerBux: offerBux as number,
+          requestInstanceIds: requestInstanceIds as string[],
+          requestBux: requestBux as number,
+        });
+        if (!r.ok) return r;
+        const n = repo.addNotification(
+          toUser.id,
+          'trade',
+          `${fromUser.username} sent you a Limited trade offer.`,
+          fromUser.username,
+          '#trades'
+        );
+        return { ok: true as const, trade: r.trade, tradeNotification: { toUserId: toUser.id, notification: n } };
       });
-      if (!r.ok) return r;
-      const n = repo.addNotification(
-        toUser.id,
-        'trade',
-        `${fromUser.username} sent you a Limited trade offer.`,
-        fromUser.username,
-        '#trades'
-      );
-      hub.notifyUser(toUser.id, n);
-      return { ok: true as const, trade: r.trade };
-    });
-    if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
-    res.status(201).json({ ok: true, trade: out.trade });
+      if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+      hub.notifyUser(out.tradeNotification.toUserId, out.tradeNotification.notification);
+      res.status(201).json({ ok: true, trade: out.trade });
+    } catch (err) {
+      console.error('[trades/create] persistence failed:', (err as Error).message);
+      res.status(500).json({ error: 'Database persistence failed. Please try again.' });
+    }
   });
 
   for (const action of ['accept', 'decline', 'cancel'] as const) {
     app.post(`/api/trades/:id/${action}`, rateLimit('economy', 30, 60_000), async (req, res) => {
       const auth = authUser(req);
       if (!auth) { res.status(401).json({ error: 'Sign in required.' }); return; }
-      const out = await repo.withEconomyLock(() => {
-        const actor = repo.findUserById(auth.id);
-        if (!actor) return { ok: false as const, status: 401, error: 'Sign in required.' };
-        const r = respondToTrade(repo.state, actor, req.params.id, action);
-        if (!r.ok) return r;
-        const otherId = actor.id === r.trade.fromUserId ? r.trade.toUserId : r.trade.fromUserId;
-        const verb = action === 'accept' ? 'accepted' : action === 'decline' ? 'declined' : 'cancelled';
-        const n = repo.addNotification(
-          otherId,
-          'trade',
-          `${actor.username} ${verb} your Limited trade.`,
-          actor.username,
-          '#trades'
-        );
-        hub.notifyUser(otherId, n);
-        return { ok: true as const, trade: r.trade, user: sanitizeUserForSelf(actor, repo) };
-      });
-      if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
-      res.json({ ok: true, trade: out.trade, user: out.user });
+      try {
+        const out = await repo.withEconomyLock(() => {
+          const actor = repo.findUserById(auth.id);
+          if (!actor) return { ok: false as const, status: 401, error: 'Sign in required.' };
+          const r = respondToTrade(repo.state, actor, req.params.id, action);
+          if (!r.ok) return r;
+          const otherId = actor.id === r.trade.fromUserId ? r.trade.toUserId : r.trade.fromUserId;
+          const verb = action === 'accept' ? 'accepted' : action === 'decline' ? 'declined' : 'cancelled';
+          const n = repo.addNotification(
+            otherId,
+            'trade',
+            `${actor.username} ${verb} your Limited trade.`,
+            actor.username,
+            '#trades'
+          );
+          return {
+            ok: true as const,
+            trade: r.trade,
+            user: sanitizeUserForSelf(actor, repo),
+            tradeNotification: { otherId, notification: n },
+          };
+        });
+        if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+        hub.notifyUser(out.tradeNotification.otherId, out.tradeNotification.notification);
+        res.json({ ok: true, trade: out.trade, user: out.user });
+      } catch (err) {
+        console.error(`[trades/${action}] persistence failed:`, (err as Error).message);
+        res.status(500).json({ error: 'Database persistence failed. Please try again.' });
+      }
     });
   }
 
   app.post('/api/admin/catalog/promote', rateLimit('economy', 10, 60_000), async (req, res) => {
+    if (!isDirectLocalRequest(req)) { res.status(404).json({ error: 'Not found.' }); return; }
     const adminKey = process.env.ROADBLOCKS_ADMIN_KEY?.trim();
     if (!adminKey) { res.status(404).json({ error: 'Not found.' }); return; }
     const header = String(req.headers.authorization || '');
@@ -1808,7 +1983,7 @@ export async function startServer(
   });
 
   app.get('/api/catalog/:id/comments', (req, res) => {
-    res.json({ comments: repo.state.itemComments[req.params.id] || [] });
+    res.json({ comments: getOwn(repo.state.itemComments, req.params.id) || [] });
   });
 
   const isValidCatalogItemId = (rawId: string): boolean => {
@@ -1817,8 +1992,8 @@ export async function startServer(
     if (/^(hat|face|tshirt)-\d+$/.test(rawId) && getOfficialItemDef(rawId.replace('-', ':'))) return true;
     if (rawId.startsWith('bundle:')) return BUNDLE_DEFS.some((b) => b.id === rawId.slice(7));
     if (BUNDLE_DEFS.some((b) => b.id === rawId)) return true;
-    if (rawId.startsWith('custom-tshirt:')) return Boolean(repo.state.customCatalog[rawId.slice(14)]);
-    if (repo.state.customCatalog[rawId]) return true;
+    if (rawId.startsWith('custom-tshirt:')) return hasOwn(repo.state.customCatalog, rawId.slice(14));
+    if (hasOwn(repo.state.customCatalog, rawId)) return true;
     return false;
   };
 
@@ -1959,6 +2134,37 @@ export async function startServer(
     res.json({ ok: true, removed });
   });
 
+  const cleanupDeletedPlace = async (placeId: string): Promise<void> => {
+    // 1. Close active game rooms for the deleted place (disposes ServerGameRooms, kicks clients, clears PG & peer isolates)
+    hub.closeRoomsForPlace(placeId, 'This Place was deleted.');
+
+    // 2. Clear DataStore world state, globals, leaderboards, and player data for the deleted place
+    try {
+      const version = await datastore.resetWorldState(placeId);
+      hub.broadcastWorldReset(placeId, version);
+    } catch { /* ignore */ }
+    try {
+      const globals = await datastore.loadGlobalData(placeId);
+      for (const k of Object.keys(globals)) {
+        await datastore.saveGlobalKey(placeId, k, null);
+      }
+    } catch { /* ignore */ }
+    try {
+      const boards = await datastore.listPlaceLeaderboards(placeId, 1);
+      for (const bk of Object.keys(boards)) {
+        await datastore.clearLeaderboard(placeId, bk);
+      }
+    } catch { /* ignore */ }
+    try {
+      const players = await datastore.listPlacePlayerData(placeId, 1000);
+      for (const entry of players) {
+        for (const k of Object.keys(entry.data)) {
+          await datastore.deletePlayerKey(placeId, entry.userId, k);
+        }
+      }
+    } catch { /* ignore */ }
+  };
+
   // --- Delete Published Place (creator only) ---
   app.delete('/api/places/:id', rateLimit('publish', 15, 60_000), async (req, res) => {
     const auth = authUser(req);
@@ -1966,15 +2172,16 @@ export async function startServer(
     const out = await repo.withEconomyLock(() => {
       const user = repo.findUserById(auth.id);
       if (!user) return { ok: false as const, status: 401, error: 'Sign in required.' };
-      const existing = repo.state.places[req.params.id];
+      const existing = getOwn(repo.state.places, req.params.id);
       if (!existing) return { ok: false as const, status: 404, error: 'Place not found.' };
       if (existing.creatorId !== user.id) {
         return { ok: false as const, status: 403, error: 'You can only delete your own Place.' };
       }
       repo.deletePlace(req.params.id, user.id);
-      return { ok: true as const };
+      return { ok: true as const, placeId: existing.id };
     });
     if (!out.ok) { res.status(out.status).json({ error: out.error }); return; }
+    await cleanupDeletedPlace(out.placeId);
     res.json({ ok: true });
   });
 
@@ -2123,7 +2330,7 @@ export async function startServer(
 
   app.get('/api/servers', async (_req, res) => res.json({ servers: await hub.getPublicServersAsync() }));
 
-  registerAdminRoutes(app, repo, hub);
+  registerAdminRoutes(app, repo, hub, cleanupDeletedPlace);
 
   // --- Static Built Frontend (dist/) ---
   if (options?.inlineHtml) {

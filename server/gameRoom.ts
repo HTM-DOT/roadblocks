@@ -97,7 +97,7 @@ import {
 import { ALL_BADGES, PLACE_BY_ID, type PlaceId } from '../src/platform/places';
 import { getOfficialPlaceRecord } from '../src/platform/officialPlaces';
 import { buildCorridorRound } from '../src/platform/obbyCorridor';
-import { unpackBricks } from './types';
+import { isUserBanned, unpackBricks } from './types';
 import type {
   DataStoreBackend,
   DataStorePrimitive,
@@ -198,6 +198,8 @@ export interface ServerGameRoomOptions {
   onWorldDelta?: (placeId: string, roomId: string, delta: WorldStateDelta) => void;
   onNotifyUser?: (userId: string, payload: unknown) => void;
   onPlayerSessionEnd?: (userId: string, summary: PlayerRoomSessionSummary) => void;
+  onPlayerLeave?: (clientId: string) => void;
+  onPlayerAvatarUpdate?: (clientId: string, avatar: AvatarConfig | null, customTShirtPixels?: number[] | null) => void;
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
@@ -246,6 +248,7 @@ interface RoomPlayerState {
   avatarWindowStart: number;
   avatarCount: number;
   lastAvatarMs: number;
+  lastCustomTShirtMs: number;
   guiTokens: number; // click token bucket; capacity and refill are GUI_LIMITS.maxClicksPerSec
   guiRefillMs: number;
   stepCredit: number; // token bucket (max 2): +1/tick, allows 1 catch-up step ONLY after a grounded jitter skip
@@ -292,21 +295,21 @@ export function enforceOwnedAvatar(
   const faceDef = FACE_DEFS.find((f) => f.id === av.face);
   const tshirtDef = TSHIRT_DEFS.find((t) => t.id === av.tshirt);
   if (!userId) {
-    if (hatDef && !isItemFree(hatDef)) av.hat = 0;
-    if (faceDef && !isItemFree(faceDef)) av.face = 0;
-    if (tshirtDef && !isItemFree(tshirtDef)) av.tshirt = 0;
+    if (av.hat !== 0 && (!hatDef || !isItemFree(hatDef))) av.hat = 0;
+    if (av.face !== 0 && (!faceDef || !isItemFree(faceDef))) av.face = 0;
+    if (av.tshirt !== 0 && (!tshirtDef || !isItemFree(tshirtDef))) av.tshirt = 0;
     return av;
   }
   const user = repo.findUserById(userId);
   if (!user) {
-    if (hatDef && !isItemFree(hatDef)) av.hat = 0;
-    if (faceDef && !isItemFree(faceDef)) av.face = 0;
-    if (tshirtDef && !isItemFree(tshirtDef)) av.tshirt = 0;
+    if (av.hat !== 0 && (!hatDef || !isItemFree(hatDef))) av.hat = 0;
+    if (av.face !== 0 && (!faceDef || !isItemFree(faceDef))) av.face = 0;
+    if (av.tshirt !== 0 && (!tshirtDef || !isItemFree(tshirtDef))) av.tshirt = 0;
     return av;
   }
-  if (!user.ownedHats.includes(av.hat) && hatDef && !isItemFree(hatDef)) av.hat = user.avatar.hat;
-  if (!user.ownedFaces.includes(av.face) && faceDef && !isItemFree(faceDef)) av.face = user.avatar.face;
-  if (!user.ownedTShirts.includes(av.tshirt) && tshirtDef && !isItemFree(tshirtDef)) av.tshirt = user.avatar.tshirt;
+  if (!user.ownedHats.includes(av.hat) && av.hat !== 0 && (!hatDef || !isItemFree(hatDef))) av.hat = user.avatar.hat;
+  if (!user.ownedFaces.includes(av.face) && av.face !== 0 && (!faceDef || !isItemFree(faceDef))) av.face = user.avatar.face;
+  if (!user.ownedTShirts.includes(av.tshirt) && av.tshirt !== 0 && (!tshirtDef || !isItemFree(tshirtDef))) av.tshirt = user.avatar.tshirt;
   return av;
 }
 
@@ -355,6 +358,7 @@ export class ServerGameRoom {
   private readonly slotToClient = new Map<number, string>();
   private readonly disconnectedSlots = new Map<number, DisconnectedSlotState>();
   private rapierBackend: RapierPhysicsBackend | null = null;
+  private rapierGen = 0;
   private tickTimer: ReturnType<typeof setInterval> | null = null;
   private tickCounter = 0;
   private lastWallMs = 0;
@@ -371,6 +375,8 @@ export class ServerGameRoom {
   private readonly onWorldDelta: ServerGameRoomOptions['onWorldDelta'];
   private readonly onNotifyUser: ServerGameRoomOptions['onNotifyUser'];
   private readonly onPlayerSessionEnd: ServerGameRoomOptions['onPlayerSessionEnd'];
+  private readonly onPlayerLeave: ServerGameRoomOptions['onPlayerLeave'];
+  private readonly onPlayerAvatarUpdate: ServerGameRoomOptions['onPlayerAvatarUpdate'];
   private readonly persistentWorld: boolean;
   private persistenceReadyPromise: Promise<void> | null = null;
   private readonly playerData = new Map<number, PlayerDataSlot>(); // slot -> cache
@@ -424,6 +430,8 @@ export class ServerGameRoom {
     this.onWorldDelta = options.onWorldDelta;
     this.onNotifyUser = options.onNotifyUser;
     this.onPlayerSessionEnd = options.onPlayerSessionEnd;
+    this.onPlayerLeave = options.onPlayerLeave;
+    this.onPlayerAvatarUpdate = options.onPlayerAvatarUpdate;
     this.persistentWorld = Boolean(this.repo.state.places[placeId]?.persistentWorld);
     this.world = new WorldState();
     this.world.botCount = 0;
@@ -448,8 +456,12 @@ export class ServerGameRoom {
         const now = Date.now();
         if (now - p.joinedAtMs < 20_000 || now - p.lastActiveInputMs > 15_000) return;
         const rawAmt = Number(amount);
-        if (!Number.isFinite(rawAmt)) return;
-        const safeAmt = Math.max(1, Math.min(SCRIPT_TIX_MAX_PER_CALL, Math.round(rawAmt)));
+        if (!Number.isFinite(rawAmt) || rawAmt <= 0) return;
+        const rounded = Math.round(rawAmt);
+        if (rounded <= 0) return;
+        const safeAmt = Math.min(SCRIPT_TIX_MAX_PER_CALL, rounded);
+        const preUser = this.repo.findUserById(p.userId);
+        if (!preUser || preUser.isOfficial || isUserBanned(preUser, now)) return;
         if (userHourlyScriptTix.size > SCRIPT_TIX_PRUNE_THRESHOLD) {
           pruneExpiredScriptTix(now);
         }
@@ -460,18 +472,26 @@ export class ServerGameRoom {
         }
         if (rec.earned + safeAmt > SCRIPT_TIX_HOURLY_CAP) return;
         const userId = p.userId;
-        rec.earned += safeAmt;
+        const reservedRec = rec;
+        reservedRec.earned += safeAmt;
         void this.repo.withEconomyLock(() => {
           const user = this.repo.findUserById(userId);
-          if (!user || user.isOfficial) return;
+          if (!user || user.isOfficial || isUserBanned(user, now)) {
+            reservedRec.earned = Math.max(0, reservedRec.earned - safeAmt);
+            return;
+          }
           const legacyLoginDate = user.lastActivePlayDate === undefined ? user.lastLoginDate : undefined;
           user.dailyEconomy = ensureDailyEconomyState(user.dailyEconomy, todayUtcStr(now), legacyLoginDate);
           const remaining = Math.max(0, SCRIPT_TIX_DAILY_CAP - user.dailyEconomy.scriptTix);
           const granted = Math.min(safeAmt, remaining);
+          if (granted < safeAmt) {
+            reservedRec.earned = Math.max(0, reservedRec.earned - (safeAmt - granted));
+          }
           if (granted <= 0) return;
           user.tix += granted;
           user.dailyEconomy.scriptTix += granted;
         }).catch((err) => {
+          reservedRec.earned = Math.max(0, reservedRec.earned - safeAmt);
           console.error('[GameRoom] onAwardTix economy lock failed:', err);
         });
       },
@@ -668,40 +688,45 @@ export class ServerGameRoom {
         const p = this.players.get(cid);
         if (!p || !p.userId) return;
         const userId = p.userId;
-        const applyBadge = (): boolean => {
-          const user = this.repo.state.users[userId];
-          if (!user || user.isOfficial) return false;
-          if (user.badges[def.id]) return false;
-          user.badges[def.id] = true;
-          user.tix += def.rewardTix;
-          user.roadbux += def.rewardBux;
-          const n = this.repo.addNotification(
-            user.id,
-            'badge',
-            `Badge Unlocked: ${def.name} (+${def.rewardTix} Tix, +${def.rewardBux} R$)`
-          );
+        const deliverBadgeNotif = (notif: ReturnType<RoadblocksRepository['addNotification']>) => {
           if (this.onNotifyUser) {
-            this.onNotifyUser(user.id, n);
+            this.onNotifyUser(userId, notif);
           } else {
             this.transport.sendBinaryToClient(
               cid,
               Buffer.from(encodeScriptHudPacket(2, `Badge Unlocked: ${def.name} (+${def.rewardTix} Tix, +${def.rewardBux} R$)`))
             );
           }
-          return true;
+        };
+        const applyBadge = (): ReturnType<RoadblocksRepository['addNotification']> | null => {
+          const user = this.repo.state.users[userId];
+          if (!user || user.isOfficial) return null;
+          if (user.badges[def.id]) return null;
+          user.badges[def.id] = true;
+          user.tix += def.rewardTix;
+          user.roadbux += def.rewardBux;
+          return this.repo.addNotification(
+            user.id,
+            'badge',
+            `Badge Unlocked: ${def.name} (+${def.rewardTix} Tix, +${def.rewardBux} R$)`
+          );
         };
         if (this.repo.storageKind === 'postgres') {
-          void this.repo.withEconomyLock(() => {
-            applyBadge();
+          void this.repo.withEconomyLock(() => applyBadge()).then((notif) => {
+            if (notif) deliverBadgeNotif(notif);
           }).catch((err) => {
             console.error('[GameRoom] onAwardBadge economy lock failed:', err);
           });
-        } else if (applyBadge()) {
-          void this.repo.withEconomyLock(() => {
-            // Serialized flush under economy lock
-          }).catch((err) => {
-            console.error('[GameRoom] onAwardBadge economy lock failed:', err);
-          });
+        } else {
+          const notif = applyBadge();
+          if (notif) {
+            deliverBadgeNotif(notif);
+            void this.repo.withEconomyLock(() => {
+              // Serialized flush under economy lock
+            }).catch((err) => {
+              console.error('[GameRoom] onAwardBadge economy lock failed:', err);
+            });
+          }
         }
       },
     });
@@ -834,6 +859,7 @@ export class ServerGameRoom {
     this.latestTagState.clear();
     this.pendingTagOps.length = 0;
     this.clearPoseHistory();
+    this.rapierGen++;
     this.rapierBackend?.dispose();
     this.rapierBackend = null;
     this.world.physicsBackend = null;
@@ -866,8 +892,10 @@ export class ServerGameRoom {
       }
     }
     if (!needsRapier) return;
+    const gen = ++this.rapierGen;
     void initRapierPhysics().then((ok) => {
-      if (!ok || this.disposed) return;
+      if (!ok || this.disposed || this.rapierGen !== gen) return;
+      this.rapierBackend?.dispose();
       this.rapierBackend = new RapierPhysicsBackend();
       this.world.physicsBackend = this.rapierBackend;
     });
@@ -973,6 +1001,7 @@ export class ServerGameRoom {
 
     const existingCid = this.slotToClient.get(slot);
     const existingPlayer = existingCid ? this.players.get(existingCid) : undefined;
+    let preservedPlayerData: PlayerDataSlot | null = null;
     if (
       !restoredState &&
       isRejoin &&
@@ -980,6 +1009,14 @@ export class ServerGameRoom {
       (existingPlayer.userId ?? '') === (userId ?? '') &&
       (existingPlayer.userId !== null || existingPlayer.username === safeName)
     ) {
+      if (existingPlayer.userId && this.onPlayerSessionEnd) {
+        this.onPlayerSessionEnd(existingPlayer.userId, this.extractSessionSummary(existingPlayer));
+      }
+      const existingData = this.playerData.get(slot);
+      if (existingData && existingData.userId === existingPlayer.userId) {
+        preservedPlayerData = existingData;
+        this.flushPlayer(existingData);
+      }
       restoredState = {
         userId: existingPlayer.userId,
         username: existingPlayer.username,
@@ -998,11 +1035,17 @@ export class ServerGameRoom {
     }
 
     this.resetPlayerSlot(slot);
+    const mergedPlayerData = preservedPlayerData
+      ? { ...(load?.data ?? {}), ...preservedPlayerData.data }
+      : (load?.data ?? {});
     this.playerData.set(slot, {
       userId,
-      data: load?.data ?? {},
-      dirty: false,
-      persistable: Boolean(this.datastore && userId && load && !load.failed),
+      data: mergedPlayerData,
+      dirty: preservedPlayerData ? preservedPlayerData.dirty : false,
+      persistable: Boolean(
+        (preservedPlayerData && preservedPlayerData.persistable) ||
+        (this.datastore && userId && load && !load.failed)
+      ),
     });
     this.players.set(clientId, {
       clientId,
@@ -1031,6 +1074,7 @@ export class ServerGameRoom {
       avatarWindowStart: now,
       avatarCount: 0,
       lastAvatarMs: 0,
+      lastCustomTShirtMs: 0,
       guiTokens: GUI_LIMITS.maxClicksPerSec,
       guiRefillMs: now,
       stepCredit: 0,
@@ -1292,12 +1336,17 @@ export class ServerGameRoom {
 
   private flushLeaderboardWrite(w: LeaderboardWrite): void {
     if (!this.datastore || w.score === w.written) return;
-    w.written = w.score;
+    const targetScore = w.score;
+    const prevWritten = w.written;
+    w.written = targetScore;
     w.lastAt = Date.now();
     const write = this.track(
       this.datastore
-        .setLeaderboardScore(this.placeId, w.board, w.userId, w.username, w.score)
-        .catch((err) => console.error(`[datastore] leaderboard write failed (${this.placeId}):`, err))
+        .setLeaderboardScore(this.placeId, w.board, w.userId, w.username, targetScore)
+        .catch((err) => {
+          if (w.written === targetScore) w.written = prevWritten;
+          console.error(`[datastore] leaderboard write failed (${this.placeId}):`, err);
+        })
     );
     void write.then(() => this.refreshLeaderboardBoard(w.board));
   }
@@ -1399,6 +1448,7 @@ export class ServerGameRoom {
     this.pendingTagOps.length = 0;
     this.clearPoseHistory();
     // The Rapier world still holds the old bricks; loadPlaceWorld rebuilds one if the new map needs it.
+    this.rapierGen++;
     this.rapierBackend?.dispose();
     this.rapierBackend = null;
     this.world.physicsBackend = null;
@@ -1434,6 +1484,20 @@ export class ServerGameRoom {
     for (const [tag, e] of Object.entries(tagState)) {
       const prev = this.latestTagState.get(tag);
       const st: TagStateRecord = {
+        active: e.active !== undefined ? e.active : prev?.active,
+        color: e.color !== undefined ? e.color : prev?.color,
+        alpha: e.alpha !== undefined ? e.alpha : prev?.alpha,
+        solid: e.solid !== undefined ? e.solid : prev?.solid,
+        anchored: e.anchored !== undefined ? e.anchored : prev?.anchored,
+        kill: e.kill !== undefined ? e.kill : prev?.kill,
+        pos: e.pos !== undefined ? e.pos : prev?.pos,
+        mat: e.mat !== undefined ? e.mat : prev?.mat,
+        scale: e.scale !== undefined ? e.scale : prev?.scale,
+        rotDelta: e.rot !== undefined ? e.rot : prev?.rotDelta,
+        moveOffset: e.moveOffset !== undefined ? e.moveOffset : (e.pos !== undefined ? undefined : prev?.moveOffset),
+      };
+      this.latestTagState.set(tag, st);
+      const deltaRec: TagStateRecord = {
         active: e.active,
         color: e.color,
         alpha: e.alpha,
@@ -1443,14 +1507,12 @@ export class ServerGameRoom {
         pos: e.pos,
         mat: e.mat,
         scale: e.scale,
-        rotDelta: e.rot,
-        moveOffset: e.moveOffset,
+        rotDelta: e.rot !== undefined ? ((e.rot - (prev?.rotDelta ?? 0)) & 3) : 0,
       };
-      this.latestTagState.set(tag, st);
-      ops.push(...this.tagRecordOps(tag, { ...st, rotDelta: ((e.rot ?? 0) - (prev?.rotDelta ?? 0)) & 3 }));
+      ops.push(...this.tagRecordOps(tag, deltaRec));
       // A saved position resets the brick first, so its full saved offset is applied on top of it.
       const from = e.pos !== undefined ? [0, 0, 0] : (prev?.moveOffset ?? [0, 0, 0]);
-      const cur = e.moveOffset ?? [0, 0, 0];
+      const cur = e.moveOffset !== undefined ? e.moveOffset : (e.pos !== undefined ? [0, 0, 0] : from);
       const step = [cur[0] - from[0], cur[1] - from[1], cur[2] - from[2]];
       if (step.some((v) => v !== 0)) ops.push({ op: TAG_OP_MOVE, tag, a: step[0], b: step[1], c: step[2] });
     }
@@ -1728,7 +1790,7 @@ export class ServerGameRoom {
       const btns = inpButtons & 0xff;
       const isRelease = mx === 0 && mz === 0 && btns === 0;
 
-      // Anti-exploit rate limit: max 35 input packets/sec, NEVER drop key-release packets
+      // Anti-exploit rate limit: max 35 input packets/sec, allow bounded genuine key-release transitions
       if (now - p.inputWindowStart >= 1000) {
         p.inputWindowStart = now;
         p.inputCount = 0;
@@ -1809,7 +1871,7 @@ export class ServerGameRoom {
 
       let o = 2; // byte 1 is senderSlot (ignored — server uses authoritative p.slot!)
       const nLen = Math.min(48, view.getUint8(o++));
-      if (o + nLen >= buf.byteLength) return;
+      if (o + nLen > buf.byteLength) return;
       const evName = TEXT_DEC.decode(buf.subarray(o, o + nLen)).trim();
       o += nLen;
       const pLen = o < buf.byteLength ? Math.min(160, view.getUint8(o++)) : 0;
@@ -1909,12 +1971,13 @@ export class ServerGameRoom {
       const av = this.enforceOwnedAvatar(p.userId, unpackAvatarBytes(buf, 2));
       this.world.setPlayerAvatar(s, av);
       this.transport.broadcastBinaryToRoom(Buffer.from(encodeAvatarPacket(s, av, p.username)));
+      this.onPlayerAvatarUpdate?.(clientId, av);
       return;
     }
 
     if (kind === PKT_CUSTOM_TSHIRT && buf.byteLength >= 258) {
-      if (now - p.lastAvatarMs < 1000) return;
-      p.lastAvatarMs = now;
+      if (now - p.lastCustomTShirtMs < 1000) return;
+      p.lastCustomTShirtMs = now;
       // Only allow custom T-shirt pixels from verified user's equipped custom catalog item
       if (p.userId) {
         const user = this.repo.findUserById(p.userId);
@@ -1922,12 +1985,38 @@ export class ServerGameRoom {
         if (!item || !Array.isArray(item.pixels16) || !shirtRes(item.pixels16.length)) return;
         this.world.setPlayerCustomTShirt(s, item.pixels16);
         this.transport.broadcastBinaryToRoom(Buffer.from(encodeCustomTShirtPacket(s, item.pixels16)));
+        this.onPlayerAvatarUpdate?.(clientId, null, item.pixels16);
       }
       return;
     }
 
     if (kind === PKT_LEAVE) {
-      this.removePlayer(clientId);
+      if (this.onPlayerLeave) {
+        this.onPlayerLeave(clientId);
+      } else {
+        this.removePlayer(clientId);
+      }
+    }
+  }
+
+  public updatePlayerAvatar(clientId: string, avatar: AvatarConfig, customTShirtPixels?: number[] | null): void {
+    if (this.disposed) return;
+    const p = this.players.get(clientId);
+    if (!p) return;
+    const s = p.slot;
+    const safeAv = this.enforceOwnedAvatar(p.userId, avatar);
+    this.world.setPlayerAvatar(s, safeAv);
+    this.transport.broadcastBinaryToRoom(Buffer.from(encodeAvatarPacket(s, safeAv, p.username)));
+    if (customTShirtPixels !== undefined) {
+      const verified = customTShirtPixels
+        ? resolveOwnedCustomTShirt(this.repo, p.userId, customTShirtPixels)
+        : null;
+      if (verified) {
+        this.world.setPlayerCustomTShirt(s, verified);
+        this.transport.broadcastBinaryToRoom(Buffer.from(encodeCustomTShirtPacket(s, verified)));
+      } else {
+        this.world.pHasCustomTShirt[s] = 0;
+      }
     }
   }
 
@@ -2013,6 +2102,9 @@ export class ServerGameRoom {
             this.world.inMoveZ[s] = 0;
           }
           this.world.pSkipStep[s] = pause ? 1 : 0;
+          if (!pause && p.lastSeq > 0 && now - p.lastInputMs < 250 && this.world.pGrounded[s] === 0) {
+            p.airborneEmptySteps = Math.min(2, p.airborneEmptySteps + 1);
+          }
           p.stepCredit = Math.max(0, p.stepCredit - 1);
         }
       }
@@ -2092,7 +2184,15 @@ export class ServerGameRoom {
         for (const p of this.players.values()) {
           p.obbyRunStartMs = nextRoundMs;
         }
+        this.clearPoseHistory();
+        this.rapierGen++;
+        this.rapierBackend?.dispose();
+        this.rapierBackend = null;
+        this.world.physicsBackend = null;
         loadMap(this.world, next);
+        this.maybeInitRapier();
+        this.world.bSyncAllDynTicks = 6;
+        this.world.bSyncAllBricksTicks = 30;
         this.transport.broadcastBinaryToRoom(
           Buffer.from(
             encodeRoundPacket(
@@ -2307,6 +2407,7 @@ export class ServerGameRoom {
     // Runs its synchronous part (snapshots of the caches) before the maps are cleared below.
     const flushPromise = this.flushAllPersistence();
     this.disposeFlushPromise = flushPromise;
+    this.rapierGen++;
     this.rapierBackend?.dispose();
     this.rapierBackend = null;
     this.players.clear();

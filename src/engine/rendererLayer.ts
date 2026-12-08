@@ -23,6 +23,8 @@ export class GraphicsLayer implements IRenderer {
   private height: number;
   private recovering = false;
   private disposed = false;
+  private webgpuRecoveryAttempts = 0;
+  private static readonly MAX_WEBGPU_RECOVERY_ATTEMPTS = 1;
 
   private constructor(
     canvas: HTMLCanvasElement,
@@ -123,22 +125,25 @@ export class GraphicsLayer implements IRenderer {
     if (this.disposed || this.recovering) return;
     this.recovering = true;
     try {
-      // Attempt one clean WebGPU device rebuild first
-      const rebuilt = await WebGPURenderer.create(this.canvas, () => this.handleWebGPULost());
-      if (this.disposed) {
-        rebuilt?.dispose();
-        return;
-      }
-      if (rebuilt) {
-        const prev = this.active;
-        this.active = rebuilt;
-        if (prev instanceof WebGPURenderer) {
-          prev.dispose(false);
-        } else {
-          prev.dispose();
+      // Attempt a bounded WebGPU device rebuild first before falling back to WebGL2
+      if (this.webgpuRecoveryAttempts < GraphicsLayer.MAX_WEBGPU_RECOVERY_ATTEMPTS) {
+        this.webgpuRecoveryAttempts++;
+        const rebuilt = await WebGPURenderer.create(this.canvas, () => this.handleWebGPULost());
+        if (this.disposed) {
+          rebuilt?.dispose();
+          return;
         }
-        this.active.resize(this.width, this.height);
-        return;
+        if (rebuilt) {
+          const prev = this.active;
+          this.active = rebuilt;
+          if (prev instanceof WebGPURenderer) {
+            prev.dispose(false);
+          } else {
+            prev.dispose();
+          }
+          this.active.resize(this.width, this.height);
+          return;
+        }
       }
       // Compatibility fallback to WebGL2 on a freshly cloned canvas if WebGPU cannot recover
       const parent = this.canvas.parentElement;
@@ -152,8 +157,12 @@ export class GraphicsLayer implements IRenderer {
           this.active = glRenderer;
           this.active.resize(this.width, this.height);
           this.onCanvasReplaced?.(replacement);
+          return;
         }
       }
+      // Detached canvas or WebGL2 fallback unavailable: dispose the dead WebGPU renderer cleanly
+      this.disposed = true;
+      this.active.dispose();
     } finally {
       this.recovering = false;
     }

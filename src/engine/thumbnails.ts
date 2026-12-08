@@ -237,10 +237,10 @@ function renderSceneToDataUrl(
   mat4LookAt(
     lightViewMat,
     target[0] + sd[0] * 100,
-    4 + sd[1] * 100,
+    target[1] + sd[1] * 100,
     target[2] + sd[2] * 100,
     target[0],
-    4,
+    target[1],
     target[2],
     upX,
     upY,
@@ -274,7 +274,7 @@ function renderSceneToDataUrl(
   } catch {
     return '';
   } finally {
-    scheduleIdleDispose();
+    if (placeRenderDepth === 0) scheduleIdleDispose();
   }
 }
 
@@ -289,7 +289,7 @@ function extractInitialAtmosphere(scripts?: readonly BlockScriptDoc[]): string {
       for (let b = 1; b < stack.length; b++) {
         if (stack[b]?.op === 'w_atmosphere') {
           const preset = String(stack[b].fields?.preset ?? '');
-          if (preset && preset !== 'auto' && preset in ATMOSPHERE_PRESETS) return preset;
+          if (preset && preset !== 'auto' && Object.prototype.hasOwnProperty.call(ATMOSPHERE_PRESETS, preset)) return preset;
         }
       }
     }
@@ -340,6 +340,8 @@ async function stagePlaceScene(placeId: PlaceId): Promise<void> {
     );
     const initAtmos = extractInitialAtmosphere(rec.scripts);
     if (initAtmos) world.atmospherePreset = initAtmos;
+  } else {
+    world.resetPools();
   }
   world.pConnected.fill(0);
   world.pAlive.fill(0);
@@ -419,8 +421,11 @@ export async function renderPlaceThumbnails(placeId: PlaceId, force = false): Pr
     }
   } finally {
     placeRenderDepth--;
-    if (placeRenderDepth === 0 && (portraitQueueHigh.length > 0 || portraitQueueNormal.length > 0)) {
-      schedulePortraitFlush();
+    if (placeRenderDepth === 0) {
+      if (portraitQueueHigh.length > 0 || portraitQueueNormal.length > 0) {
+        schedulePortraitFlush();
+      }
+      scheduleIdleDispose();
     }
   }
   lastThumbGenMs = +(performance.now() - t0).toFixed(1);
@@ -447,8 +452,11 @@ export async function renderPlaceHeroThumbnail(placeId: PlaceId): Promise<string
     dataUrl = renderSceneToDataUrl(THUMB_W, THUMB_H, pose.eye, pose.target, 56, 2.4);
   } finally {
     placeRenderDepth--;
-    if (placeRenderDepth === 0 && (portraitQueueHigh.length > 0 || portraitQueueNormal.length > 0)) {
-      schedulePortraitFlush();
+    if (placeRenderDepth === 0) {
+      if (portraitQueueHigh.length > 0 || portraitQueueNormal.length > 0) {
+        schedulePortraitFlush();
+      }
+      scheduleIdleDispose();
     }
   }
   const key = `roadblocks_thumb_${THUMB_VERSION}_${placeId}_0`;
@@ -583,8 +591,16 @@ function flushPortraitQueue(): void {
     const job = portraitQueueHigh.length > 0 ? portraitQueueHigh.shift()! : portraitQueueNormal.shift()!;
     inflightPortraits.delete(job.key);
 
-    // Filter out aborted waiters before spending GPU time
-    const activeWaiters = job.waiters.filter((w) => !w.signal?.aborted);
+    // Resolve aborted waiters immediately with '' and filter them out before spending GPU time
+    const activeWaiters: typeof job.waiters = [];
+    for (let i = 0; i < job.waiters.length; i++) {
+      const w = job.waiters[i];
+      if (w.signal?.aborted) {
+        w.resolve('');
+      } else {
+        activeWaiters.push(w);
+      }
+    }
     if (activeWaiters.length === 0) continue;
 
     let url = lruGet(memPortraitCache, job.key) ?? '';
@@ -910,6 +926,7 @@ export function disposeThumbnailRenderer(): void {
   }
   scratchWorld = null;
   scratchBatches = null;
+  scratchWorldEpoch++;
 }
 
 /**
@@ -927,7 +944,7 @@ export function renderCustomPlaceThumb(
   world.pAlive.fill(0);
   const list = Array.isArray(bricks) ? bricks : unpackBricks(bricks as PackedPlaceBricks);
   loadCustomPlace(world, list, [1]);
-  if (atmospherePreset && atmospherePreset in ATMOSPHERE_PRESETS) {
+  if (atmospherePreset && Object.prototype.hasOwnProperty.call(ATMOSPHERE_PRESETS, atmospherePreset)) {
     world.atmospherePreset = atmospherePreset;
   }
   world.simTime = 1.5;

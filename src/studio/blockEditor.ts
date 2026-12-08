@@ -278,13 +278,21 @@ export class VisualBlockEditor {
         this.notify('Click a socket first or drag this block into a slot.');
         return;
       }
+      const activeSc = this.getActiveScript();
+      const liveNode = activeSc ? this.findBlockById(activeSc.stacks, this.armedSocket.node.id) : null;
+      if (!liveNode) {
+        this.armedSocket = null;
+        this.clearArmedVisual();
+        this.notify('Click a socket first or drag this block into a slot.');
+        return;
+      }
       if (this.armedSocket.boolOnly && spec.shape !== 'boolean') {
         this.notify('This socket requires a boolean (diamond) condition block.');
         return;
       }
       this.pushUndoSnapshot();
-      if (!this.armedSocket.node.inputs) this.armedSocket.node.inputs = {};
-      this.armedSocket.node.inputs[this.armedSocket.fieldName] = makeBlock(op);
+      if (!liveNode.inputs) liveNode.inputs = {};
+      liveNode.inputs[this.armedSocket.fieldName] = makeBlock(op);
       this.armedSocket = null;
       this.clearArmedVisual();
       this.commit(this.getScripts());
@@ -345,6 +353,13 @@ export class VisualBlockEditor {
       this.activeSlot = null;
     } else if (!activeScript) {
       this.activeSlot = null;
+    }
+    if (activeScript && this.armedSocket) {
+      const liveArmed = this.findBlockById(activeScript.stacks, this.armedSocket.node.id);
+      if (!liveArmed) this.armedSocket = null;
+      else this.armedSocket.node = liveArmed;
+    } else if (!activeScript) {
+      this.armedSocket = null;
     }
 
     const shell = document.createElement('div');
@@ -954,6 +969,15 @@ export class VisualBlockEditor {
         if (curStackIdx < 0) return;
         this.pushUndoSnapshot(latest);
         curScript.stacks.splice(curStackIdx, 1);
+        if (curStackIdx < this.activeStackIdx) {
+          this.activeStackIdx--;
+        } else if (this.activeStackIdx >= curScript.stacks.length) {
+          this.activeStackIdx = Math.max(0, curScript.stacks.length - 1);
+        }
+        if (this.armedSocket && !this.findBlockById(curScript.stacks, this.armedSocket.node.id)) {
+          this.armedSocket = null;
+          this.clearArmedVisual();
+        }
         this.commit(latest);
         this.cb.onToast?.('Deleted block stack.');
         return;
@@ -962,6 +986,11 @@ export class VisualBlockEditor {
       parentList.splice(idx, 1);
       if (this.activeSlot?.blockId === node.id) {
         this.activeSlot = null;
+      }
+      const activeStacks = allScripts[this.activeScriptIdx]?.stacks ?? [];
+      if (this.armedSocket && !this.findBlockById(activeStacks, this.armedSocket.node.id)) {
+        this.armedSocket = null;
+        this.clearArmedVisual();
       }
       this.commit(allScripts);
     };
@@ -1185,8 +1214,18 @@ export class VisualBlockEditor {
         el.setAttribute('list', 'rb-brick-tags-datalist');
       }
       el.onchange = () => {
-        this.pushUndoSnapshot(allScripts);
-        node.fields[f.name] = f.kind === 'number' ? Number(el.value) : el.value;
+        if (f.kind === 'number') {
+          const n = Number(el.value);
+          if (el.value.trim() === '' || !Number.isFinite(n)) {
+            el.value = String(node.fields[f.name] ?? f.default ?? 0);
+            return;
+          }
+          this.pushUndoSnapshot(allScripts);
+          node.fields[f.name] = n;
+        } else {
+          this.pushUndoSnapshot(allScripts);
+          node.fields[f.name] = el.value;
+        }
         this.commit(allScripts);
       };
       ctrl = el;

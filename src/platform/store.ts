@@ -120,6 +120,7 @@ export function getOrCreateDefaultPlayerName(): string {
 
 function createDefaultOfflineProfile(): OfflineProfile {
   const host = typeof window !== 'undefined' && window.location.hostname ? window.location.hostname : 'localhost';
+  const proto = typeof window !== 'undefined' && window.location.protocol === 'https:' ? 'https:' : 'http:';
   const today = todayUtcStr();
   return {
     username: getOrCreateDefaultPlayerName(),
@@ -156,7 +157,7 @@ function createDefaultOfflineProfile(): OfflineProfile {
       volume: 0.8,
       shiftLock: false,
       showPerfHud: false,
-      lanSignalUrl: `http://${host}:3001`,
+      lanSignalUrl: `${proto}//${host}:3001`,
     },
   };
 }
@@ -177,10 +178,25 @@ export class OfflineSandboxStore {
       const raw = localStorage.getItem(OFFLINE_STORAGE_KEY);
       if (!raw) return def;
       const parsed = JSON.parse(raw) as Partial<OfflineProfile>;
+      const safeNonNegInt = (v: unknown, fallback: number): number =>
+        typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : fallback;
+      const rawVisits = parsed.stats?.visitsByPlace;
+      const visitsByPlace: Record<string, number> = {};
+      if (rawVisits && typeof rawVisits === 'object') {
+        for (const [k, v] of Object.entries(rawVisits)) {
+          const n = safeNonNegInt(v, -1);
+          if (n >= 0) visitsByPlace[k] = n;
+        }
+      }
+      const rawObbyBest = parsed.stats?.obbyBestSec;
+      const obbyBestSec =
+        typeof rawObbyBest === 'number' && Number.isFinite(rawObbyBest) && rawObbyBest > 0 ? rawObbyBest : null;
       return {
         ...def,
         ...parsed,
         username: sanitizeOfflineUsername(parsed.username) ?? def.username,
+        tix: safeNonNegInt(parsed.tix, def.tix),
+        roadbux: safeNonNegInt(parsed.roadbux, def.roadbux),
         avatar: sanitizeAvatar(parsed.avatar),
         ownedHats: Array.isArray(parsed.ownedHats) ? Array.from(new Set([0, 1, 2, ...parsed.ownedHats])) : def.ownedHats,
         ownedFaces: Array.isArray(parsed.ownedFaces) ? Array.from(new Set([0, 1, 2, 3, 4, 5, ...parsed.ownedFaces])) : def.ownedFaces,
@@ -191,7 +207,11 @@ export class OfflineSandboxStore {
         stats: {
           ...def.stats,
           ...(parsed.stats || {}),
-          visitsByPlace: { ...(parsed.stats?.visitsByPlace || {}) },
+          totalWins: safeNonNegInt(parsed.stats?.totalWins, 0),
+          totalKos: safeNonNegInt(parsed.stats?.totalKos, 0),
+          roundsPlayed: safeNonNegInt(parsed.stats?.roundsPlayed, 0),
+          obbyBestSec,
+          visitsByPlace,
           recentlyPlayed: Array.isArray(parsed.stats?.recentlyPlayed) ? parsed.stats.recentlyPlayed : [],
         },
         lastLoginDate: parsed.lastLoginDate || def.lastLoginDate,
@@ -325,17 +345,20 @@ export class OfflineSandboxStore {
 
   public isFaceUnlocked(faceId: number): boolean {
     const def = FACE_DEFS.find((f) => f.id === faceId);
-    if (!def || isItemFree(def)) return true;
+    if (!def) return false;
+    if (isItemFree(def)) return true;
     return this.profile.ownedFaces.includes(faceId);
   }
 
   public isTShirtUnlocked(tshirtId: number): boolean {
     const def = TSHIRT_DEFS.find((t) => t.id === tshirtId);
-    if (!def || isItemFree(def)) return true;
+    if (!def) return false;
+    if (isItemFree(def)) return true;
     return this.profile.ownedTShirts.includes(tshirtId);
   }
 
   public spendCurrency(tix: number, roadbux: number): boolean {
+    if (!Number.isFinite(tix) || !Number.isFinite(roadbux) || tix < 0 || roadbux < 0) return false;
     if (this.profile.tix < tix || this.profile.roadbux < roadbux) return false;
     this.profile.tix -= tix;
     this.profile.roadbux -= roadbux;
@@ -519,7 +542,7 @@ export class OfflineSandboxStore {
     if (!clean) return;
     const list = [...(this.profile.guestbook[placeId] || [])];
     list.unshift({
-      id: 'gb-' + Date.now().toString(36),
+      id: 'gb-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6),
       author: this.profile.username,
       avatar: { ...this.profile.avatar },
       text: clean,
@@ -561,7 +584,11 @@ export class OfflineSandboxStore {
   }
 
   public claimOfflineDailyBonus(): { awarded: boolean; streak: number; bonusTix: number } {
-    this.profile.dailyQuests = ensureDailyQuestState(this.profile.dailyQuests, todayUtcStr());
+    const next = ensureDailyQuestState(this.profile.dailyQuests, todayUtcStr());
+    if (next.date !== this.profile.dailyQuests?.date) {
+      this.profile.dailyQuests = next;
+      this.save();
+    }
     return { awarded: false, streak: Math.max(0, Math.floor(Number(this.profile.loginStreak) || 0)), bonusTix: 0 };
   }
 

@@ -1363,3 +1363,131 @@ test('Block 1 Audit #6/#9/#15: verified_session PG write awaits before consume w
     for (const f of [tmpDb, `${tmpDb}.admin-key`]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
   }
 });
+
+test('Block 2 SUB3 RB-063/066/067/068/069/298: WS Origin reject, leave_room cap, cross-isolate active session, cross-isolate kick/revoke, grace-period refresh, and notifyUser bus', async () => {
+  const tmpDb = path.join(os.tmpdir(), `rb-sub3-mp-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevUrl = process.env.DATABASE_URL;
+  delete process.env.DATABASE_URL;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  const repo = await RoadblocksRepository.init();
+  const user = repo.createUser('Sub3Multi', 'Password123!');
+  const tok = repo.createSession(user.id);
+
+  const sharedRooms = new Map<string, SharedRoom>();
+  const [busA, busB] = createInMemoryBusPair();
+  const srvA = http.createServer();
+  const srvB = http.createServer();
+  const hubA = new WsRoomHub(srvA, repo, { busAdapter: busA, sharedRoomsMap: sharedRooms, emptyRoomGraceMs: 4000 });
+  const hubB = new WsRoomHub(srvB, repo, { busAdapter: busB, sharedRoomsMap: sharedRooms, emptyRoomGraceMs: 4000 });
+  await new Promise<void>((r) => srvA.listen(0, '127.0.0.1', r));
+  await new Promise<void>((r) => srvB.listen(0, '127.0.0.1', r));
+  const portA = (srvA.address() as { port: number }).port;
+  const portB = (srvB.address() as { port: number }).port;
+
+  try {
+    // RB-066: Disallowed Origin must be rejected during WS handshake
+    const rejected = await new Promise<boolean>((resolve) => {
+      const badWs = new WebSocket(`ws://127.0.0.1:${portA}/ws`, { headers: { Origin: 'https://evil-site.example' } });
+      badWs.once('open', () => { badWs.close(); resolve(false); });
+      badWs.once('unexpected-response', () => resolve(true));
+      badWs.once('error', () => resolve(true));
+    });
+    assert.equal(rejected, true, 'RB-066: WebSocket handshake with disallowed Origin must be rejected');
+
+    // Connect user on Isolate A and also open a second tab on Isolate B
+    const openAuthed = async (port: number) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`);
+      const msgs: Array<Record<string, unknown>> = [];
+      ws.on('message', (d, isBin) => {
+        if (!isBin) msgs.push(JSON.parse(d.toString()));
+      });
+      await new Promise<void>((res, rej) => { ws.once('open', () => res()); ws.once('error', rej); });
+      ws.send(JSON.stringify({ type: 'auth', token: tok }));
+      await new Promise<void>((res) => {
+        const iv = setInterval(() => {
+          if (msgs.some((m) => m.type === 'auth_ok')) { clearInterval(iv); res(); }
+        }, 10);
+      });
+      return { ws, msgs };
+    };
+
+    const tabA = await openAuthed(portA);
+    const tabB = await openAuthed(portB);
+
+    // RB-298: notifyUser on Isolate A must deliver to BOTH local tabA and remote tabB
+    hubA.notifyUser(user.id, { kind: 'system', text: 'hello-both' });
+    await new Promise((r) => setTimeout(r, 50));
+    assert.ok(tabA.msgs.some((m) => m.type === 'notification'), 'RB-298: local tab receives notification');
+    assert.ok(tabB.msgs.some((m) => m.type === 'notification'), 'RB-298: remote isolate tab also receives notification');
+
+    // Create room on Isolate A
+    tabA.ws.send(JSON.stringify({ type: 'create_room', placeId: 'crossroads' }));
+    await new Promise<void>((res) => {
+      const iv = setInterval(() => {
+        if (tabA.msgs.some((m) => m.type === 'room_joined')) { clearInterval(iv); res(); }
+      }, 10);
+    });
+    const joined = tabA.msgs.find((m) => m.type === 'room_joined')!;
+    const serverId = String(joined.serverId);
+    const sessionToken = String(joined.sessionToken);
+
+    // RB-067: Active mid-game room on Isolate A must be consumable from Isolate B
+    const grA = (hubA as unknown as { gameRooms: Map<string, { world: { pKos: Int32Array } }> }).gameRooms.get(serverId)!;
+    grA.world.pKos[0] = 5;
+    const remoteSummary = await hubB.consumeVerifiedSessionAsync(user.id, 'crossroads');
+    assert.ok(remoteSummary, 'RB-067: cross-isolate consumeVerifiedSessionAsync must find active room session');
+    assert.equal(remoteSummary!.kos, 5);
+
+    // RB-069: Unexpected disconnect enters grace period; refreshRoomsFromDb() must NOT wipe the empty room
+    tabA.ws.terminate();
+    await new Promise((r) => setTimeout(r, 60));
+    await hubA.refreshRoomsFromDb();
+    await hubB.refreshRoomsFromDb();
+    const roomsA = (hubA as unknown as { rooms: Map<string, SharedRoom> }).rooms;
+    assert.ok(roomsA.has(serverId), 'RB-069: refreshRoomsFromDb must preserve empty room during grace window');
+
+    // Rejoin on Isolate B using sessionToken while in grace period
+    tabB.ws.send(JSON.stringify({ type: 'rejoin_room', serverId, sessionToken }));
+    await new Promise<void>((res) => {
+      const iv = setInterval(() => {
+        if (tabB.msgs.some((m) => m.type === 'room_rejoined')) { clearInterval(iv); res(); }
+      }, 10);
+    });
+    assert.ok(tabB.msgs.some((m) => m.type === 'room_rejoined'), 'RB-069: rejoin_room must succeed after refreshRoomsFromDb during grace period');
+
+    // RB-068: disconnectUser on Isolate A must kick tabB on Isolate B AND revoke sessionToken on Isolate B
+    const tabBClosed = new Promise<number>((res) => tabB.ws.once('close', (code) => res(code)));
+    hubA.disconnectUser(user.id, 'Banned by admin');
+    const closeCode = await tabBClosed;
+    assert.equal(closeCode, 4003, 'RB-068: remote isolate socket must be closed with 4003');
+
+    // Attempt rejoin with revoked token on Isolate B must be rejected
+    const tabB2 = await openAuthed(portB);
+    tabB2.ws.send(JSON.stringify({ type: 'rejoin_room', serverId, sessionToken }));
+    await new Promise((r) => setTimeout(r, 60));
+    assert.ok(
+      tabB2.msgs.some((m) => m.type === 'room_error' && String(m.error).toLowerCase().includes('revoked')),
+      'RB-068: revoked token must be rejected on remote isolate'
+    );
+
+    // RB-063: Flooding leave_room must respect rate limit & queue depth cap
+    const clientRec = [...(hubB as unknown as { clients: Map<string, { ctrlPending?: number; ctrlCount?: number }> }).clients.values()][0];
+    for (let i = 0; i < 80; i++) {
+      tabB2.ws.send(JSON.stringify({ type: 'leave_room' }));
+    }
+    await new Promise((r) => setTimeout(r, 40));
+    assert.ok((clientRec.ctrlPending ?? 0) <= 32, 'RB-063: leave_room flood must not exceed MAX_CTRL_QUEUE_DEPTH');
+    tabB2.ws.close();
+  } finally {
+    hubA.dispose();
+    hubB.dispose();
+    srvA.closeAllConnections?.();
+    srvB.closeAllConnections?.();
+    await new Promise<void>((r) => srvA.close(() => r()));
+    await new Promise<void>((r) => srvB.close(() => r()));
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
+    for (const f of [tmpDb, `${tmpDb}.admin-key`]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
+  }
+});

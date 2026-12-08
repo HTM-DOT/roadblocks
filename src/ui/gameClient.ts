@@ -190,6 +190,7 @@ export class InPageGameClient implements HudBridge {
   private localDeathStartMs = 0;
   private lastLocalAlive = 1;
   private lastClientDisasterKey = '';
+  private lastDisasterKey = '';
   private modeTitleEl!: HTMLElement;
   private timerEl!: HTMLElement;
   private disasterEl!: HTMLElement;
@@ -522,7 +523,7 @@ export class InPageGameClient implements HudBridge {
           serverId: this.serverId,
           placeId: this.currentPlaceId,
           serverName: this.req.serverName || `${uname}'s ${place?.shortTitle || placeTitle}`,
-          hostName: prof.username,
+          hostName: uname,
           roomCode: this.roomCode,
           maxPlayers: this.req.maxPlayers || 8,
           players: this.engine.getRosterPlayers(),
@@ -1392,8 +1393,9 @@ export class InPageGameClient implements HudBridge {
             ? store.get().votes[placeId] === 'up'
             : platformApi.currentUser?.votes[placeId] === 'up';
           this.onAnnouncement(nowLiked ? 'Liked this Place!' : 'Removed like.');
+          if (this.disposed || this.menuOverlay.classList.contains('hidden') || this.menuTab !== 'main') return;
           this.renderMenuBody();
-          if (!this.disposed && !this.menuOverlay.classList.contains('hidden')) {
+          if (!this.disposed && !this.menuOverlay.classList.contains('hidden') && this.menuTab === 'main') {
             (this.menuBodyEl.querySelector('#m-like') as HTMLElement | null)?.focus();
           }
         } catch (err) {
@@ -1415,8 +1417,9 @@ export class InPageGameClient implements HudBridge {
           const fav = await platformApi.favoritePlace(placeId);
           if (this.disposed || this.currentPlaceId !== placeId) return;
           this.onAnnouncement(fav ? 'Added to Favorites!' : 'Removed from Favorites.');
+          if (this.disposed || this.menuOverlay.classList.contains('hidden') || this.menuTab !== 'main') return;
           this.renderMenuBody();
-          if (!this.disposed && !this.menuOverlay.classList.contains('hidden')) {
+          if (!this.disposed && !this.menuOverlay.classList.contains('hidden') && this.menuTab === 'main') {
             (this.menuBodyEl.querySelector('#m-fav') as HTMLElement | null)?.focus();
           }
         } catch (err) {
@@ -1432,18 +1435,45 @@ export class InPageGameClient implements HudBridge {
       const hooks = this.engine as unknown as Bloco1EngineHooks;
       const isHost = this.req.mode === 'host' || this.req.mode === 'ws-host' || !!hooks.isHost;
       const world = this.engine.world;
-      const rows = roster.map((p) => {
+      const localSlot = this.engine.net?.localSlot ?? 0;
+      const connectedSlots: number[] = [];
+      for (let s = 0; s < MAX_PLAYERS; s++) {
+        if (world.pConnected[s]) connectedSlots.push(s);
+      }
+      const usedKickSlots = new Set<number>();
+      const rows = roster.map((p, idx) => {
         const headHex = BRICK_PALETTE[p.avatar?.head]?.hex || '#f5cd30';
         const torsoHex = BRICK_PALETTE[p.avatar?.torso]?.hex || '#1d6ce0';
         const initial = (p.name.trim()[0] || '?').toUpperCase();
         const isSelfRow = !p.isBot && p.name.toLowerCase() === localName;
         const muted = this.mutedChatPlayers.has(p.name.toLowerCase());
         let worldSlot = -1;
-        for (let s = 0; s < MAX_PLAYERS; s++) {
-          if (world.pConnected[s] && world.pNames[s] === p.name) {
-            worldSlot = s;
-            break;
+        if (!p.isBot && !isSelfRow) {
+          const indexedSlot = idx < connectedSlots.length ? connectedSlots[idx] : -1;
+          if (
+            indexedSlot >= 0 &&
+            indexedSlot !== localSlot &&
+            world.pConnected[indexedSlot] &&
+            !world.pIsBot[indexedSlot] &&
+            !usedKickSlots.has(indexedSlot) &&
+            (world.pNames[indexedSlot] || `Player${indexedSlot + 1}`) === p.name
+          ) {
+            worldSlot = indexedSlot;
+          } else {
+            for (let s = 0; s < MAX_PLAYERS; s++) {
+              if (
+                s !== localSlot &&
+                world.pConnected[s] &&
+                !world.pIsBot[s] &&
+                !usedKickSlots.has(s) &&
+                (world.pNames[s] || `Player${s + 1}`) === p.name
+              ) {
+                worldSlot = s;
+                break;
+              }
+            }
           }
+          if (worldSlot >= 0) usedKickSlots.add(worldSlot);
         }
         return `
           <div class="flex items-center justify-between gap-2 rbx-subpanel px-2.5 py-1.5">
@@ -1495,22 +1525,45 @@ export class InPageGameClient implements HudBridge {
       });
       this.menuBodyEl.querySelectorAll<HTMLButtonElement>('[data-pl-kick]').forEach((btn) => {
         btn.addEventListener('click', async () => {
-          const slot = Number(btn.dataset.plKick);
+          if (btn.disabled || this.disposed) return;
+          const targetSlot = Number(btn.dataset.plKick);
           const uname = btn.dataset.plName || 'Player';
-          if (!(await rbConfirm('Kick Player', `Remove ${uname} from this server?`, 'Kick', true))) return;
-          if (this.disposed) return;
-          const engHooks = this.engine as unknown as Bloco1EngineHooks;
-          const netHooks = this.engine.net as unknown as { kickPlayer?: (slot: number, name: string) => void };
-          if (typeof engHooks.kickPlayer === 'function') {
-            engHooks.kickPlayer(slot, uname);
-            this.onAnnouncement(`Kicked ${uname} from the room.`);
-          } else if (typeof netHooks.kickPlayer === 'function') {
-            netHooks.kickPlayer(slot, uname);
-            this.onAnnouncement(`Kicked ${uname} from the room.`);
-          } else {
-            this.onAnnouncement('Kick is not available on this server.');
+          if (!Number.isInteger(targetSlot) || targetSlot < 0 || targetSlot >= MAX_PLAYERS) return;
+          btn.disabled = true;
+          try {
+            if (!(await rbConfirm('Kick Player', `Remove ${uname} from this server?`, 'Kick', true))) return;
+            if (this.disposed) return;
+            const curWorld = this.engine.world;
+            const curName = curWorld.pNames[targetSlot] || `Player${targetSlot + 1}`;
+            if (
+              !curWorld.pConnected[targetSlot] ||
+              curWorld.pIsBot[targetSlot] ||
+              targetSlot === (this.engine.net?.localSlot ?? 0) ||
+              curName !== uname
+            ) {
+              this.onAnnouncement(`${uname} is no longer in this room.`);
+              if (!this.menuOverlay.classList.contains('hidden') && this.menuTab === 'players') {
+                this.renderMenuBody();
+              }
+              return;
+            }
+            const engHooks = this.engine as unknown as Bloco1EngineHooks;
+            const netHooks = this.engine.net as unknown as { kickPlayer?: (slot: number, name: string) => void };
+            if (typeof engHooks.kickPlayer === 'function') {
+              engHooks.kickPlayer(targetSlot, uname);
+              this.onAnnouncement(`Kicked ${uname} from the room.`);
+            } else if (typeof netHooks.kickPlayer === 'function') {
+              netHooks.kickPlayer(targetSlot, uname);
+              this.onAnnouncement(`Kicked ${uname} from the room.`);
+            } else {
+              this.onAnnouncement('Kick is not available on this server.');
+            }
+            if (!this.menuOverlay.classList.contains('hidden') && this.menuTab === 'players') {
+              this.renderMenuBody();
+            }
+          } finally {
+            if (btn.isConnected) btn.disabled = false;
           }
-          this.renderMenuBody();
         });
       });
       this.menuBodyEl.querySelector('#m-copy-code')?.addEventListener('click', (e) => {
@@ -1778,6 +1831,14 @@ export class InPageGameClient implements HudBridge {
     this.camTouchId = null;
     this.pinchDist = 0;
     if (this.joyKnobEl) this.joyKnobEl.style.transform = 'translate3d(0, 0, 0)';
+    this.engine?.setVirtualMove(0, 0);
+    this.engine?.setVirtualButton(BTN_JUMP, false);
+    this.engine?.setVirtualButton(BTN_USE, false);
+    this.engine?.setVirtualButton(BTN_LUNGE, false);
+    this.engine?.setVirtualButton(BTN_INTERACT, false);
+    this.container?.querySelectorAll('#gc-t-jump, #gc-t-use, #gc-t-lunge, #gc-t-interact').forEach((el) => {
+      el.classList.remove('is-pressed');
+    });
   };
 
   public onPhaseChange(phase: AppPhase): void {
@@ -1857,6 +1918,7 @@ export class InPageGameClient implements HudBridge {
     `;
     this.disasterCardEl.classList.remove('hidden');
     this.disasterAlertActive = true;
+    this.lastDisasterKey = '';
     window.clearTimeout(this.disasterAlertTimer);
     this.disasterAlertTimer = window.setTimeout(() => {
       this.disasterAlertActive = false;
@@ -1940,22 +2002,32 @@ export class InPageGameClient implements HudBridge {
 
       if (!this.disasterAlertActive) {
         if (world.disasterPhase === DISASTER_PHASE_INTERMISSION) {
-          this.disasterCardEl.style.borderColor = '#134a8a';
-          this.disasterCardEl.innerHTML = `
-            <div class="text-rb-sm font-bold uppercase text-rb-blue">LOBBY INTERMISSION</div>
-            <div class="text-sm font-bold text-rb-text mt-0.5">Next Map: ${escapeHtml(mapMeta.name)}</div>
-            <div class="text-[11px] text-rb-text-2 mt-0.5">${escapeHtml(mapMeta.tagline)}</div>
-            <div class="text-xs font-mono font-bold text-rb-success mt-1">Deploying in ${sec}s...</div>
-          `;
+          const dKey = `intermission:${mapMeta.name}:${mapMeta.tagline}:${sec}`;
+          if (dKey !== this.lastDisasterKey) {
+            this.lastDisasterKey = dKey;
+            this.disasterCardEl.style.borderColor = '#134a8a';
+            this.disasterCardEl.innerHTML = `
+              <div class="text-rb-sm font-bold uppercase text-rb-blue">LOBBY INTERMISSION</div>
+              <div class="text-sm font-bold text-rb-text mt-0.5">Next Map: ${escapeHtml(mapMeta.name)}</div>
+              <div class="text-[11px] text-rb-text-2 mt-0.5">${escapeHtml(mapMeta.tagline)}</div>
+              <div class="text-xs font-mono font-bold text-rb-success mt-1">Deploying in ${sec}s...</div>
+            `;
+          }
           this.disasterCardEl.classList.remove('hidden');
         } else if (world.disasterPhase === DISASTER_PHASE_GRACE) {
-          this.disasterCardEl.style.borderColor = '#b45309';
-          this.disasterCardEl.innerHTML = `
-            <div class="text-rb-sm font-bold uppercase text-rb-warning">GET READY · ${escapeHtml(mapMeta.name)}</div>
-            <div class="text-xs font-bold text-rb-text mt-0.5">Explore the map — disaster hits in ${Math.max(1, Math.ceil(world.disasterGraceTimer))}s!</div>
-          `;
+          const graceSec = Math.max(1, Math.ceil(world.disasterGraceTimer));
+          const dKey = `grace:${mapMeta.name}:${graceSec}`;
+          if (dKey !== this.lastDisasterKey) {
+            this.lastDisasterKey = dKey;
+            this.disasterCardEl.style.borderColor = '#b45309';
+            this.disasterCardEl.innerHTML = `
+              <div class="text-rb-sm font-bold uppercase text-rb-warning">GET READY · ${escapeHtml(mapMeta.name)}</div>
+              <div class="text-xs font-bold text-rb-text mt-0.5">Explore the map — disaster hits in ${graceSec}s!</div>
+            `;
+          }
           this.disasterCardEl.classList.remove('hidden');
         } else {
+          this.lastDisasterKey = '';
           this.disasterCardEl.classList.add('hidden');
         }
       }
@@ -1964,7 +2036,10 @@ export class InPageGameClient implements HudBridge {
       this.disasterPhaseEl.classList.add('hidden');
       this.disasterEl.classList.add('hidden');
       this.disasterEventEl.classList.add('hidden');
-      if (!this.disasterAlertActive) this.disasterCardEl.classList.add('hidden');
+      if (!this.disasterAlertActive) {
+        this.lastDisasterKey = '';
+        this.disasterCardEl.classList.add('hidden');
+      }
     }
 
     // Unified death / respawn / elimination indicator across ALL game modes
@@ -2167,9 +2242,10 @@ export class InPageGameClient implements HudBridge {
         const unassigned = rows.filter((r) => !knownIds.has(r.team)).sort((a, b) => b.wins - a.wins || b.kos - a.kos);
         const parts: string[] = [];
         for (const g of groups) {
-          const fg = contrastTextForHex(g.hex);
+          const safeHex = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(g.hex) ? g.hex : '#3b82f6';
+          const fg = contrastTextForHex(safeHex);
           parts.push(`
-            <div class="px-2.5 py-0.5 flex items-center justify-between text-[11px] font-bold" style="background:${escapeHtml(g.hex)};color:${fg}">
+            <div class="px-2.5 py-0.5 flex items-center justify-between text-[11px] font-bold" style="background:${safeHex};color:${fg}">
               <span class="truncate max-w-[140px]">${escapeHtml(g.name)}</span>
               <span class="font-mono tabular-nums">${g.score}</span>
             </div>

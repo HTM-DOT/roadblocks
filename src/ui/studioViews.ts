@@ -264,7 +264,7 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
                     </div>
                     <div class="p-3 space-y-2">
                       <div class="font-bold text-sm text-[#143d70] truncate">${esc(p.title)}</div>
-                      <div class="text-[11px] text-rb-text-3 tabular-nums">${p.genre} · ${p.brickCount} bricks · ${p.scriptCount} scripts · ${p.visits} visits</div>
+                      <div class="text-[11px] text-rb-text-3 tabular-nums">${esc(p.genre)} · ${p.brickCount} bricks · ${p.scriptCount} scripts · ${p.visits} visits</div>
                       <div class="flex flex-wrap gap-1.5">
                         <button data-edit-place="${esc(p.id)}" type="button" class="rbx-btn-blue flex-1 py-1 rounded text-xs">Edit in Studio</button>
                         <button data-view-place="${esc(p.id)}" type="button" class="rbx-btn-grey px-2.5 py-1 rounded text-xs">Page</button>
@@ -364,8 +364,22 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
   });
   container.querySelectorAll<HTMLButtonElement>('[data-edit-place]').forEach((b) => {
     b.addEventListener('click', async () => {
-      const full = await platformApi.fetchPlaceFull(b.dataset.editPlace!);
-      if (full) cb.onOpenStudio(full);
+      if (b.disabled) return;
+      b.disabled = true;
+      b.setAttribute('aria-busy', 'true');
+      try {
+        const full = await platformApi.fetchPlaceFull(b.dataset.editPlace!);
+        if (!isCreateHubActive()) return;
+        if (full) cb.onOpenStudio(full);
+        else cb.onToast('Place not found.');
+      } catch (err) {
+        if (isCreateHubActive()) cb.onToast((err as Error).message || 'Failed to load Place.');
+      } finally {
+        if (b.isConnected) {
+          b.disabled = false;
+          b.removeAttribute('aria-busy');
+        }
+      }
     });
   });
   container.querySelectorAll<HTMLButtonElement>('[data-view-place]').forEach((b) => {
@@ -431,11 +445,11 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
     b.addEventListener('click', async () => {
       if (b.disabled) return;
       const title = b.dataset.delTitle || 'this Place';
-      if (!(await rbConfirm('Delete Place', `Permanently delete "${title}"? This cannot be undone.`, 'Delete', true))) return;
-      if (!isCreateHubActive() || b.disabled) return;
       b.disabled = true;
       b.setAttribute('aria-busy', 'true');
       try {
+        if (!(await rbConfirm('Delete Place', `Permanently delete "${title}"? This cannot be undone.`, 'Delete', true))) return;
+        if (!isCreateHubActive()) return;
         await platformApi.deletePlace(b.dataset.delPlace!);
         cb.onToast(`Deleted "${title}".`);
         if (isCreateHubActive()) renderCreateHubView(container, cb);
@@ -484,11 +498,11 @@ export function renderCreateHubView(container: HTMLElement, cb: StudioHostCallba
       e.stopPropagation();
       if (b.disabled) return;
       const name = b.dataset.delTshName || 'this T-Shirt';
-      if (!(await rbConfirm('Delete T-Shirt', `Permanently delete "${name}"? This cannot be undone.`, 'Delete', true))) return;
-      if (!isCreateHubActive() || b.disabled) return;
       b.disabled = true;
       b.setAttribute('aria-busy', 'true');
       try {
+        if (!(await rbConfirm('Delete T-Shirt', `Permanently delete "${name}"? This cannot be undone.`, 'Delete', true))) return;
+        if (!isCreateHubActive()) return;
         await platformApi.deleteCustomTShirt(b.dataset.delTsh!);
         cb.onToast(`Deleted "${name}".`);
         if (isCreateHubActive()) renderCreateHubView(container, cb);
@@ -1785,7 +1799,7 @@ export function mountBloxStudioView(
     }
     return {
       id: savedPlaceId || 'draft-studio',
-      creatorId: platformApi.currentUser?.id || 'offline-local',
+      creatorId: platformApi.isOfflineMode() ? 'offline-local' : (platformApi.currentUser?.id || 'offline-local'),
       creatorName: platformApi.getActiveUsername(),
       title,
       description,
@@ -1921,6 +1935,20 @@ export function mountBloxStudioView(
         return;
       }
     }
+    if (isRedoKey) {
+      if (viewMode === 'scripts' || viewMode === 'gui' || viewMode === 'sfx' || viewMode === 'anims' || viewMode === 'tools') {
+        const subEditor =
+          viewMode === 'scripts' ? blockEditor :
+          viewMode === 'gui' ? guiEditor :
+          viewMode === 'sfx' ? sfxEditor :
+          viewMode === 'anims' ? animEditor :
+          toolEditor;
+        (subEditor as { redo?: () => boolean } | null)?.redo?.();
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
+    }
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyK') {
       e.preventDefault();
       if (pane3d.classList.contains('hidden')) {
@@ -1976,6 +2004,7 @@ export function mountBloxStudioView(
     if (!file) return;
     try {
       const text = await file.text();
+      if (disposed) return;
       const parsed = JSON.parse(text);
       const rawBricks =
         parsed && Array.isArray(parsed.bricks) && parsed.bricks.length > 0
@@ -2100,9 +2129,9 @@ export function mountBloxStudioView(
       blockEditor?.render();
       cb.onToast(`Imported ${cleanBricks.length} bricks from JSON!`);
     } catch (err) {
-      cb.onToast((err as Error).message || 'Failed to import JSON.');
+      if (!disposed) cb.onToast((err as Error).message || 'Failed to import JSON.');
     } finally {
-      input.value = '';
+      if (!disposed && input.isConnected) input.value = '';
     }
   });
   container.querySelector('#st-dup')?.addEventListener('click', () => studio.duplicateSelected());
@@ -2143,6 +2172,7 @@ export function mountBloxStudioView(
       'Replace Scene',
       true
     );
+    if (disposed) return;
     if (!ok) {
       sel.value = '';
       return;
@@ -2166,14 +2196,24 @@ export function mountBloxStudioView(
   container.querySelector('#st-test')?.addEventListener('click', () => {
     cb.onTestPlay(getDraftPlace());
   });
-  container.querySelector('#st-reset-world')?.addEventListener('click', async () => {
-    if (!existingPlace) return;
-    if (!(await rbConfirm('Reset World', `Erase all saved world state for "${existingPlace.title}"? This action cannot be undone.`, 'Reset', true))) return;
+  const resetWorldBtn = container.querySelector<HTMLButtonElement>('#st-reset-world');
+  resetWorldBtn?.addEventListener('click', async () => {
+    if (!existingPlace || resetWorldBtn.disabled || disposed) return;
+    resetWorldBtn.disabled = true;
+    resetWorldBtn.setAttribute('aria-busy', 'true');
     try {
+      const ok = await rbConfirm('Reset World', `Erase all saved world state for "${existingPlace.title}"? This action cannot be undone.`, 'Reset', true);
+      if (!ok || disposed) return;
       await platformApi.resetPlaceWorld(existingPlace.id);
+      if (disposed) return;
       cb.onToast('World reset successfully.');
     } catch (err) {
-      cb.onToast((err as Error).message);
+      if (!disposed) cb.onToast((err as Error).message);
+    } finally {
+      if (resetWorldBtn.isConnected) {
+        resetWorldBtn.disabled = false;
+        resetWorldBtn.removeAttribute('aria-busy');
+      }
     }
   });
   const setDirty = (dirty: boolean) => {
@@ -2546,7 +2586,7 @@ export function mountTShirtMakerView(
         </div>
         <div>
           <label for="tm-price" class="block font-bold text-[#243040] mb-1">Price in Tix (0–100 Tix)</label>
-          <input id="tm-price" type="number" min="0" max="100" value="20" class="w-full rb-input px-2.5 py-1.5 tabular-nums" />
+          <input id="tm-price" type="number" min="0" max="100" step="1" value="20" class="w-full rb-input px-2.5 py-1.5 tabular-nums" />
         </div>
         <button id="tm-publish" type="button" class="rbx-btn-play w-full py-2.5 rounded text-sm">${isOffline ? 'Save Local T-Shirt' : 'Publish to Catalog'}</button>
       </section>
@@ -2801,14 +2841,16 @@ export function mountTShirtMakerView(
   });
   $('#tm-clear').addEventListener('click', () => commit(new Array<number>(N).fill(0)));
   $('#tm-import').addEventListener('click', () => fileInput.click());
+  let disposed = false;
   fileInput.addEventListener('change', () => {
     const file = fileInput.files?.[0];
     fileInput.value = '';
-    if (!file) return;
+    if (!file || disposed) return;
     const url = URL.createObjectURL(file);
     const img = new Image();
     img.onload = () => {
       URL.revokeObjectURL(url);
+      if (disposed) return;
       const off = document.createElement('canvas');
       off.width = TS;
       off.height = TS;
@@ -2824,12 +2866,12 @@ export function mountTShirtMakerView(
     };
     img.onerror = () => {
       URL.revokeObjectURL(url);
+      if (disposed) return;
       cb.onToast('Could not read that image.');
     };
     img.src = url;
   });
 
-  let disposed = false;
   let publishing = false;
   const publishBtn = $<HTMLButtonElement>('#tm-publish');
   publishBtn.addEventListener('click', async () => {
@@ -2839,7 +2881,7 @@ export function mountTShirtMakerView(
       return;
     }
     const name = $<HTMLInputElement>('#tm-name').value.trim() || 'Custom Pixel Tee';
-    const price = Math.max(0, Math.min(100, Number($<HTMLInputElement>('#tm-price').value) || 0));
+    const price = Math.max(0, Math.min(100, Math.floor(Number($<HTMLInputElement>('#tm-price').value) || 0)));
     publishing = true;
     publishBtn.disabled = true;
     publishBtn.setAttribute('aria-busy', 'true');

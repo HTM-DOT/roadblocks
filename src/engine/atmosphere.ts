@@ -55,7 +55,7 @@ export const SKYBOX_PRESETS: Record<SkyboxPresetName, SkyboxPresetMeta> = {
 
 export function resolveSkyboxId(world: WorldState): number {
   const key = world.skyboxPreset as SkyboxPresetName;
-  if (key && key in SKYBOX_PRESETS) {
+  if (key && Object.prototype.hasOwnProperty.call(SKYBOX_PRESETS, key)) {
     return SKYBOX_PRESETS[key].id;
   }
   return SKYBOX_PRESETS.classic.id;
@@ -176,7 +176,7 @@ export function cloneAtmosphere(src: Readonly<AtmosphereState> = DEFAULT_ATMOSPH
 }
 
 export function resolveAtmospherePresetName(world: WorldState): AtmospherePresetName {
-  if (world.atmospherePreset && world.atmospherePreset in ATMOSPHERE_PRESETS) {
+  if (world.atmospherePreset && Object.prototype.hasOwnProperty.call(ATMOSPHERE_PRESETS, world.atmospherePreset)) {
     return world.atmospherePreset as AtmospherePresetName;
   }
   if (world.mode === MODE_DISASTER) {
@@ -190,7 +190,7 @@ export function resolveAtmospherePresetName(world: WorldState): AtmospherePreset
     }
     if (world.disasterMapId === 4) return 'sunset'; // Sandstone Fortress warm desert sky
   }
-  if (world.skyboxPreset && world.skyboxPreset in SKYBOX_PRESETS) {
+  if (world.skyboxPreset && Object.prototype.hasOwnProperty.call(SKYBOX_PRESETS, world.skyboxPreset)) {
     return SKYBOX_PRESETS[world.skyboxPreset as SkyboxPresetName].atmosphere;
   }
   return 'day';

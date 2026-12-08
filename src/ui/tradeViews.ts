@@ -8,7 +8,7 @@ import {
   hydrateAvatarImages,
   type AvatarHydrationSpec,
 } from '../engine/thumbnails';
-import { computeSellerPayout, MAX_TRADE_ITEMS_PER_SIDE } from '../platform/economy';
+import { computeSellerPayout, MAX_RESALE_PRICE_BUX, MAX_TRADE_ITEMS_PER_SIDE } from '../platform/economy';
 import { platformApi } from '../platform/api';
 import type { LimitedInstanceRecord, TradeRecord } from '../../server/types';
 import { rbConfirm, trapModalFocus } from './rbDialog';
@@ -109,7 +109,7 @@ export async function renderTradesPageView(
   ) => void;
   },
   isStale?: () => boolean
-): Promise<void> {
+): Promise<(() => void) | void> {
   if (!platformApi.isOnline()) {
     container.innerHTML = `
       <div class="rbx-panel p-8 text-center space-y-3">
@@ -139,10 +139,16 @@ export async function renderTradesPageView(
   let activeTab: 'inbound' | 'outbound' | 'completed' = savedTradesTab;
   const myId = platformApi.currentUser.id;
   let innerSeq = 0;
+  let disposed = false;
   let cachedData: Awaited<ReturnType<typeof platformApi.fetchTrades>> | null = null;
   let cancelTradesHydrate: (() => void) | null = null;
+  let activeCounterCleanup: (() => void) | null = null;
 
   const renderView = (data: Awaited<ReturnType<typeof platformApi.fetchTrades>>, mySeq: number) => {
+    if (activeCounterCleanup) {
+      activeCounterCleanup();
+      activeCounterCleanup = null;
+    }
     if (cancelTradesHydrate) {
       cancelTradesHydrate();
       cancelTradesHydrate = null;
@@ -277,7 +283,6 @@ export async function renderTradesPageView(
     container.querySelectorAll<HTMLElement>('[data-trade-user]').forEach((el) => {
       el.addEventListener('click', () => cb.onOpenUser(el.dataset.tradeUser!));
     });
-    let activeCounterCleanup: (() => void) | null = null;
     const modalHost = container.querySelector<HTMLElement>('#tr-modal-host');
     container.querySelectorAll<HTMLButtonElement>('[data-tr-counter]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -312,7 +317,7 @@ export async function renderTradesPageView(
         }, isStale, prefill).then((cleanup) => {
           btn.disabled = false;
           if (!cleanup) return;
-          if (isStale && isStale()) { cleanup(); return; }
+          if (disposed || (isStale && isStale())) { cleanup(); return; }
           activeCounterCleanup = cleanup;
         });
       });
@@ -359,7 +364,8 @@ export async function renderTradesPageView(
             if (!ok || isStale?.() || mySeq !== innerSeq) return;
           }
         }
-        const group = Array.from(container.querySelectorAll<HTMLButtonElement>(`[data-tr-act][data-tr-id="${CSS.escape ? CSS.escape(trId) : trId}"]`));
+        const escId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(trId) : trId.replace(/["\\]/g, '\\$&');
+        const group = Array.from(container.querySelectorAll<HTMLButtonElement>(`[data-tr-act][data-tr-id="${escId}"], [data-tr-counter-id="${escId}"]`));
         const origLabel = b.textContent || '';
         const loadingLabel = act === 'accept' ? 'Accepting...' : act === 'decline' ? 'Declining...' : 'Cancelling...';
         group.forEach((btn) => { btn.disabled = true; });
@@ -409,6 +415,13 @@ export async function renderTradesPageView(
   };
 
   await fetchAndDraw();
+  return () => {
+    disposed = true;
+    activeCounterCleanup?.();
+    activeCounterCleanup = null;
+    cancelTradesHydrate?.();
+    cancelTradesHydrate = null;
+  };
 }
 
 export async function openTradeComposerModal(
@@ -488,11 +501,13 @@ export async function openTradeComposerModal(
   const selectedMine = new Set<string>((prefill?.offerInstanceIds || []).filter((id) => myTradableIds.has(id)));
   const selectedTheirs = new Set<string>((prefill?.requestInstanceIds || []).filter((id) => theirTradableIds.has(id)));
   let offerBux = Math.max(0, Math.floor(prefill?.offerBux || 0));
-  let requestBux = Math.max(0, Math.floor(prefill?.requestBux || 0));
+  let requestBux = Math.min(MAX_RESALE_PRICE_BUX, Math.max(0, Math.floor(prefill?.requestBux || 0)));
 
+  let closed = false;
   let releaseFocusTrap: (() => void) | null = null;
   let cancelModalHydrate: (() => void) | null = null;
   const cleanup = () => {
+    closed = true;
     if (cancelModalHydrate) {
       cancelModalHydrate();
       cancelModalHydrate = null;
@@ -647,7 +662,8 @@ export async function openTradeComposerModal(
     updateFeePreviews();
   });
   reqInp?.addEventListener('input', () => {
-    requestBux = Math.max(0, Math.floor(Number(reqInp.value) || 0));
+    const raw = Number(reqInp.value);
+    requestBux = Number.isFinite(raw) ? Math.min(MAX_RESALE_PRICE_BUX, Math.max(0, Math.floor(raw))) : 0;
     if (requestBux > 0 && offerBux > 0) { offerBux = 0; if (offerInp) offerInp.value = '0'; }
     updateFeePreviews();
   });
@@ -655,6 +671,13 @@ export async function openTradeComposerModal(
   const sendBtn = host.querySelector<HTMLButtonElement>('#trc-send');
   sendBtn?.addEventListener('click', async () => {
     if (sendBtn.disabled) return;
+    const rawReqStr = reqInp ? reqInp.value.trim() : String(requestBux);
+    const rawReq = rawReqStr === '' ? 0 : Number(rawReqStr);
+    if (!Number.isFinite(rawReq) || !Number.isInteger(rawReq) || rawReq < 0 || rawReq > MAX_RESALE_PRICE_BUX) {
+      cb.onToast(`Requested R$ must be a whole number between 0 and ${MAX_RESALE_PRICE_BUX.toLocaleString('en-US')}.`);
+      return;
+    }
+    requestBux = rawReq;
     if (selectedMine.size === 0 && offerBux <= 0) {
       cb.onToast('Offer at least 1 item or some R$.');
       return;
@@ -672,7 +695,7 @@ export async function openTradeComposerModal(
     sendBtn.disabled = true;
     sendBtn.setAttribute('aria-busy', 'true');
     sendBtn.textContent = 'Sending...';
-    let closed = false;
+    let succeeded = false;
     try {
       await platformApi.createTrade({
         toUsername: targetUsername,
@@ -681,14 +704,17 @@ export async function openTradeComposerModal(
         requestInstanceIds: Array.from(selectedTheirs),
         requestBux,
       });
-      closed = true;
+      succeeded = true;
+      if (closed || isStale?.()) return;
       close();
       cb.onToast(`Trade offer sent to ${targetUsername}!`);
       cb.onCreated();
     } catch (err) {
-      cb.onToast((err as Error).message || 'Failed to send trade offer.');
+      if (!closed && !isStale?.()) {
+        cb.onToast((err as Error).message || 'Failed to send trade offer.');
+      }
     } finally {
-      if (!closed && sendBtn.isConnected) {
+      if (!succeeded && !closed && sendBtn.isConnected) {
         sendBtn.disabled = false;
         sendBtn.removeAttribute('aria-busy');
         sendBtn.textContent = origLabel;

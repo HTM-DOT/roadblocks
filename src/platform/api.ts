@@ -43,6 +43,7 @@ import { computeSellerPayout } from './economy';
 import {
   MAX_DAILY_EXCHANGE_BUX,
   createDailyQuestState,
+  ensureDailyQuestState,
   ensureDailyEconomyState,
   todayUtcStr,
   type DailyQuestState,
@@ -245,6 +246,9 @@ export class PlatformClient {
   private wsAuthReady = false;
   private wsReconnectAttempts = 0;
   private wsBlockedByKick = false;
+  private wsLastPongAt = 0;
+  private wsAwaitingPong = false;
+  private connectGen = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | number = 0;
   private wsHeartbeatTimer: ReturnType<typeof setInterval> | number = 0;
   // Friends/presence are re-fetched on a timer: presence_list events can be missed (WS drop, hidden tab).
@@ -258,6 +262,7 @@ export class PlatformClient {
   private binaryHandler: BinaryHandler | null = null;
   private pendingBinaryFrames: ArrayBuffer[] = [];
   private roomEventHandler: RoomEventHandler | null = null;
+  private roomJoinListeners = new Set<RoomEventHandler>();
   private hasCustomServerUrl = false;
   private discoveredCache: { url: string; fetchedAt: number } | null = null;
 
@@ -327,7 +332,11 @@ export class PlatformClient {
   }
 
   private saveOfflineTShirts(): void {
-    try { localStorage.setItem(OFFLINE_TSHIRTS_KEY, JSON.stringify(this.offlineTShirts)); } catch { /* ignore */ }
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(OFFLINE_TSHIRTS_KEY, JSON.stringify(this.offlineTShirts));
+    } catch {
+      throw new Error('Offline storage full (browser ~5 MB limit).');
+    }
   }
 
   public subscribe(fn: Listener): () => void {
@@ -349,7 +358,11 @@ export class PlatformClient {
     this.notifications = [];
     this.unreadNotifications = 0;
     this.pendingInboundTradesCount = 0;
+    this.activeRoomSession = null;
+    this.dailyStipendBanner = false;
     this.fullPlaceCache.clear();
+    this.placeGamepassIdsCache.clear();
+    this.placeGamepassesCache.clear();
     this.sessionExpiredMessage = reason;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.wsAuthReady = false;
@@ -381,9 +394,16 @@ export class PlatformClient {
     this.appMode = target;
     try { localStorage.setItem(APP_MODE_KEY, target); } catch { /* ignore */ }
     if (target === 'offline') {
+      this.connectGen++;
       this.mode = 'offline';
       this.lastConnectError = '';
       this.pendingInboundTradesCount = 0;
+      this.stopLivePolling();
+      this.liveNotices = [];
+      this.liveSig = '';
+      if (typeof document !== 'undefined' && document.documentElement) {
+        document.documentElement.dataset.theme = '';
+      }
       this.closeWebSocket();
       this.emit();
       return true;
@@ -454,20 +474,43 @@ export class PlatformClient {
 
   public setServerUrl(url: string): void {
     const clean = url.trim().replace(/\/$/, '');
-    this.serverUrl = clean;
-    this.hasCustomServerUrl = Boolean(clean);
-    try {
-      if (clean) safeStorageSet(ONLINE_SERVER_URL_KEY, clean);
-      else safeStorageRemove(ONLINE_SERVER_URL_KEY);
-    } catch { /* ignore */ }
+    if (clean) {
+      let valid = /^https?:\/\//i.test(clean);
+      if (valid) {
+        try {
+          const parsed = new URL(clean);
+          valid = (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+        } catch {
+          valid = false;
+        }
+      }
+      if (!valid) {
+        this.lastConnectError = 'Invalid server URL (must start with http:// or https://).';
+        this.emit();
+        return;
+      }
+      this.serverUrl = clean;
+      this.hasCustomServerUrl = true;
+      safeStorageSet(ONLINE_SERVER_URL_KEY, clean);
+    } else {
+      this.hasCustomServerUrl = false;
+      safeStorageRemove(ONLINE_SERVER_URL_KEY);
+      if (typeof window !== 'undefined' && isStaticFrontendHost(window.location.hostname)) {
+        this.serverUrl = '';
+      } else if (typeof window !== 'undefined' && (window.location.protocol === 'http:' || window.location.protocol === 'https:')) {
+        this.serverUrl = window.location.origin;
+      } else {
+        this.serverUrl = '';
+      }
+    }
     if (this.appMode === 'online') {
-      this.connect();
+      void this.connect();
     }
   }
 
   private async fetchDiscoveryJson(url: string, headers?: Record<string, string>): Promise<string | null> {
     const ctrl = new AbortController();
-    const timeout = window.setTimeout(() => ctrl.abort(), 4500);
+    const timeout = setTimeout(() => ctrl.abort(), 4500);
     try {
       const res = await fetch(url, { cache: 'no-store', headers, signal: ctrl.signal });
       if (!res.ok) return null;
@@ -475,7 +518,7 @@ export class PlatformClient {
     } catch {
       return null;
     } finally {
-      window.clearTimeout(timeout);
+      clearTimeout(timeout);
     }
   }
 
@@ -497,7 +540,7 @@ export class PlatformClient {
   private async probeHealth(baseUrl: string): Promise<boolean> {
     if (!baseUrl) return false;
     const ctrl = new AbortController();
-    const timeout = window.setTimeout(() => ctrl.abort(), 6000);
+    const timeout = setTimeout(() => ctrl.abort(), 6000);
     try {
       const res = await fetch(`${baseUrl}/api/health`, { signal: ctrl.signal });
       if (!res.ok) return false;
@@ -506,11 +549,20 @@ export class PlatformClient {
     } catch {
       return false;
     } finally {
-      window.clearTimeout(timeout);
+      clearTimeout(timeout);
+    }
+  }
+
+  private stopLivePolling(): void {
+    if (this.liveTimer) {
+      globalThis.clearInterval(this.liveTimer);
+      this.liveTimer = 0;
     }
   }
 
   public async connect(): Promise<boolean> {
+    const gen = ++this.connectGen;
+    const isStale = () => gen !== this.connectGen || this.appMode !== 'online';
     if (this.appMode !== 'online') {
       this.mode = 'offline';
       this.emit();
@@ -525,25 +577,30 @@ export class PlatformClient {
     const useDiscovery = !this.hasCustomServerUrl && isStaticFrontendHost(window.location.hostname);
     if (useDiscovery) {
       const discovered = await this.resolveDiscoveredServerUrl(false);
+      if (isStale()) return false;
       if (discovered) this.serverUrl = discovered;
     }
 
     let healthy = await this.probeHealth(this.serverUrl);
+    if (isStale()) return false;
     if (!healthy && useDiscovery) {
       // Bypass raw.githubusercontent.com CDN cache if the host PC just restarted with a new tunnel URL.
       const fresh = await this.resolveDiscoveredServerUrl(true);
+      if (isStale()) return false;
       if (fresh && fresh !== this.serverUrl) {
         this.serverUrl = fresh;
         healthy = await this.probeHealth(this.serverUrl);
+        if (isStale()) return false;
       }
     }
 
     if (healthy) {
       this.mode = 'online';
       await this.hydrateOnlineState();
+      if (isStale() || this.mode !== 'online') return false;
       this.openWebSocket();
       // shortcut: 60 s polling for banners/live items; push over the WebSocket if it must be instant.
-      if (!this.liveTimer) this.liveTimer = window.setInterval(() => { if (this.mode === 'online') void this.refreshLive(); }, 60_000);
+      if (!this.liveTimer) this.liveTimer = window.setInterval(() => { if (this.isOnline()) void this.refreshLive(); }, 60_000);
       this.emit();
       return true;
     }
@@ -600,7 +657,15 @@ export class PlatformClient {
     }
 
     let json: Record<string, unknown> = {};
-    try { json = text ? JSON.parse(text) : {}; } catch { /* ignore */ }
+    let jsonParseFailed = false;
+    if (text) {
+      try {
+        const parsed = JSON.parse(text);
+        json = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+      } catch {
+        jsonParseFailed = true;
+      }
+    }
     if (!res.ok) {
       const errMsg = String(json.error || `Request failed (${res.status})`);
       if (
@@ -614,6 +679,9 @@ export class PlatformClient {
       const err = new Error(errMsg) as Error & { status?: number };
       err.status = res.status;
       throw err;
+    }
+    if (jsonParseFailed) {
+      throw new Error('Server returned invalid JSON response.');
     }
     return json as T;
   }
@@ -651,12 +719,18 @@ export class PlatformClient {
       ]);
       await this.refreshLive(false);
 
+      const prevUserId = this.currentUser?.id ?? null;
       this.currentUser = meRes.user;
-      if (meRes.dailyStipendAwarded) this.dailyStipendBanner = true;
+      if (!meRes.user || (prevUserId && prevUserId !== meRes.user.id)) {
+        this.activeRoomSession = null;
+      }
+      this.dailyStipendBanner = Boolean(meRes.dailyStipendAwarded);
       if (this.currentUser) {
         await this.refreshSocial();
       }
       this.fullPlaceCache.clear();
+      this.placeGamepassIdsCache.clear();
+      this.placeGamepassesCache.clear();
       this.communityPlaces = placesRes.communityPlaces || [];
       this.officialCounters = placesRes.officialCounters || {};
       this.customCatalog = catRes.customItems || [];
@@ -736,12 +810,14 @@ export class PlatformClient {
 
   private async attemptWsReconnect(): Promise<void> {
     if (this.appMode !== 'online' || this.mode !== 'online' || this.wsBlockedByKick) return;
+    let serverChanged = false;
     if (this.wsReconnectAttempts >= WS_HEALTH_REPROBE_AFTER) {
       let healthy = await this.probeHealth(this.serverUrl);
       if (!healthy && !this.hasCustomServerUrl && isStaticFrontendHost(window.location.hostname)) {
         const fresh = await this.resolveDiscoveredServerUrl(true);
         if (fresh && fresh !== this.serverUrl) {
           this.serverUrl = fresh;
+          serverChanged = true;
           healthy = await this.probeHealth(this.serverUrl);
         }
       }
@@ -751,6 +827,9 @@ export class PlatformClient {
         this.closeWebSocket();
         this.emit();
         return;
+      }
+      if (serverChanged && this.appMode === 'online' && this.mode === 'online') {
+        await this.hydrateOnlineState();
       }
     }
     if (this.appMode === 'online' && this.mode === 'online' && !this.wsBlockedByKick) {
@@ -770,6 +849,8 @@ export class PlatformClient {
       ws.onopen = () => {
         if (this.ws !== ws) return;
         this.wsReconnectAttempts = 0;
+        this.wsLastPongAt = Date.now();
+        this.wsAwaitingPong = false;
         this.sendWsJson({
           type: 'auth',
           token: this.token,
@@ -778,6 +859,12 @@ export class PlatformClient {
         });
         globalThis.clearInterval(this.wsHeartbeatTimer);
         this.wsHeartbeatTimer = globalThis.setInterval(() => {
+          if (this.ws !== ws) return;
+          if (this.wsAwaitingPong && Date.now() - this.wsLastPongAt > 20_000) {
+            try { ws.close(); } catch { /* ignore */ }
+            return;
+          }
+          this.wsAwaitingPong = true;
           this.sendWsJson({ type: 'ping', ts: Date.now() });
         }, 10_000);
         globalThis.clearInterval(this.socialPollTimer);
@@ -785,6 +872,8 @@ export class PlatformClient {
       };
       ws.onmessage = (ev) => {
         if (this.ws !== ws) return;
+        this.wsLastPongAt = Date.now();
+        this.wsAwaitingPong = false;
         if (ev.data instanceof ArrayBuffer) {
           if (this.binaryHandler) {
             this.binaryHandler(ev.data);
@@ -828,7 +917,11 @@ export class PlatformClient {
             } else if (msg.type === 'room_error') {
               this.activeRoomSession = null;
             }
-            if (msg.type === 'room_rejoined' && this.ws) {
+            if ((msg.type === 'room_joined' || msg.type === 'room_error') && this.roomJoinListeners.size > 0) {
+              for (const listener of Array.from(this.roomJoinListeners)) {
+                listener(msg);
+              }
+            } else if (msg.type === 'room_rejoined' && this.ws) {
               this.roomEventHandler?.({ ...msg, type: 'ws_reconnected', ws: this.ws });
             } else {
               this.roomEventHandler?.(msg);
@@ -840,6 +933,7 @@ export class PlatformClient {
         if (this.ws !== ws) return;
         this.ws = null;
         this.wsAuthReady = false;
+        this.wsAwaitingPong = false;
         globalThis.clearInterval(this.wsHeartbeatTimer);
         this.wsHeartbeatTimer = 0;
         globalThis.clearInterval(this.socialPollTimer);
@@ -849,12 +943,21 @@ export class PlatformClient {
           this.activeRoomSession = null;
           globalThis.clearTimeout(this.reconnectTimer);
           this.reconnectTimer = 0;
-          this.roomEventHandler?.({
+          const kickMsg = {
             type: 'room_error',
             error: ev.reason || 'Disconnected by server.',
-          });
+          };
+          for (const listener of Array.from(this.roomJoinListeners)) {
+            listener(kickMsg);
+          }
+          this.roomEventHandler?.(kickMsg);
           this.emit();
           return;
+        }
+        if (this.roomJoinListeners.size > 0) {
+          for (const listener of Array.from(this.roomJoinListeners)) {
+            listener({ type: 'ws_disconnected' });
+          }
         }
         if (this.activeRoomSession) {
           this.roomEventHandler?.({ type: 'ws_disconnected' });
@@ -884,7 +987,11 @@ export class PlatformClient {
     globalThis.clearTimeout(this.presenceRefreshTimer);
     this.presenceRefreshTimer = 0;
     this.wsAuthReady = false;
-    if (resetBackoff) this.wsReconnectAttempts = 0;
+    this.wsAwaitingPong = false;
+    if (resetBackoff) {
+      this.wsReconnectAttempts = 0;
+      this.stopLivePolling();
+    }
     if (this.ws) {
       try { this.ws.onclose = null; this.ws.close(); } catch { /* ignore */ }
       this.ws = null;
@@ -946,27 +1053,34 @@ export class PlatformClient {
     return new Promise((resolve, reject) => {
       const ws = this.getWebSocket();
       if (!ws) { reject(new Error('WebSocket not connected')); return; }
-      const prevHandler = this.roomEventHandler;
-      const wrappedHandler: RoomEventHandler = (ev) => {
+      let settled = false;
+      const cleanup = () => {
+        globalThis.clearTimeout(timer);
+        this.roomJoinListeners.delete(joinListener);
+      };
+      const joinListener: RoomEventHandler = (ev) => {
+        if (settled) return;
         if (ev.type === 'room_joined') {
-          globalThis.clearTimeout(timer);
-          if (this.roomEventHandler === wrappedHandler) this.roomEventHandler = prevHandler;
+          settled = true;
+          cleanup();
           resolve(ev as unknown as { serverId: string; placeId: string; isHost: boolean; authoritativeServer?: boolean; slot: number; serverName: string; sessionToken?: string; inviteCode?: string });
         } else if (ev.type === 'room_error') {
-          globalThis.clearTimeout(timer);
-          if (this.roomEventHandler === wrappedHandler) this.roomEventHandler = prevHandler;
+          settled = true;
+          cleanup();
           reject(new Error(String(ev.error || 'Failed to join room')));
-        } else {
-          prevHandler?.(ev);
+        } else if (ev.type === 'ws_disconnected') {
+          settled = true;
+          cleanup();
+          reject(new Error('WebSocket disconnected while joining Online Server'));
         }
       };
       const timer = globalThis.setTimeout(() => {
-        if (this.roomEventHandler === wrappedHandler) {
-          this.roomEventHandler = prevHandler;
-        }
+        if (settled) return;
+        settled = true;
+        cleanup();
         reject(new Error('Timed out joining Online Server'));
       }, timeoutMs);
-      this.roomEventHandler = wrappedHandler;
+      this.roomJoinListeners.add(joinListener);
       this.sendWsJson({ type: action, ...params });
     });
   }
@@ -980,13 +1094,18 @@ export class PlatformClient {
     this.token = res.token;
     safeStorageSet(ONLINE_TOKEN_KEY, res.token);
     this.currentUser = res.user;
+    this.activeRoomSession = null;
     this.fullPlaceCache.clear();
+    this.placeGamepassIdsCache.clear();
+    this.placeGamepassesCache.clear();
     this.sessionExpiredMessage = '';
     this.wsBlockedByKick = false;
     this.dailyStipendBanner = res.dailyStipendAwarded;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.wsAuthReady = false;
       this.sendWsJson({ type: 'auth', token: this.token });
+    } else if (this.isOnline() && (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING)) {
+      this.openWebSocket();
     }
     await this.refreshSocial();
     this.emit();
@@ -1001,13 +1120,18 @@ export class PlatformClient {
     this.token = res.token;
     safeStorageSet(ONLINE_TOKEN_KEY, res.token);
     this.currentUser = res.user;
+    this.activeRoomSession = null;
     this.fullPlaceCache.clear();
+    this.placeGamepassIdsCache.clear();
+    this.placeGamepassesCache.clear();
     this.sessionExpiredMessage = '';
     this.wsBlockedByKick = false;
     this.dailyStipendBanner = res.dailyStipendAwarded;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.wsAuthReady = false;
       this.sendWsJson({ type: 'auth', token: this.token });
+    } else if (this.isOnline() && (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING)) {
+      this.openWebSocket();
     }
     await this.refreshSocial();
     this.emit();
@@ -1025,7 +1149,11 @@ export class PlatformClient {
     this.notifications = [];
     this.unreadNotifications = 0;
     this.pendingInboundTradesCount = 0;
+    this.activeRoomSession = null;
+    this.dailyStipendBanner = false;
     this.fullPlaceCache.clear();
+    this.placeGamepassIdsCache.clear();
+    this.placeGamepassesCache.clear();
     this.sessionExpiredMessage = '';
     this.wsBlockedByKick = false;
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -1244,7 +1372,7 @@ export class PlatformClient {
     const cached = this.fullPlaceCache.get(placeId);
     if (cached) {
       const summary = this.communityPlaces.find((p) => p.id === placeId);
-      if (!summary || summary.updatedAt === cached.updatedAt) return cached;
+      if (summary && summary.updatedAt === cached.updatedAt) return cached;
       this.fullPlaceCache.delete(placeId);
     }
     if (!this.isOnline()) return null;
@@ -1524,12 +1652,17 @@ export class PlatformClient {
       const sorted = rows
         .filter((r): r is [number, number] => Array.isArray(r) && r.length >= 2 && Number.isFinite(Number(r[1])))
         .sort((a, b) => Number(b[1]) - Number(a[1]));
-      leaderboards[boardKey] = sorted.map(([slot, score], idx) => ({
-        userId: String(slot),
-        username: `Player ${Number(slot) + 1}`,
-        score: Number(score),
-        rank: idx + 1,
-      }));
+      leaderboards[boardKey] = sorted.map(([slot, score], idx) => {
+        const uid = String(slot);
+        const slotNum = Number(slot);
+        const username = Number.isInteger(slotNum) && slotNum >= 0 ? `Player ${slotNum + 1}` : uid;
+        return {
+          userId: uid,
+          username,
+          score: Number(score),
+          rank: idx + 1,
+        };
+      });
     }
     return { globals: { ...raw.globals }, players, leaderboards };
   }
@@ -1651,8 +1784,16 @@ export class PlatformClient {
       if (res.vote) this.currentUser.votes[placeId] = res.vote;
       else delete this.currentUser.votes[placeId];
       const comm = this.communityPlaces.find((p) => p.id === placeId);
-      if (comm) { comm.likes = res.likes; comm.dislikes = res.dislikes; }
-      else this.officialCounters[placeId] = { ...(this.officialCounters[placeId] || { visits: 0, favorites: 0 }), likes: res.likes, dislikes: res.dislikes };
+      if (comm) {
+        comm.likes = res.likes;
+        comm.dislikes = res.dislikes;
+      } else if (PLACE_BY_ID[placeId as PlaceId]) {
+        this.officialCounters[placeId] = {
+          ...(this.officialCounters[placeId] || { visits: 0, likes: 0, dislikes: 0, favorites: 0 }),
+          likes: res.likes,
+          dislikes: res.dislikes,
+        };
+      }
       this.emit();
     }
   }
@@ -1686,11 +1827,7 @@ export class PlatformClient {
 
   public async fetchPlaceGuestbook(placeId: string): Promise<{ comments: GuestbookRecord[]; scores: HighScoreRecord[] }> {
     if (!this.isOnline()) return { comments: [], scores: [] };
-    try {
-      return await this.apiFetch(`/api/places/${encodeURIComponent(placeId)}/guestbook`);
-    } catch {
-      return { comments: [], scores: [] };
-    }
+    return this.apiFetch(`/api/places/${encodeURIComponent(placeId)}/guestbook`);
   }
 
   public async postPlaceGuestbook(placeId: string, text: string): Promise<GuestbookRecord> {
@@ -1726,8 +1863,10 @@ export class PlatformClient {
 
   private writeOfflineGamepasses(list: PlaceGamepassRecord[]): void {
     try {
-      safeStorageSet(OFFLINE_GAMEPASSES_KEY, JSON.stringify(list));
-    } catch { /* ignore */ }
+      if (typeof localStorage !== 'undefined') localStorage.setItem(OFFLINE_GAMEPASSES_KEY, JSON.stringify(list));
+    } catch {
+      throw new Error('Offline storage full (browser ~5 MB limit).');
+    }
   }
 
   private readOfflineOwnedGamepasses(): string[] {
@@ -1743,8 +1882,10 @@ export class PlatformClient {
 
   private writeOfflineOwnedGamepasses(ids: string[]): void {
     try {
-      safeStorageSet(OFFLINE_OWNED_GAMEPASSES_KEY, JSON.stringify(ids));
-    } catch { /* ignore */ }
+      if (typeof localStorage !== 'undefined') localStorage.setItem(OFFLINE_OWNED_GAMEPASSES_KEY, JSON.stringify(ids));
+    } catch {
+      throw new Error('Offline storage full (browser ~5 MB limit).');
+    }
   }
 
   private cacheOnlinePlaceGamepassId(placeId: string, passId: string): void {
@@ -1940,14 +2081,29 @@ export class PlatformClient {
       if (!pass.active) throw new Error('This gamepass is currently off-sale.');
       const owned = this.readOfflineOwnedGamepasses();
       if (owned.includes(pass.id)) throw new Error('You already own this gamepass.');
-      if (store.get().roadbux < pass.priceBux || !store.spendCurrency(0, pass.priceBux)) {
+      if (store.get().roadbux < pass.priceBux) {
         throw new Error('Not enough R$ (Roadbux).');
       }
       const { net, fee } = computeSellerPayout(pass.priceBux);
+      const prevSales = pass.sales;
+      const nextOwned = [...owned, pass.id];
       pass.sales += 1;
-      this.writeOfflineGamepasses(all);
-      owned.push(pass.id);
-      this.writeOfflineOwnedGamepasses(owned);
+      try {
+        this.writeOfflineOwnedGamepasses(nextOwned);
+        this.writeOfflineGamepasses(all);
+      } catch (err) {
+        pass.sales = prevSales;
+        try { this.writeOfflineOwnedGamepasses(owned); } catch { /* ignore rollback error */ }
+        throw err;
+      }
+      if (!store.spendCurrency(0, pass.priceBux)) {
+        pass.sales = prevSales;
+        try {
+          this.writeOfflineOwnedGamepasses(owned);
+          this.writeOfflineGamepasses(all);
+        } catch { /* ignore rollback error */ }
+        throw new Error('Not enough R$ (Roadbux).');
+      }
       this.emit();
       return { gamepass: pass, payout: { gross: pass.priceBux, net, fee } };
     }
@@ -2010,20 +2166,33 @@ export class PlatformClient {
       this.emit();
       return res.item;
     }
+    const cleanName = typeof name === 'string' ? name.trim().slice(0, 40) : '';
+    if (!cleanName) throw new Error('T-Shirt name is required.');
+    const cleanPrice = Number(priceTix);
+    if (!Number.isFinite(cleanPrice) || !Number.isInteger(cleanPrice) || cleanPrice < 0) {
+      throw new Error('Price must be a non-negative whole number of Tix.');
+    }
+    const cleanDesc = typeof description === 'string' ? description.trim().slice(0, 240) : '';
     const localItem: CustomCatalogItem = {
       id: 'offline-tsh-' + Math.random().toString(36).slice(2, 8),
       kind: 'tshirt',
       creatorId: 'offline-local',
       creatorName: this.getActiveUsername(),
-      name,
-      description,
-      priceTix,
+      name: cleanName,
+      description: cleanDesc,
+      priceTix: cleanPrice,
       pixels16,
       sales: 0,
       createdAt: Date.now(),
     };
+    const prevTShirts = this.offlineTShirts.slice();
     this.offlineTShirts.unshift(localItem);
-    this.saveOfflineTShirts();
+    try {
+      this.saveOfflineTShirts();
+    } catch (err) {
+      this.offlineTShirts = prevTShirts;
+      throw err;
+    }
     store.grantOwnedItem('custom-tshirt', localItem.id);
     store.setCustomTShirt(localItem.id, pixels16);
     this.emit();
@@ -2033,7 +2202,7 @@ export class PlatformClient {
   public async deleteCustomTShirt(id: string): Promise<void> {
     if (this.isOfflineMode()) {
       this.offlineTShirts = this.offlineTShirts.filter((c) => c.id !== id);
-      this.saveOfflineTShirts();
+      try { this.saveOfflineTShirts(); } catch { /* ignore on delete */ }
       store.removeOwnedCustomTShirt(id);
       this.emit();
       return;
@@ -2309,8 +2478,8 @@ export class PlatformClient {
   // --- Daily Quests (Online & Offline) ---
   public getActiveDailyQuests(): DailyQuestState {
     if (this.isOfflineMode()) return store.getDailyQuests();
-    if (!this.currentUser?.dailyQuests) return createDailyQuestState();
-    return this.currentUser.dailyQuests;
+    if (!this.currentUser) return createDailyQuestState(todayUtcStr());
+    return ensureDailyQuestState(this.currentUser.dailyQuests, todayUtcStr());
   }
 
   public getActiveLoginStreak(): number {
@@ -2377,10 +2546,14 @@ export class PlatformClient {
       const allPasses = this.readOfflineGamepasses();
       const removedIds = new Set(allPasses.filter((gp) => gp && gp.placeId === placeId).map((gp) => gp.id));
       if (removedIds.size > 0) {
-        this.writeOfflineGamepasses(allPasses.filter((gp) => gp && gp.placeId !== placeId));
-        const owned = this.readOfflineOwnedGamepasses();
-        this.writeOfflineOwnedGamepasses(owned.filter((id) => !removedIds.has(id)));
+        try {
+          this.writeOfflineGamepasses(allPasses.filter((gp) => gp && gp.placeId !== placeId));
+          const owned = this.readOfflineOwnedGamepasses();
+          this.writeOfflineOwnedGamepasses(owned.filter((id) => !removedIds.has(id)));
+        } catch { /* ignore on delete */ }
       }
+      safeStorageRemove(this.offlineDataStoreKey(placeId));
+      safeStorageRemove(`rb_world_offline_${placeId}`);
       store.cleanupDeletedPlace(placeId);
       this.emit();
       return;
@@ -2444,7 +2617,7 @@ export class PlatformClient {
 
   // --- Global Leaderboards ---
   public async fetchLeaderboards(): Promise<GlobalLeaderboardsResponse> {
-    if (!this.isOnline()) {
+    if (this.isOfflineMode()) {
       const p = store.get();
       const topPlaces: GlobalLeaderboardsResponse['topPlaces'] = [];
       for (const [id, rawVisits] of Object.entries(p.stats.visitsByPlace || {})) {
@@ -2480,6 +2653,9 @@ export class PlatformClient {
         topPlaces: topPlaces.slice(0, 10),
       };
     }
+    if (!this.isOnline()) {
+      return { topWins: [], topKos: [], topObby: [], topPlaces: [] };
+    }
     return this.apiFetch<GlobalLeaderboardsResponse>('/api/leaderboards');
   }
 
@@ -2491,7 +2667,7 @@ export class PlatformClient {
   }> {
     const q = query.trim();
     if (!q) return { places: [], users: [], catalog: [] };
-    if (!this.isOnline()) {
+    if (this.isOfflineMode()) {
       const low = q.toLowerCase();
       const offPlaces = PLACES.filter((p) =>
         p.title.toLowerCase().includes(low) || p.genre.toLowerCase().includes(low) || p.creator.toLowerCase().includes(low)
@@ -2507,6 +2683,9 @@ export class PlatformClient {
         ...this.offlineTShirts.filter((c) => c.name.toLowerCase().includes(low)).map((c) => ({ key: `custom-tshirt:${c.id}`, name: c.name, kind: 'Local T-Shirt', price: c.priceTix, currency: c.priceTix === 0 ? 'free' : 'tix', priceLabel: c.priceTix === 0 ? 'Free' : `${c.priceTix} Tix` })),
       ].slice(0, 8);
       return { places: [...offPlaces, ...localPlaces].slice(0, 8), users: [], catalog };
+    }
+    if (!this.isOnline()) {
+      return { places: [], users: [], catalog: [] };
     }
     return this.apiFetch(`/api/search?q=${encodeURIComponent(q)}`);
   }

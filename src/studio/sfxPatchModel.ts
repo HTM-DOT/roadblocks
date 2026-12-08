@@ -55,7 +55,7 @@ export function adsrToCurve(env: Adsr, duration: number): number[] {
     if (i <= peak) v = peak === 0 ? 1 : i / peak;
     else if (t < env.attack + env.decay) v = 1 - (1 - env.sustain) * ((t - env.attack) / Math.max(1e-6, env.decay));
     else v = env.sustain;
-    if (t > relStart && env.release > 0) v = Math.min(v, env.sustain * (1 - (t - relStart) / env.release));
+    if (t > relStart && env.release > 0) v *= Math.max(0, 1 - (t - relStart) / env.release);
     out[i] = Math.max(0, Math.min(1, v));
   }
   return out;

@@ -64,7 +64,7 @@ export const PLACES: readonly PlaceDef[] = [
     rules: [
       'Free-for-all social sandbox: equip Linked Sword (1), Rocket Launcher (2), or Slingshot (3).',
       'Step onto the 5 glowing Teleporter Pads to switch directly to Obby, SFOTH, Doomspire, Disaster Island, or Spleef.',
-      'Earn +5 Tix per KO and unlock badges by exploring and battling friends.',
+      'Earn +4 Tix per KO and unlock badges by exploring and battling friends.',
     ],
     controls: [
       'WASD / Arrows: Move',
@@ -100,7 +100,7 @@ export const PLACES: readonly PlaceDef[] = [
     rules: [
       'Touch green Spawn Checkpoints to save your respawn position.',
       'Avoid glowing red Kill-Bricks and do not fall into the void.',
-      'First player to reach the Golden Trophy Pad wins the round and earns +25 Tix.',
+      'First player to reach the Golden Trophy Pad wins the round and earns +15 Tix.',
     ],
     controls: [
       'WASD + Space: Run & Jump',

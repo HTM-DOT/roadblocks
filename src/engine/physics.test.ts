@@ -78,6 +78,11 @@ import {
   NPC_ENEMY,
   encodeNpcParam,
   decodeNpcParam,
+  BF_SEAT,
+  BF_WATER,
+  PROJ_SNOWBALL,
+  SFX_JUMP,
+  TOOL_CUSTOM_BASE,
 } from './physics';
 import { loadMap, DISASTER_MAP_COUNT, DISASTER_MAPS } from './maps';
 import { BotController } from './bots';
@@ -2317,5 +2322,388 @@ test('Block 2 #1: triggerExplosion copies queryOut before iterating so reentrant
   );
   for (const idx of [b0, b1, b2, b3]) {
     assert.ok((w.bFlags[idx] & BF_DYNAMIC) !== 0, `brick ${idx} must be unanchored (BF_DYNAMIC)`);
+  }
+});
+
+test('Sub-block B P1 (RB-020..RB-026): NaN custom tools, hidden vanishing, seated acid, E/W truss climb, substepped OBB & moveNpc', () => {
+  // RB-020: NaN/undefined CustomToolDef fields must not yield NaN cooldown or NaN projectile velocities
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.pConnected[0] = 1;
+    w.pAlive[0] = 1;
+    w.pPosY[0] = 2;
+    w.customToolDefs = [
+      {
+        id: '1',
+        name: 'BrokenBlaster',
+        kind: 'explosive',
+        shape: 'blaster',
+        colorIdx: 1,
+        accentColorIdx: 2,
+        damage: Number.NaN,
+        cooldown: Number.NaN,
+        range: Number.NaN,
+        speed: Number.NaN,
+        blastRadius: Number.NaN,
+        gravityScale: Number.NaN,
+        sfx: 'Rocket',
+      },
+    ];
+    w.customTools = [TOOL_CUSTOM_BASE];
+    w.pToolSlot[0] = 1;
+    w.usePlayerTool(0, false);
+    assert.ok(Number.isFinite(w.pCooldown[0]) && w.pCooldown[0] >= 0.1, `pCooldown must be finite >= 0.1, got ${w.pCooldown[0]}`);
+    assert.equal(w.prActive[0], 1);
+    assert.ok(Number.isFinite(w.prVelX[0]) && Number.isFinite(w.prVelY[0]) && Number.isFinite(w.prVelZ[0]), 'Projectile vel must be finite');
+    assert.ok(Number.isFinite(w.prBlastRadius[0]) && w.prBlastRadius[0] >= 2, 'Projectile blastRadius must be finite');
+  }
+
+  // RB-021: BF_VANISHING hidden with bTimer <= 0 (BF_START_HIDDEN / script hide) stays hidden
+  {
+    const w = new WorldState();
+    w.resetPools();
+    const vb = w.addBrick(0, 2, 0, 4, 1, 4, 1, 1, 1, MAT_STUDDED, BF_SOLID | BF_VANISHING);
+    w.setBrickActive(vb, 0);
+    w.bTimer[vb] = 0;
+    for (let t = 0; t < 5; t++) stepWorld(w, 1 / 30);
+    assert.equal(w.bActive[vb], 0, 'Hidden BF_VANISHING brick with bTimer=0 must remain hidden');
+  }
+
+  // RB-022: Seated player takes Acid Flood / hazard fluid damage
+  {
+    const w = new WorldState();
+    w.resetPools();
+    const seat = w.addBrick(0, 2, 0, 4, 1, 4, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID | BF_SEAT);
+    w.rebuildSpatialGrid();
+    w.pConnected[0] = 1;
+    w.pAlive[0] = 1;
+    w.pHp[0] = 100;
+    w.pSeatedBrick[0] = seat;
+    w.hazardFluidActive = true;
+    w.acidLevel = 10;
+    for (let t = 0; t < 10; t++) stepWorld(w, 1 / 30);
+    assert.ok(w.pHp[0] < 95, `Seated player submerged in hazard fluid must take damage, hp=${w.pHp[0]}`);
+  }
+
+  // RB-023: Non-solid BF_TRUSS East/West climbing preserves X normal
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.addBrick(0, -1, 0, 40, 2, 40, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    w.addBrick(2, 5, 0, 2, 10, 2, 0.6, 0.6, 0.6, MAT_STUDDED, BF_TRUSS);
+    w.addBrick(3.5, 5, 0, 1, 10, 4, 0.4, 0.4, 0.4, MAT_STUDDED, BF_SOLID);
+    w.rebuildSpatialGrid();
+    w.pConnected[0] = 1;
+    w.pAlive[0] = 1;
+    w.pPosX[0] = 0.0;
+    w.pPosY[0] = 0.01;
+    w.pPosZ[0] = 0;
+    w.pGrounded[0] = 1;
+    w.inMoveX[0] = 1; // push East (+X) into West face of ladder
+    w.inMoveZ[0] = 0;
+    for (let t = 0; t < 20; t++) stepWorld(w, 1 / 30);
+    assert.ok(w.pPosY[0] > 1.5, `Player pushing East into non-solid truss must climb upward, y=${w.pPosY[0]}`);
+  }
+
+  // RB-024: Substepped OBB stops high-speed falling player from tunneling through thin tilted slab
+  {
+    const w = new WorldState();
+    w.resetPools();
+    const slab = w.addBrick(0, 5, 0, 20, 0.3, 20, 0.6, 0.6, 0.6, MAT_STUDDED, BF_SOLID);
+    const halfAng = 0.25 * 0.5;
+    w.setBrickQuat(slab, Math.sin(halfAng), 0, 0, Math.cos(halfAng));
+    w.rebuildSpatialGrid();
+    w.pConnected[0] = 1;
+    w.pAlive[0] = 1;
+    w.pPosX[0] = 0;
+    w.pPosY[0] = 7.0;
+    w.pPosZ[0] = 0;
+    w.pVelY[0] = -80; // ~2.67 studs per tick
+    for (let t = 0; t < 6; t++) stepWorld(w, 1 / 30);
+    assert.ok(w.pPosY[0] >= 4.0, `Fast-falling player must not tunnel through thin tilted OBB slab, y=${w.pPosY[0]}`);
+  }
+
+  // RB-025 & RB-026: moveNpc pre-move horizontal resolution, Y-substepping thin floor, and no side-wall roof teleport
+  {
+    const w = new WorldState();
+    w.resetPools();
+    // Thin floor at y = 0 (thickness 0.3)
+    w.addBrick(0, 0, 0, 60, 0.3, 60, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    // Thin wall at x = 4 (thickness 0.4, height 10)
+    w.addBrick(4, 5, 0, 0.4, 10, 10, 0.8, 0.2, 0.2, MAT_STUDDED, BF_SOLID);
+    w.rebuildSpatialGrid();
+
+    // Fast horizontal knockback toward thin wall must NOT pop NPC through to x > 4
+    const n1 = w.spawnNpc(2.6, 0.2, 0, encodeNpcParam(NPC_IDLE, 100, 10, 10), 1);
+    w.nVelX[n1] = 60; // dx = 2.0 > distance to wall center (1.4)
+    stepWorld(w, 1 / 30);
+    assert.ok(w.nPosX[n1] < 4.0, `Knocked-back NPC must stay on near side of thin wall, x=${w.nPosX[n1]}`);
+
+    // Fast-falling NPC must NOT tunnel through thin floor
+    const n2 = w.spawnNpc(-10, 2.0, 0, encodeNpcParam(NPC_IDLE, 100, 10, 10), 1);
+    w.nVelY[n2] = -80;
+    for (let t = 0; t < 4; t++) stepWorld(w, 1 / 30);
+    assert.ok(w.nPosY[n2] >= 0.0, `Fast-falling NPC must not tunnel through thin floor, y=${w.nPosY[n2]}`);
+
+    // Falling NPC overlapping side of tall wall must NOT teleport onto wall roof (y=10)
+    const n3 = w.spawnNpc(3.2, 3.0, 0, encodeNpcParam(NPC_IDLE, 100, 10, 10), 1);
+    w.nVelY[n3] = -10;
+    stepWorld(w, 1 / 30);
+    assert.ok(w.nPosY[n3] < 5.0, `Falling NPC brushing wall side must not roof-teleport, y=${w.nPosY[n3]}`);
+  }
+});
+
+test('Sub-block B P2/P3 (RB-120..RB-131, RB-284): corner wedge raycast, OBB normal, grid tier, beam blast, seat eject, swim jump, bomb bounce, snowball/pellet, disasters, rounds & client killPlayer', () => {
+  // RB-120: Axis-aligned SHAPE_CORNER_WEDGE exact two-plane raycast
+  {
+    const w = new WorldState();
+    w.resetPools();
+    const cw = w.addBrick(0, 2, 0, 4, 4, 4, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    w.bShape[cw] = SHAPE_CORNER_WEDGE;
+    w.rebuildSpatialGrid();
+    // Ray grazing downward near the (-X, +Z) apex at x = -1.8, z = 1.8 from y = 10 -> should hit near top y ≈ 3.6
+    const hit = w.raycastBricks(-1.8, 10, 1.8, 0, -1, 0, 20, false);
+    assert.ok(hit && hit.brickIdx === cw, 'Vertical ray onto corner wedge apex must hit');
+    assert.ok(Math.abs(hit!.hy - 3.8) < 0.05, `Corner wedge raycast hit Y must match exact slope (expected ~3.8, got ${hit!.hy})`);
+  }
+
+  // RB-121: raycastBricksInto returns rotated world-space normal for rotated OBB
+  {
+    const w = new WorldState();
+    w.resetPools();
+    const b = w.addBrick(0, 4, 0, 8, 1, 8, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    const ang = Math.PI / 4; // 45 deg around X
+    w.setBrickQuat(b, Math.sin(ang * 0.5), 0, 0, Math.cos(ang * 0.5));
+    w.rebuildSpatialGrid();
+    const hit = w.raycastBricks(0, 12, 0, 0, -1, 0, 20, false);
+    assert.ok(hit && hit.brickIdx === b, 'Ray must hit tilted OBB');
+    assert.ok(Math.abs(hit!.ny - Math.cos(ang)) < 0.05 && Math.abs(hit!.nz - Math.sin(ang)) < 0.05,
+      `Rotated OBB normal must be tilted (expected ny≈0.707, nz≈0.707, got ${hit!.nx},${hit!.ny},${hit!.nz})`);
+  }
+
+  // RB-122: updateBrickInGrid clears brickGridTier when brick loses all interactive flags
+  {
+    const w = new WorldState();
+    w.resetPools();
+    const b = w.addBrick(0, 2, 0, 4, 4, 4, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    w.rebuildSpatialGrid();
+    assert.ok(w.querySpatialAABB(-3, 0, -3, 3, 5, 3) >= 1);
+    w.bFlags[b] = 0;
+    w.updateBrickInGrid(b);
+    assert.equal(w.querySpatialAABB(-3, 0, -3, 3, 5, 3), 0, 'Non-interactive brick must no longer be returned by querySpatialAABB');
+  }
+
+  // RB-123: Custom beam tool with blastRadius > 0 explodes on direct player hit
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.standalonePlace = true;
+    const dest = w.addBrick(0, 2, 10, 2, 2, 2, 1, 0, 0, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE);
+    w.rebuildSpatialGrid();
+    w.pConnected[0] = 1; w.pAlive[0] = 1; w.pPosX[0] = 0; w.pPosY[0] = 0; w.pPosZ[0] = 0; w.pYaw[0] = 0; w.pPitch[0] = 0;
+    w.pConnected[1] = 1; w.pAlive[1] = 1; w.pPosX[1] = 0; w.pPosY[1] = 0; w.pPosZ[1] = 8; w.pHp[1] = 100;
+    w.customToolDefs = [{
+      id: '2', name: 'RailBomb', kind: 'beam', shape: 'blaster', colorIdx: 1, accentColorIdx: 2, damage: 25, cooldown: 0.5,
+      range: 50, speed: 60, blastRadius: 8, gravityScale: 0, sfx: 'Rocket',
+    }];
+    w.customTools = [TOOL_CUSTOM_BASE];
+    w.pToolSlot[0] = 1;
+    let explodedBricks = 0;
+    w.usePlayerTool(0, false, { onBrickDestroyed: () => { explodedBricks++; } });
+    assert.ok(explodedBricks >= 1 && (w.bActive[dest] === 0 || (w.bFlags[dest] & BF_DYNAMIC) !== 0), 'Beam with blastRadius > 0 must explode on direct player hit');
+  }
+
+  // RB-124: Ejecting from overturned VehicleSeat ejects player upward above the seat
+  {
+    const w = new WorldState();
+    w.resetPools();
+    const seat = w.addBrick(0, 2, 0, 4, 1, 4, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID | BF_SEAT);
+    // Flip 180 degrees around X (upY = -1)
+    w.setBrickQuat(seat, 1, 0, 0, 0);
+    w.rebuildSpatialGrid();
+    w.pConnected[0] = 1; w.pAlive[0] = 1; w.pSeatedBrick[0] = seat;
+    w.inButtons[0] = BTN_JUMP;
+    stepWorld(w, 1 / 30);
+    assert.equal(w.pSeatedBrick[0], -1);
+    assert.ok(w.pPosY[0] > 3.0, `Ejecting from upside-down seat must place player above seat, y=${w.pPosY[0]}`);
+  }
+
+  // RB-125: Holding BTN_JUMP at water surface under low ceiling does not spam SFX_JUMP
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.addBrick(0, 0, 0, 20, 10, 20, 0.1, 0.5, 0.9, MAT_STUDDED, BF_WATER); // top at y = 5
+    w.addBrick(0, 7.9, 0, 20, 1, 20, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID); // ceiling bottom at y = 7.4 (above head 2.4+4.8=7.2)
+    w.rebuildSpatialGrid();
+    w.pConnected[0] = 1; w.pAlive[0] = 1; w.pPosX[0] = 0; w.pPosY[0] = 2.4; w.pPosZ[0] = 0;
+    w.inButtons[0] = BTN_JUMP;
+    let jumpSfxCount = 0;
+    for (let t = 0; t < 10; t++) {
+      stepWorld(w, 1 / 30, { onSfx: (id) => { if (id === SFX_JUMP) jumpSfxCount++; } });
+    }
+    assert.ok(jumpSfxCount <= 1, `Holding BTN_JUMP at water surface under ceiling must not spam SFX_JUMP, got ${jumpSfxCount}`);
+  }
+
+  // RB-126: PROJ_BOMB bounces horizontally off vertical wall instead of climbing it
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.addBrick(5, 5, 0, 2, 10, 10, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    w.rebuildSpatialGrid();
+    const bi = w.spawnProjectile(PROJ_BOMB, 0, 3.5, 5, 0, 30, 0, 0, 3.0);
+    stepWorld(w, 1 / 30);
+    assert.ok(w.prVelX[bi] < 0, `PROJ_BOMB hitting +X wall must bounce back (vx < 0), got vx=${w.prVelX[bi]}`);
+    assert.ok(w.prVelY[bi] <= 0.5, `PROJ_BOMB hitting vertical wall must not hop upward, got vy=${w.prVelY[bi]}`);
+  }
+
+  // RB-127: PROJ_SNOWBALL respects pvpDisabled/teamDamageDisabled and sets pLastAttacker
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.pvpDisabled = true;
+    w.pConnected[0] = 1; w.pAlive[0] = 1; w.pPosX[0] = 0; w.pPosY[0] = 0; w.pPosZ[0] = 0;
+    w.pConnected[1] = 1; w.pAlive[1] = 1; w.pPosX[1] = 4; w.pPosY[1] = 0; w.pPosZ[1] = 0;
+    w.spawnProjectile(PROJ_SNOWBALL, 0, 3.0, 2.0, 0, 30, 0, 0, 2.0);
+    stepWorld(w, 1 / 30);
+    assert.equal(w.pVelX[1], 0, 'Snowball must not knock back when pvpDisabled=true');
+
+    w.pvpDisabled = false;
+    w.spawnProjectile(PROJ_SNOWBALL, 0, 3.0, 2.0, 0, 30, 0, 0, 2.0);
+    stepWorld(w, 1 / 30);
+    assert.ok(w.pVelX[1] > 0 && w.pLastAttacker[1] === 0, 'Snowball hit must apply knockback and credit pLastAttacker');
+  }
+
+  // RB-128: PROJ_PELLET breaks joints and triggers collapseUnsupportedBricks
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.addBrick(0, -1, 0, 40, 2, 40, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID); // foundation
+    const pillar = w.addBrick(0, 2, 0, 2, 4, 2, 0.8, 0.2, 0.2, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE);
+    const roof = w.addBrick(0, 5, 0, 4, 2, 4, 0.8, 0.8, 0.2, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE);
+    const jRec = w.addJoint({ type: 'weld', brickA: pillar, brickB: roof });
+    w.rebuildSpatialGrid();
+    w.spawnProjectile(PROJ_PELLET, 0, -2.5, 2, 0, 90, 0, 0, 2.0);
+    stepWorld(w, 1 / 30);
+    assert.equal(w.bActive[pillar], 0, 'Pellet must destroy destructible pillar');
+    assert.equal(jRec.broken, true, 'Pellet brick destruction must break attached joints');
+    assert.ok((w.bFlags[roof] & BF_DYNAMIC) !== 0, 'Unsupported roof above chipped pillar must collapse (unanchor)');
+  }
+
+  // RB-129: Disaster brick destruction breaks joints, marks team spawn, fires onBrickDestroyed
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.mode = MODE_DISASTER;
+    w.roundPhase = 'active';
+    w.disasterPhase = DISASTER_PHASE_ACTIVE;
+    w.disasterType = DISASTER_INFERNO;
+    w.fireIgnited = 1;
+    w.teamSpawnAlive[0] = 1;
+    const sp = w.addBrick(0, 2, 0, 4, 2, 4, 1, 0, 0, MAT_STUDDED, BF_SOLID | BF_DESTRUCTIBLE | BF_TEAM_SPAWN | BF_BURNING, 1, 0);
+    w.bTimer[sp] = 0.01;
+    w.addBurningBrick(sp);
+    const top = w.addBrick(0, 4, 0, 4, 2, 4, 1, 1, 0, MAT_STUDDED, BF_SOLID);
+    const jRec = w.addJoint({ type: 'weld', brickA: sp, brickB: top });
+    w.rebuildSpatialGrid();
+    let cbCount = 0;
+    stepWorld(w, 1 / 30, { onBrickDestroyed: () => { cbCount++; } });
+    assert.equal(w.bActive[sp], 0, 'Inferno must destroy burned-out destructible brick');
+    assert.equal(jRec.broken, true, 'Disaster destruction must break attached joints');
+    assert.equal(w.teamSpawnAlive[0], 0, 'Disaster destruction must mark team spawn destroyed');
+    assert.equal(cbCount, 1, 'Disaster destruction must fire onBrickDestroyed');
+  }
+
+  // RB-130: Solo MODE_SPLEEF player eliminated ends round instead of stalling
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.mode = MODE_SPLEEF;
+    w.roundPhase = 'active';
+    w.roundTimer = 60;
+    w.pConnected[0] = 1;
+    w.pAlive[0] = 0;
+    w.pEliminated[0] = 1;
+    stepRoundLogic(w, 1 / 30);
+    assert.equal(w.roundPhase, 'ended', 'Solo Spleef player elimination must end round immediately');
+  }
+
+  // RB-131: MODE_DOOMSPIRE timeout awards victory to leading team rather than arbitrary lastAlive slot
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.mode = MODE_DOOMSPIRE;
+    w.roundPhase = 'active';
+    w.roundTimer = 0.01;
+    w.teamSpawnAlive[0] = 1; // Red alive
+    w.teamSpawnAlive[1] = 1; // Blue alive
+    w.teamSpawnAlive[2] = 0;
+    w.teamSpawnAlive[3] = 0;
+    // Red has 2 alive players (slots 0, 1); Blue has 1 alive player (slot 5, highest slot index!)
+    w.pConnected[0] = 1; w.pTeam[0] = 0; w.pEliminated[0] = 0;
+    w.pConnected[1] = 1; w.pTeam[1] = 0; w.pEliminated[1] = 0;
+    w.pConnected[5] = 1; w.pTeam[5] = 1; w.pEliminated[5] = 0;
+    stepRoundLogic(w, 1 / 30);
+    assert.equal(w.roundPhase, 'ended');
+    assert.equal(w.pWins[0], 1, 'Red team member 0 must receive win');
+    assert.equal(w.pWins[1], 1, 'Red team member 1 must receive win');
+    assert.equal(w.pWins[5], 0, 'Trailing Blue team slot 5 must not steal Doomspire timeout win');
+  }
+
+  // RB-284: killPlayer with isClient=true must not mutate pKos/pRoundKos/pEliminated
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.mode = MODE_SPLEEF;
+    w.pConnected[0] = 1; w.pAlive[0] = 1;
+    w.pConnected[1] = 1; w.pAlive[1] = 1;
+    w.killPlayer(1, 0, undefined, true);
+    assert.equal(w.pKos[0], 0, 'isClient killPlayer must not mutate pKos');
+    assert.equal(w.pRoundKos[0], 0, 'isClient killPlayer must not mutate pRoundKos');
+    assert.equal(w.pEliminated[1], 0, 'isClient killPlayer must not mutate pEliminated');
+  }
+});
+
+test('Sub-block B Bots (RB-103 & RB-276): feeler-halted bots trigger unstuck recovery and standalone disaster places use custom spawn centroid', () => {
+  // RB-103: Cornered bot halted by feelers still accumulates stuckTimer and triggers unstuck recovery
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.standalonePlace = true;
+    w.addBrick(0, -1, 0, 20, 2, 20, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    // Box in bot tightly on front/left/right (+Z, +X, -X) leaving -Z open behind
+    w.addBrick(0, 2, 2.0, 6, 4, 1, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    w.addBrick(2.0, 2, 0, 1, 4, 6, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    w.addBrick(-2.0, 2, 0, 1, 4, 6, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    w.addCheckpoint(0, 0, 15); // target directly behind wall (+Z)
+    w.pCheckpoint[1] = -1;
+    w.rebuildSpatialGrid();
+    w.pConnected[1] = 1; w.pAlive[1] = 1; w.pIsBot[1] = 1;
+    w.pPosX[1] = 0; w.pPosY[1] = 0.01; w.pPosZ[1] = 0; w.pGrounded[1] = 1;
+    const bots = new BotController();
+    let sawUnstuckMove = false;
+    for (let t = 0; t < 40; t++) {
+      bots.update(w, 1 / 30);
+      if (w.inMoveZ[1] < -0.1) sawUnstuckMove = true;
+    }
+    assert.ok(sawUnstuckMove, 'Cornered bot halted by feelers must trigger unstuck recovery and back out');
+  }
+
+  // RB-276: Standalone disaster place with custom spawn at (-100, 0, -100) must steer around (-100, -100), not z∈[55.5,68.5]
+  {
+    const w = new WorldState();
+    w.resetPools();
+    w.standalonePlace = true;
+    w.disasterModeEnabled = true;
+    w.disasterPhase = DISASTER_PHASE_INTERMISSION;
+    w.addBrick(-100, -1, -100, 40, 2, 40, 0.5, 0.5, 0.5, MAT_STUDDED, BF_SOLID);
+    w.addSpawn(-100, 1, -100);
+    w.rebuildSpatialGrid();
+    w.pConnected[1] = 1; w.pAlive[1] = 1; w.pIsBot[1] = 1;
+    w.pPosX[1] = -100; w.pPosY[1] = 0.01; w.pPosZ[1] = -100; w.pGrounded[1] = 1;
+    const bots = new BotController();
+    bots.update(w, 1 / 30);
+    const goalZ = (bots as unknown as { goalZ: Float32Array }).goalZ[1];
+    assert.ok(Math.abs(goalZ - (-100)) <= 12, `Standalone disaster bot goalZ must stay near custom spawn -100, got ${goalZ}`);
   }
 });

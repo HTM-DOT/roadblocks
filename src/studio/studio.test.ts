@@ -1533,3 +1533,98 @@ test('Block 3 Audit (#2): Studio split-view blocks all 3D shortcuts (Delete/Back
     (globalThis as any).document = prevDoc;
   }
 });
+
+// --- Sub-block E regression tests (studio.ts + sub-editors) ---
+
+test('Sub-block E (studio.ts): RB-046..049, RB-169..172, RB-292', () => {
+  // RB-171: constructor & replaceAllBricks sanitize NaN/out-of-bounds
+  const fakeCanvas = {
+    width: 900, height: 540, style: { cursor: '' },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 900, height: 540, right: 900, bottom: 540 }),
+    addEventListener: () => {}, removeEventListener: () => {},
+  } as unknown as HTMLCanvasElement;
+  const st = new RoadblocksStudioEngine(
+    fakeCanvas,
+    [{ x: Number.NaN, y: 9999, z: -9999, sx: Number.NaN, sy: -5, sz: 9999, colorIdx: 1, mat: MAT_STUDDED, flags: BF_SOLID }],
+    () => {}
+  );
+  assert.equal(st.bricks[0].x, 0);
+  assert.equal(st.bricks[0].y, 512);
+  assert.equal(st.bricks[0].z, -512);
+  assert.equal(st.bricks[0].sx, 4);
+  assert.equal(st.bricks[0].sy, 0.2);
+  assert.equal(st.bricks[0].sz, 1024);
+  st.replaceAllBricks([
+    { x: Number.POSITIVE_INFINITY, y: -999, z: 9999, sx: 0, sy: Number.NaN, sz: 9999, colorIdx: 1, mat: MAT_STUDDED, flags: BF_SOLID },
+  ]);
+  assert.equal(st.bricks[0].x, 0);
+  assert.equal(st.bricks[0].y, -64);
+  assert.equal(st.bricks[0].z, 512);
+  assert.equal(st.bricks[0].sx, 0.2);
+  assert.equal(st.bricks[0].sy, 2);
+  assert.equal(st.bricks[0].sz, 1024);
+
+  st.replaceAllBricks([
+    { x: 0, y: 2, z: 0, sx: 10, sy: 2, sz: 2, colorIdx: 1, mat: MAT_STUDDED, flags: BF_SOLID },
+    { x: 10, y: 2, z: 0, sx: 4, sy: 2, sz: 4, colorIdx: 2, mat: MAT_STUDDED, flags: BF_SOLID },
+  ]);
+
+  // RB-047: selectBrickByIndex(idx, true) preserves multi-selection
+  st.selectBrickByIndex(0, false);
+  st.selectBrickByIndex(1, true);
+  assert.equal(st.selectedIndices.size, 2);
+  assert.ok(st.selectedIndices.has(0) && st.selectedIndices.has(1));
+
+  // RB-046: rotateSelected composes +90deg Y onto quat-rotated bricks
+  st.selectBrickByIndex(0, false);
+  st.rotateSelectedAxis(0, 90); // now brick 0 has a quat
+  const qBefore = [...st.bricks[0].quat!];
+  st.rotateSelected();
+  assert.ok(st.bricks[0].quat, 'quat should remain defined');
+  assert.notDeepEqual(st.bricks[0].quat, qBefore, 'rotateSelected must compose Y rotation into quat');
+
+  // RB-169: selectionBounds and raycastBricks respect b.quat (10x2x2 rotated 90deg around Z -> 2x10x2)
+  st.bricks[0] = {
+    x: 0, y: 5, z: 0, sx: 10, sy: 2, sz: 2, colorIdx: 1, mat: MAT_STUDDED, flags: BF_SOLID,
+    quat: [0, 0, Math.SQRT1_2, Math.SQRT1_2],
+  };
+  st.selectBrickByIndex(0, false);
+  const bb = (st as unknown as { selectionBounds: () => { c: number[]; h: number[] } | null }).selectionBounds()!;
+  assert.ok(Math.abs(bb.h[0] - 1) < 0.05 && Math.abs(bb.h[1] - 5) < 0.05, `expected rotated half-extents ~(1,5,1), got ${bb.h.join(',')}`);
+  const hitRotated = (st as unknown as { raycastBricks: (r: { ox: number; oy: number; oz: number; dx: number; dy: number; dz: number }) => { idx: number } | null })
+    .raycastBricks({ ox: 0, oy: 9.5, oz: 10, dx: 0, dy: 0, dz: -1 });
+  assert.equal(hitRotated?.idx, 0, 'raycast must hit top of Z-rotated brick at y=9.5');
+
+  // RB-048 & RB-292: beginDrag clones quat and endDrag records rotate drag in undo + mutationVersion
+  const qOrig = [...st.bricks[0].quat!];
+  const mutBefore = st.mutationVersion;
+  const began = (st as unknown as { beginDrag: (m: string, h: { axis: 0 | 1 | 2; sign: 1 | -1 }, r: { ox: number; oy: number; oz: number; dx: number; dy: number; dz: number }) => boolean })
+    .beginDrag('rotate', { axis: 1, sign: 1 }, { ox: 0, oy: 5, oz: 20, dx: 0, dy: 0, dz: -1 });
+  assert.equal(began, true);
+  // Mutate quat in place to prove beginDrag cloned it (RB-292)
+  st.bricks[0].quat = [0, 0, 0, 1];
+  (st as unknown as { endDrag: () => void }).endDrag();
+  assert.equal(st.mutationVersion, mutBefore + 1, 'rotate drag endDrag must increment mutationVersion');
+  st.undo();
+  assert.deepEqual(st.bricks[0].quat, qOrig, 'undo after rotate drag must restore original quat');
+
+  // RB-049: ArrowRight nudges +X when camYaw=0 (looking -Z)
+  st.camYaw = 0;
+  st.selectBrickByIndex(0, false);
+  const xBefore = st.bricks[0].x;
+  (st as unknown as { onKeyDown: (e: unknown) => void }).onKeyDown({
+    code: 'ArrowRight', ctrlKey: false, metaKey: false, altKey: false, shiftKey: false,
+    target: null, preventDefault() {},
+  });
+  assert.ok(st.bricks[0].x > xBefore, `ArrowRight at camYaw=0 must increase X (was ${xBefore}, now ${st.bricks[0].x})`);
+
+  // RB-172: Undoing loadTemplate('car_demo') restores previous skybox
+  st.setSkybox('sunset');
+  assert.equal(st.skybox, 'sunset');
+  st.loadTemplate('car_demo');
+  assert.notEqual(st.skybox, 'sunset');
+  st.undo();
+  assert.equal(st.skybox, 'sunset');
+  st.redo();
+  assert.notEqual(st.skybox, 'sunset');
+});

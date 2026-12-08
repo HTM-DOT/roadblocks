@@ -15,7 +15,7 @@ import {
   type AvatarConfig,
   type ItemCurrency,
 } from '../engine/avatar';
-import { computeSellerPayout, formatCountdown, MIN_RESALE_PRICE_BUX } from '../platform/economy';
+import { computeSellerPayout, formatCountdown, MAX_RESALE_PRICE_BUX, MIN_RESALE_PRICE_BUX, validateResalePrice } from '../platform/economy';
 import {
   AVATAR_PLACEHOLDER_SVG,
   getCachedAvatarPortrait,
@@ -715,7 +715,7 @@ export function mountCatalogItemDetailView(
               </button>
             </div>
           </div>
-          ${item.customPixels ? `<div class="flex items-center gap-2 text-xs text-rb-text-3"><span>16×16 Pixel Art Decal:</span><canvas id="cid-px" width="48" height="48" class="border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas></div>` : ''}
+          ${item.customPixels ? (() => { const pxSide = Math.round(Math.sqrt(item.customPixels.length)); const decalDim = pxSide > 0 && pxSide * pxSide === item.customPixels.length ? pxSide : 32; return `<div class="flex items-center gap-2 text-xs text-rb-text-3"><span>${decalDim}×${decalDim} Pixel Art Decal:</span><canvas id="cid-px" width="48" height="48" class="border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas></div>`; })() : ''}
         </div>
 
         <div class="lg:col-span-7 flex flex-col gap-4">
@@ -1012,24 +1012,26 @@ export function mountCatalogItemDetailView(
       cb.onRequireAuth();
       return;
     }
-    const priceDesc = isItemFree(item) ? 'Free' : (item.currency === 'bux' ? `${item.price.toLocaleString('en-US')} R$` : `${item.price.toLocaleString('en-US')} Tix`);
-    if (!(await rbConfirm('Confirm Purchase', `Buy "${item.name}" for ${priceDesc}?`, 'Buy'))) return;
-    if (disposed) return;
     const origLabel = buyBtn.textContent || 'Buy Now';
+    const priceDesc = isItemFree(item) ? 'Free' : (item.currency === 'bux' ? `${item.price.toLocaleString('en-US')} R$` : `${item.price.toLocaleString('en-US')} Tix`);
     buyBtn.disabled = true;
-    buyBtn.setAttribute('aria-busy', 'true');
-    buyBtn.textContent = 'Buying...';
     let succeeded = false;
     try {
+      if (!(await rbConfirm('Confirm Purchase', `Buy "${item.name}" for ${priceDesc}?`, 'Buy'))) return;
+      if (disposed) return;
+      buyBtn.setAttribute('aria-busy', 'true');
+      buyBtn.textContent = 'Buying...';
       await platformApi.buyCatalogItem(item.kind, item.rawId);
       succeeded = true;
       uiSound('uiPurchase');
+      if (disposed) return;
       await equipItem();
-      if (!disposed) cb.onOpenItem(item.key);
+      if (disposed) return;
+      cb.onOpenItem(item.key);
     } catch (err) {
-      cb.onToast((err as Error).message || 'Purchase failed.');
+      if (!disposed) cb.onToast((err as Error).message || 'Purchase failed.');
     } finally {
-      if (!succeeded && buyBtn.isConnected) {
+      if (!succeeded && !disposed && buyBtn.isConnected) {
         buyBtn.disabled = false;
         buyBtn.removeAttribute('aria-busy');
         buyBtn.textContent = origLabel;
@@ -1079,10 +1081,14 @@ export function mountCatalogItemDetailView(
   });
 
   // Resale controls
+  const escapeAttr = (val: string) =>
+    typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(val) : val.replace(/["\\]/g, '\\$&');
+
   container.querySelectorAll<HTMLInputElement>('[data-resale-input]').forEach((inp) => {
     const id = inp.dataset.resaleInput!;
+    const escId = escapeAttr(id);
     inp.addEventListener('input', () => {
-      const netEl = container.querySelector(`[data-resale-net="${id}"]`);
+      const netEl = container.querySelector(`[data-resale-net="${escId}"]`);
       if (netEl) netEl.textContent = `Net: ${computeSellerPayout(Number(inp.value) || 0).net} R$`;
     });
   });
@@ -1091,8 +1097,22 @@ export function mountCatalogItemDetailView(
     btn.addEventListener('click', async () => {
       if (btn.disabled) return;
       const id = btn.dataset.listResale!;
-      const inp = container.querySelector<HTMLInputElement>(`[data-resale-input="${id}"]`);
-      const price = Number(inp?.value || 0);
+      const inp = container.querySelector<HTMLInputElement>(`[data-resale-input="${escapeAttr(id)}"]`);
+      const rawVal = inp?.value?.trim() ?? '';
+      const check = validateResalePrice(rawVal === '' ? NaN : Number(rawVal));
+      if (!check.ok) {
+        cb.onToast(check.error);
+        return;
+      }
+      const minAttr = inp?.min ? Number(inp.min) : MIN_RESALE_PRICE_BUX;
+      const maxAttr = inp?.max ? Number(inp.max) : MAX_RESALE_PRICE_BUX;
+      const minBound = Number.isFinite(minAttr) ? minAttr : MIN_RESALE_PRICE_BUX;
+      const maxBound = Number.isFinite(maxAttr) ? maxAttr : MAX_RESALE_PRICE_BUX;
+      if (check.price < minBound || check.price > maxBound) {
+        cb.onToast(`Resale price must be a whole number between ${minBound} and ${maxBound.toLocaleString('en-US')} R$.`);
+        return;
+      }
+      const price = check.price;
       const origLabel = btn.textContent || 'Sell';
       btn.disabled = true;
       btn.setAttribute('aria-busy', 'true');
@@ -1151,22 +1171,23 @@ export function mountCatalogItemDetailView(
       const serial = listing ? listing.serial : (btn.dataset.resaleSerial !== undefined ? Number(btn.dataset.resaleSerial) : null);
       const serialPart = serial !== null && !Number.isNaN(serial) ? ` #${serial}` : '';
       const pricePart = `${priceBux.toLocaleString('en-US')} R$`;
-      if (!(await rbConfirm('Confirm Resale Purchase', `Buy Limited "${item.name}"${serialPart} for ${pricePart} from ${sellerName}?`, 'Buy'))) return;
-      if (disposed) return;
       btn.disabled = true;
-      btn.setAttribute('aria-busy', 'true');
-      btn.textContent = 'Buying...';
       let succeeded = false;
       try {
+        if (!(await rbConfirm('Confirm Resale Purchase', `Buy Limited "${item.name}"${serialPart} for ${pricePart} from ${sellerName}?`, 'Buy'))) return;
+        if (disposed) return;
+        btn.setAttribute('aria-busy', 'true');
+        btn.textContent = 'Buying...';
         await platformApi.buyResale(btn.dataset.buyResale!);
         succeeded = true;
         uiSound('uiPurchase');
+        if (disposed) return;
         cb.onToast(`Purchased Limited "${item.name}"!`);
-        if (!disposed) cb.onOpenItem(item.key);
+        cb.onOpenItem(item.key);
       } catch (err) {
-        cb.onToast((err as Error).message || 'Resale purchase failed.');
+        if (!disposed) cb.onToast((err as Error).message || 'Resale purchase failed.');
       } finally {
-        if (!succeeded && btn.isConnected) {
+        if (!succeeded && !disposed && btn.isConnected) {
           btn.disabled = false;
           btn.removeAttribute('aria-busy');
           btn.textContent = origLabel;
@@ -1177,12 +1198,15 @@ export function mountCatalogItemDetailView(
 
   if (!isOffline) {
     const listEl = container.querySelector('#cid-comments-list') as HTMLElement;
+    let commentsSeq = 0;
     const renderComments = async () => {
+      const mySeq = ++commentsSeq;
       let comments: Awaited<ReturnType<typeof platformApi.fetchItemComments>>;
       try {
         comments = await platformApi.fetchItemComments(item.key);
       } catch (err) {
         if (disposed || !listEl.isConnected) return;
+      if (mySeq !== commentsSeq) return;
         listEl.innerHTML = `
           <div class="rbx-subpanel p-3 flex items-center justify-between gap-2 text-xs">
             <span class="text-[#b91c1c] font-bold">${esc((err as Error)?.message || 'Failed to load comments.')}</span>
@@ -1196,6 +1220,7 @@ export function mountCatalogItemDetailView(
         return;
       }
       if (disposed || !listEl.isConnected) return;
+      if (mySeq !== commentsSeq) return;
       if (comments.length === 0) {
         listEl.innerHTML = `<div class="text-rb-text-3">No comments yet.</div>`;
         return;
@@ -1228,13 +1253,28 @@ export function mountCatalogItemDetailView(
       });
       listEl.querySelectorAll<HTMLButtonElement>('[data-del-item-comment]').forEach((btn) => {
         btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
           const cid = btn.dataset.delItemComment!;
-          if (!(await rbConfirm('Delete Comment', 'Remove your comment from this item?', 'Delete', true))) return;
+          const origLabel = btn.textContent || 'Delete';
+          btn.disabled = true;
+          let succeeded = false;
           try {
+            if (!(await rbConfirm('Delete Comment', 'Remove your comment from this item?', 'Delete', true))) return;
+            if (disposed) return;
+            btn.setAttribute('aria-busy', 'true');
+            btn.textContent = 'Deleting...';
             await delHook?.call(platformApi, item.key, cid);
-            if (!disposed) void renderComments();
+            succeeded = true;
+            if (disposed) return;
+            void renderComments();
           } catch (err) {
-            cb.onToast((err as Error).message || 'Failed to delete comment.');
+            if (!disposed) cb.onToast((err as Error).message || 'Failed to delete comment.');
+          } finally {
+            if (!succeeded && !disposed && btn.isConnected) {
+              btn.disabled = false;
+              btn.removeAttribute('aria-busy');
+              btn.textContent = origLabel;
+            }
           }
         });
       });

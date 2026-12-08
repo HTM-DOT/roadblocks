@@ -1317,7 +1317,7 @@ test('HTTP Track 1 security & economy regressions: CORS PUT/trycloudflare, Secur
   delete process.env.ALLOW_TRYCLOUDFLARE;
 
   const { startServer } = await import('./index');
-  const srv = await startServer(0, { host: '127.0.0.1', attachWs: false });
+  const srv = await startServer(0, { host: '127.0.0.1', attachWs: false, trustProxy: true });
   const base = `http://127.0.0.1:${srv.port}`;
 
   try {
@@ -2605,5 +2605,474 @@ test('Block 1 Audit #10/#11/#14: trade banned/blocked guards, 1 R$ sweetener rej
     if (prevDs === undefined) delete process.env.ROADBLOCKS_DATASTORE_PATH; else process.env.ROADBLOCKS_DATASTORE_PATH = prevDs;
     if (prevUrl !== undefined) process.env.DATABASE_URL = prevUrl;
     for (const f of [tmpDb, `${tmpDb}.admin-key`, tmpDs]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
+  }
+});
+
+test('Block 2 SUB1 (RB-054, RB-188, RB-189, RB-190): banned seller/creator guards, free item ownership, Limited-U bundle stock/serials/tshirt, createTradeOffer input validation', () => {
+  const alice = makeUser('u-alice', 'Alice', { tix: 5000, roadbux: 5000 });
+  const bob = makeUser('u-bob', 'Bob', { tix: 5000, roadbux: 5000 });
+  const state = makeState([alice, bob]);
+
+  // RB-054: banned seller cannot sell resale listing
+  state.limitedInstances!['inst-resale-ban'] = {
+    id: 'inst-resale-ban',
+    itemKey: 'hat:15',
+    ownerId: alice.id,
+    serial: 1,
+    resalePriceBux: 100,
+    listedAt: 1000,
+    acquiredAt: 1000,
+  };
+  alice.ban = { reason: 'banned', until: null, at: 1000 };
+  const buyBannedResale = buyResaleInstance(state, bob, 'inst-resale-ban', 2000);
+  assert.equal(buyBannedResale.ok, false);
+  if (!buyBannedResale.ok) assert.equal(buyBannedResale.status, 400);
+
+  // RB-054: banned creator receives no payout on custom-tshirt buy
+  state.customCatalog['ctsh-ban-1'] = {
+    id: 'ctsh-ban-1',
+    kind: 'tshirt',
+    creatorId: alice.id,
+    creatorName: alice.username,
+    name: 'Banned Tee',
+    description: '',
+    priceTix: 20,
+    pixels16: new Array(256).fill(1),
+    sales: 0,
+    createdAt: 1000,
+  };
+  const aliceTixBefore = alice.tix;
+  const buyBannedTee = buyOfficialCatalogItem(state, bob, 'custom-tshirt', 'ctsh-ban-1', 2000);
+  assert.equal(buyBannedTee.ok, true);
+  assert.equal(alice.tix, aliceTixBefore, 'RB-054: banned creator must not receive T-Shirt payout');
+
+  // RB-054: banned creator gamepass purchase rejected
+  state.places['comm-ban-gp'] = {
+    id: 'comm-ban-gp',
+    creatorId: alice.id,
+    creatorName: alice.username,
+    title: 'Banned Place',
+    description: '',
+    genre: 'Social',
+    maxPlayers: 8,
+    tools: [1],
+    brickCount: 1,
+    packedBricks: { v: 1, tags: [], rows: [[0, 0, 0, 4, 2, 4, 0, 0, 1, 1, 0, 0, 0, 0, 0, -1]] },
+    thumbCamera: { eye: [10, 10, 10], target: [0, 0, 0] },
+    thumbDataUrl: '',
+    visits: 0,
+    likes: 0,
+    dislikes: 0,
+    favorites: 0,
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+  (state.gamepasses ||= {})['gp-ban-1'] = {
+    id: 'gp-ban-1',
+    placeId: 'comm-ban-gp',
+    creatorId: alice.id,
+    creatorName: alice.username,
+    name: 'VIP',
+    description: '',
+    priceBux: 50,
+    iconColorIdx: 1,
+    active: true,
+    sales: 0,
+    createdAt: 1000,
+    updatedAt: 1000,
+  };
+  const buyBannedGp = buyPlaceGamepass(state, bob, 'gp-ban-1', 2000);
+  assert.equal(buyBannedGp.ok, false);
+  if (!buyBannedGp.ok) assert.equal(buyBannedGp.status, 400);
+  delete alice.ban;
+
+  // RB-188: Free official catalog item added to ownership array and increments catalogSales
+  bob.ownedHats = [0];
+  const freeBuy = buyOfficialCatalogItem(state, bob, 'hat', 1, 2000);
+  assert.equal(freeBuy.ok, true);
+  assert.ok(bob.ownedHats.includes(1), 'RB-188: free hat must be added to ownedHats');
+  assert.equal(state.catalogSales['hat-1'], 1, 'RB-188: free hat must increment catalogSales');
+
+  // RB-189: Limited-U bundle respects meta.stock, increments counters independently without skipping, and mints Limited-U tshirt
+  bootstrapLimitedCatalog(state, 2000);
+  state.limitedMeta!['hat:16'].minted = 2;
+  state.limitedMeta!['face:10'].minted = 0;
+  state.limitedMeta!['hat:16'].stock = 3;
+  state.limitedMeta!['tshirt:11'] = {
+    itemKey: 'tshirt:11',
+    status: 'limited-u',
+    stock: 5,
+    minted: 0,
+    recentSales: [],
+  };
+  const shogunBuy = buyOfficialCatalogItem(state, bob, 'bundle', 'bundle-samurai', 2000);
+  assert.equal(shogunBuy.ok, true);
+  if (shogunBuy.ok) {
+    assert.equal(shogunBuy.instances?.length, 3, 'RB-189: Limited-U tshirt must also be minted');
+    assert.equal(shogunBuy.instances?.[0].serial, 3, 'RB-189: hat serial advances to 3');
+    assert.equal(shogunBuy.instances?.[1].serial, 1, 'RB-189: face serial must not skip to 3');
+    assert.equal(shogunBuy.instances?.[2].itemKey, 'tshirt:11');
+    assert.equal(shogunBuy.instances?.[2].serial, 1);
+  }
+  // Next buy must reject because hatMeta.minted (3) >= hatMeta.stock (3) even though def.limitedUStock is 100
+  const shogunSoldOut = buyOfficialCatalogItem(state, bob, 'bundle', 'bundle-samurai', 2001);
+  assert.equal(shogunSoldOut.ok, false, 'RB-189: must respect meta.stock');
+
+  // RB-190: createTradeOffer rejects non-array instance IDs, NaN, and float Roadbux with 400
+  const badArr = createTradeOffer(state, alice, bob, {
+    offerInstanceIds: 'not-an-array' as unknown as string[],
+    offerBux: 0,
+    requestInstanceIds: [],
+    requestBux: 0,
+  }, 2000);
+  assert.equal(badArr.ok, false);
+  if (!badArr.ok) assert.equal(badArr.status, 400);
+
+  state.limitedInstances!['inst-tr-1'] = {
+    id: 'inst-tr-1',
+    itemKey: 'hat:15',
+    ownerId: alice.id,
+    serial: 2,
+    resalePriceBux: null,
+    listedAt: null,
+    acquiredAt: 1000,
+  };
+  const badFloat = createTradeOffer(state, alice, bob, {
+    offerInstanceIds: ['inst-tr-1'],
+    offerBux: 12.5,
+    requestInstanceIds: [],
+    requestBux: 0,
+  }, 2000);
+  assert.equal(badFloat.ok, false);
+  if (!badFloat.ok) assert.equal(badFloat.status, 400);
+
+  const badNaN = createTradeOffer(state, alice, bob, {
+    offerInstanceIds: ['inst-tr-1'],
+    offerBux: Number.NaN,
+    requestInstanceIds: [],
+    requestBux: 0,
+  }, 2000);
+  assert.equal(badNaN.ok, false);
+  if (!badNaN.ok) assert.equal(badNaN.status, 400);
+});
+
+test('Block 2 SUB1 HTTP P0/P1/P2/P3 (RB-005, RB-058, RB-060, RB-061, RB-199, RB-200, RB-201, RB-203, RB-204, RB-205, RB-297)', async () => {
+  const os = await import('node:os');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { startServer } = await import('./index');
+  const tmpDb = path.join(os.tmpdir(), `rb-sub1-http-${Date.now()}.json`);
+  const tmpDs = path.join(os.tmpdir(), `rb-sub1-http-ds-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevDs = process.env.ROADBLOCKS_DATASTORE_PATH;
+  const prevKey = process.env.ROADBLOCKS_ADMIN_KEY;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  process.env.ROADBLOCKS_DATASTORE_PATH = tmpDs;
+  process.env.ROADBLOCKS_ADMIN_KEY = 'sub1-promote-secret';
+
+  // trustProxy: false to test RB-205
+  const srv = await startServer(0, { host: '127.0.0.1', attachWs: false, disableRateLimit: true, trustProxy: false });
+  const base = `http://127.0.0.1:${srv.port}`;
+
+  try {
+    // RB-205: spoofed X-Forwarded-Proto: https must NOT set Secure when trustProxy is false
+    const regA = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Forwarded-Proto': 'https' },
+      body: JSON.stringify({ username: 'Sub1Alice', password: 'password123' }),
+    });
+    assert.equal(regA.status, 201);
+    const cookieHeaderA = regA.headers.get('set-cookie') || '';
+    assert.ok(!/;\s*Secure\b/i.test(cookieHeaderA), 'RB-205: trustProxy=false must ignore X-Forwarded-Proto');
+    const cookieA = cookieHeaderA.split(';')[0];
+
+    const regB = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'Sub1Bob', password: 'password123' }),
+    });
+    assert.equal(regB.status, 201);
+    const cookieB = (regB.headers.get('set-cookie') || '').split(';')[0];
+
+    // RB-005: prototype pollution / global object corruption blocked
+    const protoVote = await fetch(`${base}/api/places/__proto__/vote`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+      body: JSON.stringify({ vote: 'up' }),
+    });
+    assert.equal(protoVote.status, 404, 'RB-005: __proto__ vote must return 404');
+    assert.equal(({} as any).likes, undefined, 'RB-005: Object.prototype must not be polluted');
+
+    const ctorVisit = await fetch(`${base}/api/places/constructor/visit`, { method: 'POST' });
+    assert.equal(ctorVisit.status, 404, 'RB-005: constructor visit must return 404');
+    assert.equal((Object as any).visits, undefined, 'RB-005: Object.visits must not be mutated');
+
+    const protoFav = await fetch(`${base}/api/places/__proto__/favorite`, {
+      method: 'POST',
+      headers: { Cookie: cookieA },
+    });
+    assert.equal(protoFav.status, 404);
+
+    // RB-058: /api/admin/catalog/promote rejects proxied/remote requests with 404
+    const proxiedPromote = await fetch(`${base}/api/admin/catalog/promote`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer sub1-promote-secret',
+        'X-Forwarded-For': '203.0.113.5',
+      },
+      body: JSON.stringify({ itemKey: 'hat:14' }),
+    });
+    assert.equal(proxiedPromote.status, 404, 'RB-058: proxied /api/admin/catalog/promote must return 404');
+
+    // RB-060: PATCH /api/me/profile blocks unreleased/undefined Live Item ID 249
+    const unownedEquip = await fetch(`${base}/api/me/profile`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+      body: JSON.stringify({ avatar: { hat: 249, face: 249, tshirt: 249 } }),
+    });
+    assert.equal(unownedEquip.status, 200);
+    const profBody = (await unownedEquip.json()) as any;
+    assert.notEqual(profBody.user.avatar.hat, 249, 'RB-060: undefined hat ID must not be equipped');
+    assert.notEqual(profBody.user.avatar.face, 249, 'RB-060: undefined face ID must not be equipped');
+    assert.notEqual(profBody.user.avatar.tshirt, 249, 'RB-060: undefined tshirt ID must not be equipped');
+
+    // RB-199 + RB-297: sanitizeNode strips __proto__/constructor and POST /api/places truncates maxPlayers & clamps bricks
+    const pubPlace = await fetch(`${base}/api/places`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+      body: JSON.stringify({
+        title: 'Sanitize Test',
+        maxPlayers: 4.9,
+        packedBricks: {
+          v: 1,
+          tags: ['t0'],
+          rows: [[1e300, -1e300, 5, 99999, 2, 4, -5, 99, 1, 5, 0, 0, 0, 0, 0, 99]],
+        },
+        scripts: [{
+          id: 'sc1',
+          name: 'ProtoScript',
+          stacks: [[{
+            id: 'n1',
+            op: 'on_start',
+            fields: { __proto__: 'bad', constructor: 'bad', okField: 'good' },
+            inputs: { __proto__: { op: 'const', fields: {} }, constructor: { op: 'const', fields: {} } },
+          }]],
+        }],
+      }),
+    });
+    assert.equal(pubPlace.status, 201);
+    const placeData = ((await pubPlace.json()) as any).place;
+    assert.equal(placeData.maxPlayers, 4, 'RB-297: maxPlayers must be truncated integer');
+    assert.equal(placeData.packedBricks.rows[0][0], 4096, 'RB-297: x clamped');
+    assert.equal(placeData.packedBricks.rows[0][1], -4096, 'RB-297: y clamped');
+    assert.equal(placeData.packedBricks.rows[0][3], 1024, 'RB-297: sx clamped');
+    assert.equal(placeData.packedBricks.rows[0][6], 0, 'RB-297: negative colorIdx clamped to 0');
+    assert.equal(placeData.packedBricks.rows[0][15], -1, 'RB-297: out-of-range tagIdx clamped to -1');
+    const nodeFields = placeData.scripts[0].stacks[0][0].fields;
+    assert.equal(Object.prototype.hasOwnProperty.call(nodeFields, '__proto__'), false, 'RB-199: __proto__ stripped');
+    assert.equal(Object.prototype.hasOwnProperty.call(nodeFields, 'constructor'), false, 'RB-199: constructor stripped');
+    assert.equal(nodeFields.okField, 'good');
+
+    // RB-200: Player DataStore PUT returns 413 when 64-key quota would drop the new key
+    const aliceId = srv.repo.findUserByUsername('Sub1Alice')!.id;
+    for (let i = 0; i < 64; i++) {
+      const r = await fetch(`${base}/api/places/${placeData.id}/datastore/player/${aliceId}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+        body: JSON.stringify({ key: `k${i}`, value: i }),
+      });
+      assert.equal(r.status, 200);
+    }
+    const overQuota = await fetch(`${base}/api/places/${placeData.id}/datastore/player/${aliceId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+      body: JSON.stringify({ key: 'k64_overflow', value: 64 }),
+    });
+    assert.equal(overQuota.status, 413, 'RB-200: 65th player DataStore key must return 413 instead of silent 200');
+
+    // RB-201: isValidCatalogItemId rejects prototype keys (toString, constructor)
+    const badComment = await fetch(`${base}/api/catalog/toString/comments`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+      body: JSON.stringify({ text: 'hello' }),
+    });
+    assert.equal(badComment.status, 404, 'RB-201: prototype key catalog comment must return 404');
+
+    // RB-203: Pagination on /api/users, /api/places, /api/catalog
+    const usersPage = await (await fetch(`${base}/api/users?limit=1&offset=0`)).json() as any;
+    assert.equal(usersPage.users.length, 1);
+    assert.ok(typeof usersPage.total === 'number' && usersPage.total >= 2);
+    assert.equal(usersPage.limit, 1);
+
+    const placesPage = await (await fetch(`${base}/api/places?limit=1&offset=0`)).json() as any;
+    assert.equal(placesPage.communityPlaces.length, 1);
+    assert.equal(placesPage.limit, 1);
+
+    const catalogPage = await (await fetch(`${base}/api/catalog?limit=1&offset=0`)).json() as any;
+    assert.equal(catalogPage.limit, 1);
+    assert.equal(typeof catalogPage.totalCustomItems, 'number');
+
+    // RB-204: POST /api/friends/respond rejects replaying accept/decline on already-accepted friendship
+    const frReq = await fetch(`${base}/api/friends/request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+      body: JSON.stringify({ username: 'Sub1Bob' }),
+    });
+    assert.equal(frReq.status, 201);
+    const { requestId } = (await frReq.json()) as any;
+    const frAcc = await fetch(`${base}/api/friends/respond`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieB },
+      body: JSON.stringify({ requestId, action: 'accept' }),
+    });
+    assert.equal(frAcc.status, 200);
+    const frReplay = await fetch(`${base}/api/friends/respond`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieB },
+      body: JSON.stringify({ requestId, action: 'decline' }),
+    });
+    assert.equal(frReplay.status, 404, 'RB-204: replaying respond on accepted friendship must return 404');
+
+    // RB-061: Per-user place creation cap (25)
+    for (let i = 1; i < 25; i++) {
+      const r = await fetch(`${base}/api/places`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+        body: JSON.stringify({
+          title: `CapPlace ${i}`,
+          packedBricks: { v: 1, tags: [], rows: [[0, 0, 0, 4, 2, 4, 0, 0, 1, 1, 0, 0, 0, 0, 0, -1]] },
+        }),
+      });
+      assert.equal(r.status, 201);
+    }
+    const cap26 = await fetch(`${base}/api/places`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+      body: JSON.stringify({
+        title: 'CapPlace 26',
+        packedBricks: { v: 1, tags: [], rows: [[0, 0, 0, 4, 2, 4, 0, 0, 1, 1, 0, 0, 0, 0, 0, -1]] },
+      }),
+    });
+    assert.equal(cap26.status, 400, 'RB-061: 26th place per user must be rejected');
+  } finally {
+    srv.hub.dispose();
+    await new Promise<void>((r) => srv.httpServer.close(() => r()));
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevDs === undefined) delete process.env.ROADBLOCKS_DATASTORE_PATH; else process.env.ROADBLOCKS_DATASTORE_PATH = prevDs;
+    if (prevKey === undefined) delete process.env.ROADBLOCKS_ADMIN_KEY; else process.env.ROADBLOCKS_ADMIN_KEY = prevKey;
+    for (const f of [tmpDb, `${tmpDb}.admin-key`, tmpDs]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
+  }
+});
+
+test('Block 2 SUB1 Postgres middleware (RB-006, RB-057, RB-059): client abort does not release lock early, 4xx rolls back partial mutations, notifyUser skipped on rollback', async () => {
+  const { RoadblocksRepository, PostgresBackend } = await import('./db');
+  const { startServer } = await import('./index');
+  let stateRow: Record<string, unknown> | null = null;
+  let rollbacks = 0;
+  let commits = 0;
+  let failNextSave = false;
+  const fakePool = {
+    async query(sql: string, params?: unknown[]) {
+      const q = sql.replace(/\s+/g, ' ').trim();
+      if (q === 'BEGIN' || q.startsWith('SELECT pg_advisory_xact_lock') || q.startsWith('CREATE TABLE')) return { rows: [] };
+      if (q === 'COMMIT') { commits++; return { rows: [] }; }
+      if (q === 'ROLLBACK') { rollbacks++; return { rows: [] }; }
+      if (q.startsWith("SELECT payload FROM roadblocks_state")) return { rows: stateRow ? [{ payload: stateRow }] : [] };
+      if (q.startsWith('SELECT id, payload FROM roadblocks_places')) return { rows: [] };
+      if (q.startsWith('INSERT INTO roadblocks_state')) {
+        if (failNextSave) throw new Error('simulated pg commit failure');
+        stateRow = JSON.parse(String(params?.[0])) as Record<string, unknown>;
+        return { rows: [] };
+      }
+      return { rows: [] };
+    },
+  };
+  const prevSingle = process.env.ROADBLOCKS_SINGLE_INSTANCE;
+  delete process.env.ROADBLOCKS_SINGLE_INSTANCE;
+  const repo = await RoadblocksRepository.initWithBackend(new PostgresBackend('postgres://fake', fakePool));
+  const srv = await startServer(0, { host: '127.0.0.1', attachWs: false, disableRateLimit: true, repo });
+  const base = `http://127.0.0.1:${srv.port}`;
+
+  try {
+    // Sign up two users
+    const rA = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'PgSub1A', password: 'password123' }),
+    });
+    assert.equal(rA.status, 201);
+    const cookieA = (rA.headers.get('set-cookie') || '').split(';')[0];
+
+    // RB-059: 4xx response must roll back and NOT commit to Postgres
+    const rollbacksBefore = rollbacks;
+    const commitsBefore = commits;
+    const badLogin = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'PgSub1A', password: 'wrongpassword' }),
+    });
+    assert.equal(badLogin.status, 401);
+    assert.ok(rollbacks > rollbacksBefore, 'RB-059: 401 response must trigger pgTx rollback');
+    assert.equal(commits, commitsBefore, 'RB-059: 401 response must not commit');
+
+    // RB-057: When Postgres flush fails inside withEconomyLock, hub.notifyUser must NOT be called
+    const rB = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'PgSub1B', password: 'password123' }),
+    });
+    assert.equal(rB.status, 201);
+    const cookieB = (rB.headers.get('set-cookie') || '').split(';')[0];
+    const pubTee = await fetch(`${base}/api/catalog/tshirt`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieA },
+      body: JSON.stringify({ name: 'PG Tee', priceTix: 10, pixels16: new Array(256).fill(1) }),
+    });
+    assert.equal(pubTee.status, 201);
+    const teeId = ((await pubTee.json()) as any).item.id;
+
+    let notifiedCount = 0;
+    const origNotify = srv.hub.notifyUser.bind(srv.hub);
+    srv.hub.notifyUser = (...args) => { notifiedCount++; return origNotify(...args); };
+    failNextSave = true;
+    const buyFail = await fetch(`${base}/api/catalog/buy`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookieB },
+      body: JSON.stringify({ kind: 'custom-tshirt', itemId: teeId }),
+    });
+    failNextSave = false;
+    assert.equal(buyFail.status, 500);
+    assert.equal(notifiedCount, 0, 'RB-057: notifyUser must not fire when withEconomyLock fails to persist');
+
+    // RB-006: Aborting client mid-handler must not release mutationLock before handler completes
+    let enteredSecond = false;
+    const ac = new AbortController();
+    const origFind = repo.findUserByUsername.bind(repo);
+    let slowOnce = true;
+    repo.findUserByUsername = (name: string) => {
+      if (slowOnce && name === 'PgSub1A') {
+        slowOnce = false;
+        ac.abort();
+      }
+      return origFind(name);
+    };
+    const p1 = fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'PgSub1A', password: 'password123' }),
+      signal: ac.signal,
+    }).catch(() => {});
+    const p2 = fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'PgSub1B', password: 'password123' }),
+    }).then((res) => { enteredSecond = res.status === 200; });
+    await Promise.all([p1, p2]);
+    assert.equal(enteredSecond, true, 'RB-006: subsequent request completes cleanly after aborted request finishes');
+  } finally {
+    srv.hub.dispose();
+    await new Promise<void>((r) => srv.httpServer.close(() => r()));
+    if (prevSingle !== undefined) process.env.ROADBLOCKS_SINGLE_INSTANCE = prevSingle;
   }
 });

@@ -52,7 +52,7 @@ export async function renderPeopleDirectoryView(
   initialQuery: string,
   cb: SocialCallbacks,
   isStale?: () => boolean
-): Promise<void> {
+): Promise<(() => void) | void> {
   if (!platformApi.isOnline()) {
     container.innerHTML = `
       <div class="rbx-panel p-8 text-center space-y-3">
@@ -70,6 +70,7 @@ export async function renderPeopleDirectoryView(
 
   let query = initialQuery;
   let innerSeq = 0;
+  let disposed = false;
   let cancelPeopleHydrate: (() => void) | null = null;
   const load = async () => {
     const mySeq = ++innerSeq;
@@ -85,7 +86,7 @@ export async function renderPeopleDirectoryView(
       users = fetchedUsers;
       blockedUsers = blockedRes.blockedUsers || [];
     } catch (err) {
-      if (isStale?.() || mySeq !== innerSeq) return;
+      if (disposed || isStale?.() || mySeq !== innerSeq) return;
       container.innerHTML = `
         <div class="rbx-panel p-6 text-center space-y-3">
           <div class="text-sm font-bold text-[#b91c1c]">Failed to load People directory</div>
@@ -96,7 +97,7 @@ export async function renderPeopleDirectoryView(
       container.querySelector('#ppl-retry')?.addEventListener('click', () => { load(); });
       return;
     }
-    if (isStale?.() || mySeq !== innerSeq) return;
+    if (disposed || isStale?.() || mySeq !== innerSeq) return;
 
     if (cancelPeopleHydrate) {
       cancelPeopleHydrate();
@@ -337,28 +338,39 @@ export async function renderPeopleDirectoryView(
       b.addEventListener('click', async () => {
         if (b.disabled) return;
         const uname = b.dataset.unblockUser!;
-        if (!(await rbConfirm('Unblock User', `Unblock ${uname}? They will be able to message and send friend requests to you again.`, 'Unblock'))) return;
         const origLabel = b.textContent || 'Unblock';
         b.disabled = true;
-        b.setAttribute('aria-busy', 'true');
-        b.textContent = 'Unblocking...';
+        let succeeded = false;
         try {
+          if (!(await rbConfirm('Unblock User', `Unblock ${uname}? They will be able to message and send friend requests to you again.`, 'Unblock'))) return;
+          if (disposed || isStale?.() || mySeq !== innerSeq) return;
+          b.setAttribute('aria-busy', 'true');
+          b.textContent = 'Unblocking...';
           await platformApi.unblockUser(uname);
-          if (isStale?.() || mySeq !== innerSeq) return;
+          succeeded = true;
+          if (disposed || isStale?.() || mySeq !== innerSeq) return;
           cb.onToast(`Unblocked ${uname}.`);
           load();
         } catch (err) {
-          if (b.isConnected) {
+          if (!disposed && !isStale?.() && mySeq === innerSeq) {
+            cb.onToast((err as Error).message || 'Failed to unblock user.');
+          }
+        } finally {
+          if (!succeeded && b.isConnected) {
             b.disabled = false;
             b.removeAttribute('aria-busy');
             b.textContent = origLabel;
           }
-          cb.onToast((err as Error).message || 'Failed to unblock user.');
         }
       });
     });
   };
   await load();
+  return () => {
+    disposed = true;
+    cancelPeopleHydrate?.();
+    cancelPeopleHydrate = null;
+  };
 }
 
 function renderPersonCard(
@@ -415,7 +427,12 @@ export async function renderUserProfileView(
   username: string,
   cb: SocialCallbacks,
   isStale?: () => boolean
-): Promise<void> {
+): Promise<(() => void) | void> {
+  let disposed = false;
+  let cancelProfileHydrate: (() => void) | null = null;
+  const checkStale = () => disposed || Boolean(isStale?.());
+
+  const load = async (): Promise<void> => {
   let user: UserPublicSummary | null = null;
   let createdPlaces: PublishedPlaceSummary[] = [];
   let createdItems: CustomCatalogItem[] = [];
@@ -424,23 +441,36 @@ export async function renderUserProfileView(
   let isOfflineSelf = false;
 
   if (platformApi.isOnline()) {
-    const data = await platformApi.fetchUserProfile(username);
-    if (isStale?.()) return;
-    if (data) {
-      user = data.user;
-      createdPlaces = data.createdPlaces;
-      createdItems = data.createdItems;
-      friends = data.friends;
-      const profileFavs = (data as { favorites?: string[] }).favorites
-        ?? (data.user as { favorites?: string[] }).favorites;
-      if (Array.isArray(profileFavs)) {
-        favoriteIds = profileFavs;
-      } else if (platformApi.currentUser?.id === data.user.id) {
-        favoriteIds = platformApi.currentUser.favorites || [];
+    try {
+      const data = await platformApi.fetchUserProfile(username);
+      if (checkStale()) return;
+      if (data) {
+        user = data.user;
+        createdPlaces = data.createdPlaces;
+        createdItems = data.createdItems;
+        friends = data.friends;
+        const profileFavs = (data as { favorites?: string[] }).favorites
+          ?? (data.user as { favorites?: string[] }).favorites;
+        if (Array.isArray(profileFavs)) {
+          favoriteIds = profileFavs;
+        } else if (platformApi.currentUser?.id === data.user.id) {
+          favoriteIds = platformApi.currentUser.favorites || [];
+        }
       }
+    } catch (err) {
+      if (checkStale()) return;
+      container.innerHTML = `
+        <div class="rbx-panel p-6 text-center space-y-3">
+          <div class="text-sm font-bold text-[#b91c1c]">Failed to load Player Profile</div>
+          <p class="text-xs text-rb-text-3">${esc((err as Error)?.message || 'Unexpected error.')}</p>
+          <button id="up-retry" type="button" class="rbx-btn-blue px-4 py-1.5 rounded text-xs">Retry</button>
+        </div>
+      `;
+      container.querySelector('#up-retry')?.addEventListener('click', () => { void load(); });
+      return;
     }
   }
-  if (isStale?.()) return;
+  if (checkStale()) return;
 
   // Offline Sandbox self-profile support
   if (!user && platformApi.isOfflineMode()) {
@@ -774,7 +804,7 @@ export async function renderUserProfileView(
                     <div class="rbx-subpanel p-2 text-center cursor-pointer hover:border-rb-blue" role="button" tabindex="0" data-open-item="custom-tshirt:${esc(it.id)}">
                       <canvas data-up-px="${esc(it.id)}" width="56" height="56" class="w-14 h-14 mx-auto border border-[#aeb7c4] bg-white rounded-xs" style="image-rendering:pixelated"></canvas>
                       <div class="text-[11px] font-bold text-[#143d70] truncate mt-1">${esc(it.name)}</div>
-                      <div class="text-rb-sm font-bold text-rb-warning tabular-nums">${it.priceTix} Tix</div>
+                      <div class="text-rb-sm font-bold text-rb-warning tabular-nums">${it.priceTix === 0 ? 'Free' : `${it.priceTix} Tix`}</div>
                     </div>
                   `).join('')
               }
@@ -828,66 +858,89 @@ export async function renderUserProfileView(
     if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
     cb.onOpenMessages?.(user!.username);
   });
-  container.querySelector('#up-cancel-fr')?.addEventListener('click', async () => {
+  const cancelFrBtn = container.querySelector<HTMLButtonElement>('#up-cancel-fr');
+  cancelFrBtn?.addEventListener('click', async () => {
+    if (cancelFrBtn.disabled) return;
     if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
     const outReq = platformApi.friendsData.outgoing.find((o) => o.user.username.toLowerCase() === user!.username.toLowerCase());
     if (!outReq) return;
-    if (!(await rbConfirm('Cancel Friend Request', `Cancel your pending friend request to ${user!.username}?`, 'Cancel Request', true))) return;
-    const apiExt = platformApi as unknown as { cancelFriendRequest?: (id: string) => Promise<void> };
+    const origLabel = cancelFrBtn.textContent || 'Cancel Request';
+    cancelFrBtn.disabled = true;
+    let succeeded = false;
     try {
+      if (!(await rbConfirm('Cancel Friend Request', `Cancel your pending friend request to ${user!.username}?`, 'Cancel Request', true))) return;
+      if (checkStale()) return;
+      cancelFrBtn.setAttribute('aria-busy', 'true');
+      cancelFrBtn.textContent = 'Cancelling...';
+      const apiExt = platformApi as unknown as { cancelFriendRequest?: (id: string) => Promise<void> };
       if (typeof apiExt.cancelFriendRequest === 'function') await apiExt.cancelFriendRequest(outReq.requestId);
       else await platformApi.respondFriendRequest(outReq.requestId, 'decline');
-      if (isStale?.()) return;
+      succeeded = true;
+      if (checkStale()) return;
       cb.onToast(`Cancelled friend request to ${user!.username}.`);
-      renderUserProfileView(container, username, cb, isStale);
+      void load();
     } catch (err) {
-      cb.onToast((err as Error).message || 'Failed to cancel friend request.');
+      if (!checkStale()) cb.onToast((err as Error).message || 'Failed to cancel friend request.');
+    } finally {
+      if (!succeeded && cancelFrBtn.isConnected) {
+        cancelFrBtn.disabled = false;
+        cancelFrBtn.removeAttribute('aria-busy');
+        cancelFrBtn.textContent = origLabel;
+      }
     }
   });
   const blockBtn = container.querySelector<HTMLButtonElement>('#up-block-user');
   blockBtn?.addEventListener('click', async () => {
     if (blockBtn.disabled) return;
     if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
-    if (!(await rbConfirm('Block User', `Block ${user!.username}? They will no longer be able to message or send requests to you.`, 'Block', true))) return;
     const origLabel = blockBtn.textContent || 'Block';
     blockBtn.disabled = true;
-    blockBtn.setAttribute('aria-busy', 'true');
-    blockBtn.textContent = 'Blocking...';
+    let succeeded = false;
     try {
+      if (!(await rbConfirm('Block User', `Block ${user!.username}? They will no longer be able to message or send requests to you.`, 'Block', true))) return;
+      if (checkStale()) return;
+      blockBtn.setAttribute('aria-busy', 'true');
+      blockBtn.textContent = 'Blocking...';
       await platformApi.blockUser(user!.username);
-      if (isStale?.()) return;
+      succeeded = true;
+      if (checkStale()) return;
       cb.onToast(`Blocked ${user!.username}.`);
-      renderUserProfileView(container, username, cb, isStale);
+      void load();
     } catch (err) {
-      if (blockBtn.isConnected) {
+      if (!checkStale()) cb.onToast((err as Error).message || 'Failed to block user.');
+    } finally {
+      if (!succeeded && blockBtn.isConnected) {
         blockBtn.disabled = false;
         blockBtn.removeAttribute('aria-busy');
         blockBtn.textContent = origLabel;
       }
-      cb.onToast((err as Error).message || 'Failed to block user.');
     }
   });
   const unblockBtn = container.querySelector<HTMLButtonElement>('#up-unblock-user');
   unblockBtn?.addEventListener('click', async () => {
     if (unblockBtn.disabled) return;
     if (!platformApi.currentUser) { cb.onRequireAuth(); return; }
-    if (!(await rbConfirm('Unblock User', `Unblock ${user!.username}? They will be able to message and send friend requests to you again.`, 'Unblock'))) return;
     const origLabel = unblockBtn.textContent || 'Unblock';
     unblockBtn.disabled = true;
-    unblockBtn.setAttribute('aria-busy', 'true');
-    unblockBtn.textContent = 'Unblocking...';
+    let succeeded = false;
     try {
+      if (!(await rbConfirm('Unblock User', `Unblock ${user!.username}? They will be able to message and send friend requests to you again.`, 'Unblock'))) return;
+      if (checkStale()) return;
+      unblockBtn.setAttribute('aria-busy', 'true');
+      unblockBtn.textContent = 'Unblocking...';
       await platformApi.unblockUser(user!.username);
-      if (isStale?.()) return;
+      succeeded = true;
+      if (checkStale()) return;
       cb.onToast(`Unblocked ${user!.username}.`);
-      renderUserProfileView(container, username, cb, isStale);
+      void load();
     } catch (err) {
-      if (unblockBtn.isConnected) {
+      if (!checkStale()) cb.onToast((err as Error).message || 'Failed to unblock user.');
+    } finally {
+      if (!succeeded && unblockBtn.isConnected) {
         unblockBtn.disabled = false;
         unblockBtn.removeAttribute('aria-busy');
         unblockBtn.textContent = origLabel;
       }
-      cb.onToast((err as Error).message || 'Failed to unblock user.');
     }
   });
   const passForm = container.querySelector<HTMLFormElement>('#up-pass-form');
@@ -1011,7 +1064,19 @@ export async function renderUserProfileView(
     const it = createdItems.find((x) => x.id === c.dataset.upPx);
     if (it) drawPixels16(c, it.pixels16);
   });
-  if (profileSpecs.size > 0) {
-    hydrateAvatarImages(container, profileSpecs);
+  if (cancelProfileHydrate) {
+    cancelProfileHydrate();
+    cancelProfileHydrate = null;
   }
+  if (profileSpecs.size > 0 && !checkStale()) {
+    cancelProfileHydrate = hydrateAvatarImages(container, profileSpecs);
+  }
+  };
+
+  await load();
+  return () => {
+    disposed = true;
+    cancelProfileHydrate?.();
+    cancelProfileHydrate = null;
+  };
 }

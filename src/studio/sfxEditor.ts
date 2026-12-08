@@ -25,7 +25,7 @@ import {
 } from './sfxSynth';
 import { uiIcon } from '../ui/uiIcons';
 import { rbConfirm } from '../ui/rbDialog';
-import { patchForAsset, type ToneLayer } from '../engine/audio/patch';
+import { patchForAsset, type ToneLayer, type NoiseLayer } from '../engine/audio/patch';
 import { withPatch, toneWaveSamples, SFX_PRESET_GROUPS } from './sfxPatchModel';
 import { renderLayerPanel, type LayerPanelEdit } from './sfxLayerPanel';
 
@@ -177,12 +177,19 @@ export class CustomSfxEditor {
     return l && l.kind === 'tone' ? l : null;
   }
 
+  /** Selected layer when it supports a drawable amplitude envelope (tone or noise), else null. */
+  private envLayer(): ToneLayer | NoiseLayer | null {
+    const a = this.current();
+    const l = a.kind === 'wave' ? a.patch?.layers[this.layerState.selected] : undefined;
+    return l && (l.kind === 'tone' || l.kind === 'noise') ? l : null;
+  }
+
   // Setters copy in place so arrays already bound to the drawable canvases stay valid.
   private getWave(): number[] { const t = this.tone(); return t ? (t.wave as number[]) : this.current().wave; }
   private setWave(next: number[]): void { const w = this.getWave(); w.splice(0, w.length, ...next); }
   private getPitch(): number[] { return this.tone()?.pitchCurve ?? this.current().pitchCurve; }
   private setPitch(next: number[]): void { const p = this.getPitch(); p.splice(0, p.length, ...next); }
-  private getAmp(): number[] { const env = this.tone()?.env; return Array.isArray(env) ? env : this.current().ampCurve; }
+  private getAmp(): number[] { const env = this.envLayer()?.env; return Array.isArray(env) ? env : this.current().ampCurve; }
   private setAmp(next: number[]): void { const a = this.getAmp(); a.splice(0, a.length, ...next); }
 
   private emitChange(): void {
@@ -312,7 +319,8 @@ export class CustomSfxEditor {
       tone.pitchCurve ??= new Array(CURVE_POINTS).fill(0);
     }
     const hideWave = asset.kind === 'wave' && !tone;
-    const ampDraw = !!tone && Array.isArray(tone.env);
+    const envLayer = this.envLayer();
+    const ampDraw = !!envLayer && Array.isArray(envLayer.env);
     const midiTracks = asset.kind === 'midi'
       ? Array.from(new Set((asset.midiNotes || []).map((n) => n.track))).sort((a, b) => a - b)
       : [];
@@ -467,8 +475,8 @@ export class CustomSfxEditor {
           ${asset.kind === 'wave' ? `
             <!-- WAVE MODE: layer panel + the selected tone layer's Pitch Curve / Volume Envelope -->
             <div id="sfx-layer-panel" class="space-y-3"></div>
-            ${tone ? `<div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div class="rbx-subpanel p-2.5 bg-white space-y-1.5">
+            ${tone || ampDraw ? `<div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              ${tone ? `<div class="rbx-subpanel p-2.5 bg-white space-y-1.5">
                 <div class="flex items-center justify-between">
                   <span class="font-bold text-rb-blue-dark">Pitch (±24 st)</span>
                   <div class="flex gap-1">
@@ -478,7 +486,7 @@ export class CustomSfxEditor {
                   </div>
                 </div>
                 <canvas id="sfx-pitch-canvas" width="320" height="96" class="w-full h-24 rounded border border-[#94a3b8] bg-[#0b1220] cursor-crosshair block touch-none"></canvas>
-              </div>
+              </div>` : ''}
               ${ampDraw ? `<div class="rbx-subpanel p-2.5 bg-white space-y-1.5">
                 <div class="flex items-center justify-between">
                   <span class="font-bold text-rb-blue-dark">Volume Envelope (0–100%)</span>
@@ -744,8 +752,8 @@ export class CustomSfxEditor {
     maxP = Math.min(127, maxP + 2);
     const pSpan = Math.max(12, maxP - minP);
 
-    const trimStart = Math.max(0, asset.midiTrimStart || 0);
-    const trimEnd = Math.min(maxT, asset.midiTrimEnd ?? maxT);
+    const trimStart = Math.max(0, Math.min(maxT, asset.midiTrimStart || 0));
+    const trimEnd = Math.max(trimStart, Math.min(maxT, asset.midiTrimEnd ?? maxT));
 
     // Highlight active trim window
     const x0 = (trimStart / maxT) * w;
@@ -790,6 +798,7 @@ export class CustomSfxEditor {
   private async importMidiFromFile(file: File): Promise<void> {
     try {
       const ab = await file.arrayBuffer();
+      if (this.disposed || !this.host.isConnected) return;
       const parsed = parseMidiFile(ab);
       if (parsed.notes.length === 0) {
         this.onToast('That MIDI file contains no playable notes.');
@@ -817,6 +826,7 @@ export class CustomSfxEditor {
       this.onToast(`Imported "${cleanName}" (${parsed.notes.length} notes, ${parsed.bpm} BPM).`);
       if (this.liveAudition) this.playAssetWithMeter(asset);
     } catch (err) {
+      if (this.disposed || !this.host.isConnected) return;
       this.onToast(`MIDI import failed: ${(err as Error).message}`);
     }
   }
@@ -886,6 +896,7 @@ export class CustomSfxEditor {
         const liveTarget = this.assets.find((a) => a.id === delId);
         if (!liveTarget) return;
         this.clearPlay5Timers();
+        this.player.stop();
         this.pushUndo();
         this.assets = this.assets.filter((a) => a.id !== delId);
         if (this.assets.length > 0 && !this.assets.some((a) => a.id === this.selectedId)) {
@@ -942,6 +953,8 @@ export class CustomSfxEditor {
       });
     });
 
+    let syncPanelBaseline = (): void => {};
+
     // Top bar controls
     const nameInput = this.host.querySelector<HTMLInputElement>('#sfx-name');
     let nameUndoPushed = false;
@@ -956,6 +969,7 @@ export class CustomSfxEditor {
       });
       const snippetEl = this.host.querySelector<HTMLElement>('#sfx-script-name');
       if (snippetEl) snippetEl.textContent = asset.name;
+      syncPanelBaseline();
       this.emitChange();
     });
     nameInput?.addEventListener('blur', () => { nameUndoPushed = false; });
@@ -978,7 +992,10 @@ export class CustomSfxEditor {
     this.host.querySelector<HTMLInputElement>('#sfx-live-aud')?.addEventListener('change', (e) => {
       this.liveAudition = (e.target as HTMLInputElement).checked;
     });
-    this.host.querySelector('#sfx-play')?.addEventListener('click', () => this.playAssetWithMeter(asset));
+    this.host.querySelector('#sfx-play')?.addEventListener('click', () => {
+      this.clearPlay5Timers();
+      this.playAssetWithMeter(asset);
+    });
     this.host.querySelector('#sfx-stop')?.addEventListener('click', () => {
       this.clearPlay5Timers();
       this.player.stop();
@@ -990,6 +1007,7 @@ export class CustomSfxEditor {
         this.pushUndo();
         this.setWave(makeWavePreset(btn.dataset.wshape as Parameters<typeof makeWavePreset>[0]));
         this.drawWaveCanvas();
+        syncPanelBaseline();
         this.emitChange();
         if (this.liveAudition) this.auditionWave(asset, 0.24);
       });
@@ -998,6 +1016,7 @@ export class CustomSfxEditor {
       this.pushUndo();
       this.setWave(smoothWave(this.getWave()));
       this.drawWaveCanvas();
+      syncPanelBaseline();
       this.emitChange();
       if (this.liveAudition) this.auditionWave(asset, 0.22);
     });
@@ -1005,6 +1024,7 @@ export class CustomSfxEditor {
       this.pushUndo();
       this.setWave(normalizeWave(this.getWave()));
       this.drawWaveCanvas();
+      syncPanelBaseline();
       this.emitChange();
       if (this.liveAudition) this.auditionWave(asset, 0.22);
     });
@@ -1012,6 +1032,7 @@ export class CustomSfxEditor {
       this.pushUndo();
       this.setWave(mirrorWave(this.getWave()));
       this.drawWaveCanvas();
+      syncPanelBaseline();
       this.emitChange();
       if (this.liveAudition) this.auditionWave(asset, 0.22);
     });
@@ -1040,6 +1061,7 @@ export class CustomSfxEditor {
         this.auditionWave(asset, 0.14);
       }
     }, () => {
+      syncPanelBaseline();
       this.emitChange();
       if (this.liveAudition) this.auditionWave(asset, 0.24);
     }, () => this.pushUndo());
@@ -1048,12 +1070,14 @@ export class CustomSfxEditor {
       this.wireDrawableCanvas(this.pitchCanvas, this.getPitch(), -24, 24, () => {
         this.drawPitchCurve(-1);
       }, () => {
+        syncPanelBaseline();
         this.emitChange();
         if (this.liveAudition) this.playAssetWithMeter(asset);
       }, () => this.pushUndo());
       this.wireDrawableCanvas(this.ampCanvas, this.getAmp(), 0, 1, () => {
         this.drawAmpCurve(-1);
       }, () => {
+        syncPanelBaseline();
         this.emitChange();
         if (this.liveAudition) this.playAssetWithMeter(asset);
       }, () => this.pushUndo());
@@ -1063,6 +1087,7 @@ export class CustomSfxEditor {
           this.pushUndo();
           this.setPitch(makeDefaultPitchCurve(btn.dataset.pcurve as Parameters<typeof makeDefaultPitchCurve>[0]));
           this.drawPitchCurve(-1);
+          syncPanelBaseline();
           this.emitChange();
           if (this.liveAudition) this.playAssetWithMeter(asset);
         });
@@ -1072,6 +1097,7 @@ export class CustomSfxEditor {
           this.pushUndo();
           this.setAmp(makeDefaultAmpCurve(btn.dataset.acurve as Parameters<typeof makeDefaultAmpCurve>[0]));
           this.drawAmpCurve(-1);
+          syncPanelBaseline();
           this.emitChange();
           if (this.liveAudition) this.playAssetWithMeter(asset);
         });
@@ -1082,6 +1108,11 @@ export class CustomSfxEditor {
         let panelBaseline = this.cloneAssets(this.assets);
         let panelBaselineJson = JSON.stringify(panelBaseline);
         let panelLiveDirty = false;
+        syncPanelBaseline = () => {
+          panelLiveDirty = false;
+          panelBaseline = this.cloneAssets(this.assets);
+          panelBaselineJson = JSON.stringify(panelBaseline);
+        };
         const onEdit = (kind: LayerPanelEdit) => {
           if (kind === 'live') {
             if (!panelLiveDirty) {

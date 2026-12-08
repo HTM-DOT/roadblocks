@@ -217,19 +217,41 @@ export class BotController {
         } else if (world.disasterModeEnabled) {
           // Disaster standalonePlace: stay safe in Lobby Tower when inactive/eliminated, else dodge hazards on solid ground
           if (world.pEliminated[i] === 1 || world.disasterPhase !== DISASTER_PHASE_ACTIVE || world.isInDisasterLobby(px, py, pz)) {
-            if (this.retargetTimer[i] <= 0) {
-              this.retargetTimer[i] = 2.0 + world.rand() * 2.5;
-              this.goalX[i] = (world.rand() - 0.5) * 14;
-              this.goalZ[i] = 57 + world.rand() * 10;
+            const useLobbySpawns = world.lobbySpawnCount > 0;
+            const anchorCount = useLobbySpawns ? world.lobbySpawnCount : world.spawnCount;
+            if (anchorCount > 0) {
+              let cx = 0;
+              let cz = 0;
+              const ax = useLobbySpawns ? world.lobbySpawnX : world.spawnX;
+              const az = useLobbySpawns ? world.lobbySpawnZ : world.spawnZ;
+              for (let k = 0; k < anchorCount; k++) {
+                cx += ax[k];
+                cz += az[k];
+              }
+              cx /= anchorCount;
+              cz /= anchorCount;
+              const halfSpanX = useLobbySpawns ? 7 : 8;
+              const halfSpanZ = useLobbySpawns ? 5 : 8;
+              if (this.retargetTimer[i] <= 0) {
+                this.retargetTimer[i] = 2.0 + world.rand() * 2.5;
+                this.goalX[i] = cx + (world.rand() - 0.5) * halfSpanX * 2;
+                this.goalZ[i] = cz + (world.rand() - 0.5) * halfSpanZ * 2;
+              }
+              const dx = this.goalX[i] - px;
+              const dz = this.goalZ[i] - pz;
+              const d = Math.hypot(dx, dz) || 1;
+              if (d > 1.8) { mx = (dx / d) * 0.6; mz = (dz / d) * 0.6; }
+              const boundX = halfSpanX + 2.5;
+              const boundZ = halfSpanZ + 1.5;
+              if (px < cx - boundX) mx = 0.8;
+              if (px > cx + boundX) mx = -0.8;
+              if (pz < cz - boundZ) mz = 0.8;
+              if (pz > cz + boundZ) mz = -0.8;
+            } else {
+              const res = this.patrolSolidBrick(world, i, px, py, pz);
+              mx = res[0];
+              mz = res[1];
             }
-            const dx = this.goalX[i] - px;
-            const dz = this.goalZ[i] - pz;
-            const d = Math.hypot(dx, dz) || 1;
-            if (d > 1.8) { mx = (dx / d) * 0.6; mz = (dz / d) * 0.6; }
-            if (px < -9.5) mx = 0.8;
-            if (px > 9.5) mx = -0.8;
-            if (pz < 55.5) mz = 0.8;
-            if (pz > 68.5) mz = -0.8;
           } else if (world.isActiveDisaster(DISASTER_LIGHTNING) && world.lightningWarnTimer > 0) {
             const dx = px - world.lightningX;
             const dz = pz - world.lightningZ;
@@ -506,8 +528,13 @@ export class BotController {
         }
       }
 
+      // Preserve intended move vector before feeler steering so feeler halts still trigger stuck recovery
+      const wantMoveX = mx;
+      const wantMoveZ = mz;
+      const wantedMove = wantMoveX !== 0 || wantMoveZ !== 0;
+
       // 3-ray obstacle & hazard/cliff feeler steering (zero allocations)
-      if (useFeelerSteering && (mx !== 0 || mz !== 0)) {
+      if (useFeelerSteering && wantedMove) {
         this.applyObstacleAndHazardSteering(world, i, px, py, pz, mx, mz, btns, allowJumpGap);
         mx = this.steerOut[0];
         mz = this.steerOut[1];
@@ -517,16 +544,17 @@ export class BotController {
       // Stuck detection (>0.6s with negligible horizontal progress while trying to move)
       if (this.hasLastPos[i]) {
         const moved = Math.hypot(px - this.lastPosX[i], pz - this.lastPosZ[i]);
-        if ((mx !== 0 || mz !== 0) && this.unstuckTimer[i] <= 0 && moved < 1.5 * dt) {
+        if (wantedMove && this.unstuckTimer[i] <= 0 && moved < 1.5 * dt) {
           this.stuckTimer[i] += dt;
           if (this.stuckTimer[i] > 0.6) {
             this.stuckTimer[i] = 0;
             this.unstuckTimer[i] = 0.55;
             this.retargetTimer[i] = 0;
+            this.steerCacheTick[i] = -999;
             this.goalBrick[i] = -1;
-            this.chooseUnstuckDirection(world, i, px, py, pz, mx, mz);
+            this.chooseUnstuckDirection(world, i, px, py, pz, wantMoveX, wantMoveZ);
           }
-        } else if ((mx === 0 && mz === 0) || moved >= 1.5 * dt) {
+        } else if (!wantedMove || moved >= 1.5 * dt) {
           this.stuckTimer[i] = 0;
         }
       }

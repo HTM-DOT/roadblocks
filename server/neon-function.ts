@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events';
 import { upgradeWebSocket } from '@neon/functions';
 import type { WebSocket as WsSocket } from 'ws';
 import { startServer } from './index';
+import { isAllowedWsOrigin } from './rooms';
 import { INDEX_HTML } from './inline-html';
 
 type Booted = Awaited<ReturnType<typeof startServer>>;
@@ -9,6 +10,7 @@ let bootPromise: Promise<Booted> | null = null;
 
 export const MAX_PROXY_BODY_BYTES = 16 * 1024 * 1024;
 export const MAX_WS_PAYLOAD_BYTES = 64 * 1024;
+const MAX_BUFFERED_EARLY_MESSAGES = 64;
 
 export function extractClientIpFromRequest(request: Request): string {
   const cfIp = request.headers.get('cf-connecting-ip')?.trim();
@@ -82,8 +84,9 @@ function ensureBooted(): Promise<Booted> {
 
 export class NeonWsAdapter extends EventEmitter {
   private sock: globalThis.WebSocket;
-  private keepalive: ReturnType<typeof setInterval>;
+  private keepalive: ReturnType<typeof setInterval> | null = null;
   private maxPayloadBytes: number;
+  private pendingMessages: Array<[string | Buffer, boolean]> = [];
 
   constructor(sock: globalThis.WebSocket, maxPayloadBytes = MAX_WS_PAYLOAD_BYTES) {
     super();
@@ -92,45 +95,79 @@ export class NeonWsAdapter extends EventEmitter {
     this.sock = sock;
     this.maxPayloadBytes = maxPayloadBytes;
 
+    const dispatchMessage = (payload: string | Buffer, isBinary: boolean): void => {
+      if (this.listenerCount('message') === 0) {
+        if (this.pendingMessages.length < MAX_BUFFERED_EARLY_MESSAGES) {
+          this.pendingMessages.push([payload, isBinary]);
+        }
+        return;
+      }
+      this.emit('message', payload, isBinary);
+    };
+
     sock.addEventListener('message', (event) => {
       if (typeof event.data === 'string') {
         if (Buffer.byteLength(event.data, 'utf8') > this.maxPayloadBytes) {
           this.close(1009, 'Message too big');
           return;
         }
-        this.emit('message', event.data, false);
+        dispatchMessage(event.data, false);
       } else if (event.data instanceof ArrayBuffer) {
         if (event.data.byteLength > this.maxPayloadBytes) {
           this.close(1009, 'Message too big');
           return;
         }
-        this.emit('message', Buffer.from(event.data), true);
+        dispatchMessage(Buffer.from(event.data), true);
       } else if (ArrayBuffer.isView(event.data)) {
         if (event.data.byteLength > this.maxPayloadBytes) {
           this.close(1009, 'Message too big');
           return;
         }
-        this.emit('message', Buffer.from(event.data.buffer, event.data.byteOffset, event.data.byteLength), true);
+        dispatchMessage(Buffer.from(event.data.buffer, event.data.byteOffset, event.data.byteLength), true);
       }
     });
 
     sock.addEventListener('close', () => {
-      clearInterval(this.keepalive);
+      this.stopKeepalive();
+      this.pendingMessages.length = 0;
       this.emit('close');
     });
 
     sock.addEventListener('error', (err) => {
-      clearInterval(this.keepalive);
+      this.stopKeepalive();
+      this.pendingMessages.length = 0;
       this.emit('error', err);
     });
 
     // Keepalive every 25s so intermediary proxies never drop idle sockets
-    this.keepalive = setInterval(() => {
-      if (this.sock.readyState === 1) {
-        try { this.sock.send('{"type":"ping"}'); } catch { /* ignore */ }
-      }
-    }, 25_000);
-    this.keepalive.unref?.();
+    if (this.sock.readyState <= 1) {
+      this.keepalive = setInterval(() => {
+        if (this.sock.readyState >= 2) {
+          this.stopKeepalive();
+          return;
+        }
+        if (this.sock.readyState === 1) {
+          try { this.sock.send('{"type":"ping"}'); } catch { /* ignore */ }
+        }
+      }, 25_000);
+      this.keepalive.unref?.();
+    }
+  }
+
+  private stopKeepalive(): void {
+    if (this.keepalive !== null) {
+      clearInterval(this.keepalive);
+      this.keepalive = null;
+    }
+  }
+
+  flushBufferedMessages(): void {
+    if (this.pendingMessages.length === 0 || this.listenerCount('message') === 0) return;
+    const queued = this.pendingMessages.splice(0, this.pendingMessages.length);
+    for (const [payload, isBinary] of queued) {
+      if (this.sock.readyState >= 2) break;
+      this.emit('message', payload, isBinary);
+    }
   }
 
   get readyState(): number {
@@ -139,18 +176,23 @@ export class NeonWsAdapter extends EventEmitter {
 
   send(data: string | Buffer | Uint8Array | ArrayBuffer, _opts?: unknown): void {
     if (this.sock.readyState !== 1) return;
-    if (typeof data === 'string') {
-      this.sock.send(data);
-    } else if (data instanceof ArrayBuffer) {
-      this.sock.send(data);
-    } else if (Buffer.isBuffer(data) || ArrayBuffer.isView(data)) {
-      const view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-      this.sock.send(view.slice().buffer);
+    try {
+      if (typeof data === 'string') {
+        this.sock.send(data);
+      } else if (data instanceof ArrayBuffer) {
+        this.sock.send(data);
+      } else if (Buffer.isBuffer(data) || ArrayBuffer.isView(data)) {
+        const view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        this.sock.send(view.slice().buffer);
+      }
+    } catch {
+      // Never let a broken client socket abort hub/room broadcast loops.
     }
   }
 
   close(code?: number, reason?: string): void {
-    clearInterval(this.keepalive);
+    this.stopKeepalive();
+    this.pendingMessages.length = 0;
     try { this.sock.close(code, reason); } catch { /* ignore */ }
   }
 
@@ -164,15 +206,31 @@ export default {
     const booted = await ensureBooted();
 
     if (request.headers.get('upgrade')?.toLowerCase() === 'websocket') {
+      const origin = request.headers.get('origin') ?? undefined;
+      const hostHeader = request.headers.get('host') ?? new URL(request.url).host;
+      if (!isAllowedWsOrigin(origin, hostHeader)) {
+        return new Response('Forbidden', { status: 403 });
+      }
       const { socket, response } = upgradeWebSocket(request);
       const adapter = new NeonWsAdapter(socket);
       const clientIp = extractClientIpFromRequest(request);
       const syntheticReq = clientIp
         ? ({ headers: { 'x-forwarded-for': clientIp }, socket: { remoteAddress: clientIp } } as unknown as import('node:http').IncomingMessage)
         : undefined;
-      socket.addEventListener('open', () => {
+      let attached = false;
+      const attachHub = () => {
+        if (attached) return;
+        attached = true;
         booted.hub.handleConnection(adapter as unknown as WsSocket, syntheticReq);
-      });
+        adapter.flushBufferedMessages();
+      };
+      if (socket.readyState === 1) {
+        attachHub();
+      } else if (socket.readyState >= 2) {
+        adapter.close();
+      } else {
+        socket.addEventListener('open', attachHub, { once: true });
+      }
       return response;
     }
 
@@ -180,10 +238,13 @@ export default {
     const targetUrl = `http://127.0.0.1:${booted.port}${url.pathname}${url.search}`;
     const headers = new Headers(request.headers);
     headers.delete('host');
-    if (!headers.get('x-forwarded-for')) {
-      const clientIp = headers.get('cf-connecting-ip') || headers.get('x-real-ip');
-      if (clientIp) headers.set('x-forwarded-for', clientIp);
-    }
+    // Always overwrite forwarding headers with the authoritative edge-derived client IP
+    // (or 'unknown' when absent) so clients cannot spoof X-Forwarded-For to bypass IP rate limits
+    // and remote requests proxied via loopback can never pass isDirectLocalRequest().
+    const clientIp = extractClientIpFromRequest(request);
+    headers.delete('forwarded');
+    headers.delete('x-real-ip');
+    headers.set('x-forwarded-for', clientIp || 'unknown');
 
     const init: RequestInit = {
       method: request.method,

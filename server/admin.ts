@@ -9,7 +9,7 @@ import express, { type Express, type Request, type Response, type NextFunction }
 import type { RoadblocksRepository } from './db';
 import type { WsRoomHub } from './rooms';
 import { activeSiteTheme, isUserBanned, SITE_THEMES, type SiteNotice, type UserRecord } from './types';
-import { bootstrapLimitedCatalog, cancelPendingTradesForUser, promoteItemToLimited } from './economy';
+import { bootstrapLimitedCatalog, cancelPendingTradesForUser, delistResaleListingsForUser, promoteItemToLimited } from './economy';
 import {
   HAT_DEFS,
   LIVE_HAT_MIN_ID,
@@ -24,6 +24,7 @@ const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const PROXY_HEADERS = ['cf-connecting-ip', 'cf-ray', 'x-forwarded-for', 'x-real-ip', 'forwarded', 'tailscale-user-login'];
 const MAX_LOG = 500;
 const HEX_RE = /^#[0-9a-f]{6}$/i;
+const MAX_VALID_TS = 8_640_000_000_000_000;
 
 /** True only for a direct loopback connection (tunnels connect from loopback but always add proxy headers). */
 export function isDirectLocalRequest(req: Pick<Request, 'socket' | 'headers'>): boolean {
@@ -55,7 +56,7 @@ function publicUserView(u: UserRecord) {
   return { ...rest, banned: isUserBanned(u) };
 }
 
-export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hub: WsRoomHub): void {
+export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hub: WsRoomHub, onPlaceDeleted?: (placeId: string) => Promise<void> | void): void {
   const adminKey = process.env.ROADBLOCKS_ADMIN_KEY?.trim() || crypto.randomBytes(24).toString('hex');
   // The desktop shortcut (local/open-admin.mjs) reads this file to arm the portal; it sits beside the data file.
   const dataPath = process.env.ROADBLOCKS_DB_PATH || path.resolve(process.cwd(), 'data', 'roadblocks.json');
@@ -174,7 +175,7 @@ export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hu
     res.json({
       user: publicUserView(u),
       presence: hub.getUserPresence(u.id),
-      sessions: { count: sessions.length, lastCreatedAt: Math.max(0, ...sessions.map((s) => s.createdAt)) },
+      sessions: { count: sessions.length, lastCreatedAt: sessions.reduce((max, s) => (s.createdAt > max ? s.createdAt : max), 0) },
       limiteds: Object.values(st.limitedInstances || {}).filter((i) => i.ownerId === u.id),
       places: Object.values(st.places).filter((p) => p.creatorId === u.id).map((p) => ({ id: p.id, title: p.title, visits: p.visits, brickCount: p.brickCount, updatedAt: p.updatedAt })),
       trades: Object.values(st.trades || {}).filter((t) => t.fromUserId === u.id || t.toUserId === u.id).length,
@@ -186,17 +187,24 @@ export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hu
     });
   });
 
-  r.post('/users/:id/ban', (req, res) => {
-    const u = findUser(req, res);
-    if (!u) return;
+  r.post('/users/:id/ban', async (req, res) => {
     const reason = str(req.body?.reason, 200) || 'Violation of the Roadblocks rules.';
     const hours = num(req.body?.hours);
-    u.ban = { reason, until: hours && hours > 0 ? Date.now() + hours * 3_600_000 : null, at: Date.now() };
-    for (const [tok, s] of Object.entries(repo.state.sessions)) if (s.userId === u.id) delete repo.state.sessions[tok];
-    cancelPendingTradesForUser(repo.state, u.id);
-    const kicked = hub.disconnectUser(u.id, `Your account was banned: ${reason}`);
-    log('ban', u.id, `${u.username}: ${reason} (${hours && hours > 0 ? `${hours}h` : 'permanent'})`);
-    res.json({ ok: true, ban: u.ban, kicked });
+    const out = await repo.withEconomyLock(() => {
+      const u = repo.findUserById(req.params.id);
+      if (!u || u.isOfficial) return null;
+      const now = Date.now();
+      const until = hours && hours > 0 && now + hours * 3_600_000 <= MAX_VALID_TS ? now + hours * 3_600_000 : null;
+      u.ban = { reason, until, at: now };
+      for (const [tok, s] of Object.entries(repo.state.sessions)) if (s.userId === u.id) delete repo.state.sessions[tok];
+      cancelPendingTradesForUser(repo.state, u.id, now);
+      delistResaleListingsForUser(repo.state, u.id);
+      log('ban', u.id, `${u.username}: ${reason} (${until ? `${hours}h` : 'permanent'})`);
+      return { userId: u.id, ban: u.ban };
+    });
+    if (!out) { res.status(404).json({ error: 'User not found.' }); return; }
+    const kicked = hub.disconnectUser(out.userId, `Your account was banned: ${reason}`);
+    res.json({ ok: true, ban: out.ban, kicked });
   });
 
   r.post('/users/:id/unban', (req, res) => {
@@ -215,12 +223,16 @@ export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hu
     res.json({ ok: true, kicked });
   });
 
-  r.delete('/users/:id', (req, res) => {
-    const u = findUser(req, res);
-    if (!u) return;
-    if (!repo.deleteUser(u.id)) { res.status(409).json({ error: 'Account still owns places; delete those first.' }); return; }
-    hub.disconnectUser(u.id, 'This account was deleted.');
-    log('delete-user', u.id, u.username);
+  r.delete('/users/:id', async (req, res) => {
+    const out = await repo.withEconomyLock(() => {
+      const u = repo.findUserById(req.params.id);
+      if (!u || u.isOfficial) return { status: 404 as const, error: 'User not found.' };
+      if (!repo.deleteUser(u.id)) return { status: 409 as const, error: 'Account still owns places; delete those first.' };
+      log('delete-user', u.id, u.username);
+      return { status: 200 as const, userId: u.id };
+    });
+    if (out.status !== 200) { res.status(out.status).json({ error: out.error }); return; }
+    hub.disconnectUser(out.userId, 'This account was deleted.');
     res.json({ ok: true });
   });
 
@@ -289,7 +301,7 @@ export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hu
   });
 
   r.get('/places/:id', (req, res) => {
-    const p = repo.state.places[req.params.id];
+    const p = Object.prototype.hasOwnProperty.call(repo.state.places, req.params.id) ? repo.state.places[req.params.id] : undefined;
     if (!p) { res.status(404).json({ error: 'Place not found.' }); return; }
     const { packedBricks: _pb, bricks: _b, scripts, customSfx, customTools, customGui, customAnimations, joints, teams, ...meta } = p;
     res.json({
@@ -311,11 +323,20 @@ export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hu
     });
   });
 
-  r.delete('/places/:id', (req, res) => {
-    const p = repo.state.places[req.params.id];
-    if (!p) { res.status(404).json({ error: 'Place not found.' }); return; }
-    repo.deletePlace(p.id, p.creatorId);
-    log('delete-place', p.creatorId, `${p.title} (${p.id}) by ${p.creatorName}`);
+  r.delete('/places/:id', async (req, res) => {
+    const out = await repo.withEconomyLock(() => {
+      const p = Object.prototype.hasOwnProperty.call(repo.state.places, req.params.id) ? repo.state.places[req.params.id] : undefined;
+      if (!p) return null;
+      repo.deletePlace(p.id, p.creatorId);
+      log('delete-place', p.creatorId, `${p.title} (${p.id}) by ${p.creatorName}`);
+      return { placeId: p.id };
+    });
+    if (!out) { res.status(404).json({ error: 'Place not found.' }); return; }
+    if (onPlaceDeleted) {
+      await Promise.resolve(onPlaceDeleted(out.placeId)).catch((err) =>
+        console.error(`[admin] place cleanup failed (${out.placeId}):`, err)
+      );
+    }
     res.json({ ok: true });
   });
 
@@ -332,7 +353,10 @@ export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hu
     const name = req.body?.name;
     if (!SITE_THEMES.includes(name)) { res.status(400).json({ error: `name must be one of ${SITE_THEMES.join(', ')}.` }); return; }
     const endsAt = num(req.body?.endsAt);
-    if (endsAt !== null && endsAt <= Date.now()) { res.status(400).json({ error: 'endsAt must be in the future.' }); return; }
+    if (endsAt !== null && (endsAt <= Date.now() || endsAt > MAX_VALID_TS || Number.isNaN(new Date(endsAt).getTime()))) {
+      res.status(400).json({ error: 'endsAt must be a valid future timestamp.' });
+      return;
+    }
     if (name === 'none') delete repo.state.siteTheme;
     else repo.state.siteTheme = { name, endsAt, setAt: Date.now() };
     log('set-theme', name, endsAt ? `until ${new Date(endsAt).toISOString()}` : 'no end');
@@ -345,7 +369,10 @@ export function registerAdminRoutes(app: Express, repo: RoadblocksRepository, hu
     if (!title) { res.status(400).json({ error: 'title is required.' }); return; }
     const startsAt = num(b.startsAt) ?? Date.now();
     const endsAt = num(b.endsAt);
-    if (endsAt !== null && endsAt <= startsAt) { res.status(400).json({ error: 'endsAt must be after startsAt.' }); return; }
+    if (Math.abs(startsAt) > MAX_VALID_TS || (endsAt !== null && (endsAt <= startsAt || endsAt > MAX_VALID_TS))) {
+      res.status(400).json({ error: 'startsAt and endsAt must be valid timestamps with endsAt after startsAt.' });
+      return;
+    }
     const notice: SiteNotice = {
       id: crypto.randomBytes(6).toString('hex'),
       title,

@@ -21,6 +21,7 @@ type DataStoreHooks = Pick<
 export const PLAYER_MAX_KEYS = 64;
 export const GLOBAL_MAX_KEYS = 128;
 export const BOARDS_MAX_PER_PLACE = 8;
+export const BOARD_MAX_ENTRIES = 100;
 const MAX_STRING = 256;
 const RESERVED_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -247,6 +248,7 @@ export class PlaytestDataStore {
           if (!cb || !Array.isArray(entries)) continue;
           const smap = new Map<number, number>();
           for (const item of entries) {
+            if (smap.size >= BOARD_MAX_ENTRIES) break;
             if (Array.isArray(item) && item.length >= 2) {
               const slot = Number(item[0]);
               const score = Number(item[1]);
@@ -282,7 +284,7 @@ export class PlaytestDataStore {
       },
       onGlobalDataLoad: (key) => this.loadGlobal(key),
       onLeaderboardSet: (slot, board, score) => {
-        if (!Number.isFinite(score)) return;
+        if (!Number.isInteger(slot) || slot < 0 || !Number.isFinite(score)) return;
         const b = sanitizeKey(board);
         if (!b) return;
         let scores = this.boards.get(b);
@@ -291,20 +293,23 @@ export class PlaytestDataStore {
           scores = new Map();
           this.boards.set(b, scores);
         }
+        if (!scores.has(slot) && scores.size >= BOARD_MAX_ENTRIES) return;
         scores.delete(slot); // re-insert so a fresh score sorts after equal earlier ones
         scores.set(slot, score);
         this.persist();
       },
       onLeaderboardTopName: (board, pos) => {
         const b = sanitizeKey(board);
-        if (!b) return '';
-        const e = this.ranked(b)[pos - 1];
+        const rank = Math.floor(pos);
+        if (!b || !Number.isFinite(rank) || rank < 1) return '';
+        const e = this.ranked(b)[rank - 1];
         return e ? `Player ${e[0] + 1}` : '';
       },
       onLeaderboardTopScore: (board, pos) => {
         const b = sanitizeKey(board);
-        if (!b) return 0;
-        return this.ranked(b)[pos - 1]?.[1] ?? 0;
+        const rank = Math.floor(pos);
+        if (!b || !Number.isFinite(rank) || rank < 1) return 0;
+        return this.ranked(b)[rank - 1]?.[1] ?? 0;
       },
       onLeaderboardRank: (slot, board) => {
         const b = sanitizeKey(board);

@@ -124,9 +124,11 @@ export function sessionShapeErrors(s: CorridorSession): string[] {
     if (isWalkablePlatformKind(kind)) {
       walkableIndices.push(j);
       if (sx < MIN_LANDING || sz < MIN_LANDING) errors.push(`box ${j} footprint below MIN_LANDING`);
-      if (y + sy / 2 < -2 || y + sy / 2 > 14) errors.push(`box ${j} top outside [-2, 14]`);
       const ampX = kind === KIND_MOVING && (s[j][11] ?? 0) === 1 ? Math.abs(s[j][12] ?? 0) : 0;
+      const ampY = kind === KIND_MOVING && (s[j][11] ?? 0) === 2 ? Math.abs(s[j][12] ?? 0) : 0;
       const ampZ = kind === KIND_MOVING && (s[j][11] ?? 0) === 3 ? Math.abs(s[j][12] ?? 0) : 0;
+      if (y + sy / 2 - ampY < -2 || y + sy / 2 + ampY > 14) errors.push(`box ${j} top outside [-2, 14]`);
+      if (y - sy / 2 - ampY < CORRIDOR_LAVA_TOP) errors.push(`box ${j} sweeps below lava top`);
       if (Math.abs(x) + sx / 2 + ampX > CORRIDOR_HALF_WIDTH) errors.push(`box ${j} outside corridor width`);
       if (z - sz / 2 - ampZ < PAD_HALF + 0.5 || z + sz / 2 + ampZ > CORRIDOR_SESSION_LENGTH - PAD_HALF - 0.5) {
         errors.push(`box ${j} crosses a session boundary`);
@@ -149,7 +151,7 @@ export function sessionShapeErrors(s: CorridorSession): string[] {
       continue;
     }
     if (kind === KIND_WALL) {
-      if (Math.abs(x) < CORRIDOR_HALF_WIDTH) errors.push(`wall box ${j} inside corridor width`);
+      if (Math.abs(x) - sx / 2 < CORRIDOR_HALF_WIDTH - 1e-6) errors.push(`wall box ${j} inside corridor width`);
       if (z - sz / 2 < -1e-6 || z + sz / 2 > CORRIDOR_SESSION_LENGTH + 1e-6) {
         errors.push(`wall box ${j} crosses a session boundary`);
       }
@@ -164,18 +166,24 @@ export function sessionShapeErrors(s: CorridorSession): string[] {
     errors.push(`box ${j} has unknown kind ${kind}`);
   }
 
-  // Ensure no two walkable solid/moving/vanishing/bounce/entry boxes overlap in 3D.
+  // Ensure no two walkable solid/moving/vanishing/bounce/entry boxes overlap in 3D (including moving swept volumes).
   const eps = 1e-4;
   for (let a = 0; a < walkableIndices.length; a++) {
     const ia = walkableIndices[a];
-    const [ax, ay, az, asx, asy, asz] = s[ia];
+    const [ax, ay, az, asx, asy, asz, akind] = s[ia];
+    const aAmpX = akind === KIND_MOVING && (s[ia][11] ?? 0) === 1 ? Math.abs(s[ia][12] ?? 0) : 0;
+    const aAmpY = akind === KIND_MOVING && (s[ia][11] ?? 0) === 2 ? Math.abs(s[ia][12] ?? 0) : 0;
+    const aAmpZ = akind === KIND_MOVING && (s[ia][11] ?? 0) === 3 ? Math.abs(s[ia][12] ?? 0) : 0;
     for (let b = a + 1; b < walkableIndices.length; b++) {
       const ib = walkableIndices[b];
-      const [bx, by, bz, bsx, bsy, bsz] = s[ib];
+      const [bx, by, bz, bsx, bsy, bsz, bkind] = s[ib];
+      const bAmpX = bkind === KIND_MOVING && (s[ib][11] ?? 0) === 1 ? Math.abs(s[ib][12] ?? 0) : 0;
+      const bAmpY = bkind === KIND_MOVING && (s[ib][11] ?? 0) === 2 ? Math.abs(s[ib][12] ?? 0) : 0;
+      const bAmpZ = bkind === KIND_MOVING && (s[ib][11] ?? 0) === 3 ? Math.abs(s[ib][12] ?? 0) : 0;
       if (
-        Math.abs(ax - bx) < (asx + bsx) / 2 - eps &&
-        Math.abs(ay - by) < (asy + bsy) / 2 - eps &&
-        Math.abs(az - bz) < (asz + bsz) / 2 - eps
+        Math.abs(ax - bx) < (asx + bsx) / 2 + aAmpX + bAmpX - eps &&
+        Math.abs(ay - by) < (asy + bsy) / 2 + aAmpY + bAmpY - eps &&
+        Math.abs(az - bz) < (asz + bsz) / 2 + aAmpZ + bAmpZ - eps
       ) {
         errors.push(`walkable boxes ${ia} and ${ib} overlap in 3D`);
       }

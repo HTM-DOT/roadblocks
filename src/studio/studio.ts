@@ -361,12 +361,68 @@ function cloneJoints(list: readonly JointDef[]): JointDef[] {
   return list.map(cloneJoint);
 }
 
+function cloneBrick(b: SerializedBrick): SerializedBrick {
+  return {
+    ...b,
+    quat: b.quat && b.quat.length === 4 ? [b.quat[0], b.quat[1], b.quat[2], b.quat[3]] : undefined,
+  };
+}
+
+function sanitizeBrick(b: SerializedBrick): SerializedBrick {
+  const validQuat = b.quat && b.quat.length === 4 && b.quat.every(Number.isFinite)
+    ? ([b.quat[0], b.quat[1], b.quat[2], b.quat[3]] as [number, number, number, number])
+    : undefined;
+  return {
+    ...b,
+    x: clamp(Number.isFinite(b.x) ? b.x : 0, STUDIO_MIN_XZ, STUDIO_MAX_XZ),
+    y: clamp(Number.isFinite(b.y) ? b.y : 0, STUDIO_MIN_Y, STUDIO_MAX_Y),
+    z: clamp(Number.isFinite(b.z) ? b.z : 0, STUDIO_MIN_XZ, STUDIO_MAX_XZ),
+    sx: clamp(Number.isFinite(b.sx) ? b.sx : 4, 0.2, 1024),
+    sy: clamp(Number.isFinite(b.sy) ? b.sy : 2, 0.2, 1024),
+    sz: clamp(Number.isFinite(b.sz) ? b.sz : 4, 0.2, 1024),
+    quat: validQuat,
+  };
+}
+
+function quatChanged(a?: readonly number[], b?: readonly number[]): boolean {
+  if (!a && !b) return false;
+  if (!a || !b || a.length !== b.length) return true;
+  return a[0] !== b[0] || a[1] !== b[1] || a[2] !== b[2] || a[3] !== b[3];
+}
+
+function brickWorldHalfExtents(b: SerializedBrick): [number, number, number] {
+  if (b.quat && b.quat.length === 4) {
+    let [qx, qy, qz, qw] = b.quat;
+    const len = Math.hypot(qx, qy, qz, qw) || 1;
+    qx /= len; qy /= len; qz /= len; qw /= len;
+    const r00 = 1 - 2 * (qy * qy + qz * qz);
+    const r01 = 2 * (qx * qy - qz * qw);
+    const r02 = 2 * (qx * qz + qy * qw);
+    const r10 = 2 * (qx * qy + qz * qw);
+    const r11 = 1 - 2 * (qx * qx + qz * qz);
+    const r12 = 2 * (qy * qz - qx * qw);
+    const r20 = 2 * (qx * qz - qy * qw);
+    const r21 = 2 * (qy * qz + qx * qw);
+    const r22 = 1 - 2 * (qx * qx + qy * qy);
+    const lx = b.sx * 0.5;
+    const ly = b.sy * 0.5;
+    const lz = b.sz * 0.5;
+    return [
+      Math.abs(r00) * lx + Math.abs(r01) * ly + Math.abs(r02) * lz,
+      Math.abs(r10) * lx + Math.abs(r11) * ly + Math.abs(r12) * lz,
+      Math.abs(r20) * lx + Math.abs(r21) * ly + Math.abs(r22) * lz,
+    ];
+  }
+  const rotOdd = ((b.rotY || 0) & 1) !== 0;
+  return [(rotOdd ? b.sz : b.sx) * 0.5, b.sy * 0.5, (rotOdd ? b.sx : b.sz) * 0.5];
+}
+
 type UndoDelta = (
   | { kind: 'add'; startIdx: number; bricks: SerializedBrick[] }
   | { kind: 'remove'; entries: Array<{ idx: number; brick: SerializedBrick }> }
   | { kind: 'modify'; entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> }
   | { kind: 'replace'; before: SerializedBrick[]; after: SerializedBrick[] }
-) & { jointsBefore?: JointDef[]; jointsAfter?: JointDef[] };
+) & { jointsBefore?: JointDef[]; jointsAfter?: JointDef[]; skyboxBefore?: SkyboxPresetName; skyboxAfter?: SkyboxPresetName };
 
 const MAX_UNDO_STEPS = 100;
 
@@ -447,7 +503,7 @@ export class RoadblocksStudioEngine {
   ) {
     this.canvas = canvas;
     this.onChange = onChange;
-    this.bricks = initialBricks.length > 0 ? initialBricks.slice(0, MAX_STUDIO_BRICKS).map((b) => ({ ...b })) : makeTemplateBricks('baseplate');
+    this.bricks = initialBricks.length > 0 ? initialBricks.slice(0, MAX_STUDIO_BRICKS).map(sanitizeBrick) : makeTemplateBricks('baseplate');
     this.scripts = initialScripts.map((s) => JSON.parse(JSON.stringify(s)) as BlockScriptDoc);
     this.teams = initialTeams.map((t) => ({ ...t }));
     this.initRenderer();
@@ -549,17 +605,21 @@ export class RoadblocksStudioEngine {
       this.bricks.splice(d.startIdx, d.bricks.length);
     } else if (d.kind === 'remove') {
       for (const e of d.entries) {
-        this.bricks.splice(e.idx, 0, { ...e.brick });
+        this.bricks.splice(e.idx, 0, cloneBrick(e.brick));
       }
     } else if (d.kind === 'modify') {
       for (const e of d.entries) {
-        if (e.idx >= 0 && e.idx < this.bricks.length) this.bricks[e.idx] = { ...e.before };
+        if (e.idx >= 0 && e.idx < this.bricks.length) this.bricks[e.idx] = cloneBrick(e.before);
       }
     } else if (d.kind === 'replace') {
-      this.bricks = d.before.map((b) => ({ ...b }));
+      this.bricks = d.before.map(cloneBrick);
     }
     if (d.jointsBefore !== undefined) {
       this.joints = cloneJoints(d.jointsBefore);
+    }
+    if (d.skyboxBefore !== undefined) {
+      this.skybox = d.skyboxBefore;
+      this.world.skyboxPreset = d.skyboxBefore;
     }
     this.selectedIndices.clear();
     this.markDirty();
@@ -570,59 +630,74 @@ export class RoadblocksStudioEngine {
     if (!d) return;
     this.undoStack.push(d);
     if (d.kind === 'add') {
-      this.bricks.splice(d.startIdx, 0, ...d.bricks.map((b) => ({ ...b })));
+      this.bricks.splice(d.startIdx, 0, ...d.bricks.map(cloneBrick));
     } else if (d.kind === 'remove') {
       for (let i = d.entries.length - 1; i >= 0; i--) {
         this.bricks.splice(d.entries[i].idx, 1);
       }
     } else if (d.kind === 'modify') {
       for (const e of d.entries) {
-        if (e.idx >= 0 && e.idx < this.bricks.length) this.bricks[e.idx] = { ...e.after };
+        if (e.idx >= 0 && e.idx < this.bricks.length) this.bricks[e.idx] = cloneBrick(e.after);
       }
     } else if (d.kind === 'replace') {
-      this.bricks = d.after.map((b) => ({ ...b }));
+      this.bricks = d.after.map(cloneBrick);
     }
     if (d.jointsAfter !== undefined) {
       this.joints = cloneJoints(d.jointsAfter);
+    }
+    if (d.skyboxAfter !== undefined) {
+      this.skybox = d.skyboxAfter;
+      this.world.skyboxPreset = d.skyboxAfter;
     }
     this.selectedIndices.clear();
     this.markDirty();
   }
 
   public loadTemplate(tpl: StudioTemplate, joints?: JointDef[]): void {
-    const before = this.bricks.map((b) => ({ ...b }));
+    const before = this.bricks.map(cloneBrick);
     const jointsBefore = cloneJoints(this.joints);
+    const skyboxBefore = this.skybox;
+    let skyboxAfter = this.skybox;
     let after: SerializedBrick[];
     let nextJoints: JointDef[];
     if (tpl === 'car_demo') {
       const demo = makeCarDemoTemplate();
       after = demo.bricks;
       nextJoints = joints ? cloneJoints(joints) : cloneJoints(demo.joints);
+      skyboxAfter = demo.skybox;
       this.skybox = demo.skybox;
       this.world.skyboxPreset = demo.skybox;
     } else {
       after = makeTemplateBricks(tpl);
       nextJoints = joints ? cloneJoints(joints) : [];
     }
-    this.pushDelta({ kind: 'replace', before, after, jointsBefore, jointsAfter: cloneJoints(nextJoints) });
-    this.bricks = after.map((b) => ({ ...b }));
+    this.pushDelta({
+      kind: 'replace',
+      before,
+      after: after.map(cloneBrick),
+      jointsBefore,
+      jointsAfter: cloneJoints(nextJoints),
+      skyboxBefore,
+      skyboxAfter,
+    });
+    this.bricks = after.map(cloneBrick);
     this.joints = nextJoints;
     this.selectedIndices.clear();
     this.markDirty();
   }
 
   public replaceAllBricks(newBricks: SerializedBrick[], joints?: JointDef[]): void {
-    const clamped = newBricks.slice(0, MAX_STUDIO_BRICKS).map((b) => ({ ...b }));
+    const clamped = newBricks.slice(0, MAX_STUDIO_BRICKS).map(sanitizeBrick);
     const jointsBefore = cloneJoints(this.joints);
     const nextJoints = joints ? cloneJoints(joints) : [];
     this.pushDelta({
       kind: 'replace',
-      before: this.bricks.map((b) => ({ ...b })),
-      after: clamped,
+      before: this.bricks.map(cloneBrick),
+      after: clamped.map(cloneBrick),
       jointsBefore,
       jointsAfter: cloneJoints(nextJoints),
     });
-    this.bricks = clamped.map((b) => ({ ...b }));
+    this.bricks = clamped.map(cloneBrick);
     this.joints = nextJoints;
     this.selectedIndices.clear();
     this.markDirty();
@@ -1804,12 +1879,29 @@ export class RoadblocksStudioEngine {
       return;
     }
     const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
+    const dqY = Math.SQRT1_2;
+    const dqW = Math.SQRT1_2;
     for (const idx of this.selectedIndices) {
       if (idx < 0 || idx >= this.bricks.length) continue;
-      const before = { ...this.bricks[idx] };
+      const before = cloneBrick(this.bricks[idx]);
       const nextRot = ((before.rotY || 0) + 1) & 3;
-      this.bricks[idx] = { ...before, rotY: nextRot };
-      entries.push({ idx, before, after: { ...this.bricks[idx] } });
+      if (before.quat && before.quat.length === 4) {
+        const [qx, qy, qz, qw] = before.quat;
+        let nx = dqW * qx + dqY * qz;
+        let ny = dqW * qy + dqY * qw;
+        let nz = dqW * qz - dqY * qx;
+        let nw = dqW * qw - dqY * qy;
+        const len = Math.hypot(nx, ny, nz, nw) || 1;
+        nx /= len; ny /= len; nz /= len; nw /= len;
+        this.bricks[idx] = {
+          ...before,
+          rotY: nextRot,
+          quat: [Number(nx.toFixed(5)), Number(ny.toFixed(5)), Number(nz.toFixed(5)), Number(nw.toFixed(5))],
+        };
+      } else {
+        this.bricks[idx] = { ...before, rotY: nextRot };
+      }
+      entries.push({ idx, before, after: cloneBrick(this.bricks[idx]) });
     }
     if (entries.length > 0) {
       this.commitModify(entries);
@@ -1852,7 +1944,6 @@ export class RoadblocksStudioEngine {
     if (idx < 0 || idx >= this.bricks.length) return;
     if (!additive) this.selectedIndices.clear();
     this.selectedIndices.add(idx);
-    this.selectedIdx = idx;
     this.onChange();
   }
 
@@ -1960,6 +2051,55 @@ export class RoadblocksStudioEngine {
 
     for (let i = 0; i < this.bricks.length; i++) {
       const b = this.bricks[i];
+      if (b.quat && b.quat.length === 4) {
+        let [qx, qy, qz, qw] = b.quat;
+        const qlen = Math.hypot(qx, qy, qz, qw) || 1;
+        qx /= qlen; qy /= qlen; qz /= qlen; qw /= qlen;
+        const r00 = 1 - 2 * (qy * qy + qz * qz);
+        const r01 = 2 * (qx * qy - qz * qw);
+        const r02 = 2 * (qx * qz + qy * qw);
+        const r10 = 2 * (qx * qy + qz * qw);
+        const r11 = 1 - 2 * (qx * qx + qz * qz);
+        const r12 = 2 * (qy * qz - qx * qw);
+        const r20 = 2 * (qx * qz - qy * qw);
+        const r21 = 2 * (qy * qz + qx * qw);
+        const r22 = 1 - 2 * (qx * qx + qy * qy);
+        const relOx = ray.ox - b.x, relOy = ray.oy - b.y, relOz = ray.oz - b.z;
+        const lox = r00 * relOx + r10 * relOy + r20 * relOz;
+        const loy = r01 * relOx + r11 * relOy + r21 * relOz;
+        const loz = r02 * relOx + r12 * relOy + r22 * relOz;
+        const ldx = r00 * ray.dx + r10 * ray.dy + r20 * ray.dz;
+        const ldy = r01 * ray.dx + r11 * ray.dy + r21 * ray.dz;
+        const ldz = r02 * ray.dx + r12 * ray.dy + r22 * ray.dz;
+        const lx = b.sx * 0.5, ly = b.sy * 0.5, lz = b.sz * 0.5;
+        const invX = ldx !== 0 ? 1 / ldx : 1e9;
+        const invY = ldy !== 0 ? 1 / ldy : 1e9;
+        const invZ = ldz !== 0 ? 1 / ldz : 1e9;
+        const t1 = (-lx - lox) * invX, t2 = (lx - lox) * invX;
+        const t3 = (-ly - loy) * invY, t4 = (ly - loy) * invY;
+        const t5 = (-lz - loz) * invZ, t6 = (lz - loz) * invZ;
+        const tmin = Math.max(Math.min(t1, t2), Math.min(t3, t4), Math.min(t5, t6));
+        const tmax = Math.min(Math.max(t1, t2), Math.max(t3, t4), Math.max(t5, t6));
+        if (tmax >= 0 && tmin <= tmax && tmin > 0 && tmin < bestT) {
+          bestT = tmin;
+          bestIdx = i;
+          const px = lox + ldx * tmin;
+          const py = loy + ldy * tmin;
+          const pz = loz + ldz * tmin;
+          const ex = Math.abs(px / Math.max(0.01, lx));
+          const ey = Math.abs(py / Math.max(0.01, ly));
+          const ez = Math.abs(pz / Math.max(0.01, lz));
+          let lnx = 0, lny = 0, lnz = 0;
+          if (ey >= ex && ey >= ez) lny = py > 0 ? 1 : -1;
+          else if (ex >= ez) lnx = px > 0 ? 1 : -1;
+          else lnz = pz > 0 ? 1 : -1;
+          bnx = r00 * lnx + r01 * lny + r02 * lnz;
+          bny = r10 * lnx + r11 * lny + r12 * lnz;
+          bnz = r20 * lnx + r21 * lny + r22 * lnz;
+        }
+        continue;
+      }
+
       const rotOdd = ((b.rotY || 0) & 1) !== 0;
       const hx = (rotOdd ? b.sz : b.sx) * 0.5;
       const hy = b.sy * 0.5;
@@ -1982,15 +2122,15 @@ export class RoadblocksStudioEngine {
       if (tmax >= 0 && tmin <= tmax && tmin > 0 && tmin < bestT) {
         bestT = tmin;
         bestIdx = i;
-        const hx = ray.ox + ray.dx * tmin;
-        const hy = ray.oy + ray.dy * tmin;
-        const hz = ray.oz + ray.dz * tmin;
-        const ex = Math.abs((hx - b.x) / Math.max(0.01, (rotOdd ? b.sz : b.sx) * 0.5));
-        const ey = Math.abs((hy - b.y) / Math.max(0.01, b.sy * 0.5));
-        const ez = Math.abs((hz - b.z) / Math.max(0.01, (rotOdd ? b.sx : b.sz) * 0.5));
-        if (ey >= ex && ey >= ez) { bnx = 0; bny = hy > b.y ? 1 : -1; bnz = 0; }
-        else if (ex >= ez) { bnx = hx > b.x ? 1 : -1; bny = 0; bnz = 0; }
-        else { bnx = 0; bny = 0; bnz = hz > b.z ? 1 : -1; }
+        const hpx = ray.ox + ray.dx * tmin;
+        const hpy = ray.oy + ray.dy * tmin;
+        const hpz = ray.oz + ray.dz * tmin;
+        const ex = Math.abs((hpx - b.x) / Math.max(0.01, hx));
+        const ey = Math.abs((hpy - b.y) / Math.max(0.01, hy));
+        const ez = Math.abs((hpz - b.z) / Math.max(0.01, hz));
+        if (ey >= ex && ey >= ez) { bnx = 0; bny = hpy > b.y ? 1 : -1; bnz = 0; }
+        else if (ex >= ez) { bnx = hpx > b.x ? 1 : -1; bny = 0; bnz = 0; }
+        else { bnx = 0; bny = 0; bnz = hpz > b.z ? 1 : -1; }
       }
     }
     return bestIdx >= 0 ? { idx: bestIdx, t: bestT, nx: bnx, ny: bny, nz: bnz } : null;
@@ -2003,8 +2143,7 @@ export class RoadblocksStudioEngine {
     for (const idx of this.selectedIndices) {
       const b = this.bricks[idx];
       if (!b) continue;
-      const rotOdd = ((b.rotY || 0) & 1) !== 0;
-      const hx = (rotOdd ? b.sz : b.sx) * 0.5, hy = b.sy * 0.5, hz = (rotOdd ? b.sx : b.sz) * 0.5;
+      const [hx, hy, hz] = brickWorldHalfExtents(b);
       minX = Math.min(minX, b.x - hx); maxX = Math.max(maxX, b.x + hx);
       minY = Math.min(minY, b.y - hy); maxY = Math.max(maxY, b.y + hy);
       minZ = Math.min(minZ, b.z - hz); maxZ = Math.max(maxZ, b.z + hz);
@@ -2083,7 +2222,7 @@ export class RoadblocksStudioEngine {
 
   private beginDrag(mode: DragState['mode'], handle: GizmoHandle | null, ray: StudioRay, hitPoint?: [number, number, number]): boolean {
     const before = new Map<number, SerializedBrick>();
-    for (const idx of this.selectedIndices) if (this.bricks[idx]) before.set(idx, { ...this.bricks[idx] });
+    for (const idx of this.selectedIndices) if (this.bricks[idx]) before.set(idx, cloneBrick(this.bricks[idx]));
     if (before.size === 0) return false;
     let startS = 0;
     if (handle) {
@@ -2199,8 +2338,13 @@ export class RoadblocksStudioEngine {
     const entries: Array<{ idx: number; before: SerializedBrick; after: SerializedBrick }> = [];
     for (const [idx, b0] of dr.before) {
       const b = this.bricks[idx];
-      if (b && (b.x !== b0.x || b.y !== b0.y || b.z !== b0.z || b.sx !== b0.sx || b.sy !== b0.sy || b.sz !== b0.sz)) {
-        entries.push({ idx, before: b0, after: { ...b } });
+      if (
+        b &&
+        (b.x !== b0.x || b.y !== b0.y || b.z !== b0.z ||
+          b.sx !== b0.sx || b.sy !== b0.sy || b.sz !== b0.sz ||
+          b.rotY !== b0.rotY || quatChanged(b.quat, b0.quat))
+      ) {
+        entries.push({ idx, before: cloneBrick(b0), after: cloneBrick(b) });
       }
     }
     this.dragInfo = '';
@@ -2212,10 +2356,10 @@ export class RoadblocksStudioEngine {
   }
 
   private drawBoxEdges(s: SerializedBrick, rgb: readonly number[], t: number, pad: number): void {
-    const rotOdd = ((s.rotY || 0) & 1) !== 0;
-    const hx = (rotOdd ? s.sz : s.sx) * 0.5 + pad;
-    const hy = s.sy * 0.5 + pad;
-    const hz = (rotOdd ? s.sx : s.sz) * 0.5 + pad;
+    const [ehx, ehy, ehz] = brickWorldHalfExtents(s);
+    const hx = ehx + pad;
+    const hy = ehy + pad;
+    const hz = ehz + pad;
     const r = rgb[0], g = rgb[1], b = rgb[2];
     for (const a of [-1, 1]) for (const c of [-1, 1]) {
       this.batches.pushBrick(true, s.x + a * hx, s.y, s.z + c * hz, 0, 0, 0, t, hy * 2 + t, t, r, g, b, 1.0, MAT_NEON);
@@ -2408,7 +2552,9 @@ export class RoadblocksStudioEngine {
         this.placePartAt(this.snap(hx), this.snap(hy), this.snap(hz));
       } else if (ray.dy < -0.02) {
         const t = -ray.oy / ray.dy;
-        this.placePartAt(this.snap(ray.ox + ray.dx * t), 0, this.snap(ray.oz + ray.dz * t));
+        if (t > 0) {
+          this.placePartAt(this.snap(ray.ox + ray.dx * t), 0, this.snap(ray.oz + ray.dz * t));
+        }
       }
     } else if (this.tool === 'select' || this.tool === 'move' || this.tool === 'resize' || this.tool === 'rotate' || this.tool === 'boxfill') {
       if (hit) {
@@ -2521,8 +2667,8 @@ export class RoadblocksStudioEngine {
       if (e.shiftKey && (e.code === 'ArrowUp' || e.code === 'ArrowDown')) this.nudgeSelected(0, e.code === 'ArrowUp' ? 1 : -1, 0);
       else if (e.code === 'ArrowUp') this.nudgeSelected(fwd[0], 0, fwd[1]);
       else if (e.code === 'ArrowDown') this.nudgeSelected(-fwd[0], 0, -fwd[1]);
-      else if (e.code === 'ArrowRight') this.nudgeSelected(-right[0], 0, -right[1]);
-      else if (e.code === 'ArrowLeft') this.nudgeSelected(right[0], 0, right[1]);
+      else if (e.code === 'ArrowRight') this.nudgeSelected(right[0], 0, right[1]);
+      else if (e.code === 'ArrowLeft') this.nudgeSelected(-right[0], 0, -right[1]);
       return;
     }
     this.keys.add(e.code);

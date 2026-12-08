@@ -2771,3 +2771,118 @@ test('Block 2 #7: MAT_WATER bricks with alpha >= 0.99 route to translucent water
   assert.ok(fsOpaqueBody.includes('applyWaterSurface(') && fsOpaqueBody.includes('matType == 11, false'), 'WebGPU fs_opaque must apply water surface and Fresnel without transp alpha clamp');
   assert.ok(!fsOpaqueBody.includes('discard;'), 'WebGPU fs_opaque must keep zero discard for Hardware Early-Z');
 });
+
+test('Sub-block A: atmosphere prototype-key guard, charLook loop interpolation, liveDecals integer/alloc guard, avatar getBrickRGB & live hat validation', async () => {
+  const { resolveSkyboxId, resolveAtmospherePresetName } = await import('./atmosphere');
+  const { sampleAnimation, ANIM_CH_COUNT } = await import('./charLook');
+  const { rebuildLiveDecalAtlas, getLiveDecalAtlasVersion, getLiveDecalAtlasPixels } = await import('./liveDecals');
+  const { getBrickRGB, registerLiveHats, LIVE_HAT_PARTS, liveHatTop } = await import('./avatar');
+
+  // RB-010: Object.prototype keys must not pass preset checks
+  const w = new WorldState();
+  w.skyboxPreset = 'toString';
+  w.atmospherePreset = 'constructor';
+  assert.equal(resolveSkyboxId(w), 0, 'toString must fall back to classic skyboxId 0');
+  assert.equal(resolveAtmospherePresetName(w), 'day', 'constructor/toString must fall back to day atmosphere');
+
+  // RB-104: looping animation interpolates across boundary when last keyframe precedes duration
+  const out = new Float32Array(ANIM_CH_COUNT);
+  const k0 = new Array<number>(ANIM_CH_COUNT).fill(0);
+  const k1 = new Array<number>(ANIM_CH_COUNT).fill(0);
+  k0[0] = 0; k1[0] = 10;
+  const anim = { id: 'loop1', name: 'loop1', duration: 2.0, loop: true, keys: [{ t: 0, p: k0 }, { t: 1.0, p: k1 }] };
+  assert.equal(sampleAnimation(anim, 1.5, out), true);
+  assert.ok(Math.abs(out[0] - 5.0) < 1e-4, `expected midpoint 5.0 across loop wrap, got ${out[0]}`);
+
+  // RB-280 & RB-281: invalid/fractional IDs do not allocate atlasPixels or bump atlasVersion
+  rebuildLiveDecalAtlas(new Map(), new Map());
+  const verBefore = getLiveDecalAtlasVersion();
+  const badFaces = new Map<number, { s: 'rect'; p: [number, number]; d: [number, number]; c: string }[]>([
+    [999, [{ s: 'rect', p: [0, 0], d: [1, 1], c: '#ff0000' }]],
+    [200.5, [{ s: 'rect', p: [0, 0], d: [1, 1], c: '#00ff00' }]],
+  ]);
+  rebuildLiveDecalAtlas(badFaces, new Map());
+  assert.equal(getLiveDecalAtlasPixels(), null, 'out-of-range/non-integer IDs must not allocate atlasPixels');
+  assert.equal(getLiveDecalAtlasVersion(), verBefore, 'out-of-range/non-integer IDs must not bump atlasVersion');
+
+  // RB-102: getBrickRGB handles NaN, Infinity, and fractional indices safely
+  assert.ok(Array.isArray(getBrickRGB(NaN)) && getBrickRGB(NaN).length === 3);
+  assert.ok(Array.isArray(getBrickRGB(Infinity)) && getBrickRGB(Infinity).length === 3);
+  assert.deepEqual(getBrickRGB(1.7), getBrickRGB(1));
+
+  // RB-101 & RB-275: registerLiveHats filters unknown shapes and uses torus rt=0.08 for liveHatTop
+  registerLiveHats([
+    {
+      id: 210, name: 'TorusAndBad', desc: 'test', currency: 'tix', price: 1, creator: 'Klautthe', previewHex: '#ffffff',
+      parts: [
+        { s: 'bogus_shape' as unknown as 'sphere', p: [0, 0, 0], d: [1, 1, 1], c: '#ff0000' },
+        { s: 'torus', p: [0, 0.5, 0], d: [1.0, 2.0, 1.0], c: '#00ff00' },
+      ],
+    },
+  ], false);
+  const compiled = LIVE_HAT_PARTS.get(210)!;
+  assert.equal(compiled.length, 1, 'unknown shape string must be filtered out');
+  assert.ok(compiled[0].k >= 0, 'compiled prop index must be >= 0');
+  const top = liveHatTop(210);
+  assert.ok(Math.abs(top - (0.5 + 0.08 * 2.0)) < 1e-4, `torus liveHatTop should use 0.08*h (0.66), got ${top}`);
+  registerLiveHats([], false);
+});
+
+test('Sub-block A: instanceBuilder non-uniform scale, accessory active/bRotY, sphere bRotY, viewmodel look.h & shaders parity', async () => {
+  const { readFileSync } = await import('node:fs');
+
+  // RB-114: 90deg-rotated non-uniform ellipsoid sphere preserves bRotY
+  const w = new WorldState();
+  const sIdx = w.addBrick(0, 2, 0, 4, 1, 1, 1, 0, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  w.bShape[sIdx] = SHAPE_SPHERE;
+  w.bRotY[sIdx] = 1;
+  const b = new RenderBatches();
+  b.buildFromWorld(w, -1);
+  assert.equal(b.sphereCount, 1);
+  // With rotY = 1 (90 deg), local X (sx=8) maps to world -Z (m[2] = -8)
+  assert.ok(Math.abs(b.spheres[0]) < 1e-4 && Math.abs(Math.abs(b.spheres[2]) - 4) < 1e-3, 'linear sphere must apply bRotY=1');
+
+  // RB-013 & RB-112: pushAccessory skips inactive bricks and respects bRotY on static bricks
+  const wAcc = new WorldState();
+  const accActive = wAcc.addBrick(0, 0, 0, 2, 1, 0.5, 1, 0, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  wAcc.bRotY[accActive] = 1;
+  wAcc.setBrickTag(accActive, 'wing');
+  const accInactive = wAcc.addBrick(50, 50, 50, 1, 1, 1, 0, 1, 0, MAT_SMOOTH, BF_SOLID, 1.0, 0);
+  wAcc.setBrickTag(accInactive, 'wing');
+  wAcc.bActive[accInactive] = 0;
+  wAcc.pConnected[0] = 1;
+  wAcc.pAlive[0] = 1;
+  wAcc.pPosX[0] = 0; wAcc.pPosY[0] = 0; wAcc.pPosZ[0] = 0;
+  wAcc.pLook[0] = { colors: [-1, -1, -1, -1, -1, -1], w: 1, h: 1, hideHat: false, hideShirt: false, anim: '', animSeq: 0, acc: [{ tag: 'wing', part: 'torso', x: 0, y: 0, z: 0 }] };
+  const bAcc = new RenderBatches();
+  bAcc.buildFromWorld(wAcc, -1);
+  // 1 static brick (accActive) + 5 R6 body bricks + 1 accessory brick (accInactive skipped) = 7 opaque bricks
+  assert.equal(bAcc.brickOpaqueCount, 7, 'inactive tagged accessory brick must not be rendered');
+  // Torso accessory is emitted right after static brick (0) + torso (1), at index 2 (rotated 90 deg Y: m[0] ~ 0, |m[2]| ~ 2)
+  const ao = 2 * INSTANCE_FLOATS;
+  assert.ok(Math.abs(bAcc.brickOpaque[ao]) < 1e-3 && Math.abs(Math.abs(bAcc.brickOpaque[ao + 2]) - 2) < 1e-2, 'static accessory brick must preserve bRotY=1');
+
+  // RB-012 & RB-279: non-uniform scale (w=1, h=2) keeps viewmodel aligned with sy
+  const wScale = new WorldState();
+  wScale.pConnected[0] = 1;
+  wScale.pAlive[0] = 1;
+  wScale.pPosX[0] = 0; wScale.pPosY[0] = 0; wScale.pPosZ[0] = 0;
+  wScale.pToolSlot[0] = 1;
+  wScale.customTools = [TOOL_SWORD];
+  wScale.pLook[0] = { colors: [-1, -1, -1, -1, -1, -1], w: 1, h: 2, hideHat: false, hideShirt: false, anim: '', animSeq: 0, acc: [] };
+  const bFp = new RenderBatches();
+  bFp.buildFromWorld(wScale, 0); // hideLocalSlot = 0 -> first-person viewmodel
+  assert.ok(bFp.brickOpaqueCount > 0, 'first-person sword must emit bricks');
+  // At h=2, eyeY = 4.45 * 2 = 8.9, vy = 8.9 - 0.52 = 8.38 (vs unscaled 3.93)
+  assert.ok(bFp.brickOpaque[13] > 7.5, `first-person viewmodel Y should reflect look.h=2, got ${bFp.brickOpaque[13]}`);
+
+  // RB-032, RB-033, RB-137, RB-140: shader parity checks (smoothstep order & normalize(L + V) guard)
+  const glSrc = readFileSync(new URL('./rendererWebGL2.ts', import.meta.url), 'utf8');
+  const gpuSrc = readFileSync(new URL('./rendererWebGPU.ts', import.meta.url), 'utf8');
+  assert.ok(!glSrc.includes('smoothstep(0.28, 0.04,'), 'WebGL2 skybox must not use reversed smoothstep');
+  assert.ok(!gpuSrc.includes('smoothstep(0.28, 0.04,'), 'WebGPU skybox must not use reversed smoothstep');
+  assert.ok(glSrc.includes('1.0 - smoothstep(0.04, 0.28, length(sf))'), 'WebGL2 skybox must use monotonic smoothstep');
+  assert.ok(gpuSrc.includes('1.0 - smoothstep(0.04, 0.28, length(sf))'), 'WebGPU skybox must use monotonic smoothstep');
+  assert.ok(glSrc.includes('halfLen > 1e-4'), 'WebGL2 specular must guard normalize(L + V)');
+  assert.ok(gpuSrc.includes('halfLen > 1e-4'), 'WebGPU specular must guard normalize(L + V)');
+});

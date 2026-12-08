@@ -377,15 +377,17 @@ export function buyOfficialCatalogItem(
     }
 
     const alreadyOwned = userHasLegacyOwnership(user, itemKey);
-    if (!alreadyOwned && !isItemFree(def)) {
-      const hasBadge = def.badgeReq ? !!user.badges[def.badgeReq] : false;
-      if (!hasBadge) {
-        if (def.currency === 'bux') {
-          if (user.roadbux < def.price) return { ok: false, status: 400, error: 'Not enough Roadbux.' };
-          user.roadbux -= def.price;
-        } else {
-          if (user.tix < def.price) return { ok: false, status: 400, error: 'Not enough Tix.' };
-          user.tix -= def.price;
+    if (!alreadyOwned) {
+      if (!isItemFree(def)) {
+        const hasBadge = def.badgeReq ? !!user.badges[def.badgeReq] : false;
+        if (!hasBadge) {
+          if (def.currency === 'bux') {
+            if (user.roadbux < def.price) return { ok: false, status: 400, error: 'Not enough Roadbux.' };
+            user.roadbux -= def.price;
+          } else {
+            if (user.tix < def.price) return { ok: false, status: 400, error: 'Not enough Tix.' };
+            user.tix -= def.price;
+          }
         }
       }
       grantLegacyOwnership(user, itemKey);
@@ -404,12 +406,24 @@ export function buyOfficialCatalogItem(
     if (def.limitedUStock && def.limitedUStock > 0) {
       const hatKey = `hat:${def.hatId}`;
       const faceKey = `face:${def.faceId}`;
+      const tshirtKey = `tshirt:${def.tshirtId}`;
       if (!limitedMeta[hatKey] || !limitedMeta[faceKey]) {
         bootstrapLimitedCatalog(state, nowMs);
       }
       const hatMeta = limitedMeta[hatKey];
       const faceMeta = limitedMeta[faceKey];
-      if (!hatMeta || !faceMeta || Math.max(hatMeta.minted, faceMeta.minted) >= def.limitedUStock) {
+      const tshirtMeta = limitedMeta[tshirtKey];
+      const hatStock = hatMeta?.stock ?? def.limitedUStock;
+      const faceStock = faceMeta?.stock ?? def.limitedUStock;
+      const tshirtIsLimitedU = Boolean(tshirtMeta && tshirtMeta.status === 'limited-u');
+      const tshirtStock = tshirtMeta?.stock ?? def.limitedUStock;
+      if (
+        !hatMeta ||
+        !faceMeta ||
+        hatMeta.minted >= hatStock ||
+        faceMeta.minted >= faceStock ||
+        (tshirtIsLimitedU && tshirtMeta!.minted >= tshirtStock)
+      ) {
         return { ok: false, status: 400, error: 'Sold out! This Limited-U bundle is off-sale.' };
       }
       if (isBundleOffSale(state, def.id)) {
@@ -424,14 +438,13 @@ export function buyOfficialCatalogItem(
           user.tix -= def.price;
         }
       }
-      const nextSerial = Math.max(hatMeta.minted, faceMeta.minted) + 1;
-      hatMeta.minted = nextSerial;
-      faceMeta.minted = nextSerial;
+      hatMeta.minted += 1;
+      faceMeta.minted += 1;
       const hatInst: LimitedInstanceRecord = {
         id: makeInstanceId(),
         itemKey: hatKey,
         ownerId: user.id,
-        serial: nextSerial,
+        serial: hatMeta.minted,
         resalePriceBux: null,
         listedAt: null,
         acquiredAt: nowMs,
@@ -440,23 +453,38 @@ export function buyOfficialCatalogItem(
         id: makeInstanceId(),
         itemKey: faceKey,
         ownerId: user.id,
-        serial: nextSerial,
+        serial: faceMeta.minted,
         resalePriceBux: null,
         listedAt: null,
         acquiredAt: nowMs,
       };
       limitedInstances[hatInst.id] = hatInst;
       limitedInstances[faceInst.id] = faceInst;
+      const mintedInstances: LimitedInstanceRecord[] = [hatInst, faceInst];
+      if (tshirtIsLimitedU && tshirtMeta) {
+        tshirtMeta.minted += 1;
+        const tshirtInst: LimitedInstanceRecord = {
+          id: makeInstanceId(),
+          itemKey: tshirtKey,
+          ownerId: user.id,
+          serial: tshirtMeta.minted,
+          resalePriceBux: null,
+          listedAt: null,
+          acquiredAt: nowMs,
+        };
+        limitedInstances[tshirtInst.id] = tshirtInst;
+        mintedInstances.push(tshirtInst);
+      }
       grantLegacyOwnership(user, hatKey);
       grantLegacyOwnership(user, faceKey);
-      grantLegacyOwnership(user, `tshirt:${def.tshirtId}`);
+      grantLegacyOwnership(user, tshirtKey);
       user.avatar = { ...user.avatar, ...def.colors, hat: def.hatId, face: def.faceId, tshirt: def.tshirtId };
       user.customTShirtId = null;
       state.catalogSales[def.id] = (state.catalogSales[def.id] || 0) + 1;
       state.catalogSales[`hat-${def.hatId}`] = (state.catalogSales[`hat-${def.hatId}`] || 0) + 1;
       state.catalogSales[`face-${def.faceId}`] = (state.catalogSales[`face-${def.faceId}`] || 0) + 1;
       state.catalogSales[`tshirt-${def.tshirtId}`] = (state.catalogSales[`tshirt-${def.tshirtId}`] || 0) + 1;
-      return { ok: true, instance: hatInst, instances: [hatInst, faceInst] };
+      return { ok: true, instance: hatInst, instances: mintedInstances };
     }
 
     if (isBundleOffSale(state, def.id)) {
@@ -497,7 +525,7 @@ export function buyOfficialCatalogItem(
       user.ownedCustomTShirts.push(item.id);
       item.sales++;
       const creator = state.users[item.creatorId];
-      if (creator && creator.id !== user.id && item.priceTix > 0) {
+      if (creator && !creator.isOfficial && !isUserBanned(creator) && creator.id !== user.id && item.priceTix > 0) {
         const { net: payout } = computeSellerPayout(item.priceTix);
         if (payout > 0) {
           creator.tix += payout;
@@ -554,7 +582,7 @@ export function buyResaleInstance(
   if (!inst || inst.resalePriceBux === null) return { ok: false, status: 404, error: 'Resale listing is no longer available.' };
   if (inst.ownerId === buyer.id) return { ok: false, status: 400, error: 'You cannot buy your own listing.' };
   const seller = state.users[inst.ownerId];
-  if (!seller || seller.isOfficial) return { ok: false, status: 400, error: 'Seller account unavailable.' };
+  if (!seller || seller.isOfficial || isUserBanned(seller)) return { ok: false, status: 400, error: 'Seller account unavailable.' };
 
   const priceBux = inst.resalePriceBux;
   if (buyer.roadbux < priceBux) return { ok: false, status: 400, error: 'Not enough Roadbux.' };
@@ -616,8 +644,14 @@ export function createTradeOffer(
     return { ok: false, status: 503, error: 'Too many active trade offers right now. Please try again shortly.' };
   }
 
-  const offerIds = Array.from(new Set((input.offerInstanceIds || []).map(String)));
-  const requestIds = Array.from(new Set((input.requestInstanceIds || []).map(String)));
+  if (input.offerInstanceIds !== undefined && !Array.isArray(input.offerInstanceIds)) {
+    return { ok: false, status: 400, error: 'offerInstanceIds must be an array.' };
+  }
+  if (input.requestInstanceIds !== undefined && !Array.isArray(input.requestInstanceIds)) {
+    return { ok: false, status: 400, error: 'requestInstanceIds must be an array.' };
+  }
+  const offerIds = Array.from(new Set((input.offerInstanceIds ?? []).map(String)));
+  const requestIds = Array.from(new Set((input.requestInstanceIds ?? []).map(String)));
   if (offerIds.length > MAX_TRADE_ITEMS_PER_SIDE || requestIds.length > MAX_TRADE_ITEMS_PER_SIDE) {
     return { ok: false, status: 400, error: `Maximum ${MAX_TRADE_ITEMS_PER_SIDE} items per side.` };
   }
@@ -625,11 +659,13 @@ export function createTradeOffer(
     return { ok: false, status: 400, error: 'A trade must include at least one Limited item.' };
   }
 
-  const offerBux = Math.floor(Number(input.offerBux) || 0);
-  const requestBux = Math.floor(Number(input.requestBux) || 0);
-  if (!Number.isInteger(offerBux) || offerBux < 0 || !Number.isInteger(requestBux) || requestBux < 0) {
+  const rawOfferBux = (input.offerBux as unknown) === undefined || (input.offerBux as unknown) === null || (input.offerBux as unknown) === '' ? 0 : Number(input.offerBux);
+  const rawRequestBux = (input.requestBux as unknown) === undefined || (input.requestBux as unknown) === null || (input.requestBux as unknown) === '' ? 0 : Number(input.requestBux);
+  if (!Number.isInteger(rawOfferBux) || rawOfferBux < 0 || !Number.isInteger(rawRequestBux) || rawRequestBux < 0) {
     return { ok: false, status: 400, error: 'Roadbux amounts must be non-negative whole numbers.' };
   }
+  const offerBux = rawOfferBux;
+  const requestBux = rawRequestBux;
   if ((offerBux > 0 && offerBux < MIN_TRADE_BUX) || (requestBux > 0 && requestBux < MIN_TRADE_BUX)) {
     return { ok: false, status: 400, error: `Roadbux sweetener must be 0 or at least ${MIN_TRADE_BUX} R$.` };
   }
@@ -679,6 +715,19 @@ function isBlockedBetweenUsers(userA: UserRecord | undefined, userB: UserRecord 
     (Array.isArray(userA.blockedUsers) && userA.blockedUsers.includes(userB.id)) ||
     (Array.isArray(userB.blockedUsers) && userB.blockedUsers.includes(userA.id))
   );
+}
+
+export function delistResaleListingsForUser(state: DbStateSnapshot, userId: string): number {
+  const { limitedInstances } = ensureMaps(state);
+  let delisted = 0;
+  for (const inst of Object.values(limitedInstances)) {
+    if (inst && inst.ownerId === userId && inst.resalePriceBux !== null) {
+      inst.resalePriceBux = null;
+      inst.listedAt = null;
+      delisted++;
+    }
+  }
+  return delisted;
 }
 
 export function cancelPendingTradesForUser(state: DbStateSnapshot, userId: string, nowMs = Date.now()): number {
@@ -1067,7 +1116,7 @@ export function buyPlaceGamepass(
     return { ok: false, status: 400, error: 'You cannot buy your own gamepass.' };
   }
   const creator = state.users[pass.creatorId];
-  if (!creator || creator.isOfficial) {
+  if (!creator || creator.isOfficial || isUserBanned(creator)) {
     return { ok: false, status: 400, error: 'Creator account unavailable.' };
   }
   const owned = ensureOwnedGamepasses(buyer);

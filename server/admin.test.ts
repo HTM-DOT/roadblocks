@@ -305,3 +305,113 @@ test('Admin DELETE /items/:id cleans up limitedMeta under withEconomyLock so rec
     if (prevKey === undefined) delete process.env.ROADBLOCKS_ADMIN_KEY; else process.env.ROADBLOCKS_ADMIN_KEY = prevKey;
   }
 });
+
+test('Block 2 SUB1 (RB-054, RB-176, RB-177, RB-178): ban delists resales under lock, theme rejects overflow endsAt, delete place clears DataStore', async () => {
+  const os = await import('node:os');
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { startServer } = await import('./index');
+  const tmpDb = path.join(os.tmpdir(), `rb-admin-sub1-${Date.now()}.json`);
+  const tmpDs = path.join(os.tmpdir(), `rb-admin-sub1-ds-${Date.now()}.json`);
+  const prevDb = process.env.ROADBLOCKS_DB_PATH;
+  const prevDs = process.env.ROADBLOCKS_DATASTORE_PATH;
+  const prevKey = process.env.ROADBLOCKS_ADMIN_KEY;
+  process.env.ROADBLOCKS_DB_PATH = tmpDb;
+  process.env.ROADBLOCKS_DATASTORE_PATH = tmpDs;
+  process.env.ROADBLOCKS_ADMIN_KEY = 'sub1-admin-test-key-123456';
+  const srv = await startServer(0, { host: '127.0.0.1', attachWs: false, disableRateLimit: true });
+  const base = `http://127.0.0.1:${srv.port}`;
+  const admin = (p: string, method = 'GET', body?: unknown) =>
+    fetch(`${base}/api/admin/portal${p}`, {
+      method,
+      headers: { Authorization: 'Bearer sub1-admin-test-key-123456', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+
+  try {
+    assert.equal((await admin('/arm', 'POST')).status, 200);
+
+    // RB-178: PUT /theme rejects endsAt > 8.64e15 with 400 and does NOT mutate siteTheme
+    const badTheme = await admin('/theme', 'PUT', { name: 'halloween', endsAt: 1e20 });
+    assert.equal(badTheme.status, 400);
+    assert.equal(srv.repo.state.siteTheme, undefined, 'RB-178: invalid endsAt must not mutate siteTheme');
+
+    // RB-054 + RB-176: Admin ban delists active resale listings
+    const seller = srv.repo.createUser('BannedReseller', 'secret123');
+    srv.repo.state.limitedInstances!['inst-ban-1'] = {
+      id: 'inst-ban-1',
+      itemKey: 'hat:15',
+      ownerId: seller.id,
+      serial: 1,
+      resalePriceBux: 500,
+      listedAt: Date.now(),
+      acquiredAt: Date.now(),
+    };
+    const banRes = await admin(`/users/${seller.id}/ban`, 'POST', { reason: 'Rule violation' });
+    assert.equal(banRes.status, 200);
+    assert.equal(srv.repo.state.limitedInstances!['inst-ban-1'].resalePriceBux, null, 'RB-054: ban must delist active resale listings');
+
+    // RB-177: Deleting a place clears its DataStore data
+    const reg = await fetch(`${base}/api/auth/signup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'PlaceDelOwner', password: 'password123' }),
+    });
+    assert.equal(reg.status, 201);
+    const cookie = (reg.headers.get('set-cookie') || '').split(';')[0];
+    const pub = await fetch(`${base}/api/places`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({
+        title: 'Temp DS Place',
+        packedBricks: { v: 1, tags: [], rows: [[0, 0, 0, 4, 2, 4, 0, 0, 1, 1, 0, 0, 0, 0, 0, -1]] },
+      }),
+    });
+    assert.equal(pub.status, 201);
+    const placeId = ((await pub.json()) as any).place.id as string;
+
+    const putGlobal = await fetch(`${base}/api/places/${placeId}/datastore/global`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json', Cookie: cookie },
+      body: JSON.stringify({ key: 'secretKey', value: 'hello' }),
+    });
+    assert.equal(putGlobal.status, 200);
+
+    const delAdmin = await admin(`/places/${placeId}`, 'DELETE');
+    assert.equal(delAdmin.status, 200);
+    assert.equal(srv.repo.state.places[placeId], undefined);
+
+    // Re-insert same placeId temporarily to verify DataStore was cleared
+    srv.repo.state.places[placeId] = {
+      id: placeId,
+      creatorId: srv.repo.findUserByUsername('PlaceDelOwner')!.id,
+      creatorName: 'PlaceDelOwner',
+      title: 'Check',
+      description: '',
+      genre: 'Social',
+      maxPlayers: 8,
+      tools: [1],
+      brickCount: 1,
+      packedBricks: { v: 1, tags: [], rows: [[0, 0, 0, 4, 2, 4, 0, 0, 1, 1, 0, 0, 0, 0, 0, -1]] },
+      thumbCamera: { eye: [10, 10, 10], target: [0, 0, 0] },
+      thumbDataUrl: '',
+      visits: 0,
+      likes: 0,
+      dislikes: 0,
+      favorites: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    const inspectDs = await fetch(`${base}/api/places/${placeId}/datastore`, { headers: { Cookie: cookie } });
+    assert.equal(inspectDs.status, 200);
+    const dsBody = (await inspectDs.json()) as any;
+    assert.deepEqual(dsBody.globals, {}, 'RB-177: deleted place global DataStore must be cleared');
+  } finally {
+    srv.httpServer.closeAllConnections?.();
+    await new Promise<void>((resolve) => srv.httpServer.close(() => resolve()));
+    for (const f of [tmpDb, `${tmpDb}.admin-key`, tmpDs]) { try { fs.unlinkSync(f); } catch { /* ignore */ } }
+    if (prevDb === undefined) delete process.env.ROADBLOCKS_DB_PATH; else process.env.ROADBLOCKS_DB_PATH = prevDb;
+    if (prevDs === undefined) delete process.env.ROADBLOCKS_DATASTORE_PATH; else process.env.ROADBLOCKS_DATASTORE_PATH = prevDs;
+    if (prevKey === undefined) delete process.env.ROADBLOCKS_ADMIN_KEY; else process.env.ROADBLOCKS_ADMIN_KEY = prevKey;
+  }
+});

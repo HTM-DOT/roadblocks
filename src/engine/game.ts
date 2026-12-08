@@ -362,10 +362,10 @@ export class BloxGameEngine {
     if (guiHost) this.guiLayer = new GameGuiLayer(guiHost, cleanGui, (name, itemId) => this.onGuiClick(name, itemId), () => this.phase === 'playing');
     if (opts.localName) this.localName = opts.localName.trim().slice(0, 16) || 'Player 10001';
     if (opts.localAvatar) this.localAvatar = sanitizeAvatar(opts.localAvatar);
-    if (typeof opts.qualityScale === 'number') this.qualityScale = clamp(opts.qualityScale, 0.5, 2.0);
+    if (typeof opts.qualityScale === 'number' && Number.isFinite(opts.qualityScale)) this.qualityScale = clamp(opts.qualityScale, 0.5, 2.0);
     if (typeof opts.shiftLock === 'boolean') this.shiftLock = opts.shiftLock;
-    if (typeof opts.mouseSensitivity === 'number') this.mouseSensitivity = clamp(opts.mouseSensitivity, 0.1, 5);
-    if (typeof opts.fov === 'number') {
+    if (typeof opts.mouseSensitivity === 'number' && Number.isFinite(opts.mouseSensitivity)) this.mouseSensitivity = clamp(opts.mouseSensitivity, 0.1, 5);
+    if (typeof opts.fov === 'number' && Number.isFinite(opts.fov)) {
       this.baseFovDeg = clamp(opts.fov, 50, 100);
       this.currentFovDeg = this.baseFovDeg;
     }
@@ -378,7 +378,7 @@ export class BloxGameEngine {
     if (typeof opts.volume === 'number') {
       this.sound.applyInitialVolume(opts.volume);
     }
-    if (typeof opts.botCount === 'number') this.world.botCount = clamp(Math.round(opts.botCount), 0, MAX_PLAYERS - 1);
+    if (typeof opts.botCount === 'number' && Number.isFinite(opts.botCount)) this.world.botCount = clamp(Math.round(opts.botCount), 0, MAX_PLAYERS - 1);
 
     if (opts.playtestDataStore && opts.playtestPersistPlaceId) {
       this.playtestStore.enablePersistence(opts.playtestPersistPlaceId);
@@ -473,6 +473,7 @@ export class BloxGameEngine {
           this.opts.customPlace.skybox
         );
         this.world.physicsDirty = true;
+        this.ensureRapierIfNeeded();
         this.bots.reset();
         this.gui = new GuiState(sanitizeGui(this.opts.customPlace.customGui));
         this.guiLayer?.reset();
@@ -671,11 +672,13 @@ export class BloxGameEngine {
               this.opts.customPlace.skybox
             );
             this.world.physicsDirty = true;
+            this.ensureRapierIfNeeded();
             this.guiLayer?.reset();
             this.world.roundId = roundId;
             if (disaster2 !== undefined) this.world.disasterType2 = disaster2;
             if (event !== undefined) this.world.disasterEvent = event;
             this.roundStartMs = performance.now();
+            this.scriptRuntime.triggerRoundStart();
             this.sound.playRoundChime();
           }
           this.syncHudNow();
@@ -772,6 +775,7 @@ export class BloxGameEngine {
   }
 
   public setBotCount(count: number): void {
+    if (!Number.isFinite(count)) return;
     const clamped = clamp(Math.round(count), 0, MAX_PLAYERS - 1);
     this.world.botCount = clamped;
     // Only manage bots when solo or host
@@ -785,12 +789,19 @@ export class BloxGameEngine {
         this.world.pNames[i] = BOT_NAMES[i] || `Bot_${i}`;
         this.world.pPreset[i] = i % 8;
         this.world.setPlayerAvatar(i, CLASSIC_AVATAR_PRESETS[i % CLASSIC_AVATAR_PRESETS.length].config);
-        if (!this.world.pAlive[i]) this.world.spawnPlayerAtMapSpawn(i);
+        if (!this.world.pAlive[i]) {
+          if (this.world.mode === MODE_DISASTER && this.world.roundPhase === 'intermission') {
+            this.world.spawnPlayerAtLobby(i);
+          } else {
+            this.world.spawnPlayerAtMapSpawn(i);
+          }
+        }
         activeBots++;
       } else {
         this.world.pConnected[i] = 0;
         this.world.pIsBot[i] = 0;
         this.world.pAlive[i] = 0;
+        this.world.pSeatedBrick[i] = -1;
       }
     }
     this.syncHudNow();
@@ -819,11 +830,13 @@ export class BloxGameEngine {
   }
 
   public setQualityScale(scale: number): void {
+    if (!Number.isFinite(scale)) return;
     this.qualityScale = clamp(scale, 0.5, 2.0);
     this.resizeCanvas();
   }
 
   public setFov(deg: number): void {
+    if (!Number.isFinite(deg)) return;
     this.baseFovDeg = clamp(deg, 50, 100);
   }
 
@@ -966,6 +979,10 @@ export class BloxGameEngine {
       this.keys.clear();
       this.mouseLeftDown = false;
       this.rightDragging = false;
+      this.aiming = false;
+      this.aimToggled = false;
+      this.shiftHeld = false;
+      this.shiftUsedAsModifier = false;
       this.clearVirtualInputs();
       const s = this.net.localSlot;
       if (s >= 0 && s < MAX_PLAYERS) {
@@ -1178,8 +1195,8 @@ export class BloxGameEngine {
 
   public setVirtualMove(right: number, fwd: number): void {
     this.sound.unlock();
-    this.virtualMoveRight = clamp(right, -1, 1);
-    this.virtualMoveFwd = clamp(fwd, -1, 1);
+    this.virtualMoveRight = Number.isFinite(right) ? clamp(right, -1, 1) : 0;
+    this.virtualMoveFwd = Number.isFinite(fwd) ? clamp(fwd, -1, 1) : 0;
   }
 
   public setVirtualButton(bit: number, down: boolean): void {
@@ -1292,6 +1309,8 @@ export class BloxGameEngine {
     this.mouseLeftDown = false;
     this.pendingUse = false;
     this.rightDragging = false;
+    this.aiming = false;
+    this.aimToggled = false;
     this.clearVirtualInputs();
   };
 
@@ -1439,7 +1458,8 @@ export class BloxGameEngine {
       }
       const needsPointerLock = this.shiftLock || this.camDist < 1.2;
       if (needsPointerLock && typeof this.canvas.requestPointerLock === 'function' && document.pointerLockElement !== this.canvas) {
-        this.canvas.requestPointerLock();
+        const lockRes = this.canvas.requestPointerLock() as unknown as Promise<void> | undefined;
+        if (lockRes && typeof lockRes.catch === 'function') lockRes.catch(() => {});
         return;
       }
       const now = performance.now();
@@ -1745,7 +1765,7 @@ export class BloxGameEngine {
       if ((sx - px) ** 2 + (sy - py) ** 2 + (sz - pz) ** 2 <= maxD * maxD) {
         this.hoveredClickBrick = b;
         if (!locked) this.canvas.style.cursor = 'pointer';
-        if (projectWorldToScreen(this.projScratch, this.viewProjMat, this.world.bPosX[b], this.world.bPosY[b] + hy + 0.8, this.world.bPosZ[b], rect.width || window.innerWidth, rect.height || window.innerHeight)) {
+        if (projectWorldToScreen(this.projScratch, this.viewProjMat, this.world.bPosX[b], this.world.bPosY[b] + hy + 0.8, this.world.bPosZ[b], rect.width || window.innerWidth, rect.height || window.innerHeight, Boolean(this.renderer?.zeroToOneDepth))) {
           this.hoveredClickScreenX = this.projScratch[0];
           this.hoveredClickScreenY = this.projScratch[1];
         } else {
@@ -1830,8 +1850,8 @@ export class BloxGameEngine {
         this.world.disasterEvent
       );
       const localSlot = this.net.localSlot;
-      const localWon = (mode === MODE_DISASTER || (this.world.standalonePlace && this.world.winnerSlot === -1))
-        ? (this.world.pConnected[localSlot] === 1 && this.world.pEliminated[localSlot] === 0 && (mode !== MODE_DISASTER || this.world.winnerSlot >= 0))
+      const localWon = (mode === MODE_DISASTER)
+        ? (this.world.pConnected[localSlot] === 1 && this.world.pEliminated[localSlot] === 0 && this.world.winnerSlot >= 0)
         : (this.world.winnerSlot === localSlot);
       if (localWon) {
         const stood = this.world.pStandingBrick[localSlot];
@@ -2338,8 +2358,11 @@ export class BloxGameEngine {
       this.currPosZ.set(this.world.pPosZ);
       if (interpActive) {
         const alpha = clamp(this.simAccum / FIXED_DT, 0, 1);
+        const isClient = this.net.role === 'client';
+        const localSlot = this.net.localSlot;
         for (let i = 0; i < MAX_PLAYERS; i++) {
           if (!this.world.pConnected[i]) continue;
+          if (isClient && i !== localSlot) continue;
           const dx = this.currPosX[i] - this.prevPosX[i];
           const dy = this.currPosY[i] - this.prevPosY[i];
           const dz = this.currPosZ[i] - this.prevPosZ[i];
@@ -2638,7 +2661,7 @@ export class BloxGameEngine {
         };
       },
       projectPoint: (x: number, y: number, z: number) => {
-        const ok = projectWorldToScreen(this.projScratch, this.viewProjMat, x, y, z, window.innerWidth, window.innerHeight);
+        const ok = projectWorldToScreen(this.projScratch, this.viewProjMat, x, y, z, window.innerWidth, window.innerHeight, Boolean(this.renderer?.zeroToOneDepth));
         return ok ? [this.projScratch[0], this.projScratch[1]] : null;
       },
       getScriptDebug: () => ({

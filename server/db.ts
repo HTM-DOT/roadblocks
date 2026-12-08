@@ -54,6 +54,38 @@ export function hashPassword(password: string, salt?: string): { salt: string; h
 
 export const MAX_PASSWORD_LENGTH = 128;
 export const MAX_BLOCKED_USERS = 200;
+export const MAX_GLOBAL_NOTIFICATIONS = 2000;
+export const MAX_GLOBAL_MESSAGES = 2000;
+export const MAX_SESSIONS_PER_USER = 10;
+export const MAX_SESSIONS_GLOBAL = 2000;
+
+function mergeUsersWithOfficials(
+  loadedUsers: Record<string, UserRecord> | undefined,
+  initialUsers: Record<string, UserRecord>
+): { users: Record<string, UserRecord>; seededMissing: boolean } {
+  const users: Record<string, UserRecord> = { ...(loadedUsers || {}) };
+  let seededMissing = false;
+  for (const [id, specUser] of Object.entries(initialUsers)) {
+    if (!Object.prototype.hasOwnProperty.call(users, id) || !users[id]) {
+      users[id] = specUser;
+      seededMissing = true;
+    } else {
+      users[id] = {
+        ...specUser,
+        ...users[id],
+        id: specUser.id,
+        isOfficial: true,
+        passwordHash: '',
+        salt: '',
+      };
+    }
+  }
+  return { users, seededMissing };
+}
+
+function serializeStateWithoutPlaces(state: DbStateSnapshot): string {
+  return JSON.stringify({ ...state, places: {} });
+}
 
 export function verifyPassword(password: string, salt: string, expectedHash: string): boolean {
   if (!salt || !expectedHash || password.length > MAX_PASSWORD_LENGTH) return false;
@@ -177,12 +209,24 @@ export type PgQueryable = {
 };
 
 export function pgSslOption(url: string): boolean | { rejectUnauthorized: boolean } {
+  let hostname = '';
+  let sslModeDisable = false;
+  try {
+    const parsed = new URL(url);
+    hostname = parsed.hostname.toLowerCase();
+    const sslmode = parsed.searchParams.get('sslmode');
+    sslModeDisable = typeof sslmode === 'string' && sslmode.toLowerCase() === 'disable';
+  } catch {
+    sslModeDisable = /[?&]sslmode=disable(?:&|$)/i.test(url);
+  }
   if (
-    url.includes('localhost') ||
-    url.includes('127.0.0.1') ||
-    url.includes('.internal') ||
-    url.includes('.flycast') ||
-    /[?&]sslmode=disable\b/i.test(url)
+    sslModeDisable ||
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '::1' ||
+    hostname === '[::1]' ||
+    hostname.endsWith('.internal') ||
+    hostname.endsWith('.flycast')
   ) {
     return false;
   }
@@ -240,6 +284,10 @@ export class PostgresBackend implements PersistenceBackend {
       this.tablesReady = true;
     }
     return this.pool;
+  }
+
+  public hasPendingLegacyMigration(): boolean {
+    return this.pendingLegacyMigrationIds.size > 0;
   }
 
   /** Shared pool for sibling stores (DataStore); creates it and the base tables on first call. */
@@ -374,10 +422,42 @@ export class RoadblocksRepository {
   private dirtyPlaceRev = new Map<string, number>();
   private deletedPlaceRev = new Map<string, number>();
   private placeRevSeq = 0;
+  private lastSyncedStateJson: string | null = null;
 
   private constructor(backend: PersistenceBackend, state: DbStateSnapshot) {
     this.backend = backend;
     this.state = state;
+  }
+
+  public takeStateSnapshot(): {
+    state: DbStateSnapshot;
+    dirtyState: boolean;
+    dirtyPlaceRev: Map<string, number>;
+    deletedPlaceRev: Map<string, number>;
+  } {
+    return {
+      state: structuredClone(this.state),
+      dirtyState: this.dirtyState,
+      dirtyPlaceRev: new Map(this.dirtyPlaceRev),
+      deletedPlaceRev: new Map(this.deletedPlaceRev),
+    };
+  }
+
+  public restoreStateSnapshot(snap: {
+    state: DbStateSnapshot;
+    dirtyState: boolean;
+    dirtyPlaceRev: Map<string, number>;
+    deletedPlaceRev: Map<string, number>;
+  }): void {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    this.state = snap.state;
+    this.dirtyState = snap.dirtyState;
+    this.dirtyPlaceRev = new Map(snap.dirtyPlaceRev);
+    this.deletedPlaceRev = new Map(snap.deletedPlaceRev);
+    registerLiveItems(this.state.liveItems || []);
   }
 
   public isDirty(): boolean {
@@ -421,18 +501,23 @@ export class RoadblocksRepository {
       }
       const needTx = !this.isSingleInstance() && ctx !== 'middleware';
       const tx = needTx ? await this.beginPgStateLock() : null;
+      let rollbackSnap: ReturnType<RoadblocksRepository['takeStateSnapshot']> | null = null;
       try {
         // In single-instance mode, in-memory state is authoritative; reloading would race with concurrent mutations.
         // When already inside the serverless /api middleware lock, reloadFromBackend() has already run for this request.
         if (needTx) {
           await this.reloadFromBackend({ throwOnError: true });
         }
+        rollbackSnap = this.takeStateSnapshot();
         finalizeDueLimiteds(this.state);
         const result = await fn();
         await this.flushNow();
         if (tx) await tx.commit();
         return result;
       } catch (err) {
+        if (rollbackSnap) {
+          this.restoreStateSnapshot(rollbackSnap);
+        }
         if (tx) await tx.rollback();
         throw err;
       }
@@ -454,42 +539,68 @@ export class RoadblocksRepository {
     return this.backend instanceof PostgresBackend ? this.backend.getPool() : null;
   }
 
-  public static async initWithBackend(backend: PersistenceBackend): Promise<RoadblocksRepository> {
-    const loaded = await backend.load();
+  private static normalizeLoadedState(loaded: DbStateSnapshot): { state: DbStateSnapshot; seededMissingOfficials: boolean } {
     const initial = createInitialState();
-    const merged: DbStateSnapshot = loaded
-      ? {
-          ...initial,
-          ...loaded,
-          // Always ensure official system accounts exist idempotently
-          users: { ...(loaded.users || {}), ...initial.users },
-          sessions: loaded.sessions || {},
-          places: loaded.places || {},
-          customCatalog: loaded.customCatalog || {},
-          friendships: Array.isArray(loaded.friendships) ? loaded.friendships : [],
-          feed: Array.isArray(loaded.feed) ? loaded.feed : [],
-          notifications: Array.isArray(loaded.notifications) ? loaded.notifications : [],
-          highScores: loaded.highScores || {},
-          guestbook: loaded.guestbook || {},
-          itemComments: loaded.itemComments || {},
-          officialCounters: loaded.officialCounters || {},
-          catalogSales: loaded.catalogSales || {},
-          messages: Array.isArray(loaded.messages) ? loaded.messages : [],
-          limitedMeta: loaded.limitedMeta || {},
-          limitedInstances: loaded.limitedInstances || {},
-          trades: loaded.trades || {},
-          gamepasses: loaded.gamepasses && typeof loaded.gamepasses === 'object' && !Array.isArray(loaded.gamepasses) ? loaded.gamepasses : {},
-          placeDailyVisitors: loaded.placeDailyVisitors && typeof loaded.placeDailyVisitors === 'object' && !Array.isArray(loaded.placeDailyVisitors) ? loaded.placeDailyVisitors : {},
-        }
-      : initial;
+    const { users, seededMissing } = mergeUsersWithOfficials(loaded.users, initial.users);
+    const state: DbStateSnapshot = {
+      ...initial,
+      ...loaded,
+      users,
+      sessions: loaded.sessions || {},
+      places: loaded.places || {},
+      customCatalog: loaded.customCatalog || {},
+      friendships: Array.isArray(loaded.friendships) ? loaded.friendships : [],
+      feed: Array.isArray(loaded.feed) ? loaded.feed : [],
+      notifications: Array.isArray(loaded.notifications) ? loaded.notifications : [],
+      highScores: loaded.highScores || {},
+      guestbook: loaded.guestbook || {},
+      itemComments: loaded.itemComments || {},
+      officialCounters: loaded.officialCounters || {},
+      catalogSales: loaded.catalogSales || {},
+      messages: Array.isArray(loaded.messages) ? loaded.messages : [],
+      limitedMeta: loaded.limitedMeta || {},
+      limitedInstances: loaded.limitedInstances || {},
+      trades: loaded.trades || {},
+      gamepasses: loaded.gamepasses && typeof loaded.gamepasses === 'object' && !Array.isArray(loaded.gamepasses) ? loaded.gamepasses : {},
+      placeDailyVisitors: loaded.placeDailyVisitors && typeof loaded.placeDailyVisitors === 'object' && !Array.isArray(loaded.placeDailyVisitors) ? loaded.placeDailyVisitors : {},
+    };
+    return { state, seededMissingOfficials: seededMissing };
+  }
 
-    const repo = new RoadblocksRepository(backend, merged);
-    registerLiveItems(repo.state.liveItems || []);
-    bootstrapLimitedCatalog(repo.state);
-    finalizeDueLimiteds(repo.state);
-    repo.pruneExpiredSessions();
-    await repo.flushNow();
-    return repo;
+  public static async initWithBackend(backend: PersistenceBackend): Promise<RoadblocksRepository> {
+    const tx = backend instanceof PostgresBackend ? await backend.beginStateLock() : null;
+    try {
+      const loaded = await backend.load();
+      let mutated = !loaded;
+      let merged: DbStateSnapshot;
+      if (loaded) {
+        const norm = RoadblocksRepository.normalizeLoadedState(loaded);
+        merged = norm.state;
+        if (norm.seededMissingOfficials) mutated = true;
+      } else {
+        merged = createInitialState();
+      }
+
+      const repo = new RoadblocksRepository(backend, merged);
+      if (loaded) {
+        repo.lastSyncedStateJson = serializeStateWithoutPlaces(loaded);
+      }
+      if (backend instanceof PostgresBackend && backend.hasPendingLegacyMigration()) {
+        mutated = true;
+      }
+      registerLiveItems(repo.state.liveItems || []);
+      if (bootstrapLimitedCatalog(repo.state)) mutated = true;
+      if (finalizeDueLimiteds(repo.state)) mutated = true;
+      if (repo.pruneExpiredSessions() > 0) mutated = true;
+      if (mutated || repo.isDirty()) {
+        await repo.flushNow();
+      }
+      if (tx) await tx.commit();
+      return repo;
+    } catch (err) {
+      if (tx) await tx.rollback();
+      throw err;
+    }
   }
 
   public static async init(): Promise<RoadblocksRepository> {
@@ -513,6 +624,11 @@ export class RoadblocksRepository {
 
   public scheduleSave(): void {
     this.dirtyState = true;
+    // Inside an active middleware or economy lock in multi-instance Postgres mode,
+    // the caller flushes synchronously before committing; do not arm a background timer.
+    if (this.backend.kind === 'postgres' && !this.isSingleInstance() && this.mutationLockContext.getStore()) {
+      return;
+    }
     if (this.saveTimer) return;
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
@@ -520,7 +636,26 @@ export class RoadblocksRepository {
         this.acquireMutationLock()
           .then(async (release) => {
             try {
-              if (this.isDirty()) await this.flushNow();
+              await this.mutationLockContext.run('economy', async () => {
+                if (!this.isDirty()) return;
+                const tx = await this.beginPgStateLock();
+                try {
+                  const remote = await this.backend.load();
+                  const remoteJson = remote ? serializeStateWithoutPlaces(remote) : null;
+                  if (remote && this.lastSyncedStateJson !== null && remoteJson !== this.lastSyncedStateJson) {
+                    // Another isolate committed newer state; avoid overwriting newer commits with stale snapshot.
+                    console.warn('[RoadblocksDB] skipped stale debounced save; reloaded fresher Postgres state');
+                    this.applyLoadedSnapshot(remote);
+                    if (tx) await tx.commit();
+                    return;
+                  }
+                  await this.flushNow();
+                  if (tx) await tx.commit();
+                } catch (err) {
+                  if (tx) await tx.rollback();
+                  throw err;
+                }
+              });
             } finally {
               release();
             }
@@ -550,6 +685,7 @@ export class RoadblocksRepository {
           dirtyIds: new Set(dirtySnapshot.keys()),
           deletedIds: new Set(deletedSnapshot.keys()),
         });
+        this.lastSyncedStateJson = serializeStateWithoutPlaces(this.state);
       } catch (err) {
         this.dirtyState = true;
         throw err;
@@ -565,6 +701,18 @@ export class RoadblocksRepository {
     return run;
   }
 
+  private applyLoadedSnapshot(loaded: DbStateSnapshot): void {
+    this.dirtyPlaceRev.clear();
+    this.deletedPlaceRev.clear();
+    this.dirtyState = false;
+    const norm = RoadblocksRepository.normalizeLoadedState(loaded);
+    this.state = norm.state;
+    this.lastSyncedStateJson = serializeStateWithoutPlaces(loaded);
+    registerLiveItems(this.state.liveItems || []);
+    bootstrapLimitedCatalog(this.state);
+    finalizeDueLimiteds(this.state);
+  }
+
   private async reloadFromBackendLocked(opts?: { throwOnError?: boolean }): Promise<void> {
     if (this.isDirty()) {
       await this.flushNow();
@@ -572,35 +720,7 @@ export class RoadblocksRepository {
     try {
       const loaded = await this.backend.load();
       if (loaded) {
-        this.dirtyPlaceRev.clear();
-        this.deletedPlaceRev.clear();
-        this.dirtyState = false;
-        const initial = createInitialState();
-        this.state = {
-          ...initial,
-          ...loaded,
-          users: { ...(loaded.users || {}), ...initial.users },
-          sessions: loaded.sessions || {},
-          places: loaded.places || {},
-          customCatalog: loaded.customCatalog || {},
-          friendships: Array.isArray(loaded.friendships) ? loaded.friendships : [],
-          feed: Array.isArray(loaded.feed) ? loaded.feed : [],
-          notifications: Array.isArray(loaded.notifications) ? loaded.notifications : [],
-          highScores: loaded.highScores || {},
-          guestbook: loaded.guestbook || {},
-          itemComments: loaded.itemComments || {},
-          officialCounters: loaded.officialCounters || {},
-          catalogSales: loaded.catalogSales || {},
-          messages: Array.isArray(loaded.messages) ? loaded.messages : [],
-          limitedMeta: loaded.limitedMeta || {},
-          limitedInstances: loaded.limitedInstances || {},
-          trades: loaded.trades || {},
-          gamepasses: loaded.gamepasses && typeof loaded.gamepasses === 'object' && !Array.isArray(loaded.gamepasses) ? loaded.gamepasses : {},
-          placeDailyVisitors: loaded.placeDailyVisitors && typeof loaded.placeDailyVisitors === 'object' && !Array.isArray(loaded.placeDailyVisitors) ? loaded.placeDailyVisitors : {},
-        };
-        registerLiveItems(this.state.liveItems || []);
-        bootstrapLimitedCatalog(this.state);
-        finalizeDueLimiteds(this.state);
+        this.applyLoadedSnapshot(loaded);
       }
     } catch (err) {
       console.warn('[RoadblocksDB] reload failed:', (err as Error).message);
@@ -628,7 +748,7 @@ export class RoadblocksRepository {
   }
 
   public findUserById(id: string): UserRecord | undefined {
-    return this.state.users[id];
+    return Object.prototype.hasOwnProperty.call(this.state.users, id) ? this.state.users[id] : undefined;
   }
 
   public createUser(username: string, password: string, starterPresetIdx = 0): UserRecord {
@@ -651,9 +771,9 @@ export class RoadblocksRepository {
     const startHat = HAT_DEFS.find((h) => h.id === startAv.hat);
     const startFace = FACE_DEFS.find((f) => f.id === startAv.face);
     const startTShirt = TSHIRT_DEFS.find((t) => t.id === startAv.tshirt);
-    if (startHat && !isItemFree(startHat)) startAv.hat = 0;
-    if (startFace && !isItemFree(startFace)) startAv.face = 0;
-    if (startTShirt && !isItemFree(startTShirt)) startAv.tshirt = 0;
+    if (!startHat || !isItemFree(startHat)) startAv.hat = 0;
+    if (!startFace || !isItemFree(startFace)) startAv.face = 0;
+    if (!startTShirt || !isItemFree(startTShirt)) startAv.tshirt = 0;
     const id = 'usr-' + crypto.randomBytes(6).toString('hex');
     const today = todayUtc();
     const user: UserRecord = {
@@ -713,21 +833,36 @@ export class RoadblocksRepository {
   }
 
   public createSession(userId: string): string {
-    this.pruneExpiredSessions();
-    const token = crypto.randomBytes(24).toString('hex');
     const now = Date.now();
+    this.pruneExpiredSessions(now);
+    const token = crypto.randomBytes(24).toString('hex');
     this.state.sessions[token] = {
       token,
       userId,
       createdAt: now,
       expiresAt: now + 30 * 86400_000,
     };
+    const userSessions = Object.entries(this.state.sessions)
+      .filter(([, s]) => s && s.userId === userId)
+      .sort((a, b) => a[1].createdAt - b[1].createdAt);
+    while (userSessions.length > MAX_SESSIONS_PER_USER) {
+      const oldest = userSessions.shift();
+      if (oldest) delete this.state.sessions[oldest[0]];
+    }
+    const allSessions = Object.entries(this.state.sessions);
+    if (allSessions.length > MAX_SESSIONS_GLOBAL) {
+      allSessions.sort((a, b) => (a[1]?.createdAt || 0) - (b[1]?.createdAt || 0));
+      const overflow = allSessions.length - MAX_SESSIONS_GLOBAL;
+      for (let i = 0; i < overflow; i++) {
+        delete this.state.sessions[allSessions[i][0]];
+      }
+    }
     this.scheduleSave();
     return token;
   }
 
   public getUserByToken(token: string | undefined): UserRecord | null {
-    if (!token) return null;
+    if (!token || !Object.prototype.hasOwnProperty.call(this.state.sessions, token)) return null;
     const sess = this.state.sessions[token];
     if (!sess) return null;
     if (sess.expiresAt < Date.now()) {
@@ -880,6 +1015,9 @@ export class RoadblocksRepository {
       userCount++;
       return userCount <= 100;
     });
+    if (this.state.notifications.length > MAX_GLOBAL_NOTIFICATIONS) {
+      this.state.notifications.length = MAX_GLOBAL_NOTIFICATIONS;
+    }
     this.scheduleSave();
     return rec;
   }
@@ -931,12 +1069,44 @@ export class RoadblocksRepository {
     this.state.friendships = this.state.friendships.filter((f) => f.fromUserId !== userId && f.toUserId !== userId);
     this.state.notifications = this.state.notifications.filter((n) => n.userId !== userId);
     if (this.state.messages) this.state.messages = this.state.messages.filter((m) => m.fromUserId !== userId && m.toUserId !== userId);
+    const reclaimOwnerId = OFFICIAL_ACCOUNTS[0]?.id || 'usr-roadblocks';
     if (this.state.limitedInstances) {
       for (const inst of Object.values(this.state.limitedInstances)) {
-        if (inst && inst.ownerId === userId && inst.resalePriceBux !== null) {
+        if (inst && inst.ownerId === userId) {
+          inst.ownerId = reclaimOwnerId;
           inst.resalePriceBux = null;
           inst.listedAt = null;
         }
+      }
+    }
+    if (this.state.customCatalog) {
+      for (const [cid, item] of Object.entries(this.state.customCatalog)) {
+        if (!item || item.creatorId !== userId) continue;
+        const ownedByOthers = Object.values(this.state.users).some(
+          (other) => other && Array.isArray(other.ownedCustomTShirts) && other.ownedCustomTShirts.includes(cid)
+        );
+        if (ownedByOthers || (item.sales || 0) > 0) {
+          item.creatorId = reclaimOwnerId;
+        } else {
+          delete this.state.customCatalog[cid];
+        }
+      }
+    }
+    this.state.feed = this.state.feed.filter((p) => p.userId !== userId);
+    if (this.state.guestbook) {
+      for (const [pid, list] of Object.entries(this.state.guestbook)) {
+        if (!Array.isArray(list)) continue;
+        this.state.guestbook[pid] = list.filter(
+          (c) => c.authorId !== userId && !(!c.authorId && c.author.toLowerCase() === u.usernameLower)
+        );
+      }
+    }
+    if (this.state.itemComments) {
+      for (const [iid, list] of Object.entries(this.state.itemComments)) {
+        if (!Array.isArray(list)) continue;
+        this.state.itemComments[iid] = list.filter(
+          (c) => c.authorId !== userId && !(!c.authorId && c.author.toLowerCase() === u.usernameLower)
+        );
       }
     }
     if (this.state.trades) {
@@ -958,7 +1128,7 @@ export class RoadblocksRepository {
   }
 
   public deletePlace(placeId: string, userId: string): boolean {
-    const existing = this.state.places[placeId];
+    const existing = Object.prototype.hasOwnProperty.call(this.state.places, placeId) ? this.state.places[placeId] : undefined;
     if (!existing || existing.creatorId !== userId) return false;
     delete this.state.places[placeId];
     this.dirtyPlaceRev.delete(placeId);
@@ -1038,6 +1208,9 @@ export class RoadblocksRepository {
       toCount++;
       return toCount <= 100;
     });
+    if (this.state.messages.length > MAX_GLOBAL_MESSAGES) {
+      this.state.messages.length = MAX_GLOBAL_MESSAGES;
+    }
     this.scheduleSave();
     return msg;
   }
@@ -1101,7 +1274,7 @@ export class RoadblocksRepository {
   }
 
   public deleteGuestbookEntry(placeId: string, commentId: string, user: UserRecord): { ok: true } | { ok: false; status: number; error: string } {
-    const list = this.state.guestbook[placeId];
+    const list = Object.prototype.hasOwnProperty.call(this.state.guestbook, placeId) ? this.state.guestbook[placeId] : undefined;
     if (!Array.isArray(list)) return { ok: false, status: 404, error: 'Comment not found.' };
     const idx = list.findIndex((c) => c.id === commentId);
     if (idx < 0) return { ok: false, status: 404, error: 'Comment not found.' };
@@ -1131,7 +1304,7 @@ export class RoadblocksRepository {
   }
 
   public deleteItemComment(itemId: string, commentId: string, user: UserRecord): { ok: true } | { ok: false; status: number; error: string } {
-    const list = this.state.itemComments[itemId];
+    const list = Object.prototype.hasOwnProperty.call(this.state.itemComments, itemId) ? this.state.itemComments[itemId] : undefined;
     if (!Array.isArray(list)) return { ok: false, status: 404, error: 'Comment not found.' };
     const idx = list.findIndex((c) => c.id === commentId);
     if (idx < 0) return { ok: false, status: 404, error: 'Comment not found.' };

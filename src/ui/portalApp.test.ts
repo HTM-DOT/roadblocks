@@ -824,3 +824,65 @@ test('Block 3 Audit (#1, #3, #4, #5, #6, #7, #9): T-Shirt fallback, JSON import 
   assert.ok(!lp.includes('>✕</button>'), 'sfxLayerPanel must not use raw Unicode ✕');
   assert.match(lp, /uiIcon\('close'/);
 });
+
+test('Block 3 Full Audit (RB-009, RB-077..RB-100, RB-232..RB-272, RB-305..RB-311): P0-P3 UI invariants', async () => {
+  const indexHtml = fs.readFileSync(path.join(process.cwd(), 'index.html'), 'utf8');
+  const indexCss = fs.readFileSync(path.join(process.cwd(), 'src/index.css'), 'utf8');
+  const portalSrc = fs.readFileSync(path.join(process.cwd(), 'src/ui/portalApp.ts'), 'utf8');
+  const gameClientSrc = fs.readFileSync(path.join(process.cwd(), 'src/ui/gameClient.ts'), 'utf8');
+  const studioViewsSrc = fs.readFileSync(path.join(process.cwd(), 'src/ui/studioViews.ts'), 'utf8');
+  const platformViewsSrc = fs.readFileSync(path.join(process.cwd(), 'src/ui/platformViews.ts'), 'utf8');
+  const catalogViewsSrc = fs.readFileSync(path.join(process.cwd(), 'src/ui/catalogViews.ts'), 'utf8');
+  const socialViewsSrc = fs.readFileSync(path.join(process.cwd(), 'src/ui/socialViews.ts'), 'utf8');
+  const tradeViewsSrc = fs.readFileSync(path.join(process.cwd(), 'src/ui/tradeViews.ts'), 'utf8');
+  const rbDialogSrc = fs.readFileSync(path.join(process.cwd(), 'src/ui/rbDialog.ts'), 'utf8');
+
+  // RB-009 [P0]: #p2p-backdrop sits above #blox-game-client (z-[55])
+  assert.match(portalSrc, /id="p2p-backdrop"[^>]*z-\[65\]/);
+
+  // RB-077 [P1]: seasonal CSS overrides include fallbacks
+  assert.match(indexCss, /var\(--th-1,\s*#/);
+  assert.match(indexCss, /var\(--th-edge,\s*#/);
+
+  // RB-078 [P1]: touch-HUD uses :where() or matching specificity so mobile/landscape rules win
+  assert.match(indexCss, /:where\(#blox-game-client\.is-touch-hud\)|#blox-game-client\.is-touch-hud #gc-leaderboard/);
+
+  // RB-081 [P1]: resetTouchTracking clears virtual move and buttons
+  assert.match(gameClientSrc, /resetTouchTracking[\s\S]*?setVirtualMove\(0,\s*0\)[\s\S]*?setVirtualButton\(BTN_JUMP,\s*false\)/);
+
+  // RB-082 [P1]: team leaderboard validates g.hex before inline style
+  assert.ok(gameClientSrc.includes('const safeHex = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(g.hex)'));
+
+  // RB-083 [P1]: savedMessageDraft tracks owner and clears on account switch
+  assert.match(platformViewsSrc, /savedMessageDraftUserId/);
+  assert.match(platformViewsSrc, /clearSavedMessageDraft/);
+
+  // RB-085 [P1]: teardownActiveView clears open modals
+  assert.match(portalSrc, /private teardownActiveView\([\s\S]*?this\.clearModal\(true\)/);
+
+  // RB-096 [P1]: standalone Studio sub-editors handle isRedoKey
+  assert.match(studioViewsSrc, /isRedoKey[\s\S]*?redo\?\.\(\)/);
+
+  // RB-235, RB-305, RB-306: overflow-x: clip, favicon, no translateY(-2px) hover lift on .rbx-card:hover
+  assert.match(indexHtml, /<link[^>]+rel="icon"/);
+  assert.match(indexCss, /body\[data-mode="portal"\][\s\S]*?overflow-x:\s*clip/);
+  assert.doesNotMatch(indexCss, /\.rbx-card:hover\s*\{[^}]*translateY\(-2px\)/);
+
+  // RB-260: rbDialog does not stopPropagation for targets inside dialogEl
+  assert.match(rbDialogSrc, /dialogEl\.contains\(e\.target/);
+
+  // RB-267: studioViews escapes p.genre
+  assert.match(studioViewsSrc, /esc\(p\.genre\)/);
+
+  // RB-308: catalogViews uses 32x32 label instead of hardcoded 16x16
+  assert.doesNotMatch(catalogViewsSrc, /16×16 Pixel Art Decal:/);
+
+  // RB-309: Auth username input has minlength="3"
+  assert.match(portalSrc, /id="am-user"[^>]*minlength="3"/);
+
+  // RB-310: socialViews formats 0 Tix as Free
+  assert.match(socialViewsSrc, /it\.priceTix === 0 \? 'Free'/);
+
+  // RB-099 / RB-272: tradeViews returns cleanup and caps requestBux at 1000000
+  assert.match(tradeViewsSrc, /1_?000_?000/);
+});

@@ -1344,10 +1344,14 @@ void main() {
   vec3 sunCol = uSunColor.xyz;
   float spec = 0.0;
   if (ndotl > 0.01 && shadow > 0.001) {
-    vec3 H = normalize(L + V);
-    float ndoth = max(dot(N, H), 0.0);
-    if (ndoth > 0.0) {
-      spec = pow(ndoth, specPow) * specStr * shadow;
+    vec3 halfSum = L + V;
+    float halfLen = length(halfSum);
+    if (halfLen > 1e-4) {
+      vec3 H = halfSum / halfLen;
+      float ndoth = max(dot(N, H), 0.0);
+      if (ndoth > 0.0) {
+        spec = pow(ndoth, specPow) * specStr * shadow;
+      }
     }
   }
 
@@ -1448,7 +1452,7 @@ void main() {
       if (rnd > thresh) {
         vec2 sf = fract(suv) - 0.5;
         float tw = 0.65 + 0.35 * sin(uCamPos.w * 2.5 + rnd * 90.0);
-        float star = smoothstep(0.28, 0.04, length(sf)) * tw * smoothstep(-0.02, 0.16, dir.y);
+        float star = (1.0 - smoothstep(0.04, 0.28, length(sf))) * tw * smoothstep(-0.02, 0.16, dir.y);
         sky += vec3(0.88, 0.93, 1.0) * star * 1.15;
       }
     }
@@ -1687,7 +1691,12 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.viewportWidth = Math.max(1, canvas.width || 1280);
     this.viewportHeight = Math.max(1, canvas.height || 720);
 
-    this.initResources();
+    try {
+      this.initResources();
+    } catch (err) {
+      this.dispose();
+      throw err;
+    }
     this.canvas.addEventListener?.('webglcontextlost', this.onContextLost);
     this.canvas.addEventListener?.('webglcontextrestored', this.onContextRestored);
   }
@@ -2336,6 +2345,8 @@ export class WebGL2FallbackRenderer implements IRenderer {
         }
         this.lastShadowDynCount = currDynCount;
         this.shadowValid = true;
+        gl.activeTexture?.(gl.TEXTURE1);
+        gl.bindTexture?.(gl.TEXTURE_2D, null);
         if (useStaticCache) {
           const half = this.shadowRes >> 1;
           let shadowStateDirty = false;
@@ -2616,12 +2627,12 @@ export class WebGL2FallbackRenderer implements IRenderer {
     this.canvas.removeEventListener?.('webglcontextrestored', this.onContextRestored);
     const gl = this.gl;
     try {
-      gl.deleteProgram(this.progOpaque);
-      gl.deleteProgram(this.progAvatar);
-      gl.deleteProgram(this.progTransp);
-      gl.deleteProgram(this.progSky);
-      gl.deleteProgram(this.shadowProg);
-      gl.deleteVertexArray(this.skyVao);
+      if (this.progOpaque) gl.deleteProgram?.(this.progOpaque);
+      if (this.progAvatar) gl.deleteProgram?.(this.progAvatar);
+      if (this.progTransp) gl.deleteProgram?.(this.progTransp);
+      if (this.progSky) gl.deleteProgram?.(this.progSky);
+      if (this.shadowProg) gl.deleteProgram?.(this.shadowProg);
+      if (this.skyVao) gl.deleteVertexArray?.(this.skyVao);
       if (this.frameUbo) {
         gl.deleteBuffer?.(this.frameUbo);
         this.frameUbo = null;
@@ -2657,14 +2668,15 @@ export class WebGL2FallbackRenderer implements IRenderer {
         this.meshCylTransp,
         this.meshCwTransp,
         this.meshContactShadow,
-        ...this.meshProps,
+        ...(this.meshProps ?? []),
       ]) {
-        gl.deleteVertexArray(m.vao);
-        gl.deleteBuffer(m.vb);
-        gl.deleteBuffer(m.ib);
-        gl.deleteBuffer(m.instBuf);
+        if (!m) continue;
+        gl.deleteVertexArray?.(m.vao);
+        gl.deleteBuffer?.(m.vb);
+        gl.deleteBuffer?.(m.ib);
+        gl.deleteBuffer?.(m.instBuf);
       }
-      gl.getExtension('WEBGL_lose_context')?.loseContext();
+      gl.getExtension?.('WEBGL_lose_context')?.loseContext();
     } catch { /* ignore */ }
   }
 }

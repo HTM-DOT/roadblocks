@@ -86,9 +86,21 @@ const MAX_REMOTE_EVENTS_PER_TICK = 16;
 const MAX_SCRIPT_STR_LEN = 1024;
 const MAX_GLOBAL_VARS = 256;
 const MAX_PLAYER_VARS = 128;
+const MAX_WORLD_COORD = 1e5;
+const MAX_PLAYER_VEL = 1e4;
+const YIELD_THREAD = { _rbYield: 'thread' as const };
+const YIELD_GLOBAL = { _rbYield: 'global' as const };
 
 function finiteOrZero(v: number): number {
   return Number.isFinite(v) ? v : 0;
+}
+
+function clampCoord(v: number): number {
+  return Number.isFinite(v) ? Math.max(-MAX_WORLD_COORD, Math.min(MAX_WORLD_COORD, v)) : 0;
+}
+
+function clampVel(v: number): number {
+  return Number.isFinite(v) ? Math.max(-MAX_PLAYER_VEL, Math.min(MAX_PLAYER_VEL, v)) : 0;
 }
 
 function clampScriptValue(v: number | string | boolean): number | string {
@@ -287,6 +299,9 @@ export class BlockScriptRuntime {
   private lastEventData = '';
   private curThreadOps = 0;
   private curGlobalOps = 0;
+  private stmtStartThreadOps = 1;
+  private stmtStartGlobalOps = 1;
+  private inTick = false;
   private remoteEventsThisTick = 0;
   private broadcastsThisTick = new Map<string, number>();
   private teamSpawnCache = new WeakMap<WorldState, { brickCount: number; roundId: number; indices: number[] }>();
@@ -304,7 +319,9 @@ export class BlockScriptRuntime {
   public setMode(mode: ScriptRuntimeMode): void {
     this.mode = mode;
     this.scripts = this.filterScriptsForMode(this.allScripts, mode);
+    for (let i = 0; i < this.threads.length; i++) this.threads[i].stopped = true;
     this.threads = [];
+    this.resetGen++;
     this.rebuildHatIndex();
   }
 
@@ -367,10 +384,12 @@ export class BlockScriptRuntime {
     this.tixAwardedThisRound = 0;
     this.lastClickedTag = '';
     this.lastEventData = '';
-    this.curThreadOps = 0;
-    this.curGlobalOps = 0;
-    this.remoteEventsThisTick = 0;
-    this.broadcastsThisTick.clear();
+    if (!this.inTick) {
+      this.curThreadOps = 0;
+      this.curGlobalOps = 0;
+      this.remoteEventsThisTick = 0;
+      this.broadcastsThisTick.clear();
+    }
     this.teamSpawnCache = new WeakMap();
     this.throttledLoopCount = 0;
     this.dsWarned = false;
@@ -397,10 +416,12 @@ export class BlockScriptRuntime {
     this.tixAwardedThisRound = 0;
     this.lastClickedTag = '';
     this.lastEventData = '';
-    this.curThreadOps = 0;
-    this.curGlobalOps = 0;
-    this.remoteEventsThisTick = 0;
-    this.broadcastsThisTick.clear();
+    if (!this.inTick) {
+      this.curThreadOps = 0;
+      this.curGlobalOps = 0;
+      this.remoteEventsThisTick = 0;
+      this.broadcastsThisTick.clear();
+    }
     this.teamSpawnCache = new WeakMap();
     this.throttledLoopCount = 0;
     this.dsWarned = false;
@@ -506,9 +527,10 @@ export class BlockScriptRuntime {
   }
 
   public triggerBrickTouched(world: WorldState, playerSlot: number, brickIdx: number): void {
+    if (this.scripts.length === 0) return;
     const tag = world.getBrickTag(brickIdx);
     if (!tag) return;
-    const key = `${playerSlot}:${tag}`;
+    const key = `${playerSlot}:${brickIdx}`;
     const cd = this.touchCooldowns.get(key) || 0;
     if (cd > 0) return;
     this.touchCooldowns.set(key, 0.45);
@@ -543,8 +565,9 @@ export class BlockScriptRuntime {
   // Restores persisted globals without firing onGlobalVarChange (this is loading, not a script change).
   public hydrateGlobalVars(vars: Record<string, number | string | boolean>): void {
     for (const k of Object.keys(vars)) {
-      const v = vars[k];
-      this.globals.set(k, typeof v === 'boolean' ? (v ? 1 : 0) : v);
+      const key = String(k).slice(0, 64);
+      if (!this.globals.has(key) && this.globals.size >= MAX_GLOBAL_VARS) continue;
+      this.globals.set(key, clampScriptValue(vars[k]));
     }
   }
 
@@ -602,19 +625,33 @@ export class BlockScriptRuntime {
   public triggerServerEvent(slot: number, name: string, payload: string): void {
     if (this.mode === 'client') return;
     const s = Math.max(0, Math.min(MAX_PLAYERS - 1, slot));
-    this.lastEventData = payload;
-    this.globals.set('event_data', payload);
-    this.playerVars[s].set('event_data', payload);
-    this.triggerHat('ev_server_event', (hat) => String(hat.fields.name || '').trim() === name, s, -1, false, undefined, undefined, payload);
+    const cleanPayload = String(clampScriptValue(String(payload ?? '')));
+    this.lastEventData = cleanPayload;
+    if (this.globals.has('event_data') || this.globals.size < MAX_GLOBAL_VARS) {
+      this.globals.set('event_data', cleanPayload);
+      this.hooks.onGlobalVarChange?.('event_data', cleanPayload);
+    }
+    const pMap = this.playerVars[s];
+    if (pMap && (pMap.has('event_data') || pMap.size < MAX_PLAYER_VARS)) {
+      pMap.set('event_data', cleanPayload);
+    }
+    this.triggerHat('ev_server_event', (hat) => String(hat.fields.name || '').trim() === name, s, -1, false, undefined, undefined, cleanPayload);
   }
 
   public triggerClientEvent(slot: number, name: string, payload: string): void {
     if (this.mode === 'server') return;
     const s = Math.max(0, Math.min(MAX_PLAYERS - 1, slot));
-    this.lastEventData = payload;
-    this.globals.set('event_data', payload);
-    this.playerVars[s].set('event_data', payload);
-    this.triggerHat('ev_client_event', (hat) => String(hat.fields.name || '').trim() === name, s, -1, false, undefined, undefined, payload);
+    const cleanPayload = String(clampScriptValue(String(payload ?? '')));
+    this.lastEventData = cleanPayload;
+    if (this.globals.has('event_data') || this.globals.size < MAX_GLOBAL_VARS) {
+      this.globals.set('event_data', cleanPayload);
+      this.hooks.onGlobalVarChange?.('event_data', cleanPayload);
+    }
+    const pMap = this.playerVars[s];
+    if (pMap && (pMap.has('event_data') || pMap.size < MAX_PLAYER_VARS)) {
+      pMap.set('event_data', cleanPayload);
+    }
+    this.triggerHat('ev_client_event', (hat) => String(hat.fields.name || '').trim() === name, s, -1, false, undefined, undefined, cleanPayload);
   }
 
   // Runs in every mode (no client/server guard): GUI clicks are player input, not authoritative ops.
@@ -702,142 +739,184 @@ export class BlockScriptRuntime {
   }
 
   public tick(world: WorldState, dt: number, simCb?: SimCallbacks): void {
-    if (this.scripts.length === 0) return;
-    this.curGlobalOps = 0;
-    this.remoteEventsThisTick = 0;
-    this.broadcastsThisTick.clear();
-
-    // Cooldowns
+    // Cooldowns (decay even when no scripts are loaded to prevent unbounded map growth)
     for (const [k, v] of this.touchCooldowns) {
       if (v <= dt) this.touchCooldowns.delete(k);
       else this.touchCooldowns.set(k, v - dt);
     }
-
-    // Temp spawned bricks expiry (recycle slots via freeTempBrickSlots)
-    for (let i = this.tempBricks.length - 1; i >= 0; i--) {
-      this.tempBricks[i].life -= dt;
-      if (this.tempBricks[i].life <= 0) {
-        const idx = this.tempBricks[i].idx;
-        world.setBrickActive(idx, 0);
-        if (!this.freeTempBrickSlots.includes(idx)) this.freeTempBrickSlots.push(idx);
-        this.tempBricks.splice(i, 1);
-      }
-    }
-
-    // Periodic Every [N] Seconds hat blocks (pre-indexed, zero per-tick allocations)
-    for (let i = 0; i < this.everyHats.length; i++) {
-      const h = this.everyHats[i];
-      const acc = h.acc + dt;
-      if (acc >= h.period) {
-        let nextAcc = acc - h.period;
-        if (nextAcc >= h.period) nextAcc = nextAcc % h.period;
-        h.acc = nextAcc;
-        this.spawnThread(h.scriptId, h.scriptName, h.body, 0, -1, true);
-      } else {
-        h.acc = acc;
-      }
-    }
-
-    // Advance active coroutine threads in deterministic FIFO order under per-thread (500) and global (4000) op/tick safety budgets
-    let gen = this.resetGen;
-    let resetsThisTick = 0;
-    let initialCount = this.threads.length;
-    for (let ti = 0; ti < initialCount && ti < this.threads.length; ti++) {
-      if (this.curGlobalOps >= MAX_GLOBAL_OPS_PER_TICK) break;
-      const th = this.threads[ti];
-      if (th.stopped || th.frames.length === 0) continue;
-      if (th.waitSec > 0) {
-        th.waitSec = Math.max(0, th.waitSec - dt);
-        continue;
-      }
-      this.curThreadOps = 0;
-      let restarted = false;
-      while (!th.stopped && th.waitSec <= 0 && th.frames.length > 0) {
-        if (++this.curThreadOps > MAX_OPS_PER_THREAD_TICK) {
-          this.throttledLoopCount++;
-          this.log(`[Guard] "${th.scriptName}" hit ${MAX_OPS_PER_THREAD_TICK} ops/tick limit — yielding safely.`);
-          break;
+    if (this.scripts.length === 0) return;
+    this.curGlobalOps = 0;
+    this.remoteEventsThisTick = 0;
+    this.broadcastsThisTick.clear();
+    this.inTick = true;
+    try {
+      // Temp spawned bricks expiry (recycle slots via freeTempBrickSlots)
+      for (let i = this.tempBricks.length - 1; i >= 0; i--) {
+        this.tempBricks[i].life -= dt;
+        if (this.tempBricks[i].life <= 0) {
+          const idx = this.tempBricks[i].idx;
+          if (idx >= 0 && idx < world.brickCount) {
+            world.setBrickActive(idx, 0);
+            if (!this.freeTempBrickSlots.includes(idx)) this.freeTempBrickSlots.push(idx);
+          }
+          this.tempBricks.splice(i, 1);
         }
-        if (++this.curGlobalOps > MAX_GLOBAL_OPS_PER_TICK) {
-          this.throttledLoopCount++;
-          this.log(`[Guard] Global ${MAX_GLOBAL_OPS_PER_TICK} ops/tick limit reached — yielding remaining threads.`);
-          break;
+      }
+
+      // Periodic Every [N] Seconds hat blocks (pre-indexed, zero per-tick allocations)
+      for (let i = 0; i < this.everyHats.length; i++) {
+        const h = this.everyHats[i];
+        const acc = h.acc + dt;
+        if (acc >= h.period) {
+          let nextAcc = acc - h.period;
+          if (nextAcc >= h.period) nextAcc = nextAcc % h.period;
+          h.acc = nextAcc;
+          this.spawnThread(h.scriptId, h.scriptName, h.body, 0, -1, true);
+        } else {
+          h.acc = acc;
         }
-        const top = th.frames[th.frames.length - 1];
-        if (top.ip >= top.nodes.length) {
-          // Handle loop continuation
-          if (top.loopKind === 'repeat' && top.loopRemaining && top.loopRemaining > 1) {
-            top.loopRemaining--;
-            top.ip = 0;
-            continue;
-          }
-          if (top.loopKind === 'while' && top.loopNode && this.evalBool(top.loopNode, 'cond', world, th)) {
-            top.ip = 0;
-            continue;
-          }
-          if (top.loopKind === 'players' && top.playerCursor !== undefined) {
-            let nextP = top.playerCursor + 1;
-            while (nextP < MAX_PLAYERS && !world.pConnected[nextP]) nextP++;
-            if (nextP < MAX_PLAYERS) {
-              top.playerCursor = nextP;
-              th.playerSlot = nextP;
-              th.noPlayer = false;
-              top.ip = 0;
-              continue;
-            }
-            th.noPlayer = top.savedNoPlayer ?? false;
-            if (top.savedPlayerSlot !== undefined) th.playerSlot = top.savedPlayerSlot;
-          }
-          if (top.loopKind === 'team' && top.playerCursor !== undefined && top.teamFilter !== undefined) {
-            let nextP = top.playerCursor + 1;
-            while (nextP < MAX_PLAYERS && (!world.pConnected[nextP] || world.pTeam[nextP] !== top.teamFilter)) nextP++;
-            if (nextP < MAX_PLAYERS) {
-              top.playerCursor = nextP;
-              th.playerSlot = nextP;
-              th.noPlayer = false;
-              top.ip = 0;
-              continue;
-            }
-            th.noPlayer = top.savedNoPlayer ?? false;
-            if (top.savedPlayerSlot !== undefined) th.playerSlot = top.savedPlayerSlot;
-          }
-          th.frames.pop();
+      }
+
+      // Advance active coroutine threads in deterministic FIFO order under per-thread (500) and global (4000) op/tick safety budgets
+      let gen = this.resetGen;
+      let resetsThisTick = 0;
+      let initialCount = this.threads.length;
+      for (let ti = 0; ti < initialCount && ti < this.threads.length; ti++) {
+        if (this.curGlobalOps >= MAX_GLOBAL_OPS_PER_TICK) break;
+        const th = this.threads[ti];
+        if (th.stopped || th.frames.length === 0) continue;
+        if (th.waitSec > 0) {
+          th.waitSec = Math.max(0, th.waitSec - dt);
           continue;
         }
-        const node = top.nodes[top.ip++];
-        this.execStatement(node, world, th, simCb);
-        if (this.resetGen !== gen) {
-          th.stopped = true;
-          gen = this.resetGen;
-          restarted = true;
-          break;
+        this.curThreadOps = 0;
+        let restarted = false;
+        while (!th.stopped && th.waitSec <= 0 && th.frames.length > 0) {
+          if (++this.curThreadOps > MAX_OPS_PER_THREAD_TICK) {
+            this.throttledLoopCount++;
+            this.log(`[Guard] "${th.scriptName}" hit ${MAX_OPS_PER_THREAD_TICK} ops/tick limit — yielding safely.`);
+            break;
+          }
+          if (++this.curGlobalOps > MAX_GLOBAL_OPS_PER_TICK) {
+            this.throttledLoopCount++;
+            this.log(`[Guard] Global ${MAX_GLOBAL_OPS_PER_TICK} ops/tick limit reached — yielding remaining threads.`);
+            break;
+          }
+          this.stmtStartThreadOps = this.curThreadOps;
+          this.stmtStartGlobalOps = this.curGlobalOps;
+          const top = th.frames[th.frames.length - 1];
+          if (top.ip >= top.nodes.length) {
+            // Handle loop continuation
+            if (top.loopKind === 'repeat' && top.loopRemaining && top.loopRemaining > 1) {
+              top.loopRemaining--;
+              top.ip = 0;
+              continue;
+            }
+            if (top.loopKind === 'while' && top.loopNode) {
+              let cond = false;
+              try {
+                cond = this.evalBool(top.loopNode, 'cond', world, th);
+              } catch (err) {
+                if (err === YIELD_THREAD) {
+                  this.throttledLoopCount++;
+                  this.log(`[Guard] "${th.scriptName}" hit ${MAX_OPS_PER_THREAD_TICK} ops/tick limit — yielding safely.`);
+                  break;
+                }
+                if (err === YIELD_GLOBAL) {
+                  this.throttledLoopCount++;
+                  this.log(`[Guard] Global ${MAX_GLOBAL_OPS_PER_TICK} ops/tick limit reached — yielding remaining threads.`);
+                  break;
+                }
+                throw err;
+              }
+              if (cond) {
+                top.ip = 0;
+                continue;
+              }
+            }
+            if (top.loopKind === 'players' && top.playerCursor !== undefined) {
+              let nextP = top.playerCursor + 1;
+              while (nextP < MAX_PLAYERS && !world.pConnected[nextP]) nextP++;
+              if (nextP < MAX_PLAYERS) {
+                top.playerCursor = nextP;
+                th.playerSlot = nextP;
+                th.noPlayer = false;
+                top.ip = 0;
+                continue;
+              }
+              th.noPlayer = top.savedNoPlayer ?? false;
+              if (top.savedPlayerSlot !== undefined) th.playerSlot = top.savedPlayerSlot;
+            }
+            if (top.loopKind === 'team' && top.playerCursor !== undefined && top.teamFilter !== undefined) {
+              let nextP = top.playerCursor + 1;
+              while (nextP < MAX_PLAYERS && (!world.pConnected[nextP] || world.pTeam[nextP] !== top.teamFilter)) nextP++;
+              if (nextP < MAX_PLAYERS) {
+                top.playerCursor = nextP;
+                th.playerSlot = nextP;
+                th.noPlayer = false;
+                top.ip = 0;
+                continue;
+              }
+              th.noPlayer = top.savedNoPlayer ?? false;
+              if (top.savedPlayerSlot !== undefined) th.playerSlot = top.savedPlayerSlot;
+            }
+            th.frames.pop();
+            continue;
+          }
+          const savedIp = top.ip;
+          const node = top.nodes[top.ip++];
+          try {
+            this.execStatement(node, world, th, simCb);
+          } catch (err) {
+            if (err === YIELD_THREAD || err === YIELD_GLOBAL) {
+              if (this.resetGen === gen && th.frames[th.frames.length - 1] === top) {
+                top.ip = savedIp;
+              }
+              this.throttledLoopCount++;
+              if (err === YIELD_THREAD) {
+                this.log(`[Guard] "${th.scriptName}" hit ${MAX_OPS_PER_THREAD_TICK} ops/tick limit — yielding safely.`);
+              } else {
+                this.log(`[Guard] Global ${MAX_GLOBAL_OPS_PER_TICK} ops/tick limit reached — yielding remaining threads.`);
+              }
+              break;
+            }
+            throw err;
+          }
+          if (this.resetGen !== gen) {
+            th.stopped = true;
+            gen = this.resetGen;
+            restarted = true;
+            break;
+          }
+        }
+        if (restarted) {
+          if (++resetsThisTick > 4) {
+            this.log('[Guard] Map reset limit reached in a single tick — yielding remaining threads.');
+            break;
+          }
+          initialCount = this.threads.length;
+          ti = -1;
         }
       }
-      if (restarted) {
-        if (++resetsThisTick > 4) {
-          this.log('[Guard] Map reset limit reached in a single tick — yielding remaining threads.');
-          break;
+
+      // Compact finished threads in-place while preserving FIFO order and newly spawned threads
+      let writeIdx = 0;
+      for (let i = 0; i < this.threads.length; i++) {
+        const th = this.threads[i];
+        if (!th.stopped && th.frames.length > 0) {
+          this.threads[writeIdx++] = th;
         }
-        initialCount = this.threads.length;
-        ti = -1;
       }
-    }
+      this.threads.length = writeIdx;
 
-    // Compact finished threads in-place while preserving FIFO order and newly spawned threads
-    let writeIdx = 0;
-    for (let i = 0; i < this.threads.length; i++) {
-      const th = this.threads[i];
-      if (!th.stopped && th.frames.length > 0) {
-        this.threads[writeIdx++] = th;
+      // One look broadcast per changed slot per tick (a looping script must not flood the network)
+      if (this.charDirty !== 0) {
+        const dirty = this.charDirty;
+        this.charDirty = 0;
+        for (let s = 0; s < MAX_PLAYERS; s++) if (dirty & (1 << s)) this.hooks.onCharLook?.(s);
       }
-    }
-    this.threads.length = writeIdx;
-
-    // One look broadcast per changed slot per tick (a looping script must not flood the network)
-    if (this.charDirty !== 0) {
-      const dirty = this.charDirty;
-      this.charDirty = 0;
-      for (let s = 0; s < MAX_PLAYERS; s++) if (dirty & (1 << s)) this.hooks.onCharLook?.(s);
+    } finally {
+      this.inTick = false;
     }
   }
 
@@ -875,30 +954,38 @@ export class BlockScriptRuntime {
   private evalBool(node: BlockNode, fieldName: string, world: WorldState, th: ScriptThread, depth = 0): boolean {
     const v = this.evalValue(node, fieldName, world, th, depth);
     if (typeof v === 'boolean') return v;
-    if (typeof v === 'number') return v !== 0;
+    if (typeof v === 'number') return Number.isFinite(v) && v !== 0;
     const s = String(v).toLowerCase();
     return s === 'true' || s === '1';
   }
 
   private evalReporter(node: BlockNode, world: WorldState, th: ScriptThread, depth = 0): number | string | boolean {
     if (depth >= MAX_EVAL_DEPTH) return '';
-    if (++this.curThreadOps > MAX_OPS_PER_THREAD_TICK || ++this.curGlobalOps > MAX_GLOBAL_OPS_PER_TICK) {
+    if (++this.curThreadOps > MAX_OPS_PER_THREAD_TICK) {
+      if (this.stmtStartThreadOps > 1) throw YIELD_THREAD;
+      return '';
+    }
+    if (++this.curGlobalOps > MAX_GLOBAL_OPS_PER_TICK) {
+      if (this.stmtStartGlobalOps > 1) throw YIELD_GLOBAL;
       return '';
     }
     const nextDepth = depth + 1;
+    const hasPlayer = (!th.noPlayer || (this.mode === 'solo' && world.pConnected[0] !== 0)) && th.playerSlot >= 0;
     const s = Math.max(0, Math.min(MAX_PLAYERS - 1, th.playerSlot));
     switch (node.op) {
-      case 's_player_name': return world.pNames[s] || '';
-      case 's_player_hp': return Math.round(world.pHp[s]);
-      case 's_player_score': return world.pCustomScore[s];
-      case 's_player_alive': return !!world.pAlive[s];
+      case 's_player_name': return hasPlayer ? (world.pNames[s] || '') : '';
+      case 's_player_hp': return hasPlayer ? Math.round(world.pHp[s]) : 0;
+      case 's_player_score': return hasPlayer ? world.pCustomScore[s] : 0;
+      case 's_player_alive': return hasPlayer ? !!world.pAlive[s] : false;
       case 's_player_coord': {
+        if (!hasPlayer) return 0;
         const ax = String(node.fields.axis || 'Y').toUpperCase();
         if (ax === 'X') return round2(world.pPosX[s]);
         if (ax === 'Z') return round2(world.pPosZ[s]);
         return round2(world.pPosY[s]);
       }
       case 's_dist_to_tag': {
+        if (!hasPlayer) return 9999;
         const tag = String(node.fields.tag || '').trim();
         const list = tag ? world.getBricksByTag(tag) : EMPTY_BRICK_LIST;
         if (list.length === 0) return 9999;
@@ -914,11 +1001,11 @@ export class BlockScriptRuntime {
         return bestSq < Infinity ? round2(Math.sqrt(bestSq)) : 9999;
       }
       case 's_player_speed':
-        return round2(Math.hypot(world.pVelX[s], world.pVelZ[s]));
+        return hasPlayer ? round2(Math.hypot(world.pVelX[s], world.pVelZ[s])) : 0;
       case 's_player_grounded':
-        return !!world.pGrounded[s];
+        return hasPlayer ? !!world.pGrounded[s] : false;
       case 's_player_team':
-        return world.getTeamName(world.pTeam[s]);
+        return hasPlayer ? world.getTeamName(world.pTeam[s]) : '';
       case 't_get_score': {
         const tIdx = this.resolveTeamIdx(this.evalValue(node, 'team', world, th, nextDepth), world);
         return world.teamScores[tIdx] ?? 0;
@@ -932,12 +1019,14 @@ export class BlockScriptRuntime {
         return c;
       }
       case 's_player_tool': {
+        if (!hasPlayer) return 'None';
         const tid = world.getEquippedToolId(s);
         if (tid === 0) return 'None';
         if (tid >= TOOL_CUSTOM_BASE) return world.getCustomToolDef(tid)?.name || 'Custom';
         return TOOL_NAMES[tid] || 'Tool';
       }
       case 's_player_near_tag': {
+        if (!hasPlayer) return false;
         const tag = String(node.fields.tag || '').trim();
         const maxD = Math.max(0, this.evalNum(node, 'dist', world, th, nextDepth));
         const list = tag ? world.getBricksByTag(tag) : EMPTY_BRICK_LIST;
@@ -1048,7 +1137,9 @@ export class BlockScriptRuntime {
         return Boolean(this.hooks.onHasGamepass?.(th.playerSlot, passRef));
       }
       case 's_player_touching': {
+        if (!hasPlayer) return false;
         const tag = String(node.fields.tag || '').trim();
+        if (!tag) return false;
         const standing = world.pStandingBrick[s];
         return standing >= 0 && world.getBrickTag(standing) === tag;
       }
@@ -1057,7 +1148,7 @@ export class BlockScriptRuntime {
         for (let i = 0; i < MAX_PLAYERS; i++) if (world.pConnected[i] && world.pAlive[i]) c++;
         return c;
       }
-      case 's_player_kos': return world.pRoundKos[s] || 0;
+      case 's_player_kos': return hasPlayer ? (world.pRoundKos[s] || 0) : 0;
       case 's_team_spawn_alive': {
         const teamIdx = this.resolveTeamIdx(this.evalValue(node, 'team', world, th, nextDepth), world);
         const spawns = this.getTeamSpawnBricks(world);
@@ -1101,7 +1192,14 @@ export class BlockScriptRuntime {
       case 'op_random': {
         const mn = this.evalNum(node, 'min', world, th, nextDepth);
         const mx = this.evalNum(node, 'max', world, th, nextDepth);
-        return finiteOrZero(Math.floor(mn + world.rand() * (mx - mn + 1)));
+        const loRaw = Math.min(mn, mx);
+        const hiRaw = Math.max(mn, mx);
+        const lo = Math.ceil(loRaw);
+        const hi = Math.floor(hiRaw);
+        if (lo > hi) return finiteOrZero(Math.round((loRaw + hiRaw) * 0.5));
+        const span = hi - lo + 1;
+        if (!Number.isFinite(span)) return finiteOrZero(lo);
+        return finiteOrZero(Math.min(hi, lo + Math.floor(world.rand() * span)));
       }
       case 'op_cmp': {
         const a = this.evalNum(node, 'a', world, th, nextDepth);
@@ -1306,14 +1404,16 @@ export class BlockScriptRuntime {
       // World & Bricks
       case 'w_move_bricks': {
         const tag = String(node.fields.tag || '').trim();
-        const dx = this.evalNum(node, 'dx', world, th);
-        const dy = this.evalNum(node, 'dy', world, th);
-        const dz = this.evalNum(node, 'dz', world, th);
+        const dx = clampCoord(this.evalNum(node, 'dx', world, th));
+        const dy = clampCoord(this.evalNum(node, 'dy', world, th));
+        const dz = clampCoord(this.evalNum(node, 'dz', world, th));
         const isThis = this.isThisTarget(tag, th.brickIdx);
         if (isThis) {
           const i = th.brickIdx;
           if (i >= 0 && i < world.brickCount) {
-            world.bPosX[i] += dx; world.bPosY[i] += dy; world.bPosZ[i] += dz;
+            world.bPosX[i] = clampCoord(world.bPosX[i] + dx);
+            world.bPosY[i] = clampCoord(world.bPosY[i] + dy);
+            world.bPosZ[i] = clampCoord(world.bPosZ[i] + dz);
             world.markBrickChanged(i);
             world.updateBrickInGrid(i);
             world.physicsBackend?.setBrickTransform?.(i, world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
@@ -1327,7 +1427,9 @@ export class BlockScriptRuntime {
         const useTagOp = !!this.hooks.onTagOp;
         for (let k = 0; k < list.length; k++) {
           const i = list[k];
-          world.bPosX[i] += dx; world.bPosY[i] += dy; world.bPosZ[i] += dz;
+          world.bPosX[i] = clampCoord(world.bPosX[i] + dx);
+          world.bPosY[i] = clampCoord(world.bPosY[i] + dy);
+          world.bPosZ[i] = clampCoord(world.bPosZ[i] + dz);
           if (!useTagOp) world.markBrickChanged(i);
           world.updateBrickInGrid(i);
           world.physicsBackend?.setBrickTransform?.(i, world.bPosX[i], world.bPosY[i], world.bPosZ[i]);
@@ -1339,9 +1441,9 @@ export class BlockScriptRuntime {
       }
       case 'w_set_pos': {
         const tag = String(node.fields.tag || '').trim();
-        const x = this.evalNum(node, 'x', world, th);
-        const y = this.evalNum(node, 'y', world, th);
-        const z = this.evalNum(node, 'z', world, th);
+        const x = clampCoord(this.evalNum(node, 'x', world, th));
+        const y = clampCoord(this.evalNum(node, 'y', world, th));
+        const z = clampCoord(this.evalNum(node, 'z', world, th));
         const useTagOp = !!this.hooks.onTagOp && tag.length > 0 && tag !== '@this';
         let count = 0;
         this.forTagBricks(world, th, tag, (i) => {
@@ -1533,9 +1635,9 @@ export class BlockScriptRuntime {
         return;
       }
       case 'w_spawn_brick': {
-        const x = this.evalNum(node, 'x', world, th);
-        const y = this.evalNum(node, 'y', world, th);
-        const z = this.evalNum(node, 'z', world, th);
+        const x = clampCoord(this.evalNum(node, 'x', world, th));
+        const y = clampCoord(this.evalNum(node, 'y', world, th));
+        const z = clampCoord(this.evalNum(node, 'z', world, th));
         const rgb = getBrickRGB(Number(node.fields.colorIdx) || 0);
         const life = Math.min(120, Math.max(0.5, Number(node.fields.life) || 5));
         const MAX_TEMP_BRICKS = 256;
@@ -1623,11 +1725,13 @@ export class BlockScriptRuntime {
         world.gravity = Math.max(5, Math.min(180, this.evalNum(node, 'g', world, th)));
         this.hooks.onEnvChange?.('gravity', world.gravity);
         return;
-      case 'w_fluid_level':
+      case 'w_fluid_level': {
+        const fluidY = this.evalNum(node, 'y', world, th);
         world.hazardFluidActive = true;
-        world.acidLevel = this.evalNum(node, 'y', world, th);
+        world.acidLevel = fluidY;
         this.hooks.onEnvChange?.('fluidLevel', world.acidLevel);
         return;
+      }
       case 'w_disaster':
         world.disasterType = DISASTER_MAP[String(node.fields.kind || 'None')] ?? DISASTER_NONE;
         if (world.disasterType === DISASTER_NONE && world.disasterType2 === DISASTER_NONE) {
@@ -1710,16 +1814,20 @@ export class BlockScriptRuntime {
         return;
 
       // Player & Combat
-      case 'p_tp_pos':
+      case 'p_tp_pos': {
+        const tx = clampCoord(this.evalNum(node, 'x', world, th));
+        const ty = clampCoord(this.evalNum(node, 'y', world, th));
+        const tz = clampCoord(this.evalNum(node, 'z', world, th));
         if (world.pSeatedBrick[s] >= 0) {
           world.pSeatedBrick[s] = -1;
           world.pSeatCooldown[s] = 0.5;
         }
-        world.pPosX[s] = this.evalNum(node, 'x', world, th);
-        world.pPosY[s] = this.evalNum(node, 'y', world, th);
-        world.pPosZ[s] = this.evalNum(node, 'z', world, th);
+        world.pPosX[s] = tx;
+        world.pPosY[s] = ty;
+        world.pPosZ[s] = tz;
         world.pVelX[s] = 0; world.pVelY[s] = 0; world.pVelZ[s] = 0;
         return;
+      }
       case 'p_tp_tag': {
         const tag = String(node.fields.tag || '').trim();
         const list = tag ? world.getBricksByTag(tag) : EMPTY_BRICK_LIST;
@@ -1739,12 +1847,16 @@ export class BlockScriptRuntime {
         }
         return;
       }
-      case 'p_launch':
-        world.pVelX[s] = this.evalNum(node, 'vx', world, th);
-        world.pVelY[s] = this.evalNum(node, 'vy', world, th);
-        world.pVelZ[s] = this.evalNum(node, 'vz', world, th);
+      case 'p_launch': {
+        const vx = clampVel(this.evalNum(node, 'vx', world, th));
+        const vy = clampVel(this.evalNum(node, 'vy', world, th));
+        const vz = clampVel(this.evalNum(node, 'vz', world, th));
+        world.pVelX[s] = vx;
+        world.pVelY[s] = vy;
+        world.pVelZ[s] = vz;
         world.pGrounded[s] = 0;
         return;
+      }
       case 'p_damage': {
         const amt = Math.max(0, this.evalNum(node, 'amt', world, th));
         world.pHp[s] = Math.max(0, world.pHp[s] - amt);
@@ -1758,9 +1870,12 @@ export class BlockScriptRuntime {
         }
         return;
       }
-      case 'p_heal':
-        world.pHp[s] = Math.min(world.pMaxHp[s], world.pHp[s] + Math.max(0, this.evalNum(node, 'amt', world, th)));
+      case 'p_heal': {
+        const amt = Math.max(0, this.evalNum(node, 'amt', world, th));
+        if (!world.pAlive[s]) return;
+        world.pHp[s] = Math.min(world.pMaxHp[s], world.pHp[s] + amt);
         return;
+      }
       case 'p_max_hp':
         world.pMaxHp[s] = Math.max(10, Math.min(500, this.evalNum(node, 'hp', world, th)));
         world.pHp[s] = Math.min(world.pHp[s], world.pMaxHp[s]);
@@ -1775,7 +1890,8 @@ export class BlockScriptRuntime {
         const tid = TOOL_MAP[String(node.fields.tool || 'Sword')] || TOOL_SWORD;
         if (!world.customTools) world.customTools = [];
         if (!world.customTools.includes(tid) && world.customTools.length < 6) world.customTools.push(tid);
-        world.pToolSlot[s] = world.customTools.indexOf(tid) + 1;
+        const slotIdx = world.customTools.indexOf(tid);
+        if (slotIdx >= 0) world.pToolSlot[s] = slotIdx + 1;
         return;
       }
       case 'p_give_custom_tool': {
@@ -1812,7 +1928,10 @@ export class BlockScriptRuntime {
         world.pCustomScore[s] += Math.round(this.evalNum(node, 'amt', world, th));
         return;
       case 'p_award_tix': {
-        const amt = Math.max(1, Math.min(10, Math.round(Number(node.fields.amt) || 5)));
+        const raw = node.fields.amt;
+        const parsed = raw === undefined || raw === '' ? 5 : Number(raw);
+        const amt = Number.isFinite(parsed) ? Math.min(10, Math.round(parsed)) : 5;
+        if (amt <= 0) return;
         if (this.tixAwardedThisRound + amt <= 25) {
           this.tixAwardedThisRound += amt;
           this.hooks.onAwardTix(s, amt);
@@ -1910,7 +2029,7 @@ export class BlockScriptRuntime {
         }
         const cur = this.hooks.onDataStoreLoad?.(th.playerSlot, key);
         const base = typeof cur === 'boolean' || cur === undefined ? NaN : Number(cur);
-        this.hooks.onDataStoreSave(th.playerSlot, key, (Number.isFinite(base) ? base : 0) + by);
+        this.hooks.onDataStoreSave(th.playerSlot, key, finiteOrZero((Number.isFinite(base) ? base : 0) + by));
         return;
       }
       case 'ds_delete_pvar': {
@@ -2003,6 +2122,7 @@ export class BlockScriptRuntime {
         return;
       }
       case 'ui_end_round': {
+        if (world.roundPhase === 'ended') return;
         const txt = this.evalStr(node, 'text', world, th);
         world.roundPhase = 'ended';
         world.roundTimer = 5.0;
@@ -2085,11 +2205,13 @@ export class BlockScriptRuntime {
       case 'net_fire_client': {
         const evName = String(node.fields.name || 'notify').trim().slice(0, 48);
         const payload = this.evalStr(node, 'data', world, th).slice(0, 160);
-        const target = String(node.fields.target || 'Player') === 'All' ? 0xff : s;
+        const isAll = String(node.fields.target || 'Player') === 'All';
+        if (!isAll && (th.noPlayer || th.playerSlot < 0)) return;
+        const target = isAll ? 0xff : s;
         if (!evName || this.remoteEventsThisTick >= MAX_REMOTE_EVENTS_PER_TICK) return;
         this.remoteEventsThisTick++;
         if (this.mode === 'solo') {
-          this.triggerClientEvent(s, evName, payload);
+          this.triggerClientEvent(isAll ? 0 : s, evName, payload);
         } else {
           this.hooks.onFireClient?.(target, evName, payload);
         }

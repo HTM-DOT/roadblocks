@@ -207,6 +207,7 @@ export class BloxPortalApp {
   private cancelPageAvatars: (() => void) | null = null;
   private cancelAvatarTabHydrate: (() => void) | null = null;
   private gamesSearchTimer = 0;
+  private topbarSearchTimers: number[] = [];
   private syncFrameId = 0;
   private pendingSync = { modeChooser: false, topbar: false, coldBanner: false, page: false };
 
@@ -257,14 +258,16 @@ export class BloxPortalApp {
       if (this.activeClient) return;
       const shouldRenderPage =
         !this.isSearchInputFocused() &&
-        (this.page === 'home' || this.page === 'games' || this.page === 'servers' || this.page === 'create' || this.page === 'catalog' || this.page === 'trades' || (this.page === 'game-detail' && this.detailTab === 'servers'));
+        (this.page === 'home' || this.page === 'games' || this.page === 'servers' || this.page === 'create' || (this.page === 'game-detail' && this.detailTab === 'servers'));
       this.scheduleSync({ modeChooser: true, topbar: true, coldBanner: true, page: shouldRenderPage });
     });
 
     this.unsubSessionExpired = platformApi.onSessionExpired((msg) => {
-      this.showToast(msg || 'Your session expired. Please sign in again.');
+      this.showToast(msg || 'Your session expired. Please sign in again.', 'error');
       this.renderTopbar();
-      this.renderPage();
+      if (!this.activeClient && !this.hasUnsavedStudioChanges()) {
+        this.renderPage();
+      }
     });
 
     this.exposePlatformAPI();
@@ -509,10 +512,21 @@ export class BloxPortalApp {
     this.modalHostEl.querySelector('#mc-offline')?.addEventListener('click', async () => {
       this.clearModal();
       await platformApi.chooseMode('offline');
-      if (this.page === 'people') this.page = 'home';
+      this.redirectIfOnlineOnlyRoute();
       this.renderTopbar();
       this.renderPage();
     });
+  }
+
+  private redirectIfOnlineOnlyRoute(): void {
+    if (this.page === 'people' || this.page === 'messages' || this.page === 'trades' || this.page === 'leaderboards') {
+      this.page = 'games';
+      const hash = '#/games';
+      if (window.location.hash !== hash) {
+        history.pushState(null, '', hash);
+      }
+      this.lastSyncedHash = hash;
+    }
   }
 
   /** Site banners and the seasonal theme decoration, published from the local admin portal. */
@@ -616,7 +630,11 @@ export class BloxPortalApp {
         </div>
       `;
       this.coldBannerEl.querySelector('#cb-offline')?.addEventListener('click', () => {
-        platformApi.chooseMode('offline');
+        void platformApi.chooseMode('offline').then(() => {
+          this.redirectIfOnlineOnlyRoute();
+          this.renderTopbar();
+          this.renderPage();
+        });
       });
     } else if (platformApi.isOnlineMode() && platformApi.mode === 'offline') {
       this.coldBannerEl.className = 'bg-[#991b1b] text-white text-xs border-b border-[#7f1d1d] px-4 py-1.5';
@@ -630,11 +648,24 @@ export class BloxPortalApp {
         </div>
       `;
       this.coldBannerEl.querySelector('#cb-retry')?.addEventListener('click', () => platformApi.connect());
-      this.coldBannerEl.querySelector('#cb-offline')?.addEventListener('click', () => platformApi.chooseMode('offline'));
+      this.coldBannerEl.querySelector('#cb-offline')?.addEventListener('click', () => {
+        void platformApi.chooseMode('offline').then(() => {
+          this.redirectIfOnlineOnlyRoute();
+          this.renderTopbar();
+          this.renderPage();
+        });
+      });
     } else {
       this.coldBannerEl.className = 'hidden';
       this.coldBannerEl.innerHTML = '';
     }
+  }
+
+  private clearTopbarSearchTimers(): void {
+    for (const timerId of this.topbarSearchTimers) {
+      window.clearTimeout(timerId);
+    }
+    this.topbarSearchTimers = [];
   }
 
   private cleanupDesktopSearchListeners(): void {
@@ -662,6 +693,7 @@ export class BloxPortalApp {
       if (buxEl) buxEl.textContent = `R$: ${fmtNum(platformApi.getActiveRoadbux())}`;
       return;
     }
+    this.clearTopbarSearchTimers();
     this.cleanupDesktopSearchListeners();
     const user = platformApi.currentUser;
     const uname = platformApi.getActiveUsername();
@@ -716,7 +748,7 @@ export class BloxPortalApp {
             ${!isOffline && user ? navBtn('trades', 'Trades', pendingTrades) : ''}
             ${navBtn('create', 'Create')}
             ${!isOffline ? navBtn('people', 'People', pendingFr) : ''}
-            ${navBtn('leaderboards', 'Ranks')}
+            ${!isOffline ? navBtn('leaderboards', 'Ranks') : ''}
             ${navBtn('avatar', 'Avatar')}
             ${navBtn('servers', isOffline ? 'LAN' : 'Servers')}
           </nav>
@@ -811,7 +843,7 @@ export class BloxPortalApp {
             ${navBtn('create', 'Create')}
             ${!isOffline ? navBtn('people', 'People', pendingFr) : ''}
             ${!isOffline && user ? navBtn('messages', 'Messages', unreadMsg) : ''}
-            ${navBtn('leaderboards', 'Ranks')}
+            ${!isOffline ? navBtn('leaderboards', 'Ranks') : ''}
             ${navBtn('avatar', 'Avatar')}
             ${navBtn('servers', isOffline ? 'LAN' : 'Servers')}
           </div>
@@ -874,11 +906,17 @@ export class BloxPortalApp {
         inputEl.removeAttribute('aria-activedescendant');
       };
       inputEl.addEventListener('input', () => {
-        window.clearTimeout(boxTimer);
+        if (boxTimer) {
+          window.clearTimeout(boxTimer);
+          this.topbarSearchTimers = this.topbarSearchTimers.filter((id) => id !== boxTimer);
+          boxTimer = 0;
+        }
         const mySeq = ++reqSeq;
         const q = inputEl.value.trim();
         if (!q) { hideResults(); resultsEl.innerHTML = ''; return; }
-        boxTimer = window.setTimeout(async () => {
+        const scheduled = window.setTimeout(async () => {
+          this.topbarSearchTimers = this.topbarSearchTimers.filter((id) => id !== scheduled);
+          if (boxTimer === scheduled) boxTimer = 0;
           try {
             const res = await platformApi.searchGlobal(q);
             if (mySeq !== reqSeq || !inputEl.isConnected || inputEl.value.trim() !== q) return;
@@ -919,6 +957,8 @@ export class BloxPortalApp {
             if (mySeq === reqSeq) hideResults();
           }
         }, 180);
+        boxTimer = scheduled;
+        this.topbarSearchTimers.push(scheduled);
       });
       container?.addEventListener('focusout', (ev: FocusEvent) => {
         const next = ev.relatedTarget as Node | null;
@@ -963,12 +1003,11 @@ export class BloxPortalApp {
       this.topbarEl.querySelector('#nav-mobile-search-results') as HTMLElement | null
     );
     const deskInput = this.topbarEl.querySelector('#nav-desktop-search') as HTMLInputElement | null;
-    bindSearchBox(
-      deskInput,
-      this.topbarEl.querySelector('#nav-desktop-search-results') as HTMLElement | null
-    );
+    const deskResults = this.topbarEl.querySelector('#nav-desktop-search-results') as HTMLElement | null;
+    bindSearchBox(deskInput, deskResults);
     deskInput?.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && this.desktopSearchOpen) {
+        if (deskResults && !deskResults.classList.contains('hidden')) return;
         this.desktopSearchOpen = false;
         this.cleanupDesktopSearchListeners();
         deskInput.blur();
@@ -1112,9 +1151,8 @@ export class BloxPortalApp {
     const currentHash = window.location.hash;
     if (currentHash === this.lastSyncedHash) return;
     if (this.hasUnsavedStudioChanges() && !currentHash.startsWith('#/studio')) {
-      const prevHash = this.lastSyncedHash || '#/studio';
       if (this.studioExitConfirming) {
-        history.pushState(null, '', prevHash);
+        history.forward();
         return;
       }
       this.studioExitConfirming = true;
@@ -1126,7 +1164,7 @@ export class BloxPortalApp {
       ).then((ok) => {
         this.studioExitConfirming = false;
         if (!ok) {
-          history.pushState(null, '', prevHash);
+          history.forward();
           return;
         }
         this.applyHistoryNavigation(currentHash);
@@ -1152,9 +1190,11 @@ export class BloxPortalApp {
     }
   }
 
-  private teardownActiveView(): void {
+  private teardownActiveView(keepModal = false, keepLaunchSeq = false): void {
     this.renderSeq++;
+    if (!keepLaunchSeq) this.launchSeq++;
     this.thumbHydrateSeq++;
+    if (!keepModal) this.clearModal(true);
     this.cleanupDesktopSearchListeners();
     window.clearTimeout(this.gamesSearchTimer);
     if (this.cancelPageAvatars) {
@@ -1173,9 +1213,9 @@ export class BloxPortalApp {
   }
 
   private renderPage(): void {
-    this.teardownActiveView();
     const routeKey = `${this.page}:${this.activePlaceId}:${this.activeProfileUsername}:${this.activeCatalogItemKey}:${this.messageComposeTo}`;
     const isRouteChange = routeKey !== this.lastRouteKey;
+    this.teardownActiveView(!isRouteChange, !isRouteChange);
     this.lastRouteKey = routeKey;
     const seq = ++this.renderSeq;
     const isStale = () => seq !== this.renderSeq;
@@ -1246,13 +1286,21 @@ export class BloxPortalApp {
       runAsyncView('People & Friends', async () => {
         const { renderPeopleDirectoryView } = await import('./socialViews');
         if (isStale()) return;
-        await renderPeopleDirectoryView(this.mainEl, '', this.socialCallbacks(), isStale);
+        const cleanup: unknown = await renderPeopleDirectoryView(this.mainEl, '', this.socialCallbacks(), isStale);
+        if (typeof cleanup === 'function') {
+          if (isStale()) (cleanup as () => void)();
+          else this.activeCleanup = cleanup as () => void;
+        }
       });
     } else if (this.page === 'user-profile') {
       runAsyncView('Player Profile', async () => {
         const { renderUserProfileView } = await import('./socialViews');
         if (isStale()) return;
-        await renderUserProfileView(this.mainEl, this.activeProfileUsername, this.socialCallbacks(), isStale);
+        const cleanup: unknown = await renderUserProfileView(this.mainEl, this.activeProfileUsername, this.socialCallbacks(), isStale);
+        if (typeof cleanup === 'function') {
+          if (isStale()) (cleanup as () => void)();
+          else this.activeCleanup = cleanup as () => void;
+        }
       });
     } else if (this.page === 'messages') {
       runAsyncView('Messages', () => renderMessagesView(this.mainEl, this.messageComposeTo, this.platformCallbacks(), isStale));
@@ -1260,7 +1308,7 @@ export class BloxPortalApp {
       runAsyncView('Limited Trades', async () => {
         const { renderTradesPageView } = await import('./tradeViews');
         if (isStale()) return;
-        await renderTradesPageView(this.mainEl, {
+        const cleanup: unknown = await renderTradesPageView(this.mainEl, {
           onOpenItem: (itemKey) => this.navigate('catalog-item', { itemKey }),
           onOpenUser: (username) => this.navigate('user-profile', { username }),
           onToast: (m) => this.showToast(m),
@@ -1279,9 +1327,19 @@ export class BloxPortalApp {
             }, prefill);
           },
         }, isStale);
+        if (typeof cleanup === 'function') {
+          if (isStale()) (cleanup as () => void)();
+          else this.activeCleanup = cleanup as () => void;
+        }
       });
     } else if (this.page === 'leaderboards') {
-      runAsyncView('Global Leaderboards', () => renderLeaderboardsView(this.mainEl, this.platformCallbacks(), isStale));
+      runAsyncView('Global Leaderboards', async () => {
+        const cleanup: unknown = await renderLeaderboardsView(this.mainEl, this.platformCallbacks(), isStale);
+        if (typeof cleanup === 'function') {
+          if (isStale()) (cleanup as () => void)();
+          else this.activeCleanup = cleanup as () => void;
+        }
+      });
     } else if (this.page === 'avatar') {
       this.renderAvatarPage();
     } else {
@@ -1379,10 +1437,14 @@ export class BloxPortalApp {
       onOpenPlace: (placeId: string) => this.navigate('game-detail', { placeId }),
       onOpenCatalogItem: (itemKey: string) => this.navigate('catalog-item', { itemKey }),
       onJoinWsRoom: async (placeId: string, roomId: string) => {
+        const myLaunch = ++this.launchSeq;
+        const startPage = this.page;
         try {
           const comm = PLACE_BY_ID[placeId as PlaceId] ? null : await platformApi.fetchPlaceFull(placeId);
+          if (myLaunch !== this.launchSeq || this.page !== startPage) return;
           this.launchGame({ placeId, mode: 'ws-join', wsServerId: roomId, customPlace: comm || undefined });
         } catch (err) {
+          if (myLaunch !== this.launchSeq) return;
           this.showToast((err as Error).message || 'Failed to join room.', 'error');
         }
       },
@@ -1700,14 +1762,21 @@ export class BloxPortalApp {
       homeAvatarBox.addEventListener('click', openAv);
       bindKeyActivate(homeAvatarBox, openAv);
     }
+    const homeRenderSeq = this.renderSeq;
     wireDailyQuestsCard(
       this.mainEl,
       () => {
         if (!isOffline && !user) { this.openAuthModal(); return; }
         this.clearModal();
-        this.activeModalCleanup = openTradeCurrencyModal(this.modalHostEl, () => { this.renderTopbar(); this.renderHomePage(); }, (m) => this.showToast(m));
+        this.activeModalCleanup = openTradeCurrencyModal(this.modalHostEl, () => {
+          this.renderTopbar();
+          if (this.page === 'home' && homeRenderSeq === this.renderSeq) this.renderHomePage();
+        }, (m) => this.showToast(m));
       },
-      () => { this.renderTopbar(); this.renderHomePage(); },
+      () => {
+        this.renderTopbar();
+        if (this.page === 'home' && homeRenderSeq === this.renderSeq) this.renderHomePage();
+      },
       (m) => this.showToast(m)
     );
     this.mainEl.querySelector('#home-play-xr')?.addEventListener('click', () => this.playBestServer(quickPlayId));
@@ -1736,8 +1805,10 @@ export class BloxPortalApp {
         submitBtn.setAttribute('aria-busy', 'true');
         submitBtn.textContent = 'Posting...';
       }
+      const mySeq = this.renderSeq;
       try {
         await platformApi.postFeed(inp.value);
+        if (this.page !== 'home' || mySeq !== this.renderSeq) return;
         inp.value = '';
         this.renderHomePage();
       } catch (err) {
@@ -1767,11 +1838,15 @@ export class BloxPortalApp {
         b.disabled = true;
         b.setAttribute('aria-busy', 'true');
         b.textContent = 'Joining...';
+        const myLaunch = ++this.launchSeq;
+        const startPage = this.page;
         try {
           const pid = b.dataset.followPlace!;
           const comm = PLACE_BY_ID[pid as PlaceId] ? null : await platformApi.fetchPlaceFull(pid);
+          if (myLaunch !== this.launchSeq || this.page !== startPage) return;
           this.launchGame({ placeId: pid, mode: 'ws-join', wsServerId: b.dataset.followRoom!, customPlace: comm || undefined });
         } catch (err) {
+          if (myLaunch !== this.launchSeq) return;
           this.showToast((err as Error).message || 'Failed to join friend.', 'error');
         } finally {
           if (b.isConnected) {
@@ -2102,18 +2177,22 @@ export class BloxPortalApp {
     const step = async () => {
       if (seq !== this.thumbHydrateSeq || !scope.isConnected || idx >= needed.length) return;
       const pid = needed[idx++];
-      const thumbMod = await loadThumbnails();
-      if (seq !== this.thumbHydrateSeq || !scope.isConnected) return;
-      const url = await thumbMod.renderPlaceHeroThumbnail(pid);
-      if (seq !== this.thumbHydrateSeq || !scope.isConnected) return;
-      if (url) {
-        scope.querySelectorAll<HTMLImageElement>(`img[data-thumb-place="${pid}"]`).forEach((img) => {
-          img.src = url;
-          img.classList.remove('opacity-0');
-        });
-        scope.querySelectorAll<HTMLElement>(`[data-shimmer="${pid}"]`).forEach((sh) => sh.remove());
+      try {
+        const thumbMod = await loadThumbnails();
+        if (seq !== this.thumbHydrateSeq || !scope.isConnected) return;
+        const url = await thumbMod.renderPlaceHeroThumbnail(pid);
+        if (seq !== this.thumbHydrateSeq || !scope.isConnected) return;
+        if (url) {
+          scope.querySelectorAll<HTMLImageElement>(`img[data-thumb-place="${pid}"]`).forEach((img) => {
+            img.src = url;
+            img.classList.remove('opacity-0');
+          });
+          scope.querySelectorAll<HTMLElement>(`[data-shimmer="${pid}"]`).forEach((sh) => sh.remove());
+        }
+      } catch {
+        // Ignore single thumbnail error so subsequent cards still hydrate.
       }
-      if (idx < needed.length) window.setTimeout(step, 16);
+      if (seq === this.thumbHydrateSeq && scope.isConnected && idx < needed.length) window.setTimeout(step, 16);
     };
     window.setTimeout(step, 10);
   }
@@ -2257,6 +2336,7 @@ export class BloxPortalApp {
       const forkBtn = this.mainEl.querySelector<HTMLButtonElement>('#gd-fork-studio');
       forkBtn?.addEventListener('click', async () => {
         if (forkBtn.disabled) return;
+        const mySeq = this.renderSeq;
         const origLabel = forkBtn.textContent || 'Fork in Studio';
         forkBtn.disabled = true;
         forkBtn.setAttribute('aria-busy', 'true');
@@ -2264,6 +2344,7 @@ export class BloxPortalApp {
         try {
           if (official) {
             const rec = await loadOfficialPlaceRecord(official.id);
+            if (this.page !== 'game-detail' || mySeq !== this.renderSeq) return;
             if (!rec) {
               this.showToast('Could not load place data to fork.', 'error');
               return;
@@ -2278,6 +2359,7 @@ export class BloxPortalApp {
             this.navigate('studio', { studioPlace: remixDraft });
           } else if (community && !community.copyLocked) {
             const full = await platformApi.fetchPlaceFull(community.id);
+            if (this.page !== 'game-detail' || mySeq !== this.renderSeq) return;
             if (!full) {
               this.showToast('Could not load place data to fork.', 'error');
               return;
@@ -2306,12 +2388,14 @@ export class BloxPortalApp {
       const editBtn = this.mainEl.querySelector<HTMLButtonElement>('#gd-edit-studio');
       editBtn?.addEventListener('click', async () => {
         if (editBtn.disabled) return;
+        const mySeq = this.renderSeq;
         const origLabel = editBtn.textContent || 'Edit in Studio';
         editBtn.disabled = true;
         editBtn.setAttribute('aria-busy', 'true');
         editBtn.textContent = 'Opening...';
         try {
           const full = await platformApi.fetchPlaceFull(community.id);
+          if (this.page !== 'game-detail' || mySeq !== this.renderSeq) return;
           if (!full) {
             this.showToast('Could not load place for editing.', 'error');
             return;
@@ -2335,10 +2419,12 @@ export class BloxPortalApp {
         if (!platformApi.isOnline()) { this.showToast('Connect to Roadblocks Online to favorite places.'); return; }
         if (!platformApi.currentUser) { this.showToast('Sign in to favorite places.'); this.openAuthModal(); return; }
       }
+      const placeId = this.activePlaceId;
       favBtn.disabled = true;
       try {
         const nowFav = await platformApi.favoritePlace(this.activePlaceId);
         this.showToast(nowFav ? `Added "${title}" to Favorites.` : `Removed "${title}" from Favorites.`);
+        if (this.page !== 'game-detail' || this.activePlaceId !== placeId) return;
         this.renderGameDetailPage();
       } catch (err) {
         if (favBtn.isConnected) favBtn.disabled = false;
@@ -2363,12 +2449,14 @@ export class BloxPortalApp {
         if (trimmed !== '' && !Number.isNaN(Number(trimmed)) && Number.isFinite(Number(trimmed))) return Number(trimmed);
         return raw;
       };
+      let dsLoadSeq = 0;
       const loadDataStorePanel = async () => {
         if (!dsContent || !dsContent.isConnected) return;
+        const myDsSeq = ++dsLoadSeq;
         dsContent.innerHTML = `<div class="text-rb-text-3">Loading DataStore...</div>`;
         try {
           const snap = await platformApi.fetchPlaceDataStore(community.id);
-          if (!dsContent.isConnected) return;
+          if (myDsSeq !== dsLoadSeq || !dsContent.isConnected) return;
           const globalEntries = Object.entries(snap.globals || {});
           const boardEntries = Object.entries(snap.leaderboards || {});
           dsContent.innerHTML = `
@@ -2465,21 +2553,24 @@ export class BloxPortalApp {
               if (btn.disabled) return;
               const uid = btn.dataset.dsDelU || '';
               const key = btn.dataset.dsDelK || '';
-              if (!(await rbConfirm('Delete Key', `Delete key "${key}" for user "${uid}"?`, 'Delete', true))) return;
-              if (!btn.isConnected || !dsContent.isConnected) return;
               btn.disabled = true;
               btn.setAttribute('aria-busy', 'true');
+              let done = false;
               try {
+                if (!(await rbConfirm('Delete Key', `Delete key "${key}" for user "${uid}"?`, 'Delete', true))) return;
+                if (!btn.isConnected || !dsContent.isConnected) return;
                 await platformApi.deletePlacePlayerDataKey(community.id, uid, key);
+                done = true;
                 if (!dsContent.isConnected) return;
                 this.showToast(`Deleted key "${key}".`);
                 void loadDataStorePanel();
               } catch (err) {
-                if (btn.isConnected) {
+                if (dsContent.isConnected) this.showToast((err as Error).message);
+              } finally {
+                if (!done && btn.isConnected) {
                   btn.disabled = false;
                   btn.removeAttribute('aria-busy');
                 }
-                if (dsContent.isConnected) this.showToast((err as Error).message);
               }
             });
           });
@@ -2487,21 +2578,24 @@ export class BloxPortalApp {
             btn.addEventListener('click', async () => {
               if (btn.disabled) return;
               const bk = btn.dataset.dsClearBoard || '';
-              if (!(await rbConfirm('Clear Leaderboard', `Clear all scores on leaderboard "${bk}"?`, 'Clear', true))) return;
-              if (!btn.isConnected || !dsContent.isConnected) return;
               btn.disabled = true;
               btn.setAttribute('aria-busy', 'true');
+              let done = false;
               try {
+                if (!(await rbConfirm('Clear Leaderboard', `Clear all scores on leaderboard "${bk}"?`, 'Clear', true))) return;
+                if (!btn.isConnected || !dsContent.isConnected) return;
                 await platformApi.clearPlaceLeaderboard(community.id, bk);
+                done = true;
                 if (!dsContent.isConnected) return;
                 this.showToast(`Cleared leaderboard "${bk}".`);
                 void loadDataStorePanel();
               } catch (err) {
-                if (btn.isConnected) {
+                if (dsContent.isConnected) this.showToast((err as Error).message);
+              } finally {
+                if (!done && btn.isConnected) {
                   btn.disabled = false;
                   btn.removeAttribute('aria-busy');
                 }
-                if (dsContent.isConnected) this.showToast((err as Error).message);
               }
             });
           });
@@ -2532,6 +2626,7 @@ export class BloxPortalApp {
             }
           });
         } catch (err) {
+          if (myDsSeq !== dsLoadSeq || !dsContent.isConnected) return;
           dsContent.innerHTML = `<div class="text-[#b91c1c] font-bold">${esc((err as Error).message || 'Failed to load DataStore.')}</div>`;
         }
       };
@@ -2712,11 +2807,33 @@ export class BloxPortalApp {
         this.playSoloPlace(pid);
       });
       body.querySelector('#srv-p2p-wiz')?.addEventListener('click', () => this.openP2PWizardModal(pid));
-      body.querySelector('#srv-join-code')?.addEventListener('click', async () => {
+      const srvJoinBtn = body.querySelector<HTMLButtonElement>('#srv-join-code');
+      srvJoinBtn?.addEventListener('click', async () => {
+        if (srvJoinBtn.disabled) return;
         const code = (body.querySelector('#srv-room-code') as HTMLInputElement).value.trim().toUpperCase();
-        const found = await this.discovery.lookupLanByRoomCode(code);
-        if (found) this.launchGame({ placeId: found.placeId, mode: found.transport === 'local-tab' ? 'join-tab' : 'join-lan', targetServer: found });
-        else this.showToast(`Room code "${code}" not found.`);
+        if (!code) {
+          this.showToast('Enter a room code to join.', 'info');
+          return;
+        }
+        const origLabel = srvJoinBtn.textContent || 'Join Code';
+        srvJoinBtn.disabled = true;
+        srvJoinBtn.setAttribute('aria-busy', 'true');
+        try {
+          const found = await this.discovery.lookupLanByRoomCode(code);
+          if (tabSeq !== this.detailTabSeq || renderSeq !== this.renderSeq || !body.isConnected) return;
+          if (found) this.launchGame({ placeId: found.placeId, mode: found.transport === 'local-tab' ? 'join-tab' : 'join-lan', targetServer: found });
+          else this.showToast(`Room code "${code}" not found.`);
+        } catch (err) {
+          if (tabSeq === this.detailTabSeq && renderSeq === this.renderSeq) {
+            this.showToast((err as Error).message || 'Failed to look up room code.', 'error');
+          }
+        } finally {
+          if (srvJoinBtn.isConnected) {
+            srvJoinBtn.disabled = false;
+            srvJoinBtn.removeAttribute('aria-busy');
+            srvJoinBtn.textContent = origLabel;
+          }
+        }
       });
       this.wireUnifiedJoinButtons(body);
     } else if (this.detailTab === 'gamepasses') {
@@ -2793,21 +2910,26 @@ export class BloxPortalApp {
               }
               const gp = visiblePasses.find((x) => x.id === btn.dataset.gpBuy);
               if (!gp) return;
-              if (!(await rbConfirm('Buy Gamepass', `Buy "${gp.name}" for ${fmtNum(gp.priceBux)} R$?`, 'Buy'))) return;
               btn.disabled = true;
-              btn.textContent = 'Buying...';
+              let bought = false;
               try {
+                if (!(await rbConfirm('Buy Gamepass', `Buy "${gp.name}" for ${fmtNum(gp.priceBux)} R$?`, 'Buy'))) return;
+                if (isStale()) return;
+                btn.textContent = 'Buying...';
                 await platformApi.buyPlaceGamepass(gp.id);
+                bought = true;
                 uiSound('uiPurchase');
                 this.showToast(`Purchased "${gp.name}"!`, 'success');
                 this.renderTopbar();
+                if (isStale()) return;
                 void loadPasses();
               } catch (err) {
-                if (btn.isConnected) {
+                this.showToast((err as Error).message || 'Failed to buy gamepass.');
+              } finally {
+                if (!bought && btn.isConnected) {
                   btn.disabled = false;
                   btn.textContent = 'Buy';
                 }
-                this.showToast((err as Error).message || 'Failed to buy gamepass.');
               }
             });
           });
@@ -2821,6 +2943,7 @@ export class BloxPortalApp {
               try {
                 await platformApi.updatePlaceGamepass(passId, { active: !wasActive });
                 this.showToast(wasActive ? 'Gamepass disabled.' : 'Gamepass enabled.', 'info');
+                if (isStale()) return;
                 void loadPasses();
               } catch (err) {
                 if (btn.isConnected) btn.disabled = false;
@@ -2833,20 +2956,25 @@ export class BloxPortalApp {
               if (btn.disabled) return;
               const passId = btn.dataset.gpDel!;
               const gpName = btn.dataset.gpName || 'this gamepass';
-              if (!(await rbConfirm('Delete Gamepass', `Permanently delete "${gpName}"?`, 'Delete', true))) return;
-              const apiExt = platformApi as unknown as { deletePlaceGamepass?: (id: string) => Promise<void> };
-              if (typeof apiExt.deletePlaceGamepass !== 'function') {
-                this.showToast('Deleting gamepasses is not available on this server right now.', 'error');
-                return;
-              }
               btn.disabled = true;
+              let deleted = false;
               try {
+                if (!(await rbConfirm('Delete Gamepass', `Permanently delete "${gpName}"?`, 'Delete', true))) return;
+                if (isStale()) return;
+                const apiExt = platformApi as unknown as { deletePlaceGamepass?: (id: string) => Promise<void> };
+                if (typeof apiExt.deletePlaceGamepass !== 'function') {
+                  this.showToast('Deleting gamepasses is not available on this server right now.', 'error');
+                  return;
+                }
                 await apiExt.deletePlaceGamepass(passId);
+                deleted = true;
                 this.showToast(`Deleted gamepass "${gpName}".`, 'success');
+                if (isStale()) return;
                 void loadPasses();
               } catch (err) {
-                if (btn.isConnected) btn.disabled = false;
                 this.showToast((err as Error).message || 'Failed to delete gamepass.', 'error');
+              } finally {
+                if (!deleted && btn.isConnected) btn.disabled = false;
               }
             });
           });
@@ -2867,6 +2995,7 @@ export class BloxPortalApp {
             try {
               const created = await platformApi.createPlaceGamepass(pid, { name, description, priceBux });
               this.showToast(`Created gamepass "${created.name}"!`);
+              if (isStale()) return;
               void loadPasses();
             } catch (err) {
               if (submitBtn && submitBtn.isConnected) { submitBtn.disabled = false; submitBtn.textContent = 'Create Gamepass'; }
@@ -2912,8 +3041,9 @@ export class BloxPortalApp {
           return;
         }
         if (isStale()) return;
-        const scores = onlineData?.scores?.length ? onlineData.scores : (official ? store.get().highScores[official.id] || [] : []);
-        const comments = onlineData?.comments?.length ? onlineData.comments : (official ? store.get().guestbook[official.id] || [] : []);
+        const isOff = platformApi.isOfflineMode();
+        const scores = !isOff ? (onlineData?.scores || []) : (official ? store.get().highScores[official.id] || [] : []);
+        const comments = !isOff ? (onlineData?.comments || []) : (official ? store.get().guestbook[official.id] || [] : []);
 
         body.innerHTML = `
           <div class="grid grid-cols-1 md:grid-cols-2 gap-5 text-xs">
@@ -2983,18 +3113,22 @@ export class BloxPortalApp {
           btn.addEventListener('click', async () => {
             if (btn.disabled) return;
             const cid = btn.dataset.delGbComment!;
-            if (!(await rbConfirm('Delete Comment', 'Remove your guestbook comment?', 'Delete', true))) return;
             btn.disabled = true;
             btn.setAttribute('aria-busy', 'true');
+            let deleted = false;
             try {
+              if (!(await rbConfirm('Delete Comment', 'Remove your guestbook comment?', 'Delete', true))) return;
+              if (isStale()) return;
               await platformApi.deletePlaceGuestbookComment(pid, cid);
+              deleted = true;
               if (!isStale()) void loadGb();
             } catch (err) {
-              if (btn.isConnected) {
+              this.showToast((err as Error).message || 'Failed to delete comment.', 'error');
+            } finally {
+              if (!deleted && btn.isConnected) {
                 btn.disabled = false;
                 btn.removeAttribute('aria-busy');
               }
-              this.showToast((err as Error).message || 'Failed to delete comment.', 'error');
             }
           });
         });
@@ -3093,14 +3227,18 @@ export class BloxPortalApp {
         btn.disabled = true;
         btn.setAttribute('aria-busy', 'true');
         btn.textContent = 'Joining...';
+        const myLaunch = ++this.launchSeq;
+        const startPage = this.page;
         try {
           const comm = PLACE_BY_ID[srv.placeId as PlaceId] ? null : await platformApi.fetchPlaceFull(srv.placeId);
+          if (myLaunch !== this.launchSeq || this.page !== startPage) return;
           if (srv.transport === 'online') {
             this.launchGame({ placeId: srv.placeId, mode: 'ws-join', wsServerId: srv.serverId, customPlace: comm || undefined });
           } else if (srv.rawLocal) {
             this.launchGame({ placeId: srv.placeId, mode: srv.transport === 'local-tab' ? 'join-tab' : 'join-lan', targetServer: srv.rawLocal, customPlace: comm || undefined });
           }
         } catch (err) {
+          if (myLaunch !== this.launchSeq) return;
           this.showToast((err as Error).message || 'Failed to join server.', 'error');
         } finally {
           if (btn.isConnected) {
@@ -3263,12 +3401,14 @@ export class BloxPortalApp {
         });
       });
     });
+    const isAvatarDisposed = () => avatarDisposed;
     this.mainEl.querySelectorAll<HTMLButtonElement>('[data-preset]').forEach((b) => {
       b.addEventListener('click', async () => {
         const pr = CLASSIC_AVATAR_PRESETS[Number(b.dataset.preset)];
         if (!pr) return;
         await applyAvatar({ ...pr.config }, null);
-        this.renderAvatarTabBody(applyAvatar);
+        if (avatarDisposed) return;
+        this.renderAvatarTabBody(applyAvatar, isAvatarDisposed);
       });
     });
     this.mainEl.querySelectorAll<HTMLButtonElement>('[data-atab]').forEach((b) => {
@@ -3280,12 +3420,12 @@ export class BloxPortalApp {
           x.className = `rbx-tab-btn ${active ? 'rbx-tab-btn-active' : ''}`;
         });
         this.mainEl.querySelector('#av-search-bar')?.classList.toggle('hidden', this.avatarTab === 'colors');
-        this.renderAvatarTabBody(applyAvatar);
+        this.renderAvatarTabBody(applyAvatar, isAvatarDisposed);
       });
     });
     this.mainEl.querySelector('#av-wardrobe-search')?.addEventListener('input', (e) => {
       this.avatarSearch = (e.target as HTMLInputElement).value;
-      this.renderAvatarTabBody(applyAvatar);
+      this.renderAvatarTabBody(applyAvatar, isAvatarDisposed);
     });
 
     const wireOutfits = () => {
@@ -3311,6 +3451,7 @@ export class BloxPortalApp {
         try {
           const saved = await platformApi.saveCurrentOutfit(inp.value);
           this.showToast(`Saved outfit "${saved.name}"!`);
+          if (avatarDisposed) return;
           wireOutfits();
         } catch (err) {
           this.showToast((err as Error).message);
@@ -3327,7 +3468,8 @@ export class BloxPortalApp {
           const found = platformApi.getActiveOutfits().find((o) => o.id === btn.dataset.wearOutfit);
           if (!found) return;
           await applyAvatar({ ...found.avatar }, found.customTShirtId ?? null);
-          this.renderAvatarTabBody(applyAvatar);
+          if (avatarDisposed) return;
+          this.renderAvatarTabBody(applyAvatar, isAvatarDisposed);
           this.showToast(`Equipped "${found.name}"!`);
         });
       });
@@ -3337,6 +3479,7 @@ export class BloxPortalApp {
           const found = platformApi.getActiveOutfits().find((o) => o.id === btn.dataset.renameOutfit);
           if (!found) return;
           this.clearModal();
+          const myModalSeq = this.modalSeq;
           this.modalHostEl.innerHTML = `
             <div id="ro-backdrop" class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
               <div role="dialog" aria-modal="true" aria-label="Rename Outfit" class="w-full max-w-sm rbx-panel overflow-hidden text-xs">
@@ -3420,27 +3563,62 @@ export class BloxPortalApp {
                 submitBtn.disabled = false;
                 submitBtn.removeAttribute('aria-busy');
               }
-              close();
-              wireOutfits();
+              if (this.modalSeq === myModalSeq) close();
+              if (!avatarDisposed) wireOutfits();
             }
           });
         });
       });
       host.querySelectorAll<HTMLButtonElement>('[data-update-outfit]').forEach((btn) => {
         btn.addEventListener('click', async () => {
+          if (btn.disabled) return;
           if (!platformApi.isOfflineMode() && !platformApi.currentUser) { this.openAuthModal(); return; }
           const found = platformApi.getActiveOutfits().find((o) => o.id === btn.dataset.updateOutfit);
           if (!found) return;
-          if (!(await rbConfirm('Update Outfit', `Overwrite "${found.name}" with your current avatar?`, 'Update'))) return;
           btn.disabled = true;
+          btn.setAttribute('aria-busy', 'true');
+          let updated = false;
           try {
-            await platformApi.deleteSavedOutfit(found.id);
-            await platformApi.saveCurrentOutfit(found.name);
+            if (!(await rbConfirm('Update Outfit', `Overwrite "${found.name}" with your current avatar?`, 'Update'))) return;
+            if (avatarDisposed) return;
+            const atSlotCap = platformApi.getActiveOutfits().length >= MAX_SAVED_OUTFITS;
+            if (atSlotCap) {
+              const prevAv = platformApi.getActiveAvatar();
+              const prevCustomId = platformApi.isOfflineMode() ? store.get().customTShirtId : (platformApi.currentUser?.customTShirtId ?? null);
+              await platformApi.deleteSavedOutfit(found.id);
+              try {
+                await platformApi.saveCurrentOutfit(found.name);
+              } catch (saveErr) {
+                try {
+                  await platformApi.updateProfile({ avatar: { ...found.avatar }, customTShirtId: found.customTShirtId ?? null });
+                  await platformApi.saveCurrentOutfit(found.name);
+                } catch {
+                  // Best-effort rollback
+                } finally {
+                  await platformApi.updateProfile({ avatar: prevAv, customTShirtId: prevCustomId }).catch(() => {});
+                }
+                throw saveErr;
+              }
+            } else {
+              const savedNew = await platformApi.saveCurrentOutfit(found.name);
+              try {
+                await platformApi.deleteSavedOutfit(found.id);
+              } catch (delErr) {
+                await platformApi.deleteSavedOutfit(savedNew.id).catch(() => {});
+                throw delErr;
+              }
+            }
+            updated = true;
             this.showToast(`Updated outfit "${found.name}".`);
-            wireOutfits();
+            if (!avatarDisposed) wireOutfits();
           } catch (err) {
             this.showToast((err as Error).message || 'Failed to update outfit.');
-            wireOutfits();
+            if (!avatarDisposed) wireOutfits();
+          } finally {
+            if (!updated && !avatarDisposed && btn.isConnected) {
+              btn.disabled = false;
+              btn.removeAttribute('aria-busy');
+            }
           }
         });
       });
@@ -3450,21 +3628,29 @@ export class BloxPortalApp {
           const outfitId = btn.dataset.delOutfit!;
           const found = platformApi.getActiveOutfits().find((o) => o.id === outfitId);
           const outfitName = found?.name || btn.dataset.delOutfitName || 'this outfit';
-          if (!(await rbConfirm('Delete Outfit', `Delete saved outfit "${outfitName}"? This cannot be undone.`, 'Delete', true))) return;
           btn.disabled = true;
+          btn.setAttribute('aria-busy', 'true');
+          let deleted = false;
           try {
+            if (!(await rbConfirm('Delete Outfit', `Delete saved outfit "${outfitName}"? This cannot be undone.`, 'Delete', true))) return;
+            if (avatarDisposed) return;
             await platformApi.deleteSavedOutfit(outfitId);
+            deleted = true;
             this.showToast(`Deleted outfit "${outfitName}".`);
-            wireOutfits();
+            if (!avatarDisposed) wireOutfits();
           } catch (err) {
-            if (btn.isConnected) btn.disabled = false;
             this.showToast((err as Error).message);
+          } finally {
+            if (!deleted && !avatarDisposed && btn.isConnected) {
+              btn.disabled = false;
+              btn.removeAttribute('aria-busy');
+            }
           }
         });
       });
     };
     wireOutfits();
-    this.renderAvatarTabBody(applyAvatar);
+    this.renderAvatarTabBody(applyAvatar, isAvatarDisposed);
   }
 
   /** One item tile, same pattern as community T-shirts: preview thumbnail with the name beside it. Wear tile when owned, shop tile when not. */
@@ -3510,12 +3696,16 @@ export class BloxPortalApp {
     return ids.map((id) => pool.find((x) => x.id === id)).filter((x): x is T => !!x);
   }
 
-  private renderAvatarTabBody(applyAvatar: (next: AvatarConfig, customId?: string | null) => Promise<void>): void {
+  private renderAvatarTabBody(
+    applyAvatar: (next: AvatarConfig, customId?: string | null) => Promise<void>,
+    isDisposed: () => boolean = () => false
+  ): void {
     if (this.cancelAvatarTabHydrate) {
       this.cancelAvatarTabHydrate();
       this.cancelAvatarTabHydrate = null;
     }
-    const body = this.mainEl.querySelector('#avatar-tab-body') as HTMLElement;
+    const body = this.mainEl.querySelector('#avatar-tab-body') as HTMLElement | null;
+    if (!body) return;
     const av = platformApi.getActiveAvatar();
     const u = platformApi.currentUser;
     const baseMannequin = defaultAvatar();
@@ -3556,10 +3746,11 @@ export class BloxPortalApp {
           </div>
         </div>
       `;
-      body.querySelectorAll<HTMLButtonElement>('[data-part]').forEach((b) => b.addEventListener('click', () => { this.selectedPart = b.dataset.part as BodyPartKey; this.renderAvatarTabBody(applyAvatar); }));
+      body.querySelectorAll<HTMLButtonElement>('[data-part]').forEach((b) => b.addEventListener('click', () => { this.selectedPart = b.dataset.part as BodyPartKey; this.renderAvatarTabBody(applyAvatar, isDisposed); }));
       body.querySelectorAll<HTMLButtonElement>('[data-swatch]').forEach((b) => b.addEventListener('click', async () => {
         await applyAvatar({ ...platformApi.getActiveAvatar(), [this.selectedPart]: Number(b.dataset.swatch) });
-        this.renderAvatarTabBody(applyAvatar);
+        if (isDisposed()) return;
+        this.renderAvatarTabBody(applyAvatar, isDisposed);
       }));
     } else if (this.avatarTab === 'faces') {
       const q = this.avatarSearch.trim().toLowerCase();
@@ -3577,7 +3768,7 @@ export class BloxPortalApp {
         }),
         q ? 'No owned faces match your search.' : "You don't own any faces yet.",
       );
-      body.querySelectorAll<HTMLButtonElement>('[data-wear-face]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), face: Number(b.dataset.wearFace) }); this.renderAvatarTabBody(applyAvatar); }));
+      body.querySelectorAll<HTMLButtonElement>('[data-wear-face]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), face: Number(b.dataset.wearFace) }); if (isDisposed()) return; this.renderAvatarTabBody(applyAvatar, isDisposed); }));
       body.querySelectorAll<HTMLButtonElement>('[data-shop-item]').forEach((b) => b.addEventListener('click', () => this.navigate('catalog-item', { itemKey: b.dataset.shopItem! })));
     } else if (this.avatarTab === 'hats') {
       const q = this.avatarSearch.trim().toLowerCase();
@@ -3595,7 +3786,7 @@ export class BloxPortalApp {
         }),
         q ? 'No owned hats match your search.' : "You don't own any hats yet.",
       );
-      body.querySelectorAll<HTMLButtonElement>('[data-wear-hat]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), hat: Number(b.dataset.wearHat) }); this.renderAvatarTabBody(applyAvatar); }));
+      body.querySelectorAll<HTMLButtonElement>('[data-wear-hat]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), hat: Number(b.dataset.wearHat) }); if (isDisposed()) return; this.renderAvatarTabBody(applyAvatar, isDisposed); }));
       body.querySelectorAll<HTMLButtonElement>('[data-shop-item]').forEach((b) => b.addEventListener('click', () => this.navigate('catalog-item', { itemKey: b.dataset.shopItem! })));
     } else {
       const q = this.avatarSearch.trim().toLowerCase();
@@ -3623,8 +3814,8 @@ export class BloxPortalApp {
         }),
         q ? 'No owned T-shirts match your search.' : "You don't own any T-shirts yet.",
       );
-      body.querySelectorAll<HTMLButtonElement>('[data-wear-custom]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), tshirt: 0 }, b.dataset.wearCustom!); this.renderAvatarTabBody(applyAvatar); }));
-      body.querySelectorAll<HTMLButtonElement>('[data-wear-tsh]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), tshirt: Number(b.dataset.wearTsh) }, null); this.renderAvatarTabBody(applyAvatar); }));
+      body.querySelectorAll<HTMLButtonElement>('[data-wear-custom]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), tshirt: 0 }, b.dataset.wearCustom!); if (isDisposed()) return; this.renderAvatarTabBody(applyAvatar, isDisposed); }));
+      body.querySelectorAll<HTMLButtonElement>('[data-wear-tsh]').forEach((b) => b.addEventListener('click', async () => { await applyAvatar({ ...platformApi.getActiveAvatar(), tshirt: Number(b.dataset.wearTsh) }, null); if (isDisposed()) return; this.renderAvatarTabBody(applyAvatar, isDisposed); }));
       body.querySelectorAll<HTMLButtonElement>('[data-shop-item]').forEach((b) => b.addEventListener('click', () => this.navigate('catalog-item', { itemKey: b.dataset.shopItem! })));
     }
 
@@ -3770,6 +3961,7 @@ export class BloxPortalApp {
     };
     const render = () => {
       this.clearModal();
+      const myModalSeq = this.modalSeq;
       this.modalHostEl.innerHTML = `
         <div id="am-backdrop" class="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4">
           <div role="dialog" aria-modal="true" aria-label="Roadblocks Account" class="w-full max-w-md rbx-panel overflow-hidden">
@@ -3785,7 +3977,7 @@ export class BloxPortalApp {
               ${!platformApi.isOnline() ? `<div class="bg-[#fef3c7] border border-[#f59e0b] text-[#92400e] p-2 rounded">Server is currently Offline. You can play as Guest offline or configure your server URL.</div>` : ''}
               <div>
                 <label for="am-user" class="block font-bold mb-1">Username (3–18 letters/numbers/_)</label>
-                <input id="am-user" type="text" required maxlength="18" class="w-full rb-input px-2.5 py-1.5" />
+                <input id="am-user" type="text" required minlength="3" maxlength="18" class="w-full rb-input px-2.5 py-1.5" />
               </div>
               <div>
                 <label for="am-pass" class="block font-bold mb-1">Password</label>
@@ -3840,13 +4032,17 @@ export class BloxPortalApp {
             this.showToast(`Signed in as ${res.user.username}`);
           }
           succeeded = true;
-          this.clearModal();
+          if (this.modalSeq === myModalSeq) {
+            this.clearModal();
+            restoreTriggerFocus();
+          }
           this.renderTopbar();
           this.renderPage();
-          restoreTriggerFocus();
         } catch (err) {
-          errEl.textContent = (err as Error).message || 'Authentication failed.';
-          errEl.classList.remove('hidden');
+          if (errEl.isConnected) {
+            errEl.textContent = (err as Error).message || 'Authentication failed.';
+            errEl.classList.remove('hidden');
+          }
         } finally {
           if (!succeeded && submitBtn && submitBtn.isConnected) {
             submitBtn.disabled = false;
@@ -3862,6 +4058,7 @@ export class BloxPortalApp {
   private openConnectionModal(): void {
     const lanUrl = this.discovery.getLanUrl() || store.get().settings.lanSignalUrl;
     this.clearModal();
+    const myModalSeq = this.modalSeq;
     this.modalHostEl.innerHTML = `
       <div id="cm-backdrop" class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
         <div role="dialog" aria-modal="true" aria-label="Server and Mode Settings" class="w-full max-w-md rbx-panel overflow-hidden text-xs">
@@ -3901,15 +4098,36 @@ export class BloxPortalApp {
       close();
     });
     this.modalHostEl.querySelector('#cm-offline')?.addEventListener('click', () => {
-      platformApi.chooseMode(platformApi.isOfflineMode() ? 'online' : 'offline');
+      const nextMode = platformApi.isOfflineMode() ? 'online' : 'offline';
       close();
+      void platformApi.chooseMode(nextMode).then(() => {
+        if (nextMode === 'offline') this.redirectIfOnlineOnlyRoute();
+        this.renderTopbar();
+        this.renderPage();
+      });
     });
-    this.modalHostEl.querySelector('#cm-lan-go')?.addEventListener('click', async () => {
+    const lanGoBtn = this.modalHostEl.querySelector<HTMLButtonElement>('#cm-lan-go');
+    lanGoBtn?.addEventListener('click', async () => {
+      if (lanGoBtn.disabled) return;
       const u = (this.modalHostEl.querySelector('#cm-lan') as HTMLInputElement).value;
-      store.updateSettings({ lanSignalUrl: u });
-      const ok = await this.discovery.connectLanDirectory(u);
-      this.showToast(ok ? 'LAN Directory Connected!' : 'Could not reach LAN Directory.');
-      close();
+      const origLabel = lanGoBtn.textContent || 'Connect LAN';
+      lanGoBtn.disabled = true;
+      lanGoBtn.setAttribute('aria-busy', 'true');
+      lanGoBtn.textContent = 'Connecting...';
+      try {
+        store.updateSettings({ lanSignalUrl: u });
+        const ok = await this.discovery.connectLanDirectory(u);
+        this.showToast(ok ? 'LAN Directory Connected!' : 'Could not reach LAN Directory.');
+        if (this.modalSeq === myModalSeq) close();
+      } catch (err) {
+        this.showToast((err as Error).message || 'Could not reach LAN Directory.', 'error');
+      } finally {
+        if (lanGoBtn.isConnected) {
+          lanGoBtn.disabled = false;
+          lanGoBtn.removeAttribute('aria-busy');
+          lanGoBtn.textContent = origLabel;
+        }
+      }
     });
   }
 
@@ -3967,6 +4185,7 @@ export class BloxPortalApp {
     const title = official?.title || community?.title || placeId;
     const uname = platformApi.getActiveUsername();
     this.clearModal();
+    const myModalSeq = this.modalSeq;
     this.modalHostEl.innerHTML = `
       <div id="hm-backdrop" class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
         <div role="dialog" aria-modal="true" aria-label="Host Server" class="w-full max-w-md rbx-panel overflow-hidden text-xs">
@@ -3993,15 +4212,30 @@ export class BloxPortalApp {
     this.bindDismissibleModal('#hm-backdrop', close);
     this.modalHostEl.querySelector('#hm-close')?.addEventListener('click', close);
     this.modalHostEl.querySelector('#hm-cancel')?.addEventListener('click', close);
-    this.modalHostEl.querySelector('#hm-form')?.addEventListener('submit', (e) => {
+    const hostForm = this.modalHostEl.querySelector<HTMLFormElement>('#hm-form');
+    let hostSubmitting = false;
+    hostForm?.addEventListener('submit', async (e) => {
       e.preventDefault();
+      if (hostSubmitting) return;
+      const submitBtn = hostForm.querySelector<HTMLButtonElement>('button[type="submit"]');
+      if (submitBtn?.disabled) return;
       const serverName = (this.modalHostEl.querySelector('#hm-name') as HTMLInputElement).value.trim();
       const maxPlayers = Math.min(8, Math.max(2, Number((this.modalHostEl.querySelector('#hm-max') as HTMLInputElement).value) || 8));
       const botCount = Math.min(7, Math.max(0, Number((this.modalHostEl.querySelector('#hm-bots') as HTMLInputElement).value) || 0));
       const isPrivate = (this.modalHostEl.querySelector('#hm-priv') as HTMLInputElement).checked;
-      close();
-      (async () => {
+      const origLabel = submitBtn?.textContent || 'Start Hosting';
+      hostSubmitting = true;
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.setAttribute('aria-busy', 'true');
+        submitBtn.textContent = 'Starting...';
+      }
+      const myLaunch = ++this.launchSeq;
+      const startPage = this.page;
+      try {
         const fullComm = official ? undefined : (await platformApi.fetchPlaceFull(placeId)) || undefined;
+        if (this.modalSeq !== myModalSeq || myLaunch !== this.launchSeq || this.page !== startPage) return;
+        close();
         this.launchGame({
           placeId,
           mode: platformApi.isOnline() && platformApi.getWebSocket() ? 'ws-host' : 'host',
@@ -4011,7 +4245,18 @@ export class BloxPortalApp {
           isPrivate,
           customPlace: fullComm,
         });
-      })();
+      } catch (err) {
+        if (myLaunch === this.launchSeq) {
+          this.showToast((err as Error).message || 'Failed to load place for hosting.', 'error');
+        }
+      } finally {
+        hostSubmitting = false;
+        if (submitBtn && submitBtn.isConnected) {
+          submitBtn.disabled = false;
+          submitBtn.removeAttribute('aria-busy');
+          submitBtn.textContent = origLabel;
+        }
+      }
     });
   }
 
@@ -4020,7 +4265,7 @@ export class BloxPortalApp {
     const community = platformApi.getVisibleCommunityPlaces().find((p) => p.id === placeId);
     this.clearModal();
     this.modalHostEl.innerHTML = `
-      <div id="p2p-backdrop" class="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4">
+      <div id="p2p-backdrop" class="fixed inset-0 z-[65] bg-black/55 flex items-center justify-center p-4">
         <div role="dialog" aria-modal="true" aria-label="Serverless WebRTC P2P Wizard" class="w-full max-w-lg rbx-panel overflow-hidden text-xs">
           <div class="rbx-modal-header px-4 py-2.5 flex items-center justify-between font-bold text-sm">
             <span>Serverless WebRTC P2P / QR Wizard</span>
@@ -4173,14 +4418,34 @@ export class BloxPortalApp {
 
   // ==================== SEAMLESS LAUNCH / LEAVE / SWITCH ====================
   public async playSoloPlace(placeId: string): Promise<void> {
+    const myLaunch = ++this.launchSeq;
+    const startPage = this.page;
     const official = PLACE_BY_ID[placeId as PlaceId];
-    const fullComm = official ? undefined : (await platformApi.fetchPlaceFull(placeId)) || undefined;
+    let fullComm: PublishedPlaceRecord | undefined;
+    try {
+      fullComm = official ? undefined : (await platformApi.fetchPlaceFull(placeId)) || undefined;
+    } catch (err) {
+      if (myLaunch !== this.launchSeq) return;
+      this.showToast((err as Error).message || 'Failed to load place.', 'error');
+      return;
+    }
+    if (myLaunch !== this.launchSeq || this.page !== startPage) return;
     this.launchGame({ placeId, mode: 'solo', botCount: official?.defaultBots ?? 4, customPlace: fullComm });
   }
 
   public async playBestServer(placeId: string): Promise<void> {
+    const myLaunch = ++this.launchSeq;
+    const startPage = this.page;
     const official = PLACE_BY_ID[placeId as PlaceId];
-    const community = official ? undefined : (await platformApi.fetchPlaceFull(placeId)) || undefined;
+    let community: PublishedPlaceRecord | undefined;
+    try {
+      community = official ? undefined : (await platformApi.fetchPlaceFull(placeId)) || undefined;
+    } catch (err) {
+      if (myLaunch !== this.launchSeq) return;
+      this.showToast((err as Error).message || 'Failed to load place.', 'error');
+      return;
+    }
+    if (myLaunch !== this.launchSeq || this.page !== startPage) return;
     const open = this.getUnifiedServers(placeId).filter((s) => s.players.length < s.maxPlayers);
     if (open.length > 0) {
       const best = open[0];
@@ -4202,15 +4467,23 @@ export class BloxPortalApp {
 
   public async launchGame(req: LaunchRequest, keepModal = false): Promise<void> {
     const myLaunchSeq = ++this.launchSeq;
-    if (this.activeClient) { this.activeClient.dispose(); this.activeClient = null; }
-    this.teardownActiveView();
-    thumbModCache?.disposeThumbnailRenderer();
     this.joiningCancelled = false;
 
     const official = PLACE_BY_ID[req.placeId as PlaceId];
-    const customPlace = req.customPlace || (official ? (await loadOfficialPlaceRecord(official.id)) || undefined : (await platformApi.fetchPlaceFull(req.placeId)) || undefined);
+    let customPlace: PublishedPlaceRecord | undefined;
+    try {
+      customPlace = req.customPlace || (official ? (await loadOfficialPlaceRecord(official.id)) || undefined : (await platformApi.fetchPlaceFull(req.placeId)) || undefined);
+    } catch (err) {
+      if (myLaunchSeq !== this.launchSeq) return;
+      this.showToast((err as Error).message || 'Failed to load place.', 'error');
+      return;
+    }
     if (myLaunchSeq !== this.launchSeq) return;
     if (this.joiningCancelled) { this.renderPage(); return; }
+
+    if (this.activeClient) { this.activeClient.dispose(); this.activeClient = null; }
+    this.teardownActiveView(keepModal, true);
+    thumbModCache?.disposeThumbnailRenderer();
 
     const title = customPlace?.title || official?.title || req.placeId;
     const thumb = customPlace?.thumbDataUrl || (official ? getCachedPlaceThumbSync(official.id, 0) || '' : '');
