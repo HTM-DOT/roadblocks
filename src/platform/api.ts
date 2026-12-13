@@ -1,6 +1,6 @@
 // Unified Online Platform / Offline Sandbox Client for Roadblocks.
 // Enforces crystal-clear Online vs. Offline mode separation, isolated storage namespaces,
-// packed 12,000-brick Place publishing, and 1-click Offline-to-Online Studio draft import.
+// packed 60,000-brick Place publishing, and 1-click Offline-to-Online Studio draft import.
 
 import {
   MAX_STUDIO_BRICKS,
